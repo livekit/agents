@@ -452,6 +452,11 @@ class SynthesizeStreamv2(tts.SynthesizeStream):
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     resp = json.loads(msg.data)
                     mtype = resp.get("type")
+                    # Deepgram stamps its own request id on the lifecycle messages. Record
+                    # it so a trace can be correlated with Deepgram's server-side logs;
+                    # without it, reports of dropped or malformed audio are untraceable.
+                    if isinstance(resp.get("request_id"), str):
+                        output_emitter._note_provider_request_id(resp["request_id"])
                     # Flux server messages:
                     # https://developers.deepgram.com/docs/flux-tts/overview
                     if mtype == "SpeechMetadata":
