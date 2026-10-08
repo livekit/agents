@@ -443,6 +443,8 @@ class SpeechStream(stt.SpeechStream):
             buffered_text: list[str] = []
             speech_end = 0.0
             speaking = False
+            # when the first word of the current utterance starts, in stream time
+            utterance_start = 0.0
             # id of the flush whose `flushed` reply ends the current turn
             pending_flush: int | None = None
             flush_replied = False
@@ -466,7 +468,7 @@ class SpeechStream(stt.SpeechStream):
 
             def _finalize() -> None:
                 nonlocal speaking, pending_flush, flush_deadline, buffered_text, speech_end
-                nonlocal flush_replied, confirmed_steps, preflight_text
+                nonlocal flush_replied, confirmed_steps, preflight_text, utterance_start
                 if not speaking:
                     return
                 speaking = False
@@ -481,12 +483,14 @@ class SpeechStream(stt.SpeechStream):
                         stt.SpeechData(
                             text=" ".join(buffered_text),
                             language=self._opts.language,
+                            start_time=utterance_start,
                             end_time=_end_time(),
                         )
                     ],
                 )
                 self._event_ch.send_nowait(event)
                 buffered_text = []
+                utterance_start = 0.0
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.END_OF_SPEECH,
@@ -625,18 +629,22 @@ class SpeechStream(stt.SpeechStream):
                             flush_deadline = None
                             flush_replied = False
                             confirmed_steps = 0
+                        if not buffered_text:
+                            utterance_start = data["start_s"] + self.start_time_offset
                         if speaking is False:
                             speaking = True
                             start_event = stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                             self._event_ch.send_nowait(start_event)
                         buffered_text.append(data["text"])
+                        # The agent treats an interim as the whole partial utterance (it
+                        # replaces the previous one), not as a delta.
                         event = stt.SpeechEvent(
                             type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                             alternatives=[
                                 stt.SpeechData(
-                                    text=data["text"],
+                                    text=" ".join(buffered_text),
                                     language=self._opts.language,
-                                    start_time=data["start_s"] + self.start_time_offset,
+                                    start_time=utterance_start,
                                 )
                             ],
                         )
