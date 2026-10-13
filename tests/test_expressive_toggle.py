@@ -222,19 +222,19 @@ def test_a_caller_supplied_stream_adapter_stays_expressive() -> None:
     assert wrapped._expressive
 
 
-async def test_stream_adapter_snapshots_expressive_per_stream() -> None:
-    """A stream keeps the expressive flag it started with, even if the shared TTS flips."""
+async def test_stream_adapter_snapshots_markup_input_per_stream() -> None:
+    """A stream keeps the markup-input flag it started with, even if the shared TTS flips."""
 
     wrapped = _GeminiMarkupTTS()
     adapter = tts.StreamAdapter(tts=wrapped)
 
-    adapter._set_expressive(True)
+    adapter._set_markup_input(True)
     stream = adapter.stream()
-    adapter._set_expressive(False)  # a second turn, before this one's _run runs
+    adapter._set_markup_input(False)  # a second turn, before this one's _run runs
 
     try:
-        assert stream._expressive is True
-        assert wrapped._expressive is False
+        assert stream._markup_input is True
+        assert wrapped._markup_input is False
     finally:
         await stream.aclose()
         await adapter.aclose()

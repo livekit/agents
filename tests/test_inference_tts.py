@@ -205,6 +205,55 @@ async def test_model_switch_mid_stream_keeps_the_stream_dialect() -> None:
     assert packets[0]["generation_config"]["model"] == "fishaudio/s2.1-pro"
 
 
+async def test_say_markup_lowered_and_cues_dropped_without_expressive() -> None:
+    # a say() marker lowers to a bracket cue the provider aligns as a word; with
+    # expressive off it must still be dropped from the aligned transcript
+    websocket = _FakeWebSocket(
+        [
+            {"type": "session.created", "session_id": "s"},
+            _AUDIO,
+            {
+                "type": "output_alignment",
+                "words": [
+                    {"word": "[laugh]", "start": 0.0, "end": 0.1},
+                    {"word": "hello", "start": 0.1, "end": 0.3},
+                ],
+            },
+            {"type": "done"},
+        ]
+    )
+    tts = _make_tts("inworld/inworld-tts-2")
+    tts._pool = _FakePool(websocket)  # type: ignore[assignment]
+
+    tts._set_markup_input(True)
+    async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=1.0)) as stream:
+        stream.push_text('<expr type="sound" label="laugh"/> hello.')
+        stream.end_input()
+        events = [event async for event in stream]
+
+    sent = "".join(msg.get("transcript", "") for msg in websocket.sent)
+    assert "[laugh]" in sent and "<expr" not in sent
+    timed_transcript = [
+        str(timed_text)
+        for event in events
+        for timed_text in event.frame.userdata[USERDATA_TIMED_TRANSCRIPT]
+    ]
+    assert "[laugh]" not in "".join(timed_transcript)
+    assert "hello" in "".join(timed_transcript)
+
+
+@pytest.mark.parametrize(
+    ("model", "key"),
+    [
+        ("elevenlabs/eleven_v3", "eleven_v3"),
+        ("elevenlabs/eleven_flash_v2_5", ""),
+        ("deepgram/aura-2", "deepgram"),
+    ],
+)
+def test_inference_markup_key(model: str, key: str) -> None:
+    assert _make_tts(model).markup._provider_key() == key
+
+
 @pytest.mark.virtual_time
 async def test_failed_handshake_explains_exhausted_credits(
     quota_http_session: SimpleNamespace,
