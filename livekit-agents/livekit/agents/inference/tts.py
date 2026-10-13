@@ -717,9 +717,6 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             elif provider == "google":
                 # the delivery marker rides each transcript's extra.style (_gemini_packets)
                 return "gemini" if model in _GEMINI_STYLE_MODELS else ""
-            elif provider == "elevenlabs":
-                # v3/v4 read bracket cues; earlier models have no markup
-                return "eleven_v3" if ("eleven_v3" in model or "eleven_v4" in model) else ""
             return provider
 
         # llm_instructions / normalize / convert are inherited from the base Markup,

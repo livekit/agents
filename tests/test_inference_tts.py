@@ -251,18 +251,6 @@ async def test_say_markup_lowered_without_expressive() -> None:
     assert "[laugh]" not in shown and "hello" in shown
 
 
-@pytest.mark.parametrize(
-    ("model", "key"),
-    [
-        ("elevenlabs/eleven_v3", "eleven_v3"),
-        ("elevenlabs/eleven_flash_v2_5", ""),
-        ("deepgram/aura-2", "deepgram"),
-    ],
-)
-def test_inference_markup_key(model: str, key: str) -> None:
-    assert _make_tts(model).markup._provider_key() == key
-
-
 @pytest.mark.virtual_time
 async def test_failed_handshake_explains_exhausted_credits(
     quota_http_session: SimpleNamespace,
