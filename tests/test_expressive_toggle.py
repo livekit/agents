@@ -254,15 +254,15 @@ async def test_stream_adapter_tokenizes_xml_aware_while_lowering() -> None:
 
     adapter = tts.StreamAdapter(tts=_GeminiMarkupTTS())
     try:
-        assert await tokens(adapter._tokenizer_for(lowering=True)) == [marked]
-        # the default splits it mid-tag, which is why lowering needs its own
-        assert await tokens(adapter._tokenizer_for(lowering=False)) != [marked]
+        assert await tokens(adapter._tokenizer_for(markup=True)) == [marked]
+        # the default splits it mid-tag, which is why markup needs its own
+        assert await tokens(adapter._tokenizer_for(markup=False)) != [marked]
         # one tokenizer, reused across syntheses
-        assert adapter._tokenizer_for(lowering=True) is adapter._tokenizer_for(lowering=True)
+        assert adapter._tokenizer_for(markup=True) is adapter._tokenizer_for(markup=True)
 
         mine = tokenize.blingfire.SentenceTokenizer(retain_format=True)
         explicit = tts.StreamAdapter(tts=_GeminiMarkupTTS(), sentence_tokenizer=mine)
-        assert explicit._tokenizer_for(lowering=True) is mine  # never second-guessed
+        assert explicit._tokenizer_for(markup=True) is mine  # never second-guessed
         await explicit.aclose()
     finally:
         await adapter.aclose()
