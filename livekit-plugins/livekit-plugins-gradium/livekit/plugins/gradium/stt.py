@@ -328,7 +328,6 @@ class SpeechStream(stt.SpeechStream):
         self._session = http_session
         self._speech_duration: float = 0
 
-        self._reconnect_event = asyncio.Event()
         # counts the flush requests of the stream, so an id is never reused after a reconnect.
         # Both kinds of flush take their id when queued on the input channel, so the ids
         # follow the order the server receives the flushes in.
@@ -346,10 +345,10 @@ class SpeechStream(stt.SpeechStream):
         *,
         buffer_size_seconds: NotGivenOr[float] = NOT_GIVEN,
     ) -> None:
+        # Nothing here changes the live session, so the stream keeps its socket:
+        # reconnecting would drop the utterance in progress.
         if is_given(buffer_size_seconds):
             self._opts.buffer_size_seconds = buffer_size_seconds
-
-        self._reconnect_event.set()
 
     def _report_usage(self, audio_duration: float) -> None:
         # the stream may already be closed when the session ends with it
@@ -363,10 +362,7 @@ class SpeechStream(stt.SpeechStream):
         )
 
     async def _run(self) -> None:
-        """
-        Run a single websocket connection to Gradium and make sure to reconnect
-        when something went wrong.
-        """
+        """Run one websocket session to Gradium; the base class retries on failure."""
 
         drain_started = asyncio.Event()
         # whether this connection produced words; a failed end_of_stream then ends with them
@@ -732,30 +728,20 @@ class SpeechStream(stt.SpeechStream):
                 except Exception:
                     logger.exception("failed to process message from Gradium")
 
-        ws: aiohttp.ClientWebSocketResponse | None = None
-
-        while True:
+        ws = await self._connect_ws()
+        try:
+            self._input_ch.restart_provider_clock()
+            usage = _UsageMeter()
             try:
-                ws = await self._connect_ws()
-                self._input_ch.restart_provider_clock()
-                manual_flushes.clear()
-                drain_started.clear()
-                usage = _UsageMeter()
-                try:
-                    reconnect = await self._run_connection_tasks(
-                        asyncio.create_task(send_task(ws)),
-                        asyncio.create_task(recv_task(ws)),
-                        reconnect=self._reconnect_event,
-                        drain_started=drain_started,
-                    )
-                finally:
-                    self._report_usage(usage.remainder())
-                if not reconnect:
-                    break
-                self._reconnect_event.clear()
+                await self._run_connection_tasks(
+                    asyncio.create_task(send_task(ws)),
+                    asyncio.create_task(recv_task(ws)),
+                    drain_started=drain_started,
+                )
             finally:
-                if ws is not None:
-                    await ws.close()
+                self._report_usage(usage.remainder())
+        finally:
+            await ws.close()
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         # the shared aiohttp session has no connect timeout of its own
