@@ -342,6 +342,14 @@ class AudioRecognition:
 
         self._last_final_transcript_time: float | None = None
         self._last_speaking_time: float | None = None
+        # whether _last_speaking_time came from a signal that marks the END of speech
+        # (VAD end-of-speech, provider speech_end_time, word timestamps, or a
+        # transcript/EOS arrival — all bound speech from above) rather than an onset
+        # or live-speaking signal (START_OF_SPEECH, VAD inference done), which only
+        # bounds it from below. An untimestamped STT end-of-speech may only keep
+        # end-anchors: an onset anchor held through a VAD miss would inflate
+        # transcription_delay by the whole utterance duration (#7960 review)
+        self._last_speaking_time_is_end: bool = False
         self._speech_start_time: float | None = None
 
         # used for manual commit_user_turn
@@ -1106,6 +1114,7 @@ class AudioRecognition:
         self._last_final_transcript_time = None
         self._speech_start_time = None
         self._last_speaking_time = None
+        self._last_speaking_time_is_end = False
         self._vad_speech_started = False
         self._user_turn_committed = False
         self._stt_turn_ended = False
@@ -1361,6 +1370,7 @@ class AudioRecognition:
 
             if use_stt_speaking_time:
                 self._last_speaking_time = stt_last_speaking_time
+                self._last_speaking_time_is_end = has_stt_end_time
 
             # check user turn limit after accumulating transcript
             self._check_user_turn_limit(transcript)
@@ -1420,6 +1430,7 @@ class AudioRecognition:
 
             if use_stt_speaking_time:
                 self._last_speaking_time = stt_last_speaking_time
+                self._last_speaking_time_is_end = has_stt_end_time
 
             if self._turn_detection_mode != "manual":
                 confidence_vals = list(self._final_transcript_confidence) + [confidence]
@@ -1501,14 +1512,25 @@ class AudioRecognition:
                 # otherwise push the anchor into the future and extend `extra_sleep`,
                 # delaying the turn commit by the skew
                 self._last_speaking_time = speech_end_time
-            elif self._vad is None or self._last_speaking_time is None:
+                self._last_speaking_time_is_end = True
+            elif (
+                self._vad is None
+                or self._last_speaking_time is None
+                or not self._last_speaking_time_is_end
+            ):
                 # use an implied version computed based on either word timestamps or current time
                 self._last_speaking_time = stt_last_speaking_time
+                self._last_speaking_time_is_end = (
+                    False  # arrival: an upper bound, not a measured end
+                )
             # else: an END_OF_SPEECH with no timestamps (e.g. Deepgram Flux's EndOfTurn)
             # is an explicit boundary but says nothing about when speech ended — its
-            # arrival instant includes STT endpointing and transport delay. The existing
-            # anchor (a VAD backdate, or the word timestamps the turn's final transcript
-            # already stored) is the better estimate, so keep it (#7960)
+            # arrival instant includes STT endpointing and transport delay. A measured
+            # end anchor (a VAD backdate, or the word timestamps the turn's final
+            # transcript already stored) is the better estimate, so keep it (#7960).
+            # An onset/live anchor under a wired VAD that missed the segment is NOT
+            # measured: it only bounds speech from below, so arrival is the honest
+            # fallback there (#7960 review).
 
             chat_ctx = self._hooks.retrieve_chat_ctx().copy()
             self._run_eou_detection(
@@ -1532,6 +1554,7 @@ class AudioRecognition:
             self._user_turn_committed = False
             self._stt_turn_ended = False
             self._last_speaking_time = stt_last_speaking_time
+            self._last_speaking_time_is_end = False  # onset: bounds speech from below
 
             if self._end_of_turn_task is not None:
                 self._end_of_turn_task.cancel()
@@ -1575,6 +1598,7 @@ class AudioRecognition:
             # for metrics, get the "earliest" signal of speech as possible
             if ev.raw_accumulated_speech > 0.0:
                 self._last_speaking_time = time.time()
+                self._last_speaking_time_is_end = False  # live-speaking signal: a lower bound
 
                 if self._speech_start_time is None:
                     self._speech_start_time = time.time() - ev.raw_accumulated_speech
@@ -1604,6 +1628,7 @@ class AudioRecognition:
             self._vad_speech_started = False
             self._speaking = False
             self._last_speaking_time = speech_end_time
+            self._last_speaking_time_is_end = True
 
             if self._turn_detector_stream is not None:
                 self._turn_detector_stream.on_end_of_user_speech(speech_end_time)
