@@ -338,7 +338,7 @@ async def test_error_frame_with_server_error_code_is_retried():
     with pytest.raises(APIStatusError, match="Unknown voice 'nope'"):
         await _drain(tts, APIConnectOptions(max_retry=1, timeout=5))
     assert len(session.connects) == 2
-    assert all(ws.sent[-1] == {"type": "end_of_stream"} for ws in sockets)
+    assert all(ws.sent[-1]["type"] == "end_of_stream" for ws in sockets)
 
 
 async def test_close_with_unsupported_data_code_is_not_retried():
@@ -393,6 +393,14 @@ async def test_stream_emits_audio_and_sends_words_then_eos():
 
     assert [m["type"] for m in ws.sent] == ["setup", "text", "text", "end_of_stream"]
     assert [m["text"] for m in ws.sent[1:3]] == ["hello ", "world "]
+
+
+async def test_every_message_carries_the_session_id():
+    tts, _, ws = _make_tts([READY, AUDIO, EOS])
+    await _drain_stream(tts, CONN_OPTS)
+    ids = {m.get("client_req_id") for m in ws.sent}
+    assert len(ids) == 1
+    assert None not in ids
 
 
 async def test_stream_raises_on_error_frame():
