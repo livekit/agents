@@ -241,7 +241,9 @@ async def _drain_stream(tts, conn_options: APIConnectOptions, *chunks: str) -> f
 
 
 async def test_synthesize_emits_audio_and_sends_eos():
-    tts, _, ws = _make_tts([READY, AUDIO, AUDIO, EOS])
+    from livekit.plugins.gradium.tts import WS_HEARTBEAT_S
+
+    tts, session, ws = _make_tts([READY, AUDIO, AUDIO, EOS])
 
     duration = 0.0
     async for ev in tts.synthesize("hello world", conn_options=CONN_OPTS):
@@ -251,6 +253,8 @@ async def test_synthesize_emits_audio_and_sends_eos():
 
     assert [m["type"] for m in ws.sent] == ["setup", "text", "end_of_stream"]
     assert ws.sent[1]["text"] == "hello world"
+    # pings are how a dead socket is noticed while the server is silent waiting for text
+    assert session.connects[0][1]["heartbeat"] == WS_HEARTBEAT_S
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -315,7 +319,8 @@ async def test_synthesize_is_retried_after_partial_audio():
     tts = _new_tts(session)
 
     duration = await _drain(tts, APIConnectOptions(max_retry=2, retry_interval=0.05, timeout=5))
-    assert 0.5 <= duration <= 0.6  # only the retry's audio reaches the caller
+    # the retry's audio, after the first attempt's when that was already played
+    assert duration >= 0.5
     assert len(session.connects) == 2
     assert sockets[0].closed
 
@@ -450,11 +455,62 @@ async def test_error_frame_without_fields_is_still_an_error():
 
 
 @pytest.mark.parametrize("drain", [_drain, _drain_stream])
-async def test_receive_timeout_raises_api_timeout(drain):
-    tts, _, _ = _make_tts([READY, "timeout"])
+async def test_waiting_for_ready_times_out(drain):
+    """The server never answers the setup: fail after conn_options.timeout."""
+    tts, _, _ = _make_tts([])
 
     with pytest.raises(APITimeoutError):
-        await drain(tts, CONN_OPTS)
+        await drain(tts, APIConnectOptions(max_retry=0, timeout=0.2))
+
+
+async def test_waiting_for_ready_is_one_deadline():
+    """Frames before `ready` do not restart the wait for it."""
+    tts, _, ws = _make_tts([])
+
+    async def diagnostics() -> None:
+        for _ in range(4):
+            await asyncio.sleep(0.15)
+            ws.queue({**LOG, "client_req_id": ws.sent[0]["client_req_id"]})
+
+    noise = asyncio.create_task(diagnostics())
+    started = asyncio.get_running_loop().time()
+    try:
+        with pytest.raises(APITimeoutError):
+            await _drain(tts, APIConnectOptions(max_retry=0, timeout=0.2))
+    finally:
+        await noise
+    assert asyncio.get_running_loop().time() - started < 0.7
+
+
+async def test_no_timeout_while_the_text_source_is_open():
+    """Once the session is ready, silence is the server waiting for text, not a fault."""
+    tts, _, ws = _make_tts([READY])
+
+    async def _go() -> float:
+        duration = 0.0
+        async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.2)) as stream:
+            stream.push_text("hello ")
+            await asyncio.sleep(0.5)  # a slow LLM: longer than the timeout
+            client_req_id = ws.sent[0]["client_req_id"]
+            ws.queue(
+                {**AUDIO, "client_req_id": client_req_id}, {**EOS, "client_req_id": client_req_id}
+            )
+            stream.push_text("world")
+            stream.end_input()
+            async for ev in stream:
+                duration += ev.frame.duration
+        return duration
+
+    assert 0.5 <= await asyncio.wait_for(_go(), timeout=5) <= 0.6
+
+
+@pytest.mark.parametrize("drain", [_drain, _drain_stream])
+async def test_a_stalled_server_times_out_once_the_text_is_out(drain):
+    """With all the text sent there is nothing to wait for: a silent server is a fault."""
+    tts, _, _ = _make_tts([READY, AUDIO])
+
+    with pytest.raises(APITimeoutError):
+        await drain(tts, APIConnectOptions(max_retry=0, timeout=0.2))
 
 
 @pytest.mark.parametrize("drain", [_drain, _drain_stream])

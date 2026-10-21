@@ -18,9 +18,9 @@ import asyncio
 import base64
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeVar
 
 import aiohttp
 
@@ -47,6 +47,16 @@ SUPPORTED_SAMPLE_RATE = 48000
 OUTPUT_FORMAT = f"pcm_{SUPPORTED_SAMPLE_RATE}"
 # Catalog voice "Everly" (en-us), used when neither `voice` nor `voice_id` is given.
 DEFAULT_VOICE_ID = "vjFyp2BcCyTlUmYb"
+
+_T = TypeVar("_T")
+
+# Client-side ping interval. The server answers with pongs; a missing pong (aiohttp
+# allows half the interval) closes the socket, which is how a dead transport is
+# detected while sessions wait for the server, silent itself while it waits for text
+# (a slow LLM, a tool call mid-reply). The server closes sessions that produce nothing
+# for 120s on its own. A false alarm fails the reply in progress, so the 5s pong
+# window leaves room for an event loop stalled by inference or GC.
+WS_HEARTBEAT_S = 10.0
 
 # Websocket close codes the server uses for requests it would reject again verbatim:
 # protocol error and unsupported data (unknown model, setup validation). Everything
@@ -131,18 +141,67 @@ def _setup_msg(opts: _TTSOptions, model_name: str, client_req_id: str) -> dict[s
     return msg
 
 
+async def _next_frame(
+    receive: Callable[[], Awaitable[_T]],
+    pending: asyncio.Future[_T] | None,
+    *,
+    timeout: float | None,
+    input_ended: asyncio.Event,
+) -> asyncio.Future[_T]:
+    """Wait for the next frame of a session and return the finished receive.
+
+    `timeout` None waits as long as the text source is open, then `input_ended` wakes
+    the wait up and the still pending receive is returned for the caller to time.
+    """
+    recv = pending if pending is not None else asyncio.ensure_future(receive())
+    try:
+        if timeout is not None:
+            done, _ = await asyncio.wait({recv}, timeout=max(0.0, timeout))
+            if not done:
+                raise asyncio.TimeoutError
+        else:
+            ended = asyncio.ensure_future(input_ended.wait())
+            waiters: list[asyncio.Future[Any]] = [recv, ended]
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                ended.cancel()
+    except BaseException:
+        recv.cancel()
+        raise
+    return recv
+
+
 async def _consume_session(
     ws: aiohttp.ClientWebSocketResponse,
     *,
+    timeout: float,
+    input_ended: asyncio.Event,
     on_audio: Callable[[bytes], None],
     on_text: Callable[[TimedString], None],
 ) -> None:
     """Consume one session's frames until its end_of_stream.
 
-    Raises on an error frame, on a transport error and on the socket closing first.
+    `timeout` bounds the wait for the server's `ready`, as one deadline whatever else
+    arrives first, and the wait for each frame once `input_ended` is set: the server
+    has all the text then, and nothing to wait for. In between the session waits as
+    long as the socket lives: the server is silent while it waits for text (a slow
+    LLM), and a dead socket is noticed by the heartbeat.
     """
+    loop = asyncio.get_running_loop()
+    ready_deadline = loop.time() + timeout
+    ready = False
+    pending: asyncio.Future[aiohttp.WSMessage] | None = None
     while True:
-        msg = await ws.receive()
+        wait: float | None = None
+        if not ready:
+            wait = ready_deadline - loop.time()
+        elif input_ended.is_set():
+            wait = timeout
+        pending = await _next_frame(ws.receive, pending, timeout=wait, input_ended=input_ended)
+        if not pending.done():
+            continue  # the input just ended: wait again, with the timeout
+        msg, pending = pending.result(), None
         if msg.type == aiohttp.WSMsgType.ERROR:
             raise APIConnectionError("Gradium websocket error") from ws.exception()
         if msg.type in (
@@ -167,10 +226,10 @@ async def _consume_session(
             return
         elif type_ == "error":
             raise _api_error(msg_data)
+        elif type_ == "ready":
+            ready = True
         elif type_ == "text":
             on_text(_timed_text(msg_data))
-        elif type_ == "ready":
-            pass
         elif type_ == "log":
             log_server_message(msg_data)
         else:
@@ -274,7 +333,8 @@ class TTS(tts.TTS):
             self._ensure_session().ws_connect(
                 self._model_endpoint,
                 headers=ws_headers(self._api_key),
-                timeout=aiohttp.ClientWSTimeout(ws_receive=timeout, ws_close=10),
+                heartbeat=WS_HEARTBEAT_S,
+                timeout=aiohttp.ClientWSTimeout(ws_close=10),
             ),
             timeout,
         )
@@ -345,8 +405,13 @@ class ChunkedStream(tts.ChunkedStream):
                 flush_msg = {"type": "end_of_stream", "client_req_id": client_req_id}
                 await ws.send_str(json.dumps(flush_msg))
 
+                # the whole text is out already, so every wait is bounded
+                input_ended = asyncio.Event()
+                input_ended.set()
                 await _consume_session(
                     ws,
+                    timeout=self._conn_options.timeout,
+                    input_ended=input_ended,
                     on_audio=output_emitter.push,
                     on_text=output_emitter.push_timed_transcript,
                 )
@@ -427,6 +492,7 @@ class SynthesizeStream(tts.SynthesizeStream):
     ) -> None:
         client_req_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=client_req_id)
+        input_ended = asyncio.Event()
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             await ws.send_str(
@@ -444,10 +510,13 @@ class SynthesizeStream(tts.SynthesizeStream):
 
             flush_msg = {"type": "end_of_stream", "client_req_id": client_req_id}
             await ws.send_str(json.dumps(flush_msg))
+            input_ended.set()
 
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             await _consume_session(
                 ws,
+                timeout=self._conn_options.timeout,
+                input_ended=input_ended,
                 on_audio=output_emitter.push,
                 on_text=output_emitter.push_timed_transcript,
             )
