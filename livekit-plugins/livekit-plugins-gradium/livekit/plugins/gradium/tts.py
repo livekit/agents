@@ -188,19 +188,26 @@ class _Connection:
         concurrency slot. Only a session whose setup went out is cancelled: a message
         for an id the server has never seen is a protocol error that closes the socket
         under every other session. A cancel landing after the session ended on its own
-        changes nothing on the server.
+        changes nothing on the server. aiohttp writes a frame before it waits for the
+        transport to drain, so a reply interrupted during that wait may already exist
+        on the server: its send is let finish (bounded) and the session cancelled.
         """
         if self._error is not None:
             raise self._error
         queue: asyncio.Queue[_Frame | APIError] = asyncio.Queue()
         self._sessions[client_req_id] = queue  # before the setup: its `ready` follows at once
-        setup_sent = False
+        send = asyncio.ensure_future(self.send(setup, client_req_id))
         try:
-            await self.send(setup, client_req_id)
-            setup_sent = True
+            try:
+                await asyncio.shield(send)
+            except asyncio.CancelledError:
+                await asyncio.wait([send], timeout=1.0)
+                raise
             yield queue
         except BaseException:
-            if setup_sent:
+            if not send.done():
+                send.cancel()  # still stuck: the setup never went out
+            elif not send.cancelled() and send.exception() is None:
                 await self._cancel(client_req_id)
             raise
         finally:

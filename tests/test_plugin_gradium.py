@@ -1465,6 +1465,36 @@ async def test_a_session_whose_setup_never_went_out_is_not_cancelled(make_stream
     assert 0.5 <= duration <= 0.6
 
 
+@pytest.mark.parametrize(
+    "make_stream", [lambda tts: tts.synthesize("hi"), lambda tts: tts.stream()]
+)
+async def test_a_reply_interrupted_while_its_setup_drains_is_cancelled(make_stream):
+    """The setup goes out shortly after the interruption (the transport drained): the
+    session exists on the server, so it is cancelled there."""
+    tts, _, ws = _make_tts_scripts([[READY]], stall_send_on="setup")
+    stream = make_stream(tts)
+    if hasattr(stream, "push_text"):
+        stream.push_text("hello world")
+        stream.end_input()
+
+    async def consume() -> None:
+        async for _ in stream:
+            pass
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.sleep(0.05)  # the setup is stuck in send_str
+    closing = asyncio.create_task(stream.aclose())
+    await asyncio.sleep(0.05)
+    ws.release.set()
+    await asyncio.wait_for(closing, timeout=2)
+    await asyncio.wait_for(consumer, timeout=2)
+
+    assert [m["type"] for m in ws.sent] == ["setup", "cancel"]
+    assert ws.sent[1]["client_req_id"] == ws.sent[0]["client_req_id"]
+    assert tts._conn._sessions == {}
+    assert not ws.closed
+
+
 async def test_server_cancelled_frame_ends_a_live_session():
     """A `cancelled` the plugin did not ask for ends the session instead of hanging it."""
     tts, _, _ = _make_tts_scripts([[READY, {"type": "cancelled"}]])
