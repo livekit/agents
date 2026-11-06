@@ -1353,3 +1353,104 @@ async def test_failed_resume_context_update_keeps_pending_chat_ctx(
         assert session._chat_ctx.get_by_id(msg.id) is not None
     finally:
         await session.aclose()
+
+
+@llm.function_tool
+async def save_contact(fields: dict[str, str]) -> None:
+    """Save the contact fields gathered in the conversation."""
+
+
+use_action = llm.function_tool(
+    lambda raw_arguments: None,
+    raw_schema={
+        "name": "use_action",
+        "description": "Run a workflow action with its own arguments.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "arguments": {"type": "object", "additionalProperties": True},
+            },
+            "required": ["action"],
+        },
+    },
+)
+
+
+async def _connect_declarations(
+    monkeypatch: pytest.MonkeyPatch, **options: object
+) -> dict[str, types.FunctionDeclaration]:
+    async with _make_session(monkeypatch, **options) as session:
+        session._tools = llm.ToolContext([save_contact, use_action])
+        config = session._build_connect_config()
+    assert config.tools is not None
+    tool = config.tools[0]
+    assert isinstance(tool, types.Tool) and tool.function_declarations is not None
+    declarations = tool.function_declarations
+    return {d.name: d for d in declarations if d.name}
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "expected"),
+    [
+        ("gemini-3.8-live", False, True),
+        ("gemini-3.8-live", True, True),
+        ("gemini-3.8-live-extended-thinking", False, True),
+        ("gemini-3.1-flash-live-preview", False, True),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", False, False),
+        ("gemini-live-2.5-flash-native-audio", True, False),
+    ],
+)
+def test_parameters_json_schema_default_follows_the_model(
+    monkeypatch: pytest.MonkeyPatch, model: str, vertexai: bool, expected: bool
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    realtime_model = RealtimeModel(
+        model=model, vertexai=vertexai, project="test-project", location="us-central1"
+    )
+    assert realtime_model._opts.use_parameters_json_schema is expected
+
+
+def test_explicit_parameters_json_schema_wins_over_the_model_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    v38 = RealtimeModel(model="gemini-3.8-live", use_parameters_json_schema=False)
+    g25 = RealtimeModel(
+        model="gemini-2.5-flash-native-audio-preview-12-2025", use_parameters_json_schema=True
+    )
+    assert v38._opts.use_parameters_json_schema is False
+    assert g25._opts.use_parameters_json_schema is True
+
+
+async def test_tools_use_the_simplified_schema_on_2_5_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    declarations = await _connect_declarations(
+        monkeypatch, model="gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+
+    for declaration in declarations.values():
+        assert declaration.parameters_json_schema is None
+        assert declaration.parameters is not None
+    contact = declarations["save_contact"].parameters
+    assert contact is not None and contact.properties is not None
+    assert contact.properties["fields"].type == types.Type.OBJECT
+    assert contact.properties["fields"].properties is None
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-3.1-flash-live-preview"])
+async def test_tools_keep_free_form_objects_with_parameters_json_schema(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    declarations = await _connect_declarations(monkeypatch, model=model)
+
+    for declaration in declarations.values():
+        assert declaration.parameters is None
+    contact = declarations["save_contact"].parameters_json_schema
+    assert contact is not None
+    assert contact["properties"]["fields"]["additionalProperties"] == {"type": "string"}
+    action = declarations["use_action"].parameters_json_schema
+    assert action is not None
+    assert action["properties"]["arguments"]["additionalProperties"] is True
+    assert action["required"] == ["action"]
