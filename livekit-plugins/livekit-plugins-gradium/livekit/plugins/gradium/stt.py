@@ -335,6 +335,8 @@ class SpeechStream(stt.SpeechStream):
         self._flush_count = 0
         # ids of the caller flushes still in the input channel, not yet sent to the server
         self._queued_manual_flushes: collections.deque[int] = collections.deque()
+        # the server's id for the session, from its ready message
+        self._request_id = ""
 
     def flush(self) -> None:
         super().flush()
@@ -357,6 +359,7 @@ class SpeechStream(stt.SpeechStream):
             return
         self._event_ch.send_nowait(
             stt.SpeechEvent(
+                request_id=self._request_id,
                 type=stt.SpeechEventType.RECOGNITION_USAGE,
                 recognition_usage=stt.RecognitionUsage(audio_duration=audio_duration),
             )
@@ -476,6 +479,7 @@ class SpeechStream(stt.SpeechStream):
                 confirmed_steps = 0
                 preflight_text = ""
                 event = stt.SpeechEvent(
+                    request_id=self._request_id,
                     type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                     alternatives=[
                         stt.SpeechData(
@@ -489,6 +493,7 @@ class SpeechStream(stt.SpeechStream):
                 buffered_text = []
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
+                        request_id=self._request_id,
                         type=stt.SpeechEventType.END_OF_SPEECH,
                         alternatives=event.alternatives if speech_end > 0 else [],
                     )
@@ -525,6 +530,7 @@ class SpeechStream(stt.SpeechStream):
                 preflight_text = text
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
+                        request_id=self._request_id,
                         type=stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
                         alternatives=[
                             stt.SpeechData(
@@ -627,10 +633,14 @@ class SpeechStream(stt.SpeechStream):
                             confirmed_steps = 0
                         if speaking is False:
                             speaking = True
-                            start_event = stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
+                            start_event = stt.SpeechEvent(
+                                request_id=self._request_id,
+                                type=stt.SpeechEventType.START_OF_SPEECH,
+                            )
                             self._event_ch.send_nowait(start_event)
                         buffered_text.append(data["text"])
                         event = stt.SpeechEvent(
+                            request_id=self._request_id,
                             type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                             alternatives=[
                                 stt.SpeechData(
@@ -657,7 +667,10 @@ class SpeechStream(stt.SpeechStream):
                             ):
                                 speaking = True
                                 self._event_ch.send_nowait(
-                                    stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
+                                    stt.SpeechEvent(
+                                        request_id=self._request_id,
+                                        type=stt.SpeechEventType.START_OF_SPEECH,
+                                    )
                                 )
                             self._mark_provider_progress()
                             continue
@@ -686,7 +699,7 @@ class SpeechStream(stt.SpeechStream):
                             confirmed_steps += 1
                             _end_turn_if_confirmed()
                     elif type_ == "ready":
-                        pass
+                        self._request_id = str(data.get("request_id") or "")
                     elif type_ == "end_text":
                         if speaking:
                             speech_end = data.get("stop_s", 0.0)
@@ -702,6 +715,7 @@ class SpeechStream(stt.SpeechStream):
                                 # the commit waits for its transcript timeout
                                 self._event_ch.send_nowait(
                                     stt.SpeechEvent(
+                                        request_id=self._request_id,
                                         type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                                         alternatives=[
                                             stt.SpeechData(text="", language=self._opts.language)
