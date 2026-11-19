@@ -381,6 +381,8 @@ class LLMStream(llm.LLMStream):
         # what it held must not leak into the retry
         self._pending_tool_call = self._truncated_tool_call = None
         self._stop_reason = None
+        # each attempt starts clean, so a retry can't emit text a failed attempt held back
+        self._thinking_filter = llm_utils.ThinkingTokenFilter("<thinking>", "</thinking>")
         try:
             async with await self._create_anthropic_stream() as stream:
                 async for event in stream:
