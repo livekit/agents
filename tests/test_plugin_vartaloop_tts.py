@@ -438,7 +438,7 @@ async def test_stream_finishes_promptly_when_input_closes_after_the_last_end():
     async with asyncio.timeout(5):
         while not ws.sent:
             await asyncio.sleep(0.01)
-    await asyncio.sleep(0.2)  # the server has long sent its end event
+    await asyncio.sleep(0.1)  # the server has long sent its end event
     t0 = time.perf_counter()
     stream.end_input()  # the second sentence goes out now and ends
     frames = [bytes(ev.frame.data) async for ev in stream]
@@ -466,13 +466,13 @@ async def test_a_pause_in_the_input_longer_than_the_timeout_does_not_fail_the_st
     ws = _FakeWS()
     tts._pool = _FakePool(ws)  # type: ignore[assignment]
 
-    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.3))
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.05))
     stream.push_text("First sentence of the reply, long enough. ")
     stream.push_text("Second sentence of the reply, long enough. ")  # releases the first
     async with asyncio.timeout(5):
         while not ws.sent:
             await asyncio.sleep(0.01)
-    await asyncio.sleep(1.0)  # the LLM thinks; longer than the 0.3 s timeout
+    await asyncio.sleep(0.1)  # the LLM thinks; longer than the 0.05 s timeout
     stream.push_text("Third sentence of the reply, long enough.")
     stream.end_input()
 
@@ -493,17 +493,36 @@ async def test_a_sentence_sent_after_an_idle_gap_still_times_out():
     ws = _FakeWS(silent_from=1)
     tts._pool = _FakePool(ws)  # type: ignore[assignment]
 
-    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.5))
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.05))
     stream.push_text("First sentence of the reply, long enough. ")
     stream.push_text("Second sentence of the reply, long enough. ")  # releases the first
     async with asyncio.timeout(5):
         while not ws.sent:
             await asyncio.sleep(0.01)
-    await asyncio.sleep(0.8)  # idle: longer than the timeout, nothing pending
+    await asyncio.sleep(0.1)  # idle: longer than the timeout, nothing pending
     stream.push_text("Third sentence of the reply, long enough.")  # releases the second: unanswered
     t0 = time.perf_counter()
     with pytest.raises(APITimeoutError):
         async for _ in stream:
             pass
-    assert time.perf_counter() - t0 < 3.0
+    assert time.perf_counter() - t0 < 1.0
     assert len(ws.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "status, retryable",
+    [
+        (408, True),
+        (429, True),
+        (500, True),
+        (502, True),
+        (503, True),
+        (400, False),
+        (401, False),
+        (402, False),
+    ],
+)
+def test_which_status_codes_are_retried(status: int, retryable: bool):
+    from livekit.plugins.vartaloop.tts import _status_error
+
+    assert _status_error(status, "error", request_id=None).retryable is retryable

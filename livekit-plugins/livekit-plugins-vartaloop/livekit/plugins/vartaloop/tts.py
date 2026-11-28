@@ -650,8 +650,9 @@ class _UtteranceError(Exception):
 def _status_error(
     status: int, message: str, *, request_id: str | None, retry_after: Any = None
 ) -> APIStatusError:
-    """An API error with the server's status. 503 (every worker busy, retry after ``Retry-After``)
-    and 5xx are retryable; 4xx (bad text, voice, key, credits) are not."""
+    """An API error with the server's status. ``APIStatusError`` decides what is retryable:
+    5xx (503 is every worker busy, retry after ``Retry-After``), 408 and 429 are; the other 4xx
+    (bad text, voice, key, credits) are not."""
     try:
         body: object = json.loads(message)
     except (ValueError, TypeError):
@@ -665,5 +666,4 @@ def _status_error(
         status_code=status,
         request_id=request_id,
         body=body,
-        retryable=status >= 500,
     )
