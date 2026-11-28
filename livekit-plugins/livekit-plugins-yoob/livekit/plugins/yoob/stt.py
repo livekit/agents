@@ -434,7 +434,13 @@ class SpeechStream(stt.SpeechStream):
             try:
                 await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
                 if not sender.done():
-                    receiver.result()
+                    try:
+                        receiver.result()
+                    except APIStatusError as e:
+                        # input ended while frames were still going out: those cannot be replayed
+                        if e.retryable and self._input_ch.closed:
+                            raise _terminal(e) from e
+                        raise
                 else:
                     sender.result()
                     # Input has ended: the last finals and "done" must follow within the timeout. A live
@@ -452,6 +458,12 @@ class SpeechStream(stt.SpeechStream):
                                 "Yoob transcription connection lost before the last results",
                                 retryable=False,
                             ) from e
+                        raise
+                    except APIStatusError as e:
+                        # e.g. "busy" in answer to "stop": the audio is spent, so a retry would
+                        # reconnect with nothing to send and end quietly without the last results
+                        if e.retryable:
+                            raise _terminal(e) from e
                         raise
             finally:
                 await utils.aio.gracefully_cancel(sender, receiver)
@@ -472,6 +484,16 @@ class SpeechStream(stt.SpeechStream):
             end_time=float(ev.get("end") or 0.0) + self.start_time_offset,
             confidence=1.0,
         )
+
+
+def _terminal(e: APIStatusError) -> APIStatusError:
+    return APIStatusError(
+        e.message,
+        status_code=e.status_code,
+        request_id=e.request_id,
+        body=e.body,
+        retryable=False,
+    )
 
 
 def _socket_error(msg: dict[str, Any]) -> APIStatusError:

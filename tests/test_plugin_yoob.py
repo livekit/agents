@@ -21,6 +21,7 @@ from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
+    APIStatusError,
     APITimeoutError,
     stt,
 )
@@ -212,6 +213,53 @@ async def test_a_stream_that_stalls_after_stop_times_out_for_good():
     with pytest.raises(APITimeoutError) as exc:
         await asyncio.wait_for(_stt_stream(ws_stt, frames=[_frame()], timeout=0.5), 10)
     assert exc.value.retryable is False
+
+
+async def test_busy_in_answer_to_stop_is_not_retried():
+    # The audio is spent once input ends: a retry would reconnect with nothing to send and
+    # end quietly on "done", losing the last results. The caller gets the 429 instead.
+    from livekit.plugins.yoob import STT
+
+    connections = 0
+
+    async def ws_stt(request: web.Request) -> web.WebSocketResponse:
+        nonlocal connections
+        connections += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str(json.dumps(_READY))
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data).get("type") == "stop":
+                if connections == 1:
+                    await ws.send_str(json.dumps({"type": "error", "code": "busy"}))
+                else:
+                    await ws.send_str(json.dumps({"type": "done"}))
+        return ws
+
+    runner, base = await _serve({"/v1/audio/transcriptions/stream": ws_stt})
+    try:
+        async with aiohttp.ClientSession() as session:
+            s = STT(api_key="k", base_url=base, http_session=session)
+            stream = s.stream(
+                conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5.0)
+            )
+            stream.push_frame(_frame())
+            stream.end_input()
+            try:
+                with pytest.raises(APIStatusError) as exc:
+                    await asyncio.wait_for(_drain(stream), 10)
+            finally:
+                await stream.aclose()
+    finally:
+        await runner.cleanup()
+    assert exc.value.status_code == 429
+    assert exc.value.retryable is False
+    assert connections == 1
+
+
+async def _drain(stream: stt.SpeechStream) -> None:
+    async for _ in stream:
+        pass
 
 
 def _live_stt_stream(*, answer_pings: bool) -> tuple[AsyncMock, stt.SpeechStream]:
