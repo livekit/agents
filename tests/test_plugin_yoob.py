@@ -125,6 +125,48 @@ async def test_a_final_after_vad_silence_closes_the_turn_it_belongs_to():
     assert started - 1 < end.speech_end_time < time.time() + 1
 
 
+async def test_the_turn_ends_where_the_last_word_ends():
+    # The final's own end includes the silence the server waits for before it closes the
+    # utterance; the words say where speech stopped.
+    async def ws_stt(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str(json.dumps(_READY))
+        sent = False
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY and not sent:
+                sent = True
+                await ws.send_str(json.dumps({"type": "vad", "speech": True}))
+                await ws.send_str(json.dumps({"type": "vad", "speech": False}))
+                await ws.send_str(
+                    json.dumps(
+                        {
+                            "type": "final",
+                            "text": "Hello there.",
+                            "start": 0.0,
+                            "end": 3.0,
+                            "words": [["Hello", 0.0, 0.2], ["there.", 0.2, 0.4]],
+                        }
+                    )
+                )
+            elif msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["type"] == "stop":
+                await ws.send_str(json.dumps({"type": "done"}))
+                await ws.close()
+        return ws
+
+    started = time.time()
+    events = await _stt_stream(ws_stt, frames=[_frame() for _ in range(5)])
+    final = next(e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT)
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    words = final.alternatives[0].words
+    assert words is not None
+    assert [str(w) for w in words] == ["Hello", "there."]
+    assert [(w.start_time, w.end_time) for w in words] == [(0.0, 0.2), (0.2, 0.4)]
+    assert end.speech_end_time is not None
+    # 0.4 s after the input started, not the final's 3.0 s
+    assert started - 1 < end.speech_end_time < started + 2.0
+
+
 async def test_new_speech_before_a_final_ends_the_old_turn_first():
     async def ws_stt(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()

@@ -24,7 +24,7 @@ from livekit.agents import (
     stt,
     utils,
 )
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr, TimedString
 from livekit.agents.utils import AudioBuffer, is_given
 
 from .log import logger
@@ -414,7 +414,11 @@ class SpeechStream(stt.SpeechStream):
                         if data.get("text"):
                             ensure_started()
                             final = self._speech_data(data)
-                            if final.end_time > 0:
+                            # the last word ends where speech ends; the final's own end includes
+                            # the silence the server waits for before it closes the utterance
+                            if final.words and is_given(final.words[-1].end_time):
+                                last_end = final.words[-1].end_time
+                            elif final.end_time > 0:
                                 last_end = final.end_time
                             self._event_ch.send_nowait(
                                 stt.SpeechEvent(
@@ -483,7 +487,31 @@ class SpeechStream(stt.SpeechStream):
             start_time=float(ev.get("start") or 0.0) + self.start_time_offset,
             end_time=float(ev.get("end") or 0.0) + self.start_time_offset,
             confidence=1.0,
+            words=_words(ev.get("words"), self.start_time_offset),
         )
+
+
+def _words(raw: Any, offset: float) -> list[TimedString] | None:
+    """Word timings from a final: `[word, start, end]` triples, in seconds from the stream start."""
+    words: list[TimedString] = []
+    for w in raw or []:
+        if isinstance(w, (list, tuple)) and len(w) >= 3:
+            text, start, end = w[0], w[1], w[2]
+        elif isinstance(w, dict):
+            text, start, end = w.get("word", ""), w.get("start"), w.get("end")
+        else:
+            continue
+        if start is None or end is None:
+            continue
+        words.append(
+            TimedString(
+                text=str(text),
+                start_time=float(start) + offset,
+                end_time=float(end) + offset,
+                start_time_offset=offset,
+            )
+        )
+    return words or None
 
 
 def _terminal(e: APIStatusError) -> APIStatusError:
