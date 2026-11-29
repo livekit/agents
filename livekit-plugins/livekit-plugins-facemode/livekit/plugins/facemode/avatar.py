@@ -38,6 +38,8 @@ _INGESTION_INITIAL_RETRY_SECONDS = 0.25
 _INGESTION_MAX_RETRY_SECONDS = 2.0
 _WS_OPEN_TIMEOUT_SECONDS = 240.0
 _PROTOCOL_RESPONSE_TIMEOUT_SECONDS = 15.0
+_APPLICATION_KEEPALIVE_SECONDS = 15.0
+_APPLICATION_PONG_TIMEOUT_SECONDS = 2 * _APPLICATION_KEEPALIVE_SECONDS
 _RECONNECT_MAX_ATTEMPTS = 2
 _RECONNECT_BACKOFF_SECONDS = 0.5
 _PREFERRED_SAMPLE_RATES = frozenset(
@@ -211,6 +213,7 @@ class AvatarSession(BaseAvatarSession):
         self._session_log_marker: str | None = None
         self._audio_output: _FaceModeAudioOutput | None = None
         self._pending_playback: dict[int, dict[str, Any]] = {}
+        self._last_pong_at: float | None = None
         self._sequence = 0
         self._started_once = False
         self._stopped = False
@@ -479,6 +482,7 @@ class AvatarSession(BaseAvatarSession):
         self._protocol_started.clear()
         self._protocol_response.clear()
         self._avatar_ready.clear()
+        self._last_pong_at = None
         self._fail_pending_playback()
         task = asyncio.create_task(self._reconnect(), name="facemode-ws-reconnect")
         self._reconnect_task = task
@@ -692,15 +696,37 @@ class AvatarSession(BaseAvatarSession):
                 json.dumps({"type": "ping", "ts": int(time.time() * 1000)}, separators=(",", ":"))
             )
 
+    def _pong_timed_out(self) -> bool:
+        last_pong_at = self._last_pong_at
+        return (
+            last_pong_at is not None
+            and time.monotonic() - last_pong_at > _APPLICATION_PONG_TIMEOUT_SECONDS
+        )
+
+    @staticmethod
+    def _abort_websocket_transport(websocket) -> None:
+        transport = getattr(websocket, "transport", None)
+        abort = getattr(transport, "abort", None)
+        if callable(abort):
+            abort()
+
     async def _keepalive_loop(self) -> None:
         try:
             await self._protocol_response.wait()
             if not self._protocol_started.is_set() or self._protocol_error is not None:
                 return
             while not self._stopped:
-                await asyncio.sleep(15.0)
-                if self._websocket is None or self._stopped:
+                await asyncio.sleep(_APPLICATION_KEEPALIVE_SECONDS)
+                websocket = self._websocket
+                if websocket is None or self._stopped:
                     return
+                if self._pong_timed_out():
+                    logger.warning(
+                        "FaceMode keepalive timed out after %.1f seconds without pong; aborting WebSocket",
+                        _APPLICATION_PONG_TIMEOUT_SECONDS,
+                    )
+                    self._abort_websocket_transport(websocket)
+                    continue
                 try:
                     await self._send_ping()
                 except Exception as error:
@@ -796,6 +822,7 @@ class AvatarSession(BaseAvatarSession):
                 message.get("cycles"),
             )
         elif message_type == "pong":
+            self._last_pong_at = time.monotonic()
             logger.debug("FaceMode keepalive acknowledged")
         elif message_type == "session_ending":
             protocol_error = FaceModeProtocolError(
@@ -835,6 +862,7 @@ class AvatarSession(BaseAvatarSession):
                 )
             )
             return
+        self._last_pong_at = time.monotonic()
         self._protocol_started.set()
         self._protocol_response.set()
         logger.info("FaceMode protocol started session=%s", self._session_log_marker)
