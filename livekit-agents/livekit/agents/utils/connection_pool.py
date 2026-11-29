@@ -138,8 +138,9 @@ class ConnectionPool(Generic[T]):
                     self.last_acquire_time = 0.0
                     self.last_connection_reused = True
                     return conn
-                # connection expired; mark it for resetting.
+                # Release the expired socket before reusing or opening another one.
                 self.remove(conn)
+                await self._drain_to_close()
 
             t0 = time.perf_counter()
             conn = await self._connect(timeout)
