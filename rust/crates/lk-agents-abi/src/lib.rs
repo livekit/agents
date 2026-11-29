@@ -8,7 +8,7 @@ pub use ::a2a as a2a_protocol;
 /// The `livekit.agent` records (chat items, threads) the declared records are built from.
 pub use livekit_protocol;
 pub use lk_agents_host_derive::Vocabulary;
-// Not re-exported: only ABI declares exports (AGENTS.md "Bindings and the host").
+// Not re-exported: only ABI declares exports.
 pub(crate) use lk_agents_host_derive::host;
 
 /// So `lk_agents_abi::X` in an expansion resolves in ABI as in every other crate.

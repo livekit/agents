@@ -20,7 +20,7 @@ env:
   CARGO_RUNNER: cargo
 
 jobs:
-  # fmt, Clippy, rust/check and generated-code drift (AGENTS.md "Rust architecture rules").
+  # fmt, Clippy, rust/check and generated-code drift (CODE_STYLE.md).
   rules:
     runs-on: nscloud-ubuntu-24.04-amd64-16x32-with-cache
     steps:

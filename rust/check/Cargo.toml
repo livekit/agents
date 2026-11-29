@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The architecture rules Clippy and codegen do not cover (AGENTS.md)."
+description = "The architecture rules Clippy and codegen do not cover (CODE_STYLE.md)."
 
 [dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }

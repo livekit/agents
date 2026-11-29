@@ -5,7 +5,7 @@
 # primitive that implements ownership or time (lk_agents_net::{task, clock}) or a boundary adapter
 # allows its one site with a reason.
 
-# Tests may unwrap, print and debug (AGENTS.md "Idiomatic Rust").
+# Tests may unwrap, print and debug; library code follows CODE_STYLE.md.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true

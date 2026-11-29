@@ -158,16 +158,17 @@ benchmarked on this workspace.
 
 ## Enforcement
 
-The rules and how each is enforced live in one list: the "Rust architecture rules" section of
-[`AGENTS.md`](../../AGENTS.md). `make -C rust check` runs every automatic one: `cargo fmt`, Clippy
+[`CODE_STYLE.md`](../../CODE_STYLE.md) owns the code and architecture rules;
+[`AGENTS.md`](../../AGENTS.md) owns the agent workflow and commands.
+`make -C rust check` runs the automatic Rust rules: `cargo fmt`, Clippy
 with `[workspace.lints]` and the two policies in `rust/check/` (`purity/clippy.toml` for ABI, core,
 voice and media, where media's thread pool `pool.rs` and `media_queue` are the only exempt
 modules; `io/clippy.toml` for the crates beside the host), the `rust/check` crate (crate
 graph and banned dependencies in `graph.rs`; binding placement, executor modules, `Unacknowledged::sent` callers, `select!`
 order, generated markers and file length in `sources.rs`) and the generated drift checks
 (`lk-agents-codegen --check`, `thread_api.py --check`). No rule has a baseline: a violation is
-fixed, or one site carries `#[allow(lint, reason = "...")]`. Each rule's tag in AGENTS.md says
-which of these enforces it, or that review does.
+fixed, or one site carries `#[allow(lint, reason = "...")]`. Automated checks enforce the
+boundaries they name; ownership, useful abstractions and behavioral evidence also need review.
 
 CI has one workflow per area, each job one category:
 
@@ -278,13 +279,12 @@ CI has one workflow per area, each job one category:
   instructions such as `StepOp` or learn a renamed replacement. Resolve runtime requests at
   their required transition boundary while keeping that bookkeeping private.
 - Keep domain modules recognizable (`generation`, `room_io`, `transcription`, `stt`, `tts`,
-  `llm`). Put synchronous effect-producing owners in the domain's `machine` module and their
-  effect declarations in its category `effects.rs`. For example, `generation::machine::AudioPlayback`
-  produces `generation::effects::AudioPlaybackEffect`. Keep meaningful owner filenames/types,
-  without `_machine.rs` or `StateMachine` suffixes. Link each effect declaration to its producer
-  and executor, and map owners in `machine/mod.rs`. Plain data/helpers remain outside; private
-  child state stays private. No common base trait or registry is required. Document each
-  machine's states, inputs/time, effects, and terminal behavior.
+  `llm`). Put consumer-facing machine inputs, outputs and supporting types in the domain's
+  `public.rs`, beside its `machine` module. Preserve domain names such as `AudioPlaybackEffect`.
+  Use `machine/mod.rs` as the implementation entry point. Keep state, transitions and private
+  coordination inside `machine/`, with submachines and helpers in files grouped by responsibility.
+  Use meaningful owner filenames/types, without `_machine.rs` or `StateMachine` suffixes. Document
+  states, inputs/time, effects and terminal behavior; identify interface producers and consumers.
 - Downstream code must not manually pump accepted work. Starting an operation, submitting
   input, and awaiting/reading results is sufficient; its coordinator/executor processes
   transitions, effects, I/O outcomes, and deadlines automatically until blocked or terminal.
@@ -292,13 +292,12 @@ CI has one workflow per area, each job one category:
   async owner an executor (for example `SttStreamExecutor`), rather than exposing a `Pump`
   concept or a per-handler obligation to call `pump`/`advance`/`schedule`. Preserve legitimate
   waiting/backpressure and the agreed atomic transition boundaries; do not spin or run forever.
-- Keep effect declarations in dedicated category `effects.rs` files inside their owning crate.
-  Group by lifecycle/domain (generation, room I/O, transcript synchronization, provider TTS),
-  not one file per enum or a global workspace catalog. Keep state machines and dispatch code
-  beside their owners, outside declaration files. A crate-level effect index can re-export
-  scoped public types and show an ownership map in one place; it adds no wrapper enum and
-  exports no private submachine protocol. Distinguish actual nesting from projection and
-  independent execution in that map.
+- Group machine interfaces by lifecycle/domain, without one file per enum or a global
+  workspace catalogue. Each domain's `public.rs` contains its consumer-facing inputs, outputs
+  and supporting types. Unrelated notifications and private protocols stay with their owners.
+  Shared records come from ABI without duplicate schemas. A crate-level effect index
+  may map scoped public types to producers and executors; it adds no wrapper enum and exports
+  no private submachine protocol.
 - Keep one policy owner for the same domain decision. Coordinators consume canonical outcomes
   and supply their own constraints; they do not independently select terminal outcomes or
   rebuild authoritative records from the same raw inputs. Share ordinary conversion helpers

@@ -1,7 +1,8 @@
 # Contributor guide
 
 These pages explain how the framework is implemented. The [public API docs](../README.md)
-describe application behavior; [`AGENTS.md`](../../AGENTS.md) owns the repository rules.
+describe application behavior; [code style](../../CODE_STYLE.md) owns code and architecture
+rules, and [`AGENTS.md`](../../AGENTS.md) describes the agent workflow.
 
 Start with the [execution paths](architecture.md#execution-paths) to follow a Python call into its Rust owner.
 Use [development](development.md) for installation, builds, checks and review conventions.

@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lk_agents_fuzz::{
-    boundary,
     drive::{Outcome, PHASES, Policy},
     record::Kind,
     rules::RULES,
@@ -443,10 +442,6 @@ fn campaign(window: &Window) {
             println!("{input}\t{}", row.join("\t"));
         }
     }
-    let delivered: BTreeSet<&str> = declared.keys().copied().collect();
-    let opened: BTreeSet<String> =
-        observed.values().flatten().map(|kind| format!("{kind:?}")).collect();
-    boundary::VOICE.report(&delivered, &opened.into_iter().collect::<Vec<_>>());
     assert!(first_found.is_empty(), "findings: {:?}", first_found.keys().collect::<Vec<_>>());
 }
 

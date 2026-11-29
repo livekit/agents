@@ -91,6 +91,17 @@ Do not infer that a server follow-up should also start a client-generated respon
 
 ## Ownership boundaries
 
+Use sans-I/O for components whose complex state transitions benefit from isolated tests or
+whose decisions need deterministic event/time exploration in DST. Simple computations stay
+ordinary functions; straightforward I/O stays async. The existing ABI, core, voice and media
+crates retain their enforced purity boundaries.
+
+DST exercises synchronous machines and selected real async executors, including voice, room
+and avatar runtime code, through injected scheduling, time and fake ports. Worker supervision,
+IPC and job processes are outside DST and represented by fakes. Inclusion alone does not
+require a component to become a machine. The async I/O crates below retain their own resource
+lifecycles and execution responsibilities.
+
 | Layer | Owns | Boundary |
 | --- | --- | --- |
 | Span recording | The spans sans-I/O machines own through their `Trace`, and the process `Tracer` with the `ScopedSpan`s of async work (`lk-agents-telemetry`) | No executor or transport: the sans-I/O crates depend on it; their Clippy policy bans its async half |
@@ -114,47 +125,38 @@ map recognition, speech, playback and transcript decisions to their owners.
 Follow the pipeline or realtime execution path above to reach those owners;
 [effect execution](#effect-execution) explains how their results return.
 
-### Effect and machine source layout
+### State-machine source layout
 
-Every decision subject in `lk-agents-core` and `lk-agents-voice` has the same three parts, so
-a reader can tell from the path what is state and what is output:
+A decision subject separates its consumer contract from its state and transitions:
 
 ```text
 <subject>/
-├── mod.rs       the subject: its records, configuration and re-exports
-├── machine.rs   the state machine: inputs in, effects out (machine/ once it has several owners)
-└── effects.rs   the machine's output: what it asks the runtime to do
+├── mod.rs          public exports
+├── public.rs       inputs, outputs and supporting public types
+└── machine/
+    └── mod.rs      state and synchronous transitions
 ```
 
-- **`machine`** holds the synchronous owners: their private state, their input enum
-  (`AudioPlaybackEvent`, `AgentRunEvent`) and `handle(event, now) -> effects` with their domain
-  methods. Nothing in it performs I/O; it is what the DST drives.
-- **`effects.rs`** holds only the effect enums the subject's machines return, and their payload
-  types (`AudioPlaybackEffect`, `ToolCallEffect`). It is the subject's contract with its
-  executor in `lk-agents-runtime`: reading it tells you everything the machine can make
-  happen. Effects never carry behavior beyond data.
-- **`mod.rs`** is the subject's entry: `pub mod machine; pub mod effects;`, the re-exports
-  callers use, and the records both sides share. These are configuration, setup, limits and
-  observations that are neither state nor output (`StreamBudget`).
+- **`public.rs`** declares the consumer-facing input events, configuration, outcomes, effects
+  and payload types. It describes what callers submit and receive, including correlations and
+  completion semantics. Shared records come from ABI. Effects contain data and resource IDs,
+  never behavior.
+- **`machine/`** owns state, synchronous transitions and private coordination. Its entry point
+  is `machine/mod.rs`. Submachines and helpers occupy files grouped by responsibility within
+  this directory. Transitions consume interface inputs and return outcomes and effects.
+- **`mod.rs`** exposes the subject's interface and machine entry points. Consumers name the
+  interface types through the subject's exports, without implementation paths.
 
-`machine` is a single file until it has several owners or outgrows the file limit, then a
-directory with one file per owner (`generation/machine/audio_playback.rs`,
-`room_io/machine/attachment.rs`); an owner large enough to need several files gets its own
-directory there (`agent_session/machine/activity/`, the active agent's state inside
-`VoiceDriver`, whose effects are `agent_session/effects.rs`). Inputs shared by several machines and also forwarded by the
-runtime (`generation::events::SpeechSegmentEvent`) get their own file beside `effects.rs`.
-Helpers that return values instead of effects (`transcription::filters`) sit beside the three
-parts.
-Each crate's `effects.rs` indexes every subject's effect enums with its producer and executor;
-a new effect enum is added there. Data-plane code in `lk-agents-media` and the async I/O
-crates do not use this layout.
+`public.rs` contains the complete consumer-facing contract. Unrelated application notifications
+and execution envelopes belong to their respective domains; private submachine protocols stay
+inside their implementation owner. Interface types have domain names such as `AudioPlaybackEvent`
+and `AudioPlaybackEffect`. Their declarations identify the producer, consumer and state owner.
 
-For example, `generation::machine::AudioPlayback` produces
-`generation::effects::AudioPlaybackEffect`. `VoiceDriver` is in `agent_session::machine`;
-`VoiceRuntime` executes it. `AudioInputRouter` routes source frames independently of
-generated-audio playback.
+Each lifecycle/domain has a cohesive interface, without per-enum files, wrapper enums or a global
+workspace catalogue. Crate-level effect indexes map producers and executors without exposing
+private protocols. Plain helpers stay beside their users. This layout applies to decision
+subjects; media transformations and async I/O code follow their own responsibilities.
 
-Small helpers stay beside their component instead of introducing another module to learn.
 The current core/voice source locations are:
 
 | Component | Source location |
@@ -429,9 +431,11 @@ The runtime's executors (voice session, room I/O, avatar transport and their
 drains and legs) use no Tokio runtime: no `tokio::spawn`, `tokio::time`,
 `tokio::net`, `Handle` or `Runtime`. They spawn and sleep only through the
 injected `Spawner` and `Clock`, so the [DST](testing.md#deterministic-simulation-testing)
-runs the same code on its deterministic scheduler. Tokio's executor-agnostic
-sync primitives (`watch`, `mpsc`, `oneshot`, `Notify`) are allowed, and every
-`select!` is `biased;`: an unbiased select picks a branch at random. A socket
+runs the same code on its deterministic scheduler. Executor-agnostic channels
+such as `mpsc` and `oneshot` carry messages; waits and shared state use
+`lk_agents_net::signal`, whose producer lifetime makes termination explicit.
+Raw `watch` and `Notify` stay inside that primitive. Every `select!` is
+`biased;`: an unbiased select picks a branch at random. A socket
 belongs to a boundary adapter, like the SDK room or the console's TCP port,
 which the DST replaces with a port fake; everything above the port follows the
 executor rules.

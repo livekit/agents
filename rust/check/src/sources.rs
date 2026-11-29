@@ -1,4 +1,4 @@
-//! Source rules over the git-tracked Rust files (AGENTS.md "Rust architecture rules"):
+//! Source rules over the git-tracked Rust files (CODE_STYLE.md):
 //!
 //! 1. Handwritten files stay within [`MAX_LINES`] lines ("Layout and tests").
 //! 2. In `lk-agents-py`, `#[pyclass]`, `#[pymethods]`, `#[pyfunction]` and `#[pymodule]` appear
@@ -616,6 +616,7 @@ fn unowned(source: &Source, tokens: TokenStream, errors: &mut Vec<String>) {
 }
 
 /// Only biased selects in the modules the DST schedules. Rule 4.
+/// This checks branch selection order, not whether losing futures are safe to drop.
 fn biased(source: &Source, tokens: TokenStream, errors: &mut Vec<String>) {
     levels(tokens, &mut |level| {
         for (at, token) in level.iter().enumerate() {
@@ -649,6 +650,7 @@ fn tokio_runtime(level: &[TokenTree], at: usize) -> Option<String> {
 }
 
 /// Data branches before the branches that end the loop, so queued data is read first.
+/// Matching uses the final method name; partial-progress and cleanup safety need behavioral tests.
 fn select_order(source: &Source, tokens: TokenStream, errors: &mut Vec<String>) {
     levels(tokens, &mut |level| {
         for (at, token) in level.iter().enumerate() {

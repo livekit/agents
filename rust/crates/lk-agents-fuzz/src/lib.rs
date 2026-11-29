@@ -9,7 +9,6 @@
 )]
 
 pub mod authored;
-pub mod boundary;
 mod calibration;
 pub mod check;
 pub mod drive;

@@ -1,4 +1,4 @@
-//! Crate graph rules (AGENTS.md "Crate graph" and "Sans-I/O cores"), resolved with
+//! Crate graph and sans-I/O rules (CODE_STYLE.md), resolved with
 //! `cargo metadata` for every platform a wheel ships for:
 //!
 //! 1. Each crate depends only on the workspace crates listed for it in [`GRAPH`].

@@ -167,6 +167,11 @@ by the public API, a plugin base or host glue. Glue-only names use `_core_*`.
 Avoid duplicate wire records, per-language schemas and bindings that only
 rename another binding.
 
+`read_once` caches a host property after construction. It is limited to properties that cannot
+change, with a reason in the generator's allowlist. Mutable options are read through calls or
+have their authoritative value owned by the Rust engine. Updates that would change capabilities
+fixed at construction are refused.
+
 A proxy addresses the host object's own surface; no handwritten view renames it. A method
 declares what it reaches: `name = "a.b"` calls the method along that attribute path,
 `getter = "a.b"` (with `call` or `read_once` in place, with `await` on the host's loop) reads the

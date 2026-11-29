@@ -172,6 +172,15 @@ version/fence rules when resolving uncertain outcomes and reports an outcome it
 cannot resolve as `Uncertain`. Both backends enforce
 the same schema compatibility, serialization limits and storage error contract.
 
+### Write retry contract
+
+- Writes use `Resend` with the same idempotency key across retries.
+- Only a connection that actually sent a write constructs `Unacknowledged::sent`; other
+  layers preserve the uncertainty they receive.
+- Lease-free writes check the run's `run_ended` state so repeated application adds no effects.
+- Resending an already-applied write returns success.
+- `Uncertain` reaches the caller only after retries are exhausted and the outcome is still unknown.
+
 ## Reading thread items and tasks
 
 Opening a thread returns a handle with typed content reads. These are shared

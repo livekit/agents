@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 
 use fastrand::Rng;
 
-// Queued items keep their source's order: a reordering no single sender could produce is never
-// delivered. BasicPos is basic partial-order sampling (Yuan, Yang and Gu, CAV 2018, Algorithm 2)
-// as gosim implements it: every item and process draws a priority, the highest enabled runs, and
-// a process that ran redraws.
+// Schedules queued deliveries and ready process turns, preserving FIFO within each source.
+// Arrival follows queue order; BasicPos selects by seeded random priority.
+// BasicPos uses Algorithm 2 of Yuan, Yang and Gu (CAV 2018), with age-based priority refresh.
 
 /// How the next step is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +12,7 @@ pub enum Sampling {
     /// The production order: the oldest queued item (a polled-first source ahead), then the
     /// first ready process.
     Arrival,
+    /// Highest-priority enabled step, retaining waiting priorities until the starvation refresh.
     BasicPos,
 }
 
@@ -33,29 +33,51 @@ pub enum Step<T> {
     Process(u64),
 }
 
-/// gosim's starvation bound: a step that held one priority for this many dispatches draws a new
-/// one, so a source that keeps winning cannot hold another back forever.
+/// Priority age in scheduler calls before an eligible step draws again. Refresh reduces
+/// starvation without bounding the wait; it extends BasicPOS's fixed-priority algorithm.
 const STARVE: u64 = 10_000;
 
 #[derive(Clone, Copy)]
 struct Priority {
+    /// Seeded random rank; larger values run first.
     value: u64,
+    /// Scheduler call count when this rank was drawn, used for age-based refresh.
     drawn_at: u64,
 }
 
 struct Queued<S, T> {
+    /// FIFO group: only its oldest pending item is eligible.
     source: S,
+    /// Global insertion sequence, independent of the item's random priority.
     arrival: u64,
     priority: Priority,
     item: T,
 }
 
+enum Pick {
+    Item(usize),
+    Process(u64),
+}
+
+/// Chooses one queued delivery or ready process turn; the caller executes the returned step.
+///
+/// `S` identifies a FIFO source; `T` is the opaque payload delivered from that source.
+/// The voice harness uses `Sched<Source, Item>`: sources identify host origins, provider streams
+/// or the microphone, and items contain runtime events or audio-frame batches.
+/// A process ID represents a task or the task pool, not an OS process. Its readiness is supplied
+/// to `next`; the scheduler retains only its priority, never the task or its execution state.
 pub struct Sched<S, T> {
+    /// Arrival-order baseline or random-priority selection.
     sampling: Sampling,
+    /// The run's seeded priority stream, making choices reproducible.
     rng: Rng,
+    /// Undelivered payloads in global insertion order; each source retains FIFO.
     pending: Vec<Queued<S, T>>,
+    /// Next global insertion sequence assigned by `push`.
     arrivals: u64,
-    dispatches: u64,
+    /// Calls to `next`, including idle calls; measures priority age.
+    num_dispatches: u64,
+    /// Priority of each known process's next turn, retained while it is not ready.
     processes: BTreeMap<u64, Priority>,
 }
 
@@ -68,7 +90,7 @@ impl<S: Source, T> Sched<S, T> {
             rng,
             pending: Vec::new(),
             arrivals: 0,
-            dispatches: 0,
+            num_dispatches: 0,
             processes: BTreeMap::new(),
         };
         for &id in processes {
@@ -95,12 +117,9 @@ impl<S: Source, T> Sched<S, T> {
     /// The next step among the pending items' heads and the `ready` processes (in the caller's
     /// order, which arrival order follows), or nothing when neither has one.
     pub fn next(&mut self, ready: &[u64]) -> Option<Step<T>> {
-        self.dispatches += 1;
+        self.num_dispatches += 1;
         let heads: Vec<usize> = (0..self.pending.len())
-            .filter(|&i| {
-                let q = &self.pending[i];
-                !self.pending.iter().any(|o| o.source == q.source && o.arrival < q.arrival)
-            })
+            .filter(|&i| !self.pending[..i].iter().any(|q| q.source == self.pending[i].source))
             .collect();
         for &id in ready {
             if !self.processes.contains_key(&id) {
@@ -108,13 +127,20 @@ impl<S: Source, T> Sched<S, T> {
                 self.processes.insert(id, priority);
             }
         }
+        // Only a source's oldest item is enabled; later items cannot overtake it under either
+        // policy. Processes compete only when the caller reports them ready.
         let pick = match self.sampling {
+            // Select the oldest queued item, prioritizing sources marked polled_first.
+            // Once the queue is empty, select the first ready process in the caller's order.
             Sampling::Arrival => heads
                 .iter()
                 .copied()
                 .min_by_key(|&i| (!self.pending[i].source.polled_first(), self.pending[i].arrival))
-                .map(Ok)
-                .or(ready.first().map(|&id| Err(id))),
+                .map(Pick::Item)
+                .or_else(|| ready.first().copied().map(Pick::Process)),
+            // Select the highest random priority among source heads and ready process turns.
+            // Waiting steps keep their priorities until STARVE calls after the last draw.
+            // Refresh depends on priority age, not shared-object conflicts as in full POS.
             Sampling::BasicPos => {
                 for &i in &heads {
                     if self.starved(self.pending[i].priority) {
@@ -128,23 +154,23 @@ impl<S: Source, T> Sched<S, T> {
                     }
                 }
                 let item = heads.iter().copied().max_by_key(|&i| self.pending[i].priority.value);
-                let mut best = item.map(|i| (self.pending[i].priority.value, Ok(i)));
+                let mut best = item.map(|i| (self.pending[i].priority.value, Pick::Item(i)));
                 for &id in ready {
                     let value = self.processes[&id].value;
-                    if best.is_none_or(|(b, _)| value > b) {
-                        best = Some((value, Err(id)));
+                    if best.as_ref().is_none_or(|(priority, _)| value > *priority) {
+                        best = Some((value, Pick::Process(id)));
                     }
                 }
                 best.map(|(_, pick)| pick)
             }
         };
         Some(match pick? {
-            Ok(i) => {
+            Pick::Item(i) => {
                 let queued = self.pending.remove(i);
                 Step::Item { arrival: queued.arrival, item: queued.item }
             }
-            Err(id) => {
-                // Its next step is a new event: a new priority, as a goroutine's in gosim.
+            Pick::Process(id) => {
+                // Each process turn has its own priority; draw for the next turn.
                 let priority = self.draw();
                 self.processes.insert(id, priority);
                 Step::Process(id)
@@ -154,13 +180,12 @@ impl<S: Source, T> Sched<S, T> {
 
     /// Everything still pending, in arrival order.
     pub fn drain(&mut self) -> Vec<T> {
-        self.pending.sort_by_key(|q| q.arrival);
         self.pending.drain(..).map(|q| q.item).collect()
     }
 
-    /// How many steps were chosen so far.
-    pub fn dispatches(&self) -> u64 {
-        self.dispatches
+    /// Number of dispatch attempts, including calls with no enabled step.
+    pub fn num_dispatches(&self) -> u64 {
+        self.num_dispatches
     }
 
     /// Whether nothing is queued.
@@ -169,11 +194,11 @@ impl<S: Source, T> Sched<S, T> {
     }
 
     fn draw(&mut self) -> Priority {
-        Priority { value: self.rng.u64(..), drawn_at: self.dispatches }
+        Priority { value: self.rng.u64(..), drawn_at: self.num_dispatches }
     }
 
     fn starved(&self, priority: Priority) -> bool {
-        self.dispatches - priority.drawn_at >= STARVE
+        self.num_dispatches - priority.drawn_at >= STARVE
     }
 }
 
@@ -332,11 +357,10 @@ mod tests {
         assert_eq!(firsts(Sampling::Arrival), BTreeSet::from([1]));
     }
 
-    /// A process whose priority lost to another's every redraw draws a new one after
-    /// [`STARVE`] dispatches, so an always-ready process is never held back for good: on every
-    /// seed it steps within twice the bound.
+    /// Across these sampled seeds, age-based redraws let both always-ready processes run
+    /// repeatedly. The observed gap is a regression check, not a universal fairness bound.
     #[test]
-    fn a_ready_process_steps_within_the_starvation_bound() {
+    fn age_refresh_keeps_ready_processes_progressing_across_sampled_seeds() {
         for seed in 0..64 {
             let mut sched = program(seed, Sampling::BasicPos);
             let mut last = BTreeMap::<u64, u64>::new();

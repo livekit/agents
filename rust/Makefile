@@ -50,7 +50,7 @@ build check clippy test-checks test test-bindings dst: | require-cargo-runner
 build:
 	"$(CARGO_RUNNER)" build --locked --workspace --features lk-agents-py/ffmpeg $(BUILD_ARGS)
 
-# AGENTS.md "Rust architecture rules": every [check] and [lint] rule.
+# CODE_STYLE.md: automatic Rust rules, including architecture and codegen drift.
 check: format-check clippy
 	"$(CARGO_RUNNER)" run --locked -q -p lk-agents-check
 	"$(CARGO_RUNNER)" run --locked -q -p lk-agents-codegen -- --check

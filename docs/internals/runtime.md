@@ -397,7 +397,8 @@ It does this by making the bad state impossible to build, not by relying on a co
 The DST checks these rules on every run:
 - `every_wait_resolves`: each wait the driver started resolved.
 - `no_waiter_at_quiescence`: nothing is still parked once the system goes idle.
-- The lease, stream and transcript rules from AGENTS.md.
+- The lease, stream, transcript and exactly-once rules in
+  [code style](../../CODE_STYLE.md#control-time-and-model-real-failures).
 
 Health metrics (`telemetry/health.rs`) report what still slips through in production:
 - `lk.agents.partition.acquire_wait`: how long a partition acquire waited;
@@ -497,6 +498,24 @@ retry loops for framework-managed requests. Keep delays and eligibility in the
 shared policy rather than binding-specific branches. Fallback preserves the
 operation's total deadline and declares each backend's attempt allowance.
 Cancellation or an expired total deadline prevents further attempts.
+
+The shared implementation separates policy from execution:
+
+- `core::request::Policy` holds retry allowances, delays and timeout limits. `Request` consumes
+  attempt outcomes and supplied time, then decides whether to retry, stop or give up.
+- `inference::retry::owner` assigns the allowance to one layer. A self-retrying provider gets
+  the full policy and its wrapper runs once; otherwise the provider gets `max_retry = 0`
+  and the wrapper owns retries.
+- `Retry::At(Backoff)` carries a decided retry. `Backoff::announce` logs it and returns its
+  scheduled instant; the executor waits on its injected clock and starts the next attempt.
+  `announce` does not sleep or execute the request. An unused retry is abandoned or handed on.
+- `inference::retry::stream` executes provider attempts behind one stream. Background loops
+  without a request owner report retries through `types::retry::retrying`.
+
+Decided retries are never swallowed by wildcard matches. Each retried attempt emits one
+recoverable provider error; give-up emits one non-recoverable event per failed provider/adapter.
+Local pressure remains retryable. After provider failure, input calls return that failure;
+only the shared `InputState` reports input closed for ended or explicitly closed streams.
 
 Retry eligibility is separate from safe replay. Do not repeat externally
 visible output or an uncertain side effect without a protocol that prevents

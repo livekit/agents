@@ -160,6 +160,12 @@ checked at the real boundary.
 
 ### Scheduling boundaries
 
+Everything exercised inside DST must be deterministic under controlled inputs, time and
+scheduling, including real async executors and shared queues. Exceptions allowing synchronization
+in execution and buffering primitives do not permit uncontrolled thread timing or completions to affect a
+run. Control or fake those boundaries and verify replay for the same build, configuration,
+inputs, seed and policy. Real-time watchdogs remain external hang guards.
+
 Cores receive events and time and retain no spawner or executor. The
 simulation covers voice decisions, the shared agent execution used by voice,
 media processing and the runtime's voice/room executors with realistic fakes.
@@ -191,8 +197,9 @@ reproduce the schedule.
 
 ### Partial-order sampling
 
-The scheduler uses basic partial-order sampling from
-[Yuan, Yang and Gu, CAV 2018](https://doi.org/10.1007/978-3-319-96142-2_20):
+The scheduler adapts BasicPOS (Algorithm 2) from
+[Yuan, Yang and Gu, CAV 2018](https://doi.org/10.1007/978-3-319-96142-2_20)
+to event deliveries and process turns:
 
 1. Assign a random priority to each pending step: a core event delivery, an
    executor task woken through the injected `Spawner` or `Clock`, or a fake
@@ -201,8 +208,15 @@ The scheduler uses basic partial-order sampling from
    and due-wake precedence. A source's next step receives its own random
    priority.
 
-The harness keeps no per-step read/write footprints and does not reassign
-priorities after races.
+Waiting steps retain their priorities. A dispatched process draws a priority for its next
+turn, which is a new event. As an additional liveness heuristic, priorities at least 10,000
+scheduler calls old are redrawn when their step is eligible. That refresh differs from the
+paper's immutable BasicPOS priorities and does not guarantee a maximum wait.
+
+This is not the paper's full POS algorithm (Algorithm 3): the harness keeps no per-step
+shared-object conflict information and does not reassign priorities after races. Its steps
+are deliveries and task turns, rather than individual shared-memory accesses. The paper's
+probability bounds are not established for this adapted scheduler.
 
 The harness varies external event order, including decision/data-plane hops,
 same-instant races and bursts before settlement. Internal machine signals keep

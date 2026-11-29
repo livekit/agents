@@ -29,8 +29,6 @@ Storage is faked at the database connection only: the voice lane runs storage's 
 the production SQLite backend (registry, thread files, lifecycle lock) in a directory of the
 run's own, its worker tasks on the run's scheduler and its `unixepoch()` the run's clock. The
 voice campaign does not exercise real provider sockets or Python callbacks.
-[boundary.rs](src/boundary.rs) describes the simulation boundary and the separate conformance
-suites.
 
 ## Layout
 

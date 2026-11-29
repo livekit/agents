@@ -13,8 +13,11 @@ use livekit_protocol::{
 };
 use lk_agents_abi::{Clock, Spawner, TimerSet, Ts, WallAnchor};
 use lk_agents_abi::{OwnedTask, SpawnerExt};
+use lk_agents_net::blocking_io::BlockingIo;
 use lk_agents_net::owned::Background;
 use lk_agents_net::signal;
+use parking_lot::Mutex;
+use tokio::sync::{broadcast, mpsc};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -200,7 +203,7 @@ pub struct Worker {
     runtime_cfg: RuntimeConfig,
     cfg: WorkerConfig,
     host: Arc<dyn WorkerHost>,
-    pub(super) blocking_io: lk_agents_net::blocking_io::BlockingIo,
+    pub(super) blocking_io: BlockingIo,
     clock: Arc<dyn Clock>,
     /// Where the host's decisions and the endpoint exchanges run.
     spawner: Arc<dyn Spawner>,
@@ -681,7 +684,7 @@ impl Worker {
         connection: RuntimeConfig,
         transport: crate::TransportConfig,
         host: Arc<dyn WorkerHost>,
-        blocking_io: lk_agents_net::blocking_io::BlockingIo,
+        blocking_io: BlockingIo,
         rt: Background,
     ) -> (Self, WorkerClient) {
         let transport = transport.build(rt.clone()).into();
@@ -691,71 +694,78 @@ impl Worker {
     /// Explicit runtime components, for custom drivers and tests.
     pub fn with_components(
         transport: Arc<dyn WorkerTransport>,
-        runtime_cfg: RuntimeConfig,
-        cfg: WorkerConfig,
+        runtime_config: RuntimeConfig,
+        worker_config: WorkerConfig,
         host: Arc<dyn WorkerHost>,
-        rt: Background,
-        blocking_io: lk_agents_net::blocking_io::BlockingIo,
+        background: Background,
+        blocking_io: BlockingIo,
     ) -> (Self, WorkerClient) {
-        let Background { clock, spawner, .. } = rt;
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let Background { clock, spawner, .. } = background;
+
+        let (command_tx, command_rx) = mpsc::channel(64);
+        let (notifications, _) = broadcast::channel(128);
+
         let control = Arc::new(signal::Shared::new(WorkerControl::default()));
-        let (notifications, _) = tokio::sync::broadcast::channel(128);
-        let snapshot = Arc::new(parking_lot::Mutex::new(Snapshot::default()));
-        let handle = WorkerClient {
-            tx,
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+
+        let client = WorkerClient {
+            tx: command_tx,
             control: control.clone(),
             snapshot: snapshot.clone(),
             notifications: notifications.clone(),
         };
-        (
-            Self {
-                transport,
-                runtime_cfg,
-                cfg,
-                wall: WallAnchor::of(&*clock),
-                host,
-                blocking_io,
-                load_health: crate::load::LoadHealth::starting(clock.now()),
-                clock,
-                spawner,
-                default_load: DefaultLoadCalc::new(),
-                load_available: true,
-                load_requested: lk_agents_abi::Ts::ZERO,
-                load_failure: None,
-                starting_jobs: BTreeMap::new(),
-                cpu: None,
-                rx,
-                control,
-                snapshot,
-                notifications,
-                operations: FuturesUnordered::new(),
-                load_pending: false,
-                send_failure: None,
-                decision_tasks: Arc::default(),
-                endpoints: HashMap::new(),
-                next_endpoint: 0,
-                closing: false,
-                generation: 0,
-                rollover_requested: false,
-                timers: TimerSet::new(),
-                conn: ConnState::Disconnected,
-                registered_once: false,
-                worker_id: String::new(),
-                worker_load: 0.0,
-                pending: Vec::new(),
-                dispositions: BTreeMap::new(),
-                assignment_capacity: jobs::DEFAULT_ASSIGNMENT_CAPACITY,
-                rolling_over: false,
-                awaiting_load: VecDeque::new(),
-                active: Vec::new(),
-                next_slot: 0,
-                draining: false,
-                drain_reported: false,
-                previous_status: None,
-            },
-            handle,
-        )
+
+        let worker = Self {
+            transport,
+            runtime_cfg: runtime_config,
+            cfg: worker_config,
+            wall: WallAnchor::of(&*clock),
+            host,
+            blocking_io,
+            load_health: crate::load::LoadHealth::starting(clock.now()),
+            clock,
+            spawner,
+            default_load: DefaultLoadCalc::new(),
+            load_available: true,
+            load_requested: lk_agents_abi::Ts::ZERO,
+            load_failure: None,
+            starting_jobs: BTreeMap::new(),
+            cpu: None,
+
+            rx: command_rx,
+            control,
+            snapshot,
+            notifications,
+
+            operations: FuturesUnordered::new(),
+            load_pending: false,
+            send_failure: None,
+            decision_tasks: Arc::default(),
+            endpoints: HashMap::new(),
+            next_endpoint: 0,
+            closing: false,
+            generation: 0,
+            rollover_requested: false,
+            timers: TimerSet::new(),
+            conn: ConnState::Disconnected,
+            registered_once: false,
+            worker_id: String::new(),
+            worker_load: 0.0,
+
+            pending: Vec::new(),
+            dispositions: BTreeMap::new(),
+            assignment_capacity: jobs::DEFAULT_ASSIGNMENT_CAPACITY,
+            rolling_over: false,
+            awaiting_load: VecDeque::new(),
+            active: Vec::new(),
+            next_slot: 0,
+
+            draining: false,
+            drain_reported: false,
+            previous_status: None,
+        };
+
+        (worker, client)
     }
 
     fn shared(&self) -> parking_lot::MutexGuard<'_, Snapshot> {
