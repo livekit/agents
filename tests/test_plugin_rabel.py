@@ -1706,3 +1706,94 @@ async def test_the_wrapped_streams_flush_need_is_reported_and_its_flush_passed_o
     await asyncio.sleep(0.05)
     assert [s.flushes for s in inner.made] == [1]
     await stream.aclose()
+
+
+# -------------------------------------------------- the code audit's L4 to L7 and min_chance (1.9.0.4)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 10**400], ids=["nan", "inf", "huge"])
+async def test_min_chance_not_finite_is_refused(bad: float) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        rabel.STT(ScriptedSTT(TURN), api_key="test", min_chance=bad)
+
+
+@pytest.mark.parametrize("status", [[400], {"a": 1}, "400", None, True])
+async def test_an_error_status_that_is_not_an_integer_never_raises(status: Any) -> None:
+    from livekit.plugins.rabel import _bell
+
+    c = _bell.BellConnection(url="https://x", api_key="k", hello={}, on_guess=lambda m: None)
+    wait = c._wait_after(1, None, {"type": "error", "status": status, "error": "x"}, False)
+    assert isinstance(wait, float) and wait > 0
+    for i in range(200):
+        c._log_refusal({"status": [i] * 50, "error": ["y"] * 50, "message": "m"})
+    assert len(c._logged) <= 64 and all(len(k) <= 80 for k in c._logged)
+
+
+@pytest.mark.usefixtures("four_early_starts")
+async def test_a_guess_over_1000_characters_is_dropped_unread() -> None:
+    long = "i'd like " + "very " * 250 + "much"
+    _, counts, _, _ = await wrapped_run(TURN, FakeAPI(answers={"I'd like": long}))
+    assert counts.get("guess_too_long") == 1 and "guess_sent" not in counts
+
+
+@pytest.mark.usefixtures("four_early_starts")
+async def test_livekits_commit_ends_bells_turn_when_the_stt_sends_no_speech_events() -> None:
+    # Google's speech-to-text sends no start or end of speech by default
+    script = [
+        ev(0.05, T.INTERIM_TRANSCRIPT, "I'd like to check", 0.95),
+        ev(0.30, T.FINAL_TRANSCRIPT, "I'd like to check my balance."),
+        ev(0.40, COMMIT, "I'd like to check my balance."),
+        ev(0.65, T.INTERIM_TRANSCRIPT, "and my", 0.95),
+        ev(1.20, T.FINAL_TRANSCRIPT, "And my savings please."),
+        ev(1.30, COMMIT, "And my savings please."),
+    ]
+    api = FakeAPI()
+    await wrapped_run(script, api)
+    kinds = [
+        (m["type"], m.get("text")) for m in api.received if m["type"] in ("heard", "end_of_turn")
+    ]
+    ends = [i for i, k in enumerate(kinds) if k[0] == "end_of_turn"]
+    assert len(ends) == 2 and ends[0] < kinds.index(("heard", "and my")), kinds
+
+
+@pytest.mark.usefixtures("four_early_starts")
+async def test_a_reply_livekit_never_committed_stops_holding_guesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the agent's on_user_turn_completed raised StopResponse: LiveKit returned before it added the
+    # caller's message, so no commit comes for BEFORE's final
+    monkeypatch.setattr(rabel_stt, "_max_endpointing_s", lambda: 0.1)
+    monkeypatch.setattr(rabel_stt, "_WAIT_MARGIN_S", 0.0)
+    out, counts, _, _ = await wrapped_run(
+        [*BEFORE, *AFTER], FakeAPI(answers={"and my": "and my savings please"})
+    )
+    assert counts.get("livekit_wait_let_go") == 1
+    assert "guess_held_while_livekit_waits" not in counts and counts.get("guess_sent") == 1
+
+
+class _RecordingSTT(ScriptedSTT):
+    def __init__(self, script: list[tuple]) -> None:
+        super().__init__(script)
+        self.opened: list[Any] = []
+
+    def stream(
+        self, *, language: Any = NOT_GIVEN, conn_options: Any = DEFAULT_API_CONNECT_OPTIONS
+    ) -> ScriptedStream:
+        self.opened.append(conn_options)
+        return super().stream(language=language, conn_options=conn_options)
+
+
+@pytest.mark.usefixtures("four_early_starts")
+async def test_the_inner_stream_does_not_retry_on_its_own() -> None:
+    # the wrapper's stream retries under the session's conn_options, so LiveKit (and a
+    # FallbackAdapter around the wrapper) sees the speech-to-text's error once
+    inner = _RecordingSTT(TURN)
+    w = rabel.STT(
+        inner,
+        api_key="test",
+        base_url="https://api.example",
+        http_session=FakeSession(FakeAPI()),  # type: ignore[arg-type]
+    )
+    await collect(w)
+    assert [o.max_retry for o in inner.opened] == [0]
+    assert inner.opened[0].timeout == DEFAULT_API_CONNECT_OPTIONS.timeout

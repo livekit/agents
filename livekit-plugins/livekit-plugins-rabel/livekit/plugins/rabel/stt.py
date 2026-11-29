@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import math
 import os
 import re
 import time
@@ -175,6 +176,9 @@ def _check_report(report: bool) -> bool:
     return report
 
 
+_GUESS_CHARS_MAX = 1000  # (L6) longer than any turn's guess; past it a guess is dropped unread
+
+
 def _check_min_chance(min_chance: float | None) -> float | None:
     """None (not set: the API's balanced setting), or a number clamped to 0.67 to 0.99 as the API
     clamps it (with one logged line when it is moved)."""
@@ -182,6 +186,14 @@ def _check_min_chance(min_chance: float | None) -> float | None:
         return None
     if isinstance(min_chance, bool) or not isinstance(min_chance, (int, float)):
         raise ValueError(f"rabel.STT: min_chance must be a number (got {min_chance!r})")
+    try:
+        finite = math.isfinite(float(min_chance))
+    except OverflowError:
+        finite = False
+    if not finite:
+        # NaN passed every comparison below and came back NaN; the API then sent guesses under its
+        # floor
+        raise ValueError(f"rabel.STT: min_chance must be a finite number (got {min_chance!r})")
     lo, hi = MIN_CHANCE_RANGE
     if not lo <= min_chance <= hi:
         clamped = min(max(float(min_chance), lo), hi)
@@ -343,6 +355,32 @@ def _watch_commits(wrapper: Any, on_item: Callable[[Any], None]) -> Callable[[],
         )
         return None
     return lambda: session.off("conversation_item_added", on_item)
+
+
+# (L7) past LiveKit's longest endpointing wait, before a reply that waited is taken as dropped
+_WAIT_MARGIN_S = 1.0
+
+
+def _max_endpointing_s() -> float:
+    """LiveKit's longest wait after the end of speech before it ends the caller's turn
+    (`endpointing["max_delay"]`, 3 s by default; `max_endpointing_delay` before 1.9), read from the
+    job's primary session; 3 s when it cannot be read."""
+    try:
+        ctx = get_job_context(required=False)
+        opts = ctx.primary_session.options if ctx is not None else None
+        v = None
+        if opts is not None:
+            ep = getattr(opts, "endpointing", None)
+            v = (
+                ep.get("max_delay")
+                if isinstance(ep, dict)
+                else getattr(opts, "max_endpointing_delay", None)
+            )
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+            return float(v)
+    except Exception:  # noqa: BLE001 -- no session, or a setting that cannot be read
+        pass
+    return 3.0
 
 
 class STT(stt.STT):
@@ -588,6 +626,14 @@ class SpeechStream(stt.RecognizeStream):
         self._lk_has_text = False
         # rule 8: LiveKit's own early reply made on a final is waiting for LiveKit's commit
         self._lk_waiting = False
+        # (L7) when the speech-to-text ended speech with that reply waiting (None: speech not ended
+        # since, or resumed). LiveKit commits within its endpointing wait of it, or never: an
+        # agent's `on_user_turn_completed` that raises StopResponse makes LiveKit return before it
+        # adds the caller's message, and no commit comes for that turn
+        self._lk_wait_end: float | None = None
+        # (L4) the call has had a start or an end of speech from the speech-to-text; without them
+        # (Google's by default) LiveKit's commit ends Bell's turn
+        self._speech_events = False
         # rule 6: the early starts LiveKit has made since its last commit, as LiveKit counts them
         # (agent_activity: `_preemptive_generation_count`, reset only when a turn is completed): a
         # turn of the speech-to-text's can end and another begin before LiveKit commits, and
@@ -671,7 +717,15 @@ class SpeechStream(stt.RecognizeStream):
             async for ev in stream:
                 self._on_inner_event(ev)
 
-        stream = self._rstt._stt.stream(language=self._language, conn_options=self._conn_options)
+        # (L5) the inner stream does not retry: its failure ends this stream's `_run`, and this
+        # stream's own retries (the session's conn_options) reopen it. The failure then reaches
+        # LiveKit as this STT's `error`, which the session's error handling and a FallbackAdapter
+        # around this wrapper read; before, both streams retried (about four times as long) and the
+        # inner STT's error events went to no one
+        stream = self._rstt._stt.stream(
+            language=self._language,
+            conn_options=dataclasses.replace(self._conn_options, max_retry=0),
+        )
         stream._on_provider_progress = self._mark_provider_progress
         self._hand_on_offset(stream)
         self._inner = stream
@@ -736,12 +790,18 @@ class SpeechStream(stt.RecognizeStream):
     def _apply(self, ev: stt.SpeechEvent) -> list[stt.SpeechEvent]:
         T = stt.SpeechEventType
         if ev.type == T.START_OF_SPEECH:
+            self._speech_events = True
+            self._lk_still_waiting()  # (L7) a reply LiveKit dropped is let go here
+            self._lk_wait_end = None  # the caller speaks again: LiveKit's turn, and its wait, go on
             self._lk_stt_ended = False
             self._end_turn()
             self._turn = self._new_turn(ev.speech_start_time or time.time())
             return [ev]
         if ev.type == T.END_OF_SPEECH:
+            self._speech_events = True
             self._lk_stt_ended = True
+            if self._lk_waiting and self._lk_wait_end is None:
+                self._lk_wait_end = time.time()
             if self._turn is not None and self._turn.shown:
                 self._turn.speech_ended = True
                 self._finals_late = True  # rule 5: its final comes after the end of speech
@@ -835,6 +895,7 @@ class SpeechStream(stt.RecognizeStream):
                 # reply on (the agent speaking, past its limits) leaves none waiting, and LiveKit
                 # may never commit it (a backchannel it trims, a turn it drops by `min_words`)
                 self._lk_waiting = True
+                self._lk_wait_end = time.time() if self._lk_stt_ended else None
             if t.speech_ended:
                 self._end_turn()  # the final that came after the end of speech
             return out
@@ -1083,6 +1144,26 @@ class SpeechStream(stt.RecognizeStream):
         if getattr(getattr(ev, "item", None), "role", None) == "user":
             self._on_livekit_commit()
 
+    def _lk_still_waiting(self) -> bool:
+        """Rule 8's wait, let go (L7) once LiveKit's longest endpointing wait has passed since the
+        end of speech with no commit: LiveKit ended that turn without adding the caller's message
+        (StopResponse), and its waiting reply is gone. Before, every guess after such a turn was
+        held and dropped until LiveKit's next commit."""
+        if not self._lk_waiting:
+            return False
+        waited = time.time() - self._lk_wait_end if self._lk_wait_end is not None else 0.0
+        if self._lk_wait_end is not None and waited > _max_endpointing_s() + _WAIT_MARGIN_S:
+            self._lk_waiting, self._lk_wait_end = False, None
+            self._count("livekit_wait_let_go")
+            if self._bell is not None:
+                self._bell.log_once(
+                    "wait_let_go",
+                    "Bell: LiveKit ended a turn without committing it (the agent's "
+                    "on_user_turn_completed raised StopResponse?); Bell's guesses go on",
+                )
+            return False
+        return True
+
     def _on_livekit_commit(self) -> None:
         """LiveKit has added the caller's message to the conversation: it has committed a turn and
         taken (or dropped) the early reply that waited. A guess held for it is not sent now:
@@ -1090,7 +1171,7 @@ class SpeechStream(stt.RecognizeStream):
         reply until it is interrupted or done (agent_activity's on_preemptive_generation), while the
         guess's text would stay remembered (rule 7's case) for the next final."""
         try:
-            self._lk_waiting = False
+            self._lk_waiting, self._lk_wait_end = False, None
             # rule 6: LiveKit's count of early starts starts again at its commit
             self._lk_starts = 0
             # LiveKit's turn text restarts at its commit, so the remembered text can no longer
@@ -1104,6 +1185,11 @@ class SpeechStream(stt.RecognizeStream):
             if t is not None and t.held_guess is not None:
                 t.held_guess = None
                 self._count("held_guess_not_sent_commit")
+            if t is not None and not self._speech_events:
+                # (L4) a speech-to-text that sends no start or end of speech (Google's by default)
+                # never ended Bell's turn: no guess came after its first 10 s, nothing was learned,
+                # and the heard messages grew all call. LiveKit's commit ends it
+                self._end_turn()
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Bell: LiveKit's commit could not be handled ({e!r})")
 
@@ -1149,6 +1235,11 @@ class SpeechStream(stt.RecognizeStream):
             self._wrong_data(
                 "guess_unreadable", "the Rabel API sent a guess this client cannot read"
             )
+            return None
+        if len(text) > _GUESS_CHARS_MAX:
+            # (L6) a guess no turn could hold, from a faulty API, is dropped before its words are
+            # split
+            self._wrong_data("guess_too_long", "the Rabel API sent a guess over 1,000 characters")
             return None
         if chance is not None and _unit(chance) is None:
             self._wrong_data(
@@ -1250,7 +1341,7 @@ class SpeechStream(stt.RecognizeStream):
         if not _is_begin(committed, g):
             self._count("guess_against_final")
             return None
-        if self._lk_waiting:
+        if self._lk_still_waiting():
             # rule 8: LiveKit's own early reply made on a final waits for its commit; an early start
             # now would replace it (LiveKit keeps one waiting at a time), and if LiveKit then
             # commits that final alone, its reply starts again
