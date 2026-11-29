@@ -476,3 +476,46 @@ async def test_cancelling_an_expired_connection_close_allows_cleanup_to_retry(mo
         acquiring.cancel()
         await asyncio.gather(acquiring, return_exceptions=True)
         await pool.aclose()
+
+
+@pytest.mark.parametrize("expires_during_close", [False, True])
+async def test_get_rechecks_expiry_after_closing_another_connection(
+    monkeypatch, expires_during_close: bool
+):
+    now = 0.0
+    monkeypatch.setattr(
+        "livekit.agents.utils.connection_pool.time",
+        SimpleNamespace(time=lambda: now, perf_counter=time.perf_counter),
+    )
+    connections = iter([1, 2, 3])
+    closed = []
+
+    async def connect_cb(timeout: float):
+        return next(connections)
+
+    async def close_cb(conn: int):
+        nonlocal now
+        closed.append(conn)
+        if conn == 1:
+            await asyncio.sleep(0)
+            now = 80.0 if expires_during_close else 65.0
+
+    pool = ConnectionPool(max_session_duration=60, connect_cb=connect_cb, close_cb=close_cb)
+    try:
+        first = await pool.get(timeout=10.0)
+        now = 10.0
+        second = await pool.get(timeout=10.0)
+        pool.put(first)
+        pool.put(second)
+        now = 61.0
+
+        acquired = await pool.get(timeout=10.0)
+
+        if expires_during_close:
+            assert closed == [first, second]
+            assert acquired == 3
+        else:
+            assert closed == [first]
+            assert acquired == second
+    finally:
+        await pool.aclose()

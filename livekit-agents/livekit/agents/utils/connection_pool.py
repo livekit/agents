@@ -124,11 +124,11 @@ class ConnectionPool(Generic[T]):
         """
         async with self._connect_lock:
             await self._drain_to_close()
-            now = time.time()
 
             # try to reuse an available connection that hasn't expired
             while self._available:
                 conn = self._available.pop()
+                now = time.time()
                 if (
                     self._max_session_duration is None
                     or now - self._connections[conn] <= self._max_session_duration
