@@ -54,6 +54,8 @@ _NO_FORCED_TOOL_CHOICE_PATTERNS = (
     "claude-mythos-5-1",
 )
 
+_LENGTH_STOP_REASONS = ("max_tokens", "model_context_window_exceeded")
+
 
 @dataclass
 class _LLMOptions:
@@ -338,7 +340,7 @@ class LLMStream(llm.LLMStream):
         self._tool_call_id: str | None = None
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
-        # held until the next event: only message_delta says whether max_tokens cut it off
+        # only the following message_delta says whether this call was cut off
         self._pending_tool_call: ChatChunk | None = None
 
         self._request_id: str = ""
@@ -405,8 +407,12 @@ class LLMStream(llm.LLMStream):
                 self._cache_read_tokens = event.message.usage.cache_read_input_tokens
         elif event.type == "message_delta":
             chat_chunk, self._pending_tool_call = self._pending_tool_call, None
-            if chat_chunk is not None and event.delta.stop_reason == "max_tokens":
-                logger.warning("anthropic llm: dropping a tool call cut off by max_tokens")
+            stop_reason = event.delta.stop_reason
+            if chat_chunk is not None and stop_reason in _LENGTH_STOP_REASONS:
+                logger.warning(
+                    "anthropic llm: dropping a tool call cut off by the length limit",
+                    extra={"stop_reason": stop_reason},
+                )
                 chat_chunk = None
             # usage on message_delta is cumulative: it replaces the message_start counts
             usage = event.usage

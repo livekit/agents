@@ -237,13 +237,18 @@ async def test_usage_takes_the_cumulative_message_delta_counts(
     [
         (['{"city": "Paris"}', '{"city": "Ber'], "max_tokens", ['{"city": "Paris"}']),
         (
+            ['{"city": "Paris"}', '{"city": "Ber'],
+            "model_context_window_exceeded",
+            ['{"city": "Paris"}'],
+        ),
+        (
             ['{"city": "Paris"}', '{"city": "Berlin"}'],
             "tool_use",
             ['{"city": "Paris"}', '{"city": "Berlin"}'],
         ),
     ],
 )
-async def test_tool_call_cut_off_by_max_tokens_is_dropped(
+async def test_tool_call_cut_off_by_a_length_stop_is_dropped(
     arguments: list[str], stop_reason: str, sent: list[str]
 ) -> None:
     blocks: list[dict[str, Any]] = []
