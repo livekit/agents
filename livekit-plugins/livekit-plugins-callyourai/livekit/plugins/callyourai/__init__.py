@@ -17,7 +17,7 @@
 See https://api.callyour.ai/llms.txt for the API, avatars and prices.
 """
 
-from .api import CallyouraiAPI, CallyouraiAPIError, CallyouraiException
+from .api import CallyouraiAPI, CallyouraiAPIError, CallyouraiError, CallyouraiException
 from .avatar import ACTIONS, MOODS, AvatarSession
 from .version import __version__
 
@@ -27,6 +27,7 @@ __all__ = [
     "AvatarSession",
     "CallyouraiAPI",
     "CallyouraiAPIError",
+    "CallyouraiError",
     "CallyouraiException",
     "__version__",
 ]

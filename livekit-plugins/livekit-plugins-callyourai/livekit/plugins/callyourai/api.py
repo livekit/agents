@@ -13,6 +13,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     NotGivenOr,
     utils,
 )
@@ -37,6 +38,18 @@ class CallyouraiAPIError(APIStatusError):
     def __init__(self, message: str, *, status_code: int, code: str, body: object = None) -> None:
         super().__init__(f"{message} ({code})", status_code=status_code, body=body)
         self.code = code
+
+    @property
+    def status(self) -> int:
+        """The HTTP status (same as ``status_code``)."""
+        return self.status_code
+
+
+CallyouraiError = CallyouraiAPIError
+"""The name of this exception in plugin versions before 1.9."""
+
+# Starting a session can take the API longer than a read: it hands the session to a server.
+_CREATE_TIMEOUT = 30.0
 
 
 class CallyouraiAPI:
@@ -101,7 +114,13 @@ class CallyouraiAPI:
             body["hd"] = True
         if upgrade_from:
             body["upgrade_from"] = upgrade_from
-        return await self._request("POST", "/v1/sessions", body, idempotent=False)
+        return await self._request(
+            "POST",
+            "/v1/sessions",
+            body,
+            idempotent=False,
+            timeout=max(self._conn_options.timeout, _CREATE_TIMEOUT),
+        )
 
     async def get_session(self, session_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/v1/sessions/{session_id}")
@@ -126,12 +145,15 @@ class CallyouraiAPI:
         body: dict[str, Any] | None = None,
         *,
         idempotent: bool = True,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Send a request, retrying connection failures.
+        """Send a request, retrying failures.
 
-        A request that is not idempotent (creating a session) is only retried when the
-        connection could not be opened, so a session is never started twice.
+        ``timeout`` (default: ``conn_options.timeout``) bounds the whole request, the body
+        included. A request that is not idempotent (creating a session) is only retried
+        when the connection could not be opened, so a session is never started twice.
         """
+        total = self._conn_options.timeout if timeout is None else timeout
         for attempt in range(self._conn_options.max_retry + 1):
             try:
                 async with self._http().request(
@@ -139,7 +161,9 @@ class CallyouraiAPI:
                     self._api_url + path,
                     json=body,
                     headers={"Authorization": f"Bearer {self._api_key}"},
-                    timeout=aiohttp.ClientTimeout(sock_connect=self._conn_options.timeout),
+                    timeout=aiohttp.ClientTimeout(
+                        total=total, sock_connect=min(total, self._conn_options.timeout)
+                    ),
                 ) as response:
                     if response.status >= 400:
                         raise await _api_error(response)
@@ -151,9 +175,15 @@ class CallyouraiAPI:
                 if not e.retryable or not idempotent or attempt >= self._conn_options.max_retry:
                     raise
                 error: Exception = e
-            except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
+            except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as e:
+                # nothing was sent: safe to retry any request
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError(f"could not reach the callyour.ai API: {e}") from e
+                error = e
+            except asyncio.TimeoutError as e:
+                # the server may have accepted the request
+                if not idempotent or attempt >= self._conn_options.max_retry:
+                    raise APITimeoutError("callyour.ai API request timed out") from e
                 error = e
             except aiohttp.ClientError as e:
                 if not idempotent or attempt >= self._conn_options.max_retry:

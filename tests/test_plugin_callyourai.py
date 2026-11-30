@@ -6,6 +6,7 @@ billed session); reads are retried on 5xx. The API's error code is kept on the e
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -27,11 +28,14 @@ class _Server:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any]] = []
         self.replies: list[tuple[int, dict[str, Any]]] = []
+        self.hang = False
 
     async def handle(self, request: web.Request) -> web.Response:
         body = await request.json() if request.can_read_body else None
         self.requests.append((request.method, request.path, body))
         assert request.headers["Authorization"] == "Bearer test-key"
+        if self.hang:
+            await asyncio.sleep(1)
         status, payload = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         return web.Response(status=status, text=json.dumps(payload))
 
@@ -132,6 +136,41 @@ async def test_reads_are_retried_on_server_errors(server: tuple[_Server, str]) -
     assert len(stub.requests) == 2
 
 
+async def test_a_silent_server_times_out_and_create_is_not_retried(
+    server: tuple[_Server, str],
+) -> None:
+    from livekit.agents import APITimeoutError
+    from livekit.plugins.callyourai import CallyouraiAPI
+
+    stub, url = server
+    stub.hang = True
+    api = CallyouraiAPI(
+        api_key="test-key",
+        api_url=url,
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=0.2),
+        session=stub.http,  # type: ignore[attr-defined]
+    )
+    with pytest.raises(APITimeoutError):
+        await api.get_session("s1")
+    assert len(stub.requests) == 2  # a read is retried
+
+    stub.requests.clear()
+    with pytest.raises(APITimeoutError):
+        await api._request("POST", "/v1/sessions", {}, idempotent=False, timeout=0.2)
+    assert len(stub.requests) == 1  # the server may have started the session
+
+
+async def test_the_old_exception_name_still_catches(server: tuple[_Server, str]) -> None:
+    from livekit.plugins import callyourai
+
+    stub, url = server
+    stub.replies = [(402, _error("insufficient_credits"))]
+    with pytest.raises(callyourai.CallyouraiError) as raised:
+        await _api(stub, url).get_session("s1")
+    assert raised.value.status == 402
+    assert raised.value.code == "insufficient_credits"
+
+
 class _JobContext:
     local_participant_identity = "agent"
 
@@ -205,3 +244,73 @@ async def test_unknown_gesture_is_rejected() -> None:
     avatar = AvatarSession(avatar_id="a1", api_key="test-key")
     with pytest.raises(ValueError, match="wave"):
         await avatar.set_action("dance")
+
+
+def _started_avatar(stub: _Server, url: str, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list]:
+    """An avatar as it is after start(): session s1, a room, and _attach recorded."""
+    from livekit.plugins.callyourai import AvatarSession
+
+    avatar = AvatarSession(
+        avatar_id="a1",
+        api_key="test-key",
+        api_url=url,
+        conn_options=_OPTS,
+        http_session=stub.http,  # type: ignore[attr-defined]
+    )
+    avatar._session_id = "s1"
+    avatar._room = _room()
+    attached: list[str] = []
+    monkeypatch.setattr(avatar, "_attach", lambda: attached.append(avatar.avatar_identity))
+    return avatar, attached
+
+
+async def test_queue_handoff_keeps_the_agents_voice_when_no_video_arrives(
+    server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, url = server
+    stub.replies = [(200, {})]
+    avatar, attached = _started_avatar(stub, url, monkeypatch)
+
+    async def started(*args: Any, **kwargs: Any) -> bool:
+        return True
+
+    async def no_video(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(avatar, "_wait_until_started", started)
+    monkeypatch.setattr(avatar, "_wait_for_video", no_video)
+    events: list[str] = []
+    avatar.on("avatar_unavailable", lambda: events.append("unavailable"))
+    avatar.on("avatar_joined", lambda: events.append("joined"))
+
+    await avatar._join_when_ready()
+
+    assert attached == []  # the agent's own audio output was not replaced
+    assert events == ["unavailable"]
+    assert stub.requests[-1][:2] == ("DELETE", "/v1/sessions/s1")
+    assert avatar.session_id is None
+
+
+async def test_recovery_holds_new_speech_in_a_fresh_output(
+    server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.plugins.callyourai import avatar as avatar_module
+
+    stub, url = server
+    avatar, attached = _started_avatar(stub, url, monkeypatch)
+    monkeypatch.setattr(avatar_module, "_RECOVER_GRACE_SECONDS", 0.0)
+    calls: list[str] = []
+    avatar._audio = SimpleNamespace(
+        flush=lambda: calls.append("flush"), clear_buffer=lambda: calls.append("clear")
+    )
+    # the API already put the avatar back by the time the grace period is over
+    avatar._room.remote_participants = {"callyourai-avatar": object()}
+    events: list[str] = []
+    avatar.on("avatar_recovered", lambda: events.append("recovered"))
+
+    await avatar._recover()
+
+    assert calls == ["flush", "clear"]
+    assert attached == ["callyourai-avatar"]
+    assert events == ["recovered"]
+    assert stub.requests == []

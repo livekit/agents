@@ -375,8 +375,9 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
 
     async def _join_when_ready(self) -> None:
         try:
-            if await self._wait_until_started(self._session_id, self._wait_seconds, live=True):
-                await self._wait_for_video(self._identity, 20)
+            if await self._wait_until_started(
+                self._session_id, self._wait_seconds, live=True
+            ) and await self._wait_for_video(self._identity, 20):
                 # what the agent is saying right now is finished in its own voice
                 cut = not await self._wait_for_pause()
                 self._attach()
@@ -387,9 +388,14 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 self.emit("avatar_joined")
             else:
                 logger.warning(
-                    "no avatar came free; the agent stays voice-only",
+                    "the avatar did not arrive; the agent stays voice-only",
                     extra={"session_id": self._session_id},
                 )
+                # the agent's own voice stays in place; a session without video is not kept
+                session_id, self._session_id = self._session_id, None
+                if session_id is not None and not self._closing:
+                    with contextlib.suppress(Exception):
+                        await self._api.end_session(session_id)
                 self.emit("avatar_unavailable")
         except asyncio.CancelledError:
             raise
@@ -477,6 +483,9 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
             # what was sent to the old avatar will never play: let the agent's turn finish
             self._audio.flush()
             self._audio.clear_buffer()
+            # A fresh output holds what the agent says from now on until the avatar is back
+            # and publishes video, instead of sending it to a participant that is gone.
+            self._attach()
         await asyncio.sleep(_RECOVER_GRACE_SECONDS)
         give_up = time.monotonic() + _RECOVER_GIVE_UP_SECONDS
         while not self._closing and self._session_id is not None and self._room is not None:
