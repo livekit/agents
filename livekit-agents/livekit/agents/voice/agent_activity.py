@@ -1707,7 +1707,7 @@ class AgentActivity(RecognitionHooks):
 
         self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
         self._session.off("user_state_changed", self._on_user_state_changed_for_delivery)
-        self._delivery_tracker.aclose()
+        self._delivery_tracker.detach()
 
         if self._rt_session is not None:
             rt_session, realtime_spans = self._rt_session, self._realtime_spans
@@ -1764,6 +1764,7 @@ class AgentActivity(RecognitionHooks):
             await self._tool_executor.drain()
 
             await self._close_session()
+            self._delivery_tracker.aclose()
             await asyncio.gather(*self._interrupt_background_speeches(force=False))
 
             if self._scheduling_atask is not None:
@@ -4000,6 +4001,13 @@ class AgentActivity(RecognitionHooks):
         # TODO(theomonnom): since pause is closing STT/LLM/TTS, we have issues for SpeechHandle still in queue  # noqa: E501
         # I should implement a retry mechanism?
 
+        if delivery_note := self._delivery_tracker.note_for_speech(speech_handle):
+            note_msg = llm.ChatMessage(role="system", content=[delivery_note])
+            if chat_ctx.items:
+                chat_ctx.items.insert(len(chat_ctx.items) - 1, note_msg)
+            else:
+                chat_ctx.items.append(note_msg)
+
         # a tool still running from a previous turn isn't in this turn's ctx, so the model
         # re-issues it and duplicates side effects. inject an in-progress placeholder so it
         # leaves the call alone. mutating chat_ctx directly (not a copy) keeps a custom
@@ -4589,6 +4597,14 @@ class AgentActivity(RecognitionHooks):
                     ],
                     speech=speech_handle,
                 )
+            elif fnc_executed_ev.has_tool_reply:
+                self._delivery_tracker.record_interrupted_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.agent_task is None and out.fnc_call_out.reply_required
+                    ]
+                )
 
         if not chain_continues:
             self._session._unanswered_user_metrics = None
@@ -4685,8 +4701,13 @@ class AgentActivity(RecognitionHooks):
             if speech_handle.input_details.modality == "text":
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
+            effective_instructions = instructions
+            if delivery_note := self._delivery_tracker.note_for_speech(speech_handle):
+                effective_instructions = (
+                    f"{instructions}\n\n{delivery_note}" if instructions else delivery_note
+                )
             generate_reply_fut = self._rt_session.generate_reply(
-                instructions=instructions or NOT_GIVEN,
+                instructions=effective_instructions or NOT_GIVEN,
                 tool_choice=(model_settings.tool_choice if per_response_tool_choice else NOT_GIVEN),
                 tools=(turn_tools if per_response_tool_choice else NOT_GIVEN),
             )
@@ -5494,6 +5515,14 @@ class AgentActivity(RecognitionHooks):
                     ],
                     speech=speech_handle,
                 )
+            elif fnc_executed_ev.has_tool_reply:
+                self._delivery_tracker.record_interrupted_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.agent_task is None and out.fnc_call_out.reply_required
+                    ]
+                )
             elif tool_reply_expected and auto_reply:
                 self._delivery_tracker.track_tool_outputs(
                     [
@@ -5503,6 +5532,16 @@ class AgentActivity(RecognitionHooks):
                         and out.fnc_call.call_id not in sent_call_ids
                     ],
                     speech=None,
+                )
+            elif fnc_executed_ev.has_tool_reply and not auto_reply:
+                self._delivery_tracker.record_interrupted_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.agent_task is None
+                        and out.fnc_call_out.reply_required
+                        and out.fnc_call.call_id not in sent_call_ids
+                    ]
                 )
 
         # this speech is over, though the scheduler releases it only on its next pass

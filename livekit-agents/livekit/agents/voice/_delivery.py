@@ -36,7 +36,9 @@ def _spoken_text(speech: SpeechHandle) -> str:
     return " ".join(parts).strip()
 
 
-def _format_delivery_note(items: Sequence[_PendingDelivery], *, heard: str) -> str:
+def _format_delivery_note(
+    items: Sequence[_PendingDelivery], *, heard: str, include_content: bool = False
+) -> str:
     tool_items = [item for item in items if item.kind == "tool"]
     delegation_items = [item for item in items if item.kind == "delegation"]
     parts: list[str] = []
@@ -53,22 +55,28 @@ def _format_delivery_note(items: Sequence[_PendingDelivery], *, heard: str) -> s
 
     if tool_items:
         names = ", ".join(dict.fromkeys(item.name or item.id for item in tool_items))
-        summaries = "; ".join(
-            f"{item.name or item.id}: {_truncate(item.content)}"
-            for item in tool_items
-            if item.content
-        )
         tool_note = (
             f"The completed tool call(s) ({names}) are already done—do not call them again. "
             "Still tell the user the result."
         )
-        if summaries:
-            tool_note = f"{tool_note} Result(s): {summaries}"
+        if include_content:
+            summaries = "; ".join(
+                f"{item.name or item.id}: {_truncate(item.content)}"
+                for item in tool_items
+                if item.content
+            )
+            if summaries:
+                tool_note = f"{tool_note} Result(s): {summaries}"
         parts.append(tool_note)
 
     if delegation_items:
-        responses = "; ".join(_truncate(item.content) for item in delegation_items if item.content)
-        parts.append(f"Still deliver the delegated response to the user: {responses}")
+        if include_content:
+            responses = "; ".join(
+                _truncate(item.content) for item in delegation_items if item.content
+            )
+            parts.append(f"Still deliver the delegated response to the user: {responses}")
+        else:
+            parts.append("Still deliver the delegated response to the user.")
 
     return " ".join(parts)
 
@@ -91,7 +99,16 @@ class _DeliveryTracker:
         self._pending: list[_PendingDelivery] = []
         self._watched_speeches: set[SpeechHandle] = set()
         self._sync_tasks: set[asyncio.Task[None]] = set()
+        self._pending_note: str | None = None
+        self._rt_note_id: str | None = None
         self._closed = False
+
+    def note_for_speech(self, speech: SpeechHandle) -> str | None:
+        if self._closed or self._pending_note is None:
+            return None
+        if any(p.speech is speech for p in self._pending):
+            return self._pending_note
+        return None
 
     def track_tool_outputs(
         self, outputs: Sequence[llm.FunctionCallOutput], *, speech: SpeechHandle | None
@@ -204,8 +221,15 @@ class _DeliveryTracker:
             and self._activity._session.user_state == "speaking"
         )
         if not speech.interrupted and not duplex_cutoff:
-            item_ids = {id(item) for item in items}
-            self._pending = [p for p in self._pending if id(p) not in item_ids]
+            if _spoken_text(speech):
+                item_ids = {id(item) for item in items}
+                self._pending = [p for p in self._pending if id(p) not in item_ids]
+                if not self._pending:
+                    self._clear_note()
+            else:
+                for item in items:
+                    item.speech = None
+                    item.noted_floor_taken = True
             return
 
         heard = _spoken_text(speech)
@@ -223,28 +247,35 @@ class _DeliveryTracker:
         self._send_note(items, heard="")
 
     def _send_note(self, items: Sequence[_PendingDelivery], *, heard: str) -> None:
-        note = _format_delivery_note(items, heard=heard)
         rt_session = self._activity._rt_session
 
         if isinstance(rt_session, _DuplexRealtimeSession):
+            note = _format_delivery_note(items, heard=heard, include_content=True)
             rt_session.duplex_session._send_delivery_note(note)
             return
 
-        if isinstance(self._activity.llm, llm.LLM):
-            self._activity._agent._chat_ctx.insert(llm.ChatMessage(role="system", content=[note]))
-            return
+        note = _format_delivery_note(items, heard=heard, include_content=False)
+        self._pending_note = note
 
         if (
             rt_session is not None
             and isinstance(self._activity.llm, llm.RealtimeModel)
             and self._activity.llm.capabilities.mutable_chat_context
+            and self._activity.llm.capabilities.auto_tool_reply_generation
         ):
-            self._activity._agent._chat_ctx.insert(llm.ChatMessage(role="system", content=[note]))
-            task = asyncio.create_task(
-                self._sync_rt_chat_ctx(), name="DeliveryTracker.sync_rt_chat_ctx"
-            )
-            self._sync_tasks.add(task)
-            task.add_done_callback(self._sync_tasks.discard)
+            self._schedule_rt_sync()
+
+    def _clear_note(self) -> None:
+        self._pending_note = None
+        if self._rt_note_id is not None:
+            self._schedule_rt_sync()
+
+    def _schedule_rt_sync(self) -> None:
+        task = asyncio.create_task(
+            self._sync_rt_chat_ctx(), name="DeliveryTracker.sync_rt_chat_ctx"
+        )
+        self._sync_tasks.add(task)
+        task.add_done_callback(self._sync_tasks.discard)
 
     async def _sync_rt_chat_ctx(self) -> None:
         rt_session = self._activity._rt_session
@@ -252,17 +283,32 @@ class _DeliveryTracker:
             return
         try:
             async with self._activity._rt_chat_ctx_lock:
-                await rt_session.update_chat_ctx(self._activity._agent._chat_ctx)
+                chat_ctx = rt_session.chat_ctx.copy()
+                if self._rt_note_id is not None:
+                    chat_ctx.items[:] = [
+                        item for item in chat_ctx.items if item.id != self._rt_note_id
+                    ]
+                    self._rt_note_id = None
+                if self._pending_note is not None:
+                    msg = llm.ChatMessage(role="system", content=[self._pending_note])
+                    self._rt_note_id = msg.id
+                    chat_ctx.items.append(msg)
+                await rt_session.update_chat_ctx(chat_ctx)
         except llm.RealtimeError as e:
             logger.warning(
                 "failed to sync delivery note to realtime session",
                 extra={"error": str(e)},
             )
 
+    def detach(self) -> None:
+        for task in list(self._sync_tasks):
+            task.cancel()
+        self._sync_tasks.clear()
+
     def aclose(self) -> None:
         self._closed = True
         self._pending.clear()
         self._watched_speeches.clear()
-        for task in list(self._sync_tasks):
-            task.cancel()
-        self._sync_tasks.clear()
+        self._pending_note = None
+        self._rt_note_id = None
+        self.detach()
