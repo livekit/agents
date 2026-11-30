@@ -602,7 +602,16 @@ class SpeechStream(stt.RecognizeStream):
     def __init__(
         self, *, stt: STT, language: NotGivenOr[str], conn_options: APIConnectOptions
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options)
+        # (L5) the session's retries are the inner stream's own: a stream retries in place, on the
+        # audio it has queued, so the caller's words sent while a connection fails reach the next
+        # one. This stream does not retry: a retry of its own would open a new inner stream and lose
+        # the audio queued in the failed one
+        super().__init__(stt=stt, conn_options=dataclasses.replace(conn_options, max_retry=0))
+        self._inner_conn_options = conn_options
+        # the inner stream's errors are passed on as this STT's own (LiveKit and a FallbackAdapter
+        # listen on this STT); the ids of those passed on as final, so the same failure, raised on
+        # through this stream, is not reported twice
+        self._passed_on: set[int] = set()
         self._rstt = stt
         self._language = language
         self._turn: _Turn | None = None
@@ -696,6 +705,20 @@ class SpeechStream(stt.RecognizeStream):
     def _count(self, key: str) -> None:
         self.counts[key] = self.counts.get(key, 0) + 1
 
+    def _pass_on_error(self, api_error: Exception, recoverable: bool) -> None:
+        # the inner stream's error, emitted on this STT
+        if not recoverable:
+            self._passed_on.add(id(api_error))
+        stt.RecognizeStream._emit_error(self, api_error, recoverable)
+
+    def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
+        # this stream's own report of its failure: not again when it is the inner stream's final
+        # error, already passed on (raised as it was, or as LiveKit's "failed after N attempts")
+        cause = api_error.__cause__
+        if id(api_error) in self._passed_on or (cause is not None and id(cause) in self._passed_on):
+            return
+        stt.RecognizeStream._emit_error(self, api_error, recoverable)
+
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[stt.SpeechEvent]) -> None:
         # the wrapped stream reports usage for this audio and its metrics are re-emitted; only the
         # retry reset is kept
@@ -717,16 +740,15 @@ class SpeechStream(stt.RecognizeStream):
             async for ev in stream:
                 self._on_inner_event(ev)
 
-        # (L5) the inner stream does not retry: its failure ends this stream's `_run`, and this
-        # stream's own retries (the session's conn_options) reopen it. The failure then reaches
-        # LiveKit as this STT's `error`, which the session's error handling and a FallbackAdapter
-        # around this wrapper read; before, both streams retried (about four times as long) and the
-        # inner STT's error events went to no one
+        # (L5) one layer of retries, the inner stream's (the session's conn_options), in place on its
+        # own queued audio. Each of its errors, retried or final, reaches LiveKit as this STT's
+        # `error`, which the session's error handling and a FallbackAdapter around this wrapper
+        # read; its final failure then ends this stream
         stream = self._rstt._stt.stream(
-            language=self._language,
-            conn_options=dataclasses.replace(self._conn_options, max_retry=0),
+            language=self._language, conn_options=self._inner_conn_options
         )
         stream._on_provider_progress = self._mark_provider_progress
+        stream._emit_error = self._pass_on_error  # type: ignore[method-assign]
         self._hand_on_offset(stream)
         self._inner = stream
         if self._rstt._enabled:

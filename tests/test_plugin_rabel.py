@@ -26,6 +26,8 @@ from livekit.agents import (
     Agent,
     AgentSession,
     AgentStateChangedEvent,
+    APIConnectionError,
+    APIConnectOptions,
     LanguageCode,
     UserStateChangedEvent,
     llm,
@@ -1771,29 +1773,125 @@ async def test_a_reply_livekit_never_committed_stops_holding_guesses(
     assert "guess_held_while_livekit_waits" not in counts and counts.get("guess_sent") == 1
 
 
+class _FlakyStream(ScriptedStream):
+    # each connection up to the STT's `fails` fails before the stream reads any audio, as
+    # Deepgram's does (it connects first, then starts its sender)
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.attempts = 0
+
+    async def _run(self) -> None:
+        self.attempts += 1
+        if self.attempts <= self._stt.fails:  # type: ignore[attr-defined]
+            await asyncio.sleep(0.05)  # connecting, while the caller's audio queues
+            raise APIConnectionError("the provider is down")
+        await super()._run()
+
+
 class _RecordingSTT(ScriptedSTT):
-    def __init__(self, script: list[tuple]) -> None:
+    def __init__(self, script: list[tuple], fails: int = 0) -> None:
         super().__init__(script)
         self.opened: list[Any] = []
+        self.fails = fails
 
     def stream(
         self, *, language: Any = NOT_GIVEN, conn_options: Any = DEFAULT_API_CONNECT_OPTIONS
     ) -> ScriptedStream:
         self.opened.append(conn_options)
-        return super().stream(language=language, conn_options=conn_options)
+        return _FlakyStream(stt=self, conn_options=conn_options)
 
 
-@pytest.mark.usefixtures("four_early_starts")
-async def test_the_inner_stream_does_not_retry_on_its_own() -> None:
-    # the wrapper's stream retries under the session's conn_options, so LiveKit (and a
-    # FallbackAdapter around the wrapper) sees the speech-to-text's error once
-    inner = _RecordingSTT(TURN)
-    w = rabel.STT(
+def _wrapped(inner: stt.STT) -> rabel.STT:
+    return rabel.STT(
         inner,
         api_key="test",
         base_url="https://api.example",
         http_session=FakeSession(FakeAPI()),  # type: ignore[arg-type]
     )
-    await collect(w)
-    assert [o.max_retry for o in inner.opened] == [0]
+
+
+@pytest.mark.usefixtures("four_early_starts")
+async def test_the_inner_stream_retries_in_place_and_each_error_reaches_livekit() -> None:
+    # the inner stream retries under the session's conn_options, on the audio it has queued; its
+    # error reaches LiveKit (and a FallbackAdapter around the wrapper) on the wrapper, once
+    inner = _RecordingSTT(TURN, fails=1)
+    w = _wrapped(inner)
+    errors: list[Any] = []
+    w.on("error", errors.append)
+    out = await collect(w, settle=3.5)
+    assert len(inner.opened) == 1
+    assert inner.opened[0].max_retry == DEFAULT_API_CONNECT_OPTIONS.max_retry
     assert inner.opened[0].timeout == DEFAULT_API_CONNECT_OPTIONS.timeout
+    assert len(errors) == 1 and errors[0].recoverable
+    # the one audio frame was queued in the inner stream while its first connection failed
+    assert (T.FINAL_TRANSCRIPT, "I'd like to check my balance.") in out
+
+
+class _CountingStream(stt.RecognizeStream):
+    # fails its first connection before reading any audio, then counts the frames it gets
+    received = 0
+    attempts = 0
+
+    async def _run(self) -> None:
+        _CountingStream.attempts += 1
+        if _CountingStream.attempts == 1:
+            await asyncio.sleep(0.1)
+            raise APIConnectionError("timed out connecting")
+        async for f in self._input_ch:
+            if isinstance(f, rtc.AudioFrame):
+                _CountingStream.received += 1
+                if _CountingStream.received == 5:
+                    data = stt.SpeechData(language=LanguageCode("en"), text="check my balance")
+                    self._event_ch.send_nowait(
+                        stt.SpeechEvent(type=T.FINAL_TRANSCRIPT, alternatives=[data])
+                    )
+
+
+class _CountingSTT(ScriptedSTT):
+    def stream(
+        self, *, language: Any = NOT_GIVEN, conn_options: Any = DEFAULT_API_CONNECT_OPTIONS
+    ) -> stt.RecognizeStream:
+        return _CountingStream(stt=self, conn_options=conn_options)
+
+
+def _frame() -> rtc.AudioFrame:
+    return rtc.AudioFrame(
+        data=bytes(320), sample_rate=16000, num_channels=1, samples_per_channel=160
+    )
+
+
+async def test_audio_sent_while_the_connection_fails_reaches_the_retry() -> None:
+    # the caller says "check my balance" while the provider's connection opens; that attempt
+    # fails and the retry succeeds: every frame sent before the failure reaches the retry
+    _CountingStream.received = _CountingStream.attempts = 0
+    w = _wrapped(_CountingSTT(TURN))
+    s = w.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.05, timeout=5))
+    for _ in range(5):  # all queued before the first connection fails
+        s.push_frame(_frame())
+    out: list[tuple] = []
+
+    async def read() -> None:
+        async for e in s:
+            out.append((e.type, e.alternatives[0].text if e.alternatives else None))
+            if e.type == T.FINAL_TRANSCRIPT:
+                return
+
+    await asyncio.wait_for(read(), 5)
+    await s.aclose()
+    assert _CountingStream.attempts == 2 and _CountingStream.received == 5
+    assert out[-1] == (T.FINAL_TRANSCRIPT, "check my balance")
+
+
+async def test_when_every_retry_fails_livekit_hears_each_once_and_the_stream_ends() -> None:
+    inner = _RecordingSTT(TURN, fails=10)
+    w = _wrapped(inner)
+    errors: list[Any] = []
+    w.on("error", errors.append)
+    s = w.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5))
+    s.push_frame(_frame())
+    with pytest.raises(APIConnectionError):
+        async for _ in s:
+            pass
+    await s.aclose()
+    assert len(inner.opened) == 1
+    assert [e.recoverable for e in errors] == [True, True, False]  # two retried, one final
