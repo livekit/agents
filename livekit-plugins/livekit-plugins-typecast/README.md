@@ -68,7 +68,8 @@ Typecast can deliver timestamp alignment after it has delivered the correspondin
 Captions can therefore appear late.
 LiveKit's transcript synchronizer does not guarantee sample-accurate alignment.
 
-Streaming processes input one sentence at a time, so the first audio waits for a sentence boundary and each sentence requires its own synthesis request.
+Streaming processes input one sentence at a time, so the first audio waits for a sentence boundary.
+Inputs longer than 2,000 characters are split across synthesis requests.
 A network error after audio has been emitted can leave the reply incomplete; the plugin does not automatically retry that request.
 
 Streaming WAV uses 32 kHz mono; streaming MP3 uses 44.1 kHz mono.
