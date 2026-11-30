@@ -565,48 +565,42 @@ class LLM(llm.LLM):
         inference_class: NotGivenOr[InferenceClass] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
-        extra = {}
+        extra: dict[str, Any] = dict(self._opts.extra_kwargs)
+        if self._opts.reasoning_effort is not None:
+            # model-level reasoning= overrides extra_kwargs["reasoning_effort"]
+            extra["reasoning_effort"] = self._opts.reasoning_effort
         if is_given(extra_kwargs):
             _reject_responses_reasoning(extra_kwargs)
             extra.update(extra_kwargs)
 
-        parallel_tool_calls = (
-            parallel_tool_calls
-            if is_given(parallel_tool_calls)
-            else self._opts.extra_kwargs.get("parallel_tool_calls", NOT_GIVEN)
-        )
         if is_given(parallel_tool_calls):
             extra["parallel_tool_calls"] = parallel_tool_calls
 
-        extra_tool_choice = self._opts.extra_kwargs.get("tool_choice", NOT_GIVEN)
-        tool_choice = tool_choice if is_given(tool_choice) else extra_tool_choice
-        if is_given(tool_choice):
+        effective_tool_choice = (
+            tool_choice if is_given(tool_choice) else extra.get("tool_choice", NOT_GIVEN)
+        )
+        if is_given(effective_tool_choice):
             oai_tool_choice: ChatCompletionToolChoiceOptionParam
-            if isinstance(tool_choice, dict):
+            if isinstance(effective_tool_choice, dict):
                 oai_tool_choice = {
                     "type": "function",
-                    "function": {"name": tool_choice["function"]["name"]},
+                    "function": {"name": effective_tool_choice["function"]["name"]},
                 }
                 extra["tool_choice"] = oai_tool_choice
-            elif tool_choice in ("auto", "required", "none"):
-                oai_tool_choice = tool_choice
+            elif effective_tool_choice in ("auto", "required", "none"):
+                oai_tool_choice = effective_tool_choice
                 extra["tool_choice"] = oai_tool_choice
 
         if is_given(response_format):
             extra["response_format"] = llm_utils.to_openai_response_format(response_format)  # type: ignore
 
-        extra.update(self._opts.extra_kwargs)
         # a turn's headers win on a shared key; a new dict, as the stream stamps SDK headers on it
         call_headers = extra_kwargs.get("extra_headers") if is_given(extra_kwargs) else None
         model_headers = cast(
             "Mapping[str, str] | None", self._opts.extra_kwargs.get("extra_headers")
         )
-        if call_headers or model_headers:
+        if call_headers is not None or model_headers is not None:
             extra["extra_headers"] = {**(model_headers or {}), **(call_headers or {})}
-        if self._opts.reasoning_effort is not None:
-            # a turn's own extra_kwargs override it, as on inference.responses.LLM
-            turn = extra_kwargs if is_given(extra_kwargs) else {}
-            extra["reasoning_effort"] = turn.get("reasoning_effort", self._opts.reasoning_effort)
 
         effective_inference_class = (
             inference_class if is_given(inference_class) else self._opts.inference_class
