@@ -63,7 +63,16 @@ def _split_text(text: str) -> Iterator[str]:
                 (
                     i
                     for i in range(end, start, -1)
-                    if text[i - 1].isspace() or text[i - 1] in ".!?。！？"
+                    if text[i - 1].isspace()
+                    or (
+                        text[i - 1] in ".!?。！？"
+                        and not (
+                            text[i - 1] == "."
+                            and i >= 2
+                            and text[i - 2].isdigit()
+                            and text[i].isdigit()
+                        )
+                    )
                 ),
                 end,
             )
