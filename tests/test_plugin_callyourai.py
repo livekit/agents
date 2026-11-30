@@ -291,6 +291,23 @@ async def test_queue_handoff_keeps_the_agents_voice_when_no_video_arrives(
     assert avatar.session_id is None
 
 
+async def test_a_session_that_could_not_be_ended_is_left_for_aclose(
+    server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, url = server
+    stub.replies = [(500, _error("internal"))]
+    avatar, _ = _started_avatar(stub, url, monkeypatch)
+
+    async def never_started(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(avatar, "_wait_until_started", never_started)
+
+    await avatar._join_when_ready()
+
+    assert avatar.session_id == "s1"
+
+
 async def test_recovery_holds_new_speech_in_a_fresh_output(
     server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

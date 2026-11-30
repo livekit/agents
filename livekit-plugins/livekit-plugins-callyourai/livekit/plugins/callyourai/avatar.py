@@ -391,11 +391,14 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                     "the avatar did not arrive; the agent stays voice-only",
                     extra={"session_id": self._session_id},
                 )
-                # the agent's own voice stays in place; a session without video is not kept
-                session_id, self._session_id = self._session_id, None
-                if session_id is not None and not self._closing:
+                # the agent's own voice stays in place; a session without video is not kept.
+                # Its id is dropped only once the API has ended it, so aclose() can still do so.
+                if self._room is not None:
+                    self._room.off("participant_disconnected", self._on_participant_disconnected)
+                if self._session_id is not None and not self._closing:
                     with contextlib.suppress(Exception):
-                        await self._api.end_session(session_id)
+                        await self._api.end_session(self._session_id)
+                        self._session_id = None
                 self.emit("avatar_unavailable")
         except asyncio.CancelledError:
             raise
@@ -437,10 +440,10 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 "upgrade to Live HD failed; staying on the normal avatar",
                 extra={"session_id": old_id, "error": str(e)},
             )
-            pending, self._upgrade_session_id = self._upgrade_session_id, None
-            if pending is not None:
+            if self._upgrade_session_id is not None:
                 with contextlib.suppress(Exception):
-                    await self._api.end_session(pending)
+                    await self._api.end_session(self._upgrade_session_id)
+                    self._upgrade_session_id = None
             self.emit("avatar_upgrade_failed", e)
             return
 
