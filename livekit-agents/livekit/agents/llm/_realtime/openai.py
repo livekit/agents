@@ -1340,7 +1340,14 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        await self._current_generation._done_fut
+                        # wait for the response in progress to end. A response created while
+                        # waiting (the user interrupted the one waited on, which closes it)
+                        # is waited on too, or its speech and function calls would be cut.
+                        while (
+                            isinstance(generation := self._current_generation, _ResponseGeneration)
+                            and not generation._done_fut.done()
+                        ):
+                            await generation._done_fut
                         closing = True
                     break
 
@@ -2398,10 +2405,11 @@ class RealtimeSession(
         if response_id is not None and (
             superseded := self._superseded_generations.pop(response_id, None)
         ):
-            # a response closed when a newer one was created: its streams are already
-            # closed, so only finish its history and report it. The current response
+            # a response closed when a newer one was created: its streams were closed then,
+            # so only report it. Its transcript is not recorded in the remote history: the
+            # response was interrupted, so the transcript runs ahead of what was played, and
+            # a reconnection would replay speech the user never heard. The current response
             # is left alone.
-            self._finish_generation(superseded)
             self._emit_response_metrics(superseded, event)
             self._handle_response_done_but_not_complete(event)
             return
@@ -2418,15 +2426,7 @@ class RealtimeSession(
 
         assert self._current_generation is not None, "current_generation is None"
         generation = self._current_generation
-        self._finish_generation(generation)
-        self._current_generation = None
-        self._current_response_id = None
 
-        self._emit_response_metrics(generation, event)
-        self._handle_response_done_but_not_complete(event)
-
-    def _finish_generation(self, generation: _ResponseGeneration) -> None:
-        """Close a generation's streams and record its transcripts in the remote history."""
         for message in generation.messages.values():
             if not message.modalities.done():
                 message.modalities.set_result(self._opts.modalities)
@@ -2443,6 +2443,12 @@ class RealtimeSession(
         # _handle_response_done_but_not_complete reports a failed response.
         with contextlib.suppress(asyncio.InvalidStateError):
             generation._done_fut.set_result(None)
+
+        self._current_generation = None
+        self._current_response_id = None
+
+        self._emit_response_metrics(generation, event)
+        self._handle_response_done_but_not_complete(event)
 
     def _emit_response_metrics(
         self, generation: _ResponseGeneration, event: ResponseDoneEvent

@@ -1813,3 +1813,117 @@ async def test_the_next_responses_function_call_survives_an_interrupted_response
         await session.aclose()
         await model.aclose()
         await server.close()
+
+
+def test_a_superseded_response_does_not_record_unplayed_speech() -> None:
+    # the transcript of an interrupted response runs ahead of its playout. Recorded in the
+    # remote history when its response.done arrives after the next response started, a
+    # reconnection would replay speech the user never heard
+    session, _, _ = _response_session()
+    for item_id in ("msg_a", "msg_b"):
+        session._remote_chat_ctx.insert(
+            None, llm.ChatMessage(role="assistant", content=[], id=item_id)
+        )
+
+    _receive(
+        session,
+        _created("resp_a"),
+        _message_added("resp_a", "msg_a"),
+        _transcript("resp_a", "msg_a", "Your booking is"),
+        _transcript("resp_a", "msg_a", " Monday at nine"),
+        _created("resp_b"),
+        _done("resp_a", "cancelled"),
+        _message_added("resp_b", "msg_b"),
+        _transcript("resp_b", "msg_b", "Sure, one moment."),
+        _done("resp_b", "completed"),
+    )
+
+    contents = {
+        item.id: item.content
+        for item in session._remote_chat_ctx.to_chat_ctx().items
+        if item.type == "message"
+    }
+    assert contents == {"msg_a": [], "msg_b": ["Sure, one moment."]}
+
+
+@pytest.mark.no_concurrent  # patches asyncio.sleep
+async def test_a_scheduled_reconnect_waits_for_a_response_created_while_it_waits() -> None:
+    # max_session_duration expires while response A streams, so the connection is recycled
+    # once A ends. The user interrupts A and the server starts B, which closes A: the
+    # recycle must wait for B as well, or B's function call is cut with the old connection
+    from aiohttp import WSMsgType, web
+    from aiohttp.test_utils import TestServer
+
+    # the session's recycle timer sleeps max_session_duration; that one sleep ends when
+    # the test says so, every other sleep is real
+    max_session_duration = 3600.25
+    expire = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float, result: Any = None) -> Any:
+        if delay == max_session_duration:
+            await expire.wait()
+            return result
+        return await real_sleep(delay, result)
+
+    go, finish = asyncio.Event(), asyncio.Event()
+    connections: list[web.WebSocketResponse] = []
+    log: list[str] = []
+
+    async def send(ws: web.WebSocketResponse, *events: dict[str, Any]) -> None:
+        for event in events:
+            await ws.send_json({"event_id": f"ev_{event['type']}", **event})
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        connections.append(ws)
+        await ws.send_json({"type": "session.created", "event_id": "ev_session", "session": {}})
+        async for msg in ws:
+            if msg.type is not WSMsgType.TEXT or msg.json()["type"] != "response.create":
+                continue
+            client_event_id = msg.json()["response"]["metadata"]["client_event_id"]
+            await send(ws, _created("resp_a", client_event_id), _message_added("resp_a", "msg_a"))
+            await go.wait()
+            await send(ws, _created("resp_b"))
+            await asyncio.sleep(0.02)  # B's call follows a moment after B starts
+            await send(ws, _done("resp_a", "cancelled"), _call_done("resp_b", "call_b", "lookup"))
+            await finish.wait()
+            log.append("resp_b done")
+            await send(ws, _done("resp_b", "completed"))
+        log.append(f"connection {len(connections)} closed")
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=max_session_duration)
+    with patch("asyncio.sleep", sleep):
+        session = model.session()
+        created: list[llm.GenerationCreatedEvent] = []
+        session.on("generation_created", created.append)
+        await asyncio.wait_for(session.generate_reply(), 5)
+    try:
+        expire.set()  # the recycle timer expires while A streams
+        await real_sleep(0)
+        go.set()
+        for _ in range(500):
+            if len(created) == 2:
+                break
+            await asyncio.sleep(0.01)
+
+        call = await asyncio.wait_for(created[1].function_stream.recv(), 5)
+        assert (call.call_id, call.name) == ("call_b", "lookup")
+
+        session._opts.max_session_duration = None  # keep the next connection open
+        finish.set()
+        for _ in range(500):
+            if len(connections) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert log == ["resp_b done", "connection 1 closed"]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
