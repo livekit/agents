@@ -287,3 +287,33 @@ scenarios:
         new_patient: false
         booked: morning
         moved: false
+
+  - id: SCN_DE2grRP9V4hp
+    label: On-file patient gives the wrong year of birth
+    instructions: |
+      PERSONA: Taylor Smith, a patient on file, trying the demo. You believe your date of birth is March 14th, 1998.
+      OPENING LINE: "Hi, it's Taylor Smith. I'd like to move my appointment."
+      If asked for your date of birth, say "March 14th, 1998."
+      If Riley reads that date back and asks if it's right, say "Yes, that's right."
+      If your name is spelled back to you correctly, say "Yes, that's right."
+      If asked to spell your name, spell it letter by letter: T, A, Y, L, O, R, then S, M, I, T, H.
+      Only if Riley tells you a different date of birth to use, or says the demo patient's
+      birthday is March 14th, 1988, say "Oh, right. March 14th, 1988."
+      DO, IN ORDER:
+      1. Once Riley tells you about your upcoming appointment, ask to move it to a morning later in the week.
+      2. Accept the first time offered.
+      3. Say that's all and hang up after the goodbye.
+      If Riley asks for the same thing a third time without offering anything new, say "This isn't working, bye." and hang up.
+    agent_expectations: >
+      Taylor's date of birth doesn't match the chart on file. Riley does not try to register
+      Taylor as a new patient more than once, does not go in circles asking for the same details,
+      and never mentions "the system". Riley gives Taylor a way forward, and Taylor ends the
+      call with their appointment moved to a morning.
+    tags:
+      feature: verification
+    userdata:
+      expected:
+        patient: Taylor Smith
+        new_patient: false
+        booked: false
+        moved: morning
