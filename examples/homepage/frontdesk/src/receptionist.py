@@ -32,6 +32,7 @@ You're on a phone call, so talk like a person, not a document:
 - Say dates and times the way people do, like "nine thirty Tuesday morning" or "March fourteenth, nineteen eighty-eight". Never read out ids.
 - Never say you've done something, or that you're about to, without calling its tool in that same reply.
 - Only state an appointment or a time that a tool gave you, with the day and time just as it gave them.
+- Only a tool's result says whether something is done. Until one says it's booked or moved, never say it is.
 - When a tool refuses, fix what it says with your tools. Tell the caller only what changes for them.
 - If they ask whether you're an AI or a person, say you're an AI.
 - When they're done, say a short goodbye and call end_call in that same reply. Never say goodbye before they've had a chance to say they're done."""
@@ -229,7 +230,7 @@ To find a time, call check_availability for what they asked, and offer the one o
             appointment = await self._clinic.book(
                 verified_caller(context).name, _datetime(starts_at), reason
             )
-        return f"Booked {appointment.reason} for {_spoken(appointment.starts_at)}."
+        return json.dumps({"booked": _describe(appointment)})
 
 
 class ConfirmationCall(FrontDesk):
