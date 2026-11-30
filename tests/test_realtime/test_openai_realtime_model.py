@@ -20,14 +20,23 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemTruncateEvent,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+from openai.types.realtime.realtime_conversation_item_function_call import (
+    RealtimeConversationItemFunctionCall,
+)
 
 from livekit import rtc
 from livekit.agents import AgentSession, APIConnectOptions, llm, utils
 from livekit.agents._exceptions import APIError
+from livekit.agents.llm._realtime.openai import _DiscardedGeneration, _ResponseGeneration
 from livekit.agents.llm._realtime.openai_types import RealtimeModels as CoreRealtimeModels
 from livekit.agents.llm.remote_chat_context import RemoteChatContext
 from livekit.agents.log import logger
@@ -1467,3 +1476,130 @@ async def test_an_item_anchored_to_a_deleted_one_is_appended() -> None:
     await session.update_chat_ctx(remote_ctx)
 
     assert sent == []
+
+
+def _generation_session() -> RealtimeSession:
+    session = RealtimeSession.__new__(RealtimeSession)
+    session._current_generation = None
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session._remote_chat_ctx = RemoteChatContext()
+    session._opts = SimpleNamespace(modalities=["audio", "text"])  # type: ignore[assignment]
+    session._realtime_model = SimpleNamespace(  # type: ignore[assignment]
+        label="openai",
+        model="gpt-realtime",
+        provider="openai",
+        _provider_label="openai",
+        capabilities=SimpleNamespace(audio_output=True),
+    )
+    session.emit = lambda *args, **kwargs: None  # type: ignore[method-assign,assignment]
+    session.send_event = lambda event: None  # type: ignore[method-assign,assignment]
+    return session
+
+
+def _response_created(response_id: str) -> ResponseCreatedEvent:
+    return ResponseCreatedEvent.construct(
+        type="response.created", response=SimpleNamespace(id=response_id, metadata=None)
+    )
+
+
+def _response_done(response_id: str) -> ResponseDoneEvent:
+    return ResponseDoneEvent.construct(
+        type="response.done",
+        response=SimpleNamespace(
+            id=response_id, status="completed", status_details=None, usage=None
+        ),
+    )
+
+
+def _message_added(response_id: str, item_id: str) -> ResponseOutputItemAddedEvent:
+    return ResponseOutputItemAddedEvent.construct(
+        type="response.output_item.added",
+        response_id=response_id,
+        item=SimpleNamespace(id=item_id, type="message"),
+    )
+
+
+def _audio_delta(response_id: str, item_id: str) -> ResponseAudioDeltaEvent:
+    return ResponseAudioDeltaEvent.construct(
+        type="response.output_audio.delta",
+        response_id=response_id,
+        item_id=item_id,
+        delta=base64.b64encode(b"\x00\x00" * 240).decode(),
+    )
+
+
+def _function_call_done(response_id: str, call_id: str) -> ResponseOutputItemDoneEvent:
+    return ResponseOutputItemDoneEvent.construct(
+        type="response.output_item.done",
+        response_id=response_id,
+        item=RealtimeConversationItemFunctionCall.construct(
+            id=f"item_{call_id}",
+            type="function_call",
+            call_id=call_id,
+            name="lookup",
+            arguments="{}",
+        ),
+    )
+
+
+def test_response_done_of_an_interrupted_response_does_not_close_the_next_one() -> None:
+    # the server starts response B when the user barges in, but the events of response A are
+    # still in flight: its audio and its response.done arrive after B's response.created
+    session = _generation_session()
+    session._handle_response_created(_response_created("resp_a"))
+    session._handle_response_output_item_added(_message_added("resp_a", "msg_a"))
+    generation_a = session._current_generation
+    assert isinstance(generation_a, _ResponseGeneration)
+
+    session._handle_response_created(_response_created("resp_b"))
+    generation_b = session._current_generation
+    assert isinstance(generation_b, _ResponseGeneration)
+    assert generation_b is not generation_a
+    # the streams of the interrupted response end instead of waiting for its response.done
+    assert generation_a.message_ch.closed
+    assert generation_a.function_ch.closed
+    assert generation_a._done_fut.done()
+
+    session._handle_response_output_item_added(_message_added("resp_b", "msg_b"))
+
+    # the trailing events of A name an item that only A has, they are not applied to B
+    session._handle_response_audio_delta(_audio_delta("resp_a", "msg_a"))
+    session._handle_response_output_item_added(_message_added("resp_a", "msg_a2"))
+    assert list(generation_b.messages) == ["msg_b"]
+
+    session._handle_response_done(_response_done("resp_a"))
+    assert session._current_generation is generation_b
+    assert not generation_b.message_ch.closed
+    assert not generation_b.function_ch.closed
+
+    # B keeps streaming, and its function call reaches the consumer
+    session._handle_response_audio_delta(_audio_delta("resp_b", "msg_b"))
+    assert generation_b.messages["msg_b"].audio_ch.qsize() == 1
+    session._handle_response_output_item_done(_function_call_done("resp_b", "call_b"))
+    assert generation_b.function_ch.qsize() == 1
+
+    session._handle_response_done(_response_done("resp_b"))
+    assert session._current_generation is None
+    assert generation_b.message_ch.closed
+
+
+def test_response_done_of_another_response_keeps_a_discarded_response_marker() -> None:
+    session = _generation_session()
+    session._discarded_event_ids.add("evt_discarded")
+    session._handle_response_created(
+        ResponseCreatedEvent.construct(
+            type="response.created",
+            response=SimpleNamespace(
+                id="resp_discarded", metadata={"client_event_id": "evt_discarded"}
+            ),
+        )
+    )
+    assert isinstance(session._current_generation, _DiscardedGeneration)
+
+    # the response.done of an older response is not the discarded response's own
+    session._handle_response_done(_response_done("resp_older"))
+    assert isinstance(session._current_generation, _DiscardedGeneration)
+
+    session._handle_response_done(_response_done("resp_discarded"))
+    assert session._current_generation is None

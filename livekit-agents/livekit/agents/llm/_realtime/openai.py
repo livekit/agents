@@ -273,6 +273,8 @@ class _ResponseGeneration:
     """timestamp when the response was created"""
     _first_token_timestamp: float | None = None
     """timestamp when the first token was received"""
+    _response_id: str | None = None
+    """id of the response this generation belongs to"""
 
     def _close(self) -> None:
         for msg in self.messages.values():
@@ -284,10 +286,11 @@ class _ResponseGeneration:
         self.message_ch.close()
 
 
+@dataclass
 class _DiscardedGeneration:
     """Marks a response cancelled before it surfaced, so its trailing events are skipped."""
 
-    pass
+    response_id: str | None = None
 
 
 # error codes that can never succeed on retry: the socket reconnects fine (the key is
@@ -1943,6 +1946,20 @@ class RealtimeSession(
             llm.InputSpeechStoppedEvent(user_transcription_enabled=user_transcription_enabled),
         )
 
+    def _is_stale_response(self, response_id: str | None) -> bool:
+        """Whether an event of `response_id` belongs to a response other than the current one.
+
+        The server can interrupt a response for a new one before the events of the old one
+        stop, so these must not be applied to the current generation.
+        """
+        generation = self._current_generation
+        return (
+            isinstance(generation, _ResponseGeneration)
+            and response_id is not None
+            and generation._response_id is not None
+            and response_id != generation._response_id
+        )
+
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         assert event.response.id is not None, "response.id is None"
 
@@ -1957,9 +1974,14 @@ class RealtimeSession(
             self.send_event(
                 ResponseCancelEvent(type="response.cancel", response_id=event.response.id)
             )
-            self._current_generation = _DiscardedGeneration()
+            self._current_generation = _DiscardedGeneration(response_id=event.response.id)
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
+
+        # never leave a previous generation open, e.g. when the server interrupts a response
+        # for a new one and the response.done of the old one is still in flight
+        if isinstance(self._current_generation, _ResponseGeneration):
+            self._close_current_generation()
 
         self._current_generation = _ResponseGeneration(
             message_ch=utils.aio.Chan(),
@@ -1967,6 +1989,7 @@ class RealtimeSession(
             messages={},
             _created_timestamp=time.time(),
             _done_fut=asyncio.Future(),
+            _response_id=event.response.id,
         )
 
         generation_ev = llm.GenerationCreatedEvent(
@@ -1989,6 +2012,8 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -2019,6 +2044,8 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
         item_id = event.item_id
         assert item_id is not None, "item_id is None"
         item_type = event.part.type
@@ -2207,6 +2234,8 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
         item_generation = self._current_generation.messages[event.item_id]
         if (
             item_generation.audio_ch.closed
@@ -2223,11 +2252,15 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(event.get("response_id")):
+            return
 
         item_id = event["item_id"]
         delta = event["delta"]
@@ -2244,6 +2277,8 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
         item_generation = self._current_generation.messages[event.item_id]
         if self._current_generation._first_token_timestamp is None:
             self._current_generation._first_token_timestamp = time.time()
@@ -2282,6 +2317,8 @@ class RealtimeSession(
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
+        if self._is_stale_response(getattr(event, "response_id", None)):
+            return
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -2321,7 +2358,13 @@ class RealtimeSession(
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
         if isinstance(self._current_generation, _DiscardedGeneration):
-            self._current_generation = None
+            discarded_id = self._current_generation.response_id
+            if discarded_id is None or event.response.id in (None, discarded_id):
+                self._current_generation = None
+            return
+
+        if self._is_stale_response(event.response.id):
+            # the response.done of a response that was already closed for a newer one
             return
 
         if self._current_generation is None:
