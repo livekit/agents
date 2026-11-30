@@ -1391,12 +1391,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 elif which == "pong" and server_msg.pong.last_timestamp == ping_timestamp:
                     pong_received.set()
                 elif which == "termination":
-                    user_task = self._loop.create_task(
-                        self._handle_termination(server_msg.termination),
-                        name="agent_job_termination",
-                    )
-                    self._job_lifecycle_tasks.add(user_task)
-                    user_task.add_done_callback(self._job_lifecycle_tasks.discard)
+                    self._handle_termination(server_msg.termination)
 
         tasks = [
             asyncio.create_task(_ping_task()),
@@ -1661,20 +1656,23 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
             wait_assignment = asyncio.Future[agent.JobAssignment]()
             self._pending_assignments[job_req.id] = wait_assignment
-            await self._queue_msg(availability_resp)
 
             # the job was accepted by the user, wait for the server assignment
             try:
-                await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
+                await self._queue_msg(availability_resp)
+                job_assign = await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
             except asyncio.TimeoutError:
-                self._pending_assignments.pop(job_req.id, None)
                 logger.warning(
                     f"assignment for job {job_req.id} timed out",
                     extra={"job_request": job_req, "agent_name": self._agent_name},
                 )
                 raise AssignmentTimeoutError() from None
+            finally:
+                pending = self._pending_assignments.pop(job_req.id, None)
 
-            job_assign = wait_assignment.result()
+            if pending is None:
+                return
+
             running_info = RunningJobInfo(
                 accept_arguments=args,
                 job=msg.job,
@@ -1745,22 +1743,31 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "enable_recording": assignment.job.enable_recording,
             },
         )
-        if assignment.job.id in self._pending_assignments:
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut = self._pending_assignments.pop(assignment.job.id)
-                fut.set_result(assignment)
+        pending = self._pending_assignments.get(assignment.job.id)
+        if pending is not None and not pending.done():
+            pending.set_result(assignment)
         else:
             logger.warning(
                 "received assignment for an unknown job",
                 extra={"job": MessageToDict(assignment.job), "agent_name": self._agent_name},
             )
 
-    async def _handle_termination(self, msg: agent.JobTermination) -> None:
-        proc = self._proc_pool.get_by_job_id(msg.job_id)
-        if not proc:
-            # safe to ignore
+    def _handle_termination(self, msg: agent.JobTermination) -> None:
+        pending = self._pending_assignments.get(msg.job_id)
+        if pending is not None and pending.done() and not pending.cancelled():
+            # Assignment arrived, but the job request task has yet to hand it to the pool.
+            self._pending_assignments.pop(msg.job_id)
             return
-        await proc.aclose()
+
+        # A failed thread executor can still report the job while the retry waits for a new one.
+        if self._proc_pool.cancel_waiting_job(msg.job_id):
+            return
+
+        proc = self._proc_pool.get_by_job_id(msg.job_id)
+        if proc is not None:
+            task = self._loop.create_task(proc.aclose(), name="agent_job_termination")
+            self._job_lifecycle_tasks.add(task)
+            task.add_done_callback(self._job_lifecycle_tasks.discard)
 
     async def _update_worker_status(self) -> None:
         job_cnt = len(self.active_jobs)

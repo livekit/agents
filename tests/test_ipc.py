@@ -444,7 +444,7 @@ async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
         with pytest.raises(RuntimeError, match="no process became available"):
             await pool.launch_job(_generate_fake_job())
 
-        assert pool._jobs_waiting_for_process == 0
+        assert not pool._jobs_waiting_for_process
         assert len(pool.processes) == 0
     finally:
         await pool.aclose()
