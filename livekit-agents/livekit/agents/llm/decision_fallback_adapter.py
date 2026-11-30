@@ -4,7 +4,7 @@ import asyncio
 import copy
 import dataclasses
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -147,7 +147,7 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         *,
         input: NotGivenOr[str | ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
-        audio: rtc.AudioFrame | list[rtc.AudioFrame] | None = None,
+        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:

@@ -6,7 +6,7 @@ import asyncio
 import copy
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Generic, Literal
 
@@ -243,7 +243,7 @@ class DecisionModel(
         *,
         input: NotGivenOr[str | ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
-        audio: rtc.AudioFrame | list[rtc.AudioFrame] | None = None,
+        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:
@@ -280,7 +280,11 @@ class DecisionModel(
         )
         definitions = copy.deepcopy(dict(decisions))
         _validate_decisions(definitions, capabilities=self.capabilities)
-        frame = rtc.combine_audio_frames(audio) if audio is not None else None
+        frame = None
+        if audio is not None:
+            # combine_audio_frames returns anything but a list unchanged
+            frames = audio if isinstance(audio, rtc.AudioFrame) else list(audio)
+            frame = rtc.combine_audio_frames(frames)
         if frame is not None:
             span.set_attribute("lk.decision_audio_duration", frame.duration)
         if isinstance(input, ChatContext):

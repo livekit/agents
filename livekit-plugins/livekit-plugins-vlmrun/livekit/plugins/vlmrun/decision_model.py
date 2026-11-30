@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -100,7 +100,7 @@ class DecisionModel(llm.DecisionModel):
         *,
         input: NotGivenOr[str | llm.ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
-        audio: rtc.AudioFrame | list[rtc.AudioFrame] | None = None,
+        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_CONN_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:

@@ -373,9 +373,10 @@ async def test_audio_fails_before_provider_request_without_audio_input() -> None
     assert model.requests == []
 
 
-async def test_audio_is_combined_and_passed_to_the_hook() -> None:
+@pytest.mark.parametrize("container", [list, tuple])
+async def test_audio_is_combined_and_passed_to_the_hook(container: type) -> None:
     model = AudioModel(DecisionResponse(results=valid_results()))
-    response = await evaluate(model, input="A support call.", audio=audio_frames(3))
+    response = await evaluate(model, input="A support call.", audio=container(audio_frames(3)))
     [(sent, audio)] = model.audio_requests
     assert sent == "A support call."
     assert audio.samples_per_channel == 4800
