@@ -20,6 +20,12 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemTruncateEvent,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseContentPartAddedEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
@@ -1467,3 +1473,343 @@ async def test_an_item_anchored_to_a_deleted_one_is_appended() -> None:
     await session.update_chat_ctx(remote_ctx)
 
     assert sent == []
+
+
+# --------------------------------------------------------------------------- #
+# overlapping responses: an interrupted response's last events arrive after the next one
+
+
+def _response_session() -> tuple[RealtimeSession, list[llm.GenerationCreatedEvent], list[Any]]:
+    """A session that handles server response events; returns its generations and metrics."""
+    model = RealtimeModel(api_key="fake")
+    session = RealtimeSession.__new__(RealtimeSession)
+    llm.RealtimeSession.__init__(session, model)
+    session._opts = replace(model._opts)
+    session._capabilities = replace(model.capabilities)
+    session._remote_chat_ctx = RemoteChatContext()
+    session._current_generation = None
+    session._current_response_id = None
+    session._superseded_generations = {}
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session.send_event = lambda event: None  # type: ignore[method-assign,assignment]
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+    return session, generations, metrics
+
+
+# the handler and event type the session's receive loop uses for each server event;
+# the transcript delta is passed on as the raw dict
+_RESPONSE_EVENT_HANDLERS: dict[str, tuple[str, Any]] = {
+    "response.created": ("_handle_response_created", ResponseCreatedEvent),
+    "response.output_item.added": (
+        "_handle_response_output_item_added",
+        ResponseOutputItemAddedEvent,
+    ),
+    "response.content_part.added": (
+        "_handle_response_content_part_added",
+        ResponseContentPartAddedEvent,
+    ),
+    "response.output_audio.delta": ("_handle_response_audio_delta", ResponseAudioDeltaEvent),
+    "response.output_audio_transcript.delta": ("_handle_response_audio_transcript_delta", None),
+    "response.output_item.done": ("_handle_response_output_item_done", ResponseOutputItemDoneEvent),
+    "response.done": ("_handle_response_done", ResponseDoneEvent),
+}
+
+
+def _receive(session: RealtimeSession, *events: dict[str, Any]) -> None:
+    for event in events:
+        handler, event_type = _RESPONSE_EVENT_HANDLERS[event["type"]]
+        getattr(session, handler)(event if event_type is None else event_type.construct(**event))
+
+
+def _created(response_id: str, client_event_id: str | None = None) -> dict[str, Any]:
+    metadata = {"client_event_id": client_event_id} if client_event_id else None
+    return {
+        "type": "response.created",
+        "response": {
+            "id": response_id,
+            "object": "realtime.response",
+            "status": "in_progress",
+            "output": [],
+            "metadata": metadata,
+        },
+    }
+
+
+def _message_added(response_id: str, item_id: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_item.added",
+        "response_id": response_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "object": "realtime.item",
+            "type": "message",
+            "role": "assistant",
+            "status": "in_progress",
+            "content": [],
+        },
+    }
+
+
+def _audio_part(response_id: str, item_id: str) -> dict[str, Any]:
+    return {
+        "type": "response.content_part.added",
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": 0,
+        "part": {"type": "audio"},
+    }
+
+
+def _audio(response_id: str, item_id: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_audio.delta",
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": 0,
+        "delta": base64.b64encode(b"\x00\x00" * 240).decode(),
+    }
+
+
+def _transcript(response_id: str, item_id: str, delta: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_audio_transcript.delta",
+        "response_id": response_id,
+        "item_id": item_id,
+        "output_index": 0,
+        "content_index": 0,
+        "delta": delta,
+    }
+
+
+def _message_done(response_id: str, item_id: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_item.done",
+        "response_id": response_id,
+        "output_index": 0,
+        "item": {
+            "id": item_id,
+            "object": "realtime.item",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [],
+        },
+    }
+
+
+def _call_done(response_id: str, call_id: str, name: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_item.done",
+        "response_id": response_id,
+        "output_index": 1,
+        "item": {
+            "id": f"item_{call_id}",
+            "object": "realtime.item",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": name,
+            "arguments": "{}",
+        },
+    }
+
+
+def _done(response_id: str, status: str, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "type": "response.done",
+        "response": {
+            "id": response_id,
+            "object": "realtime.response",
+            "status": status,
+            "output": [],
+            "usage": usage,
+        },
+    }
+
+
+async def _collect(stream: Any) -> list[Any]:
+    return [item async for item in stream]
+
+
+async def test_an_interrupted_response_does_not_drop_the_next_response() -> None:
+    # the user talks over response A and the server starts response B while A's last audio
+    # and its response.done are still on the way. Applied to B, they closed it: B's speech
+    # and its function call were dropped, the tool never ran and the conversation stalled.
+    session, generations, _ = _response_session()
+
+    _receive(
+        session,
+        _created("resp_a"),
+        _message_added("resp_a", "msg_a"),
+        _audio_part("resp_a", "msg_a"),
+        _audio("resp_a", "msg_a"),
+        _created("resp_b"),
+        _audio("resp_a", "msg_a"),
+        _done("resp_a", "cancelled"),
+        _message_added("resp_b", "msg_b"),
+        _audio_part("resp_b", "msg_b"),
+        _audio("resp_b", "msg_b"),
+        _transcript("resp_b", "msg_b", "one moment"),
+        _message_done("resp_b", "msg_b"),
+        _call_done("resp_b", "call_b", "lookup"),
+        _done("resp_b", "completed"),
+    )
+
+    first, second = generations
+    assert [call.name for call in await _collect(second.function_stream)] == ["lookup"]
+    (message,) = await _collect(second.message_stream)
+    assert message.message_id == "msg_b"
+    assert len(await _collect(message.audio_stream)) == 1
+    assert await _collect(message.text_stream) == ["one moment"]
+
+    # A was closed when B started, so its trailing audio went nowhere
+    (interrupted,) = await _collect(first.message_stream)
+    assert len(await _collect(interrupted.audio_stream)) == 1
+    assert await _collect(first.function_stream) == []
+    assert session._current_generation is None
+    assert session._superseded_generations == {}
+
+
+def test_a_superseded_response_still_reports_its_usage() -> None:
+    session, _, metrics = _response_session()
+
+    _receive(
+        session,
+        _created("resp_a"),
+        _created("resp_b"),
+        _done("resp_a", "cancelled", {"input_tokens": 10, "output_tokens": 7, "total_tokens": 17}),
+        _done("resp_b", "completed", {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}),
+    )
+
+    assert [(m.request_id, m.cancelled, m.output_tokens) for m in metrics] == [
+        ("resp_a", True, 7),
+        ("resp_b", False, 3),
+    ]
+
+
+async def test_a_late_discarded_response_leaves_the_streaming_one_alone() -> None:
+    # a generate_reply that timed out is created after another response started streaming;
+    # it is cancelled, and it must not take the streaming response's place
+    session, generations, _ = _response_session()
+    session._discarded_event_ids.add("reply_timed_out")
+    sent: list[Any] = []
+    session.send_event = sent.append  # type: ignore[method-assign,assignment]
+
+    _receive(
+        session,
+        _created("resp_b"),
+        _created("resp_late", client_event_id="reply_timed_out"),
+        _message_added("resp_late", "msg_late"),
+        _done("resp_late", "cancelled"),
+        _call_done("resp_b", "call_b", "lookup"),
+        _done("resp_b", "completed"),
+    )
+
+    assert [(event.type, event.response_id) for event in sent] == [("response.cancel", "resp_late")]
+    (generation,) = generations
+    assert [call.name for call in await _collect(generation.function_stream)] == ["lookup"]
+    assert await _collect(generation.message_stream) == []
+
+
+async def test_events_without_a_response_id_reach_the_current_response() -> None:
+    # providers that leave response_id out keep the single-response behavior
+    session, generations, _ = _response_session()
+    events = [
+        _message_added("resp_a", "msg_a"),
+        _audio("resp_a", "msg_a"),
+        _message_done("resp_a", "msg_a"),
+        _call_done("resp_a", "call_a", "lookup"),
+    ]
+    for event in events:
+        del event["response_id"]
+
+    _receive(session, _created("resp_a"), *events, _done("resp_a", "completed"))
+
+    (generation,) = generations
+    assert [call.name for call in await _collect(generation.function_stream)] == ["lookup"]
+    (message,) = await _collect(generation.message_stream)
+    assert len(await _collect(message.audio_stream)) == 1
+
+
+async def _start_interrupted_response_server() -> Any:
+    """A realtime server that answers response.create with response A, then starts
+    response B (as server VAD does when the user talks over A) before A's last text delta
+    and its response.done arrive; B calls `lookup`."""
+    from aiohttp import WSMsgType, web
+    from aiohttp.test_utils import TestServer
+
+    def text_delta(delta: str) -> dict[str, Any]:
+        return {
+            "type": "response.output_text.delta",
+            "response_id": "resp_a",
+            "item_id": "msg_a",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": delta,
+        }
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "ev_session", "session": {}})
+        async for msg in ws:
+            if msg.type is not WSMsgType.TEXT:
+                continue
+            event = msg.json()
+            if event["type"] != "response.create":
+                continue
+            for server_event in (
+                _created("resp_a", event["response"]["metadata"]["client_event_id"]),
+                _message_added("resp_a", "msg_a"),
+                text_delta("Thanks for"),
+                _created("resp_b"),
+                text_delta(" waiting"),
+                _done("resp_a", "cancelled"),
+                _call_done("resp_b", "call_b", "lookup"),
+                _done("resp_b", "completed"),
+            ):
+                await ws.send_json({"event_id": f"ev_{server_event['type']}", **server_event})
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+async def test_the_next_responses_function_call_survives_an_interrupted_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = await _start_interrupted_response_server()
+    model = _server_model(server)
+    session = model.session()
+    created: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", created.append)
+    try:
+        with caplog.at_level(logging.ERROR, logger="livekit.agents"):
+            first = await asyncio.wait_for(session.generate_reply(), 5)
+            (message,) = await asyncio.wait_for(_collect(first.message_stream), 5)
+            assert await _collect(message.text_stream) == ["Thanks for"]
+
+            for _ in range(500):
+                if len(created) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            second = created[1]
+            assert not second.user_initiated
+            calls = await asyncio.wait_for(_collect(second.function_stream), 5)
+            assert [(call.call_id, call.name) for call in calls] == [("call_b", "lookup")]
+
+        assert "failed to handle event" not in caplog.text
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()

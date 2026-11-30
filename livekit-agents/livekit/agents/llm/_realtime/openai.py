@@ -959,6 +959,12 @@ class RealtimeSession(
         self._reset_input_turn_state()
 
         self._current_generation: _ResponseGeneration | _DiscardedGeneration | None = None
+        # id of the response held by _current_generation. A response-scoped event that names
+        # another response belongs to one that was superseded, and must not touch this one.
+        self._current_response_id: str | None = None
+        # responses closed because a newer one was created before their response.done
+        # (the user interrupted them); kept until that response.done to report their usage
+        self._superseded_generations: dict[str, _ResponseGeneration] = {}
         self._remote_chat_ctx = llm.remote_chat_context.RemoteChatContext()
 
         self._update_chat_ctx_lock = asyncio.Lock()
@@ -1059,6 +1065,7 @@ class RealtimeSession(
             self._response_created_futures.clear()
             self._discarded_event_ids.clear()
             self._close_current_generation("session reconnection")
+            self._superseded_generations.clear()
 
             logger.debug(f"reconnected to {self._realtime_model._provider_label}")
             self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
@@ -1105,6 +1112,7 @@ class RealtimeSession(
             # generate_reply futures so consumers don't hang and callers don't wait
             # out their timeout
             self._close_current_generation("session closed")
+            self._superseded_generations.clear()
             for fut in self._response_created_futures.values():
                 if not fut.done():
                     fut.set_exception(llm.RealtimeError("realtime session closed"))
@@ -1885,11 +1893,13 @@ class RealtimeSession(
         """
         if isinstance(self._current_generation, _DiscardedGeneration):
             self._current_generation = None
+            self._current_response_id = None
             return
 
         if self._current_generation is None or self._current_generation._done_fut.done():
             return
 
+        self._current_response_id = None
         for generation in self._current_generation.messages.values():
             generation.text_ch.close()
             generation.audio_ch.close()
@@ -1957,10 +1967,32 @@ class RealtimeSession(
             self.send_event(
                 ResponseCancelEvent(type="response.cancel", response_id=event.response.id)
             )
-            self._current_generation = _DiscardedGeneration()
             logger.warning("discarding response that arrived after it was timed out or interrupted")
+            if (
+                isinstance(self._current_generation, _ResponseGeneration)
+                and not self._current_generation._done_fut.done()
+            ):
+                # another response is streaming: keep it. The discarded response's events
+                # name a different response, so they are skipped as stale.
+                return
+            # the placeholder is never stale, so its events reach the handlers that skip it
+            self._current_generation = _DiscardedGeneration()
+            self._current_response_id = None
             return
 
+        if (
+            isinstance(self._current_generation, _ResponseGeneration)
+            and not self._current_generation._done_fut.done()
+        ):
+            # the server only creates a response after the previous one ended, but that
+            # response's trailing events (its last audio, its response.done) can still be on
+            # the way, e.g. when the user interrupted it. Close it now and keep it until its
+            # response.done, so those events never reach the new response.
+            if self._current_response_id is not None:
+                self._superseded_generations[self._current_response_id] = self._current_generation
+            self._close_current_generation()
+
+        self._current_response_id = event.response.id
         self._current_generation = _ResponseGeneration(
             message_ch=utils.aio.Chan(),
             function_ch=utils.aio.Chan(),
@@ -1985,7 +2017,35 @@ class RealtimeSession(
 
         self.emit("generation_created", generation_ev)
 
+    def _is_stale_response_event(self, response_id: str | None) -> bool:
+        """Whether a response-scoped event belongs to a response that is no longer current.
+
+        A new response can be created before the previous response's trailing events
+        arrive: its last audio deltas and its ``response.done`` are often still on the way
+        when the user interrupts it. Applied to ``_current_generation``, they would close the
+        new response, and its speech and function calls would be dropped.
+
+        Args:
+            response_id: The ``response_id`` the event names, or None if it names none.
+
+        Returns:
+            True when the event must be skipped: it names a response other than the current
+            one, or no response is in progress. Events without an id, and the discarded
+            placeholder (whose handlers skip everything), are never stale.
+        """
+        if isinstance(self._current_generation, _DiscardedGeneration):
+            return False
+        if self._current_generation is None:
+            return True
+        return (
+            response_id is not None
+            and self._current_response_id is not None
+            and response_id != self._current_response_id
+        )
+
     def _handle_response_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2016,6 +2076,8 @@ class RealtimeSession(
             self._current_generation.messages[item_id] = item_generation
 
     def _handle_response_content_part_added(self, event: ResponseContentPartAddedEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2204,6 +2266,8 @@ class RealtimeSession(
             self.emit("metrics_collected", stt_metrics)
 
     def _handle_response_text_delta(self, event: ResponseTextDeltaEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2220,11 +2284,15 @@ class RealtimeSession(
         item_generation.audio_transcript += event.delta
 
     def _handle_response_text_done(self, event: ResponseTextDoneEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
+        if self._is_stale_response_event(event.get("response_id")):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2241,6 +2309,8 @@ class RealtimeSession(
         item_generation.audio_transcript += delta
 
     def _handle_response_audio_delta(self, event: ResponseAudioDeltaEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2262,7 +2332,9 @@ class RealtimeSession(
                 )
             )
 
-    def _handle_response_audio_done(self, _: ResponseAudioDoneEvent) -> None:
+    def _handle_response_audio_done(self, event: ResponseAudioDoneEvent) -> None:
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2279,6 +2351,8 @@ class RealtimeSession(
         ):
             remote_item.item.arguments = event.item.arguments
 
+        if self._is_stale_response_event(getattr(event, "response_id", None)):
+            return
         if isinstance(self._current_generation, _DiscardedGeneration):
             return
         assert self._current_generation is not None, "current_generation is None"
@@ -2320,38 +2394,62 @@ class RealtimeSession(
         )
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
-            self._current_generation = None
+        response_id = event.response.id
+        if response_id is not None and (
+            superseded := self._superseded_generations.pop(response_id, None)
+        ):
+            # a response closed when a newer one was created: its streams are already
+            # closed, so only finish its history and report it. The current response
+            # is left alone.
+            self._finish_generation(superseded)
+            self._emit_response_metrics(superseded, event)
+            self._handle_response_done_but_not_complete(event)
             return
 
-        if self._current_generation is None:
-            return  # OpenAI has a race condition where we could receive response.done without any previous response.created (This happens generally during interruption)  # noqa: E501
+        # covers the race where response.done arrives without a previous
+        # response.created (generally during interruption): no generation is in progress
+        if self._is_stale_response_event(response_id):
+            return
+
+        if isinstance(self._current_generation, _DiscardedGeneration):
+            self._current_generation = None
+            self._current_response_id = None
+            return
 
         assert self._current_generation is not None, "current_generation is None"
+        generation = self._current_generation
+        self._finish_generation(generation)
+        self._current_generation = None
+        self._current_response_id = None
 
-        created_timestamp = self._current_generation._created_timestamp
-        first_token_timestamp = self._current_generation._first_token_timestamp
+        self._emit_response_metrics(generation, event)
+        self._handle_response_done_but_not_complete(event)
 
-        for generation in self._current_generation.messages.values():
-            if not generation.modalities.done():
-                generation.modalities.set_result(self._opts.modalities)
+    def _finish_generation(self, generation: _ResponseGeneration) -> None:
+        """Close a generation's streams and record its transcripts in the remote history."""
+        for message in generation.messages.values():
+            if not message.modalities.done():
+                message.modalities.set_result(self._opts.modalities)
 
-        for item_id, item_generation in self._current_generation.messages.items():
+        for item_id, item_generation in generation.messages.items():
             if (remote_item := self._remote_chat_ctx.get(item_id)) and isinstance(
                 remote_item.item, llm.ChatMessage
             ):
                 remote_item.item.content.append(item_generation.audio_transcript)
 
-        self._current_generation._close()
+        generation._close()
 
         # _done_fut only tells the reconnect branch of _run_ws that the generation ended.
         # _handle_response_done_but_not_complete reports a failed response.
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._current_generation._done_fut.set_result(None)
+            generation._done_fut.set_result(None)
 
-        self._current_generation = None
-
-        # calculate metrics
+    def _emit_response_metrics(
+        self, generation: _ResponseGeneration, event: ResponseDoneEvent
+    ) -> None:
+        """Emit the metrics of a finished response, from its response.done usage."""
+        created_timestamp = generation._created_timestamp
+        first_token_timestamp = generation._first_token_timestamp
         usage = (
             event.response.usage.model_dump(exclude_defaults=True) if event.response.usage else {}
         )
@@ -2395,7 +2493,6 @@ class RealtimeSession(
             ),
         )
         self.emit("metrics_collected", metrics)
-        self._handle_response_done_but_not_complete(event)
 
     def _handle_response_done_but_not_complete(self, event: ResponseDoneEvent) -> None:
         """Handle response done but not complete, i.e. cancelled, incomplete or failed.
