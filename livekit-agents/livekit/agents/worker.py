@@ -1714,7 +1714,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 assigned_mono=time.monotonic(),
             )
 
-            await self._launch_job(running_info)
+            try:
+                await self._launch_job(running_info)
+            except Exception:
+                update = agent.UpdateJobStatus(job_id=job_req.id, status=agent.JobStatus.JS_FAILED)
+                with contextlib.suppress(utils.aio.ChanClosed):
+                    await self._queue_msg(agent.WorkerMessage(update_job=update))
+                raise
 
         job_req = JobRequest(job=msg.job, on_reject=_on_reject, on_accept=_on_accept)
 

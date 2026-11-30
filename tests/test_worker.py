@@ -743,6 +743,45 @@ async def test_job_termination_during_assignment(assigned: bool) -> None:
     assert not server._pending_assignments
 
 
+@pytest.mark.parametrize("launch_failed", [False, True], ids=["succeeded", "failed"])
+async def test_worker_reports_terminal_status_if_assigned_job_fails_to_launch(
+    launch_failed: bool,
+) -> None:
+    server = AgentServer()
+    server._loop = asyncio.get_running_loop()
+    server._pending_assignments = {}
+    server._job_lifecycle_tasks = set()
+    server._reserved_slots = 0
+    server._request_fnc = lambda request: request.accept()
+    launch_error = RuntimeError("launch attempts exhausted") if launch_failed else None
+    wait_for_launch = AsyncMock(side_effect=launch_error)
+    server._proc_pool = MagicMock(
+        launch_job=MagicMock(return_value=MagicMock(wait_for_launch=wait_for_launch))
+    )
+    job = agent.Job(id="AJ_launch")
+    updates: list[agent.UpdateJobStatus] = []
+
+    async def queue_msg(message: agent.WorkerMessage) -> None:
+        if message.HasField("availability"):
+            server._handle_assignment(agent.JobAssignment(job=job, token="test-token"))
+        elif message.HasField("update_job"):
+            updates.append(message.update_job)
+
+    with (
+        patch.object(server, "_refresh_worker_load"),
+        patch.object(server, "_is_available", return_value=True),
+        patch.object(server, "_queue_msg", side_effect=queue_msg),
+    ):
+        await server._answer_availability(agent.AvailabilityRequest(job=job))
+        await asyncio.gather(*server._job_lifecycle_tasks)
+
+    wait_for_launch.assert_awaited_once()
+    if launch_failed:
+        assert updates == [agent.UpdateJobStatus(job_id=job.id, status=agent.JobStatus.JS_FAILED)]
+    else:
+        assert not updates
+
+
 # -- token mode: LIVEKIT_TOKEN without an API key and secret
 
 _WORKER_TOKEN = "worker-token-without-secret"

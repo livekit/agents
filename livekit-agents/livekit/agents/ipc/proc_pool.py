@@ -30,6 +30,8 @@ MAX_CONCURRENT_INITIALIZATIONS = min(math.ceil(get_cpu_monitor().cpu_count()), 4
 
 
 class JobLaunchHandle:
+    """Controls a scheduled job launch until an executor takes the job."""
+
     def __init__(self, pool: ProcPool, info: RunningJobInfo) -> None:
         self._job_id = info.job.id
         self._termination: asyncio.Future[None] = pool._loop.create_future()
@@ -37,7 +39,7 @@ class JobLaunchHandle:
         self._task = pool._loop.create_task(pool._launch_job(info, self))
 
     def cancel(self) -> bool:
-        """Cancel the wait for an executor. Return whether the launch can be canceled."""
+        """Cancel the launch if it is waiting for an executor. Return whether it was waiting."""
         if self._task.done() or not self._waiting_for_executor:
             return False
         if not self.cancelled():
@@ -52,6 +54,11 @@ class JobLaunchHandle:
         return self._termination.done()
 
     async def wait_for_launch(self) -> None:
+        """Wait for dispatch or cancellation.
+
+        Raises the launch error if dispatch fails. Call `cancelled()` to check
+        whether the launch was canceled after this method returns.
+        """
         await self._task
 
 
@@ -204,6 +211,10 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         raise RuntimeError(f"no process became available after {MAX_ACQUIRE_ATTEMPTS} attempts")
 
     def launch_job(self, info: RunningJobInfo) -> JobLaunchHandle:
+        """Schedule the launch immediately and return its handle.
+
+        Use `JobLaunchHandle.wait_for_launch()` to wait for dispatch or cancellation.
+        """
         return JobLaunchHandle(self, info)
 
     async def _launch_job(self, info: RunningJobInfo, handle: JobLaunchHandle) -> None:
