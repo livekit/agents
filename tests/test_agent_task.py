@@ -224,6 +224,63 @@ async def test_task_group_validates_regression_targets(
         assert entered[-1] == "address"
 
 
+async def test_task_group_runs_an_already_queued_regression_target_once() -> None:
+    entered: list[str] = []
+    ready = asyncio.Event()
+    completed = asyncio.Event()
+
+    class Step(FinishTask):
+        def __init__(self, step_name: str) -> None:
+            super().__init__()
+            self._step_name = step_name
+
+        async def on_enter(self) -> None:
+            entered.append(self._step_name)
+            await self.session.say(f"{self._step_name} ready")
+            ready.set()
+
+    class Parent(Agent):
+        async def on_enter(self) -> None:
+            await (
+                TaskGroup(summarize_chat_ctx=False)
+                .add(lambda: Step("email"), id="email", description="collect email")
+                .add(lambda: Step("phone"), id="phone", description="collect phone")
+                .add(lambda: Step("address"), id="address", description="collect address")
+            )
+            completed.set()
+
+    llm = FakeLLM(
+        fake_responses=[
+            _reply("finish email", "", _tool_call("finish", "c1")),
+            _reply(
+                "correct email", "", _tool_call("out_of_scope", "c2", '{"task_ids": ["email"]}')
+            ),
+            _reply(
+                "correct phone", "", _tool_call("out_of_scope", "c3", '{"task_ids": ["phone"]}')
+            ),
+            _reply("finish phone", "", _tool_call("finish", "c4")),
+            _reply("finish email again", "", _tool_call("finish", "c5")),
+            _reply("finish address", "", _tool_call("finish", "c6")),
+        ]
+    )
+    async with AgentSession(llm=llm) as sess:
+        await sess.start(Parent(instructions="collect contact details"))
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        for turn, next_step in [
+            ("finish email", "phone"),
+            ("correct email", "email"),
+            ("correct phone", "phone"),
+            ("finish phone", "email"),
+            ("finish email again", "address"),
+        ]:
+            await asyncio.wait_for(sess.run(user_input=turn), timeout=5)
+            assert entered[-1] == next_step
+
+        await asyncio.wait_for(sess.run(user_input="finish address"), timeout=5)
+        await asyncio.wait_for(completed.wait(), timeout=5)
+        assert entered == ["email", "phone", "email", "phone", "email", "address"]
+
+
 async def test_tool_resumes_in_the_run_after_task_completes_in_on_enter() -> None:
     class InstantTask(AgentTask[str]):
         async def on_enter(self) -> None:
