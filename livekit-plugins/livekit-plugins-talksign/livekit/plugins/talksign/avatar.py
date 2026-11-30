@@ -19,7 +19,7 @@ import contextlib
 from typing import Any
 
 from livekit import rtc
-from livekit.agents import NOT_GIVEN, AgentSession, NotGivenOr, utils
+from livekit.agents import NOT_GIVEN, AgentSession, NotGivenOr, get_job_context, utils
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.events import SpeechCreatedEvent
 from livekit.agents.voice.io import TextOutput
@@ -30,6 +30,41 @@ from talksign.video import EchoFrameSource
 from .log import logger
 
 _TRACK_NAME = "talksign_avatar"
+
+
+def _agent_identity(room: rtc.Room) -> str:
+    """The agent participant's identity, without touching ``room.local_participant`` before the
+    room is connected (that raises). Empty when not known yet; filled in once connected."""
+    job_ctx = get_job_context(required=False)
+    if job_ctx is not None:
+        with contextlib.suppress(Exception):
+            identity = job_ctx.token_claims().identity
+            if identity:
+                return identity
+    if room.isconnected():
+        return room.local_participant.identity
+    return ""
+
+
+def _session_started(session: AgentSession) -> bool:
+    return bool(getattr(session, "_started", False))
+
+
+async def _wait_connected(room: rtc.Room) -> None:
+    if room.isconnected():
+        return
+    connected: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def _on_state(state: rtc.ConnectionState.ValueType) -> None:
+        if state == rtc.ConnectionState.CONN_CONNECTED and not connected.done():
+            connected.set_result(None)
+
+    room.on("connection_state_changed", _on_state)
+    try:
+        if not room.isconnected():
+            await connected
+    finally:
+        room.off("connection_state_changed", _on_state)
 
 
 class TalksignException(Exception):
@@ -115,6 +150,8 @@ class AvatarSession(BaseAvatarSession):
 
     @property
     def avatar_identity(self) -> str:
+        if not self._identity and self._room is not None and self._room.isconnected():
+            self._identity = self._room.local_participant.identity
         return self._identity
 
     @property
@@ -127,7 +164,9 @@ class AvatarSession(BaseAvatarSession):
         return self._source is not None and self._source.is_signing
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
-        self._identity = room.local_participant.identity
+        # Works before the room is connected (the documented order is avatar.start() before
+        # session.start(), which connects the room): the job token names the agent.
+        self._identity = _agent_identity(room)
         self._source = EchoFrameSource.from_client(
             self._client,
             avatar=self._avatar_id,
@@ -144,13 +183,20 @@ class AvatarSession(BaseAvatarSession):
         self._video_source = rtc.VideoSource(self._width, self._height)
         self._attach_text_output(agent_session)
         agent_session.on("speech_created", self._on_speech_created)
+        agent_session.on("agent_state_changed", self._on_agent_state_changed)
         self._video_task = asyncio.create_task(self._run(room), name="talksign_avatar_video")
         logger.debug("talksign avatar started", extra={"avatar": self._avatar_id})
 
     # -- text in ----------------------------------------------------------------------
     def _attach_text_output(self, session: AgentSession) -> None:
         """Puts our text output at the head of the transcription chain, and keeps it there when
-        RoomIO (or anything else) replaces the transcription output later."""
+        RoomIO (or anything else) replaces the transcription output later.
+
+        Before the session has started there is usually no transcription output yet. Setting one
+        then would make ``AgentSession.start`` turn RoomIO's text output off (room participants
+        would lose transcripts), so we wait for RoomIO's output and wrap it. If the session starts
+        without any transcription output, we attach on our own (see ``_on_agent_state_changed``).
+        """
         output = session.output
         self._orig_tr_changed = output._transcription_changed
 
@@ -159,13 +205,24 @@ class AvatarSession(BaseAvatarSession):
             if self._closed:
                 return
             sink = output.transcription
-            if sink is not None and isinstance(sink, _SigningTextOutput):
+            if isinstance(sink, _SigningTextOutput):
                 return
+            if sink is None and not _session_started(session):
+                return  # wait for RoomIO's transcription output
             self._text_out = _SigningTextOutput(self, next_in_chain=sink)
             output.transcription = self._text_out
 
         output._transcription_changed = _changed
         _changed()
+
+    def _on_agent_state_changed(self, _ev: Any) -> None:
+        # The session has started: attach now if no transcription output appeared to wrap.
+        session = self._session
+        if session is None or self._closed or self._text_out is not None:
+            return
+        if session.output.transcription is None:
+            self._text_out = _SigningTextOutput(self, next_in_chain=None)
+            session.output.transcription = self._text_out
 
     def _detach_text_output(self, session: AgentSession) -> None:
         output = session.output
@@ -199,6 +256,9 @@ class AvatarSession(BaseAvatarSession):
     async def _run(self, room: rtc.Room) -> None:
         assert self._source is not None and self._video_source is not None
         try:
+            await _wait_connected(room)  # avatar.start() may run before the room connects
+            if not self._identity:
+                self._identity = room.local_participant.identity
             track = rtc.LocalVideoTrack.create_video_track(_TRACK_NAME, self._video_source)
             options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
             self._publication = await room.local_participant.publish_track(track, options)
@@ -219,6 +279,7 @@ class AvatarSession(BaseAvatarSession):
         room = self._room
         if self._session is not None:
             self._session.off("speech_created", self._on_speech_created)
+            self._session.off("agent_state_changed", self._on_agent_state_changed)
             self._detach_text_output(self._session)
             self._session = None
         if self._video_task is not None:
