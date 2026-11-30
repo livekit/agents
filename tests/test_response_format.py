@@ -4,7 +4,8 @@ from typing import Literal
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
+from typing_extensions import TypeAliasType
 
 from livekit.agents.llm.utils import (
     _json_schema_allows_null,  # null-acceptance checker; asserts the wire schema
@@ -123,3 +124,40 @@ def test_nullable_literal_response_schema_accepts_null_and_the_literals(
         validator.validate(payload)
     with pytest.raises(ValidationError):
         validator.validate({"value": "invalid"})
+
+
+def test_nullable_type_alias_response_schema() -> None:
+    choice_alias = TypeAliasType("_ChoiceAlias", Literal["accept", "reject"] | None)
+
+    class _AliasResponse(BaseModel):
+        verdict: choice_alias
+        described_verdict: choice_alias = Field(description="Explained verdict")
+
+    wire_schema = to_openai_response_format(_AliasResponse)["json_schema"]["schema"]
+    assert wire_schema["$defs"]["_ChoiceAlias"] == {
+        "type": ["string", "null"],
+        "enum": ["accept", "reject", None],
+    }
+    assert wire_schema["properties"]["described_verdict"] == {
+        "description": "Explained verdict",
+        "type": ["string", "null"],
+        "enum": ["accept", "reject", None],
+    }
+
+    validator = Draft202012Validator(wire_schema)
+    for valid_payload in (
+        {"verdict": None, "described_verdict": None},
+        {"verdict": "accept", "described_verdict": "reject"},
+        {"verdict": None, "described_verdict": "accept"},
+    ):
+        _AliasResponse.model_validate(valid_payload)
+        validator.validate(valid_payload)
+
+    for invalid_payload in (
+        {"verdict": "invalid", "described_verdict": "accept"},
+        {"verdict": None, "described_verdict": "invalid"},
+    ):
+        with pytest.raises(PydanticValidationError):
+            _AliasResponse.model_validate(invalid_payload)
+        with pytest.raises(ValidationError):
+            validator.validate(invalid_payload)

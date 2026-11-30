@@ -61,7 +61,7 @@ def _ensure_strict_json_schema(
     defs = json_schema.get("$defs")
     if is_dict(defs):
         for def_name, def_schema in defs.items():
-            _ensure_strict_json_schema(
+            defs[def_name] = _ensure_strict_json_schema(
                 def_schema,
                 path=(*path, "$defs", def_name),
                 root=root,
@@ -71,7 +71,7 @@ def _ensure_strict_json_schema(
     definitions = json_schema.get("definitions")
     if is_dict(definitions):
         for definition_name, definition_schema in definitions.items():
-            _ensure_strict_json_schema(
+            definitions[definition_name] = _ensure_strict_json_schema(
                 definition_schema,
                 path=(*path, "definitions", definition_name),
                 root=root,
@@ -222,15 +222,19 @@ def _ensure_strict_json_schema(
                 continue
 
             t = non_null["type"]
-            non_null["type"] = [t, "null"] if isinstance(t, str) else t
-            enum = non_null.get("enum")
-            if is_list(enum):
+            simplified = dict(non_null)
+            if isinstance(t, str):
+                simplified["type"] = [t, "null"]
+            elif is_list(t) and "null" not in t:
+                simplified["type"] = [*t, "null"]
+            enum = simplified.get("enum")
+            if is_list(enum) and None not in enum:
                 # the list is shared with the `$defs` entry this branch was expanded from
-                non_null["enum"] = [*enum, None]
+                simplified["enum"] = [*enum, None]
 
             json_schema = {
                 k: v for k, v in json_schema.items() if k not in ("anyOf", "oneOf")
-            } | non_null
+            } | simplified
             break
 
     return json_schema
