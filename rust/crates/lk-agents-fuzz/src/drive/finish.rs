@@ -413,6 +413,8 @@ pub enum Ending {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub ending: Ending,
+    /// Conversation-search activity sampled before runner-assisted release; default for authored cases.
+    pub tool_activity: crate::record::ToolActivity,
     /// The run's dispatch order, folded (`Run::dispatch_order`).
     pub dispatch_order: u64,
     pub case: Case,

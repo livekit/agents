@@ -16,9 +16,9 @@ use crate::{
     drive::{Case, Outcome, Policy, Run, Setup},
     fakes::{MS_PER_WORD, Timing, delay, measured},
     input::{
-        AGENT_TURNS, AgentText, Confidence, ConsoleAsk, Count, HookAnswer, Input, Make, Millis,
-        NAMES, Ref, RoomIn, RtEvent, Sampler, Speaker, ToolAnswer, ToolArgs, TurnMode, USER_TURNS,
-        UserText,
+        AGENT_TURNS, AgentText, Confidence, ConsoleAsk, Count, HookAnswer, Input, KEYTERM_SETS,
+        Make, Millis, Ref, RoomIn, RtEvent, Sampler, Speaker, ToolAnswer, ToolArgs, TurnMode,
+        USER_TURNS, UserText,
     },
     record::{Detail, Kind, Sink, Tag},
 };
@@ -26,6 +26,7 @@ use crate::{
 mod microphone;
 mod providers;
 mod speaker;
+mod tools;
 
 pub use providers::{STT_MODELS, SttModel};
 use providers::{SttKnobs, recogniser, recogniser_noise};
@@ -34,7 +35,8 @@ use speaker::Playback;
 
 // Every actor acts only on what it observed: a recogniser transcribes only audio forwarded to it,
 // a speaker reports only audio it was handed. Persona, Host, Providers and the uniform-move rate
-// are drawn once per run. There are no per-variant weights: every attempt to aim at a variant
+// are drawn once per run. Unmeasured persona ranges and scenario/fault rates below are search
+// assumptions, not fitted human behavior. There are no per-variant weights: every attempt to aim at a variant
 // lost on the survey's yardstick.
 
 /// Who is on the line, drawn once per run. Each rate's range is bounded so every caller is still
@@ -417,46 +419,23 @@ impl Dials {
 }
 
 async fn converse_in(
-    mut setup: Setup,
+    setup: Setup,
     seed: u64,
     budget: usize,
     dials: Dials,
     policy: Policy,
 ) -> Outcome {
-    // A provider delay strays from the measured ones as often as the run makes a uniform move.
-    setup.stray = dials.randomness / (1.0 + dials.randomness);
-    let mut talk = Talk {
-        run: Run::start(&setup, seed, policy).await,
-        outcome: Outcome {
-            case: Case { setup, schedule: seed, policy, ..Case::default() },
-            ..Outcome::default()
-        },
-        rng: Rng::with_seed(seed),
-        budget,
-        unanswered: BTreeSet::new(),
-        playback: Default::default(),
-        planned: BTreeSet::new(),
-        streams: BTreeMap::new(),
-        delivered: 0,
-        ms_per_word: measured(&mut Rng::with_seed(seed ^ 0x0076_6f69_6365), &MS_PER_WORD),
-        turn_words: 0,
-        speaker: None,
-        current_speaker: None,
-        // Each per-run draw has its own stream off the seed -- the words "Persona" and "Host" as
-        // bytes -- so a caller and a program never share a coin, and adding a rate to one never
-        // changes the other.
-        persona: Persona::draw(&mut Rng::with_seed(seed ^ 0x0050_6572_736f_6e61)),
-        host: Host::draw(&mut Rng::with_seed(seed ^ 0x0000_0000_486f_7374)),
-        providers: Providers::draw(seed),
-        randomness: dials.randomness,
-        call_length_ms: dials.call_length_ms,
-        ending: false,
-        tasks: Rng::with_seed(seed ^ 0x0000_0056_5461_736b),
-    };
+    let mut talk = Talk::start(setup, seed, budget, dials, policy).await;
     talk.speaker = talk.draw::<Option<Speaker>>();
-    match talk.converse().await {
-        Err(Halt::Found(found)) => *found,
+    let result = talk.converse().await;
+    let activity = talk.run.record.tool_activity();
+    match result {
+        Err(Halt::Found(mut found)) => {
+            found.tool_activity = activity;
+            *found
+        }
         Ok(()) | Err(Halt::Spent | Halt::Ended) => {
+            talk.outcome.tool_activity = activity;
             crate::drive::finish(talk.run, talk.outcome).await
         }
     }
@@ -509,10 +488,57 @@ struct Talk {
     ending: bool,
     /// The `VoiceTask` coins, a stream of their own: a run without tasks draws as it always did.
     tasks: Rng,
+    /// Host tool events on their own timeline and random stream, independent of speech actors.
+    tool_rng: Rng,
+    /// At most one scripted keypad workflow per call; the uniform search still probes misuse.
+    keypad_done: bool,
+    tool_events: BTreeMap<u32, VecDeque<(u64, Input)>>,
 }
 
 /// Plumbing: how an input reaches the driver, and the small draws.
 impl Talk {
+    async fn start(
+        mut setup: Setup,
+        seed: u64,
+        budget: usize,
+        dials: Dials,
+        policy: Policy,
+    ) -> Self {
+        // A provider delay strays from the measured ones as often as the run makes a uniform move.
+        setup.stray = dials.randomness / (1.0 + dials.randomness);
+        Self {
+            run: Run::start(&setup, seed, policy).await,
+            outcome: Outcome {
+                case: Case { setup, schedule: seed, policy, ..Case::default() },
+                ..Outcome::default()
+            },
+            rng: Rng::with_seed(seed),
+            budget,
+            unanswered: BTreeSet::new(),
+            playback: Default::default(),
+            planned: BTreeSet::new(),
+            streams: BTreeMap::new(),
+            delivered: 0,
+            ms_per_word: measured(&mut Rng::with_seed(seed ^ 0x0076_6f69_6365), &MS_PER_WORD),
+            turn_words: 0,
+            speaker: None,
+            current_speaker: None,
+            // Each per-run draw has its own stream off the seed -- the words "Persona" and "Host" as
+            // bytes -- so a caller and a program never share a coin, and adding a rate to one never
+            // changes the other.
+            persona: Persona::draw(&mut Rng::with_seed(seed ^ 0x0050_6572_736f_6e61)),
+            host: Host::draw(&mut Rng::with_seed(seed ^ 0x0000_0000_486f_7374)),
+            providers: Providers::draw(seed),
+            randomness: dials.randomness,
+            call_length_ms: dials.call_length_ms,
+            ending: false,
+            tasks: Rng::with_seed(seed ^ 0x0000_0056_5461_736b),
+            tool_rng: Rng::with_seed(seed ^ 0x546f_6f6c_426f_6479),
+            keypad_done: false,
+            tool_events: BTreeMap::new(),
+        }
+    }
+
     /// Record, apply, check: the one way an input reaches the driver in this mode. Recorded before
     /// it is applied, so a case that ends in a panic still says what caused it.
     async fn send(&mut self, input: Input) -> Result<(), Halt> {
@@ -558,11 +584,15 @@ impl Talk {
             return Err(Halt::Ended);
         };
         self.outcome.case.random.push(self.outcome.case.inputs.len());
-        self.apply(row).await?;
+        match row {
+            Input::Advance { ms } => self.advance(ms.0).await?,
+            row => self.apply(row).await?,
+        }
         if self.rng.u8(0..100) < uniform::TICK {
             let tick = uniform::tick(&self.run.record, &mut self.rng);
             self.outcome.case.random.push(self.outcome.case.inputs.len());
-            self.apply(tick).await?;
+            let Input::Advance { ms } = tick else { unreachable!("a uniform tick advances time") };
+            self.advance(ms.0).await?;
         }
         Ok(())
     }
@@ -608,15 +638,14 @@ impl Talk {
     /// One of the agent's lines: a sentence or two, and now and then a long read-out that plays
     /// for most of a minute, during which the program and the person keep acting.
     fn line(&mut self) -> AgentText {
-        match self.rng.usize(0..AGENT_TURNS.len() + 1) {
-            i if i < AGENT_TURNS.len() => AgentText(AGENT_TURNS[i].to_owned()),
-            _ => AgentText(READ_OUT.to_owned()),
-        }
+        let turns: Vec<_> =
+            AGENT_TURNS.iter().copied().filter(|text| !text.is_empty()).chain([READ_OUT]).collect();
+        AgentText(turns[self.rng.usize(0..turns.len())].to_owned())
     }
 
     /// One value of a table type, drawn the way the table draws it.
     fn draw<T: Make>(&mut self) -> T {
-        T::make(&mut Sampler::new(self.run.record.live(), &mut self.rng)).expect("a plain variant")
+        T::make(&mut Sampler::new(&self.run.record, &mut self.rng)).expect("a plain variant")
     }
 
     /// The first live resource of this kind: the microphone, detector or recogniser spoken into.
@@ -651,7 +680,7 @@ impl Talk {
     /// stay causal. Never a drain or a close: how the call ends is its own dial ([`Talk::hang_up`]).
     async fn stray(&mut self) -> Result<(), Halt> {
         let stray = {
-            let mut sampler = Sampler::new(self.run.record.live(), &mut self.rng);
+            let mut sampler = Sampler::new(&self.run.record, &mut self.rng);
             let offered: Vec<Input> = Input::available(&mut sampler)
                 .into_iter()
                 .filter(|row| {
@@ -690,7 +719,7 @@ impl Talk {
         if let Some(video) = self.first(Kind::Video)
             && self.rng.u8(0..100) < CAMERA
         {
-            let frames = Count(self.rng.u32(1..=3));
+            let frames = Count(1);
             self.send(Input::VideoFrames { video: Ref::new(video), frames }).await?;
         }
         if hearing
@@ -808,7 +837,7 @@ impl Talk {
     /// A wait of `ms`, or, at the run's `aims` rate, one landing on a deadline the driver armed.
     fn wait(&mut self, ms: Millis) -> Millis {
         if self.rng.u8(0..100) < self.providers.aims {
-            let mut sampler = Sampler::new(self.run.record.live(), &mut self.rng);
+            let mut sampler = Sampler::new(&self.run.record, &mut self.rng);
             return uniform::aim_at_armed_timer(&self.run.record, &mut sampler).unwrap_or(ms);
         }
         ms
@@ -863,6 +892,7 @@ impl Talk {
                 let ask: ConsoleAsk = self.draw();
                 self.send(Input::Console { ask }).await?;
             }
+            self.maybe_keypad().await?;
             // Nothing to speak into: the developer detached the microphone. The person keeps
             // talking into a dead line, which to the session is silence, so the line is silent for
             // a beat and the conversation carries on -- the developer may attach one again.
@@ -885,18 +915,15 @@ impl Talk {
             let verdicts = self.verdicts(&speech);
             self.stretch(mic, &speech, verdicts).await?;
             if done {
-                // Under manual turn detection the host says when the turn is over; nothing else
-                // will. The row is drawn from the table so its timeouts are the table's own.
+                // The host commits with the public API defaults; boundary timeouts belong to
+                // adversarial exploration rather than the person's ordinary turn.
                 if self.run.setup.turn == TurnMode::Manual {
-                    let commit = {
-                        let mut sampler = Sampler::new(self.run.record.live(), &mut self.rng);
-                        Input::available(&mut sampler)
-                            .into_iter()
-                            .find(|row| matches!(row, Input::CommitUserTurn { .. }))
-                    };
-                    if let Some(commit) = commit {
-                        self.send(commit).await?;
-                    }
+                    self.send(Input::CommitUserTurn {
+                        transcript_timeout: Millis(crate::input::sampling::COMMIT_TIMEOUT_MS),
+                        stt_flush: Millis(crate::input::sampling::STT_FLUSH_MS),
+                        skip_reply: false,
+                    })
+                    .await?;
                 }
                 barged = self.reply().await?;
             } else {
@@ -923,10 +950,9 @@ impl Talk {
             // The person is done: the predictor, if asked, says so.
             self.predict(true).await?;
             self.plan_chats();
-            let (tools, hooks, synthesising, playing, speaking, generations) = {
+            let (hooks, synthesising, playing, speaking, generations) = {
                 let live = self.run.record.live();
                 (
-                    live.of(Kind::Tool),
                     live.of(Kind::Hook),
                     live.of(Kind::Tts),
                     live.of(Kind::Segment),
@@ -967,42 +993,6 @@ impl Talk {
                     rows.push(Input::RealtimeEvent { socket, event: RtEvent::Reconnected });
                 }
             }
-            // Tools and hooks answer with whatever the table can draw for them: a return, a
-            // value, an error, a stop -- the agent's reply path under each is what is under test.
-            for tool in tools {
-                if self.run.tool_detached(tool) {
-                    // A detached tool speaks again through the host, and ends on a final update.
-                    let progress = self.draw::<Option<AgentText>>();
-                    let end = self.draw::<ToolAnswer>();
-                    rows.push(Input::ToolUpdate { tool: Ref::new(tool), progress, end });
-                    continue;
-                }
-                if self.rng.u8(0..100) < self.host.fillers {
-                    // The host scopes a filler on the tool it is waiting on, as `with_filler`
-                    // does; the row is the table's, so its delays are the table's.
-                    let filler = {
-                        let mut sampler = Sampler::new(self.run.record.live(), &mut self.rng);
-                        Input::available(&mut sampler)
-                            .into_iter()
-                            .find(|row| matches!(row, Input::FillerStart { .. }))
-                    };
-                    rows.extend(filler);
-                }
-                // A body awaiting its `VoiceTask` returns once the task answered, or now and then
-                // first (the await cancelled); a body may start one instead of returning.
-                if self.run.awaits_task(tool) && self.tasks.u8(0..100) >= 10 {
-                    continue;
-                }
-                if !self.run.awaited_task(tool) && self.tasks.u8(0..100) < self.host.voice_tasks {
-                    let agent = (*self.tasks.choice(&["collector", "speller"]).unwrap()).into();
-                    let reply = self.tasks.bool();
-                    rows.push(Input::VoiceTask { tool: Ref::new(tool), agent, reply });
-                    continue;
-                }
-                let answer = self.draw::<ToolAnswer>();
-                let text = self.line();
-                rows.push(Input::ToolAnswered { tool: Ref::new(tool), answer, text });
-            }
             if self.voice_down() {
                 for tts in synthesising {
                     rows.push(Input::TtsFail { tts: Ref::new(tts) });
@@ -1016,9 +1006,8 @@ impl Talk {
             if rows.is_empty() && self.streams.is_empty() && playing.is_empty() && !speaking {
                 return Ok(false);
             }
-            // The tools and the hooks answer whatever the person decides to do next: their
-            // answers go out before the person hears the reply and makes up their mind, so a tool
-            // that asks for idle has asked before any interruption lands on its step.
+            // Hooks answer here; tool events continue independently through `advance`, including
+            // while the person is speaking or listening to a different reply.
             self.beat().await?;
             for row in rows {
                 self.send(row).await?;

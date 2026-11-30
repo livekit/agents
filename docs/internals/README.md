@@ -41,6 +41,15 @@ It covers shared ownership and bindings with existing legacy protocols; a new
 Protobuf session protocol is deferred and TBD. Its proposed API and unresolved
 decisions are separate from current contracts.
 
+[Delegation integration](../proposals/delegation.md) plans the port of Long's delegation
+stack into the Rust rewrite, including answer routing, live execution, shared text/voice
+ownership, third-party A2A interoperability and the acceptance matrix. Open decisions
+remain separate from current contracts.
+
+[Shared SessionState](../proposals/session-state.md) designs the common conversation state
+for voice, text and single-agent execution, including root/child frames, shared history and
+durable delegation references. Its schema remains under discussion.
+
 Keep current contracts in their owning guide. Migration ledgers, dated file counts and
 completed audit checklists are not part of the implementation reference.
 Architecture links to component decisions instead of defining them again. Binding

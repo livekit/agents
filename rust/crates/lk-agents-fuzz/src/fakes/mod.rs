@@ -40,6 +40,7 @@ pub mod room;
 pub(crate) mod storage;
 mod stt;
 pub(crate) mod tools;
+pub use crate::input::tools::{ORDER_LOOKUP_TOOL, TRACK_DELIVERY_TOOL};
 mod tts;
 mod vad;
 pub mod vocabulary;
@@ -65,42 +66,7 @@ pub const SAMPLE_RATE: u32 = 24_000;
 /// One fixture chunk is 10 ms of mono audio.
 pub const SAMPLES_PER_CHUNK: usize = (SAMPLE_RATE / 100) as usize;
 
-/// A provider quantity by its measured deciles: min, p10 to p90, max (`calibration.rs`).
-pub type Measured = [u64; 11];
-
-/// The share of provider delays that stray from the measured spread, and the deadlines armed in
-/// the run, in ms.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Timing {
-    pub stray: f64,
-    pub deadlines: Vec<u64>,
-}
-
-/// A value across the whole measured span, distributed as measured.
-pub fn measured(rng: &mut fastrand::Rng, m: &Measured) -> u64 {
-    let at = rng.f64() * 10.0;
-    let i = (at as usize).min(9);
-    let (low, high) = (m[i] as f64, m[i + 1] as f64);
-    (low + (high - low) * (at - i as f64)).round() as u64
-}
-
-/// A provider delay in ms. Most draws are [`measured`]; a stray one is either a boundary (none,
-/// a tick, a frame, or a tick around a deadline in play) or a stall ten to a hundred times the
-/// most ever measured.
-pub fn delay(rng: &mut fastrand::Rng, m: &Measured, timing: &Timing) -> u64 {
-    if rng.f64() >= timing.stray {
-        return measured(rng, m);
-    }
-    if rng.bool() {
-        return match rng.usize(0..3 + 3 * timing.deadlines.len()) {
-            0 => 0,
-            1 => 1,
-            2 => 10,
-            k => (timing.deadlines[(k - 3) / 3] + (k - 3) as u64 % 3).saturating_sub(1),
-        };
-    }
-    (m[10].max(1) as f64 * 10f64.powf(1.0 + rng.f64())).round() as u64
-}
+pub use crate::input::calibration::{Measured, Timing, delay, measured};
 
 /// One thing the fakes opened. `nth` is the number a case's `Ref` carries, so the n-th chat
 /// registered is the n-th a case can point at.

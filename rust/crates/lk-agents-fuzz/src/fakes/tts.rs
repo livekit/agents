@@ -20,8 +20,8 @@ use crate::{
     record::{Detail, Kind, Tag},
 };
 
-use crate::calibration::tts::FIRST_AUDIO;
-pub use crate::calibration::tts::MS_PER_WORD;
+use crate::input::calibration::tts::FIRST_AUDIO;
+pub use crate::input::calibration::tts::MS_PER_WORD;
 
 /// The longest frame the voice sends.
 const FRAME_MS: usize = 100;

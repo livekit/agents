@@ -135,7 +135,7 @@ impl Rule for DtmfReportsWhatWasPressed {
             ),
         );
         for call in host.api_calls() {
-            let Input::Dtmf { input: DtmfInput::Start, digits, confirm, .. } = call.input() else {
+            let Input::Dtmf { input: DtmfInput::Start, num_digits, confirm, .. } = call.input() else {
                 continue;
             };
             let Some((at, Answer::Dtmf(outcome))) = call.returned() else { continue };
@@ -181,23 +181,23 @@ impl Rule for DtmfReportsWhatWasPressed {
                 DtmfOutcome::Complete(_) | DtmfOutcome::Incomplete { .. } if *confirm => {}
                 DtmfOutcome::Complete(GetDtmfResult { user_input }) => {
                     let expected = pressed.join(" ");
-                    let whole = pressed.len() == digits.0 as usize + 1;
+                    let whole = pressed.len() == num_digits.0 as usize;
                     check.expect(
                         &call,
                         *user_input == expected && whole,
                         format!(
                             "completed with {user_input:?}; pressed {expected:?} of {} keys",
-                            digits.0 + 1
+                            num_digits.0
                         ),
                     );
                 }
                 DtmfOutcome::Incomplete { .. } => {
                     check.expect(
                         &call,
-                        pressed.len() != digits.0 as usize + 1,
+                        pressed.len() != num_digits.0 as usize,
                         format!(
                             "answered incomplete with all {} keys pressed: {pressed:?}",
-                            digits.0 + 1
+                            num_digits.0
                         ),
                     );
                 }
@@ -210,7 +210,7 @@ fn start(digits: u32) -> Input {
     Input::Dtmf {
         input: DtmfInput::Start,
         key: DtmfKey::Pound,
-        digits: Count(digits),
+        num_digits: Count(digits),
         confirm: false,
         timeout: Millis(500),
     }
@@ -220,7 +220,7 @@ fn key(key: DtmfKey) -> Input {
     Input::Dtmf {
         input: DtmfInput::Digit,
         key,
-        digits: Count(0),
+        num_digits: Count(0),
         confirm: false,
         timeout: Millis(0),
     }
@@ -230,7 +230,7 @@ fn stop() -> Input {
     Input::Dtmf {
         input: DtmfInput::Stop,
         key: DtmfKey::Pound,
-        digits: Count(0),
+        num_digits: Count(0),
         confirm: false,
         timeout: Millis(0),
     }
@@ -259,7 +259,7 @@ fn complete(user_input: &str) -> Answer {
 
 /// Two keys asked for, two pressed (and a non-key dropped), answered with both.
 fn complete_as_pressed() -> Recording {
-    collecting(1)
+    collecting(2)
         .press(DtmfKey::One)
         .press(DtmfKey::Unknown)
         .press(DtmfKey::Nine)
@@ -269,7 +269,7 @@ fn complete_as_pressed() -> Recording {
 
 /// Stopped after the task's exit.
 fn stopped_after_stop() -> Recording {
-    collecting(1)
+    collecting(2)
         .press(DtmfKey::One)
         .sent(stop())
         .result(0, Answer::Dtmf(DtmfOutcome::Stopped))
@@ -278,17 +278,17 @@ fn stopped_after_stop() -> Recording {
 
 /// The call names keys nobody pressed.
 fn wrong_digits() -> Recording {
-    collecting(1).press(DtmfKey::One).press(DtmfKey::Two).result(0, complete("1 9")).done()
+    collecting(2).press(DtmfKey::One).press(DtmfKey::Two).result(0, complete("1 9")).done()
 }
 
 /// Complete with one key of two, the stop key cutting the sequence short.
 fn complete_too_short() -> Recording {
-    collecting(1).press(DtmfKey::One).press(DtmfKey::Pound).result(0, complete("1")).done()
+    collecting(2).press(DtmfKey::One).press(DtmfKey::Pound).result(0, complete("1")).done()
 }
 
 /// Stopped with nothing having ended the collection.
 fn stopped_while_running() -> Recording {
-    collecting(1).press(DtmfKey::One).result(0, Answer::Dtmf(DtmfOutcome::Stopped)).done()
+    collecting(2).press(DtmfKey::One).result(0, Answer::Dtmf(DtmfOutcome::Stopped)).done()
 }
 
 /// Prerequisite: two collections without a read-back. The first gets both of its keys and
@@ -302,11 +302,11 @@ fn two_collections() -> Case {
         inputs: vec![
             Input::Room { event: RoomIn::Linked },
             Input::Advance { ms: Millis(20) },
-            start(1),
+            start(2),
             key(DtmfKey::One),
             key(DtmfKey::Two),
             Input::Advance { ms: Millis(1_000) },
-            start(2),
+            start(3),
             key(DtmfKey::Nine),
             key(DtmfKey::Pound),
             Input::Advance { ms: Millis(100) },
@@ -319,7 +319,7 @@ fn guest_key(key: DtmfKey) -> Input {
     Input::Dtmf {
         input: DtmfInput::GuestDigit,
         key,
-        digits: Count(0),
+        num_digits: Count(0),
         confirm: false,
         timeout: Millis(0),
     }
@@ -327,17 +327,17 @@ fn guest_key(key: DtmfKey) -> Input {
 
 /// A guest's press is not the session's to hear.
 fn a_guest_is_not_heard() -> Recording {
-    collecting(0).sent(guest_key(DtmfKey::Two)).press(DtmfKey::One).result(0, complete("1")).done()
+    collecting(1).sent(guest_key(DtmfKey::Two)).press(DtmfKey::One).result(0, complete("1")).done()
 }
 
 /// The person pressed a key the session never heard.
 fn a_press_dropped() -> Recording {
-    collecting(0).sent(key(DtmfKey::One)).done()
+    collecting(1).sent(key(DtmfKey::One)).done()
 }
 
 /// The session closed, room I/O with it, in the driver's turn that would have taken the press.
 fn a_press_racing_the_close() -> Recording {
-    collecting(0)
+    collecting(1)
         .sent(key(DtmfKey::One))
         .sent(Input::Advance { ms: Millis(20) })
         .journal(error_close())
@@ -348,7 +348,7 @@ fn a_press_racing_the_close() -> Recording {
 
 /// The driver had a whole turn to take the press before its close, and never heard it.
 fn a_press_dropped_before_the_close() -> Recording {
-    collecting(0)
+    collecting(1)
         .sent(key(DtmfKey::One))
         .sent(Input::Advance { ms: Millis(20) })
         .sent(Input::Advance { ms: Millis(20) })
@@ -360,7 +360,7 @@ fn a_press_dropped_before_the_close() -> Recording {
 /// A draining close keeps room I/O up until it is done: a press right before it is still owed.
 fn a_press_dropped_before_a_draining_close() -> Recording {
     let reason = lk_agents_abi::voice::events::CloseReason::UserInitiated;
-    collecting(0)
+    collecting(1)
         .sent(key(DtmfKey::One))
         .sent(Input::Advance { ms: Millis(20) })
         .journal(Step::Close(CloseStep::Requested { reason, drain: true }))
@@ -375,7 +375,7 @@ fn linked() -> Step {
 /// The person rejoined before the room link took their first join: that participant's press left
 /// with it.
 fn a_press_left_with_its_participant() -> Recording {
-    collecting(0)
+    collecting(1)
         .sent(key(DtmfKey::One))
         .sent(Input::Room { event: RoomIn::Linked })
         .journal(linked())
@@ -384,7 +384,7 @@ fn a_press_left_with_its_participant() -> Recording {
 
 /// The session was listening to the person when they pressed and rejoined, and never heard it.
 fn a_press_dropped_before_a_rejoin() -> Recording {
-    collecting(0)
+    collecting(1)
         .journal(linked())
         .sent(key(DtmfKey::One))
         .sent(Input::Room { event: RoomIn::Linked })
@@ -405,5 +405,5 @@ fn error_close() -> Step {
 /// A guest's press reached the session.
 fn a_guests_press_heard() -> Recording {
     let heard = Step::Room(RoomStep::Link(RoomLinkStep::KeyPressed { key: Some(DtmfEvent::Two) }));
-    collecting(0).sent(guest_key(DtmfKey::Two)).journal(heard).done()
+    collecting(1).sent(guest_key(DtmfKey::Two)).journal(heard).done()
 }

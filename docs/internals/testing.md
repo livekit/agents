@@ -238,7 +238,7 @@ do not establish scheduler correctness.
 Fakes reproduce real boundary behavior: calibrated LLM chunk timings, TTS audio
 proportional to text, realtime probe fixtures and SDK room lifecycle behavior.
 The fakes draw their delays from the deciles measured on real providers
-(`rust/crates/lk-agents-fuzz/src/calibration.rs`). Fix the
+(`rust/crates/lk-agents-fuzz/src/input/calibration.rs`). Fix the
 fake's missing behavior whenever a real-room failure reveals a gap.
 
 A seed reproduces a run for the same build, configuration and scheduling policy.

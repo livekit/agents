@@ -20,6 +20,7 @@ from livekit import api, rtc
 from livekit.agents import Agent, AgentServer, ModelSettings, RunContext, VoiceSession, _core
 from livekit.agents.job import JobContext
 from livekit.agents.utils import wait_for_participant
+from livekit.agents.voice import CloseEvent, CloseReason
 from livekit.agents.voice.background_audio import BackgroundAudioPlayer
 from livekit.agents.voice.room_io import RoomOptions
 from livekit.protocol import agent, models
@@ -235,6 +236,43 @@ async def test_agent_shutdown_keeps_the_human_in_the_room(
             )
             assert [p.identity for p in participants.participants] == ["human"]
         assert process.exitcode == 0
+
+
+async def test_the_caller_leaving_closes_the_session_as_a_hang_up(sfu: str) -> None:
+    """The linked caller leaving the room closes the session with `participant_disconnected`, so
+    the application's close path runs as it does when a caller hangs up."""
+    name = "regression-" + uuid.uuid4().hex
+    async with connected(sfu, name, "agent") as room:
+        session = VoiceSession(vad=None, turn_handling={"turn_detection": None})
+        closed: asyncio.Future[CloseEvent] = asyncio.get_running_loop().create_future()
+
+        @session.on("close")
+        def on_close(event: CloseEvent) -> None:
+            if not closed.done():
+                closed.set_result(event)
+
+        source = rtc.AudioSource(48000, 1)
+        try:
+            async with connected(sfu, name, "caller") as caller:
+                linked = asyncio.Event()
+                caller.on("local_track_subscribed", lambda _: linked.set())
+                microphone = rtc.LocalAudioTrack.create_audio_track("microphone", source)
+                await caller.local_participant.publish_track(microphone)
+                await session.start(
+                    Agent(instructions="Answer the call."),
+                    room=room,
+                    room_options=RoomOptions(
+                        audio_output=False, text_input=False, transcription_output=False
+                    ),
+                )
+                # the session subscribes to the microphone of the participant it linked
+                await asyncio.wait_for(linked.wait(), 15)
+            event = await asyncio.wait_for(closed, 15)
+            assert event.reason == CloseReason.PARTICIPANT_DISCONNECTED
+            assert event.error is None
+        finally:
+            await session.aclose()
+            await source.aclose()
 
 
 async def _dispatch_job(ctx: JobContext) -> None:

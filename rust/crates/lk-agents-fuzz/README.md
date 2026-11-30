@@ -34,7 +34,7 @@ voice campaign does not exercise real provider sockets or Python callbacks.
 
 ```text
 src/                     the harness
-  calibration.rs         measured provider timing the fakes draw their delays from
+  input/                 event vocabulary, application fixtures and measured provider timing
   drive/ fakes/ record/  run the production session, fake its ports, record what happened
   search/ sched.rs       choose situations and execution order
   text/                  the text driver
@@ -50,7 +50,7 @@ tests/
 
 | Task | Read or edit |
 | --- | --- |
-| Add an action or provider delivery | [input.rs](src/input.rs), then [drive/apply/](src/drive/apply/mod.rs) |
+| Add an action or provider delivery | [input/mod.rs](src/input/mod.rs), then [drive/apply/](src/drive/apply/mod.rs) |
 | Change session construction | [drive/start.rs](src/drive/start.rs) and `Setup` in [drive/mod.rs](src/drive/mod.rs) |
 | Change which situations are explored | [search/](src/search/mod.rs) |
 | Add a behavioral contract | [rules/](src/rules/mod.rs), [check.rs](src/check.rs), and [authored.rs](src/authored.rs) |
@@ -66,7 +66,7 @@ Open `console_reply_plays_out::a_console_say_finishes_on_the_cli_receipt` in
 1. `Setup { console: true, .. }` selects production console transport with a fake CLI peer.
    [drive/start.rs](src/drive/start.rs) constructs the production `VoiceSession` through its
    ordinary interfaces; the test does not mutate private core state.
-2. `Input::Say` is a developer API call. Its row in [input.rs](src/input.rs) declares payload,
+2. `Input::Say` is a developer API call. Its row in [input/mod.rs](src/input/mod.rs) declares payload,
    resource dependencies and production vocabulary coverage. [drive/apply/](src/drive/apply/mod.rs)
    calls `api.say`. In contrast, `Input::LlmEnd` delivers provider EOF to an already opened
    fake LLM invocation; it is not another framework API.
@@ -108,8 +108,40 @@ All ordinary provider invocations have ordinal identity: `Ref<Chat>::new(0)` mea
 chat opened by this run, regardless of its generated request ID. `Gone<Chat>` explicitly
 selects a closed invocation for a stale-reply test. No live resource means an input requiring
 one is unavailable to the generator; a failed handwritten delivery remains an observed attempt.
-The input table owns generation/availability via field types (`Make`, `Referenced`, `Sampler`);
-do not duplicate those rules in a generator or fake.
+The [input table](src/input/mod.rs) owns adversarial candidate generation and resource availability.
+Fields use `Make` for protocol/text cases or a named sampler for contextual values, for example:
+
+```rust
+transcript_timeout: Millis => sampling::transcript_timeout,
+```
+
+`Millis` and `Count` carry units without implicit sampling. There is no generic numeric range
+or “usual” distribution. Ordinary conversation actors construct coherent scenarios; uniform
+and stray exploration deliberately probe boundaries. Neither claims fitted human usage rates.
+
+| Value | Source |
+| --- | --- |
+| Configuration and connection settings | Documented defaults and explicit zero, immediate, and adjacent boundary cases |
+| Manual commit timeouts | API defaults: 2 s for transcription and STT flush |
+| DTMF length and keys | Named menu-choice, four-digit PIN and six-digit code workflows; length is fixed by each workflow |
+| DTMF protocol coverage | All 16 keys plus a malformed key, separate from scripted caller behavior |
+| Media callbacks | 10 ms audio frames, 100 ms microphone batches, one camera frame per callback; explicit empty/burst probes |
+| Playback progress | Received audio and elapsed playback time, less progress already reported |
+| VAD duration | Time since the observed speech/silence edge |
+| Override release index | Layers the host actually holds |
+| Tools and keyterms | Concrete capability sets, matching tool arguments and application vocabulary |
+| Tool outcomes | Scripted quick (100 ms), slow (5 s), progress (1/3/5 s), and stalled scenarios |
+| Provider latency | Existing measured provider/model deciles |
+
+Blocking runner waits (`AwaitAnswer`, `AwaitSpeech`, `AwaitExit`) are reserved for authored
+cases; sampling them would freeze external actors while virtual time passed. Adversarial clock
+ticks in conversation mode still deliver scheduled model/tool events at their due times.
+
+Search probabilities select scenarios and faults for coverage; they are not estimates of how
+people behave. Timer-aware search targets actual armed deadlines. Candidate rows and fields draw
+in declaration order, stopping a row when a resource is unavailable. Changing these draws changes
+seed replay. [Handwritten cases](tests/regressions/speech/playback.rs) supply values directly.
+Do not duplicate candidate-generation or availability rules in a generator or fake.
 
 | Port implementation | Controls and observations | Timing, cancellation and limits |
 | --- | --- | --- |
@@ -129,7 +161,22 @@ do not duplicate those rules in a generator or fake.
 | [Voice storage](src/fakes/storage/mod.rs) | A wrapper around each production SQLite thread connection under production `VoiceStore` and `SqliteStorage`; records each acquire/commit/abandon at the port, which lease refused a take and what the closed store left; another worker's text turns edit the lane | Seeded latency on both sides of the apply, lease takes answered after the interruption watchdog, lost answers, lost writes, outages, a database worker dying with requests queued, and ([layer](src/fakes/storage/layer.rs)) SQLite busy/locked/I/O/full refusals, `unixepoch()` clock jumps, a crash after a write applied and another worker holding or stealing the lane; no AgentDB backend |
 
 The LLM, TTS, STT and realtime fakes draw their delays from the measured deciles in
-[calibration.rs](src/calibration.rs); keep the provider and model each set was measured on.
+[input/calibration.rs](src/input/calibration.rs); keep the provider and model each set was measured on.
+
+### Tool conversations
+
+Concrete order-lookup and delivery-tracking inputs share schemas and valid argument examples in
+`input/tools.rs`; `fakes/tools.rs` validates their arguments at the host boundary. The conversation model selects names from the actual
+request's advertised tools. Most fixture calls use matching arguments; a minority deliberately
+exercise invalid input. Uniform exploration includes explicit malformed arguments and calls with no advertised tool.
+
+`search/conversation/tools.rs` observes bodies that really started and schedules their outcomes on
+an independent virtual-time timeline. Quick, slow (five seconds), updating and stalled
+behaviors are explicit search modes, not different numeric distribution families. An updating
+body sends its initial `ToolAnswered { answer: Detached, .. }`, further `ToolUpdate` progress, then a final
+`ToolUpdate`. Delivery continues during microphone and playback activity. Closing a body removes
+its pending events; a stalled body waits for production cancellation or the runner's recorded
+release phase. Real Python callbacks and external services remain outside this simulation.
 
 ## Realtime transcription and failure ordering
 

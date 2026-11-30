@@ -30,7 +30,9 @@ mod storage;
 pub use storage::{
     BoundaryOperation, BoundaryOutcome, StorageFault, StorageOperation, StorageStep,
 };
+mod tool_activity;
 mod views;
+pub use tool_activity::ToolActivity;
 
 #[cfg(test)]
 mod tests {

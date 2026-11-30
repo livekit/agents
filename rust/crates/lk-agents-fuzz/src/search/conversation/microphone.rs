@@ -3,6 +3,7 @@ use crate::fakes::realtime::server::{
     SPEECH_STARTED_LAG_SEMANTIC, SPEECH_STARTED_LAG_SERVER, SPEECH_STOPPED_LAG_SEMANTIC,
     SPEECH_STOPPED_LAG_SERVER,
 };
+use crate::input::{DTMF_ENTRIES, DtmfEntry, DtmfInput, DtmfKey, sampling::DTMF_TIMEOUT_MS};
 
 /// The person's side: a stretch of microphone, and what the providers say about it.
 impl Talk {
@@ -17,7 +18,11 @@ impl Talk {
         let Persona { pace, silences, .. } = self.persona;
         let rng = &mut self.rng;
         // What the person says decides how long they speak: their words at their pace.
-        let text = speaking.then(|| USER_TURNS[rng.usize(0..USER_TURNS.len())]);
+        let text = speaking.then(|| {
+            let turns: Vec<_> =
+                USER_TURNS.iter().copied().filter(|text| !text.is_empty()).collect();
+            turns[rng.usize(0..turns.len())]
+        });
         let dur_ms = match text {
             Some(text) => {
                 let words = text.split_whitespace().count() as u64;
@@ -365,3 +370,59 @@ impl Talk {
         self.send(Input::EotAnswer { prediction, probability, backchannel }).await
     }
 }
+
+// A named application workflow determines the keys, their count and whether # submits them.
+// The fixed reaction and inter-key times describe this scripted caller, not a human population.
+
+impl Talk {
+    pub(super) async fn enter_keypad(&mut self, entry: &DtmfEntry) -> Result<(), Halt> {
+        let input = |kind, key| Input::Dtmf {
+            input: kind,
+            key,
+            num_digits: Count(entry.keys.len() as u32),
+            confirm: false,
+            timeout: Millis(DTMF_TIMEOUT_MS),
+        };
+        self.send(input(DtmfInput::Start, DtmfKey::Pound)).await?;
+        self.advance(1_000).await?; // Scripted caller reads the application's request.
+        for key in entry.keys {
+            self.advance(250).await?;
+            self.send(input(DtmfInput::Digit, *key)).await?;
+        }
+        if entry.submit {
+            self.advance(250).await?;
+            self.send(input(DtmfInput::Digit, DtmfKey::Pound)).await?;
+        }
+        self.advance(DTMF_TIMEOUT_MS + FRAME_MS).await
+    }
+
+    pub(super) async fn maybe_keypad(&mut self) -> Result<(), Halt> {
+        if self.keypad_done || self.run.setup.room_legs.is_none() || self.rng.u8(0..100) >= 5 {
+            return Ok(());
+        }
+        // Room legs start with the caller linked; later joins/leaves are observed input events.
+        let linked = self
+            .run
+            .record
+            .applied()
+            .iter()
+            .filter(|a| a.accepted)
+            .filter_map(|a| match a.input {
+                Input::Room { event: RoomIn::Linked } => Some(true),
+                Input::Room { event: RoomIn::Unlinked | RoomIn::Closed } => Some(false),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or(true);
+        if !linked {
+            return Ok(());
+        }
+        self.keypad_done = true;
+        let entry = &DTMF_ENTRIES[self.rng.usize(0..DTMF_ENTRIES.len())];
+        self.enter_keypad(entry).await
+    }
+}
+
+#[cfg(test)]
+#[path = "keypad_tests.rs"]
+mod tests;

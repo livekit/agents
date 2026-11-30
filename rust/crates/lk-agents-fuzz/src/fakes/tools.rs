@@ -39,6 +39,9 @@ pub fn tool_spec(name: &str) -> ToolSpec {
     if name == REMOTE_TOOL {
         return super::remote_tool::spec();
     }
+    if let Some(spec) = crate::input::tools::spec(name) {
+        return spec;
+    }
     ToolSpec {
         name: name.to_owned(),
         provider_tool: None,
@@ -49,6 +52,34 @@ pub fn tool_spec(name: &str) -> ToolSpec {
         }),
         flags: Default::default(),
     }
+}
+
+fn validate_arguments(
+    name: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ToolArgumentError> {
+    let (required, optional) = match name {
+        crate::input::tools::ORDER_LOOKUP_TOOL => ("order_id", "include_history"),
+        crate::input::tools::TRACK_DELIVERY_TOOL => ("tracking_number", "carrier"),
+        _ => return Ok(()),
+    };
+    if arguments
+        .get(required)
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ToolArgumentError { message: format!("{required} must be a nonempty string") });
+    }
+    if let Some(value) = arguments.get(optional) {
+        let valid = match name {
+            crate::input::tools::ORDER_LOOKUP_TOOL => value.is_boolean(),
+            _ => matches!(value.as_str(), Some("postal" | "courier")),
+        };
+        if !valid {
+            return Err(ToolArgumentError { message: format!("invalid {optional}") });
+        }
+    }
+    Ok(())
 }
 
 pub struct FakeTools {
@@ -207,6 +238,9 @@ impl AgentCallbacks for FakeTools {
         arguments: serde_json::Map<String, serde_json::Value>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<Result<PreparedArguments, ToolArgumentError>, HostError>>
     {
+        if let Err(error) = validate_arguments(&call_of(invocation).name, &arguments) {
+            return Box::pin(async move { Ok(Err(error)) });
+        }
         let handle = invocation
             .speech
             .as_ref()
@@ -317,6 +351,23 @@ impl AgentCallbacks for FakeTools {
     }
 }
 
+/// A callback can be dropped by its executor without polling its cancellation branch. Its
+/// host-owned body is then gone too. A detached body's lifetime transfers to the update path.
+struct BodyLifetime<'a> {
+    tools: &'a FakeTools,
+    item_id: &'a str,
+    slot: Option<Slot>,
+}
+
+impl Drop for BodyLifetime<'_> {
+    fn drop(&mut self) {
+        self.tools.running.lock().unwrap().remove(self.item_id);
+        if let Some(slot) = self.slot {
+            self.tools.registry.mark_closed(slot);
+        }
+    }
+}
+
 impl FakeTools {
     /// The remote tool's body: the real delegation to the peer until it returns, or until the
     /// driver cancels it, which stops the local wait and leaves the remote task running.
@@ -361,6 +412,7 @@ impl FakeTools {
         );
         let (cancel, cancelled) = oneshot::channel();
         self.running.lock().unwrap().insert(call.id.clone(), cancel);
+        let mut lifetime = BodyLifetime { tools: self, item_id: &call.id, slot: Some(slot) };
         // A hung body still honours its cancellation, as an awaiting Python body does.
         let hazard = self.registry.hazard(Site::ToolBody);
         let body = async {
@@ -374,11 +426,11 @@ impl FakeTools {
             Ok(()) = cancelled => None,
             outcome = body => Some(outcome),
         };
-        self.running.lock().unwrap().remove(&call.id);
-        outcome.unwrap_or_else(|| {
-            self.registry.mark_closed(slot);
-            ToolOutcome::Cancelled
-        })
+        let outcome = outcome.unwrap_or(ToolOutcome::Cancelled);
+        if matches!(outcome, ToolOutcome::Update { .. }) {
+            lifetime.slot = None;
+        }
+        outcome
     }
 
     async fn body(

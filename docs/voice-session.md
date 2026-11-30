@@ -827,30 +827,34 @@ owns pacing, question grouping and progress batching.
 
 In voice, the session applies these presentation rules:
 
-- A reply either asks or reports, never both. Progress, results and questions are separate
-  replies; exact output and verbatim results keep their own place in order.
-- The person hears at most two questions before their next turn. One prompt groups the first
-  waiting question with the same expert's other waiting questions; other experts' questions
-  wait for later prompts.
+- A reply can combine a brief answer or result with a related pending question when cognitive
+  load stays low. Exact output and verbatim material keep their separate delivery and order.
+- The person hears at most two underlying questions before their next turn. Closely related
+  questions can share a prompt, including across tasks or backends, when answering them
+  together has low cognitive load and their destinations remain clear. Each answer is tracked
+  separately; unanswered parts remain pending. [Question grouping](delegation.md#q1-several-tasks-ask-together)
+  defines eligibility and partial-answer handling.
 - Until the person speaks after a heard question, routine progress waits. Results and exact
   output are still presented.
-- Waiting questions are asked in arrival order. A question the person passes stays open for a
-  later answer, goes back in line behind the questions already waiting, is never repeated in
-  the next prompt, and is asked again at most once.
-- After the person answers a task, other questions wait until that task is heard from again,
-  the person speaks, or three seconds pass. A follow-up it asks in that window goes first, once
-  per answer and never twice in a row.
+- Waiting questions follow arrival order, subject to related-question grouping and follow-up
+  priority. Passed questions remain open; the application's
+  [reminder and refusal policy](delegation.md#q2-the-person-passes-a-question) determines
+  whether and when they are asked again.
+- A ready follow-up can lead the next prompt under the
+  [follow-up priority rule](delegation.md#q5-the-answered-task-asks-a-follow-up). Its window
+  does not hold the floor or delay another ready question.
 - Results ready together are presented in one reply; each still resolves its own call.
 - A progress announcement not yet heard when its task asks or finishes is withdrawn; the other
   tasks' updates it carried are presented later.
 
 ### Routing the person's reply
 
-Recognition runs before frontend planning and only considers established presentations.
-The session validates the exact human message and selected occurrences before reserving a
-response. A later transcript revision must be recognized again before its revised words can
-authorize forwarding. Private routing observations stay in model context and out of the
-person's perceived history.
+Recognition can run alongside frontend generation and only considers established presentations.
+Delegation execution waits for routing admission; a call with established answer intent can
+use the [single-question fast path](delegation.md#single-question-fast-path). The session validates
+the exact human message and selected occurrences before reserving a response. A transcript
+revision requires recognition again before its revised words authorize forwarding. Private
+routing observations stay in model context and out of the person's perceived history.
 
 Input classification belongs to its speech. Interrupting that speech closes its model stream
 and releases the waiting frontend plan. A reservation already acknowledged by storage remains

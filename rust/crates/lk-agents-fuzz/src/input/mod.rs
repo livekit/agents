@@ -1,5 +1,9 @@
 use std::marker::PhantomData;
 
+pub(crate) mod calibration;
+pub(crate) mod sampling;
+pub(crate) mod tools;
+
 use fastrand::Rng;
 
 use lk_agents_abi::{
@@ -12,10 +16,40 @@ use lk_agents_voice::agent_session::{
     turn_command_vocabulary as turn,
 };
 
-use crate::record::{Kind, Live};
+use crate::record::{Kind, Live, Recording};
 
-// Dependencies live in the field types: a `Ref<Filler>` field makes `None` when no filler is
-// live, so the input is unavailable without a separate availability rule.
+// This file defines the voice fuzzer's input space and payload distributions. Changing a table
+// row, a corpus, or a `Make` implementation changes which situations random exploration reaches.
+// Handwritten cases use the same `Input` enum but can supply values outside these distributions.
+// See [a handwritten playback case](../../tests/regressions/speech/playback.rs), in
+// `console_reply_plays_out::a_console_say_finishes_on_the_cli_receipt`.
+//
+// Start with the `inputs!` table below: each row declares an action or external event, its payload
+// types, and optional hints about resources it can open. For example:
+//
+//     LlmText { chat: Ref<Chat>, text: AgentText };
+//
+// `Input::available` samples one candidate per eligible row. `Ref<Chat>` picks a live chat;
+// without one, this row has no candidate. `AgentText` picks from `AGENT_TURNS`. Field samplers
+// therefore define both payload distributions and resource availability.
+//
+// Candidate generation is adversarial exploration, not a probability model of human behavior:
+// - Field samplers named with `=>` choose explicit API boundary cases or use observed run facts.
+//   Milliseconds and counts do not have implicit sampling behavior.
+// - Normal conversation actors use configured defaults, measured provider timing and coherent
+//   workflows. For example, keypad workflows define their exact expected keys and length.
+// - Playback progress comes from elapsed playback and received audio, not arbitrary positions.
+// - Text corpora and `plain_enum!` enumerate coverage cases, not usage frequencies.
+// - `Ref<K>` samples live resources; `Gone<K>` explicitly samples previously closed ones.
+// - `opens [...]` helps search reach missing resource kinds; `never true` reserves runner inputs.
+//
+// This is not the complete distribution of a conversation: `search/` chooses among candidates,
+// supplies actor-specific inputs, and controls timing and setup. More payload choices do not give
+// a row more candidates. A candidate is an attempt, not a promise that production will accept it.
+// `drive/apply/` executes inputs; rules judge observations independently of how inputs were chosen.
+//
+// Sampling uses the run's seeded RNG. Row and field order, corpus contents, and random draws all
+// affect seed replay, even when an edit leaves the set of possible inputs unchanged.
 
 /// The n-th resource of kind `K` this run opened, counting from zero: an index rather than an
 /// identity, so a case reproduces although ids differ per run.
@@ -83,9 +117,6 @@ impl<K: Resource> Make for Gone<K> {
         (!gone.is_empty()).then(|| Gone::new(*s.pick(&gone)))
     }
 }
-
-/// Names nothing live, by construction.
-impl<K> Referenced for Gone<K> {}
 
 /// A kind of thing a run can open. The marker types are what `Ref` is parameterised by.
 pub trait Resource {
@@ -162,29 +193,29 @@ pub const USER_TURNS: &[&str] = &[
     "",
 ];
 
-/// Delays a case can ask for, in milliseconds. Spread across the scales the driver reasons at:
-/// inside one audio frame, around the end-of-turn and interruption thresholds, and long enough
-/// that a deadline fires.
-pub const DELAYS_MS: &[u64] = &[0, 10, 20, 50, 120, 200, 500, 700, 1_000, 2_500, 5_000, 15_000];
-
-/// Names for tools, agents and participants.
-pub const NAMES: &[&str] =
-    &["lookup_order", "transfer", "billing_agent", "caller", "sip_1", "agent-2"];
+/// Agent identities and vocabulary for the order-support application fixtures.
+pub const INSTRUCTIONS: &[&str] = &[
+    "Help the caller with their order. Use get_order_status before reporting its status.",
+    "Help with billing questions. Ask for clarification before making changes.",
+    "Help track deliveries. Ask for the tracking number before using track_delivery.",
+];
+pub const AGENT_NAMES: &[&str] = &["order_support", "billing_agent", "delivery_support"];
+pub const KEYTERM_SETS: &[&[&str]] = &[&[], &["order", "refund"], &["Tuesday", "Wednesday"]];
 
 /// Samples values, knowing what the run still holds.
 pub struct Sampler<'a> {
-    live: &'a Live,
+    record: &'a Recording,
     rng: &'a mut Rng,
 }
 
 impl<'a> Sampler<'a> {
-    pub fn new(live: &'a Live, rng: &'a mut Rng) -> Self {
-        Sampler { live, rng }
+    pub fn new(record: &'a Recording, rng: &'a mut Rng) -> Self {
+        Sampler { record, rng }
     }
 
     /// What the run still holds, which is what a reference can point at.
     pub fn live(&self) -> &Live {
-        self.live
+        self.record.live()
     }
 
     /// An index into `0..n`. `n == 0` gives 0, which no caller indexes with.
@@ -223,18 +254,10 @@ impl Make for bool {
 }
 
 impl<T: Make> Make for Option<T> {
-    /// Given as often as not, because a `None` argument is its own case: the reference treats it
-    /// as "not given", which is not the same as a default.
+    /// Half the draws omit the argument. The other half try `T`; if `T` is unavailable, the
+    /// whole input is unavailable rather than falling back to an omitted argument.
     fn make(s: &mut Sampler<'_>) -> Option<Self> {
         if s.chance(50) { T::make(s).map(Some) } else { Some(None) }
-    }
-}
-
-impl<T: Make> Make for Vec<T> {
-    /// Nothing, one, or a few: an empty list is a case of its own.
-    fn make(s: &mut Sampler<'_>) -> Option<Self> {
-        let count = s.index(4);
-        (0..count).map(|_| T::make(s)).collect()
     }
 }
 
@@ -246,11 +269,11 @@ pub struct AgentText(pub String);
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserText(pub String);
 
-/// A duration in milliseconds, from the domain a case is allowed to ask for.
+/// A duration in milliseconds. Each sampled field declares how to obtain its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Millis(pub u64);
 
-/// A small count: how many frames, how many retries, how many words.
+/// A count. Each sampled field declares how to obtain its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Count(pub u32);
 
@@ -264,17 +287,6 @@ impl Make for UserText {
         Some(UserText(s.pick(USER_TURNS).to_string()))
     }
 }
-impl Make for Millis {
-    fn make(s: &mut Sampler<'_>) -> Option<Self> {
-        Some(Millis(*s.pick(DELAYS_MS)))
-    }
-}
-impl Make for Count {
-    fn make(s: &mut Sampler<'_>) -> Option<Self> {
-        Some(Count(s.index(4) as u32))
-    }
-}
-
 /// `Agent(turn_handling=)`: the one option of an agent's own layer, among those the host layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentTurn {
@@ -286,7 +298,7 @@ pub struct AgentTurn {
 impl Make for AgentTurn {
     fn make(s: &mut Sampler<'_>) -> Option<Self> {
         let knob = *s.pick(&[Knob::Detection, Knob::MinEndpointing, Knob::MaxEndpointing]);
-        Some(AgentTurn { knob, mode: TurnMode::make(s)?, ms: Millis::make(s)? })
+        Some(AgentTurn { knob, mode: TurnMode::make(s)?, ms: knob.sample_delay(s)? })
     }
 }
 
@@ -295,8 +307,8 @@ impl Make for AgentTurn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Confidence(pub u8);
 
-/// The arguments a model hands a tool, as the JSON text on the wire: a few small objects, one cut
-/// short by a leaked chat-template token, and the empty object every host tool accepts here.
+/// Tool arguments as JSON text on the wire. `Make` draws generic adversarial objects, including
+/// empty and truncated ones; conversation search supplies matching arguments for concrete fixtures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolArgs(pub String);
 
@@ -330,11 +342,6 @@ impl Make for Speaker {
 impl Make for Confidence {
     fn make(s: &mut Sampler<'_>) -> Option<Self> {
         Some(Confidence(*s.pick(&[0, 5, 20, 45, 50, 55, 70, 90, 100])))
-    }
-}
-impl Make for String {
-    fn make(s: &mut Sampler<'_>) -> Option<Self> {
-        Some(s.pick(NAMES).to_string())
     }
 }
 impl Make for IoKind {
@@ -398,6 +405,31 @@ plain_enum! {
         MaxToolSteps, UserTurnMaxWords, PushToTalk,
     }
 }
+impl Knob {
+    fn sample_delay(self, s: &mut Sampler<'_>) -> Option<Millis> {
+        // Public defaults and their immediate neighbours, plus immediate expiry. These are
+        // configuration probes; normal conversation construction keeps its configured settings.
+        let default: u64 = match self {
+            Knob::MinEndpointing => 500,
+            Knob::MaxEndpointing => 3_000,
+            Knob::UserAway => 15_000,
+            _ => return Some(Millis(0)),
+        };
+        Some(Millis(*s.pick(&[default, 0, 1, default - 1, default + 1])))
+    }
+
+    fn sample_count(self, s: &mut Sampler<'_>) -> Option<Count> {
+        let default: u32 = match self {
+            Knob::MinInterruptionWords => 0,
+            Knob::MaxToolSteps => 3,
+            // The public API's example enables a 50-word user-turn limit; it is otherwise off.
+            Knob::UserTurnMaxWords => 50,
+            _ => return Some(Count(0)),
+        };
+        Some(Count(*s.pick(&[default, 0, 1, default.saturating_sub(1), default + 1])))
+    }
+}
+
 plain_enum! {
     /// Which turn-taking mode the session runs in.
     TurnMode { Default, Stt, Manual }
@@ -420,20 +452,60 @@ plain_enum! {
     DtmfInput { Start, Digit, GuestDigit, Stop }
 }
 plain_enum! {
-    /// A SIP key as the room reports it: digits, the two symbols (`#` is the stop key), and a
-    /// string that is no DTMF key at all.
-    DtmfKey { One, Two, Nine, Star, Pound, Unknown }
+    /// The complete DTMF alphabet as the room reports it, plus an explicit malformed-key case.
+    /// This corpus is sampled by adversarial exploration; its frequencies are not caller behavior.
+    DtmfKey {
+        Zero, One, Two, Three, Four, Five, Six, Seven, Eight, Nine,
+        Star, Pound, A, B, C, D, Unknown
+    }
 }
+
+// A workflow fixes the number of expected keys. These are concrete scripted interactions, not
+// assumptions about the probability of a human choosing any particular sequence length.
+
+pub struct DtmfEntry {
+    pub keys: &'static [DtmfKey],
+    pub submit: bool,
+}
+
+pub const DTMF_ENTRIES: &[DtmfEntry] = &[
+    DtmfEntry { keys: &[DtmfKey::Two], submit: false },
+    // Four-digit PIN, preserving a leading zero.
+    DtmfEntry { keys: &[DtmfKey::Zero, DtmfKey::Four, DtmfKey::Seven, DtmfKey::Two], submit: true },
+    // Six-digit verification code.
+    DtmfEntry {
+        keys: &[
+            DtmfKey::Four,
+            DtmfKey::Eight,
+            DtmfKey::One,
+            DtmfKey::Two,
+            DtmfKey::Zero,
+            DtmfKey::Five,
+        ],
+        submit: true,
+    },
+];
 
 impl DtmfKey {
     /// `ev.digit`, raw.
     pub fn digit(self) -> &'static str {
         match self {
+            DtmfKey::Zero => "0",
             DtmfKey::One => "1",
             DtmfKey::Two => "2",
+            DtmfKey::Three => "3",
+            DtmfKey::Four => "4",
+            DtmfKey::Five => "5",
+            DtmfKey::Six => "6",
+            DtmfKey::Seven => "7",
+            DtmfKey::Eight => "8",
             DtmfKey::Nine => "9",
             DtmfKey::Star => "*",
             DtmfKey::Pound => "#",
+            DtmfKey::A => "A",
+            DtmfKey::B => "B",
+            DtmfKey::C => "C",
+            DtmfKey::D => "D",
             DtmfKey::Unknown => "E",
         }
     }
@@ -454,55 +526,29 @@ plain_enum! {
     Role { System, User, Assistant }
 }
 
-/// Something a field can be a reference to. Only `Ref` is; every other field type uses the
-/// default `None`.
-pub trait Referenced {
-    fn reference(&self) -> Option<(Kind, u32)> {
-        None
-    }
-}
-
-macro_rules! unreferenced {
-    ($($ty:ty),* $(,)?) => {$( impl Referenced for $ty {} )*};
-}
-
-unreferenced!(
-    bool, AgentText, UserText, Millis, Count, String, IoKind, SayInput, ToolAnswer, HookAnswer,
-    Knob, TurnMode, Models, Role, RoomIn, ConsoleAsk, Confidence, ToolArgs, Speaker, RtEvent,
-    DtmfInput, DtmfKey, AgentTurn, SpeechWait
-);
-
-impl<K: Resource> Referenced for Ref<K> {
-    fn reference(&self) -> Option<(Kind, u32)> {
-        Some((K::KIND, self.nth))
-    }
-}
-impl<T: Referenced> Referenced for Option<T> {
-    fn reference(&self) -> Option<(Kind, u32)> {
-        self.as_ref()?.reference()
-    }
-}
-impl<T: Referenced> Referenced for Vec<T> {
-    fn reference(&self) -> Option<(Kind, u32)> {
-        self.first()?.reference()
-    }
-}
-
 /// Declares every input once.
 ///
 /// `Name { fields } opens [kinds] leaf production::Variant;`
 ///
-/// * the fields become the variant's payload, and a `Ref` among them is what the input needs;
+/// * `field: Type => sampler` explicitly selects a field sampler; other fields use `Make`.
+///   A sampler expression may refer to a preceding field;
+/// * fields sample in declaration order; an unavailable field excludes the row;
 /// * `opens` is what tends to appear when it is applied, which is how the sampler reaches a
 ///   chain rather than waiting to hit its second half by luck. It is a hint, not a promise: the
 ///   run records what actually opened;
 /// * `leaf` names the production command this becomes, and every named leaf is checked against
 ///   the production vocabulary below, so a new driver command does not compile until it is here;
-/// * `never` marks an input the runner emits itself and the sampler must not make.
+/// * `never true` reserves a row for explicit actor or runner inputs, excluding it from sampling.
 macro_rules! inputs {
+    (@sample $s:ident, $ty:ty => $distribution:expr) => {
+        ($distribution)($s)
+    };
+    (@sample $s:ident, $ty:ty) => {
+        <$ty as Make>::make($s)
+    };
     ($(
         $(#[$meta:meta])*
-        $name:ident { $($field:ident : $ty:ty),* $(,)? }
+        $name:ident { $($field:ident : $ty:ty $(=> $distribution:expr)?),* $(,)? }
         $(opens [$($opens:ident),*])?
         $(leaf $vocab:ident :: $leaf:ident)?
         $(never $never:literal)?
@@ -528,33 +574,24 @@ macro_rules! inputs {
 
             /// What tends to come of sending this input.
             ///
-            /// Asserted in the table, so it can be wrong; contrast [`Input::needs`], which is
-            /// read off the value and cannot be. The survey reports a row that opens something
-            /// it never named.
+            /// These are search hints declared in the table, not observed outcomes or availability
+            /// requirements. The survey reports a row that opens a resource kind it never named.
             pub fn outcomes(&self) -> &'static [Kind] {
                 match self { $(Input::$name { .. } => &[$($(Kind::$opens),*)?],)* }
             }
 
-            /// Every resource this input names. Empty means it depends on nothing, so it is
-            /// always available.
-            pub fn needs(&self) -> Vec<(Kind, u32)> {
-                match self {
-                    $(Input::$name { $($field),* } => {
-                        #[allow(unused_mut, reason = "a variant with no referenced field never pushes")]
-                        let mut out = Vec::new();
-                        $(if let Some(r) = Referenced::reference($field) { out.push(r); })*
-                        out
-                    })*
-                }
-            }
-
-            /// One of each input the run could send right now, payloads filled in. An input whose
-            /// references cannot be resolved is simply absent.
+            /// Sample one candidate per row, excluding rows marked `never true`.
+            ///
+            /// Fields draw in declaration order, using their named sampler or `Make`.
+            /// An unavailable field skips the rest of that row. Search chooses among the returned
+            /// candidates; this method does not choose a row.
             pub fn available(s: &mut Sampler<'_>) -> Vec<Input> {
                 let mut out = Vec::new();
                 $(
                     let sendable = true $(&& !$never)?;
-                    if sendable && let ($(Some($field),)*) = ($(<$ty as Make>::make(s),)*) {
+                    if sendable
+                        $(&& let Some($field) = inputs!(@sample s, $ty $(=> $distribution)?))*
+                    {
                         out.push(Input::$name { $($field),* });
                     }
                 )*
@@ -579,7 +616,7 @@ inputs! {
     Say { text: AgentText, input: SayInput, allow: Option<bool>, to_ctx: bool }
         opens [Speech, Stream, Answer] leaf speech::Say;
     /// `generate_reply()`: reply now, with no end of turn behind it.
-    GenerateReply { user_input: Option<UserText>, instructions: Option<AgentText>, allow: Option<bool> }
+    GenerateReply { user_input: Option<UserText>, instructions: Option<AgentText> => sampling::reply_instructions, allow: Option<bool> }
         opens [Speech, Answer] leaf speech::GenerateReply;
     /// `interrupt()`: stop everything being said. `wait` asks for the settle answer.
     Interrupt { force: bool, wait: bool } opens [Answer] leaf speech::Interrupt;
@@ -587,7 +624,11 @@ inputs! {
     InterruptSpeech { speech: Ref<Speech>, force: bool } leaf speech::InterruptSpeech;
     SetAllowInterruptions { speech: Ref<Speech>, allow: bool } leaf speech::SetAllowInterruptions;
     /// `commit_user_turn()`: flush the recogniser and commit whatever the turn holds.
-    CommitUserTurn { transcript_timeout: Millis, stt_flush: Millis, skip_reply: bool }
+    CommitUserTurn {
+        transcript_timeout: Millis => sampling::transcript_timeout,
+        stt_flush: Millis => sampling::stt_flush,
+        skip_reply: bool,
+    }
         opens [Answer] leaf speech::CommitUserTurn;
     /// `wait_for_idle()`. Naming a hold is how its own holder passes through.
     WaitForIdle { hold: Option<Ref<Hold>> } opens [Answer] leaf speech::WaitForIdle;
@@ -601,7 +642,13 @@ inputs! {
     /// `EndCallTool`'s body: close the session once this tool's speech is done.
     EndCall { tool: Ref<Tool> } leaf speech::EndCall;
     /// `with_filler()` entered: the filler speaks while the tool runs.
-    FillerStart { tool: Ref<Tool>, speech: Ref<Speech>, delay: Millis, interval: Option<Millis>, text: Option<AgentText> }
+    FillerStart {
+        tool: Ref<Tool>,
+        speech: Ref<Speech>,
+        delay: Millis => sampling::filler_delay,
+        interval: Option<Millis> => sampling::filler_interval,
+        text: Option<AgentText>,
+    }
         opens [Filler] leaf speech::FillerStart;
     FillerStop { filler: Ref<Filler> } leaf speech::FillerStop;
     CommitTurn { skip_reply: bool } leaf turn::Commit;
@@ -613,20 +660,30 @@ inputs! {
     CancelUserTurn { } leaf turn::CancelUser;
     ClearTurn { } leaf turn::Clear;
     /// One live option changed, alone, so a finding names the option that mattered.
-    Configure { knob: Knob, mode: TurnMode, ms: Millis, on: bool, words: Count } leaf turn::Configure;
+    Configure {
+        knob: Knob,
+        mode: TurnMode,
+        ms: Millis => |s| knob.sample_delay(s),
+        on: bool,
+        words: Count => |s| knob.sample_count(s),
+    } leaf turn::Configure;
     /// `override_options()` entered with one option the host can layer.
-    Override { knob: Knob, mode: TurnMode, ms: Millis } leaf turn::Override;
+    Override {
+        knob: Knob,
+        mode: TurnMode,
+        ms: Millis => |s| knob.sample_delay(s),
+    } leaf turn::Override;
     /// An `override_options()` block ends: the `nth` held layer, oldest first, in any order.
-    ReleaseOverride { nth: Count } leaf turn::ReleaseOverride;
+    ReleaseOverride { nth: Count => sampling::override_index } leaf turn::ReleaseOverride;
     /// A handoff to another agent, with the same fakes behind it and its own turn handling.
-    Handoff { agent: String, instructions: AgentText, tools: Vec<String>, turn: Option<AgentTurn> }
+    Handoff { agent: String => sampling::agent_name, instructions: AgentText => sampling::instructions, tools: Vec<String> => sampling::toolset, turn: Option<AgentTurn> }
         opens [Answer] leaf activity::Update;
-    UpdateInstructions { text: AgentText } leaf activity::UpdateInstructions;
-    UpdateTools { tools: Vec<String> } leaf activity::UpdateTools;
+    UpdateInstructions { text: AgentText => sampling::instructions } leaf activity::UpdateInstructions;
+    UpdateTools { tools: Vec<String> => sampling::toolset } leaf activity::UpdateTools;
     SetAudioInput { attach: bool } leaf activity::SetAudioInput;
     SetVideoInput { attach: bool } leaf activity::SetVideoInput;
     SetIoEnabled { leg: IoKind, enabled: bool } leaf activity::SetIoEnabled;
-    UpdateChatCtx { items: Vec<Role>, text: AgentText } leaf activity::UpdateChatCtx;
+    UpdateChatCtx { items: Vec<Role> => sampling::history_roles, text: AgentText } leaf activity::UpdateChatCtx;
     SetAudioOutput { attach: bool } opens [Output] leaf activity::SetAudioOutput;
     SetTranscriptionOutput { attach: bool } opens [Output] leaf activity::SetTranscriptionOutput;
     UpdateModels { models: Models } leaf activity::UpdateModels;
@@ -643,26 +700,32 @@ inputs! {
     HostMetrics { } leaf command::HostMetrics;
     /// The avatar lifecycle's report that the avatar did not join in time.
     AvatarError { } leaf command::AvatarError;
-    SetStaticKeyterms { terms: Vec<String> } leaf command::SetStaticKeyterms;
-    /// `GetDtmfTask`'s event half: `Start` a collection of `digits + 1` keys (`#` stops,
+    SetStaticKeyterms { terms: Vec<String> => sampling::keyterms } leaf command::SetStaticKeyterms;
+    /// `GetDtmfTask`'s event half: `Start` a collection of `num_digits` keys (`#` stops,
     /// `confirm` reads the sequence back, `timeout` is the per-digit debounce), forward the SIP
     /// `key`, or `Stop`. `Start` opens the collection's answer.
-    Dtmf { input: DtmfInput, key: DtmfKey, digits: Count, confirm: bool, timeout: Millis }
+    Dtmf {
+        input: DtmfInput,
+        key: DtmfKey,
+        num_digits: Count => sampling::dtmf_length,
+        confirm: bool,
+        timeout: Millis => sampling::dtmf_timeout,
+    }
         opens [Answer] leaf command::Dtmf;
     Recorder { attach: bool } leaf command::Recorder;
     /// `VoiceTask(agent=...).run()` awaited inside this running tool's body: `agent` takes the floor
     /// with the agent's tools, opening with a reply when `reply` (no `on_enter`).
     /// The body waits on it; answering the tool first is the await cancelled. Made by the
     /// conversation's tool bodies, never drawn uniformly.
-    VoiceTask { tool: Ref<Tool>, agent: String, reply: bool } opens [Answer] leaf command::VoiceTask never true;
+    VoiceTask { tool: Ref<Tool>, agent: String => sampling::agent_name, reply: bool } opens [Answer] leaf command::VoiceTask never true;
     Run { user_input: Option<UserText> } leaf command::Run;
 
     FeedText { stream: Ref<Stream>, text: AgentText };
-    FeedAudio { stream: Ref<Stream>, chunks: Count };
+    FeedAudio { stream: Ref<Stream>, chunks: Count => sampling::audio_chunks };
     FeedEnd { stream: Ref<Stream> };
 
     LlmText { chat: Ref<Chat>, text: AgentText };
-    LlmToolCall { chat: Ref<Chat>, name: String, args: ToolArgs } opens [Tool];
+    LlmToolCall { chat: Ref<Chat>, name: String => |s| sampling::tool_name(s, chat), args: ToolArgs => |s| sampling::tool_args(s, &name) } opens [Tool];
     LlmEnd { chat: Ref<Chat> };
     LlmFail { chat: Ref<Chat> };
     /// Queue what the product pushes to a synthesis stream instead of producing it.
@@ -676,13 +739,18 @@ inputs! {
     SttDrop { stt: Ref<Stt> };
     /// The person speaks into the microphone: this many 10 ms frames, forwarded by the driver to
     /// every provider listening. What they contained is for VAD and STT to report.
-    MicFrames { mic: Ref<Mic>, chunks: Count };
+    MicFrames { mic: Ref<Mic>, chunks: Count => sampling::audio_chunks };
     /// One detector tick: confidence, verdict, and the duration of what it is reporting -- of
     /// the speech when `speaking`, of the silence otherwise. A real detector restates that total on
     /// every inference, and the driver decides a interruption from exactly this number.
-    VadInference { vad: Ref<Vad>, probability: Confidence, speaking: bool, duration: Millis };
-    VadStart { vad: Ref<Vad>, speech_ms: Millis };
-    VadEnd { vad: Ref<Vad>, silence_ms: Millis };
+    VadInference {
+        vad: Ref<Vad>,
+        speaking: bool,
+        probability: Confidence => |s| sampling::vad_confidence(s, speaking),
+        duration: Millis => |s| sampling::vad_duration(s, vad, speaking),
+    };
+    VadStart { vad: Ref<Vad>, speech_ms: Millis => sampling::vad_start };
+    VadEnd { vad: Ref<Vad>, silence_ms: Millis => sampling::vad_end };
     /// The predictor's answer: how likely the turn is over, and, from a model that scores it, how
     /// fitting a backchannel would be at this pause.
     EotAnswer { prediction: Ref<Prediction>, probability: Confidence, backchannel: Option<Confidence> };
@@ -716,12 +784,12 @@ inputs! {
     PlayoutFinishLost { segment: Ref<Segment> };
     /// The speaker reports a stretch of this segment as played: what a real output says at a
     /// discontinuity, and what the driver's played position moves on. Refused before the start.
-    PlayoutProgressed { segment: Ref<Segment>, ms: Millis };
+    PlayoutProgressed { segment: Ref<Segment>, ms: Millis => |s| sampling::playout_progress(s, segment) };
     /// The output threw its playback count away, as a republished track does: every segment it
     /// owed is reported cut, and the driver hears a reset it did not ask for.
     SinkReset { output: Ref<Output> };
     /// Frames from a camera the case attached.
-    VideoFrames { video: Ref<Video>, frames: Count };
+    VideoFrames { video: Ref<Video>, frames: Count => sampling::video_frames };
     /// The realtime server did something of its own accord on this socket. `GenerationDone`
     /// ends its oldest open turn: a server takes time to finish speaking, and until the case says
     /// it has, the turn is open -- which is when a second generation over it is a real event.
@@ -732,13 +800,14 @@ inputs! {
     Console { ask: ConsoleAsk };
 
     /// Virtual time passes with nobody acting.
-    Advance { ms: Millis };
-    /// Wait for one answer the driver owes a caller.
-    AwaitAnswer { answer: Ref<Answer> };
+    Advance { ms: Millis => sampling::clock_tick };
+    /// Runner synchronization for authored cases; random actors must keep delivering while
+    /// the caller waits, rather than blocking all external events on this helper.
+    AwaitAnswer { answer: Ref<Answer> } never true;
     /// Wait for one speech to finish.
-    AwaitSpeech { speech: Ref<Speech> };
+    AwaitSpeech { speech: Ref<Speech> } never true;
     /// Wait for the driver loop to end.
-    AwaitExit { };
+    AwaitExit { } never true;
     /// The host starts awaiting one of a speech's waits and keeps the await, created or not:
     /// `every_wait_resolves` judges whether and when it ends.
     Probe { speech: Ref<Speech>, wait: SpeechWait };
@@ -772,3 +841,7 @@ not_sent! {
 pub fn every_command_is_sendable() {
     assert_command_is_covered::<Table, ()>();
 }
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;
