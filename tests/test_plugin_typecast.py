@@ -692,3 +692,12 @@ async def test_retry_before_audio_resets_word_alignment_cursor() -> None:
     ]
     assert "".join(transcript) == "Start middle"
     assert len(session.calls) == 2
+
+
+def test_split_text_keeps_decimal_amount_together() -> None:
+    text = "a " * 998 + "$12.50 is the price"
+    parts = list(typecast_tts._split_text(text))
+
+    assert "".join(parts) == text
+    assert all(len(part) <= 2000 for part in parts)
+    assert parts == ["a " * 998, "$12.50 is the price"]
