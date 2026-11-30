@@ -1,0 +1,37 @@
+livekit-agents/livekit/agents/worker.py
+  s_15544af680653b::t_cd340fee0344cf 423,1466-1474,1476-1480,1482-1489,1491-1507,1509-1522,1782
+  s_15544af680653b::t_5f1ae2455b8389 422,1103-1112,1552,1717,1789-1790
+tests/test_ipc.py
+  s_15544af680653b::t_851904d3948e2b 340,420-450,476,542
+  s_15544af680653b::t_64cf71b40c16cc 768-783
+tests/test_worker.py
+  s_15544af680653b::t_5e83f17d8c9ee9 1115-1155
+  s_15544af680653b::t_2128f24a16adbf 27,549,551,665,681,699,701,714,739,741-742,1069-1071,1162,1185,1267,1269,1298-1300
+  s_15544af680653b::t_598cedff7034ea 617
+  s_15544af680653b::t_ccb6b51d375fe8 1112-1114
+  s_15544af680653b::t_ea2d5d80eb0059 692-698
+livekit-agents/livekit/agents/ipc/job_thread_executor.py
+  s_15544af680653b::t_e58c2e5d0b8ef1 297-302
+livekit-agents/livekit/agents/ipc/proc_pool.py
+  s_15544af680653b::t_9df4ac9494b8b1 32-42,44,48-49,54-57,109,151-153,206-209,212,217-218,222-223,370
+  s_15544af680653b::t_36d7ff6c30b4c3 43,50-51,191,211,228
+  s_15544af680653b::t_6694c59b83add2 45-47
+  s_15544af680653b::t_a5458a4a7903e2 52-53,179
+  s_15544af680653b::t_f8febf5487c586 146,148,220
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "24a5ceb9f242344d271791dcb9d35b8c55e8cd81",
+  "prompts": {},
+  "sessions": {
+    "s_15544af680653b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22dde-5f8d-7032-af1c-857609889cd8",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
