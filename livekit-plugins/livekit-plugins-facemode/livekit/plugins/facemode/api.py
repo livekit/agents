@@ -158,6 +158,10 @@ class FaceModeAPI:
             data.setdefault("sessionId", session_id)
         return _parse_session(data, context="reconnect response", fallback=fallback)
 
+    async def delete_session(self, session_id: str) -> dict[str, Any]:
+        """Request termination and deletion of a FaceMode session."""
+        return await self._json("DELETE", f"/sessions/{session_id}")
+
     def _ensure_http_session(self) -> aiohttp.ClientSession:
         if self._session is None:
             self._session = utils.http_context.http_session()
