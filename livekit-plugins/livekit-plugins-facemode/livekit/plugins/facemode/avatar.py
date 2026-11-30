@@ -404,7 +404,7 @@ class AvatarSession(BaseAvatarSession):
 
     async def _delete_session_best_effort(self, session_id: str) -> None:
         try:
-            await self._api.delete_session(session_id)
+            await self._api.delete_session(session_id, timeout=2.5, max_retry=0)
         except Exception as error:
             logger.warning(
                 "FaceMode session cleanup request failed session=%s error_type=%s",
@@ -633,6 +633,7 @@ class AvatarSession(BaseAvatarSession):
             finally:
                 if not adopted:
                     self._protocol_started.clear()
+                    self._protocol_response.clear()
                 if pending is not None and not adopted:
                     try:
                         await pending.close()

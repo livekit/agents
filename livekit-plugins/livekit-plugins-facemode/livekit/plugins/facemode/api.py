@@ -158,9 +158,13 @@ class FaceModeAPI:
             data.setdefault("sessionId", session_id)
         return _parse_session(data, context="reconnect response", fallback=fallback)
 
-    async def delete_session(self, session_id: str) -> dict[str, Any]:
+    async def delete_session(
+        self, session_id: str, *, timeout: float | None = None, max_retry: int | None = None
+    ) -> dict[str, Any]:
         """Request termination and deletion of a FaceMode session."""
-        return await self._json("DELETE", f"/sessions/{session_id}")
+        return await self._json(
+            "DELETE", f"/sessions/{session_id}", timeout=timeout, max_retry=max_retry
+        )
 
     def _ensure_http_session(self) -> aiohttp.ClientSession:
         if self._session is None:
@@ -174,6 +178,8 @@ class FaceModeAPI:
         *,
         json: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        max_retry: int | None = None,
     ) -> dict[str, Any]:
         request_headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -186,14 +192,16 @@ class FaceModeAPI:
         url = f"{self._api_url}{path}"
         error: Exception | None = None
 
-        for attempt in range(self._conn_options.max_retry + 1):
+        retry_limit = self._conn_options.max_retry if max_retry is None else max_retry
+        request_timeout = self._conn_options.timeout if timeout is None else timeout
+        for attempt in range(retry_limit + 1):
             try:
                 async with self._ensure_http_session().request(
                     method,
                     url,
                     json=json,
                     headers=request_headers,
-                    timeout=aiohttp.ClientTimeout(total=self._conn_options.timeout),
+                    timeout=aiohttp.ClientTimeout(total=request_timeout),
                 ) as response:
                     payload = await _read_payload(response)
                     if response.ok:
@@ -222,7 +230,7 @@ class FaceModeAPI:
                     raise
                 error = exc
 
-            if attempt == self._conn_options.max_retry:
+            if attempt == retry_limit:
                 break
 
             logger.warning(
