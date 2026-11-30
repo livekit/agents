@@ -1,8 +1,11 @@
 import json
+import logging
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from livekit.agents import llm
 
+import call_summary
 from call_summary import SUMMARY_ATTRIBUTE, CallSummary, markdown_list
 
 
@@ -42,11 +45,12 @@ class FakeLLM:
 
     def chat(self, *, chat_ctx, response_format):
         self.prompts.append(chat_ctx.items[-1].text_content)
-        return FakeReply(json.dumps(self.reply))
+        reply = self.reply if isinstance(self.reply, str) else json.dumps(self.reply)
+        return FakeReply(reply)
 
 
 def summary_for(
-    *turns: tuple[str, str], reply: dict
+    *turns: tuple[str, str], reply: dict | str
 ) -> tuple[CallSummary, FakeRoom, FakeLLM]:
     session = FakeSession()
     for role, text in turns:
@@ -89,3 +93,34 @@ def test_points_become_one_markdown_bullet_each():
     assert (
         markdown_list(points) == "- Already a bullet.\n- Spans two lines.\n- Starred."
     )
+
+
+async def test_the_interviewees_last_answer_refreshes_the_summary(monkeypatch):
+    monkeypatch.setattr(call_summary, "SETTLE_SECONDS", 0)
+    summary, room, _ = summary_for(
+        ("assistant", "Anything else you'd like the team to hear?"),
+        ("user", "Yes: the SIP guide is why we switched."),
+        reply={
+            "name": None,
+            "role": None,
+            "points": ["The SIP guide made them switch."],
+        },
+    )
+    summary._on_item(SimpleNamespace(item=summary._session.history.items[-1]))
+    await summary._task
+    published = json.loads(room.local_participant.attributes[SUMMARY_ATTRIBUTE])
+    assert published["summary"] == "- The SIP guide made them switch."
+
+
+async def test_a_failed_summary_logs_no_call_content(caplog):
+    summary, room, _ = summary_for(
+        ("user", "I'm Shane from Foot Doctor Spot."),
+        reply="Shane from Foot Doctor Spot, not JSON",
+    )
+    with caplog.at_level(logging.WARNING, logger="call-summary"):
+        await summary.finish()
+    assert room.local_participant.attributes == {}
+    assert [r.getMessage() for r in caplog.records] == [
+        "call summary failed: ValidationError"
+    ]
+    assert all(r.exc_info is None for r in caplog.records)

@@ -58,8 +58,9 @@ The agent publishes one participant attribute, `interview.summary`, as a JSON st
 - `summary` is Markdown: a bulleted list, one `- ` line per point, usually three to six. The model
   returns plain points and the agent builds the list, so it's always a valid list.
 
-Gemma 4 31B (`google/gemma-4-31b-it`) rewrites it after each of Morgan's turns, so the page has the
-latest one even when the visitor hangs up first, and once more before Morgan ends the call. It isn't
+Gemma 4 31B (`google/gemma-4-31b-it`) rewrites it about a second after each turn, Morgan's or the
+interviewee's, so the page has the latest one even when the visitor hangs up first, and once more
+before Morgan ends the call. It isn't
 set until the interviewee has spoken.
 
 ## Run it locally

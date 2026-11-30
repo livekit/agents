@@ -1,7 +1,7 @@
 """Keeps a summary of the interview on the agent participant, for the page to show after the call.
 
-After each of Morgan's turns, a small model reads the call so far and writes the interviewee's
-name, their role, and the main points, which become a Markdown list. It's published as the
+After each turn, Morgan's or the interviewee's, a small model reads the call so far and writes
+the interviewee's name, their role, and the main points, which become a Markdown list. It's published as the
 ``interview.summary`` attribute, so the page has the latest one even when the visitor hangs up
 first. When Morgan ends the call, ``finish()`` writes a last one before the agent leaves.
 """
@@ -19,6 +19,7 @@ logger = logging.getLogger("call-summary")
 
 SUMMARY_ATTRIBUTE = "interview.summary"
 SUMMARY_MODEL = "google/gemma-4-31b-it"
+SETTLE_SECONDS = 1.0
 
 INSTRUCTIONS = """\
 You keep the record of a short interview between Morgan, LiveKit's AI interviewer, and someone \
@@ -63,19 +64,26 @@ class CallSummary:
         await self._run()
 
     def _on_item(self, ev: ConversationItemAddedEvent) -> None:
-        if not isinstance(ev.item, llm.ChatMessage) or ev.item.role != "assistant":
+        if not isinstance(ev.item, llm.ChatMessage) or ev.item.role not in (
+            "user",
+            "assistant",
+        ):
             return
         if self._task and not self._task.done():
             self._task.cancel()
-        self._task = asyncio.create_task(self._run())
+        self._task = asyncio.create_task(self._refresh())
+
+    async def _refresh(self) -> None:
+        await asyncio.sleep(SETTLE_SECONDS)
+        await self._run()
 
     async def _run(self) -> None:
         try:
             await self._summarize()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("call summary failed")
+        except Exception as e:
+            logger.warning("call summary failed: %s", type(e).__name__)
 
     async def _summarize(self) -> None:
         transcript = self._transcript()
