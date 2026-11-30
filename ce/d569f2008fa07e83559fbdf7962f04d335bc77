@@ -1,0 +1,19 @@
+REVIEW.md
+  s_d82700cc9762ad::t_f83048d7ec2bd8 57,68-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ced569f2008fa07e83559fbdf7962f04d335bc77",
+  "prompts": {},
+  "sessions": {
+    "s_d82700cc9762ad": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_d82700cc9762ad",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
