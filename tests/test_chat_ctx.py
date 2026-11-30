@@ -369,14 +369,57 @@ def test_provider_format_groups_calls_with_the_full_assistant_id(
     ]
 
 
-@pytest.mark.parametrize(
-    "call_item_id", ["session/query/tool", "session/query/fnc_lookup", "session/query/fnc_0/extra"]
-)
-def test_provider_format_keeps_legacy_call_ids_separate_from_user_messages(
-    call_item_id: str,
+@pytest.mark.parametrize("shorter_assistant_id", [None, "conversation"])
+def test_provider_format_groups_legacy_calls_with_the_longest_assistant_id(
+    shorter_assistant_id: str | None,
 ) -> None:
     ctx = ChatContext()
-    ctx.add_message(role="user", content="Look up the order", id="session/query")
+    ctx.add_message(role="user", content="Look up the order")
+    if shorter_assistant_id is not None:
+        ctx.add_message(role="assistant", content="Hello", id=shorter_assistant_id)
+    ctx.add_message(role="assistant", content="Checking", id="conversation/reply/1")
+    ctx.items.append(
+        FunctionCall(
+            id="conversation/reply/1/call_1", call_id="call", name="lookup_order", arguments="{}"
+        )
+    )
+    ctx.items.append(FunctionCallOutput(call_id="call", output="Shipped", is_error=False))
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up the order"},
+        *([{"role": "assistant", "content": "Hello"}] if shorter_assistant_id else []),
+        {
+            "role": "assistant",
+            "content": "Checking",
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "Shipped"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("user_item_id", "call_item_id"),
+    [
+        ("session/query", "session/query/tool"),
+        ("session/query", "session/query/fnc_lookup"),
+        ("session/query", "session/query/fnc_0/extra"),
+        ("session/query", "session/query/fnc_0"),
+        ("session", "session/tool"),
+    ],
+)
+def test_provider_format_keeps_implicit_call_ids_separate_from_user_messages(
+    user_item_id: str, call_item_id: str
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up the order", id=user_item_id)
     ctx.items.append(
         FunctionCall(id=call_item_id, call_id="call", name="lookup_order", arguments="{}")
     )

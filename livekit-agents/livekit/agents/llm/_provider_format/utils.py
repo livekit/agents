@@ -155,30 +155,37 @@ def group_tool_calls(chat_ctx: llm.ChatContext) -> list[_ChatItemGroup]:
     Returns:
         A list of _ChatItemGroup objects representing the grouped conversation
     """
-    item_groups: dict[str, _ChatItemGroup] = OrderedDict()  # item_id to group of items
+    assistant_ids = {
+        item.id for item in chat_ctx.items if item.type == "message" and item.role == "assistant"
+    }
+    item_groups: dict[tuple[str, str], _ChatItemGroup] = OrderedDict()
     tool_outputs: list[llm.FunctionCallOutput] = []
     for item in chat_ctx.items:
         if (item.type == "message" and item.role == "assistant") or item.type == "function_call":
-            # only assistant messages and function calls can be grouped
-            # A generated call appends /fnc_N to its assistant message's full ID.
-            # Keep any slashes already present in that ID; they do not join messages.
+            group_id = item.id
             if item.type == "function_call":
-                parent_id, separator, call_index = item.id.rpartition("/fnc_")
-                group_id = item.group_id or (
-                    parent_id
-                    if separator and call_index.isdecimal()
-                    else item.id.split("/")[0]  # legacy IDs without a generated suffix
-                )
+                if item.group_id:
+                    group_id = item.group_id
+                else:
+                    parent_id, separator, call_index = item.id.rpartition("/fnc_")
+                    if separator and call_index.isdecimal():
+                        group_id = parent_id
+                    else:
+                        # Legacy calls can use the full assistant ID with an arbitrary suffix.
+                        parent_id, separator, _ = item.id.rpartition("/")
+                        while separator and parent_id not in assistant_ids:
+                            parent_id, separator, _ = parent_id.rpartition("/")
+                        group_id = parent_id if separator else item.id.partition("/")[0]
+
+            key = ("assistant", group_id)
+            if key not in item_groups:
+                item_groups[key] = _ChatItemGroup().add(item)
             else:
-                group_id = item.id
-            if group_id not in item_groups:
-                item_groups[group_id] = _ChatItemGroup().add(item)
-            else:
-                item_groups[group_id].add(item)
+                item_groups[key].add(item)
         elif item.type == "function_call_output":
             tool_outputs.append(item)
         else:
-            item_groups[item.id] = _ChatItemGroup().add(item)
+            item_groups["message", item.id] = _ChatItemGroup().add(item)
 
     # add tool outputs to their corresponding groups
     call_id_to_group: dict[str, _ChatItemGroup] = {
