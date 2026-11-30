@@ -10,11 +10,11 @@ use super::*;
 use crate::token::token_mode;
 
 /// A fake server: each request gets a new token that expires `life` seconds after the clock's
-/// wall time. While `refusing` is set, it refuses each request.
+/// wall time. It refuses each request for claims in `refusing`.
 #[derive(Default)]
 struct Server {
     life: Mutex<i64>,
-    refusing: Mutex<bool>,
+    refusing: Mutex<Vec<&'static str>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -23,9 +23,10 @@ fn job_tokens(life: i64) -> (Arc<VirtualClock>, Arc<Server>, JobTokens) {
     let server = Arc::new(Server { life: Mutex::new(life), ..Default::default() });
     let (wall, answering) = (clock.clone(), server.clone());
     let fetch: Fetch = Box::new(move |claims| {
+        let refused = answering.refusing.lock().contains(&claims.as_str());
         let mut asked = answering.asked.lock();
         asked.push(claims);
-        let answer = if *answering.refusing.lock() {
+        let answer = if refused {
             Err(ApiError::new(ErrorKind::Auth, "refused"))
         } else {
             let now = lk_agents_abi::unix_secs(wall.wall()) as i64;
@@ -85,10 +86,42 @@ fn renewal_waits_half_a_life_with_a_floor_and_retries_a_failure() {
     assert_eq!(expired.cached(INFERENCE_CLAIMS), None);
 
     let (_, server, failing) = job_tokens(600);
-    *server.refusing.lock() = true;
+    *server.refusing.lock() = claims.to_vec();
     assert_eq!(block_on(failing.renew(&claims)), RENEW_FLOOR);
-    *server.refusing.lock() = false;
+    server.refusing.lock().clear();
     assert!(half_life(block_on(failing.renew(&claims))));
+}
+
+// The server refuses one set of claims and issues the other. Catches a refusal that stops the
+// request for the other token at the job's start or at a later renewal, a refused token that is
+// not retried after the floor, and a retry that asks again for a token that is not due.
+#[test]
+fn a_refused_token_does_not_stop_the_other_token() {
+    let claims = [INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS];
+    for (refused, other) in claims.into_iter().zip(claims.into_iter().rev()) {
+        let (clock, server, tokens) = job_tokens(600);
+        *server.refusing.lock() = vec![refused];
+        let asked = |claims: &str| server.asked.lock().iter().filter(|c| *c == claims).count();
+
+        assert_eq!(block_on(tokens.renew(&claims)), RENEW_FLOOR, "refused {refused}");
+        let first = tokens.cached(other).expect("the other token at the start");
+        assert_eq!(tokens.cached(refused), None);
+
+        clock.advance(RENEW_FLOOR);
+        assert_eq!(block_on(tokens.renew(&claims)), RENEW_FLOOR);
+        assert_eq!(
+            (asked(refused), asked(other)),
+            (2, 1),
+            "the retry asks only for the refused one"
+        );
+
+        clock.advance(Duration::from_secs(300));
+        assert_eq!(block_on(tokens.renew(&claims)), RENEW_FLOOR);
+        let renewed = tokens.cached(other).expect("the other token after a later renewal");
+        assert_ne!(renewed, first, "renewed after half of its life");
+        assert_eq!(asked(other), 2);
+        assert_eq!(tokens.cached(refused), None);
+    }
 }
 
 /// The registry is shared by the whole process: the tests that use it run one at a time.

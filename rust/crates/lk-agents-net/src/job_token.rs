@@ -91,13 +91,20 @@ impl JobTokens {
 
     /// Gets each token in `claims` that is due. Returns the wait until the next one is due, and
     /// never less than [`RENEW_FLOOR`]. A failure is logged, and the wait is [`RENEW_FLOOR`].
+    ///
+    /// Each token is asked for on its own: when the server refuses the inference token, the job
+    /// still gets its telemetry token.
     pub async fn renew(&self, claims: &[&str]) -> Duration {
+        let mut failed = false;
         for claims in claims {
             if let Err(error) = self.token(claims).await {
-                // A warning: when renewals keep failing, the job loses inference and telemetry.
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "failed to renew a job token, retrying");
-                return RENEW_FLOOR;
+                // A warning: when renewals keep failing, the job loses inference or telemetry.
+                log::warn!(target: lk_agents_abi::LOG_TARGET, claims:% = claims, error:% = error; "failed to renew a job token, retrying");
+                failed = true;
             }
+        }
+        if failed {
+            return RENEW_FLOOR;
         }
         let now = self.clock.now();
         let cache = self.cache.lock();
