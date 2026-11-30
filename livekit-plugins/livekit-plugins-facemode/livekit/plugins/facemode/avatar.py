@@ -42,6 +42,7 @@ _APPLICATION_KEEPALIVE_SECONDS = 15.0
 _APPLICATION_PONG_TIMEOUT_SECONDS = 2 * _APPLICATION_KEEPALIVE_SECONDS
 _RECONNECT_MAX_ATTEMPTS = 2
 _RECONNECT_BACKOFF_SECONDS = 0.5
+_SESSION_CLEANUP_WAIT_SECONDS = 3.0
 _PREFERRED_SAMPLE_RATES = frozenset(
     {8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000}
 )
@@ -146,12 +147,15 @@ class _FaceModeAudioOutput(AudioOutput):
         return max(0.0, min(self._segment_duration, elapsed))
 
     async def _end_utterance(self, sequence: int) -> None:
-        sent = await self.owner._send_end_utterance(sequence)
-        if not sent:
-            # The end never reached the server (e.g. the transport dropped into
-            # a reconnect first), so no confirmation can ever arrive; the
-            # segment is abandoned rather than completed.
-            self.owner._drop_pending_playback(sequence)
+        sent = False
+        try:
+            sent = await self.owner._send_end_utterance(sequence)
+        finally:
+            if not sent:
+                # The end never reached the server, so no confirmation can ever
+                # arrive; the segment is abandoned rather than completed. This
+                # must also run when a latched protocol error makes the send raise.
+                self.owner._drop_pending_playback(sequence)
 
     async def _cancel_utterance(
         self,
@@ -382,7 +386,10 @@ class AvatarSession(BaseAvatarSession):
             # a dead websocket.
             cleanup_task = self._ensure_session_cleanup()
             if cleanup_task is not None:
-                await cleanup_task
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(cleanup_task), timeout=_SESSION_CLEANUP_WAIT_SECONDS
+                    )
 
         await self._cancel_task(self._receiver_task)
         self._receiver_task = None
@@ -586,22 +593,22 @@ class AvatarSession(BaseAvatarSession):
                 # _wait_for_send_ready would spin without ever yielding.
                 self._protocol_error = None
                 self._protocol_response.clear()
+                self._protocol_started.clear()
                 refreshed = await self._request_reconnect_session()
                 self._session = refreshed
                 pending = await self._connect_websocket()
                 self._websocket = pending
                 async with self._send_lock:
                     await pending.send(self._start_message())
-                await self._await_reconnect_started(pending)
-                if self._pending_cancel_sequence is not None:
-                    async with self._send_lock:
+                    await self._await_reconnect_started(pending)
+                    if self._pending_cancel_sequence is not None:
                         await pending.send(
                             json.dumps(
                                 {"type": "cancel_utterance", "seq": self._pending_cancel_sequence},
                                 separators=(",", ":"),
                             )
                         )
-                    self._pending_cancel_sequence = None
+                        self._pending_cancel_sequence = None
                 adopted = True
                 output = self._audio_output
                 if output is not None:
@@ -624,12 +631,20 @@ class AvatarSession(BaseAvatarSession):
                     f"FaceMode reconnect failed: {error.__class__.__name__}"
                 )
             finally:
+                if not adopted:
+                    self._protocol_started.clear()
                 if pending is not None and not adopted:
                     try:
                         await pending.close()
                     finally:
                         if self._websocket is pending:
                             self._websocket = None
+            if self._session_cleanup_task is not None:
+                self._protocol_error = last_error or FaceModeNotReadyError(
+                    "FaceMode reconnect stopped after a fatal protocol error"
+                )
+                self._protocol_response.set()
+                return
             if attempt < _RECONNECT_MAX_ATTEMPTS:
                 await asyncio.sleep(_RECONNECT_BACKOFF_SECONDS * attempt)
         self._ensure_session_cleanup()
@@ -815,7 +830,13 @@ class AvatarSession(BaseAvatarSession):
                     self._abort_websocket_transport(websocket)
                     continue
                 try:
-                    await self._send_ping()
+                    await asyncio.wait_for(
+                        self._send_ping(), timeout=_APPLICATION_KEEPALIVE_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("FaceMode keepalive write stalled; aborting WebSocket")
+                    self._abort_websocket_transport(websocket)
+                    continue
                 except Exception as error:
                     if not self._stopped:
                         protocol_error = FaceModeProtocolError(
