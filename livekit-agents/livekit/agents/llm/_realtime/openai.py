@@ -227,6 +227,10 @@ def _normalize_azure_client_event(event: dict[str, Any]) -> None:
             content_part["type"] = "text"
 
 
+# item ids take only letters, digits, "_" and "-"
+_UNHEARD_RESULTS_NOTE_ID = "lk_unheard_results_note"
+
+
 @dataclass
 class _RealtimeOptions:
     model: str
@@ -1647,6 +1651,13 @@ class RealtimeSession(
             _create_item(previous_msg_id, msg_id)
 
         return events
+
+    async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the server deletes items, so a note replaces the one before it instead of piling up
+        if (idx := chat_ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
+            chat_ctx.items.pop(idx)
+        chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+        await self.update_chat_ctx(chat_ctx)
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         async with self._update_fnc_ctx_lock:

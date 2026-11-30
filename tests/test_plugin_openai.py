@@ -518,3 +518,19 @@ async def test_stt_aclose_closes_only_the_client_it_owns(make_stt: Any, owns_cli
     await stt.aclose()
 
     assert stt._client.is_closed() is owns_client
+
+
+async def test_realtime_unheard_results_note_replaces_the_one_before() -> None:
+    from unittest.mock import AsyncMock
+
+    from livekit.agents.llm import ChatMessage
+    from livekit.agents.llm._realtime.openai import RealtimeSession
+
+    session: Any = SimpleNamespace(update_chat_ctx=AsyncMock())
+    chat_ctx = ChatContext(items=[ChatMessage(role="user", content=["Cancel it."])])
+    await RealtimeSession._send_unheard_results_note(session, chat_ctx, "first")
+    chat_ctx.add_message(role="user", content=["Reschedule."])
+    await RealtimeSession._send_unheard_results_note(session, chat_ctx, "again")
+
+    texts = [i.text_content for i in chat_ctx.items]  # type: ignore[union-attr]
+    assert texts == ["Cancel it.", "Reschedule.", "again"]
