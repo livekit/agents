@@ -491,6 +491,58 @@ async def test_typed_user_turn_steer_runs_tool_calls_and_forces_the_tool_choice(
         assert _history(session)[-1] == ("assistant", "You will get 5 dollars back.")
 
 
+class GreetingAgent(OrderAgent):
+    """Answers a typed message from on_enter, where ``end_call`` is hidden."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.greeted = asyncio.Event()
+
+    @function_tool(flags=llm.ToolFlag.IGNORE_ON_ENTER)
+    async def end_call(self) -> str:
+        """End the call."""
+        self.tool_runs.append(("end_call", None))
+        return "ended"
+
+    async def on_enter(self) -> None:
+        await self.session.generate_reply(user_input="where is my order")
+        self.greeted.set()
+
+
+@pytest.mark.parametrize(
+    "steer", [Steer(tool_calls="end_call"), Steer(tool_choice="end_call")], ids=["call", "choice"]
+)
+@pytest.mark.parametrize(
+    ("on_error", "reply"),
+    [("allow", [("assistant", "Unsteered reply.")]), ("block", [])],
+)
+async def test_typed_user_turn_steer_with_a_tool_hidden_in_on_enter_follows_on_error(
+    steer: Steer, on_error: Any, reply: list[tuple[str, str]]
+) -> None:
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    responses = [
+        FakeLLMResponse(
+            input="where is my order", content="Unsteered reply.", ttft=0.1, duration=0.1
+        )
+    ]
+    async with AgentSession(llm=FakeLLM(fake_responses=responses)) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("order"))
+
+        @guardrail.on_user_turn(decisions=FLAG, on_error=on_error)
+        def before_reply(ev: DecisionEvaluated) -> Steer | None:
+            return steer
+
+        agent = GreetingAgent()
+        await session.start(agent)
+        await asyncio.wait_for(agent.greeted.wait(), timeout=5.0)
+
+        # the reply inside on_enter doesn't have the tool, so the steer can't be applied
+        assert agent.tool_runs == []
+        assert [tool_choice for _, tool_choice in agent.llm_steps] == ["auto"] * len(reply)
+        assert _history(session) == [("user", "where is my order"), *reply]
+
+
 async def test_user_turn_steer_runs_tool_calls_before_the_llm_replies() -> None:
     actions = FakeActions()
     actions.add_user_speech(0.5, 2.5, "where is my order")
@@ -516,6 +568,12 @@ async def test_user_turn_steer_runs_tool_calls_before_the_llm_replies() -> None:
     # one event for the step, as for calls the LLM makes
     assert [[call.name for call in ev.function_calls] for ev in agent.tool_events] == [
         ["log_complaint", "lookup_order"]
+    ]
+    # numbered under one step id, as the calls of one LLM step are
+    step_id = agent.tool_events[0].function_calls[0].id.removesuffix("/fnc_0")
+    assert [call.id for call in agent.tool_events[0].function_calls] == [
+        f"{step_id}/fnc_0",
+        f"{step_id}/fnc_1",
     ]
 
 

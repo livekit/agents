@@ -6,7 +6,7 @@ import contextvars
 import heapq
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Iterator
+from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -135,21 +135,6 @@ _IdleHoldContextVar = contextvars.ContextVar[bool]("agents_idle_hold", default=F
 
 # what the LLM does after direct tool calls that return no result, see _generate_reply
 _DirectToolCallsReply = Literal["optional", "expected", "required"]
-
-
-def _steer_reply_options(
-    steer: Steer,
-) -> tuple[NotGivenOr[llm.ToolChoice], list[llm.FunctionCall] | None, _DirectToolCallsReply]:
-    """The tool choice, the direct tool calls and their reply mode that apply ``steer``."""
-    tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
-    reply: _DirectToolCallsReply = "optional"
-    if steer.tool_choice is not None:
-        tool_choice = {"type": "function", "function": {"name": steer.tool_choice}}
-        reply = "required"
-    elif steer.instructions is not None:
-        # the instructions are for a reply, which tools without a result don't ask for
-        reply = "expected"
-    return tool_choice, steer._function_calls() or None, reply
 
 
 async def _aligned_transcript_or_text(
@@ -1903,7 +1888,7 @@ class AgentActivity(RecognitionHooks):
         schedule_speech: bool = True,
         input_details: InputDetails = DEFAULT_INPUT_DETAILS,
         check_user_turn: bool = False,
-        direct_tool_calls: list[llm.FunctionCall] | None = None,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
     ) -> SpeechHandle:
         """Create and schedule a reply.
@@ -1912,9 +1897,9 @@ class AgentActivity(RecognitionHooks):
             check_user_turn: Run the guardrail's ``on_user_turn`` checks on
                 ``user_message`` before replying. Audio turns are checked in
                 ``_user_turn_completed_impl`` instead.
-            direct_tool_calls: Run these calls before the LLM is asked, as if it had made
-                them. ``tool_choice`` then applies to the LLM step that answers them. Only
-                supported with a pipeline LLM.
+            direct_tool_calls: Tools to run before the LLM is asked, as if it had called
+                them, each with its arguments. ``tool_choice`` then applies to the LLM step
+                that answers them. Only supported with a pipeline LLM.
             direct_tool_calls_reply: Whether the LLM gets a step after
                 ``direct_tool_calls`` that return no result. ``"optional"``: it doesn't.
                 ``"expected"``: it doesn't, and that is logged as a warning.
@@ -2244,11 +2229,14 @@ class AgentActivity(RecognitionHooks):
             transcript = await transcript_fut
         except Exception:
             transcript = ""  # checked as a turn without a transcript: on_error applies
+        # the tools the reply below will have: inside on_enter, flagged tools are hidden
+        tool_ctx = llm.ToolContext(self.tools)
+        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
         # the realtime model keeps the turn in its own history, blocked or not
         blocked, steer = await self._check_user_turn(
             llm.ChatMessage(role="user", content=[transcript]),
             chat_ctx=self._agent.chat_ctx,
-            tools=self.tools,
+            tool_ctx=tool_ctx,
             record_blocked=False,
         )
         self._realtime_user_input_answered_at = time.time()
@@ -2256,13 +2244,12 @@ class AgentActivity(RecognitionHooks):
         if blocked:
             return None
         instructions: NotGivenOr[str] = NOT_GIVEN
-        tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
         if steer is not None and steer.instructions is not None:
             instructions = steer.instructions
-        if steer is not None and steer.tool_choice is not None:
-            tool_choice = {"type": "function", "function": {"name": steer.tool_choice}}
         return self._session.generate_reply(
-            input_modality="audio", instructions=instructions, tool_choice=tool_choice
+            input_modality="audio",
+            instructions=instructions,
+            tool_choice=steer._llm_tool_choice if steer is not None else NOT_GIVEN,
         )
 
     def _schedule_speech(self, speech: SpeechHandle, priority: int, force: bool = False) -> None:
@@ -3152,15 +3139,15 @@ class AgentActivity(RecognitionHooks):
         user_message: llm.ChatMessage,
         *,
         chat_ctx: llm.ChatContext,
-        tools: list[llm.Tool | llm.Toolset],
+        tool_ctx: llm.ToolContext,
         record_blocked: bool = True,
     ) -> tuple[bool, Steer | None]:
         """Run the guardrail's ``on_user_turn`` checks on a turn the audio path didn't check.
 
         Returns whether the reply is blocked, and the steer for it, checked against
-        ``tools``. With ``record_blocked``, a blocked message is kept in the local history
-        only; it isn't sent to a realtime model, since some start a reply on any new user
-        message. Then the replacement is said.
+        ``tool_ctx``, the tools the reply will have. With ``record_blocked``, a blocked
+        message is kept in the local history only; it isn't sent to a realtime model, since
+        some start a reply on any new user message. Then the replacement is said.
         """
         guardrail = self._session._guardrail
         if guardrail is None:
@@ -3172,7 +3159,7 @@ class AgentActivity(RecognitionHooks):
             chat_ctx=chat_ctx,
             user_message=user_message,
             eager={},
-            tool_ctx=llm.ToolContext(tools),
+            tool_ctx=tool_ctx,
             direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
         )
         if isinstance(verdict, Block):
@@ -3328,7 +3315,7 @@ class AgentActivity(RecognitionHooks):
 
         reply_instructions: NotGivenOr[str] = NOT_GIVEN
         steer_tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
-        steer_tool_calls: list[llm.FunctionCall] | None = None
+        steer_tool_calls: Mapping[str, Mapping[str, Any]] | None = None
         steer_reply: _DirectToolCallsReply = "optional"
         if (guardrail := self._session._guardrail) is not None:
             # imported here: livekit.agents.beta imports the voice package
@@ -3353,7 +3340,14 @@ class AgentActivity(RecognitionHooks):
                     self._say_guardrail_replacement(verdict.say)
                 return
             if isinstance(verdict, Steer):
-                steer_tool_choice, steer_tool_calls, steer_reply = _steer_reply_options(verdict)
+                steer_tool_choice = verdict._llm_tool_choice
+                steer_tool_calls = verdict._tool_call_arguments() or None
+                if verdict.tool_choice is not None:
+                    steer_reply = "required"
+                elif verdict.instructions is not None:
+                    # the instructions are for a reply, which tools without a result
+                    # don't ask for
+                    steer_reply = "expected"
                 if verdict.instructions is not None:
                     if isinstance(self.llm, llm.RealtimeModel):
                         # a realtime reply ignores the chat context: pass the instructions
@@ -4015,7 +4009,7 @@ class AgentActivity(RecognitionHooks):
         model_settings: ModelSettings,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
-        direct_tool_calls: list[llm.FunctionCall] | None = None,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
         check_user_turn: bool = False,
@@ -4047,33 +4041,40 @@ class AgentActivity(RecognitionHooks):
         model_settings: ModelSettings,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
-        direct_tool_calls: list[llm.FunctionCall] | None = None,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
         check_user_turn: bool = False,
     ) -> None:
         """
         Args:
-            direct_tool_calls: Make this step run these calls instead of asking the LLM.
+            direct_tool_calls: Make this step call these tools instead of asking the LLM.
                 ``model_settings.tool_choice`` then applies to the step that answers them.
             direct_tool_calls_reply: See :meth:`_generate_reply`.
         """
         from .agent import ModelSettings
 
+        tool_ctx = llm.ToolContext(tools)
+        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
+
         steer: Steer | None = None
         if check_user_turn and new_message is not None:
+            # checked against the tools this reply has, not the ones it was given
             blocked, steer = await self._check_user_turn(
-                new_message, chat_ctx=chat_ctx, tools=tools
+                new_message, chat_ctx=chat_ctx, tool_ctx=tool_ctx
             )
             if blocked:
                 return
-            if steer is not None:
-                steer_tool_choice, steer_tool_calls, steer_reply = _steer_reply_options(steer)
-                if is_given(steer_tool_choice):
-                    model_settings = ModelSettings(tool_choice=steer_tool_choice)
-                if steer_tool_calls:
-                    direct_tool_calls = steer_tool_calls
-                    direct_tool_calls_reply = steer_reply
+            if steer is not None and steer.tool_choice is not None:
+                model_settings = ModelSettings(tool_choice=steer._llm_tool_choice)
+            if steer is not None and (steer_tool_calls := steer._tool_call_arguments()):
+                direct_tool_calls = steer_tool_calls
+                if steer.tool_choice is not None:
+                    direct_tool_calls_reply = "required"
+                elif steer.instructions is not None:
+                    # the instructions are for a reply, which tools without a result
+                    # don't ask for
+                    direct_tool_calls_reply = "expected"
 
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -4100,8 +4101,6 @@ class AgentActivity(RecognitionHooks):
             else None
         )
         chat_ctx = chat_ctx.copy()
-        tool_ctx = llm.ToolContext(tools)
-        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
 
         if new_message is not None:
             chat_ctx.insert(new_message)
@@ -4712,7 +4711,7 @@ class AgentActivity(RecognitionHooks):
                     "or tool choice given with them were not used",
                     extra={
                         "speech_id": speech_handle.id,
-                        "tools": [fnc_call.name for fnc_call in direct_tool_calls],
+                        "tools": list(direct_tool_calls),
                         "draining": draining,
                     },
                 )
@@ -4835,18 +4834,24 @@ class AgentActivity(RecognitionHooks):
             )
             return
 
+        # inside on_enter, hide flagged tools even when no tools= was passed (fall back to self.tools)
+        turn_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
+        tool_ctx = llm.ToolContext(tools if tools is not None else self.tools)
+        on_enter_ignored = self._on_enter_ignored_tools(tool_ctx)
+        if tools is not None or on_enter_ignored:
+            tool_ctx._exclude(on_enter_ignored)
+            turn_tools = tool_ctx.flatten()
+
         if check_user_turn and user_input is not None:
             blocked, steer = await self._check_user_turn(
                 llm.ChatMessage(role="user", content=[user_input]),
                 chat_ctx=self._agent.chat_ctx,
-                tools=tools if tools is not None else self.tools,
+                tool_ctx=tool_ctx,
             )
             if blocked:
                 return
             if steer is not None and steer.tool_choice is not None:
-                model_settings = ModelSettings(
-                    tool_choice={"type": "function", "function": {"name": steer.tool_choice}}
-                )
+                model_settings = ModelSettings(tool_choice=steer._llm_tool_choice)
             if steer is not None and steer.instructions is not None:
                 # a realtime reply ignores the chat context, like the audio path's steer
                 instructions = (
@@ -4871,14 +4876,6 @@ class AgentActivity(RecognitionHooks):
                 return
             self._agent._chat_ctx._upsert_item(msg)
             self._session._conversation_item_added(msg)
-
-        # inside on_enter, hide flagged tools even when no tools= was passed (fall back to self.tools)
-        turn_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
-        tool_ctx = llm.ToolContext(tools if tools is not None else self.tools)
-        on_enter_ignored = self._on_enter_ignored_tools(tool_ctx)
-        if tools is not None or on_enter_ignored:
-            tool_ctx._exclude(on_enter_ignored)
-            turn_tools = tool_ctx.flatten()
 
         ori_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
         try:

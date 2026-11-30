@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from .. import inference, llm, utils
+from .. import inference, llm
 from ..llm import utils as llm_utils
 from ..llm.decisions import (
     Decision,
@@ -86,18 +86,22 @@ class Steer:
         if self.instructions is None and not self.tool_calls and self.tool_choice is None:
             raise ValueError("Steer needs instructions, tool_calls or tool_choice")
 
-    def _function_calls(self) -> list[llm.FunctionCall]:
-        """The calls ``tool_calls`` asks for, as the items an LLM step would produce."""
-        step_id = utils.shortuuid("item_")
-        return [
-            llm.FunctionCall(
-                id=f"{step_id}/fnc_{index}",
-                call_id=utils.shortuuid("call_"),
-                name=name,
-                arguments=json.dumps(arguments),
-            )
-            for index, (name, arguments) in enumerate(_tool_call_arguments(self.tool_calls).items())
-        ]
+    @property
+    def _llm_tool_choice(self) -> NotGivenOr[llm.ToolChoice]:
+        """``tool_choice`` as the named choice an LLM request takes."""
+        if self.tool_choice is None:
+            return NOT_GIVEN
+        return {"type": "function", "function": {"name": self.tool_choice}}
+
+    def _tool_call_arguments(self) -> dict[str, dict[str, Any]]:
+        """``tool_calls`` as one mapping of tool name to arguments, in the order given."""
+        if self.tool_calls is None:
+            return {}
+        if isinstance(self.tool_calls, str):
+            return {self.tool_calls: {}}
+        if isinstance(self.tool_calls, Mapping):
+            return {name: dict(arguments) for name, arguments in self.tool_calls.items()}
+        return {name: {} for name in self.tool_calls}
 
 
 class DecisionEvaluated(BaseModel):
@@ -764,7 +768,7 @@ def _combine(verdicts: list[_Verdict]) -> Block | Steer | None:
     tool_calls: dict[str, dict[str, Any]] = {}
     tool_choice: str | None = None
     for steer in steers:
-        for name, arguments in _tool_call_arguments(steer.tool_calls).items():
+        for name, arguments in steer._tool_call_arguments().items():
             if tool_calls.setdefault(name, arguments) != arguments:
                 logger.warning(
                     "guardrail handlers called the same tool with different arguments, "
@@ -787,26 +791,13 @@ def _combine(verdicts: list[_Verdict]) -> Block | Steer | None:
     )
 
 
-def _tool_call_arguments(
-    tool_calls: str | Sequence[str] | Mapping[str, Mapping[str, Any]] | None,
-) -> dict[str, dict[str, Any]]:
-    """``Steer.tool_calls`` as one mapping of tool name to arguments, in the order given."""
-    if tool_calls is None:
-        return {}
-    if isinstance(tool_calls, str):
-        return {tool_calls: {}}
-    if isinstance(tool_calls, Mapping):
-        return {name: dict(arguments) for name, arguments in tool_calls.items()}
-    return {name: {} for name in tool_calls}
-
-
 def _validate_steer(steer: Steer, *, tool_ctx: llm.ToolContext, direct_tool_calls: bool) -> None:
     """Raise ``ValueError`` if a reply with the tools in ``tool_ctx`` can't apply ``steer``.
 
     The message names tools and parameters only: argument values may quote the user.
     """
     try:
-        calls = _tool_call_arguments(steer.tool_calls)
+        calls = steer._tool_call_arguments()
     except (TypeError, ValueError):
         raise ValueError(
             "tool_calls has to be a tool name, a list of names, "

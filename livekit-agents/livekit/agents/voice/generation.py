@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import time
-from collections.abc import AsyncIterable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -187,16 +187,23 @@ def perform_llm_inference(
 
 
 def perform_direct_tool_calls(
-    function_calls: list[llm.FunctionCall],
+    tool_calls: Mapping[str, Mapping[str, Any]],
 ) -> tuple[asyncio.Task[bool], _LLMGenerationData]:
-    """Stand in for an LLM step whose whole output is ``function_calls``.
+    """Stand in for an LLM step whose whole output is calls to ``tool_calls``.
 
-    No request is made and no ``llm_node`` span is recorded, so the calls reach the tool
-    executor the way an LLM's do without being attributed to the LLM.
+    ``tool_calls`` maps each tool name to its arguments. No request is made and no
+    ``llm_node`` span is recorded, so the calls reach the tool executor the way an LLM's
+    do without being attributed to the LLM.
     """
     data = _LLMGenerationData(text_ch=aio.Chan(), function_ch=aio.Chan())
-    data.generated_functions.extend(function_calls)
-    for fnc_call in function_calls:
+    for name, arguments in tool_calls.items():
+        fnc_call = llm.FunctionCall(
+            id=f"{data.id}/fnc_{len(data.generated_functions)}",
+            call_id=utils.shortuuid("call_"),
+            name=name,
+            arguments=json.dumps(arguments),
+        )
+        data.generated_functions.append(fnc_call)
         data.function_ch.send_nowait(fnc_call)
     data.text_ch.close()
     data.function_ch.close()
