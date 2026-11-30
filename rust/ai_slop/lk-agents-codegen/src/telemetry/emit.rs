@@ -2,7 +2,7 @@ use super::{Attr, Content, Encoding, Parent, Registry, Shape, ShapeField, Wire};
 use lk_agents_bindgen::telemetry::{InstrumentKind, SpanKind, Unmeasured};
 use serde_json::{Map, Value, json};
 
-// The Weaver files are YAML written in its JSON subset, so one JSON printer writes every output.
+// Weaver registries use YAML; the consumer schema keeps its JSON wire format.
 
 /// The livekit/protocol `main` commit whose `otel/model/shared` the shared keys are read from;
 /// it must be reachable from a branch, since Weaver clones the repository to check it out.
@@ -215,7 +215,7 @@ fn schema(r: &Registry) -> String {
 fn yaml_file(doc: Value) -> String {
     format!(
         "# GENERATED FILE -- DO NOT EDIT.\n# Written by `cargo run -p lk-agents-codegen -- --write` (in `rust/`) from {SOURCE}.\n{}",
-        pretty(&doc)
+        serde_yaml_ng::to_string(&doc).expect("a registry value serializes as YAML")
     )
 }
 

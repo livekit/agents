@@ -347,12 +347,13 @@ fn outputs_describe_the_declarations() {
     assert_eq!(schema["spans"][0]["parents"], serde_json::json!(["<external>", "<current>"]));
     assert_eq!(schema["groups"][0]["name"], "identity");
 
-    // The Weaver files are YAML in its JSON subset, after their comment header.
+    // Weaver files use block YAML after their generated-file header.
     let yaml = |path: &str| -> serde_json::Value {
         let text = &files[path];
         assert!(text.starts_with("# GENERATED FILE -- DO NOT EDIT."), "{text}");
-        let body: String = text.lines().filter(|l| !l.starts_with('#')).collect();
-        serde_json::from_str(&body).expect("JSON")
+        let body = text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        assert!(!body.trim_start().starts_with('{'), "{path} should use YAML block mappings");
+        serde_yaml_ng::from_str(&body).expect("valid YAML")
     };
     let attributes = yaml("rust/otel/registry/attributes.yaml");
     let owned: Vec<&serde_json::Value> = attributes["groups"]

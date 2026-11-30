@@ -17,6 +17,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 # `preserve_order`: the generated JSON and Weaver files keep their declared key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
 # The attribute reader: one parse of the language, shared with the expansions.
 lk-agents-bindgen = { path = "../lk-agents-bindgen" }
 

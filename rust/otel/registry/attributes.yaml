@@ -1,2356 +1,1480 @@
 # GENERATED FILE -- DO NOT EDIT.
 # Written by `cargo run -p lk-agents-codegen -- --write` (in `rust/`) from rust/crates/lk-agents-abi/src/telemetry/.
-{
-  "groups": [
-    {
-      "id": "registry.livekit.agents.productstats",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::productstats`.",
-      "attributes": [
-        {
-          "id": "lk.productstats.arch",
-          "type": "string",
-          "stability": "development",
-          "brief": "The CPU architecture (`std::env::consts::ARCH`)."
-        },
-        {
-          "id": "lk.productstats.framework.version",
-          "type": "string",
-          "stability": "development",
-          "brief": "The framework's version."
-        },
-        {
-          "id": "lk.productstats.os",
-          "type": "string",
-          "stability": "development",
-          "brief": "The operating system (`std::env::consts::OS`)."
-        },
-        {
-          "id": "lk.productstats.python.version",
-          "type": "string",
-          "stability": "development",
-          "brief": "The Python version the framework runs on."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.health",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::health`.",
-      "attributes": [
-        {
-          "id": "partition_kind",
-          "type": {
-            "members": [
-              {
-                "id": "voice",
-                "value": "voice",
-                "brief": "voice",
-                "stability": "development"
-              },
-              {
-                "id": "text",
-                "value": "text",
-                "brief": "text",
-                "stability": "development"
-              },
-              {
-                "id": "a2a",
-                "value": "a2a",
-                "brief": "a2a",
-                "stability": "development"
-              },
-              {
-                "id": "context",
-                "value": "context",
-                "brief": "context",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The run that took, or waited for, the partition."
-        },
-        {
-          "id": "stage",
-          "type": {
-            "members": [
-              {
-                "id": "session_close",
-                "value": "session_close",
-                "brief": "session_close",
-                "stability": "development"
-              },
-              {
-                "id": "lease_release",
-                "value": "lease_release",
-                "brief": "lease_release",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The teardown that overran."
-        },
-        {
-          "id": "write",
-          "type": {
-            "members": [
-              {
-                "id": "acquire",
-                "value": "acquire",
-                "brief": "acquire",
-                "stability": "development"
-              },
-              {
-                "id": "receive",
-                "value": "receive",
-                "brief": "receive",
-                "stability": "development"
-              },
-              {
-                "id": "release",
-                "value": "release",
-                "brief": "release",
-                "stability": "development"
-              },
-              {
-                "id": "extend",
-                "value": "extend",
-                "brief": "extend",
-                "stability": "development"
-              },
-              {
-                "id": "commit",
-                "value": "commit",
-                "brief": "commit",
-                "stability": "development"
-              },
-              {
-                "id": "submit",
-                "value": "submit",
-                "brief": "submit",
-                "stability": "development"
-              },
-              {
-                "id": "pickup",
-                "value": "pickup",
-                "brief": "pickup",
-                "stability": "development"
-              },
-              {
-                "id": "fail_orphan",
-                "value": "fail_orphan",
-                "brief": "fail_orphan",
-                "stability": "development"
-              },
-              {
-                "id": "cancel",
-                "value": "cancel",
-                "brief": "cancel",
-                "stability": "development"
-              },
-              {
-                "id": "schema",
-                "value": "schema",
-                "brief": "schema",
-                "stability": "development"
-              },
-              {
-                "id": "context",
-                "value": "context",
-                "brief": "context",
-                "stability": "development"
-              },
-              {
-                "id": "thread",
-                "value": "thread",
-                "brief": "thread",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The write left unresolved."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.instruments",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::instruments`.",
-      "attributes": [
-        {
-          "id": "connection_reused",
-          "type": "string",
-          "stability": "development",
-          "brief": "A pooled connection was reused.",
-          "annotations": {
-            "livekit": {
-              "encoding": "bool_string"
-            }
-          }
-        },
-        {
-          "id": "consumer",
-          "type": {
-            "members": [
-              {
-                "id": "room_input",
-                "value": "room_input",
-                "brief": "room_input",
-                "stability": "development"
-              },
-              {
-                "id": "realtime",
-                "value": "realtime",
-                "brief": "realtime",
-                "stability": "development"
-              },
-              {
-                "id": "stt",
-                "value": "stt",
-                "brief": "stt",
-                "stability": "development"
-              },
-              {
-                "id": "vad",
-                "value": "vad",
-                "brief": "vad",
-                "stability": "development"
-              },
-              {
-                "id": "interruption",
-                "value": "interruption",
-                "brief": "interruption",
-                "stability": "development"
-              },
-              {
-                "id": "end_of_turn",
-                "value": "end_of_turn",
-                "brief": "end_of_turn",
-                "stability": "development"
-              },
-              {
-                "id": "stt_node",
-                "value": "stt_node",
-                "brief": "stt_node",
-                "stability": "development"
-              },
-              {
-                "id": "recording",
-                "value": "recording",
-                "brief": "recording",
-                "stability": "development"
-              },
-              {
-                "id": "duplex",
-                "value": "duplex",
-                "brief": "duplex",
-                "stability": "development"
-              },
-              {
-                "id": "background_audio",
-                "value": "background_audio",
-                "brief": "background_audio",
-                "stability": "development"
-              },
-              {
-                "id": "avatar_receiver",
-                "value": "avatar_receiver",
-                "brief": "avatar_receiver",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The consumer the channel feeds."
-        },
-        {
-          "id": "model_name",
-          "type": "string",
-          "stability": "development",
-          "brief": "The model's name."
-        },
-        {
-          "id": "model_provider",
-          "type": "string",
-          "stability": "development",
-          "brief": "The model's provider."
-        },
-        {
-          "id": "policy",
-          "type": {
-            "members": [
-              {
-                "id": "catch_up",
-                "value": "catch_up",
-                "brief": "catch_up",
-                "stability": "development"
-              },
-              {
-                "id": "now",
-                "value": "now",
-                "brief": "now",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "What the channel keeps when its consumer falls behind."
-        },
-        {
-          "id": "severity",
-          "type": {
-            "members": [
-              {
-                "id": "warning",
-                "value": "warning",
-                "brief": "warning",
-                "stability": "development"
-              },
-              {
-                "id": "error",
-                "value": "error",
-                "brief": "error",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "How severe the stall was."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.records",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::report::records`.",
-      "attributes": [
-        {
-          "id": "agent_name",
-          "type": "string",
-          "stability": "development",
-          "brief": "The agent's name."
-        },
-        {
-          "id": "chat.item",
-          "type": "any",
-          "stability": "development",
-          "brief": "The `livekit.agent.ChatContext.ChatItem` protobuf JSON form: camelCase keys, defaults omitted."
-        },
-        {
-          "id": "evaluation",
-          "type": "any",
-          "stability": "development",
-          "brief": "The judgment; its `tag` is `lk.judge.<name>:<verdict>`."
-        },
-        {
-          "id": "outcome",
-          "type": "any",
-          "stability": "development",
-          "brief": "The outcome and its reason."
-        },
-        {
-          "id": "sdk_version",
-          "type": "string",
-          "stability": "development",
-          "brief": "The framework's version."
-        },
-        {
-          "id": "session.options",
-          "type": "any",
-          "stability": "development",
-          "brief": "The resolved session options, recursively serialized; `instructions` omitted, `keyterms` as `lk.pii.keyterms`."
-        },
-        {
-          "id": "session.report_timestamp",
-          "type": "double",
-          "stability": "development",
-          "brief": "When the report was made, in unix seconds."
-        },
-        {
-          "id": "session.tags",
-          "type": "string[]",
-          "stability": "development",
-          "brief": "The session's tags, sorted; absent when there are none."
-        },
-        {
-          "id": "tag",
-          "type": "any",
-          "stability": "development",
-          "brief": "The tag and its metadata."
-        },
-        {
-          "id": "usage",
-          "type": "any",
-          "stability": "development",
-          "brief": "The `Usage` model's entries: one per model and kind; absent when nothing was used."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.runner",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::runner`.",
-      "attributes": [
-        {
-          "id": "lk.productstats.runner.kind",
-          "type": {
-            "members": [
-              {
-                "id": "production",
-                "value": "production",
-                "brief": "production",
-                "stability": "development"
-              },
-              {
-                "id": "development",
-                "value": "development",
-                "brief": "development",
-                "stability": "development"
-              },
-              {
-                "id": "ci",
-                "value": "ci",
-                "brief": "ci",
-                "stability": "development"
-              },
-              {
-                "id": "unknown",
-                "value": "unknown",
-                "brief": "unknown",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Production, development, CI or unknown."
-        },
-        {
-          "id": "lk.productstats.runner.launch",
-          "type": {
-            "members": [
-              {
-                "id": "dev",
-                "value": "dev",
-                "brief": "dev",
-                "stability": "development"
-              },
-              {
-                "id": "console",
-                "value": "console",
-                "brief": "console",
-                "stability": "development"
-              },
-              {
-                "id": "simulation",
-                "value": "simulation",
-                "brief": "simulation",
-                "stability": "development"
-              },
-              {
-                "id": "start",
-                "value": "start",
-                "brief": "start",
-                "stability": "development"
-              },
-              {
-                "id": "none",
-                "value": "none",
-                "brief": "none",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The command that started the process."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.agent_turn",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::agent_turn`.",
-      "attributes": [
-        {
-          "id": "lk.e2e_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the user's end of speech to the agent's first audio.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.end_of_turn_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the end of speech to the turn decision.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.function_tool.id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The tool call id."
-        },
-        {
-          "id": "lk.function_tool.is_error",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The tool raised an error; the span records it as a `tool_error` failure."
-        },
-        {
-          "id": "lk.function_tool.name",
-          "type": "string",
-          "stability": "development",
-          "brief": "The tool's name."
-        },
-        {
-          "id": "lk.function_tools",
-          "type": "string[]",
-          "stability": "development",
-          "brief": "Function tools offered."
-        },
-        {
-          "id": "lk.generation_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Generations (steps) of the speech."
-        },
-        {
-          "id": "lk.generation_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Id of the last generation."
-        },
-        {
-          "id": "lk.interrupted",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The speech was interrupted."
-        },
-        {
-          "id": "lk.interruption.source",
-          "type": {
-            "members": [
-              {
-                "id": "audio_activity",
-                "value": "audio_activity",
-                "brief": "audio_activity",
-                "stability": "development"
-              },
-              {
-                "id": "user_turn",
-                "value": "user_turn",
-                "brief": "user_turn",
-                "stability": "development"
-              },
-              {
-                "id": "programmatic",
-                "value": "programmatic",
-                "brief": "programmatic",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "What interrupted the speech."
-        },
-        {
-          "id": "lk.on_user_turn_completed_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the `on_user_turn_completed` hook took.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.parent_generation_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The generation this step continues."
-        },
-        {
-          "id": "lk.pii.chat_ctx",
-          "type": "string",
-          "stability": "development",
-          "brief": "The chat context sent.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii",
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.function_tool.arguments",
-          "type": "string",
-          "stability": "development",
-          "brief": "The call's arguments, as the model wrote them.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.function_tool.output",
-          "type": "string",
-          "stability": "development",
-          "brief": "The tool's output.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.instructions",
-          "type": "string",
-          "stability": "development",
-          "brief": "The agent's instructions, for a pipeline reply.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.response.function_calls",
-          "type": "string",
-          "stability": "development",
-          "brief": "The function calls of a realtime response.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii",
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.response.text",
-          "type": "string",
-          "stability": "development",
-          "brief": "The agent's response text.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.user_input",
-          "type": "string",
-          "stability": "development",
-          "brief": "The user input replied to, for a pipeline reply.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.playout.position",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds of the speech played out when it was interrupted.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.provider_tools",
-          "type": "string[]",
-          "stability": "development",
-          "brief": "Provider tools offered."
-        },
-        {
-          "id": "lk.response.ttfb",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the text anchor to the first audio frame.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.response.ttft",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds to the first token, measured at the node.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.speech.queue_wait",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the speech waited in the queue before generation was authorized.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.speech_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Id of the speech, unique across sessions and processes."
-        },
-        {
-          "id": "lk.tool_sets",
-          "type": "string[]",
-          "stability": "development",
-          "brief": "Toolsets offered."
-        },
-        {
-          "id": "lk.transcription_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the end of speech to the final transcript.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.common",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::common`.",
-      "attributes": [
-        {
-          "id": "job_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The job id: Cloud's consumers find a job's records by it."
-        },
-        {
-          "id": "lk.cancelled",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The span was dropped without `end`."
-        },
-        {
-          "id": "lk.cloud_agent_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "LiveKit Cloud agent id."
-        },
-        {
-          "id": "lk.deployment_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "LiveKit Cloud deployment id."
-        },
-        {
-          "id": "lk.participant_kind",
-          "type": {
-            "members": [
-              {
-                "id": "participant_kind_standard",
-                "value": "PARTICIPANT_KIND_STANDARD",
-                "brief": "PARTICIPANT_KIND_STANDARD",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_ingress",
-                "value": "PARTICIPANT_KIND_INGRESS",
-                "brief": "PARTICIPANT_KIND_INGRESS",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_egress",
-                "value": "PARTICIPANT_KIND_EGRESS",
-                "brief": "PARTICIPANT_KIND_EGRESS",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_sip",
-                "value": "PARTICIPANT_KIND_SIP",
-                "brief": "PARTICIPANT_KIND_SIP",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_agent",
-                "value": "PARTICIPANT_KIND_AGENT",
-                "brief": "PARTICIPANT_KIND_AGENT",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_connector",
-                "value": "PARTICIPANT_KIND_CONNECTOR",
-                "brief": "PARTICIPANT_KIND_CONNECTOR",
-                "stability": "development"
-              },
-              {
-                "id": "participant_kind_bridge",
-                "value": "PARTICIPANT_KIND_BRIDGE",
-                "brief": "PARTICIPANT_KIND_BRIDGE",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Kind of the participant; omitted when the room has not described the participant."
-        },
-        {
-          "id": "lk.redaction.enabled",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "PII redaction is on for the session; a native boolean on every record."
-        },
-        {
-          "id": "lk.simulation.enabled",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The session is a simulation; a native boolean on every record."
-        },
-        {
-          "id": "lk.simulation.job_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Simulation run job (one scenario) behind the session."
-        },
-        {
-          "id": "lk.simulation.run_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Simulation run the session belongs to."
-        },
-        {
-          "id": "room_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The room session id: Cloud's ingest, session view and Agent Insights find a job by it."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.endpoint",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::endpoint`.",
-      "attributes": [
-        {
-          "id": "lk.endpoint.completion",
-          "type": {
-            "members": [
-              {
-                "id": "internal",
-                "value": "internal",
-                "brief": "internal",
-                "stability": "development"
-              },
-              {
-                "id": "canceled",
-                "value": "canceled",
-                "brief": "canceled",
-                "stability": "development"
-              },
-              {
-                "id": "timeout",
-                "value": "timeout",
-                "brief": "timeout",
-                "stability": "development"
-              },
-              {
-                "id": "protocol",
-                "value": "protocol",
-                "brief": "protocol",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Why the exchange did not complete, as its `x-lk-completion` names it."
-        },
-        {
-          "id": "lk.endpoint.request_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The node's id for the request, as its logs name it."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.inference",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::inference`.",
-      "attributes": [
-        {
-          "id": "langfuse.observation.completion_start_time",
-          "type": "string",
-          "stability": "development",
-          "brief": "The first chunk's time, for Langfuse.",
-          "annotations": {
-            "livekit": {
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.fallback.index",
-          "type": "int",
-          "stability": "development",
-          "brief": "Index of that instance in the adapter."
-        },
-        {
-          "id": "lk.fallback.label",
-          "type": "string",
-          "stability": "development",
-          "brief": "Label of the instance that served the request."
-        },
-        {
-          "id": "lk.fallback.recovery",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The request is a fallback adapter's recovery probe."
-        },
-        {
-          "id": "lk.llm_metrics",
-          "type": "string",
-          "stability": "development",
-          "brief": "The response's metrics, as 1.8.10's `LLMMetrics`.",
-          "annotations": {
-            "livekit": {
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.input_text",
-          "type": "string",
-          "stability": "development",
-          "brief": "The synthesized text, after success.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.provider_request_ids",
-          "type": "string[]",
-          "stability": "development",
-          "brief": "Provider request ids the span covers, for joining against provider logs; absent when the provider named none."
-        },
-        {
-          "id": "lk.realtime_model_metrics",
-          "type": "string",
-          "stability": "development",
-          "brief": "The response's metrics, as 1.8.10's `RealtimeModelMetrics`.",
-          "annotations": {
-            "livekit": {
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.retry_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Retries before this attempt."
-        },
-        {
-          "id": "lk.tts.label",
-          "type": "string",
-          "stability": "development",
-          "brief": "Label of the TTS instance."
-        },
-        {
-          "id": "lk.tts.streaming",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The TTS streams its input."
-        },
-        {
-          "id": "lk.tts_metrics",
-          "type": "string",
-          "stability": "development",
-          "brief": "The request's metrics, as 1.8.10's `TTSMetrics`.",
-          "annotations": {
-            "livekit": {
-              "encoding": "json"
-            }
-          }
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.job",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::job`.",
-      "attributes": [
-        {
-          "id": "lk.callback.name",
-          "type": "string",
-          "stability": "development",
-          "brief": "Name of the application callback."
-        },
-        {
-          "id": "lk.dispatch_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Agent dispatch id."
-        },
-        {
-          "id": "lk.first_frame_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the subscription to the first audio frame.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.accept_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the job request to its acceptance.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.agent_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Agent id of the job."
-        },
-        {
-          "id": "lk.job.assignment_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from acceptance to the job assignment.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.dispatch_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the dispatch request to the entrypoint running.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.entrypoint_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from launch to the entrypoint running.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.launch_latency",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from assignment to the job process launch.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.job.worker_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "Worker id the job runs on."
-        },
-        {
-          "id": "lk.pre_connect_audio.duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds of pre-connect audio replayed.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.room.auto_subscribe",
-          "type": {
-            "members": [
-              {
-                "id": "subscribe_all",
-                "value": "subscribe_all",
-                "brief": "subscribe_all",
-                "stability": "development"
-              },
-              {
-                "id": "subscribe_none",
-                "value": "subscribe_none",
-                "brief": "subscribe_none",
-                "stability": "development"
-              },
-              {
-                "id": "audio_only",
-                "value": "audio_only",
-                "brief": "audio_only",
-                "stability": "development"
-              },
-              {
-                "id": "video_only",
-                "value": "video_only",
-                "brief": "video_only",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The room's subscription mode."
-        },
-        {
-          "id": "lk.room.e2ee",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "End-to-end encryption is on."
-        },
-        {
-          "id": "lk.room.remote_participant_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Remote participants in the room once connected."
-        },
-        {
-          "id": "lk.room_io.participant_filter",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The room input filters participants by identity or kind."
-        },
-        {
-          "id": "lk.shutdown.cause",
-          "type": {
-            "members": [
-              {
-                "id": "application",
-                "value": "application",
-                "brief": "application",
-                "stability": "development"
-              },
-              {
-                "id": "simulation_completed",
-                "value": "simulation_completed",
-                "brief": "simulation_completed",
-                "stability": "development"
-              },
-              {
-                "id": "session_closed",
-                "value": "session_closed",
-                "brief": "session_closed",
-                "stability": "development"
-              },
-              {
-                "id": "room_disconnected",
-                "value": "room_disconnected",
-                "brief": "room_disconnected",
-                "stability": "development"
-              },
-              {
-                "id": "entrypoint_crashed",
-                "value": "entrypoint_crashed",
-                "brief": "entrypoint_crashed",
-                "stability": "development"
-              },
-              {
-                "id": "process_shutdown",
-                "value": "process_shutdown",
-                "brief": "process_shutdown",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "What ended the job."
-        },
-        {
-          "id": "lk.shutdown.reason",
-          "type": "string",
-          "stability": "development",
-          "brief": "Why the job shut down: the first reason given."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.session",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::session`.",
-      "attributes": [
-        {
-          "id": "lk.agent_label",
-          "type": "string",
-          "stability": "development",
-          "brief": "Label of the agent running the activity."
-        },
-        {
-          "id": "lk.blocking.count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Event-loop stalls detected in the session."
-        },
-        {
-          "id": "lk.blocking.duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the event loop was blocked.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.blocking.import",
-          "type": "string",
-          "stability": "development",
-          "brief": "The file being imported during the stall."
-        },
-        {
-          "id": "lk.blocking.max_duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "The longest stall, in seconds.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.blocking.severity",
-          "type": {
-            "members": [
-              {
-                "id": "warning",
-                "value": "warning",
-                "brief": "warning",
-                "stability": "development"
-              },
-              {
-                "id": "error",
-                "value": "error",
-                "brief": "error",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "How severe the stall was."
-        },
-        {
-          "id": "lk.blocking.stack",
-          "type": "string",
-          "stability": "development",
-          "brief": "The loop thread's deepest frames during the stall, `function (file:line)`, one a line; absent where they cannot be read."
-        },
-        {
-          "id": "lk.blocking.suppressed",
-          "type": "int",
-          "stability": "development",
-          "brief": "Stalls not reported since the last report, over the rate limit."
-        },
-        {
-          "id": "lk.blocking.threshold",
-          "type": "double",
-          "stability": "development",
-          "brief": "The stall duration that triggers a report, in seconds.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.blocking.total_duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the event loop was stalled in total.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.close.drain",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The close drains the current speech first."
-        },
-        {
-          "id": "lk.close_reason",
-          "type": {
-            "members": [
-              {
-                "id": "error",
-                "value": "error",
-                "brief": "error",
-                "stability": "development"
-              },
-              {
-                "id": "job_shutdown",
-                "value": "job_shutdown",
-                "brief": "job_shutdown",
-                "stability": "development"
-              },
-              {
-                "id": "participant_disconnected",
-                "value": "participant_disconnected",
-                "brief": "participant_disconnected",
-                "stability": "development"
-              },
-              {
-                "id": "user_initiated",
-                "value": "user_initiated",
-                "brief": "user_initiated",
-                "stability": "development"
-              },
-              {
-                "id": "task_completed",
-                "value": "task_completed",
-                "brief": "task_completed",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Why the session closed."
-        },
-        {
-          "id": "lk.connection_state",
-          "type": {
-            "members": [
-              {
-                "id": "conn_disconnected",
-                "value": "CONN_DISCONNECTED",
-                "brief": "CONN_DISCONNECTED",
-                "stability": "development"
-              },
-              {
-                "id": "conn_connected",
-                "value": "CONN_CONNECTED",
-                "brief": "CONN_CONNECTED",
-                "stability": "development"
-              },
-              {
-                "id": "conn_reconnecting",
-                "value": "CONN_RECONNECTING",
-                "brief": "CONN_RECONNECTING",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Room connection state."
-        },
-        {
-          "id": "lk.keyterms.added",
-          "type": "int",
-          "stability": "development",
-          "brief": "Keyterms the pass added."
-        },
-        {
-          "id": "lk.keyterms.count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Keyterms after the pass."
-        },
-        {
-          "id": "lk.keyterms.removed",
-          "type": "int",
-          "stability": "development",
-          "brief": "Keyterms the pass removed."
-        },
-        {
-          "id": "lk.new_state",
-          "type": {
-            "members": [
-              {
-                "id": "initializing",
-                "value": "initializing",
-                "brief": "initializing",
-                "stability": "development"
-              },
-              {
-                "id": "idle",
-                "value": "idle",
-                "brief": "idle",
-                "stability": "development"
-              },
-              {
-                "id": "listening",
-                "value": "listening",
-                "brief": "listening",
-                "stability": "development"
-              },
-              {
-                "id": "thinking",
-                "value": "thinking",
-                "brief": "thinking",
-                "stability": "development"
-              },
-              {
-                "id": "speaking",
-                "value": "speaking",
-                "brief": "speaking",
-                "stability": "development"
-              },
-              {
-                "id": "away",
-                "value": "away",
-                "brief": "away",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "State after the transition."
-        },
-        {
-          "id": "lk.old_state",
-          "type": {
-            "members": [
-              {
-                "id": "initializing",
-                "value": "initializing",
-                "brief": "initializing",
-                "stability": "development"
-              },
-              {
-                "id": "idle",
-                "value": "idle",
-                "brief": "idle",
-                "stability": "development"
-              },
-              {
-                "id": "listening",
-                "value": "listening",
-                "brief": "listening",
-                "stability": "development"
-              },
-              {
-                "id": "thinking",
-                "value": "thinking",
-                "brief": "thinking",
-                "stability": "development"
-              },
-              {
-                "id": "speaking",
-                "value": "speaking",
-                "brief": "speaking",
-                "stability": "development"
-              },
-              {
-                "id": "away",
-                "value": "away",
-                "brief": "away",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "State before the transition."
-        },
-        {
-          "id": "lk.pii.rpc.payload",
-          "type": "string",
-          "stability": "development",
-          "brief": "The payload's first 1024 characters; absent when empty.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.rpc.response",
-          "type": "string",
-          "stability": "development",
-          "brief": "The response's first 1024 characters, on success.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.sip.phoneNumber",
-          "type": "string",
-          "stability": "development",
-          "brief": "Phone number of a linked SIP participant.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.previous_agent_label",
-          "type": "string",
-          "stability": "development",
-          "brief": "Label of the agent handed off from."
-        },
-        {
-          "id": "lk.rpc.caller_identity",
-          "type": "string",
-          "stability": "development",
-          "brief": "Identity of the caller."
-        },
-        {
-          "id": "lk.rpc.destination_identity",
-          "type": "string",
-          "stability": "development",
-          "brief": "Identity of the participant called."
-        },
-        {
-          "id": "lk.rpc.error_code",
-          "type": "int",
-          "stability": "development",
-          "brief": "The RPC error code, on error; for a handler the SDK cancelled, its reason (`RESPONSE_TIMEOUT` or `RECIPIENT_DISCONNECTED`)."
-        },
-        {
-          "id": "lk.rpc.handler_registered",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "A handler is registered for the method: false once the call failed as unsupported."
-        },
-        {
-          "id": "lk.rpc.payload_size",
-          "type": "int",
-          "stability": "development",
-          "brief": "Payload size, in bytes."
-        },
-        {
-          "id": "lk.rpc.request_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The RPC request id."
-        },
-        {
-          "id": "lk.rpc.response_size",
-          "type": "int",
-          "stability": "development",
-          "brief": "Response size, in bytes, on success."
-        },
-        {
-          "id": "lk.rpc.response_timeout",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the caller waits for the response.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.text",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::text`.",
-      "attributes": [
-        {
-          "id": "lk.a2a.task_id",
-          "type": "string",
-          "stability": "development",
-          "brief": "The A2A task the request runs."
-        },
-        {
-          "id": "lk.run.status",
-          "type": {
-            "members": [
-              {
-                "id": "completed",
-                "value": "completed",
-                "brief": "completed",
-                "stability": "development"
-              },
-              {
-                "id": "input_required",
-                "value": "input_required",
-                "brief": "input_required",
-                "stability": "development"
-              },
-              {
-                "id": "failed",
-                "value": "failed",
-                "brief": "failed",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "How the run ended."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.user_turn",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::spans::user_turn`.",
-      "attributes": [
-        {
-          "id": "lk.eou.detection_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds a streaming detector took to decide.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.eou.endpointing_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the endpointing waits.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.eou.from_cache",
-          "type": "boolean",
-          "stability": "development",
-          "brief": "The prediction came from the detector's cache."
-        },
-        {
-          "id": "lk.eou.language",
-          "type": "string",
-          "stability": "development",
-          "brief": "The language the detector predicted for."
-        },
-        {
-          "id": "lk.eou.not_committed_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Decisions that did not commit the turn."
-        },
-        {
-          "id": "lk.eou.outcome",
-          "type": {
-            "members": [
-              {
-                "id": "committed",
-                "value": "committed",
-                "brief": "committed",
-                "stability": "development"
-              },
-              {
-                "id": "user_resumed",
-                "value": "user_resumed",
-                "brief": "user_resumed",
-                "stability": "development"
-              },
-              {
-                "id": "dropped",
-                "value": "dropped",
-                "brief": "dropped",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "How the wait ended."
-        },
-        {
-          "id": "lk.eou.probability",
-          "type": "double",
-          "stability": "development",
-          "brief": "Probability the user finished their turn."
-        },
-        {
-          "id": "lk.eou.rearm_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Times the wait was re-armed."
-        },
-        {
-          "id": "lk.eou.resume_count",
-          "type": "int",
-          "stability": "development",
-          "brief": "Times the user resumed speaking before the decision, when any."
-        },
-        {
-          "id": "lk.eou.source",
-          "type": {
-            "members": [
-              {
-                "id": "vad",
-                "value": "vad",
-                "brief": "vad",
-                "stability": "development"
-              },
-              {
-                "id": "stt",
-                "value": "stt",
-                "brief": "stt",
-                "stability": "development"
-              },
-              {
-                "id": "manual",
-                "value": "manual",
-                "brief": "manual",
-                "stability": "development"
-              },
-              {
-                "id": "realtime_llm",
-                "value": "realtime_llm",
-                "brief": "realtime_llm",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "What decides the end of the turn."
-        },
-        {
-          "id": "lk.eou.unlikely_threshold",
-          "type": "double",
-          "stability": "development",
-          "brief": "Below this probability the turn is unlikely to be over."
-        },
-        {
-          "id": "lk.eou.wait_duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the wait lasted.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.interruption.detection_delay",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds from the overlap's start to the verdict.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.interruption.prediction_duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds the interruption prediction took.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.interruption.probability",
-          "type": "double",
-          "stability": "development",
-          "brief": "The interruption detector's probability."
-        },
-        {
-          "id": "lk.interruption.total_duration",
-          "type": "double",
-          "stability": "development",
-          "brief": "Seconds of overlapping speech.",
-          "annotations": {
-            "livekit": {
-              "unit": "s"
-            }
-          }
-        },
-        {
-          "id": "lk.is_interruption",
-          "type": "string",
-          "stability": "development",
-          "brief": "The last overlap verdict: the speech interrupted the agent.",
-          "annotations": {
-            "livekit": {
-              "encoding": "bool_string"
-            }
-          }
-        },
-        {
-          "id": "lk.pii.user_transcript",
-          "type": "string",
-          "stability": "development",
-          "brief": "The user's transcript.",
-          "annotations": {
-            "livekit": {
-              "sensitivity": "pii"
-            }
-          }
-        },
-        {
-          "id": "lk.stt.events",
-          "type": "string",
-          "stability": "development",
-          "brief": "The transcript events in arrival order.",
-          "annotations": {
-            "livekit": {
-              "encoding": "json"
-            }
-          }
-        },
-        {
-          "id": "lk.transcript_confidence",
-          "type": "double",
-          "stability": "development",
-          "brief": "The STT's confidence in the transcript."
-        },
-        {
-          "id": "lk.user_turn.origin",
-          "type": {
-            "members": [
-              {
-                "id": "speech",
-                "value": "speech",
-                "brief": "speech",
-                "stability": "development"
-              },
-              {
-                "id": "transcript",
-                "value": "transcript",
-                "brief": "transcript",
-                "stability": "development"
-              },
-              {
-                "id": "server_speech",
-                "value": "server_speech",
-                "brief": "server_speech",
-                "stability": "development"
-              },
-              {
-                "id": "text",
-                "value": "text",
-                "brief": "text",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "What opened the turn."
-        },
-        {
-          "id": "lk.user_turn.outcome",
-          "type": {
-            "members": [
-              {
-                "id": "committed",
-                "value": "committed",
-                "brief": "committed",
-                "stability": "development"
-              },
-              {
-                "id": "too_few_words",
-                "value": "too_few_words",
-                "brief": "too_few_words",
-                "stability": "development"
-              },
-              {
-                "id": "empty",
-                "value": "empty",
-                "brief": "empty",
-                "stability": "development"
-              },
-              {
-                "id": "backchannel",
-                "value": "backchannel",
-                "brief": "backchannel",
-                "stability": "development"
-              },
-              {
-                "id": "dropped",
-                "value": "dropped",
-                "brief": "dropped",
-                "stability": "development"
-              },
-              {
-                "id": "cleared",
-                "value": "cleared",
-                "brief": "cleared",
-                "stability": "development"
-              },
-              {
-                "id": "transcription_timeout",
-                "value": "transcription_timeout",
-                "brief": "transcription_timeout",
-                "stability": "development"
-              },
-              {
-                "id": "closed",
-                "value": "closed",
-                "brief": "closed",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "How the turn ended."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.storage",
-      "type": "attribute_group",
-      "brief": "Attributes declared in `lk_agents_abi::telemetry::storage`.",
-      "attributes": [
-        {
-          "id": "class",
-          "type": {
-            "members": [
-              {
-                "id": "ok",
-                "value": "ok",
-                "brief": "ok",
-                "stability": "development"
-              },
-              {
-                "id": "client",
-                "value": "client",
-                "brief": "client",
-                "stability": "development"
-              },
-              {
-                "id": "redirect",
-                "value": "redirect",
-                "brief": "redirect",
-                "stability": "development"
-              },
-              {
-                "id": "capacity",
-                "value": "capacity",
-                "brief": "capacity",
-                "stability": "development"
-              },
-              {
-                "id": "server",
-                "value": "server",
-                "brief": "server",
-                "stability": "development"
-              },
-              {
-                "id": "unknown",
-                "value": "unknown",
-                "brief": "unknown",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Who owns its outcome."
-        },
-        {
-          "id": "op",
-          "type": {
-            "members": [
-              {
-                "id": "exec",
-                "value": "exec",
-                "brief": "exec",
-                "stability": "development"
-              },
-              {
-                "id": "batch",
-                "value": "batch",
-                "brief": "batch",
-                "stability": "development"
-              },
-              {
-                "id": "query",
-                "value": "query",
-                "brief": "query",
-                "stability": "development"
-              },
-              {
-                "id": "hello",
-                "value": "hello",
-                "brief": "hello",
-                "stability": "development"
-              },
-              {
-                "id": "thread_create",
-                "value": "thread_create",
-                "brief": "thread_create",
-                "stability": "development"
-              },
-              {
-                "id": "thread_get",
-                "value": "thread_get",
-                "brief": "thread_get",
-                "stability": "development"
-              },
-              {
-                "id": "thread_list",
-                "value": "thread_list",
-                "brief": "thread_list",
-                "stability": "development"
-              },
-              {
-                "id": "thread_update",
-                "value": "thread_update",
-                "brief": "thread_update",
-                "stability": "development"
-              },
-              {
-                "id": "thread_delete",
-                "value": "thread_delete",
-                "brief": "thread_delete",
-                "stability": "development"
-              },
-              {
-                "id": "thread_items",
-                "value": "thread_items",
-                "brief": "thread_items",
-                "stability": "development"
-              },
-              {
-                "id": "thread_tasks",
-                "value": "thread_tasks",
-                "brief": "thread_tasks",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "The request."
-        },
-        {
-          "id": "reason",
-          "type": {
-            "members": [
-              {
-                "id": "moved",
-                "value": "moved",
-                "brief": "moved",
-                "stability": "development"
-              },
-              {
-                "id": "unavailable",
-                "value": "unavailable",
-                "brief": "unavailable",
-                "stability": "development"
-              },
-              {
-                "id": "snapshot_expired",
-                "value": "snapshot_expired",
-                "brief": "snapshot_expired",
-                "stability": "development"
-              },
-              {
-                "id": "capacity",
-                "value": "capacity",
-                "brief": "capacity",
-                "stability": "development"
-              },
-              {
-                "id": "drained",
-                "value": "drained",
-                "brief": "drained",
-                "stability": "development"
-              },
-              {
-                "id": "transport",
-                "value": "transport",
-                "brief": "transport",
-                "stability": "development"
-              },
-              {
-                "id": "local",
-                "value": "local",
-                "brief": "local",
-                "stability": "development"
-              }
-            ]
-          },
-          "stability": "development",
-          "brief": "Why it was sent again."
-        }
-      ]
-    },
-    {
-      "id": "registry.livekit.agents.semconv",
-      "type": "attribute_group",
-      "brief": "Every dependency key `lk_agents_abi::telemetry::semconv` names.",
-      "attributes": [
-        {
-          "ref": "error.type",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "exception.message",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "exception.stacktrace",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "exception.type",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.agent.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.conversation.id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.evaluation.explanation",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.evaluation.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.evaluation.score.label",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.input.messages",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.operation.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.output.messages",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.output.type",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.provider.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.request.model",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.request.stream",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.response.finish_reasons",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.response.id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.response.model",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.response.time_to_first_chunk",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.system_instructions",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.token.modality",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.call.arguments",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.call.id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.call.result",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.definitions",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.description",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.tool.type",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.audio.cache_read.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.audio.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.audio.output_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.cache_read.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.cache_write.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.image.cache_read.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.image.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.output_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.reasoning.output_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.text.cache_read.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.text.input_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.usage.text.output_tokens",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "gen_ai.workflow.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "http.request.method",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "http.response.status_code",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "http.route",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.agent_name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.disconnect_reason",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.job_id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.participant_id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.pii.participant_identity",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.pii.room_name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.room_id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.sdk.name",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.sdk.version",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.track_id",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "lk.track_source",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "rpc.method",
-          "requirement_level": "recommended"
-        },
-        {
-          "ref": "service.name",
-          "requirement_level": "recommended"
-        }
-      ]
-    }
-  ]
-}
+groups:
+- id: registry.livekit.agents.productstats
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::productstats`.
+  attributes:
+  - id: lk.productstats.arch
+    type: string
+    stability: development
+    brief: The CPU architecture (`std::env::consts::ARCH`).
+  - id: lk.productstats.framework.version
+    type: string
+    stability: development
+    brief: The framework's version.
+  - id: lk.productstats.os
+    type: string
+    stability: development
+    brief: The operating system (`std::env::consts::OS`).
+  - id: lk.productstats.python.version
+    type: string
+    stability: development
+    brief: The Python version the framework runs on.
+- id: registry.livekit.agents.health
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::health`.
+  attributes:
+  - id: partition_kind
+    type:
+      members:
+      - id: voice
+        value: voice
+        brief: voice
+        stability: development
+      - id: text
+        value: text
+        brief: text
+        stability: development
+      - id: a2a
+        value: a2a
+        brief: a2a
+        stability: development
+      - id: context
+        value: context
+        brief: context
+        stability: development
+    stability: development
+    brief: The run that took, or waited for, the partition.
+  - id: stage
+    type:
+      members:
+      - id: session_close
+        value: session_close
+        brief: session_close
+        stability: development
+      - id: lease_release
+        value: lease_release
+        brief: lease_release
+        stability: development
+    stability: development
+    brief: The teardown that overran.
+  - id: write
+    type:
+      members:
+      - id: acquire
+        value: acquire
+        brief: acquire
+        stability: development
+      - id: receive
+        value: receive
+        brief: receive
+        stability: development
+      - id: release
+        value: release
+        brief: release
+        stability: development
+      - id: extend
+        value: extend
+        brief: extend
+        stability: development
+      - id: commit
+        value: commit
+        brief: commit
+        stability: development
+      - id: submit
+        value: submit
+        brief: submit
+        stability: development
+      - id: pickup
+        value: pickup
+        brief: pickup
+        stability: development
+      - id: fail_orphan
+        value: fail_orphan
+        brief: fail_orphan
+        stability: development
+      - id: cancel
+        value: cancel
+        brief: cancel
+        stability: development
+      - id: schema
+        value: schema
+        brief: schema
+        stability: development
+      - id: context
+        value: context
+        brief: context
+        stability: development
+      - id: thread
+        value: thread
+        brief: thread
+        stability: development
+    stability: development
+    brief: The write left unresolved.
+- id: registry.livekit.agents.instruments
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::instruments`.
+  attributes:
+  - id: connection_reused
+    type: string
+    stability: development
+    brief: A pooled connection was reused.
+    annotations:
+      livekit:
+        encoding: bool_string
+  - id: consumer
+    type:
+      members:
+      - id: room_input
+        value: room_input
+        brief: room_input
+        stability: development
+      - id: realtime
+        value: realtime
+        brief: realtime
+        stability: development
+      - id: stt
+        value: stt
+        brief: stt
+        stability: development
+      - id: vad
+        value: vad
+        brief: vad
+        stability: development
+      - id: interruption
+        value: interruption
+        brief: interruption
+        stability: development
+      - id: end_of_turn
+        value: end_of_turn
+        brief: end_of_turn
+        stability: development
+      - id: stt_node
+        value: stt_node
+        brief: stt_node
+        stability: development
+      - id: recording
+        value: recording
+        brief: recording
+        stability: development
+      - id: duplex
+        value: duplex
+        brief: duplex
+        stability: development
+      - id: background_audio
+        value: background_audio
+        brief: background_audio
+        stability: development
+      - id: avatar_receiver
+        value: avatar_receiver
+        brief: avatar_receiver
+        stability: development
+    stability: development
+    brief: The consumer the channel feeds.
+  - id: model_name
+    type: string
+    stability: development
+    brief: The model's name.
+  - id: model_provider
+    type: string
+    stability: development
+    brief: The model's provider.
+  - id: policy
+    type:
+      members:
+      - id: catch_up
+        value: catch_up
+        brief: catch_up
+        stability: development
+      - id: now
+        value: now
+        brief: now
+        stability: development
+    stability: development
+    brief: What the channel keeps when its consumer falls behind.
+  - id: severity
+    type:
+      members:
+      - id: warning
+        value: warning
+        brief: warning
+        stability: development
+      - id: error
+        value: error
+        brief: error
+        stability: development
+    stability: development
+    brief: How severe the stall was.
+- id: registry.livekit.agents.records
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::report::records`.
+  attributes:
+  - id: agent_name
+    type: string
+    stability: development
+    brief: The agent's name.
+  - id: chat.item
+    type: any
+    stability: development
+    brief: 'The `livekit.agent.ChatContext.ChatItem` protobuf JSON form: camelCase keys, defaults omitted.'
+  - id: evaluation
+    type: any
+    stability: development
+    brief: The judgment; its `tag` is `lk.judge.<name>:<verdict>`.
+  - id: outcome
+    type: any
+    stability: development
+    brief: The outcome and its reason.
+  - id: sdk_version
+    type: string
+    stability: development
+    brief: The framework's version.
+  - id: session.options
+    type: any
+    stability: development
+    brief: The resolved session options, recursively serialized; `instructions` omitted, `keyterms` as `lk.pii.keyterms`.
+  - id: session.report_timestamp
+    type: double
+    stability: development
+    brief: When the report was made, in unix seconds.
+  - id: session.tags
+    type: string[]
+    stability: development
+    brief: The session's tags, sorted; absent when there are none.
+  - id: tag
+    type: any
+    stability: development
+    brief: The tag and its metadata.
+  - id: usage
+    type: any
+    stability: development
+    brief: 'The `Usage` model''s entries: one per model and kind; absent when nothing was used.'
+- id: registry.livekit.agents.runner
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::runner`.
+  attributes:
+  - id: lk.productstats.runner.kind
+    type:
+      members:
+      - id: production
+        value: production
+        brief: production
+        stability: development
+      - id: development
+        value: development
+        brief: development
+        stability: development
+      - id: ci
+        value: ci
+        brief: ci
+        stability: development
+      - id: unknown
+        value: unknown
+        brief: unknown
+        stability: development
+    stability: development
+    brief: Production, development, CI or unknown.
+  - id: lk.productstats.runner.launch
+    type:
+      members:
+      - id: dev
+        value: dev
+        brief: dev
+        stability: development
+      - id: console
+        value: console
+        brief: console
+        stability: development
+      - id: simulation
+        value: simulation
+        brief: simulation
+        stability: development
+      - id: start
+        value: start
+        brief: start
+        stability: development
+      - id: none
+        value: none
+        brief: none
+        stability: development
+    stability: development
+    brief: The command that started the process.
+- id: registry.livekit.agents.agent_turn
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::agent_turn`.
+  attributes:
+  - id: lk.e2e_latency
+    type: double
+    stability: development
+    brief: Seconds from the user's end of speech to the agent's first audio.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.end_of_turn_delay
+    type: double
+    stability: development
+    brief: Seconds from the end of speech to the turn decision.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.function_tool.id
+    type: string
+    stability: development
+    brief: The tool call id.
+  - id: lk.function_tool.is_error
+    type: boolean
+    stability: development
+    brief: The tool raised an error; the span records it as a `tool_error` failure.
+  - id: lk.function_tool.name
+    type: string
+    stability: development
+    brief: The tool's name.
+  - id: lk.function_tools
+    type: string[]
+    stability: development
+    brief: Function tools offered.
+  - id: lk.generation_count
+    type: int
+    stability: development
+    brief: Generations (steps) of the speech.
+  - id: lk.generation_id
+    type: string
+    stability: development
+    brief: Id of the last generation.
+  - id: lk.interrupted
+    type: boolean
+    stability: development
+    brief: The speech was interrupted.
+  - id: lk.interruption.source
+    type:
+      members:
+      - id: audio_activity
+        value: audio_activity
+        brief: audio_activity
+        stability: development
+      - id: user_turn
+        value: user_turn
+        brief: user_turn
+        stability: development
+      - id: programmatic
+        value: programmatic
+        brief: programmatic
+        stability: development
+    stability: development
+    brief: What interrupted the speech.
+  - id: lk.on_user_turn_completed_delay
+    type: double
+    stability: development
+    brief: Seconds the `on_user_turn_completed` hook took.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.parent_generation_id
+    type: string
+    stability: development
+    brief: The generation this step continues.
+  - id: lk.pii.chat_ctx
+    type: string
+    stability: development
+    brief: The chat context sent.
+    annotations:
+      livekit:
+        sensitivity: pii
+        encoding: json
+  - id: lk.pii.function_tool.arguments
+    type: string
+    stability: development
+    brief: The call's arguments, as the model wrote them.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.function_tool.output
+    type: string
+    stability: development
+    brief: The tool's output.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.instructions
+    type: string
+    stability: development
+    brief: The agent's instructions, for a pipeline reply.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.response.function_calls
+    type: string
+    stability: development
+    brief: The function calls of a realtime response.
+    annotations:
+      livekit:
+        sensitivity: pii
+        encoding: json
+  - id: lk.pii.response.text
+    type: string
+    stability: development
+    brief: The agent's response text.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.user_input
+    type: string
+    stability: development
+    brief: The user input replied to, for a pipeline reply.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.playout.position
+    type: double
+    stability: development
+    brief: Seconds of the speech played out when it was interrupted.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.provider_tools
+    type: string[]
+    stability: development
+    brief: Provider tools offered.
+  - id: lk.response.ttfb
+    type: double
+    stability: development
+    brief: Seconds from the text anchor to the first audio frame.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.response.ttft
+    type: double
+    stability: development
+    brief: Seconds to the first token, measured at the node.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.speech.queue_wait
+    type: double
+    stability: development
+    brief: Seconds the speech waited in the queue before generation was authorized.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.speech_id
+    type: string
+    stability: development
+    brief: Id of the speech, unique across sessions and processes.
+  - id: lk.tool_sets
+    type: string[]
+    stability: development
+    brief: Toolsets offered.
+  - id: lk.transcription_delay
+    type: double
+    stability: development
+    brief: Seconds from the end of speech to the final transcript.
+    annotations:
+      livekit:
+        unit: s
+- id: registry.livekit.agents.common
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::common`.
+  attributes:
+  - id: job_id
+    type: string
+    stability: development
+    brief: 'The job id: Cloud''s consumers find a job''s records by it.'
+  - id: lk.cancelled
+    type: boolean
+    stability: development
+    brief: The span was dropped without `end`.
+  - id: lk.cloud_agent_id
+    type: string
+    stability: development
+    brief: LiveKit Cloud agent id.
+  - id: lk.deployment_id
+    type: string
+    stability: development
+    brief: LiveKit Cloud deployment id.
+  - id: lk.participant_kind
+    type:
+      members:
+      - id: participant_kind_standard
+        value: PARTICIPANT_KIND_STANDARD
+        brief: PARTICIPANT_KIND_STANDARD
+        stability: development
+      - id: participant_kind_ingress
+        value: PARTICIPANT_KIND_INGRESS
+        brief: PARTICIPANT_KIND_INGRESS
+        stability: development
+      - id: participant_kind_egress
+        value: PARTICIPANT_KIND_EGRESS
+        brief: PARTICIPANT_KIND_EGRESS
+        stability: development
+      - id: participant_kind_sip
+        value: PARTICIPANT_KIND_SIP
+        brief: PARTICIPANT_KIND_SIP
+        stability: development
+      - id: participant_kind_agent
+        value: PARTICIPANT_KIND_AGENT
+        brief: PARTICIPANT_KIND_AGENT
+        stability: development
+      - id: participant_kind_connector
+        value: PARTICIPANT_KIND_CONNECTOR
+        brief: PARTICIPANT_KIND_CONNECTOR
+        stability: development
+      - id: participant_kind_bridge
+        value: PARTICIPANT_KIND_BRIDGE
+        brief: PARTICIPANT_KIND_BRIDGE
+        stability: development
+    stability: development
+    brief: Kind of the participant; omitted when the room has not described the participant.
+  - id: lk.redaction.enabled
+    type: boolean
+    stability: development
+    brief: PII redaction is on for the session; a native boolean on every record.
+  - id: lk.simulation.enabled
+    type: boolean
+    stability: development
+    brief: The session is a simulation; a native boolean on every record.
+  - id: lk.simulation.job_id
+    type: string
+    stability: development
+    brief: Simulation run job (one scenario) behind the session.
+  - id: lk.simulation.run_id
+    type: string
+    stability: development
+    brief: Simulation run the session belongs to.
+  - id: room_id
+    type: string
+    stability: development
+    brief: 'The room session id: Cloud''s ingest, session view and Agent Insights find a job by it.'
+- id: registry.livekit.agents.endpoint
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::endpoint`.
+  attributes:
+  - id: lk.endpoint.completion
+    type:
+      members:
+      - id: internal
+        value: internal
+        brief: internal
+        stability: development
+      - id: canceled
+        value: canceled
+        brief: canceled
+        stability: development
+      - id: timeout
+        value: timeout
+        brief: timeout
+        stability: development
+      - id: protocol
+        value: protocol
+        brief: protocol
+        stability: development
+    stability: development
+    brief: Why the exchange did not complete, as its `x-lk-completion` names it.
+  - id: lk.endpoint.request_id
+    type: string
+    stability: development
+    brief: The node's id for the request, as its logs name it.
+- id: registry.livekit.agents.inference
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::inference`.
+  attributes:
+  - id: langfuse.observation.completion_start_time
+    type: string
+    stability: development
+    brief: The first chunk's time, for Langfuse.
+    annotations:
+      livekit:
+        encoding: json
+  - id: lk.fallback.index
+    type: int
+    stability: development
+    brief: Index of that instance in the adapter.
+  - id: lk.fallback.label
+    type: string
+    stability: development
+    brief: Label of the instance that served the request.
+  - id: lk.fallback.recovery
+    type: boolean
+    stability: development
+    brief: The request is a fallback adapter's recovery probe.
+  - id: lk.llm_metrics
+    type: string
+    stability: development
+    brief: The response's metrics, as 1.8.10's `LLMMetrics`.
+    annotations:
+      livekit:
+        encoding: json
+  - id: lk.pii.input_text
+    type: string
+    stability: development
+    brief: The synthesized text, after success.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.provider_request_ids
+    type: string[]
+    stability: development
+    brief: Provider request ids the span covers, for joining against provider logs; absent when the provider named none.
+  - id: lk.realtime_model_metrics
+    type: string
+    stability: development
+    brief: The response's metrics, as 1.8.10's `RealtimeModelMetrics`.
+    annotations:
+      livekit:
+        encoding: json
+  - id: lk.retry_count
+    type: int
+    stability: development
+    brief: Retries before this attempt.
+  - id: lk.tts.label
+    type: string
+    stability: development
+    brief: Label of the TTS instance.
+  - id: lk.tts.streaming
+    type: boolean
+    stability: development
+    brief: The TTS streams its input.
+  - id: lk.tts_metrics
+    type: string
+    stability: development
+    brief: The request's metrics, as 1.8.10's `TTSMetrics`.
+    annotations:
+      livekit:
+        encoding: json
+- id: registry.livekit.agents.job
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::job`.
+  attributes:
+  - id: lk.callback.name
+    type: string
+    stability: development
+    brief: Name of the application callback.
+  - id: lk.dispatch_id
+    type: string
+    stability: development
+    brief: Agent dispatch id.
+  - id: lk.first_frame_delay
+    type: double
+    stability: development
+    brief: Seconds from the subscription to the first audio frame.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.accept_latency
+    type: double
+    stability: development
+    brief: Seconds from the job request to its acceptance.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.agent_id
+    type: string
+    stability: development
+    brief: Agent id of the job.
+  - id: lk.job.assignment_latency
+    type: double
+    stability: development
+    brief: Seconds from acceptance to the job assignment.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.dispatch_latency
+    type: double
+    stability: development
+    brief: Seconds from the dispatch request to the entrypoint running.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.entrypoint_latency
+    type: double
+    stability: development
+    brief: Seconds from launch to the entrypoint running.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.launch_latency
+    type: double
+    stability: development
+    brief: Seconds from assignment to the job process launch.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.job.worker_id
+    type: string
+    stability: development
+    brief: Worker id the job runs on.
+  - id: lk.pre_connect_audio.duration
+    type: double
+    stability: development
+    brief: Seconds of pre-connect audio replayed.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.room.auto_subscribe
+    type:
+      members:
+      - id: subscribe_all
+        value: subscribe_all
+        brief: subscribe_all
+        stability: development
+      - id: subscribe_none
+        value: subscribe_none
+        brief: subscribe_none
+        stability: development
+      - id: audio_only
+        value: audio_only
+        brief: audio_only
+        stability: development
+      - id: video_only
+        value: video_only
+        brief: video_only
+        stability: development
+    stability: development
+    brief: The room's subscription mode.
+  - id: lk.room.e2ee
+    type: boolean
+    stability: development
+    brief: End-to-end encryption is on.
+  - id: lk.room.remote_participant_count
+    type: int
+    stability: development
+    brief: Remote participants in the room once connected.
+  - id: lk.room_io.participant_filter
+    type: boolean
+    stability: development
+    brief: The room input filters participants by identity or kind.
+  - id: lk.shutdown.cause
+    type:
+      members:
+      - id: application
+        value: application
+        brief: application
+        stability: development
+      - id: simulation_completed
+        value: simulation_completed
+        brief: simulation_completed
+        stability: development
+      - id: session_closed
+        value: session_closed
+        brief: session_closed
+        stability: development
+      - id: room_disconnected
+        value: room_disconnected
+        brief: room_disconnected
+        stability: development
+      - id: entrypoint_crashed
+        value: entrypoint_crashed
+        brief: entrypoint_crashed
+        stability: development
+      - id: process_shutdown
+        value: process_shutdown
+        brief: process_shutdown
+        stability: development
+    stability: development
+    brief: What ended the job.
+  - id: lk.shutdown.reason
+    type: string
+    stability: development
+    brief: 'Why the job shut down: the first reason given.'
+- id: registry.livekit.agents.session
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::session`.
+  attributes:
+  - id: lk.agent_label
+    type: string
+    stability: development
+    brief: Label of the agent running the activity.
+  - id: lk.blocking.count
+    type: int
+    stability: development
+    brief: Event-loop stalls detected in the session.
+  - id: lk.blocking.duration
+    type: double
+    stability: development
+    brief: Seconds the event loop was blocked.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.blocking.import
+    type: string
+    stability: development
+    brief: The file being imported during the stall.
+  - id: lk.blocking.max_duration
+    type: double
+    stability: development
+    brief: The longest stall, in seconds.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.blocking.severity
+    type:
+      members:
+      - id: warning
+        value: warning
+        brief: warning
+        stability: development
+      - id: error
+        value: error
+        brief: error
+        stability: development
+    stability: development
+    brief: How severe the stall was.
+  - id: lk.blocking.stack
+    type: string
+    stability: development
+    brief: The loop thread's deepest frames during the stall, `function (file:line)`, one a line; absent where they cannot be read.
+  - id: lk.blocking.suppressed
+    type: int
+    stability: development
+    brief: Stalls not reported since the last report, over the rate limit.
+  - id: lk.blocking.threshold
+    type: double
+    stability: development
+    brief: The stall duration that triggers a report, in seconds.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.blocking.total_duration
+    type: double
+    stability: development
+    brief: Seconds the event loop was stalled in total.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.close.drain
+    type: boolean
+    stability: development
+    brief: The close drains the current speech first.
+  - id: lk.close_reason
+    type:
+      members:
+      - id: error
+        value: error
+        brief: error
+        stability: development
+      - id: job_shutdown
+        value: job_shutdown
+        brief: job_shutdown
+        stability: development
+      - id: participant_disconnected
+        value: participant_disconnected
+        brief: participant_disconnected
+        stability: development
+      - id: user_initiated
+        value: user_initiated
+        brief: user_initiated
+        stability: development
+      - id: task_completed
+        value: task_completed
+        brief: task_completed
+        stability: development
+    stability: development
+    brief: Why the session closed.
+  - id: lk.connection_state
+    type:
+      members:
+      - id: conn_disconnected
+        value: CONN_DISCONNECTED
+        brief: CONN_DISCONNECTED
+        stability: development
+      - id: conn_connected
+        value: CONN_CONNECTED
+        brief: CONN_CONNECTED
+        stability: development
+      - id: conn_reconnecting
+        value: CONN_RECONNECTING
+        brief: CONN_RECONNECTING
+        stability: development
+    stability: development
+    brief: Room connection state.
+  - id: lk.keyterms.added
+    type: int
+    stability: development
+    brief: Keyterms the pass added.
+  - id: lk.keyterms.count
+    type: int
+    stability: development
+    brief: Keyterms after the pass.
+  - id: lk.keyterms.removed
+    type: int
+    stability: development
+    brief: Keyterms the pass removed.
+  - id: lk.new_state
+    type:
+      members:
+      - id: initializing
+        value: initializing
+        brief: initializing
+        stability: development
+      - id: idle
+        value: idle
+        brief: idle
+        stability: development
+      - id: listening
+        value: listening
+        brief: listening
+        stability: development
+      - id: thinking
+        value: thinking
+        brief: thinking
+        stability: development
+      - id: speaking
+        value: speaking
+        brief: speaking
+        stability: development
+      - id: away
+        value: away
+        brief: away
+        stability: development
+    stability: development
+    brief: State after the transition.
+  - id: lk.old_state
+    type:
+      members:
+      - id: initializing
+        value: initializing
+        brief: initializing
+        stability: development
+      - id: idle
+        value: idle
+        brief: idle
+        stability: development
+      - id: listening
+        value: listening
+        brief: listening
+        stability: development
+      - id: thinking
+        value: thinking
+        brief: thinking
+        stability: development
+      - id: speaking
+        value: speaking
+        brief: speaking
+        stability: development
+      - id: away
+        value: away
+        brief: away
+        stability: development
+    stability: development
+    brief: State before the transition.
+  - id: lk.pii.rpc.payload
+    type: string
+    stability: development
+    brief: The payload's first 1024 characters; absent when empty.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.rpc.response
+    type: string
+    stability: development
+    brief: The response's first 1024 characters, on success.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.pii.sip.phoneNumber
+    type: string
+    stability: development
+    brief: Phone number of a linked SIP participant.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.previous_agent_label
+    type: string
+    stability: development
+    brief: Label of the agent handed off from.
+  - id: lk.rpc.caller_identity
+    type: string
+    stability: development
+    brief: Identity of the caller.
+  - id: lk.rpc.destination_identity
+    type: string
+    stability: development
+    brief: Identity of the participant called.
+  - id: lk.rpc.error_code
+    type: int
+    stability: development
+    brief: The RPC error code, on error; for a handler the SDK cancelled, its reason (`RESPONSE_TIMEOUT` or `RECIPIENT_DISCONNECTED`).
+  - id: lk.rpc.handler_registered
+    type: boolean
+    stability: development
+    brief: 'A handler is registered for the method: false once the call failed as unsupported.'
+  - id: lk.rpc.payload_size
+    type: int
+    stability: development
+    brief: Payload size, in bytes.
+  - id: lk.rpc.request_id
+    type: string
+    stability: development
+    brief: The RPC request id.
+  - id: lk.rpc.response_size
+    type: int
+    stability: development
+    brief: Response size, in bytes, on success.
+  - id: lk.rpc.response_timeout
+    type: double
+    stability: development
+    brief: Seconds the caller waits for the response.
+    annotations:
+      livekit:
+        unit: s
+- id: registry.livekit.agents.text
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::text`.
+  attributes:
+  - id: lk.a2a.task_id
+    type: string
+    stability: development
+    brief: The A2A task the request runs.
+  - id: lk.run.status
+    type:
+      members:
+      - id: completed
+        value: completed
+        brief: completed
+        stability: development
+      - id: input_required
+        value: input_required
+        brief: input_required
+        stability: development
+      - id: failed
+        value: failed
+        brief: failed
+        stability: development
+    stability: development
+    brief: How the run ended.
+- id: registry.livekit.agents.user_turn
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::spans::user_turn`.
+  attributes:
+  - id: lk.eou.detection_delay
+    type: double
+    stability: development
+    brief: Seconds a streaming detector took to decide.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.eou.endpointing_delay
+    type: double
+    stability: development
+    brief: Seconds the endpointing waits.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.eou.from_cache
+    type: boolean
+    stability: development
+    brief: The prediction came from the detector's cache.
+  - id: lk.eou.language
+    type: string
+    stability: development
+    brief: The language the detector predicted for.
+  - id: lk.eou.not_committed_count
+    type: int
+    stability: development
+    brief: Decisions that did not commit the turn.
+  - id: lk.eou.outcome
+    type:
+      members:
+      - id: committed
+        value: committed
+        brief: committed
+        stability: development
+      - id: user_resumed
+        value: user_resumed
+        brief: user_resumed
+        stability: development
+      - id: dropped
+        value: dropped
+        brief: dropped
+        stability: development
+    stability: development
+    brief: How the wait ended.
+  - id: lk.eou.probability
+    type: double
+    stability: development
+    brief: Probability the user finished their turn.
+  - id: lk.eou.rearm_count
+    type: int
+    stability: development
+    brief: Times the wait was re-armed.
+  - id: lk.eou.resume_count
+    type: int
+    stability: development
+    brief: Times the user resumed speaking before the decision, when any.
+  - id: lk.eou.source
+    type:
+      members:
+      - id: vad
+        value: vad
+        brief: vad
+        stability: development
+      - id: stt
+        value: stt
+        brief: stt
+        stability: development
+      - id: manual
+        value: manual
+        brief: manual
+        stability: development
+      - id: realtime_llm
+        value: realtime_llm
+        brief: realtime_llm
+        stability: development
+    stability: development
+    brief: What decides the end of the turn.
+  - id: lk.eou.unlikely_threshold
+    type: double
+    stability: development
+    brief: Below this probability the turn is unlikely to be over.
+  - id: lk.eou.wait_duration
+    type: double
+    stability: development
+    brief: Seconds the wait lasted.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.interruption.detection_delay
+    type: double
+    stability: development
+    brief: Seconds from the overlap's start to the verdict.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.interruption.prediction_duration
+    type: double
+    stability: development
+    brief: Seconds the interruption prediction took.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.interruption.probability
+    type: double
+    stability: development
+    brief: The interruption detector's probability.
+  - id: lk.interruption.total_duration
+    type: double
+    stability: development
+    brief: Seconds of overlapping speech.
+    annotations:
+      livekit:
+        unit: s
+  - id: lk.is_interruption
+    type: string
+    stability: development
+    brief: 'The last overlap verdict: the speech interrupted the agent.'
+    annotations:
+      livekit:
+        encoding: bool_string
+  - id: lk.pii.user_transcript
+    type: string
+    stability: development
+    brief: The user's transcript.
+    annotations:
+      livekit:
+        sensitivity: pii
+  - id: lk.stt.events
+    type: string
+    stability: development
+    brief: The transcript events in arrival order.
+    annotations:
+      livekit:
+        encoding: json
+  - id: lk.transcript_confidence
+    type: double
+    stability: development
+    brief: The STT's confidence in the transcript.
+  - id: lk.user_turn.origin
+    type:
+      members:
+      - id: speech
+        value: speech
+        brief: speech
+        stability: development
+      - id: transcript
+        value: transcript
+        brief: transcript
+        stability: development
+      - id: server_speech
+        value: server_speech
+        brief: server_speech
+        stability: development
+      - id: text
+        value: text
+        brief: text
+        stability: development
+    stability: development
+    brief: What opened the turn.
+  - id: lk.user_turn.outcome
+    type:
+      members:
+      - id: committed
+        value: committed
+        brief: committed
+        stability: development
+      - id: too_few_words
+        value: too_few_words
+        brief: too_few_words
+        stability: development
+      - id: empty
+        value: empty
+        brief: empty
+        stability: development
+      - id: backchannel
+        value: backchannel
+        brief: backchannel
+        stability: development
+      - id: dropped
+        value: dropped
+        brief: dropped
+        stability: development
+      - id: cleared
+        value: cleared
+        brief: cleared
+        stability: development
+      - id: transcription_timeout
+        value: transcription_timeout
+        brief: transcription_timeout
+        stability: development
+      - id: closed
+        value: closed
+        brief: closed
+        stability: development
+    stability: development
+    brief: How the turn ended.
+- id: registry.livekit.agents.storage
+  type: attribute_group
+  brief: Attributes declared in `lk_agents_abi::telemetry::storage`.
+  attributes:
+  - id: class
+    type:
+      members:
+      - id: ok
+        value: ok
+        brief: ok
+        stability: development
+      - id: client
+        value: client
+        brief: client
+        stability: development
+      - id: redirect
+        value: redirect
+        brief: redirect
+        stability: development
+      - id: capacity
+        value: capacity
+        brief: capacity
+        stability: development
+      - id: server
+        value: server
+        brief: server
+        stability: development
+      - id: unknown
+        value: unknown
+        brief: unknown
+        stability: development
+    stability: development
+    brief: Who owns its outcome.
+  - id: op
+    type:
+      members:
+      - id: exec
+        value: exec
+        brief: exec
+        stability: development
+      - id: batch
+        value: batch
+        brief: batch
+        stability: development
+      - id: query
+        value: query
+        brief: query
+        stability: development
+      - id: hello
+        value: hello
+        brief: hello
+        stability: development
+      - id: thread_create
+        value: thread_create
+        brief: thread_create
+        stability: development
+      - id: thread_get
+        value: thread_get
+        brief: thread_get
+        stability: development
+      - id: thread_list
+        value: thread_list
+        brief: thread_list
+        stability: development
+      - id: thread_update
+        value: thread_update
+        brief: thread_update
+        stability: development
+      - id: thread_delete
+        value: thread_delete
+        brief: thread_delete
+        stability: development
+      - id: thread_items
+        value: thread_items
+        brief: thread_items
+        stability: development
+      - id: thread_tasks
+        value: thread_tasks
+        brief: thread_tasks
+        stability: development
+    stability: development
+    brief: The request.
+  - id: reason
+    type:
+      members:
+      - id: moved
+        value: moved
+        brief: moved
+        stability: development
+      - id: unavailable
+        value: unavailable
+        brief: unavailable
+        stability: development
+      - id: snapshot_expired
+        value: snapshot_expired
+        brief: snapshot_expired
+        stability: development
+      - id: capacity
+        value: capacity
+        brief: capacity
+        stability: development
+      - id: drained
+        value: drained
+        brief: drained
+        stability: development
+      - id: transport
+        value: transport
+        brief: transport
+        stability: development
+      - id: local
+        value: local
+        brief: local
+        stability: development
+    stability: development
+    brief: Why it was sent again.
+- id: registry.livekit.agents.semconv
+  type: attribute_group
+  brief: Every dependency key `lk_agents_abi::telemetry::semconv` names.
+  attributes:
+  - ref: error.type
+    requirement_level: recommended
+  - ref: exception.message
+    requirement_level: recommended
+  - ref: exception.stacktrace
+    requirement_level: recommended
+  - ref: exception.type
+    requirement_level: recommended
+  - ref: gen_ai.agent.name
+    requirement_level: recommended
+  - ref: gen_ai.conversation.id
+    requirement_level: recommended
+  - ref: gen_ai.evaluation.explanation
+    requirement_level: recommended
+  - ref: gen_ai.evaluation.name
+    requirement_level: recommended
+  - ref: gen_ai.evaluation.score.label
+    requirement_level: recommended
+  - ref: gen_ai.input.messages
+    requirement_level: recommended
+  - ref: gen_ai.operation.name
+    requirement_level: recommended
+  - ref: gen_ai.output.messages
+    requirement_level: recommended
+  - ref: gen_ai.output.type
+    requirement_level: recommended
+  - ref: gen_ai.provider.name
+    requirement_level: recommended
+  - ref: gen_ai.request.model
+    requirement_level: recommended
+  - ref: gen_ai.request.stream
+    requirement_level: recommended
+  - ref: gen_ai.response.finish_reasons
+    requirement_level: recommended
+  - ref: gen_ai.response.id
+    requirement_level: recommended
+  - ref: gen_ai.response.model
+    requirement_level: recommended
+  - ref: gen_ai.response.time_to_first_chunk
+    requirement_level: recommended
+  - ref: gen_ai.system_instructions
+    requirement_level: recommended
+  - ref: gen_ai.token.modality
+    requirement_level: recommended
+  - ref: gen_ai.tool.call.arguments
+    requirement_level: recommended
+  - ref: gen_ai.tool.call.id
+    requirement_level: recommended
+  - ref: gen_ai.tool.call.result
+    requirement_level: recommended
+  - ref: gen_ai.tool.definitions
+    requirement_level: recommended
+  - ref: gen_ai.tool.description
+    requirement_level: recommended
+  - ref: gen_ai.tool.name
+    requirement_level: recommended
+  - ref: gen_ai.tool.type
+    requirement_level: recommended
+  - ref: gen_ai.usage.audio.cache_read.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.audio.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.audio.output_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.cache_read.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.cache_write.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.image.cache_read.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.image.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.output_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.reasoning.output_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.text.cache_read.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.text.input_tokens
+    requirement_level: recommended
+  - ref: gen_ai.usage.text.output_tokens
+    requirement_level: recommended
+  - ref: gen_ai.workflow.name
+    requirement_level: recommended
+  - ref: http.request.method
+    requirement_level: recommended
+  - ref: http.response.status_code
+    requirement_level: recommended
+  - ref: http.route
+    requirement_level: recommended
+  - ref: lk.agent_name
+    requirement_level: recommended
+  - ref: lk.disconnect_reason
+    requirement_level: recommended
+  - ref: lk.job_id
+    requirement_level: recommended
+  - ref: lk.participant_id
+    requirement_level: recommended
+  - ref: lk.pii.participant_identity
+    requirement_level: recommended
+  - ref: lk.pii.room_name
+    requirement_level: recommended
+  - ref: lk.room_id
+    requirement_level: recommended
+  - ref: lk.sdk.name
+    requirement_level: recommended
+  - ref: lk.sdk.version
+    requirement_level: recommended
+  - ref: lk.track_id
+    requirement_level: recommended
+  - ref: lk.track_source
+    requirement_level: recommended
+  - ref: rpc.method
+    requirement_level: recommended
+  - ref: service.name
+    requirement_level: recommended
