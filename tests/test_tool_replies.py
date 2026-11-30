@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import FunctionToolsExecutedEvent, SpeechCreatedEvent
 from livekit.agents.voice.generation import (
     _RUNNING_PLACEHOLDER_KEY,
+    _UNHEARD_RESULTS_NOTE_ID,
     _inject_running_tool_calls,
     _strip_running_tool_calls,
     _UnheardResults,
@@ -803,6 +805,22 @@ def test_results_are_outputs_that_ask_for_a_reply_and_delegated_responses() -> N
     assert 'these results: "FAILED" "Done.". They heard none of it.' in (results.note() or "")
 
 
+def test_the_note_goes_again_when_a_reply_that_had_it_is_cut_off() -> None:
+    now = time.time()
+    results = _UnheardResults()
+    results.add([_failed(at=now - 10)])
+    note = results.on_reply_ended(generated_at=now - 5, text="The", interrupted=True, duplex=False)
+    assert note is not None
+
+    # a reply already in flight when the note went out did not have it
+    late = results.on_reply_ended(generated_at=now - 3, text="", interrupted=True, duplex=False)
+    assert late is None
+    again = results.on_reply_ended(
+        generated_at=time.time() + 1, text="", interrupted=True, duplex=False
+    )
+    assert again == note
+
+
 async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not() -> None:
     requests: list[ChatContext] = []
 
@@ -845,3 +863,48 @@ async def test_a_realtime_model_gets_each_note_added_to_its_context(mutable: boo
         i.text_content for i in session.chat_ctx.items if i.type == "message" and i.role == "system"
     ]
     assert notes == (["first", "second"] if mutable else [])
+
+
+async def test_a_tool_continuation_gets_no_note_once_the_reply_told_the_results() -> None:
+    requests: list[ChatContext] = []
+
+    class _RecordingLLM(FakeLLM):
+        def chat(self, *, chat_ctx: ChatContext, **kwargs):  # type: ignore[no-untyped-def]
+            requests.append(chat_ctx.copy())
+            return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+    def _cut_off(results: _UnheardResults) -> None:
+        results.add([_failed()])
+        results.on_reply_ended(
+            generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
+        )
+
+    expected = _UnheardResults()
+    _cut_off(expected)
+    told = FakeLLMResponse(
+        input=expected.note() or "",
+        content="It failed. Let me check Thursday.",
+        tool_calls=[FunctionToolCall(name="check_thursday", arguments="{}", call_id="t1")],
+        ttft=0,
+        duration=0,
+    )
+    after = FakeLLMResponse(input="free", content="Thursday is free.", ttft=0, duration=0)
+
+    @function_tool
+    async def check_thursday() -> str:
+        """Check Thursday."""
+        return "free"
+
+    llm_ = _RecordingLLM(fake_responses=[told, after])
+    session = AgentSession(vad=None, turn_handling={"turn_detection": None})
+    await session.start(Agent(instructions="test", llm=llm_, tools=[check_thursday]))
+    try:
+        assert session._activity is not None
+        _cut_off(session._activity._unheard_results)
+        await session.run(user_input="Reschedule.")
+    finally:
+        await session.aclose()
+
+    first, continuation = requests
+    assert any(i.id == _UNHEARD_RESULTS_NOTE_ID for i in first.items)
+    assert all(i.id != _UNHEARD_RESULTS_NOTE_ID for i in continuation.items)

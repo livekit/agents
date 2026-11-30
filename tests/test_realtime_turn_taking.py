@@ -582,6 +582,50 @@ async def test_a_realtime_speech_generated_before_a_result_is_not_about_it() -> 
     update.assert_not_called()
 
 
+async def test_a_realtime_reply_is_judged_by_its_own_generation_only() -> None:
+    """A tool follow-up reuses its speech handle, whose earlier message played in full."""
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        output = llm.FunctionCallOutput(call_id="c1", output="FAILED", is_error=False)
+        assert session._activity is not None
+        session._activity._unheard_results.add([output])
+        send = model.active_session._send_unheard_results_note = AsyncMock()  # type: ignore[method-assign]
+        audio_ch, text_ch = await _start_speech(session, model, text="")
+        speech = session.current_speech
+        assert speech is not None
+        speech._item_added([llm.ChatMessage(role="assistant", content=["I'll check."])])
+        speech.interrupt()
+        audio_ch.close()
+        text_ch.close()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+
+        (_, note) = send.call_args.args
+        assert "They heard none of it." in note
+
+
+async def test_a_realtime_reply_interrupted_before_the_model_answers_is_noted() -> None:
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        output = llm.FunctionCallOutput(call_id="c1", output="FAILED", is_error=False)
+        assert session._activity is not None
+        session._activity._unheard_results.add([output])
+        send = model.active_session._send_unheard_results_note = AsyncMock()  # type: ignore[method-assign]
+        speech = session.generate_reply()
+        for _ in range(50):
+            if model.active_session._reply_futs:
+                break
+            await asyncio.sleep(0)
+        speech.interrupt()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+
+        (_, note) = send.call_args.args
+        assert "They heard none of it." in note
+
+
 async def test_a_final_delegated_response_is_a_result_the_user_must_hear() -> None:
     from livekit.agents.llm.delegation import _DelegatedResponse
 

@@ -82,12 +82,14 @@ from .events import (
     _AgentBackchannelOpportunityEvent,
 )
 from .generation import (
+    _UNHEARD_RESULTS_NOTE_ID,
     ToolExecutionOutput,
     _AudioOutput,
     _ForwardOutput,
     _inject_running_tool_calls,
     _interrupted_tool_output,
     _release_running_tools,
+    _remove_by_id,
     _strip_assistant_markup,
     _strip_running_tool_calls,
     _TextOutput,
@@ -2498,6 +2500,26 @@ class AgentActivity(RecognitionHooks):
     def _on_delegation_created(self, _: llm.DelegationCreatedEvent) -> None:
         self._cancel_delegation_check()
 
+    async def _on_rt_reply_ended(
+        self, *, generated_at: float, text: str, interrupted: bool
+    ) -> None:
+        """Take a realtime reply that ended, and tell the model when it left results unheard."""
+        if not self._unheard_results or self._rt_session is None:
+            return
+        note = self._unheard_results.on_reply_ended(
+            generated_at=generated_at,
+            text=text,
+            interrupted=interrupted,
+            duplex=self._rt_overlapping_speech_enabled,
+        )
+        if note is None:
+            return
+        try:
+            async with self._rt_chat_ctx_lock:
+                await self._rt_session._send_unheard_results_note(self._agent._chat_ctx, note)
+        except llm.RealtimeError as e:
+            logger.warning("failed to note unheard results", extra={"error": str(e)})
+
     def _on_delegated_response(self, ev: _DelegatedResponse) -> None:
         if ev.final and ev.text:
             self._unheard_results.add([ev])
@@ -3971,8 +3993,6 @@ class AgentActivity(RecognitionHooks):
                 modality=turn_modality,
                 add_if_missing=False,
             )
-        if (note := self._unheard_results.note()) is not None:
-            chat_ctx.add_message(role="system", content=[note])
 
         # the instructions are the prefix every call shares; a breakpoint there lets the
         # provider cache them even when a per-turn or expressive system message follows
@@ -4008,6 +4028,9 @@ class AgentActivity(RecognitionHooks):
             chat_ctx,
             [task.ctx.function_call for task in _RunningTasks.get(self._session, {}).values()],
         )
+        # a note on results the user did not hear is per request too, and stripped with them
+        if (note := self._unheard_results.note()) is not None:
+            chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
 
         tasks: list[asyncio.Task[Any]] = []
         # the spans of this generation record their input against the last committed one
@@ -4536,9 +4559,10 @@ class AgentActivity(RecognitionHooks):
                 self._session._tool_items_added(tool_messages)
 
             if fnc_executed_ev.has_tool_reply and not speech_handle.interrupted:
-                # forwarding chat_ctx to the tool reply: drop the in-progress placeholders
-                # (the next turn re-injects from the live running set)
+                # forwarding chat_ctx to the tool reply: drop the in-progress placeholders and the
+                # note on unheard results (the next turn re-injects both from their live state)
                 _strip_running_tool_calls(chat_ctx)
+                _remove_by_id(chat_ctx, _UNHEARD_RESULTS_NOTE_ID)
 
                 # refresh conversation items added during tool execution: a tool that
                 # awaits an inline AgentTask runs a whole sub-conversation, merged into
@@ -4687,6 +4711,7 @@ class AgentActivity(RecognitionHooks):
             if speech_handle.input_details.modality == "text":
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
+            requested_at = time.time()
             generate_reply_fut = self._rt_session.generate_reply(
                 instructions=instructions or NOT_GIVEN,
                 tool_choice=(model_settings.tool_choice if per_response_tool_choice else NOT_GIVEN),
@@ -4700,6 +4725,7 @@ class AgentActivity(RecognitionHooks):
                 else:
                     # the response already landed, cancelling the future no longer reaches it
                     self._rt_session.interrupt()
+                await self._on_rt_reply_ended(generated_at=requested_at, text="", interrupted=True)
                 return
 
             try:
@@ -4827,34 +4853,6 @@ class AgentActivity(RecognitionHooks):
 
         assert self._rt_session is not None, "rt_session is not available"
 
-        rt_session = self._rt_session
-
-        async def _on_reply_ended() -> None:
-            """Take the speech as one reply, and tell the model when it left results unheard."""
-            if not self._unheard_results:
-                return
-            said = [
-                item
-                for item in speech_handle.chat_items
-                if isinstance(item, llm.ChatMessage) and item.role == "assistant"
-            ]
-            note = self._unheard_results.on_reply_ended(
-                generated_at=generated_at,
-                text=" ".join(msg.text_content or "" for msg in said),
-                # a speech cut off before a word left no message
-                interrupted=(
-                    any(msg.interrupted for msg in said) if said else speech_handle.interrupted
-                ),
-                duplex=self._rt_overlapping_speech_enabled,
-            )
-            if note is None:
-                return
-            try:
-                async with self._rt_chat_ctx_lock:
-                    await rt_session._send_unheard_results_note(self._agent._chat_ctx, note)
-            except llm.RealtimeError as e:
-                logger.warning("failed to note unheard results", extra={"error": str(e)})
-
         assert isinstance(self.llm, llm.RealtimeModel), "llm is not a realtime model"
 
         audio_output = self._session.output.audio if self._session.output.audio_enabled else None
@@ -4937,7 +4935,7 @@ class AgentActivity(RecognitionHooks):
                 await tee.aclose()
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
-            await _on_reply_ended()
+            await self._on_rt_reply_ended(generated_at=generated_at, text="", interrupted=True)
             return  # TODO(theomonnom): remove the message from the serverside history
 
         started_speaking_at: float | None = None
@@ -5133,6 +5131,7 @@ class AgentActivity(RecognitionHooks):
         # a model that wants tool outputs eagerly and replies on its own gets each as its tool
         # returns while the speech that carried the calls still plays; a handoff, or a result
         # after playout, takes the batch path
+        rt_session = self._rt_session
         eager_outputs = (
             rt_session.capabilities.eager_tool_outputs
             and rt_session.capabilities.auto_tool_reply_generation
@@ -5264,12 +5263,14 @@ class AgentActivity(RecognitionHooks):
         # create assistant message per generated message
         trace_text_parts: list[str] = []
         any_skipped = False
+        any_cut = False
         for entry in message_outputs:
             if entry.out.played == "skipped":
                 any_skipped = True
                 continue
 
             msg_interrupted = entry.out.played == "partial" or cut_off
+            any_cut = any_cut or msg_interrupted
             forwarded_text = entry.out.forwarded_text
 
             if msg_interrupted and self.llm.capabilities.message_truncation:
@@ -5297,7 +5298,12 @@ class AgentActivity(RecognitionHooks):
         if trace_text_parts:
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, "\n".join(trace_text_parts))
 
-        await _on_reply_ended()
+        # this generation is one reply: a message cut off or never played, or a speech interrupted
+        # before a word, leaves the results unheard
+        reply_cut = any_cut or any_skipped or (speech_handle.interrupted and not trace_text_parts)
+        await self._on_rt_reply_ended(
+            generated_at=generated_at, text=" ".join(trace_text_parts), interrupted=reply_cut
+        )
 
         # sync local chat ctx to the realtime server to remove any items the
         # model added but the user never heard (interrupted before we pulled

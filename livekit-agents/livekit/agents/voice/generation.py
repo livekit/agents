@@ -1385,6 +1385,8 @@ _UNHEARD_RESULTS_NOTE = (
     "In your next reply, also tell them what they missed from these results, unless what they "
     "heard already covers it. The calls behind them are done, so don't make them again."
 )
+# id of the pipeline's per-request note, so it is stripped before the request is forwarded
+_UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
 # user turns results are kept for at most, so the user can move on from them
 _UNHEARD_RESULTS_TURNS = 3
 
@@ -1401,6 +1403,8 @@ class _UnheardResults:
         self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
         # what the user heard of the reply that left the results, None until a reply does
         self._heard: str | None = None
+        # when the note last went out; a reply generated after it had the note
+        self._noted_at: float | None = None
         self._user_spoke_at: float | None = None
         self._turns = 0
         self._in_user_turn = False
@@ -1436,14 +1440,20 @@ class _UnheardResults:
             self._in_user_turn = True
             self._turns += 1
             if self._turns > _UNHEARD_RESULTS_TURNS:
-                self._results, self._heard, self._user_spoke_at = [], None, None
+                self._results, self._heard, self._noted_at, self._user_spoke_at = (
+                    [],
+                    None,
+                    None,
+                    None,
+                )
 
     def on_reply_ended(
         self, *, generated_at: float, text: str, interrupted: bool, duplex: bool
     ) -> str | None:
-        """Take a reply that ended, and return a new note when it left the results unheard.
+        """Take a reply that ended, and return the note to send when it left the results unheard.
 
-        A reply is about the results that arrived before it was generated.
+        A reply is about the results that arrived before it was generated. The note goes again
+        when a reply generated after it, which had it, is cut off too.
         """
         self._in_user_turn = False
         about = {id(r) for r in self._results if _arrived_at(r) < generated_at}
@@ -1466,8 +1476,13 @@ class _UnheardResults:
             self._heard = text
         else:
             self._results = [r for r in self._results if id(r) not in about]
-            self._heard = self._user_spoke_at = None
-        return note if (note := self.note()) != noted else None
+            self._heard = self._noted_at = self._user_spoke_at = None
+            return None
+        note = self.note()
+        if note == noted and (self._noted_at is None or generated_at < self._noted_at):
+            return None
+        self._noted_at = time.time()
+        return note
 
     def note(self) -> str | None:
         """The note for the next reply, while a reply left the results unheard."""
