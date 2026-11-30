@@ -15,6 +15,7 @@ from livekit import rtc
 
 from ... import inference, llm, stt
 from ..._exceptions import APIError
+from ..._token_mode import token_mode_token
 from ...log import logger
 from ...types import NOT_GIVEN, NotGivenOr
 from ...utils import EventEmitter, aio, is_given
@@ -189,7 +190,8 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             always use the current Agent's LLM, for example to keep AMD within
             the quota of the session's models. A string selects a LiveKit
             Inference model. AMD logs the selected models when it starts.
-            A DecisionModel that supports choice decisions classifies, but AMD
+            A DecisionModel that supports choice decisions and text input
+            classifies, but AMD
             then skips menu extraction. Calls use
             ``session.conn_options.llm_conn_options``. Supplied models stay
             open when AMD completes.
@@ -298,8 +300,8 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             api_secret = os.getenv("LIVEKIT_INFERENCE_API_SECRET") or os.getenv(
                 "LIVEKIT_API_SECRET"
             )
-            auto_select = (
-                is_cloud(os.getenv("LIVEKIT_URL", "")) and bool(api_key) and bool(api_secret)
+            auto_select = is_cloud(os.getenv("LIVEKIT_URL", "")) and (
+                (bool(api_key) and bool(api_secret)) or token_mode_token() is not None
             )
             if not is_given(llm):
                 llm = self._DEFAULT_LLM_MODEL if auto_select else None
@@ -437,6 +439,11 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             and "choice" not in model.capabilities.decision_kinds
         ):
             raise ValueError("amd requires a decision model that supports choice decisions")
+        if (
+            isinstance(model, llm.DecisionModel)
+            and "text" not in model.capabilities.input_modalities
+        ):
+            raise ValueError("amd requires a decision model that takes text input")
         if (
             self._opening_text is not None
             and activity.tts is None
