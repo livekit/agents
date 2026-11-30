@@ -304,11 +304,22 @@ async def test_reconnect_drains_and_waits_for_each_sessions_close(
             ]
         )
         if trigger == "manual":
+            session.append_instructions("Use short sentences.")
+            session.append_thinking("The caller prefers the morning slot.")
+            session.append_thinking("Old tool context.", delegation_id="old-delegation")
+            session.append_commentary("Say hello once.")
+            async with asyncio.timeout(1):
+                while not any(
+                    event.get("content") == "Say hello once." for event in sockets[0].sent
+                ):
+                    await asyncio.sleep(0)
             session.restart()
             session.restart()
         if trigger != "disconnect":
             await asyncio.wait_for(sockets[0].close_requested.wait(), timeout=1)
             assert not sockets[0].closed.is_set()
+            if trigger == "manual":
+                session.append_thinking("New context during reconnect.")
             sockets[0].emit(
                 {
                     "type": "session.output_audio.delta",
@@ -326,6 +337,21 @@ async def test_reconnect_drains_and_waits_for_each_sessions_close(
         assert not errors
         assert not sockets[1].close_requested.is_set()
         restored = sockets[1].sent[0]["session"]
+        if trigger == "manual":
+            session.send_event({"type": "test.flush"})
+            async with asyncio.timeout(1):
+                while not any(event["type"] == "test.flush" for event in sockets[1].sent):
+                    await asyncio.sleep(0)
+            appends = [
+                (event["type"], event["content"])
+                for event in sockets[1].sent
+                if event["type"].endswith(".append")
+            ]
+            assert appends == [
+                ("session.instructions.append", "Use short sentences."),
+                ("session.thinking.append", "The caller prefers the morning slot."),
+                ("session.thinking.append", "New context during reconnect."),
+            ]
         responses = restored["delegation"]["responses"]
         assert responses["tool_choice"] == "none"
         assert [tool["name"] for tool in responses["tools"]] == ["_get_weather"]
