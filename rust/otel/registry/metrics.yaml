@@ -1,431 +1,437 @@
 # GENERATED FILE -- DO NOT EDIT.
 # Written by `cargo run -p lk-agents-codegen -- --write` (in `rust/`) from rust/crates/lk-agents-abi/src/telemetry/.
 groups:
-- id: metric.gen_ai.client.operation.duration
-  type: metric
-  metric_name: gen_ai.client.operation.duration
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: 'Duration of each LLM and realtime response. Declared here: weaver cannot import it from the GenAI registry while semconv v1.44.0 keeps an excluded deprecated copy.'
-  attributes:
-  - ref: gen_ai.operation.name
-    requirement_level: required
-  - ref: gen_ai.provider.name
-    requirement_level: required
-  - ref: gen_ai.request.model
-    requirement_level: required
-  - ref: gen_ai.response.model
-    requirement_level: recommended
-- id: metric.gen_ai.client.operation.time_to_first_chunk
-  type: metric
-  metric_name: gen_ai.client.operation.time_to_first_chunk
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Time to the first chunk of a streaming response. Deprecated upstream; declared as emitted.
-  attributes:
-  - ref: gen_ai.operation.name
-    requirement_level: required
-  - ref: gen_ai.provider.name
-    requirement_level: required
-  - ref: gen_ai.request.model
-    requirement_level: required
-  - ref: gen_ai.response.model
-    requirement_level: recommended
-- id: metric.lk.agents.audio.catch_up_time
-  type: metric
-  metric_name: lk.agents.audio.catch_up_time
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: 'How long a consumer took to drain the pre-connect audio replayed ahead of the live input: longer than that audio lasted, it falls behind the call.'
-  attributes:
-  - ref: consumer
-    requirement_level: required
-- id: metric.lk.agents.audio.dropped
-  type: metric
-  metric_name: lk.agents.audio.dropped
-  instrument: counter
-  unit: s
-  stability: development
-  brief: Seconds of audio an input channel dropped to keep its consumer within its policy.
-  attributes:
-  - ref: policy
-    requirement_level: required
-  - ref: consumer
-    requirement_level: required
-- id: metric.lk.agents.connection.acquire_time
-  type: metric
-  metric_name: lk.agents.connection.acquire_time
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Seconds to acquire a provider WebSocket connection.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-  - ref: connection_reused
-    requirement_level: required
-- id: metric.lk.agents.duplex.output_lag
-  type: metric
-  metric_name: lk.agents.duplex.output_lag
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: 'Seconds of a duplex model''s output audio queued ahead of the session when it takes the next frame: how far the session runs behind the model''s output.'
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.event_loop.blocked_duration
-  type: metric
-  metric_name: lk.agents.event_loop.blocked_duration
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Duration of an event-loop stall.
-  attributes:
-  - ref: severity
-    requirement_level: required
-- id: metric.lk.agents.partition.acquire_wait
-  type: metric
-  metric_name: lk.agents.partition.acquire_wait
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Time an exclusive partition acquire waited, taken or refused.
-  attributes:
-  - ref: partition_kind
-    requirement_level: required
-- id: metric.lk.agents.partition.lease_lapsed
-  type: metric
-  metric_name: lk.agents.partition.lease_lapsed
-  instrument: counter
-  unit: '{lease}'
-  stability: development
-  brief: Leases taken over after they lapsed instead of being released.
-  attributes:
-  - ref: partition_kind
-    requirement_level: required
-- id: metric.lk.agents.partition.ownerless_wait
-  type: metric
-  metric_name: lk.agents.partition.ownerless_wait
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Time an acquire waited on a lease whose holder stopped renewing it.
-  attributes:
-  - ref: partition_kind
-    requirement_level: required
-- id: metric.lk.agents.storage.redials
-  type: metric
-  metric_name: lk.agents.storage.redials
-  instrument: counter
-  unit: '{redial}'
-  stability: development
-  brief: Sockets dialed again for a connection whose socket ended or whose last dial failed.
-  attributes:
-  - ref: reason
-    requirement_level: required
-- id: metric.lk.agents.storage.request_duration
-  type: metric
-  metric_name: lk.agents.storage.request_duration
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: 'Time one request took as its client saw it, from its call to its last answer: its wait for a socket and the connection''s own resend to a moved database included, a retry owner''s later attempt not.'
-  attributes:
-  - ref: op
-    requirement_level: required
-  - ref: class
-    requirement_level: required
-- id: metric.lk.agents.storage.retries
-  type: metric
-  metric_name: lk.agents.storage.retries
-  instrument: counter
-  unit: '{retry}'
-  stability: development
-  brief: 'Requests sent again: by the connection to a database that moved, or by the retry owner after a refusal that applied nothing.'
-  attributes:
-  - ref: reason
-    requirement_level: required
-- id: metric.lk.agents.storage.write_uncertain
-  type: metric
-  metric_name: lk.agents.storage.write_uncertain
-  instrument: counter
-  unit: '{write}'
-  stability: development
-  brief: Writes whose outcome was still unknown when their resends ran out.
-  attributes:
-  - ref: write
-    requirement_level: required
-- id: metric.lk.agents.teardown.overrun
-  type: metric
-  metric_name: lk.agents.teardown.overrun
-  instrument: counter
-  unit: '{teardown}'
-  stability: development
-  brief: Teardowns that ran past their bound.
-  attributes:
-  - ref: stage
-    requirement_level: required
-- id: metric.lk.agents.turn.e2e_latency
-  type: metric
-  metric_name: lk.agents.turn.e2e_latency
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: End-to-end latency of an answered turn, labeled with its LLM.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.turn.end_of_turn_delay
-  type: metric
-  metric_name: lk.agents.turn.end_of_turn_delay
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Delay from the end of speech to the turn decision, labeled with the STT.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.turn.llm_ttft
-  type: metric
-  metric_name: lk.agents.turn.llm_ttft
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Time to the first LLM token of a turn.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.turn.on_user_turn_completed_delay
-  type: metric
-  metric_name: lk.agents.turn.on_user_turn_completed_delay
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Duration of the `on_user_turn_completed` hook, labeled with the STT.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.turn.transcription_delay
-  type: metric
-  metric_name: lk.agents.turn.transcription_delay
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Delay from the end of speech to the final transcript, labeled with the STT.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.turn.tts_ttfb
-  type: metric
-  metric_name: lk.agents.turn.tts_ttfb
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: Time to the first TTS audio of a turn.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.interruption_num_requests
-  type: metric
-  metric_name: lk.agents.usage.interruption_num_requests
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Interruption-detector requests.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_input_audio_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_input_audio_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Realtime-model audio input tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_input_cached_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_input_cached_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: LLM cached input tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_input_text_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_input_text_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Realtime-model text input tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_input_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_input_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: LLM input tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_output_audio_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_output_audio_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Realtime-model audio output tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_output_text_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_output_text_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Realtime-model text output tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_output_tokens
-  type: metric
-  metric_name: lk.agents.usage.llm_output_tokens
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: LLM output tokens.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.llm_session_duration
-  type: metric
-  metric_name: lk.agents.usage.llm_session_duration
-  instrument: counter
-  unit: s
-  stability: development
-  brief: Realtime-model session seconds.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.stt_audio_duration
-  type: metric
-  metric_name: lk.agents.usage.stt_audio_duration
-  instrument: counter
-  unit: s
-  stability: development
-  brief: Seconds of audio transcribed.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.tts_audio_duration
-  type: metric
-  metric_name: lk.agents.usage.tts_audio_duration
-  instrument: counter
-  unit: s
-  stability: development
-  brief: Seconds of audio synthesized.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.usage.tts_characters
-  type: metric
-  metric_name: lk.agents.usage.tts_characters
-  instrument: counter
-  unit: ''
-  stability: development
-  brief: Characters synthesized.
-  attributes:
-  - ref: model_provider
-    requirement_level: recommended
-  - ref: model_name
-    requirement_level: recommended
-- id: metric.lk.agents.worker.idle_processes
-  type: metric
-  metric_name: lk.agents.worker.idle_processes
-  instrument: gauge
-  unit: '{process}'
-  stability: development
-  brief: The warm processes ready for a job.
-  attributes: []
-- id: metric.lk.agents.worker.idle_processes_target
-  type: metric
-  metric_name: lk.agents.worker.idle_processes_target
-  instrument: gauge
-  unit: '{process}'
-  stability: development
-  brief: The warm processes the pool keeps ready.
-  attributes: []
-- id: metric.lk.agents.worker.jobs
-  type: metric
-  metric_name: lk.agents.worker.jobs
-  instrument: gauge
-  unit: '{job}'
-  stability: development
-  brief: The jobs running on the worker.
-  attributes: []
-- id: metric.lk.agents.worker.load
-  type: metric
-  metric_name: lk.agents.worker.load
-  instrument: gauge
-  unit: '1'
-  stability: development
-  brief: The load the worker admits jobs by, 0 to 1.
-  attributes: []
-- id: metric.lk.agents.worker.process_ready.duration
-  type: metric
-  metric_name: lk.agents.worker.process_ready.duration
-  instrument: histogram
-  unit: s
-  stability: development
-  brief: 'Each job process''s time from its spawn to ready: imports, `setup_fnc` and prewarm.'
-  attributes: []
+  - id: metric.gen_ai.client.operation.duration
+    type: metric
+    metric_name: gen_ai.client.operation.duration
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: "Duration of each LLM and realtime response. Declared here: weaver cannot import it from the GenAI registry while semconv v1.44.0 keeps an excluded deprecated copy."
+    attributes:
+      - ref: gen_ai.operation.name
+        requirement_level: required
+      - ref: gen_ai.provider.name
+        requirement_level: required
+      - ref: gen_ai.request.model
+        requirement_level: required
+      - ref: gen_ai.response.model
+        requirement_level: recommended
+  - id: metric.gen_ai.client.operation.time_to_first_chunk
+    type: metric
+    metric_name: gen_ai.client.operation.time_to_first_chunk
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: >-
+      Time to the first chunk of a streaming response. Deprecated upstream; declared
+      as emitted.
+    attributes:
+      - ref: gen_ai.operation.name
+        requirement_level: required
+      - ref: gen_ai.provider.name
+        requirement_level: required
+      - ref: gen_ai.request.model
+        requirement_level: required
+      - ref: gen_ai.response.model
+        requirement_level: recommended
+  - id: metric.lk.agents.audio.catch_up_time
+    type: metric
+    metric_name: lk.agents.audio.catch_up_time
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: "How long a consumer took to drain the pre-connect audio replayed ahead of the live input: longer than that audio lasted, it falls behind the call."
+    attributes:
+      - ref: consumer
+        requirement_level: required
+  - id: metric.lk.agents.audio.dropped
+    type: metric
+    metric_name: lk.agents.audio.dropped
+    instrument: counter
+    unit: s
+    stability: development
+    brief: >-
+      Seconds of audio an input channel dropped to keep its consumer within its
+      policy.
+    attributes:
+      - ref: policy
+        requirement_level: required
+      - ref: consumer
+        requirement_level: required
+  - id: metric.lk.agents.connection.acquire_time
+    type: metric
+    metric_name: lk.agents.connection.acquire_time
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Seconds to acquire a provider WebSocket connection.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+      - ref: connection_reused
+        requirement_level: required
+  - id: metric.lk.agents.duplex.output_lag
+    type: metric
+    metric_name: lk.agents.duplex.output_lag
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: "Seconds of a duplex model's output audio queued ahead of the session when it takes the next frame: how far the session runs behind the model's output."
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.event_loop.blocked_duration
+    type: metric
+    metric_name: lk.agents.event_loop.blocked_duration
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Duration of an event-loop stall.
+    attributes:
+      - ref: severity
+        requirement_level: required
+  - id: metric.lk.agents.partition.acquire_wait
+    type: metric
+    metric_name: lk.agents.partition.acquire_wait
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Time an exclusive partition acquire waited, taken or refused.
+    attributes:
+      - ref: partition_kind
+        requirement_level: required
+  - id: metric.lk.agents.partition.lease_lapsed
+    type: metric
+    metric_name: lk.agents.partition.lease_lapsed
+    instrument: counter
+    unit: "{lease}"
+    stability: development
+    brief: Leases taken over after they lapsed instead of being released.
+    attributes:
+      - ref: partition_kind
+        requirement_level: required
+  - id: metric.lk.agents.partition.ownerless_wait
+    type: metric
+    metric_name: lk.agents.partition.ownerless_wait
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Time an acquire waited on a lease whose holder stopped renewing it.
+    attributes:
+      - ref: partition_kind
+        requirement_level: required
+  - id: metric.lk.agents.storage.redials
+    type: metric
+    metric_name: lk.agents.storage.redials
+    instrument: counter
+    unit: "{redial}"
+    stability: development
+    brief: >-
+      Sockets dialed again for a connection whose socket ended or whose last dial
+      failed.
+    attributes:
+      - ref: reason
+        requirement_level: required
+  - id: metric.lk.agents.storage.request_duration
+    type: metric
+    metric_name: lk.agents.storage.request_duration
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: "Time one request took as its client saw it, from its call to its last answer: its wait for a socket and the connection's own resend to a moved database included, a retry owner's later attempt not."
+    attributes:
+      - ref: op
+        requirement_level: required
+      - ref: class
+        requirement_level: required
+  - id: metric.lk.agents.storage.retries
+    type: metric
+    metric_name: lk.agents.storage.retries
+    instrument: counter
+    unit: "{retry}"
+    stability: development
+    brief: "Requests sent again: by the connection to a database that moved, or by the retry owner after a refusal that applied nothing."
+    attributes:
+      - ref: reason
+        requirement_level: required
+  - id: metric.lk.agents.storage.write_uncertain
+    type: metric
+    metric_name: lk.agents.storage.write_uncertain
+    instrument: counter
+    unit: "{write}"
+    stability: development
+    brief: Writes whose outcome was still unknown when their resends ran out.
+    attributes:
+      - ref: write
+        requirement_level: required
+  - id: metric.lk.agents.teardown.overrun
+    type: metric
+    metric_name: lk.agents.teardown.overrun
+    instrument: counter
+    unit: "{teardown}"
+    stability: development
+    brief: Teardowns that ran past their bound.
+    attributes:
+      - ref: stage
+        requirement_level: required
+  - id: metric.lk.agents.turn.e2e_latency
+    type: metric
+    metric_name: lk.agents.turn.e2e_latency
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: End-to-end latency of an answered turn, labeled with its LLM.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.turn.end_of_turn_delay
+    type: metric
+    metric_name: lk.agents.turn.end_of_turn_delay
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Delay from the end of speech to the turn decision, labeled with the STT.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.turn.llm_ttft
+    type: metric
+    metric_name: lk.agents.turn.llm_ttft
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Time to the first LLM token of a turn.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.turn.on_user_turn_completed_delay
+    type: metric
+    metric_name: lk.agents.turn.on_user_turn_completed_delay
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Duration of the `on_user_turn_completed` hook, labeled with the STT.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.turn.transcription_delay
+    type: metric
+    metric_name: lk.agents.turn.transcription_delay
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Delay from the end of speech to the final transcript, labeled with the STT.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.turn.tts_ttfb
+    type: metric
+    metric_name: lk.agents.turn.tts_ttfb
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: Time to the first TTS audio of a turn.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.interruption_num_requests
+    type: metric
+    metric_name: lk.agents.usage.interruption_num_requests
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Interruption-detector requests.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_input_audio_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_input_audio_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Realtime-model audio input tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_input_cached_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_input_cached_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: LLM cached input tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_input_text_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_input_text_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Realtime-model text input tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_input_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_input_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: LLM input tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_output_audio_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_output_audio_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Realtime-model audio output tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_output_text_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_output_text_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Realtime-model text output tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_output_tokens
+    type: metric
+    metric_name: lk.agents.usage.llm_output_tokens
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: LLM output tokens.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.llm_session_duration
+    type: metric
+    metric_name: lk.agents.usage.llm_session_duration
+    instrument: counter
+    unit: s
+    stability: development
+    brief: Realtime-model session seconds.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.stt_audio_duration
+    type: metric
+    metric_name: lk.agents.usage.stt_audio_duration
+    instrument: counter
+    unit: s
+    stability: development
+    brief: Seconds of audio transcribed.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.tts_audio_duration
+    type: metric
+    metric_name: lk.agents.usage.tts_audio_duration
+    instrument: counter
+    unit: s
+    stability: development
+    brief: Seconds of audio synthesized.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.usage.tts_characters
+    type: metric
+    metric_name: lk.agents.usage.tts_characters
+    instrument: counter
+    unit: ""
+    stability: development
+    brief: Characters synthesized.
+    attributes:
+      - ref: model_provider
+        requirement_level: recommended
+      - ref: model_name
+        requirement_level: recommended
+  - id: metric.lk.agents.worker.idle_processes
+    type: metric
+    metric_name: lk.agents.worker.idle_processes
+    instrument: gauge
+    unit: "{process}"
+    stability: development
+    brief: The warm processes ready for a job.
+    attributes: []
+  - id: metric.lk.agents.worker.idle_processes_target
+    type: metric
+    metric_name: lk.agents.worker.idle_processes_target
+    instrument: gauge
+    unit: "{process}"
+    stability: development
+    brief: The warm processes the pool keeps ready.
+    attributes: []
+  - id: metric.lk.agents.worker.jobs
+    type: metric
+    metric_name: lk.agents.worker.jobs
+    instrument: gauge
+    unit: "{job}"
+    stability: development
+    brief: The jobs running on the worker.
+    attributes: []
+  - id: metric.lk.agents.worker.load
+    type: metric
+    metric_name: lk.agents.worker.load
+    instrument: gauge
+    unit: "1"
+    stability: development
+    brief: The load the worker admits jobs by, 0 to 1.
+    attributes: []
+  - id: metric.lk.agents.worker.process_ready.duration
+    type: metric
+    metric_name: lk.agents.worker.process_ready.duration
+    instrument: histogram
+    unit: s
+    stability: development
+    brief: "Each job process's time from its spawn to ready: imports, `setup_fnc` and prewarm."
+    attributes: []

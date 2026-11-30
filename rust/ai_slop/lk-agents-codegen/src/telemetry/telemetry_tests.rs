@@ -353,8 +353,11 @@ fn outputs_describe_the_declarations() {
         assert!(text.starts_with("# GENERATED FILE -- DO NOT EDIT."), "{text}");
         let body = text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
         assert!(!body.trim_start().starts_with('{'), "{path} should use YAML block mappings");
-        serde_yaml_ng::from_str(&body).expect("valid YAML")
+        serde_saphyr::from_str(&body).expect("valid YAML")
     };
+    assert!(files["rust/otel/registry/attributes.yaml"].contains("\n  - id:"));
+    assert!(files["rust/otel/registry/attributes.yaml"].contains("\n      - {id:"));
+    assert!(files["rust/otel/registry/spans.yaml"].contains("\n      - ref:"));
     let attributes = yaml("rust/otel/registry/attributes.yaml");
     let owned: Vec<&serde_json::Value> = attributes["groups"]
         .as_array()

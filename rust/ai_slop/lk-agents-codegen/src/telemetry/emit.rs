@@ -1,5 +1,6 @@
 use super::{Attr, Content, Encoding, Parent, Registry, Shape, ShapeField, Wire};
 use lk_agents_bindgen::telemetry::{InstrumentKind, SpanKind, Unmeasured};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 
 // Weaver registries use YAML; the consumer schema keeps its JSON wire format.
@@ -212,10 +213,61 @@ fn schema(r: &Registry) -> String {
     }))
 }
 
+// Match protocol's registry layout: indented sequences, compact simple attribute rows and
+// checkpoints, block mappings for signal definitions and attributes with enum member tables.
+// Serde handles escaping and YAML syntax; this wrapper only selects presentation styles.
+struct WeaverYaml<'a> {
+    value: &'a Value,
+    inline_rows: bool,
+}
+
+impl Serialize for WeaverYaml<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.value {
+            Value::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    let inline_rows =
+                        matches!(key.as_str(), "members" | "checkpoints" | "examples" | "parents")
+                            || (key == "attributes"
+                                && fields.get("type").and_then(Value::as_str)
+                                    == Some("attribute_group"));
+                    map.serialize_entry(key, &WeaverYaml { value, inline_rows })?;
+                }
+                map.end()
+            }
+            Value::Array(values)
+                if self.inline_rows && values.iter().all(|v| !v.is_object() && !v.is_array()) =>
+            {
+                serde_saphyr::FlowSeq(values).serialize(serializer)
+            }
+            Value::Array(values) => {
+                let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    if self.inline_rows
+                        && value.is_object()
+                        && !value.get("type").is_some_and(Value::is_object)
+                    {
+                        seq.serialize_element(&serde_saphyr::FlowMap(value))?;
+                    } else {
+                        seq.serialize_element(&WeaverYaml { value, inline_rows: false })?;
+                    }
+                }
+                seq.end()
+            }
+            value => value.serialize(serializer),
+        }
+    }
+}
+
 fn yaml_file(doc: Value) -> String {
     format!(
         "# GENERATED FILE -- DO NOT EDIT.\n# Written by `cargo run -p lk-agents-codegen -- --write` (in `rust/`) from {SOURCE}.\n{}",
-        serde_yaml_ng::to_string(&doc).expect("a registry value serializes as YAML")
+        serde_saphyr::to_string_with_options(
+            &WeaverYaml { value: &doc, inline_rows: false },
+            serde_saphyr::ser_options! { compact_list_indent: false },
+        )
+        .expect("a registry value serializes as YAML")
     )
 }
 
