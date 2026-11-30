@@ -1124,6 +1124,8 @@ class RealtimeSession(
             )
             self._report_connection_acquired(time.perf_counter() - t0)
             return ws
+        except aiohttp.ClientResponseError as e:
+            raise self._create_ws_response_error(e) from e
         except aiohttp.ClientError as e:
             raise APIConnectionError(
                 f"{self._realtime_model._provider_label} client connection error"
@@ -1132,6 +1134,13 @@ class RealtimeSession(
             raise APIConnectionError(
                 message=f"{self._realtime_model._provider_label} connection timed out",
             ) from e
+
+    def _create_ws_response_error(self, error: aiohttp.ClientResponseError) -> APIError:
+        """Map a refused handshake to a generic provider connection error.
+
+        Transports can override this hook to preserve gateway status and diagnostics.
+        """
+        return APIConnectionError(f"{self._realtime_model._provider_label} client connection error")
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         headers = {"User-Agent": "LiveKit Agents"}

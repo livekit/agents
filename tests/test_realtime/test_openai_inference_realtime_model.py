@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -10,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 from openai.types.realtime import (
     ConversationItemAdded,
     ConversationItemCreateEvent,
@@ -20,9 +22,10 @@ from openai.types.realtime import (
     ResponseCreatedEvent,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+from yarl import URL
 
-from livekit.agents import llm, utils
-from livekit.agents._exceptions import APIError
+from livekit.agents import APIConnectOptions, llm, utils
+from livekit.agents._exceptions import APIConnectionError, APIError, APIStatusError
 from livekit.agents.inference import RealtimeModel
 from livekit.agents.inference.realtime import openai as inference_realtime
 from livekit.agents.inference.realtime.openai import RealtimeSession
@@ -1110,3 +1113,116 @@ async def test_handoff_preserves_input_arriving_during_acknowledgement(
     finally:
         release_ack.set()
         await session.aclose()
+
+
+async def test_failed_handshake_explains_exhausted_credits_and_does_not_retry(
+    quota_http_session: SimpleNamespace,
+) -> None:
+    attempts = 0
+    orig_ws_connect = quota_http_session.ws_connect
+
+    async def counting_ws_connect(url: str, **kwargs: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        await orig_ws_connect(url, **kwargs)
+
+    http_session = SimpleNamespace(ws_connect=counting_ws_connect, closed=False)
+    model = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret-with-at-least-32-bytes-for-jwt",
+        http_session=http_session,  # type: ignore[arg-type]
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0),
+    )
+    session = model.session()
+    errors: asyncio.Queue[llm.RealtimeModelError] = asyncio.Queue()
+    session.on("error", errors.put_nowait)
+    try:
+        event = await asyncio.wait_for(errors.get(), timeout=1.0)
+        assert isinstance(event.error, APIStatusError)
+        assert "Credit quota exhausted." in event.error.message
+        assert event.error.status_code == 429
+        assert event.error.retryable is False
+        assert event.recoverable is False
+        assert event.error.request_id == "quota-test-request"
+        assert event.error.body == {"category": "MaxGatewayCredits"}
+        assert attempts == 1
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
+        await model.aclose()
+
+
+async def test_transient_handshake_status_error_retries_until_success() -> None:
+    attempts = 0
+    socket = _GatewaySocket()
+
+    async def ws_connect(*, url: str, headers: dict[str, str]) -> _GatewaySocket:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            req_url = URL(url)
+            raise aiohttp.WSServerHandshakeError(
+                request_info=aiohttp.RequestInfo(
+                    req_url, "GET", CIMultiDictProxy(CIMultiDict()), req_url
+                ),
+                history=(),
+                status=429,
+                message="Too Many Requests",
+                headers=CIMultiDict({"X-LiveKit-Request-Id": "req-retry"}),
+            )
+        return socket
+
+    model = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret-with-at-least-32-bytes-for-jwt",
+        http_session=SimpleNamespace(ws_connect=ws_connect, closed=False),  # type: ignore[arg-type]
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await _until(lambda: len(socket.sent) > 0)
+        assert attempts == 2
+        assert len(errors) == 1
+        assert isinstance(errors[0].error, APIStatusError)
+        assert errors[0].error.status_code == 429
+        assert errors[0].error.request_id == "req-retry"
+        assert errors[0].recoverable is True
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_direct_engine_preserves_api_connection_error_on_handshake_refusal() -> None:
+    from livekit.agents.llm._realtime import openai as core_openai
+
+    async def ws_connect(*, url: str, headers: dict[str, str]) -> None:
+        req_url = URL(url)
+        raise aiohttp.WSServerHandshakeError(
+            request_info=aiohttp.RequestInfo(
+                req_url, "GET", CIMultiDictProxy(CIMultiDict()), req_url
+            ),
+            history=(),
+            status=401,
+            message="Unauthorized",
+        )
+
+    model = core_openai.RealtimeModel(
+        api_key="fake",
+        http_session=SimpleNamespace(ws_connect=ws_connect, closed=False),  # type: ignore[arg-type]
+        conn_options=APIConnectOptions(max_retry=0),
+    )
+    session = model.session()
+    errors: asyncio.Queue[llm.RealtimeModelError] = asyncio.Queue()
+    session.on("error", errors.put_nowait)
+    try:
+        event = await asyncio.wait_for(errors.get(), timeout=1.0)
+        assert isinstance(event.error, APIConnectionError)
+        assert event.recoverable is False
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
+        await model.aclose()

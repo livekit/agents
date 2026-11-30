@@ -29,11 +29,13 @@ from openai.types.realtime.realtime_session_create_response import Tracing
 from openai.types.realtime.realtime_truncation import RealtimeTruncation
 
 from livekit.agents import llm
+from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
     _resolve_provider,
     create_access_token,
+    create_api_error_from_response,
     get_default_inference_url,
     get_inference_headers,
     resolve_credentials,
@@ -302,6 +304,10 @@ class RealtimeSession(_RealtimeSession):
         if not self._closing:
             self._schedule_handoff()
         return False
+
+    def _create_ws_response_error(self, error: aiohttp.ClientResponseError) -> APIStatusError:
+        """Preserve gateway status, quota details, request ID, and retry policy on refusal."""
+        return create_api_error_from_response(error)
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         opts = self._inference_model._inference_opts
