@@ -424,8 +424,8 @@ class GetSecurityCodeTask(AgentTask[GetSecurityCodeResult]):
 
 
 def _two_digit_year(year: int) -> int:
-    # The tool asks for "35", but callers say "2035" and models often pass it through
-    # as spoken (the prompt itself lists "04/2025"), so take the full form too.
+    # Callers say "2035" as often as "35" (the prompt itself lists "04/2025"), so the
+    # tool takes either form and stores the short one.
     return year - 2000 if 2000 <= year <= 2099 else year
 
 
@@ -494,7 +494,7 @@ class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
 
             Args:
                 expiration_month (int): The numerical expiration month of the card, example: '04' for April
-                expiration_year (int): The numerical expiration year of the card shortened to the last two digits, for example, '35' for 2035
+                expiration_year (int): The numerical expiration year of the card, two or four digits, for example, '35' or '2035'
             """
             return await self._update_expiration_date_impl(
                 context, expiration_month, expiration_year
