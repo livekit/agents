@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import wave
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -84,6 +84,99 @@ def _make_tts(session: _FakeSession, **kwargs: Any) -> typecast_tts.TTS:
 async def _synthesize(tts: typecast_tts.TTS, text: str = "Hello world") -> list[Any]:
     async with tts.synthesize(text) as stream:
         return [frame async for frame in stream]
+
+
+async def test_synthesize_accepts_exactly_2000_characters() -> None:
+    text = "x" * 2000
+    session = _FakeSession([_record(_wav_bytes(), words=[])])
+
+    frames = await _synthesize(_make_tts(session), text)
+
+    assert len(session.calls) == 1
+    assert session.calls[0]["json"]["text"] == text
+    assert sum(frame.frame.duration for frame in frames) > 0
+
+
+async def test_synthesize_splits_overlong_text_at_separator_and_offsets_alignment() -> None:
+    first_word, second_word = "a" * 1990, "b" * 11
+    text = f"{first_word} {second_word}"
+
+    def respond(chunk: str, _attempt: int) -> _FakeResponse:
+        spans = [{"text": word, "start": 0.01, "end": 0.03} for word in chunk.split()]
+        return _FakeResponse([_record(_wav_bytes(), words=spans)])
+
+    session = _RequestAwareFakeSession(respond)
+    frames = await _synthesize(_make_tts(session), text)
+
+    chunks = [call["json"]["text"] for call in session.calls]
+    assert len(chunks) == 2
+    assert all(len(chunk) <= 2000 for chunk in chunks)
+    assert "".join(chunks) == text
+    assert sum(frame.frame.duration for frame in frames) >= 0.019
+    timed = [
+        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    assert "".join(timed) == text
+    second = next(item for item in timed if str(item).strip() == second_word)
+    assert second.start_time == pytest.approx(0.02, abs=0.005)
+
+
+async def test_synthesize_splits_unbroken_text_over_2000_characters() -> None:
+    text = "z" * 2001
+    session = _FakeSession([_record(_wav_bytes(), words=[])])
+
+    frames = await _synthesize(_make_tts(session), text)
+
+    chunks = [call["json"]["text"] for call in session.calls]
+    assert len(chunks) == 2
+    assert all(len(chunk) <= 2000 for chunk in chunks)
+    assert "".join(chunks) == text
+    assert sum(frame.frame.duration for frame in frames) >= 0.019
+
+
+async def test_synthesize_partial_chunk_failure_does_not_retry_completed_audio() -> None:
+    text = "z" * 2001
+    session = _RetryingFakeSession(
+        [
+            ([_record(_wav_bytes(), words=[])], None),
+            ([_record(_wav_bytes(), words=[])], OSError("truncated second chunk")),
+        ]
+    )
+    provider = _make_tts(session)
+    frames: list[Any] = []
+
+    with pytest.raises(APIConnectionError):
+        async with provider.synthesize(
+            text, conn_options=APIConnectOptions(max_retry=2, retry_interval=0)
+        ) as stream:
+            async for frame in stream:
+                frames.append(frame)
+
+    chunks = [call["json"]["text"] for call in session.calls]
+    assert len(chunks) == 2
+    assert "".join(chunks) == text
+    assert sum(frame.frame.duration for frame in frames) > 0
+
+
+async def test_native_stream_splits_unbroken_text_over_2000_characters() -> None:
+    text = "n" * 2001
+    session = _FakeSession([_record(_wav_bytes(), words=[])])
+    provider = _make_tts(session)
+
+    async with provider.stream() as stream:
+        stream.push_text(text)
+        stream.end_input()
+        frames = [frame async for frame in stream]
+
+    chunks = [call["json"]["text"] for call in session.calls]
+    assert len(chunks) == 2
+    assert all(len(chunk) <= 2000 for chunk in chunks)
+    assert "".join(chunks) == text
+    assert sum(frame.frame.duration for frame in frames) >= 0.019
+    timed = [
+        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    assert "".join(timed) == text
 
 
 async def test_synthesize_posts_to_timestamp_endpoint_and_emits_audio_and_word_alignment() -> None:
@@ -178,6 +271,16 @@ class _RetryingFakeSession:
         self.calls.append({"url": url, **kwargs})
         chunks, error = self.responses.pop(0)
         return _FakeResponse(chunks, error)
+
+
+class _RequestAwareFakeSession:
+    def __init__(self, respond: Callable[[str, int], _FakeResponse]) -> None:
+        self.respond = respond
+        self.calls: list[dict[str, Any]] = []
+
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append({"url": url, **kwargs})
+        return self.respond(kwargs["json"]["text"], len(self.calls))
 
 
 async def test_stream_adapter_emits_sentence_text_with_audio_offsets() -> None:
