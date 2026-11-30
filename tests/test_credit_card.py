@@ -25,6 +25,29 @@ async def test_expiration_four_digit_year_is_shortened() -> None:
 
 
 @pytest.mark.asyncio
+async def test_expiration_last_four_digit_year_is_shortened() -> None:
+    # 2099 is the top of the range that gets shortened; it must land on 99, not be rejected.
+    task = GetExpirationDateTask(require_confirmation=False)
+
+    reply = await task._update_expiration_date_impl(None, 12, 2099)  # type: ignore[arg-type]
+
+    assert reply is None
+    assert task._expiration_date == "12/99"
+
+
+@pytest.mark.asyncio
+async def test_expiration_first_four_digit_year_is_expired_not_invalid() -> None:
+    # 2000 is the bottom of that range: it maps to 00, a past year, so the caller should
+    # hear that the card is expired rather than that the year is invalid.
+    task = GetExpirationDateTask(require_confirmation=False)
+
+    reply = await task._update_expiration_date_impl(None, 1, 2000)  # type: ignore[arg-type]
+
+    assert reply is not None and "card is expired" in reply
+    assert not task.done()
+
+
+@pytest.mark.asyncio
 async def test_expiration_two_digit_year_unchanged() -> None:
     task = GetExpirationDateTask(require_confirmation=False)
 
