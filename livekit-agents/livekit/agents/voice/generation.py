@@ -23,6 +23,7 @@ from ..llm import (
     utils as llm_utils,
 )
 from ..llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
+from ..llm.delegation import _DelegatedResponse
 from ..log import logger
 from ..telemetry import gen_ai as gen_ai_telemetry, input_delta, otel_metrics, trace_types, tracer
 from ..types import (
@@ -1376,6 +1377,113 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
     # loop in case there are items with the same id (shouldn't happen!)
     while (msg := chat_ctx.get_by_id(item_id)) is not None:
         chat_ctx.items.remove(msg)
+
+
+# follows a reply that left results unheard, so the next reply tells the user what they missed
+_UNHEARD_RESULTS_NOTE = (
+    "The user cut off your reply about these results: {results}. {heard}\n"
+    "In your next reply, also tell them what they missed from these results, unless what they "
+    "heard already covers it. The calls behind them are done, so don't make them again."
+)
+# user turns results are kept for at most, so the user can move on from them
+_UNHEARD_RESULTS_TURNS = 3
+
+
+class _UnheardResults:
+    """Results the user must hear, kept until a reply after them plays out.
+
+    A tool output that asks for a reply is one, and so is a delegation's final response. A reply
+    the user cut off leaves them unheard, and so does a ``duplex`` model's reply after the user
+    spoke, since a model that takes its own turns answers the user first.
+    """
+
+    def __init__(self) -> None:
+        self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
+        # what the user heard of the reply that left the results, None until a reply does
+        self._heard: str | None = None
+        self._user_spoke_at: float | None = None
+        self._turns = 0
+        self._in_user_turn = False
+
+    def __bool__(self) -> bool:
+        return bool(self._results)
+
+    def add(self, items: Iterable[llm.ChatItem | _DelegatedResponse]) -> None:
+        for item in items:
+            # an output is recorded again when its call is
+            if isinstance(item, _DelegatedResponse) or (
+                item.type == "function_call_output"
+                and item.reply_required
+                and not any(
+                    isinstance(r, llm.FunctionCallOutput) and r.id == item.id for r in self._results
+                )
+            ):
+                self._results.append(item)
+                self._turns = 0
+
+    def on_user_message(self, msg: llm.ChatMessage) -> None:
+        # what the user said before the results arrived is not about them
+        if (
+            not self._results
+            or not msg.text_content
+            or msg.created_at < _arrived_at(self._results[0])
+        ):
+            return
+        if self._user_spoke_at is None:
+            self._user_spoke_at = msg.created_at
+        # user messages with no reply between them are one turn
+        if not self._in_user_turn:
+            self._in_user_turn = True
+            self._turns += 1
+            if self._turns > _UNHEARD_RESULTS_TURNS:
+                self._results, self._heard, self._user_spoke_at = [], None, None
+
+    def on_reply_ended(
+        self, *, generated_at: float, text: str, interrupted: bool, duplex: bool
+    ) -> str | None:
+        """Take a reply that ended, and return a new note when it left the results unheard.
+
+        A reply is about the results that arrived before it was generated.
+        """
+        self._in_user_turn = False
+        about = {id(r) for r in self._results if _arrived_at(r) < generated_at}
+        if not about:
+            return None
+        noted = self.note()
+        if interrupted:
+            # a reply cut off before a word adds nothing to what the user heard
+            if text or self._heard is None:
+                self._heard = text
+        elif not text:
+            return None
+        elif (
+            duplex
+            and self._heard is None
+            and self._user_spoke_at is not None
+            and self._user_spoke_at < generated_at
+        ):
+            # a duplex model answered the user first, so the results are still to tell
+            self._heard = text
+        else:
+            self._results = [r for r in self._results if id(r) not in about]
+            self._heard = self._user_spoke_at = None
+        return note if (note := self.note()) != noted else None
+
+    def note(self) -> str | None:
+        """The note for the next reply, while a reply left the results unheard."""
+        if self._heard is None:
+            return None
+        return _UNHEARD_RESULTS_NOTE.format(
+            results=" ".join(
+                f'"{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
+                for r in self._results
+            ),
+            heard=f'They heard only: "{self._heard}"' if self._heard else "They heard none of it.",
+        )
+
+
+def _arrived_at(result: llm.FunctionCallOutput | _DelegatedResponse) -> float:
+    return result.ended_at if isinstance(result, _DelegatedResponse) else result.created_at
 
 
 EXPRESSIVE_INSTRUCTIONS_MESSAGE_ID = "lk.expressive.instructions"  #  value must not change

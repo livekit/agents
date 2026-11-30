@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 import pytest
 
@@ -12,12 +13,14 @@ from livekit.agents import Agent, AgentSession, AgentTask, RunContext, function_
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm.async_toolset import AsyncToolset
 from livekit.agents.llm.chat_context import ChatContext, FunctionCall, FunctionCallOutput
+from livekit.agents.llm.delegation import _DelegatedResponse
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import FunctionToolsExecutedEvent, SpeechCreatedEvent
 from livekit.agents.voice.generation import (
     _RUNNING_PLACEHOLDER_KEY,
     _inject_running_tool_calls,
     _strip_running_tool_calls,
+    _UnheardResults,
 )
 from livekit.agents.voice.speech_handle import INTERRUPTION_TIMEOUT, SpeechHandle
 
@@ -722,3 +725,123 @@ async def test_session_scoped_reply_is_dropped_on_close() -> None:
     assert not toolset._executor._reply_task.done()
 
     await asyncio.wait_for(sess.aclose(), timeout=5.0)
+
+
+# --- results the user did not hear -------------------------------------------------------
+
+
+def _said(role: str, text: str, at: float) -> llm.ChatMessage:
+    return llm.ChatMessage(role=role, content=[text], created_at=at)  # type: ignore[arg-type]
+
+
+def _failed(at: float = 1.0, **kwargs: Any) -> FunctionCallOutput:
+    return FunctionCallOutput(
+        call_id="c1", output="FAILED", is_error=False, created_at=at, **kwargs
+    )
+
+
+def test_results_stay_unheard_after_a_cut_off_reply_until_one_plays_out() -> None:
+    results = _UnheardResults()
+    results.add([_failed()])
+    note = results.on_reply_ended(
+        generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
+    )
+    assert note == results.note()
+    assert note is not None and '"FAILED"' in note and 'heard only: "Unfortunately,"' in note
+
+    # a reply cut off before a word adds nothing to what the user heard, so no new note
+    assert results.on_reply_ended(generated_at=3, text="", interrupted=True, duplex=False) is None
+    assert results.note() == note
+
+    told = results.on_reply_ended(
+        generated_at=4, text="It failed.", interrupted=False, duplex=False
+    )
+    assert told is None and results.note() is None and not results
+
+
+def test_a_reply_generated_before_the_results_is_not_about_them() -> None:
+    results = _UnheardResults()
+    results.add([_failed(at=2)])
+    results.on_reply_ended(generated_at=1, text="Checking.", interrupted=True, duplex=True)
+    assert results.note() is None and results
+
+
+def test_a_duplex_reply_after_the_user_spoke_leaves_results_unheard() -> None:
+    """A duplex model answers the user first, so its next reply is about them, until a note."""
+    for duplex in (False, True):
+        results = _UnheardResults()
+        results.add([_failed()])
+        results.on_user_message(_said("user", "Reschedule.", at=2))
+        results.on_reply_ended(generated_at=3, text="What day?", interrupted=False, duplex=duplex)
+        assert (results.note() is not None) is duplex
+
+    results.on_reply_ended(generated_at=4, text="It failed.", interrupted=False, duplex=True)
+    assert results.note() is None and not results
+
+
+def test_results_are_kept_for_three_user_turns_at_most() -> None:
+    results = _UnheardResults()
+    results.add([_failed()])
+    turns = [["Reschedule."], ["Tuesday.", "In the morning."], ["At ten."], ["Bye."]]
+    for turn, said in enumerate(turns):
+        results.on_reply_ended(
+            generated_at=turn * 10 + 2, text="The", interrupted=True, duplex=False
+        )
+        for i, text in enumerate(said):
+            results.on_user_message(_said("user", text, at=turn * 10 + 3 + i))
+        assert bool(results) is (turn < 3)
+
+
+def test_results_are_outputs_that_ask_for_a_reply_and_delegated_responses() -> None:
+    output = _failed()
+    delegated = _DelegatedResponse(
+        delegation_id="d1", provider="openai", model="m", started_at=1, ended_at=1, text="Done."
+    )
+    results = _UnheardResults()
+    results.add([_failed(reply_required=False), output, output, delegated])
+    results.on_reply_ended(generated_at=2, text="", interrupted=True, duplex=False)
+    assert 'these results: "FAILED" "Done.". They heard none of it.' in (results.note() or "")
+
+
+async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not() -> None:
+    requests: list[ChatContext] = []
+
+    class _RecordingLLM(FakeLLM):
+        def chat(self, *, chat_ctx: ChatContext, **kwargs):  # type: ignore[no-untyped-def]
+            requests.append(chat_ctx.copy())
+            return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+    session = AgentSession(vad=None, turn_handling={"turn_detection": None})
+    await session.start(Agent(instructions="test", llm=_RecordingLLM()))
+    try:
+        assert session._activity is not None
+        session._activity._unheard_results.add([_failed()])
+        session._activity._unheard_results.on_reply_ended(
+            generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
+        )
+        await session.run(user_input="Reschedule.")
+    finally:
+        await session.aclose()
+
+    (request,) = requests
+    note = request.items[-1].text_content or ""  # type: ignore[union-attr]
+    assert note.startswith("The user cut off your reply") and 'heard only: "Unfortunately,"' in note
+    assert all(
+        "cut off your reply" not in (i.text_content or "")
+        for i in session.history.items
+        if i.type == "message"
+    )
+
+
+@pytest.mark.parametrize("mutable", [True, False])
+async def test_a_realtime_model_gets_each_note_added_to_its_context(mutable: bool) -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(mutable_chat_context=mutable))
+    session = model.session()
+    chat_ctx = ChatContext(items=[llm.ChatMessage(role="user", content=["Cancel it."])])
+    await session._send_unheard_results_note(chat_ctx, "first")
+    await session._send_unheard_results_note(chat_ctx, "second")
+
+    notes = [
+        i.text_content for i in session.chat_ctx.items if i.type == "message" and i.role == "system"
+    ]
+    assert notes == (["first", "second"] if mutable else [])

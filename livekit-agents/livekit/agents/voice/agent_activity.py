@@ -93,6 +93,7 @@ from .generation import (
     _TextOutput,
     _time_to_first_sentence,
     _TTSGenerationData,
+    _UnheardResults,
     forward_generation,
     mark_instructions_cache_boundary,
     perform_audio_forwarding,
@@ -373,6 +374,9 @@ class AgentActivity(RecognitionHooks):
         # first response and ended by its final one; one the application runs has none
         self._delegation_spans: dict[str | None, trace.Span] = {}
         self._realtime_user_input_answered_at: float = 0.0
+        # user turns the realtime model reported, to tell which of its messages a turn spoke over
+        self._rt_user_turn_count = 0
+        self._unheard_results = _UnheardResults()
         self._audio_recognition: AudioRecognition | None = None
         self._lock = asyncio.Lock()
         # Serialize remote-context snapshots with their pushes, including provider acknowledgements.
@@ -2418,6 +2422,7 @@ class AgentActivity(RecognitionHooks):
         self._interruption_detected = False
 
     def _on_input_speech_started(self, _: llm.InputSpeechStartedEvent) -> None:
+        self._rt_user_turn_count += 1
         # a new turn: the pending judgment is stale, and the new turn's judgment covers it
         self._cancel_delegation_check()
         if self.vad is None or self.using_default_vad:
@@ -2494,6 +2499,8 @@ class AgentActivity(RecognitionHooks):
         self._cancel_delegation_check()
 
     def _on_delegated_response(self, ev: _DelegatedResponse) -> None:
+        if ev.final and ev.text:
+            self._unheard_results.add([ev])
         d_id = ev.delegation_id
         if (delegation := self._delegation_spans.get(d_id)) is None:
             delegation = self._delegation_spans[d_id] = tracer.start_span(
@@ -3915,6 +3922,8 @@ class AgentActivity(RecognitionHooks):
     ) -> None:
         from .agent import ModelSettings
 
+        # the reply is about the results its request holds
+        generated_at = time.time()
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
         if instructions is not None:
@@ -3962,6 +3971,8 @@ class AgentActivity(RecognitionHooks):
                 modality=turn_modality,
                 add_if_missing=False,
             )
+        if (note := self._unheard_results.note()) is not None:
+            chat_ctx.add_message(role="system", content=[note])
 
         # the instructions are the prefix every call shares; a breakpoint there lets the
         # provider cache them even when a per-turn or expressive system message follows
@@ -4135,6 +4146,9 @@ class AgentActivity(RecognitionHooks):
         if speech_handle.interrupted:
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
+            self._unheard_results.on_reply_ended(
+                generated_at=generated_at, text="", interrupted=True, duplex=False
+            )
             await utils.aio.cancel_and_wait(*tasks, wait_for_scheduled)
             return
 
@@ -4160,6 +4174,9 @@ class AgentActivity(RecognitionHooks):
         if speech_handle.interrupted:
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
+            self._unheard_results.on_reply_ended(
+                generated_at=generated_at, text="", interrupted=True, duplex=False
+            )
             await utils.aio.cancel_and_wait(*tasks, *authorization_tasks)
             return
 
@@ -4365,6 +4382,16 @@ class AgentActivity(RecognitionHooks):
                 "`use_tts_aligned_transcript` is enabled but no agent transcript was returned from tts"
             )
 
+        # a reply cut short by a failed TTS reads as interrupted to the LLM
+        reply_interrupted = speech_handle.interrupted or any(
+            out.tts_failed for out in segment_outputs
+        )
+        self._unheard_results.on_reply_ended(
+            generated_at=generated_at,
+            text=forwarded_text,
+            interrupted=reply_interrupted,
+            duplex=False,
+        )
         if forwarded_text:
             # forwarded_text carries the raw LLM output including any expressive markup
             # (the transcript forwarder strips it only for the room transcript), so the
@@ -4376,9 +4403,7 @@ class AgentActivity(RecognitionHooks):
                 role="assistant",
                 content=forwarded_text,
                 id=llm_gen_data.id,
-                # a reply cut short by a failed TTS reads as interrupted to the LLM
-                interrupted=speech_handle.interrupted
-                or any(out.tts_failed for out in segment_outputs),
+                interrupted=reply_interrupted,
                 created_at=reply_started_at,
                 metrics=assistant_metrics,
                 **extra_kwargs,
@@ -4792,12 +4817,44 @@ class AgentActivity(RecognitionHooks):
     ) -> None:
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
+        rt_user_turn_count = self._rt_user_turn_count
+        # the speech is about the results the model held when it generated the speech
+        generated_at = time.time()
 
         room_io = self._session._room_io
         if room_io and room_io.room.isconnected():
             _set_participant_attributes(current_span, room_io.room.local_participant)
 
         assert self._rt_session is not None, "rt_session is not available"
+
+        rt_session = self._rt_session
+
+        async def _on_reply_ended() -> None:
+            """Take the speech as one reply, and tell the model when it left results unheard."""
+            if not self._unheard_results:
+                return
+            said = [
+                item
+                for item in speech_handle.chat_items
+                if isinstance(item, llm.ChatMessage) and item.role == "assistant"
+            ]
+            note = self._unheard_results.on_reply_ended(
+                generated_at=generated_at,
+                text=" ".join(msg.text_content or "" for msg in said),
+                # a speech cut off before a word left no message
+                interrupted=(
+                    any(msg.interrupted for msg in said) if said else speech_handle.interrupted
+                ),
+                duplex=self._rt_overlapping_speech_enabled,
+            )
+            if note is None:
+                return
+            try:
+                async with self._rt_chat_ctx_lock:
+                    await rt_session._send_unheard_results_note(self._agent._chat_ctx, note)
+            except llm.RealtimeError as e:
+                logger.warning("failed to note unheard results", extra={"error": str(e)})
+
         assert isinstance(self.llm, llm.RealtimeModel), "llm is not a realtime model"
 
         audio_output = self._session.output.audio if self._session.output.audio_enabled else None
@@ -4880,6 +4937,7 @@ class AgentActivity(RecognitionHooks):
                 await tee.aclose()
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
+            await _on_reply_ended()
             return  # TODO(theomonnom): remove the message from the serverside history
 
         started_speaking_at: float | None = None
@@ -5075,7 +5133,6 @@ class AgentActivity(RecognitionHooks):
         # a model that wants tool outputs eagerly and replies on its own gets each as its tool
         # returns while the speech that carried the calls still plays; a handoff, or a result
         # after playout, takes the batch path
-        rt_session = self._rt_session
         eager_outputs = (
             rt_session.capabilities.eager_tool_outputs
             and rt_session.capabilities.auto_tool_reply_generation
@@ -5198,6 +5255,12 @@ class AgentActivity(RecognitionHooks):
                 "`use_tts_aligned_transcript` is enabled but no agent transcript was returned from tts"  # noqa: E501
             )
 
+        # a model that speaks over the user keeps talking when they start a turn, and either ends
+        # while they still speak or turns to answer them, so a turn started over it cut it off
+        cut_off = self._rt_overlapping_speech_enabled and (
+            self._rt_user_turn_count > rt_user_turn_count or self._session.user_state == "speaking"
+        )
+
         # create assistant message per generated message
         trace_text_parts: list[str] = []
         any_skipped = False
@@ -5206,7 +5269,7 @@ class AgentActivity(RecognitionHooks):
                 any_skipped = True
                 continue
 
-            msg_interrupted = entry.out.played == "partial"
+            msg_interrupted = entry.out.played == "partial" or cut_off
             forwarded_text = entry.out.forwarded_text
 
             if msg_interrupted and self.llm.capabilities.message_truncation:
@@ -5233,6 +5296,8 @@ class AgentActivity(RecognitionHooks):
 
         if trace_text_parts:
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, "\n".join(trace_text_parts))
+
+        await _on_reply_ended()
 
         # sync local chat ctx to the realtime server to remove any items the
         # model added but the user never heard (interrupted before we pulled

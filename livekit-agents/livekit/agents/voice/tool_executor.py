@@ -575,6 +575,8 @@ class _ToolExecutor:
             chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
         )
         ctx.session.history.insert(items)
+        if (activity := self._owning_activity or ctx.session._activity) is not None:
+            activity._unheard_results.add(items)
 
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
             return

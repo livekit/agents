@@ -279,6 +279,17 @@ class RealtimeSession(ABC, rtc.EventEmitter[EventTypes | TEvent], Generic[TEvent
     @abstractmethod
     async def update_tools(self, tools: list[Tool]) -> None: ...
 
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        """Tell the model about results the user did not hear in full, to say in its next reply.
+
+        By default the note is a system message added to ``chat_ctx``, the agent's copy of the
+        model's context, on a model whose context can change.
+        """
+        if not self.capabilities.mutable_chat_context:
+            return
+        chat_ctx.add_message(role="system", content=[note])
+        await self.update_chat_ctx(chat_ctx)
+
     @abstractmethod
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None: ...
 

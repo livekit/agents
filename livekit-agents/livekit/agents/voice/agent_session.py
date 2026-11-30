@@ -2513,6 +2513,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _conversation_item_added(self, message: llm.ChatMessage) -> None:
         self._chat_ctx.insert(message)
+        if message.role == "user" and self._activity is not None:
+            self._activity._unheard_results.on_user_message(message)
         if text := message.raw_text_content:
             logger.debug(
                 "conversation_item_added",
@@ -2524,6 +2526,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         for item in items:
             # a call recorded when its execution started must not be inserted a second time
             self._chat_ctx._upsert_item(item)
+        if self._activity is not None:
+            self._activity._unheard_results.add(items)
 
     def _create_away_timer_hold(self, owner: AgentActivity | None) -> None:
         """Keep the user from going away while work that will speak when it lands runs.

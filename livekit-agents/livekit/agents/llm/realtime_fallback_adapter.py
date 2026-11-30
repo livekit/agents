@@ -430,6 +430,9 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
         self._tools = tools
         await self._active.update_tools(tools)
 
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        await self._active._send_unheard_results_note(chat_ctx, note)
+
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None:
         self._tool_choice = tool_choice
         self._active.update_options(tool_choice=tool_choice)
