@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime};
 
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use livekit_token::{
     AccessToken, AccessTokenError, AgentDatabaseGrants, AgentThreadGrants, Claims, InferenceGrants,
     ObservabilityGrants, TokenVerifier, VideoGrants,
@@ -263,6 +264,10 @@ pub const PARTICIPANT_TOKEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Signs `claims` with the key pair. `claims` is JSON in the form of `CreateJobTokenRequest`:
 /// the payload of an access token, with the identity in `identity`.
+///
+/// The token keeps every field of `claims`, also one that the Rust SDK does not know, such as
+/// `video.canSubscribeMetrics` from the Python SDK. Only `sub` (from `identity`), `iss`, `nbf`
+/// and `exp` are set here.
 pub fn sign_claims(
     claims: &str,
     api_key: &str,
@@ -277,27 +282,23 @@ pub fn sign_claims(
     if let Some(identity) = fields.remove("identity") {
         fields.insert("sub".into(), identity);
     }
-    let claims: Claims = serde_json::from_value(Value::Object(fields)).map_err(invalid)?;
-    let mut token = AccessToken::with_api_key(api_key, api_secret)
+    // The SDK signs the typed claims first. That checks them, sets `iss`, `nbf` and `exp`, and
+    // installs the HMAC signer that `jsonwebtoken::encode` needs. The typed claims drop the fields
+    // that the SDK does not know, so the token signs `fields` with the SDK's three.
+    let typed: Claims = serde_json::from_value(Value::Object(fields.clone())).map_err(invalid)?;
+    let checked = AccessToken::with_api_key(api_key, api_secret)
         .with_ttl(ttl)
-        .with_identity(&claims.sub)
-        .with_name(&claims.name)
-        .with_kind(&claims.kind)
-        .with_metadata(&claims.metadata)
-        .with_attributes(claims.attributes)
-        .with_sha256(&claims.sha256)
-        .with_grants(claims.video)
-        .with_sip_grants(claims.sip)
-        .with_agent_grants(claims.agent)
-        .with_agent_endpoint_grants(claims.agent_endpoint)
-        .with_agent_thread_grants(claims.agent_thread)
-        .with_agent_database_grants(claims.agent_database)
-        .with_inference_grants(claims.inference)
-        .with_observability_grants(claims.observability);
-    if let Some(config) = claims.room_config {
-        token = token.with_room_config(config);
-    }
-    token.to_jwt().map_err(refused)
+        .with_identity(&typed.sub)
+        .with_grants(typed.video)
+        .to_jwt()
+        .map_err(refused)?;
+    let signer = Claims::from_unverified(&checked).map_err(refused)?;
+    fields.insert("iss".into(), signer.iss.into());
+    fields.insert("nbf".into(), signer.nbf.into());
+    fields.insert("exp".into(), signer.exp.into());
+    let key = EncodingKey::from_secret(api_secret.as_bytes());
+    jsonwebtoken::encode(&Header::new(Algorithm::HS256), &fields, &key)
+        .map_err(|error| refused(error.into()))
 }
 
 /// A token for a participant other than the agent, such as an avatar.
@@ -411,6 +412,28 @@ mod tests {
         assert!(rt.block_on(participant_token(claims, "", "", None, ttl)).is_err());
         let no_identity = r#"{"video":{"roomJoin":true,"room":"call"}}"#;
         assert!(sign_claims(no_identity, "key", "secret", ttl).is_err());
+    }
+
+    // Catches a key mode token that drops a claim the Rust SDK does not know, such as the Python
+    // SDK's `video.canManageAgentSession`, or that does not set the signer's fields.
+    #[test]
+    fn a_signed_participant_token_keeps_claims_the_rust_sdk_does_not_know() {
+        let claims = r#"{"identity":"avatar","futureClaim":{"x":1},"video":{"roomJoin":true,"room":"call","canManageAgentSession":true,"canSubscribeMetrics":true}}"#;
+        let ttl = Duration::from_secs(60);
+        let token = sign_claims(claims, "key", "secret", ttl).unwrap();
+        TokenVerifier::with_api_key("key", "secret").verify(&token).unwrap();
+        let payload = jsonwebtoken::dangerous::insecure_decode::<Value>(&token).unwrap().claims;
+        assert_eq!(payload["video"]["canManageAgentSession"], true, "{payload}");
+        assert_eq!(payload["video"]["canSubscribeMetrics"], true, "{payload}");
+        assert_eq!(payload["futureClaim"], serde_json::json!({"x": 1}), "{payload}");
+        assert_eq!(
+            (payload["sub"].as_str(), payload["iss"].as_str()),
+            (Some("avatar"), Some("key"))
+        );
+        assert!(payload.get("identity").is_none(), "{payload}");
+        let (nbf, exp) = (payload["nbf"].as_u64().unwrap(), payload["exp"].as_u64().unwrap());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert!(nbf.abs_diff(now) <= 5 && exp - nbf == 60, "nbf {nbf}, exp {exp}, now {now}");
     }
 
     mod worker {

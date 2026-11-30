@@ -209,3 +209,31 @@ async def test_avatar_tokens_carry_their_claims_to_the_job_or_the_plugin_key(
     assert claims["exp"] - claims["nbf"] == 60 * 60
     listener = jwt.decode(await keyed.participant_token(identity="l"), secret, algorithms=["HS256"])
     assert listener["exp"] - listener["nbf"] == 6 * 60 * 60
+
+
+# Catches a key mode token whose payload differs from the one the Python SDK signs for the same
+# claims, such as one that drops `canManageAgentSession`, which the Rust SDK does not know.
+async def test_a_signed_participant_token_has_the_python_sdks_payload() -> None:
+    from livekit import api
+
+    key, secret = "plugin-key", "plugin-secret-plugin-secret-plugin"
+    grants = api.VideoGrants(
+        room_join=True, room="call", can_manage_agent_session=True, can_subscribe_metrics=True
+    )
+    token = await _start(key=key, secret=secret).participant_token(
+        identity="l", name="L", kind="agent", attributes={"a": "b"}, grants=grants
+    )
+    expected = (
+        api.AccessToken(key, secret)
+        .with_identity("l")
+        .with_name("L")
+        .with_kind("agent")
+        .with_attributes({"a": "b"})
+        .with_grants(grants)
+        .to_jwt()
+    )
+    payload, python = (jwt.decode(t, secret, algorithms=["HS256"]) for t in (token, expected))
+    for signed in (payload, python):
+        del signed["exp"], signed["nbf"]
+    assert payload == python
+    assert payload["video"]["canManageAgentSession"] is True
