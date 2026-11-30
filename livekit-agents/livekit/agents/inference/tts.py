@@ -79,6 +79,7 @@ FishAudioModels = Literal[
     "fishaudio/s2.1-pro",
     "fishaudio/s2.1-pro-free",
     "fishaudio/s2-pro",
+    "fishaudio/s3-pro",
     "fishaudio/drama-3",
 ]
 AssemblyAIModels = Literal[
