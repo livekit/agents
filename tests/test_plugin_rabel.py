@@ -13,6 +13,7 @@ reads through `time.perf_counter()`. The scripts' words are made up.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from types import SimpleNamespace
@@ -1895,3 +1896,43 @@ async def test_when_every_retry_fails_livekit_hears_each_once_and_the_stream_end
     await s.aclose()
     assert len(inner.opened) == 1
     assert [e.recoverable for e in errors] == [True, True, False]  # two retried, one final
+
+
+class _SingleAttemptSTT(_RecordingSTT):
+    # a provider that makes one attempt whatever the session asks, as Sarvam's realtime stream and
+    # Gnani's do (`max_retry` forced to 0: a retry would open a new session and lose the audio sent)
+    def stream(
+        self, *, language: Any = NOT_GIVEN, conn_options: Any = DEFAULT_API_CONNECT_OPTIONS
+    ) -> ScriptedStream:
+        return super().stream(
+            language=language, conn_options=dataclasses.replace(conn_options, max_retry=0)
+        )
+
+
+async def _fail_once_through(s: stt.RecognizeStream) -> None:
+    s.push_frame(_frame())
+    with pytest.raises(APIConnectionError):
+        async for _ in s:
+            pass
+    await s.aclose()
+
+
+async def test_a_single_attempt_provider_fails_as_it_does_without_the_wrapper() -> None:
+    # the wrapper keeps the provider's own choice of attempts: the session's max_retry=2 gives one
+    # attempt and one final error, as the provider alone gives, and no retry of the wrapper's
+    opts = APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5)
+
+    alone = _SingleAttemptSTT(TURN, fails=10)
+    alone_errors: list[Any] = []
+    alone.on("error", alone_errors.append)
+    await _fail_once_through(alone.stream(conn_options=opts))
+
+    inner = _SingleAttemptSTT(TURN, fails=10)
+    w = _wrapped(inner)
+    errors: list[Any] = []
+    w.on("error", errors.append)
+    await _fail_once_through(w.stream(conn_options=opts))
+
+    assert [e.recoverable for e in alone_errors] == [False]
+    assert [e.recoverable for e in errors] == [False]
+    assert len(inner.opened) == 1 and inner.opened[0].max_retry == 0
