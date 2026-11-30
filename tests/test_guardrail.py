@@ -824,3 +824,62 @@ async def test_user_turn_without_a_transcript_follows_on_error(
     assert await _run_user_turn(session, "") == expected
     assert model.inputs == []
     await guardrail.aclose()
+
+
+async def test_sentence_gate_splits_streamed_abbreviations_like_the_whole_text() -> None:
+    reply = "Okay. U.S. refunds are not permitted. Sorry."
+    seen: list[list[str]] = []
+    for chunks in ([reply], ["Okay. U", ".S", ". refunds are not permitted. Sorry."]):
+        session = StubSession()
+        model = ScriptedModel(lambda _: 0.0)
+        guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+        @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+        def during_reply(ev: DecisionEvaluated) -> None:
+            return None
+
+        async for _ in guardrail._gate_agent_sentences(
+            _stream(*chunks), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            pass
+        seen.append(sorted(model.inputs))
+        await guardrail.aclose()
+    # "Okay. U" must not release "Okay." alone before "U.S." is known not to end it
+    assert seen[0] == seen[1]
+
+
+async def test_sentence_gate_releases_unspaced_sentences_while_streaming() -> None:
+    session = StubSession()
+    model = ScriptedModel(lambda _: 0.0)
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: DecisionEvaluated) -> None:
+        return None
+
+    more = asyncio.Event()
+
+    async def text() -> AsyncIterator[str | FlushSentinel]:
+        for chunk in ["你好！", "LiveKit是", "一个平台。", "今天"]:
+            yield chunk
+        await more.wait()  # the LLM is still generating
+        yield "很好。"
+
+    out: list[str] = []
+
+    async def consume() -> None:
+        async for c in guardrail._gate_agent_sentences(
+            text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            if isinstance(c, str):
+                out.append(c)
+
+    task = asyncio.create_task(consume())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # Chinese has no spaces between words: complete sentences don't wait for the stream
+    assert "".join(out) == "你好！LiveKit是一个平台。"
+    more.set()
+    await task
+    assert "".join(out) == "你好！LiveKit是一个平台。今天很好。"
+    await guardrail.aclose()
