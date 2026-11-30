@@ -1466,6 +1466,22 @@ class AudioRecognition:
                         },
                     )
 
+                    # the flush drops the VAD EOS that would arm the transcription timeout,
+                    # so arm it here: VAD saw speech in this turn and the STT ended it.
+                    # STT events can't be matched to VAD segments: a VAD segment cut by the
+                    # flush counts as speech up to the flush, and the STT end time only
+                    # times a repeated STT EOS, which restarts the countdown.
+                    flushed_speech_duration = 0.0
+                    countdown_delay = max(0.0, now - speech_end_time)
+                    if self._active_vad_speech_started_at is not None:
+                        flushed_speech_duration = now - self._active_vad_speech_started_at
+                        countdown_delay = 0.0
+                        self._active_vad_speech_started_at = None
+                    if self._stt_pipeline is not None:
+                        self._arm_transcription_timeout(
+                            flushed_speech_duration, delay=countdown_delay
+                        )
+
             self._speaking = False
             self._user_turn_committed = True
             self._stt_turn_ended = True
@@ -1549,6 +1565,8 @@ class AudioRecognition:
 
         elif ev.type == vad.VADEventType.END_OF_SPEECH:
             vad_speech_started = self._vad_speech_started
+            # an STT EOS flush already counted this segment if its EOS was queued before the flush
+            vad_segment_counted = self._active_vad_speech_started_at is None
             speech_end_time = time.time() - ev.silence_duration - ev.inference_duration
             with tracer.use_span(self._ensure_user_turn_span()):
                 self._hooks.on_end_of_speech(ev, speech_end_time=speech_end_time)
@@ -1561,7 +1579,7 @@ class AudioRecognition:
             # A committed turn clears _vad_speech_started before its late VAD EOS arrives.
             if self._stt_pipeline is not None and vad_speech_started:
                 self._arm_transcription_timeout(
-                    ev.speech_duration,
+                    0.0 if vad_segment_counted else ev.speech_duration,
                     delay=ev.silence_duration + ev.inference_duration,
                 )
 
