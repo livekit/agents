@@ -497,6 +497,41 @@ async def test_inference_tts_streams_words_for_plain_gradium_speech(
         await tts.aclose()
 
 
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # "1 234,56 €" groups the digits with U+202F and keeps the currency attached with
+        # U+00A0; the first chunk ends right after a no-break space
+        (
+            ["Votre solde est de 1\u202f", "234,56\u00a0€."],
+            ["Votre ", "solde ", "est ", "de ", "1\u202f234,56\u00a0€. "],
+        ),
+        # a CJK reply has no spaces between words, so it streams by clause
+        (["你好，", "世界。"], ["你好， ", "世界。 "]),
+    ],
+)
+async def test_inference_tts_streams_gradium_words_as_written(
+    chunks: list[str], expected: list[str]
+) -> None:
+    gateway = _Gateway()
+    tts = _make_tts("gradium/default", http_session=gateway)
+    try:
+        async with tts.stream() as stream:
+            for chunk in chunks:
+                stream.push_text(chunk)
+            stream.end_input()
+            _ = [event async for event in stream]
+        packets = [
+            event["transcript"]
+            for event in gateway.sockets[0].sent
+            if event["type"] == "input_transcript"
+        ]
+        assert packets == expected
+    finally:
+        await tts.aclose()
+
+
 async def test_session_create_advertises_handoff_protocol() -> None:
     gateway = _Gateway()
     tts = _make_tts(http_session=gateway)

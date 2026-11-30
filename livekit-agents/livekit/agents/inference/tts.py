@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypedDict, cast, overload
@@ -23,6 +24,7 @@ from .._exceptions import (
 from .._token_mode import token_mode_token
 from ..language import LanguageCode
 from ..log import logger
+from ..tokenize._basic_word import split_words
 from ..tts._provider_format import drop_bracket_cues
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -800,6 +802,21 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         await self._pool.aclose()
 
 
+# a no-break space between two non-space characters joins them into one word, as in the
+# amount "1\u202f234,56\u00a0€"
+_INNER_NO_BREAK_SPACES = re.compile(r"(?<=\S)[\u00a0\u2007\u202f]+(?=\S)")
+
+
+def _split_plain_words(text: str) -> list[tuple[str, int, int]]:
+    """Split text like the basic word tokenizer, keeping no-break spaces inside a word."""
+    # mask them with a same-length placeholder so offsets still index the original text
+    masked = _INNER_NO_BREAK_SPACES.sub(lambda m: "_" * len(m.group()), text)
+    return [
+        (text[start:end], start, end)
+        for _, start, end in split_words(masked, ignore_punctuation=False, split_cjk_clauses=True)
+    ]
+
+
 class SynthesizeStream(tts.SynthesizeStream):
     """Streamed API using websockets"""
 
@@ -829,7 +846,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         provider = self._opts.model.split("/")[0]
         text_stream: tokenize.WordStream | tokenize.SentenceStream
         if provider == "gradium" and not self._expressive:
-            text_stream = tokenize.basic.WordTokenizer(ignore_punctuation=False).stream()
+            text_stream = tokenize.BufferedWordStream(
+                tokenizer=_split_plain_words, min_token_len=1, min_ctx_len=1
+            )
         else:
             text_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
         input_sent_event = asyncio.Event()
