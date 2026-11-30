@@ -24,7 +24,7 @@ from livekit.agents.cli.cli import _run_worker
 from livekit.agents.inference_runner import _InferenceRunner
 from livekit.agents.ipc.job_executor import JobExecutor
 from livekit.agents.ipc.mock_room import create_mock_room
-from livekit.agents.ipc.proc_pool import ProcPool
+from livekit.agents.ipc.proc_pool import JobLaunchHandle, ProcPool
 from livekit.agents.job import JobAcceptArguments, RunningJobInfo
 from livekit.protocol import agent, models
 
@@ -546,9 +546,9 @@ async def test_final_job_status_reaches_worker_websocket(
         server._simulation = True  # skip the health HTTP server and load checks
         launch_job = ProcPool.launch_job
 
-        async def launch_fake_job(pool: ProcPool, info: RunningJobInfo) -> None:
+        def launch_fake_job(pool: ProcPool, info: RunningJobInfo) -> JobLaunchHandle:
             info.fake_job = True
-            await launch_job(pool, info)
+            return launch_job(pool, info)
 
         # create_mock_room() is a process-wide singleton: undo the entrypoint's changes to it
         mock_room = create_mock_room()
@@ -614,12 +614,11 @@ async def test_worker_terminates_job_waiting_for_a_process(
         fake_job=True,
     )
     failed = MagicMock(
-        running_job=waiting_job,
+        running_job=None,
         launch_job=AsyncMock(side_effect=RuntimeError("IPC send failed")),
         aclose=AsyncMock(),
     )
     if retry:
-        # A thread executor still reports the job ID until its failed launch is cleaned up.
         pool.processes.append(failed)
         pool._warmed_proc_queue.put_nowait(failed)
 
@@ -663,7 +662,7 @@ async def test_worker_terminates_job_waiting_for_a_process(
         ),
     ):
         connection = asyncio.create_task(server._run_ws(ws))
-        launch = asyncio.create_task(pool.launch_job(waiting_job))
+        launch = asyncio.create_task(server._launch_job(waiting_job))
         try:
             await asyncio.wait_for(spawn_started.wait(), timeout=1)
             if executor_state == "waiting":
@@ -679,6 +678,7 @@ async def test_worker_terminates_job_waiting_for_a_process(
             if not connection.cancelled():
                 connection.result()
 
+    assert not server._job_launch_handles
     ready_proc.launch_job.assert_not_awaited()
     if retry:
         failed.launch_job.assert_awaited_once_with(waiting_job)
@@ -689,11 +689,16 @@ async def test_worker_terminates_job_waiting_for_a_process(
         return
 
     next_job = replace(waiting_job, job=agent.Job(id="AJ_next"))
-    await pool.launch_job(next_job)
+
+    async def launch_next_job(info: RunningJobInfo) -> None:
+        ready_proc.running_job = info
+        server._handle_termination(agent.JobTermination(job_id=info.job.id))
+        await asyncio.gather(*server._job_lifecycle_tasks)
+
+    ready_proc.launch_job.side_effect = launch_next_job
+    await server._launch_job(next_job)
     ready_proc.launch_job.assert_awaited_once_with(next_job)
-    ready_proc.running_job = next_job
-    server._handle_termination(agent.JobTermination(job_id=next_job.job.id))
-    await asyncio.gather(*server._job_lifecycle_tasks)
+    assert not server._job_launch_handles
     ready_proc.aclose.assert_awaited_once()
 
 
@@ -705,9 +710,8 @@ async def test_job_termination_during_assignment(assigned: bool) -> None:
     server._job_lifecycle_tasks = set()
     server._reserved_slots = 0
     server._proc_pool = MagicMock(
-        cancel_waiting_job=MagicMock(return_value=False),
         get_by_job_id=MagicMock(return_value=None),
-        launch_job=AsyncMock(),
+        launch_job=MagicMock(return_value=MagicMock(wait_for_launch=AsyncMock())),
     )
     server._request_fnc = lambda request: request.accept()
     job = agent.Job(id="AJ_termination")
@@ -732,9 +736,10 @@ async def test_job_termination_during_assignment(assigned: bool) -> None:
         await asyncio.gather(*server._job_lifecycle_tasks)
 
     if assigned:
-        server._proc_pool.launch_job.assert_not_awaited()
+        server._proc_pool.launch_job.assert_not_called()
     else:
-        server._proc_pool.launch_job.assert_awaited_once()
+        server._proc_pool.launch_job.assert_called_once()
+        server._proc_pool.launch_job.return_value.wait_for_launch.assert_awaited_once()
     assert not server._pending_assignments
 
 
@@ -1061,7 +1066,9 @@ async def test_hot_reload_asks_for_a_fresh_token_without_video_agent() -> None:
     server = _token_mode_server()
     sent: list[agent.WorkerMessage] = []
     await _answer_job_tokens(server, sent)
-    server._proc_pool = MagicMock(launch_job=AsyncMock())
+    server._proc_pool = MagicMock(
+        launch_job=MagicMock(return_value=MagicMock(wait_for_launch=AsyncMock()))
+    )
 
     join_token = (
         api.AccessToken("devkey", "secret" * 6)
@@ -1102,13 +1109,57 @@ async def test_hot_reload_asks_for_a_fresh_token_without_video_agent() -> None:
     assert launched.token == "job-token-for-AJ_reload"
 
 
+@pytest.mark.parametrize(
+    "after_token_reply", [False, True], ids=["on-migrate", "after-token-reply"]
+)
+async def test_token_mode_reload_skips_terminated_job(after_token_reply: bool) -> None:
+    server = _token_mode_server()
+    server._pending_assignments = {}
+    server._proc_pool = MagicMock(
+        get_by_job_id=MagicMock(return_value=None),
+        launch_job=MagicMock(return_value=MagicMock(wait_for_launch=AsyncMock())),
+    )
+    token_requests: list[str] = []
+    terminated = RunningJobInfo(
+        accept_arguments=JobAcceptArguments(name="", identity="agent-identity", metadata=""),
+        job=agent.Job(id="AJ_terminated"),
+        url="ws://localhost",
+        token=api.AccessToken("devkey", "secret" * 6).with_identity("agent-identity").to_jwt(),
+        worker_id="AW_test",
+        fake_job=False,
+    )
+    next_job = replace(terminated, job=agent.Job(id="AJ_next"))
+    termination = agent.JobTermination(job_id=terminated.job.id)
+
+    async def queue_msg(msg: agent.WorkerMessage) -> None:
+        if msg.HasField("migrate_job") and not after_token_reply:
+            server._handle_termination(termination)
+        if msg.HasField("create_job_token"):
+            request = msg.create_job_token
+            token_requests.append(request.job_id)
+            server._job_token_requests[request.request_id].set_result(
+                agent.CreateJobTokenResponse(request_id=request.request_id, token="fresh-token")
+            )
+            if request.job_id == terminated.job.id and after_token_reply:
+                server._handle_termination(termination)
+
+    with patch.object(server, "_queue_msg", side_effect=queue_msg):
+        await server._reload_jobs([terminated, next_job])
+
+    expected_requests = [terminated.job.id] if after_token_reply else []
+    assert token_requests == [*expected_requests, next_job.job.id]
+    server._proc_pool.launch_job.assert_called_once()
+    assert server._proc_pool.launch_job.call_args.args[0].job.id == next_job.job.id
+    assert not server._pending_reload_jobs
+
+
 async def test_hot_reload_skips_a_job_the_server_has_no_token_for(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A self-hosted server does not keep the job across the restart of its worker."""
     server = _token_mode_server()
     await _answer_job_tokens(server, [], error="job is not running on this worker")
-    server._proc_pool = MagicMock(launch_job=AsyncMock())
+    server._proc_pool = MagicMock()
 
     running = RunningJobInfo(
         accept_arguments=JobAcceptArguments(name="", identity="agent-identity", metadata=""),
@@ -1131,7 +1182,7 @@ async def test_hot_reload_reports_a_job_token_request_that_timed_out(
     """A request the server did not answer is not a server without reload support."""
     server = _token_mode_server()
     server._queue_msg = AsyncMock()  # type: ignore[method-assign]  # the server never answers
-    server._proc_pool = MagicMock(launch_job=AsyncMock())
+    server._proc_pool = MagicMock()
 
     running = RunningJobInfo(
         accept_arguments=JobAcceptArguments(name="", identity="agent-identity", metadata=""),
@@ -1213,9 +1264,9 @@ async def test_ctx_api_gets_its_token_from_create_job_token() -> None:
             server._simulation = True  # skip the health HTTP server and load checks
             launch_job = ProcPool.launch_job
 
-            async def launch_fake_job(pool: ProcPool, info: RunningJobInfo) -> None:
+            def launch_fake_job(pool: ProcPool, info: RunningJobInfo) -> JobLaunchHandle:
                 info.fake_job = True
-                await launch_job(pool, info)
+                return launch_job(pool, info)
 
             with patch.object(ProcPool, "launch_job", launch_fake_job):
                 task = asyncio.create_task(server.run(devmode=True))
@@ -1244,7 +1295,9 @@ async def test_hot_reload_waits_until_registered() -> None:
     server._registered.clear()
     sent: list[agent.WorkerMessage] = []
     await _answer_job_tokens(server, sent)
-    server._proc_pool = MagicMock(launch_job=AsyncMock())
+    server._proc_pool = MagicMock(
+        launch_job=MagicMock(return_value=MagicMock(wait_for_launch=AsyncMock()))
+    )
     running = RunningJobInfo(
         accept_arguments=JobAcceptArguments(name="", identity="agent-identity", metadata=""),
         job=agent.Job(id="AJ_reload"),

@@ -29,6 +29,32 @@ EventTypes = Literal[
 MAX_CONCURRENT_INITIALIZATIONS = min(math.ceil(get_cpu_monitor().cpu_count()), 4)
 
 
+class JobLaunchHandle:
+    def __init__(self, pool: ProcPool, info: RunningJobInfo) -> None:
+        self._job_id = info.job.id
+        self._termination: asyncio.Future[None] = pool._loop.create_future()
+        self._waiting_for_executor = True
+        self._task = pool._loop.create_task(pool._launch_job(info, self))
+
+    def cancel(self) -> bool:
+        """Cancel the wait for an executor. Return whether the launch can be canceled."""
+        if self._task.done() or not self._waiting_for_executor:
+            return False
+        if not self.cancelled():
+            self._termination.set_result(None)
+            logger.info(
+                "job terminated while waiting for a process", extra={"job_id": self._job_id}
+            )
+        return True
+
+    def cancelled(self) -> bool:
+        """Return whether cancel() prevented the launch."""
+        return self._termination.done()
+
+    async def wait_for_launch(self) -> None:
+        await self._task
+
+
 class ProcPool(utils.EventEmitter[EventTypes]):
     def __init__(
         self,
@@ -80,7 +106,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         self._closed = False
 
         self._idle_ready = asyncio.Event()
-        self._jobs_waiting_for_process: dict[str, asyncio.Future[None]] = {}
+        self._jobs_waiting_for_process = 0
 
     @property
     def processes(self) -> list[JobExecutor]:
@@ -91,16 +117,6 @@ class ProcPool(utils.EventEmitter[EventTypes]):
             (x for x in self._executors if x.running_job and x.running_job.job.id == job_id),
             None,
         )
-
-    def cancel_waiting_job(self, job_id: str) -> bool:
-        """Cancel the wait for an executor. Return whether the job is waiting."""
-        termination = self._jobs_waiting_for_process.get(job_id)
-        if termination is None:
-            return False
-        if not termination.done():
-            termination.set_result(None)
-            logger.info("job terminated while waiting for a process", extra={"job_id": job_id})
-        return True
 
     async def start(self) -> None:
         if self._started:
@@ -127,14 +143,14 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         self._closed = True
         await aio.cancel_and_wait(self._main_atask)
 
-    async def _acquire_proc(
-        self, job_id: str, termination: asyncio.Future[None]
-    ) -> JobExecutor | None:
+    async def _acquire_proc(self, handle: JobLaunchHandle) -> JobExecutor | None:
         MAX_ACQUIRE_ATTEMPTS = 3
+        job_id = handle._job_id
 
         for attempt in range(MAX_ACQUIRE_ATTEMPTS):
-            if self._warmed_proc_queue.empty() and len(self._spawn_tasks) < len(
-                self._jobs_waiting_for_process
+            if (
+                self._warmed_proc_queue.empty()
+                and len(self._spawn_tasks) < self._jobs_waiting_for_process
             ):
                 # spawn a new process if there are no idle processes
                 task = asyncio.create_task(self._proc_spawn_task())
@@ -160,7 +176,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 get_task = asyncio.ensure_future(self._warmed_proc_queue.get())
                 waiters: list[asyncio.Future[JobExecutor] | asyncio.Future[None]] = [
                     get_task,
-                    termination,
+                    handle._termination,
                     *spawns,
                 ]
                 try:
@@ -172,7 +188,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 if get_task.done() and not get_task.cancelled():
                     return get_task.result()
 
-                if termination.done():
+                if handle.cancelled():
                     return None
 
             logger.warning(
@@ -187,24 +203,29 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         )
         raise RuntimeError(f"no process became available after {MAX_ACQUIRE_ATTEMPTS} attempts")
 
-    async def launch_job(self, info: RunningJobInfo) -> None:
+    def launch_job(self, info: RunningJobInfo) -> JobLaunchHandle:
+        return JobLaunchHandle(self, info)
+
+    async def _launch_job(self, info: RunningJobInfo, handle: JobLaunchHandle) -> None:
         MAX_LAUNCH_ATTEMPTS = 3
-        job_id = info.job.id
+        if handle.cancelled():
+            return
 
         for attempt in range(MAX_LAUNCH_ATTEMPTS):
             # _acquire_proc takes an idle process before its first await, so no other job races this
             warm = not self._warmed_proc_queue.empty()
-            termination: asyncio.Future[None] = self._loop.create_future()
-            self._jobs_waiting_for_process[job_id] = termination
+            handle._waiting_for_executor = True
+            self._jobs_waiting_for_process += 1
             try:
-                proc = await self._acquire_proc(job_id, termination)
+                proc = await self._acquire_proc(handle)
             finally:
-                self._jobs_waiting_for_process.pop(job_id, None)
+                self._jobs_waiting_for_process -= 1
+                handle._waiting_for_executor = False
 
             if proc is None:
                 return
 
-            if termination.done():
+            if handle.cancelled():
                 # The queue getter can take an executor before termination wakes the waiter.
                 # The monitor may already have removed it if it exited in the meantime.
                 if proc in self._executors:
@@ -346,7 +367,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 current_pending = self._warmed_proc_queue.qsize() + len(self._spawn_tasks)
                 target = max(
                     min(self._target_idle_processes, self._default_num_idle_processes),
-                    len(self._jobs_waiting_for_process),
+                    self._jobs_waiting_for_process,
                 )
                 to_spawn = target - current_pending
 
