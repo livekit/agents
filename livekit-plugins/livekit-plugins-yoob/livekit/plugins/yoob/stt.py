@@ -440,10 +440,12 @@ class SpeechStream(stt.SpeechStream):
                 if not sender.done():
                     try:
                         receiver.result()
-                    except APIStatusError as e:
-                        # input ended while frames were still going out: those cannot be replayed
+                    except (APIStatusError, APIConnectionError) as e:
+                        # input ended while frames were still going out (e.g. the liveness check
+                        # declared the socket dead during a blocked write): the frames the failed
+                        # connection consumed cannot be replayed, so a retry would end without them
                         if e.retryable and self._input_ch.closed:
-                            raise _terminal(e) from e
+                            raise _final(e) from e
                         raise
                 else:
                     sender.result()
@@ -522,6 +524,15 @@ def _terminal(e: APIStatusError) -> APIStatusError:
         body=e.body,
         retryable=False,
     )
+
+
+def _final(e: APIStatusError | APIConnectionError) -> APIStatusError | APIConnectionError:
+    """The same failure, no longer retryable: the stream's input has been spent."""
+    if isinstance(e, APIStatusError):
+        return _terminal(e)
+    if isinstance(e, APITimeoutError):
+        return APITimeoutError(e.message, retryable=False)
+    return APIConnectionError(e.message, retryable=False)
 
 
 def _socket_error(msg: dict[str, Any]) -> APIStatusError:
