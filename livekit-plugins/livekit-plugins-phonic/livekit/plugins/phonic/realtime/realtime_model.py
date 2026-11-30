@@ -437,6 +437,17 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
         _check_tool_configs(configs_for_tools)
+        # Phonic rejects this combination at conversation start. A policy inherited from the Phonic
+        # agent is only known server-side, so this catches the case where both are passed here.
+        if (
+            is_given(external_storage_policy)
+            and external_storage_policy is not None
+            and is_given(data_retention_policy)
+            and not data_retention_policy["zero_data_retention"]
+        ):
+            raise ValueError(
+                "external_storage_policy requires data_retention_policy with zero_data_retention=True"
+            )
 
         if is_given(forbid_speech_after_tool_call):
             logger.warning(
