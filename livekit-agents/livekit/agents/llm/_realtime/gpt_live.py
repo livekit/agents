@@ -7,6 +7,7 @@ import json
 import math
 import os
 import time
+from collections import deque
 from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypedDict
@@ -452,6 +453,11 @@ class GPTLiveModel(llm.DuplexModel):
             await self._owned_detector.aclose()
 
 
+@dataclass(frozen=True)
+class _ReconnectAppend:
+    event: types.InstructionsAppendEvent | types.ThinkingAppendEvent
+
+
 class GPTLiveSession(
     llm.DuplexSession[
         Literal[
@@ -482,7 +488,10 @@ class GPTLiveSession(
         self._tools = llm.ToolContext.empty()
         # the agent's instructions, set by _update_session before session.start and immutable after
         self._instructions: str | None = None
-        self._msg_ch = utils.aio.Chan[types.ClientEvent | dict[str, Any]]()
+        self._msg_ch = utils.aio.Chan[types.ClientEvent | dict[str, Any] | _ReconnectAppend]()
+        self._reconnect_appends = deque[types.InstructionsAppendEvent | types.ThinkingAppendEvent](
+            maxlen=_MAX_INPUT_ITEMS
+        )
         self._audio_ch = utils.aio.Chan[llm.DuplexAudioFrame]()
         self._input_resampler: rtc.AudioResampler | None = None
 
@@ -544,11 +553,11 @@ class GPTLiveSession(
     def _trim_queued_audio(self) -> None:
         if self._msg_ch.closed:
             return
-        queued: list[types.ClientEvent | dict[str, Any]] = []
+        queued: list[types.ClientEvent | dict[str, Any] | _ReconnectAppend] = []
         while not self._msg_ch.empty():
             queued.append(self._msg_ch.recv_nowait())
 
-        kept: list[types.ClientEvent | dict[str, Any]] = []
+        kept: list[types.ClientEvent | dict[str, Any] | _ReconnectAppend] = []
         kept_samples = dropped_samples = 0
         for event in reversed(queued):
             if isinstance(event, types.InputAudioAppendEvent):
@@ -813,8 +822,17 @@ class GPTLiveSession(
                 await self._ws_send(
                     ws_conn, types.InputAudioMuteEvent(event_id=utils.shortuuid("mute_"))
                 )
+            for event in self._reconnect_appends:
+                await self._ws_send(
+                    ws_conn, event.model_copy(update={"event_id": utils.shortuuid("append_")})
+                )
             self._trim_queued_audio()
             async for msg in self._msg_ch:
+                if isinstance(msg, _ReconnectAppend):
+                    # Once dequeued, this event will not be in the outgoing
+                    # queue if the connection drops while it is being sent.
+                    self._reconnect_appends.append(msg.event)
+                    msg = msg.event
                 await self._ws_send(ws_conn, msg)
 
             await _close_ws()
@@ -1451,11 +1469,11 @@ class GPTLiveSession(
 
     def append_instructions(self, text: str, *, delegation_id: str | None = None) -> None:
         """Add a standing rule to the model's instructions, capped at 500 tokens."""
-        self._append(types.InstructionsAppendEvent, text, delegation_id)
+        self._append(types.InstructionsAppendEvent, text, delegation_id, retain=True)
 
     def append_thinking(self, text: str, *, delegation_id: str | None = None) -> None:
         """Give the model something to know without saying it, capped at 500 tokens."""
-        self._append(types.ThinkingAppendEvent, text, delegation_id)
+        self._append(types.ThinkingAppendEvent, text, delegation_id, retain=True)
 
     def append_commentary(self, text: str, *, delegation_id: str | None = None) -> None:
         """Give the model something to say once, in its own words, capped at 500 tokens.
@@ -1472,15 +1490,25 @@ class GPTLiveSession(
         | type[types.CommentaryAppendEvent],
         text: str,
         delegation_id: str | None,
+        *,
+        retain: bool = False,
     ) -> None:
+        session_wide = delegation_id is None
         if delegation_id in self._local_delegation_ids:
             # the service would refuse an id it never issued; without one the model just says it
             delegation_id = None
-        self.send_event(
-            event_cls(
-                event_id=utils.shortuuid("append_"), delegation_id=delegation_id, content=text
-            )
+        event = event_cls(
+            event_id=utils.shortuuid("append_"), delegation_id=delegation_id, content=text
         )
+        if (
+            retain
+            and session_wide
+            and isinstance(event, (types.InstructionsAppendEvent, types.ThinkingAppendEvent))
+        ):
+            with contextlib.suppress(utils.aio.channel.ChanClosed):
+                self._msg_ch.send_nowait(_ReconnectAppend(event))
+        else:
+            self.send_event(event)
 
     def delegate(self, instructions: str | None = None) -> None:
         """Start a delegation on the conversation so far, for a turn the model did not delegate.
@@ -1499,7 +1527,7 @@ class GPTLiveSession(
             delegation_id = utils.shortuuid("lk_delegation_")
             self._local_delegation_ids.add(delegation_id)
             if instructions:
-                self.append_thinking(instructions)
+                self._append(types.ThinkingAppendEvent, instructions, None)
             self._emit_delegation(delegation_id, source="manual", mode="client")
             return
 
@@ -1538,7 +1566,8 @@ class GPTLiveSession(
     def restart(self) -> None:
         """Request a new connection after gracefully closing the active one.
 
-        The new session starts with the existing conversation history and emits
+        The new session starts with the existing conversation history, restores
+        up to 128 recent session-wide direct instruction and thinking appends, and emits
         ``session_reconnected``. Call at an idle turn boundary: backend responses
         still running on the old connection do not continue on the new one.
         Repeated requests during the same rollover are coalesced. There is no
@@ -1611,7 +1640,7 @@ class GPTLiveSession(
         for item in items:
             if isinstance(item, llm.ChatMessage) and item.role in ("system", "developer"):
                 if text := item.text_content:
-                    self.append_instructions(text)
+                    self._append(types.InstructionsAppendEvent, text, None)
             elif isinstance(item, llm.FunctionCallOutput) and (
                 item.call_id in self._backend_open_calls
                 or any(item.call_id in c for c in self._backend_running_responses.values())
@@ -1621,7 +1650,7 @@ class GPTLiveSession(
                 lines.append("{}: {}".format(*rendered))
 
         if lines:
-            self.append_thinking("\n".join(lines))
+            self._append(types.ThinkingAppendEvent, "\n".join(lines), None)
 
         for output in backend_outputs:
             self.send_event(
