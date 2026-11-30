@@ -83,6 +83,7 @@ class StaticModel(decisions.DecisionModel):
         decisions: Mapping[str, decisions.Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         self.requests.append((input, decisions))
         self.headers.append(extra_headers)
@@ -324,17 +325,18 @@ class AudioModel(StaticModel):
         )
         self.audio_requests: list[tuple[str, rtc.AudioFrame]] = []
 
-    async def _evaluate_audio_impl(
+    async def _evaluate_impl(
         self,
         *,
         input: str,
-        audio: rtc.AudioFrame,
         decisions: Mapping[str, decisions.Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
-        self.audio_requests.append((input, audio))
-        return await self._evaluate_impl(
+        if audio is not None:
+            self.audio_requests.append((input, audio))
+        return await super()._evaluate_impl(
             input=input,
             decisions=decisions,
             conn_options=conn_options,
@@ -371,7 +373,7 @@ async def test_audio_fails_before_provider_request_without_audio_input() -> None
     assert model.requests == []
 
 
-async def test_audio_is_combined_and_routed_to_the_audio_hook() -> None:
+async def test_audio_is_combined_and_passed_to_the_hook() -> None:
     model = AudioModel(DecisionResponse(results=valid_results()))
     response = await evaluate(model, input="A support call.", audio=audio_frames(3))
     [(sent, audio)] = model.audio_requests
@@ -380,16 +382,41 @@ async def test_audio_is_combined_and_routed_to_the_audio_hook() -> None:
     assert response.results.keys() == QUESTIONS.keys()
 
 
-async def test_audio_model_without_audio_uses_the_text_hook() -> None:
+async def test_audio_model_without_audio_receives_no_audio() -> None:
     model = AudioModel(DecisionResponse(results=valid_results()))
     await evaluate(model)
     assert model.audio_requests == []
     assert [sent for sent, _ in model.requests] == ["The caller asked for a table."]
 
 
+class LegacyTextModel(StaticModel):
+    """An override written before ``_evaluate_impl`` took ``audio``."""
+
+    async def _evaluate_impl(  # type: ignore[override]
+        self,
+        *,
+        input: str,
+        decisions: Mapping[str, decisions.Decision],
+        conn_options: APIConnectOptions,
+        extra_headers: Mapping[str, str],
+    ) -> DecisionResponse:
+        return await super()._evaluate_impl(
+            input=input,
+            decisions=decisions,
+            conn_options=conn_options,
+            extra_headers=extra_headers,
+        )
+
+
+async def test_text_override_without_an_audio_parameter_still_evaluates() -> None:
+    model = LegacyTextModel(DecisionResponse(results=valid_results()))
+    response = await evaluate(model)
+    assert response.results.keys() == QUESTIONS.keys()
+
+
 async def test_empty_audio_is_rejected() -> None:
     model = AudioModel()
-    with pytest.raises(ValueError, match="at least one frame"):
+    with pytest.raises(ValueError, match="buffer is empty"):
         await evaluate(model, audio=[])
 
 
@@ -483,6 +510,7 @@ class SwitchModel(StaticModel):
         decisions: Mapping[str, decisions.Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         self.requests.append((input, decisions))
         self.headers.append(extra_headers)

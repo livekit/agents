@@ -63,7 +63,7 @@ class _Decided(llm.DecisionModel):
         self._probability = probability
 
     async def _evaluate_impl(
-        self, *, input, decisions, conn_options, extra_headers
+        self, *, input, decisions, conn_options, extra_headers, audio=None
     ) -> llm.DecisionResponse:  # type: ignore[no-untyped-def]
         assert input == _INPUT
         return llm.DecisionResponse(

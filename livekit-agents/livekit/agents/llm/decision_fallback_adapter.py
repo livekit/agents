@@ -4,7 +4,7 @@ import asyncio
 import copy
 import dataclasses
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -23,7 +23,6 @@ from .decisions import (
     DecisionCapabilities,
     DecisionModel,
     DecisionResponse,
-    _combine_audio,
     _format_transcript,
     _validate_decisions,
 )
@@ -148,7 +147,7 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         *,
         input: NotGivenOr[str | ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
-        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
+        audio: rtc.AudioFrame | list[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:
@@ -169,7 +168,8 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         """
         definitions = copy.deepcopy(dict(decisions))
         _validate_decisions(definitions, capabilities=self.capabilities)
-        _combine_audio(audio, capabilities=self.capabilities)
+        if audio is not None:
+            raise ValueError("decision model does not support audio input")
         if not isinstance(input, (str, ChatContext)):
             raise ValueError("decision input is required without audio")
         if not definitions:
@@ -197,6 +197,7 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         started = time.perf_counter()
         span = trace.get_current_span()

@@ -6,7 +6,7 @@ import asyncio
 import copy
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Generic, Literal
 
@@ -137,21 +137,6 @@ def _format_transcript(chat_ctx: ChatContext, *, include_context_events: bool = 
     return "\n".join(lines)
 
 
-def _combine_audio(
-    audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None,
-    *,
-    capabilities: DecisionCapabilities,
-) -> rtc.AudioFrame | None:
-    if audio is None:
-        return None
-    if "audio" not in capabilities.input_modalities:
-        raise ValueError("decision model does not support audio input")
-    frames = [audio] if isinstance(audio, rtc.AudioFrame) else list(audio)
-    if not frames:
-        raise ValueError("decision audio requires at least one frame")
-    return rtc.combine_audio_frames(frames)
-
-
 def _kind(decision: Decision) -> DecisionKind:
     if isinstance(decision, Probability):
         return "probability"
@@ -258,7 +243,7 @@ class DecisionModel(
         *,
         input: NotGivenOr[str | ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
-        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
+        audio: rtc.AudioFrame | list[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:
@@ -283,6 +268,8 @@ class DecisionModel(
                 raise ValueError("decision model requires audio: pass evaluate(audio=...)")
             if not is_given(input):
                 raise ValueError("decision input is required without audio")
+        elif "audio" not in self.capabilities.input_modalities:
+            raise ValueError("decision model does not support audio input")
         span = trace.get_current_span()
         span.set_attributes(
             {
@@ -293,7 +280,7 @@ class DecisionModel(
         )
         definitions = copy.deepcopy(dict(decisions))
         _validate_decisions(definitions, capabilities=self.capabilities)
-        frame = _combine_audio(audio, capabilities=self.capabilities)
+        frame = rtc.combine_audio_frames(audio) if audio is not None else None
         if frame is not None:
             span.set_attribute("lk.decision_audio_duration", frame.duration)
         if isinstance(input, ChatContext):
@@ -307,6 +294,8 @@ class DecisionModel(
         started = time.perf_counter()
         for attempt in range(conn_options.max_retry + 1):
             try:
+                # audio is passed only when given, so overrides written before the
+                # parameter existed keep working
                 request = (
                     self._evaluate_impl(
                         input=text,
@@ -315,12 +304,12 @@ class DecisionModel(
                         extra_headers=headers,
                     )
                     if frame is None
-                    else self._evaluate_audio_impl(
+                    else self._evaluate_impl(
                         input=text,
-                        audio=frame,
                         decisions=definitions,
                         conn_options=conn_options,
                         extra_headers=headers,
+                        audio=frame,
                     )
                 )
                 response = await asyncio.wait_for(request, timeout=conn_options.timeout)
@@ -374,7 +363,14 @@ class DecisionModel(
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
-    ) -> DecisionResponse: ...
+        audio: rtc.AudioFrame | None = None,
+    ) -> DecisionResponse:
+        """Evaluate decisions over ``input``, and over ``audio`` when given.
+
+        ``evaluate`` checks ``capabilities.input_modalities`` first, so ``audio`` is
+        ``None`` unless the model takes ``"audio"``, and is never ``None`` when the model
+        takes only ``"audio"``.
+        """
 
     def _retry_delay(
         self, error: Exception, *, attempt: int, conn_options: APIConnectOptions
@@ -382,18 +378,6 @@ class DecisionModel(
         """Seconds to wait before retrying after ``error``. Override to honor a wait the
         provider asks for, such as ``Retry-After``."""
         return conn_options._interval_for_retry(attempt)
-
-    async def _evaluate_audio_impl(
-        self,
-        *,
-        input: str,
-        audio: rtc.AudioFrame,
-        decisions: Mapping[str, Decision],
-        conn_options: APIConnectOptions,
-        extra_headers: Mapping[str, str],
-    ) -> DecisionResponse:
-        """Evaluate decisions over ``audio``. Models that take ``"audio"`` override this."""
-        raise NotImplementedError
 
     async def aclose(self) -> None:
         """Release resources owned by this model, if any."""

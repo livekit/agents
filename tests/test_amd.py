@@ -5058,6 +5058,7 @@ class ChoiceModel(llm.DecisionModel):
         decisions: Mapping[str, llm.Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> llm.DecisionResponse:
         self.requests.put_nowait((input, decisions))
         category = await self.answers.get()

@@ -168,22 +168,13 @@ class DecisionModel(llm.DecisionModel):
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
-    ) -> DecisionResponse:
-        # never called: without "text" in input_modalities, evaluate requires audio
-        raise NotImplementedError
-
-    async def _evaluate_audio_impl(
-        self,
-        *,
-        input: str,
-        audio: rtc.AudioFrame,
-        decisions: Mapping[str, Decision],
-        conn_options: APIConnectOptions,
-        extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         """``audio`` must be 1 second to 5 minutes long; most decisions answer better
         with 5 seconds or more. It is mixed to mono and resampled to 16 kHz before
         upload. ``request_id`` is Hume's run id."""
+        # without "text" in input_modalities, evaluate requires audio
+        assert audio is not None
         if not MIN_AUDIO_DURATION <= audio.duration <= MAX_AUDIO_DURATION:
             raise ValueError(
                 f"Hume decisions take {MIN_AUDIO_DURATION:g} to {MAX_AUDIO_DURATION:g} "
