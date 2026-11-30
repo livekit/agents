@@ -19,8 +19,10 @@ _DANDA_BOUNDARY_RE = re.compile(r"[।॥][\"'”’»)]*(?=\s)")
 def _split_sentences(
     text: str, min_sentence_len: int, *, retain_format: bool = False
 ) -> list[tuple[str, int, int]]:
-    if not text or not text.strip():
+    if not text:
         return []
+    if not text.strip():
+        return [(text, 0, len(text))] if retain_format else []
 
     _, offsets = blingfire.text_to_sentences_with_offsets(text)
 
@@ -109,7 +111,9 @@ class SentenceTokenizer(tokenizer.SentenceTokenizer):
             retain_format=self._config.retain_format,
         )
         if self._config.xml_aware:
-            tokenize_fnc = token_stream._xml_wrap_tokenizer(tokenize_fnc)
+            tokenize_fnc = token_stream._xml_wrap_tokenizer(
+                tokenize_fnc, retain_format=self._config.retain_format
+            )
         return [tok[0] if isinstance(tok, tuple) else tok for tok in tokenize_fnc(text)]
 
     def stream(self, *, language: str | None = None) -> tokenizer.SentenceStream:
@@ -127,4 +131,5 @@ class SentenceTokenizer(tokenizer.SentenceTokenizer):
             ),
             min_ctx_len=self._config.stream_context_len,
             xml_aware=self._config.xml_aware,
+            retain_format=self._config.retain_format,
         )
