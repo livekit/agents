@@ -1343,11 +1343,21 @@ class RealtimeSession(
                         # wait for the response in progress to end. A response created while
                         # waiting (the user interrupted the one waited on, which closes it)
                         # is waited on too, or its speech and function calls would be cut.
+                        # The connection is watched meanwhile: if it ends first, stop waiting,
+                        # and an unexpected close raises here to reconnect as it does above.
+                        io_tasks = [task for task in tasks if task is not wait_reconnect_task]
                         while (
                             isinstance(generation := self._current_generation, _ResponseGeneration)
                             and not generation._done_fut.done()
                         ):
-                            await generation._done_fut
+                            await asyncio.wait(
+                                [generation._done_fut, *io_tasks],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ended := [task for task in io_tasks if task.done()]:
+                                for task in ended:
+                                    task.result()
+                                break
                         closing = True
                     break
 

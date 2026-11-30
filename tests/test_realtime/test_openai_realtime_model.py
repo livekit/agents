@@ -1927,3 +1927,81 @@ async def test_a_scheduled_reconnect_waits_for_a_response_created_while_it_waits
         await session.aclose()
         await model.aclose()
         await server.close()
+
+
+@pytest.mark.no_concurrent  # patches asyncio.sleep
+@pytest.mark.parametrize("interrupted", [False, True], ids=["first_reply", "next_reply"])
+async def test_a_scheduled_reconnect_reconnects_when_the_socket_closes_while_it_waits(
+    interrupted: bool,
+) -> None:
+    # max_session_duration expires while a response streams, so the recycle waits for it.
+    # The server closes the socket before that response (or the one that interrupted it)
+    # is done: the session must reconnect, not wait for a response.done that never comes
+    from aiohttp import WSMsgType, web
+    from aiohttp.test_utils import TestServer
+
+    max_session_duration = 3600.25
+    expire = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float, result: Any = None) -> Any:
+        if delay == max_session_duration:
+            await expire.wait()
+            return result
+        return await real_sleep(delay, result)
+
+    go = asyncio.Event()
+    connections: list[web.WebSocketResponse] = []
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        connections.append(ws)
+        await ws.send_json({"type": "session.created", "event_id": "ev_session", "session": {}})
+        async for msg in ws:
+            if len(connections) > 1:
+                continue  # the replacement connection stays open
+            if msg.type is not WSMsgType.TEXT or msg.json()["type"] != "response.create":
+                continue
+            client_event_id = msg.json()["response"]["metadata"]["client_event_id"]
+            for event in (_created("resp_a", client_event_id), _message_added("resp_a", "msg_a")):
+                await ws.send_json({"event_id": f"ev_{event['type']}", **event})
+            await go.wait()
+            if interrupted:
+                await ws.send_json({"event_id": "ev_created_b", **_created("resp_b")})
+            await ws.close()  # no response.done for the response in progress
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=max_session_duration)
+    with patch("asyncio.sleep", sleep):
+        session = model.session()
+        created: list[llm.GenerationCreatedEvent] = []
+        session.on("generation_created", created.append)
+        await asyncio.wait_for(session.generate_reply(), 5)
+    try:
+        session._opts.max_session_duration = None  # keep the next connection open
+        expire.set()  # the recycle timer expires while A streams
+        await real_sleep(0.01)
+        go.set()
+        for _ in range(200):
+            if len(connections) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(connections) == 2
+
+        # the response cut by the closed socket is ended, not left open
+        assert len(created) == (2 if interrupted else 1)
+
+        async def drain() -> None:
+            async for _ in created[-1].function_stream:
+                pass
+
+        await asyncio.wait_for(drain(), 5)
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
