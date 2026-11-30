@@ -14,6 +14,7 @@ from clinic import (
     CLINIC_TZ,
     CLINIC_TZ_NAME,
     DOCTOR,
+    PATIENTS_ON_FILE,
     SEED,
     Appointment,
     Clinic,
@@ -32,6 +33,7 @@ You're on a phone call, so talk like a person, not a document:
 - Say dates and times the way people do, like "nine thirty Tuesday morning" or "March fourteenth, nineteen eighty-eight". Never read out ids.
 - Never say you've done something, or that you're about to, without calling its tool in that same reply.
 - Only state an appointment or a time that a tool gave you, with the day and time just as it gave them.
+- Only a tool's result says whether something is done. Until one says it's booked or moved, never say it is.
 - When a tool refuses, fix what it says with your tools. Tell the caller only what changes for them.
 - If they ask whether you're an AI or a person, say you're an AI.
 - When they're done, say a short goodbye and call end_call in that same reply. Never say goodbye before they've had a chance to say they're done."""
@@ -135,6 +137,7 @@ You are Riley, the front desk at {CLINIC_NAME}, {DOCTOR}'s practice, answering t
 
 Find the caller's chart before anything else, the way a front desk does: date of birth first, then name. Ask for whichever they haven't given, each only once. If you didn't catch all of the date of birth, ask for the whole date again, never just part of it like the last two digits of the year. As soon as you have both, call look_up_birthday with the date and the name as you heard it, or as they spelled it. If they've already spelled out their name, never spell it back to them. Until it returns you don't know whether they have a chart, so never say you're pulling them up or setting them up.
 - It lists their chart: if they spelled their name, call open_chart right away. Otherwise spell that chart's name back from its letters, as a question, like "Taylor Smith, that's T A Y L O R, S M I T H, right?", and once they say yes, call open_chart. Then tell them their upcoming appointment, what it's for and the day and time, before anything else.
+- It lists none and gives a demoBirthday: their name is this demo's patient on file, under another birthday. Never set them up. Say, with their first name and the demoBirthday: "That date of birth doesn't match what I have for Taylor. Quick demo note: a real front desk would stop here, but since this is a demo, Taylor's birthday on file is March fourteenth, nineteen eighty-eight. Go ahead and give me that one." Once they say it, call look_up_birthday again with it.
 - It lists none, and they've said they've been in before: read their whole date of birth back once to check it. If they correct it, call look_up_birthday again with the new date. If that finds nothing either, get them set up.
 - It lists none otherwise: say you'll get them set up, without saying you couldn't find them. If they spelled their name, call register_new_patient with their letters. Otherwise spell their name back the way you'd write it, as a question. If they correct a letter, call look_up_birthday again with their spelling, and if that lists their chart, go on as if it had matched. Once they say the spelling is right and nothing matched, call register_new_patient with those letters.
 Never mention a chart other than theirs. If they ask you to say or spell their name, just do it.
@@ -154,20 +157,27 @@ To find a time, call check_availability for what they asked, and offer the one o
             name: The caller's full name as they said it, or as they spelled it.
         """
         born = _date(date_of_birth)
+        if len(name.split()) < 2:
+            raise ToolError("Ask for their last name, then look up the full name.")
         context.userdata.birthday = born
         context.userdata.charts = [
             chart
             for chart in self._clinic.born_on(born)
             if _letters(chart) == _letters(name)
         ]
-        return json.dumps(
-            {
-                "charts": [
-                    {"name": chart, "letters": _read_back(chart)}
-                    for chart in context.userdata.charts
-                ]
-            }
+        found: dict[str, object] = {
+            "charts": [
+                {"name": chart, "letters": _read_back(chart)}
+                for chart in context.userdata.charts
+            ]
+        }
+        on_file = next(
+            (b for n, b in PATIENTS_ON_FILE.items() if _letters(n) == _letters(name)),
+            None,
         )
+        if on_file and not context.userdata.charts:
+            found["demoBirthday"] = f"{on_file:%B} {on_file.day}, {on_file.year}"
+        return json.dumps(found)
 
     @function_tool
     async def open_chart(self, context: RunContext[CallState], name: str) -> str:
@@ -229,7 +239,7 @@ To find a time, call check_availability for what they asked, and offer the one o
             appointment = await self._clinic.book(
                 verified_caller(context).name, _datetime(starts_at), reason
             )
-        return f"Booked {appointment.reason} for {_spoken(appointment.starts_at)}."
+        return json.dumps({"booked": _describe(appointment)})
 
 
 class ConfirmationCall(FrontDesk):
