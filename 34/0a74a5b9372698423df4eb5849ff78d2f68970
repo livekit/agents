@@ -1,0 +1,25 @@
+livekit-agents/livekit/agents/beta/guardrail.py
+  s_c9fa01ab24948b::t_f2a2adf79bd119 15,89-104,771,800
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_c9fa01ab24948b::t_e37f2e84116016 9,1891,1900-1902,2232-2234,2239,2250-2252,3142,3148-3150,3162,3318,3343-3350,4012,4044,4051,4057-4059,4062,4064,4068-4077,4714,4837-4844,4849,4854
+livekit-agents/livekit/agents/voice/generation.py
+  s_c9fa01ab24948b::t_417d4cd8b16fce 7,190,192,194-196,199-206
+tests/test_guardrail_session.py
+  s_c9fa01ab24948b::t_4484e3bef0b19a 494-545,572-577
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "340a74a5b9372698423df4eb5849ff78d2f68970",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
