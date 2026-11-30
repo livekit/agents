@@ -47,6 +47,7 @@ from ..telemetry import (
 from ..tokenize.basic import split_words
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from ..utils.misc import is_given
+from ._delivery import _DeliveryTracker
 from ._utils import _set_participant_attributes
 from .agent import (
     Agent,
@@ -382,6 +383,7 @@ class AgentActivity(RecognitionHooks):
         self._tool_choice: llm.ToolChoice | None = None
         # the realtime session holds an ask's tool_choice instead of _tool_choice until restored
         self._rt_tool_choice_overridden = False
+        self._delivery_tracker = _DeliveryTracker(self)
 
         self._started = False
         self._closed = False
@@ -1306,6 +1308,7 @@ class AgentActivity(RecognitionHooks):
 
         # keyterm detection runs its own LLM, surface its usage
         self._session._keyterm_detector.on("metrics_collected", self._on_metrics_collected)
+        self._session.on("user_state_changed", self._on_user_state_changed_for_delivery)
 
         if isinstance(self.llm, llm.RealtimeModel):
             rt_reused = reuse_resources is not None and reuse_resources.rt_session is not None
@@ -1703,6 +1706,8 @@ class AgentActivity(RecognitionHooks):
             self._turn_detection.off("metrics_collected", self._on_metrics_collected)
 
         self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
+        self._session.off("user_state_changed", self._on_user_state_changed_for_delivery)
+        self._delivery_tracker.aclose()
 
         if self._rt_session is not None:
             rt_session, realtime_spans = self._rt_session, self._realtime_spans
@@ -2231,6 +2236,7 @@ class AgentActivity(RecognitionHooks):
                         # skip done speech (interrupted during delay)
                         self._current_speech = None
                         continue
+                self._delivery_tracker.on_speech_started(speech)
                 speech._authorize_generation()
                 await speech._wait_for_generation()
 
@@ -2558,6 +2564,11 @@ class AgentActivity(RecognitionHooks):
                     gen_ai_telemetry.set_error_type(delegation, ev.error)
                 del self._delegation_spans[d_id]
                 delegation.end(end_time=end_ns)
+                if ev.error is None and ev.text:
+                    self._delivery_tracker.track_delegated_response(d_id, ev.text)
+
+    def _on_user_state_changed_for_delivery(self, ev: UserStateChangedEvent) -> None:
+        self._delivery_tracker.on_user_state_changed(ev.new_state)
 
     def _on_speaking_for_delegation(
         self, ev: AgentStateChangedEvent | UserStateChangedEvent
@@ -4424,7 +4435,10 @@ class AgentActivity(RecognitionHooks):
             # the next inference doesn't run them again
             interrupted_calls: list[llm.FunctionCall] = []
             interrupted_fnc_outputs: list[llm.FunctionCallOutput] = []
+            unheard_outputs: list[llm.FunctionCallOutput] = []
             for sanitized_out in tool_output.output:
+                if sanitized_out.agent_task is None and sanitized_out.fnc_call_out.reply_required:
+                    unheard_outputs.append(sanitized_out.fnc_call_out)
                 interrupted_calls.append(sanitized_out.fnc_call)
                 interrupted_fnc_outputs.append(_interrupted_tool_output(sanitized_out))
 
@@ -4438,6 +4452,7 @@ class AgentActivity(RecognitionHooks):
                 )
                 self._agent._chat_ctx.insert(interrupted_tool_messages)
                 self._session._tool_items_added(interrupted_tool_messages)
+            self._delivery_tracker.record_interrupted_tool_outputs(unheard_outputs)
             if timeout_cancel is not None:
                 raise timeout_cancel
             return
@@ -4565,6 +4580,14 @@ class AgentActivity(RecognitionHooks):
                 tool_response_task.add_done_callback(self._on_pipeline_reply_done)
                 self._schedule_speech(
                     speech_handle, SpeechHandle.SPEECH_PRIORITY_NORMAL, force=True
+                )
+                self._delivery_tracker.track_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.fnc_call_out.reply_required
+                    ],
+                    speech=speech_handle,
                 )
 
         if not chain_continues:
@@ -5101,6 +5124,8 @@ class AgentActivity(RecognitionHooks):
             ):
                 # the reply usually opens a new speech, so the run waits from the end of this one
                 eager_reply_fut = self._expect_auto_tool_reply(after=process_msg_task)
+            if out.fnc_call_out.reply_required:
+                self._delivery_tracker.track_tool_outputs([out.fnc_call_out], speech=None)
             try:
                 async with self._rt_chat_ctx_lock:
                     chat_ctx = rt_session.chat_ctx.copy()
@@ -5270,9 +5295,12 @@ class AgentActivity(RecognitionHooks):
             # task does. the calls are already recorded, so each one answers or the model waits
             interrupted_calls: list[llm.FunctionCall] = []
             interrupted_fnc_outputs: list[llm.FunctionCallOutput] = []
+            unheard_outputs: list[llm.FunctionCallOutput] = []
             for sanitized_out in tool_output.output:
                 if sanitized_out.fnc_call.call_id in sent_call_ids:
                     continue
+                if sanitized_out.agent_task is None and sanitized_out.fnc_call_out.reply_required:
+                    unheard_outputs.append(sanitized_out.fnc_call_out)
                 interrupted_calls.append(sanitized_out.fnc_call)
                 interrupted_fnc_outputs.append(_interrupted_tool_output(sanitized_out))
 
@@ -5298,6 +5326,7 @@ class AgentActivity(RecognitionHooks):
                         "failed to sync the tool results of an interrupted generation",
                         exc_info=e,
                     )
+            self._delivery_tracker.record_interrupted_tool_outputs(unheard_outputs)
             await asyncio.gather(*send_tasks)
             if timeout_cancel is not None:
                 raise timeout_cancel
@@ -5456,6 +5485,24 @@ class AgentActivity(RecognitionHooks):
                 )
                 self._schedule_speech(
                     speech_handle, SpeechHandle.SPEECH_PRIORITY_NORMAL, force=True
+                )
+                self._delivery_tracker.track_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.fnc_call_out.reply_required
+                    ],
+                    speech=speech_handle,
+                )
+            elif tool_reply_expected and auto_reply:
+                self._delivery_tracker.track_tool_outputs(
+                    [
+                        out.fnc_call_out
+                        for out in tool_output.output
+                        if out.fnc_call_out.reply_required
+                        and out.fnc_call.call_id not in sent_call_ids
+                    ],
+                    speech=None,
                 )
 
         # this speech is over, though the scheduler releases it only on its next pass

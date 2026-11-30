@@ -692,6 +692,14 @@ class _ToolExecutor:
             tool_choice=tool_choice if tool_choice is not None else NOT_GIVEN,
             chat_ctx=chat_ctx,
         )
+        activity._delivery_tracker.track_tool_outputs(
+            [
+                item
+                for item in pending_items
+                if item.type == "function_call_output" and item.reply_required
+            ],
+            speech=speech,
+        )
         session._tool_execution_updated(
             ToolExecutionUpdatedEvent(
                 update=ToolReplyUpdated(

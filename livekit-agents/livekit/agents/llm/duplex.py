@@ -222,6 +222,13 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
         """Ask the model to speak now; its next speech is taken as the reply."""
         raise RealtimeError(f"{type(self).__name__} decides for itself when to speak")
 
+    def _send_delivery_note(self, note: str) -> bool:
+        """Send a one-shot note about an undelivered result on the model's own channel.
+
+        Returns True if the model accepted the note, False otherwise.
+        """
+        return False
+
     async def _update_session(
         self,
         *,

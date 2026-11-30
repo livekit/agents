@@ -1653,6 +1653,10 @@ class GPTLiveSession(
         self._asked_item_id = newest.id if newest is not None else None
         self.append_commentary(f"{_ASK_TYPED}\n\n{typed}" if typed else _ASK_BARE)
 
+    def _send_delivery_note(self, note: str) -> bool:
+        self.append_commentary(note)
+        return True
+
     def _update_options(
         self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN
     ) -> None:

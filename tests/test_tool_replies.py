@@ -722,3 +722,279 @@ async def test_session_scoped_reply_is_dropped_on_close() -> None:
     assert not toolset._executor._reply_task.done()
 
     await asyncio.wait_for(sess.aclose(), timeout=5.0)
+
+
+# --- delivery tracking across interrupted / cut-off replies ----------------------------
+
+
+def _system_notes(chat_ctx: llm.ChatContext) -> list[str]:
+    return [
+        item.text_content
+        for item in chat_ctx.items
+        if item.type == "message"
+        and item.role == "system"
+        and "cut off" in item.text_content.lower()
+    ]
+
+
+async def test_interrupted_tool_reply_adds_delivery_note_and_clears_on_completion() -> None:
+    """When a tool reply is cut off mid-playout, a system note records what was heard and
+    that the result is still owed without re-running the tool; once a subsequent reply
+    completes uninterrupted, the pending delivery is cleared."""
+    actions = FakeActions()
+    _weather_tool_turn(actions, tts_duration=0.5)
+    # Tool reply plays for 10s, interrupted at 5.5s
+    actions.add_llm(content="It's sunny in Tokyo and twenty-five degrees.", input=WEATHER)
+    actions.add_tts(10.0)
+    actions.add_user_speech(5.0, 6.0, "Wait, what?", stt_delay=0.2)
+    actions.add_llm(content="I said it is sunny in Tokyo and twenty-five degrees.")
+    actions.add_tts(1.0)
+    actions.add_user_speech(10.0, 11.0, "Thanks!", stt_delay=0.2)
+    actions.add_llm(content="You're welcome.")
+    actions.add_tts(0.5)
+
+    session = create_session(actions)
+    agent = WeatherAgent()
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    notes = _system_notes(agent.chat_ctx)
+    assert len(notes) == 1, f"expected 1 delivery note after cut-off, got: {notes}"
+    note = notes[0].lower()
+    assert "get_weather" in note
+    assert "do not" in note or "already done" in note or "completed" in note
+
+
+async def test_interrupted_async_tool_reply_adds_delivery_note() -> None:
+    """An interrupted deferred async tool reply adds a delivery note so the next turn
+    knows what the user missed."""
+    release_ev = asyncio.Event()
+    deferred_reply_ev = asyncio.Event()
+
+    class AsyncStatusAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="You are helpful.")
+
+        @function_tool
+        async def async_status(self, ctx: RunContext) -> str:
+            await ctx.update("Checking status...")
+            await release_ev.wait()
+            return "shipped"
+
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="check",
+                content="Checking.",
+                ttft=0.05,
+                duration=0.05,
+                tool_calls=[
+                    FunctionToolCall(name="async_status", arguments="{}", call_id="call_async_1")
+                ],
+            ),
+            FakeLLMResponse(
+                input="shipped",
+                content="Your order has shipped and arrives tomorrow.",
+                ttft=0.05,
+                duration=0.5,
+            ),
+            FakeLLMResponse(
+                input="hold on",
+                content="Sorry, your order has shipped and arrives tomorrow.",
+                ttft=0.05,
+                duration=0.05,
+            ),
+        ]
+    )
+
+    async with AgentSession(llm=fake_llm) as sess:
+        agent = AsyncStatusAgent()
+        await sess.start(agent)
+        await asyncio.wait_for(sess.run(user_input="check"), timeout=5.0)
+
+        def _on_speech_created(ev: SpeechCreatedEvent) -> None:
+            sess.off("speech_created", _on_speech_created)
+            ev.speech_handle.interrupt()
+            deferred_reply_ev.set()
+
+        sess.on("speech_created", _on_speech_created)
+        release_ev.set()
+        await asyncio.wait_for(deferred_reply_ev.wait(), timeout=5.0)
+        await asyncio.wait_for(sess.run(user_input="hold on"), timeout=5.0)
+
+        notes = _system_notes(agent.chat_ctx)
+        assert len(notes) == 1, (
+            f"expected 1 delivery note for interrupted async reply, got: {notes}"
+        )
+        assert "async_status" in notes[0]
+
+
+async def test_duplex_delegated_response_cutoff_sends_commentary_note() -> None:
+    """Duplex cut-offs (speech ending while user turn is open) and user taking the floor
+    before a delegated response starts both send a note on the duplex channel."""
+    import numpy as np
+
+    from livekit.agents.llm.delegation import _DelegatedResponse
+    from livekit.agents.llm.duplex_adapter import FixedGate
+    from livekit.agents.types import NOT_GIVEN, NotGivenOr
+    from livekit.agents.utils import aio
+
+    def _tone(level: float, duration_ms: int = 100) -> rtc.AudioFrame:
+        sr = 24000
+        n = sr * duration_ms // 1000
+        amp = int(level * 32767)
+        samples = np.empty(n, dtype=np.int16)
+        samples[0::2] = amp
+        samples[1::2] = -amp
+        return rtc.AudioFrame(
+            data=samples.tobytes(), sample_rate=sr, num_channels=1, samples_per_channel=n
+        )
+
+    class _TrackingDuplexSession(llm.DuplexSession):
+        def __init__(self, model: llm.DuplexModel) -> None:
+            super().__init__(model)
+            self.audio_ch = aio.Chan[llm.DuplexAudioFrame]()
+            self._tools = llm.ToolContext([])
+            self.delivery_notes: list[str] = []
+
+        @property
+        def audio_stream(self) -> aio.Chan[llm.DuplexAudioFrame]:
+            return self.audio_ch
+
+        @property
+        def tools(self) -> llm.ToolContext:
+            return self._tools
+
+        async def _update_instructions(self, instructions: str) -> None:
+            pass
+
+        async def _append_items(self, items: list[llm.ChatItem]) -> None:
+            pass
+
+        async def _update_tools(self, tools: list[llm.Tool]) -> None:
+            pass
+
+        def _update_options(
+            self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN
+        ) -> None:
+            pass
+
+        def push_audio(self, frame: rtc.AudioFrame) -> None:
+            pass
+
+        def _send_delivery_note(self, note: str) -> bool:
+            self.delivery_notes.append(note)
+            return True
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            if not self.audio_ch.closed:
+                self.audio_ch.close()
+
+    class _TrackingDuplexModel(llm.DuplexModel):
+        def __init__(self) -> None:
+            super().__init__(
+                capabilities=llm.DuplexCapabilities(
+                    user_transcription=True,
+                    auto_tool_reply_generation=True,
+                )
+            )
+            self.sess: _TrackingDuplexSession | None = None
+
+        def audio_gate(self) -> FixedGate:
+            return FixedGate(0.1)
+
+        def session(self) -> _TrackingDuplexSession:
+            self.sess = _TrackingDuplexSession(self)
+            return self.sess
+
+        async def aclose(self) -> None:
+            pass
+
+    model = _TrackingDuplexModel()
+    adapter = llm.DuplexRealtimeAdapter(model, audio_timeout=0.15)
+    session = AgentSession(llm=adapter)
+    session.output.audio = FakeAudioOutput()
+    agent = Agent(instructions="Helpful")
+
+    await session.start(agent)
+    assert model.sess is not None
+    duplex = model.sess
+    created_speeches: list[SpeechHandle] = []
+    speech_created_ev = asyncio.Event()
+
+    def _on_speech_created(ev: SpeechCreatedEvent) -> None:
+        created_speeches.append(ev.speech_handle)
+        speech_created_ev.set()
+
+    session.on("speech_created", _on_speech_created)
+
+    try:
+        # Case A: Delegated response arrives, agent speaks part of it, user opens turn, burst ends
+        duplex.emit(
+            "_delegated_response",
+            _DelegatedResponse(
+                delegation_id="del_1",
+                provider="test",
+                model="test-backend",
+                started_at=0.0,
+                ended_at=0.1,
+                text="Your appointment is still on for Friday.",
+                final=True,
+            ),
+        )
+        duplex.audio_ch.send_nowait(llm.DuplexAudioFrame(frame=_tone(0.5), start_ms=0))
+        duplex.emit(
+            "transcript_delta",
+            llm.DuplexOutputTranscriptDelta(text="Your appointment ", start_ms=0, end_ms=100),
+        )
+        await asyncio.wait_for(speech_created_ev.wait(), timeout=2.0)
+        speech_created_ev.clear()
+        speech_1 = created_speeches[-1]
+        # Wait until speech_1 is authorized and playing
+        await speech_1._wait_for_authorization()
+        # User starts speaking while agent is speaking (duplex cut-off, not interrupted)
+        duplex.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        # Burst closes with silence
+        duplex.audio_ch.send_nowait(llm.DuplexAudioFrame(frame=_tone(0.0), start_ms=100))
+        await speech_1
+
+        assert len(duplex.delivery_notes) == 1, (
+            f"expected 1 duplex delivery note after cut-off, got: {duplex.delivery_notes}"
+        )
+        assert "Your appointment" in duplex.delivery_notes[0]
+        assert "Your appointment is still on for Friday." in duplex.delivery_notes[0]
+
+        # Complete the user turn and deliver uninterrupted
+        duplex.emit(
+            "input_speech_stopped", llm.InputSpeechStoppedEvent(user_transcription_enabled=True)
+        )
+        duplex.audio_ch.send_nowait(llm.DuplexAudioFrame(frame=_tone(0.5), start_ms=200))
+        duplex.emit(
+            "transcript_delta",
+            llm.DuplexOutputTranscriptDelta(
+                text="is still on for Friday.", start_ms=200, end_ms=300
+            ),
+        )
+        duplex.audio_ch.send_nowait(llm.DuplexAudioFrame(frame=_tone(0.0), start_ms=300))
+        await asyncio.wait_for(speech_created_ev.wait(), timeout=2.0)
+        await created_speeches[-1]
+
+        # Case B: User takes the floor before a new delegated response even starts speaking
+        duplex.emit(
+            "_delegated_response",
+            _DelegatedResponse(
+                delegation_id="del_2",
+                provider="test",
+                model="test-backend",
+                started_at=0.4,
+                ended_at=0.5,
+                text="Your flight is delayed by 30 minutes.",
+                final=True,
+            ),
+        )
+        duplex.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        assert len(duplex.delivery_notes) == 2
+        assert "Your flight is delayed by 30 minutes." in duplex.delivery_notes[1]
+    finally:
+        await session.aclose()
