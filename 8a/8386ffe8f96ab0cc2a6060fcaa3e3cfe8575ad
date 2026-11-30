@@ -1,0 +1,27 @@
+livekit-agents/livekit/agents/voice/agent_session.py
+  s_cd79c2bd56b062::t_029b2b8c15f0de 549-555
+livekit-agents/livekit/agents/voice/audio_recognition.py
+  s_cd79c2bd56b062::t_613a5163db5ab9 1469-1484,1568-1569,1582
+tests/test_agent_session.py
+  s_cd79c2bd56b062::t_f0f3e775f1ea3b 1349-1499,2621-2629
+tests/test_audio_recognition.py
+  s_cd79c2bd56b062::t_762ce118029b22 452
+tests/test_audio_recognition_turn_detection.py
+  s_cd79c2bd56b062::t_3f994c584602ba 45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8a8386ffe8f96ab0cc2a6060fcaa3e3cfe8575ad",
+  "prompts": {},
+  "sessions": {
+    "s_cd79c2bd56b062": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bb7536eb-9a8a-4028-835c-82910b58d375",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
