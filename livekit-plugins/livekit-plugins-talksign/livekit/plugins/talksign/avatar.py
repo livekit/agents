@@ -217,6 +217,13 @@ class AvatarSession(BaseAvatarSession):
 
     def _on_agent_state_changed(self, _ev: Any) -> None:
         # The session has started: attach now if no transcription output appeared to wrap.
+        self._attach_without_sink()
+
+    def _attach_without_sink(self) -> None:
+        """Attach with no downstream sink when the session has no transcription output.
+
+        Safe from the first ``speech_created`` on: ``AgentSession.start`` decides on RoomIO's text
+        output and sets RoomIO up before the agent activity (and its first reply) starts."""
         session = self._session
         if session is None or self._closed or self._text_out is not None:
             return
@@ -242,6 +249,9 @@ class AvatarSession(BaseAvatarSession):
             self._source.flush()
 
     def _on_speech_created(self, ev: SpeechCreatedEvent) -> None:
+        # A greeting from on_enter can start before the session reports "started"; with no
+        # transcription output (text_output=False) the reply would otherwise skip the avatar.
+        self._attach_without_sink()
         ev.speech_handle.add_done_callback(self._on_speech_done)
 
     def _on_speech_done(self, handle: SpeechHandle) -> None:

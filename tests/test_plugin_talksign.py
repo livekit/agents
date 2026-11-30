@@ -119,3 +119,20 @@ async def test_start_before_room_connects_keeps_roomio_transcription(
         assert isinstance(wrapper, _SigningTextOutput) and wrapper.next_in_chain is roomio
     finally:
         await av.aclose()
+
+
+async def test_greeting_before_start_attaches_without_transcription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """text_output=False + a greeting from on_enter: attach on the first speech_created."""
+    monkeypatch.setattr(avatar_mod.EchoFrameSource, "from_client", lambda *a, **k: MagicMock())
+    session = AgentSession()
+    av = AvatarSession(api_key="sk-test", base_url="https://api.example.invalid")
+    try:
+        await av.start(session, room=_UnconnectedRoom())  # type: ignore[arg-type]
+        assert session.output.transcription is None
+        av._on_speech_created(SimpleNamespace(speech_handle=MagicMock()))  # type: ignore[arg-type]
+        wrapper = session.output.transcription
+        assert isinstance(wrapper, _SigningTextOutput) and wrapper.next_in_chain is None
+    finally:
+        await av.aclose()
