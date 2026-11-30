@@ -18,6 +18,7 @@ import asyncio
 import base64
 import json
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -49,6 +50,26 @@ from .models import DEFAULT_VOICE_ID, OutputOptions, PromptOptions, TTSLanguages
 API_BASE_URL = "https://api.typecast.ai/v1/text-to-speech"
 AUTHORIZATION_HEADER = "X-API-KEY"
 NUM_CHANNELS = 1
+_MAX_TEXT_LENGTH = 2000
+
+
+def _split_text(text: str) -> Iterator[str]:
+    start = 0
+    while len(text) - start > _MAX_TEXT_LENGTH:
+        end = start + _MAX_TEXT_LENGTH
+        cut = end
+        if not text[end].isspace():
+            cut = next(
+                (
+                    i
+                    for i in range(end, start, -1)
+                    if text[i - 1].isspace() or text[i - 1] in ".!?。！？"
+                ),
+                end,
+            )
+        yield text[start:cut]
+        start = cut
+    yield text[start:]
 
 
 @dataclass
@@ -306,47 +327,62 @@ class _SynthesizeStream(tts.SynthesizeStream):
         duration = 0.0
         try:
             async for event in sentences:
-                sentence = event.token
-                text = sentence.strip()
-                if not text:
-                    continue
-                self._mark_started()
-                sentence_start = duration
-                leading = sentence[: len(sentence) - len(sentence.lstrip())]
-                trailing = sentence[len(sentence.rstrip()) :]
-                has_timing = False
-                async with self._typecast.synthesize(
-                    text, conn_options=self._sentence_conn_options
-                ) as chunked:
-                    async for audio in chunked:
-                        for timed in audio.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []):
-                            if not isinstance(timed, TimedString):
-                                continue
+                for part in _split_text(event.token):
+                    text = part.strip()
+                    if not text:
+                        if part:
                             output_emitter.push_timed_transcript(
-                                TimedString(
-                                    (leading if not has_timing else "") + timed,
-                                    start_time=sentence_start + timed.start_time
-                                    if is_given(timed.start_time)
-                                    else NOT_GIVEN,
-                                    end_time=sentence_start + timed.end_time
-                                    if is_given(timed.end_time)
-                                    else NOT_GIVEN,
-                                )
+                                TimedString(part, start_time=duration)
                             )
-                            has_timing = True
-                        output_emitter.push_frame(audio.frame)
-                        duration += audio.frame.duration
-                if not has_timing:
-                    output_emitter.push_timed_transcript(
-                        TimedString(sentence, start_time=sentence_start)
+                        continue
+                    self._mark_started()
+                    duration = await _forward_chunk(
+                        output_emitter,
+                        self._typecast.synthesize(text, conn_options=self._sentence_conn_options),
+                        duration,
+                        leading=part[: len(part) - len(part.lstrip())],
+                        trailing=part[len(part.rstrip()) :],
                     )
-                elif trailing:
-                    output_emitter.push_timed_transcript(TimedString(trailing, start_time=duration))
-                output_emitter.flush()
             await producer
         finally:
             await utils.aio.cancel_and_wait(producer)
             await sentences.aclose()
+
+
+async def _forward_chunk(
+    emitter: tts.AudioEmitter,
+    chunked: ChunkedStream,
+    duration: float,
+    *,
+    leading: str = "",
+    trailing: str = "",
+) -> float:
+    start = duration
+    has_timing = False
+    async with chunked:
+        async for audio in chunked:
+            for timed in audio.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []):
+                if not isinstance(timed, TimedString):
+                    continue
+                emitter.push_timed_transcript(
+                    TimedString(
+                        (leading if not has_timing else "") + timed,
+                        start_time=start + timed.start_time
+                        if is_given(timed.start_time)
+                        else NOT_GIVEN,
+                        end_time=start + timed.end_time if is_given(timed.end_time) else NOT_GIVEN,
+                    )
+                )
+                has_timing = True
+            emitter.push_frame(audio.frame)
+            duration += audio.frame.duration
+    if not has_timing:
+        emitter.push_timed_transcript(
+            TimedString(leading + chunked.input_text + trailing, start_time=start)
+        )
+    elif trailing:
+        emitter.push_timed_transcript(TimedString(trailing, start_time=duration))
+    return duration
 
 
 class ChunkedStream(tts.ChunkedStream):
@@ -358,10 +394,15 @@ class ChunkedStream(tts.ChunkedStream):
         tts: TTS,
         input_text: str,
         conn_options: APIConnectOptions,
+        opts: _TTSOptions | None = None,
     ) -> None:
+        self._part_conn_options = conn_options
+        if len(input_text) > _MAX_TEXT_LENGTH:
+            # Retry individual HTTP requests, not the whole sequence after audio was sent.
+            conn_options = replace(conn_options, max_retry=0)
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._tts: TTS = tts
-        self._opts = replace(tts._opts)
+        self._opts = replace(opts if opts is not None else tts._opts)
         self._word_cursor = 0
         self._word_tracking = True
         self._last_word = ""
@@ -373,6 +414,30 @@ class ChunkedStream(tts.ChunkedStream):
         Fetches audio from Typecast API and emits it in chunks.
         """
         request_id = utils.shortuuid()
+        if len(self._input_text) > _MAX_TEXT_LENGTH:
+            output_emitter.initialize(
+                request_id=request_id,
+                sample_rate=self._opts.sample_rate,
+                num_channels=NUM_CHANNELS,
+                mime_type="audio/pcm",
+            )
+            duration = 0.0
+            for part in _split_text(self._input_text):
+                if not part.strip():
+                    output_emitter.push_timed_transcript(TimedString(part, start_time=duration))
+                    continue
+                duration = await _forward_chunk(
+                    output_emitter,
+                    ChunkedStream(
+                        tts=self._tts,
+                        input_text=part,
+                        conn_options=self._part_conn_options,
+                        opts=self._opts,
+                    ),
+                    duration,
+                )
+            return
+
         self._word_cursor = 0
         self._word_tracking = True
         self._last_word = ""
@@ -492,6 +557,7 @@ class ChunkedStream(tts.ChunkedStream):
                 status_code=e.status,
                 request_id=request_id,
                 body=None,
+                retryable=not sent_audio,
             ) from None
         except Exception as e:
             if isinstance(e, APIError):
