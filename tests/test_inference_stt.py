@@ -446,6 +446,18 @@ def test_meta_keyterms_map_to_keywords() -> None:
     ) == {"keywords": ["LiveKit", "Aura"]}
 
 
+def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    merged = _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": configured},
+        session_keyterms=["product-0", "x" * 201, "Acme Support", "Overflow"],
+    )
+    # configured first and untouched; a duplicate and an over-long term are skipped;
+    # only one session term fits under the 1,000 cap
+    assert merged == {"keywords": [*configured, "Acme Support"]}
+
+
 # -- transcript events --
 
 

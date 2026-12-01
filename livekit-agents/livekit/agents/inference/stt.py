@@ -284,6 +284,11 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
     return None
 
 
+# The gateway refuses a Muse session whose keywords break either limit (MetaOptions).
+_META_MAX_KEYWORDS = 1000
+_META_MAX_KEYWORD_CHARS = 200
+
+
 def _keyterms_extra_for_model(
     model: NotGivenOr[str],
     *,
@@ -314,6 +319,15 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
+    if isinstance(model, str) and model.startswith("meta/"):
+        # configured keywords pass through as given; session terms fill what room is left
+        keywords = list(dict.fromkeys(existing))
+        for term in session_keyterms:
+            if len(keywords) >= _META_MAX_KEYWORDS:
+                break
+            if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
+                keywords.append(term)
+        return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
 
 
