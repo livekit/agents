@@ -311,6 +311,19 @@ def test_session_create_maps_fallback_models_exactly(
     }
 
 
+@pytest.mark.parametrize(
+    "model", ["google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts"]
+)
+def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
+    tts = _make_tts(model, voice="Kore", extra_kwargs={"style": "calm and warm"})
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["model"] == model
+    assert payload["voice"] == "Kore"
+    assert payload["extra"] == {"style": "calm and warm"}
+
+
 def _fallback_notice(**overrides: Any) -> dict[str, Any]:
     return {
         "type": "fallback_activated",
