@@ -72,6 +72,8 @@ class Steer:
             writes the arguments. The LLM always gets that step after ``tool_calls``,
             whatever they return, unless one of them hands off.
 
+    A ``Steer`` with nothing in it, such as ``Steer("")``, is ignored with a warning.
+
     A tool the active agent doesn't have, or arguments the tool rejects, fail the check:
     the handler's ``on_error`` decides whether the reply goes ahead unsteered. The
     arguments of a tool defined with ``raw_schema`` are only checked for the parameters
@@ -587,6 +589,13 @@ class DecisionGuardrail:
         if isinstance(verdict, Block) and check.hook in ("user_turn", "agent_sentence"):
             return verdict
         if isinstance(verdict, Steer) and check.hook == "user_turn":
+            if not verdict.instructions and not verdict.tool_calls and verdict.tool_choice is None:
+                # e.g. instructions built from data that turned out empty
+                logger.warning(
+                    "guardrail handler returned a Steer with nothing in it, ignoring it",
+                    extra={"hook": check.hook, "handler": check.name},
+                )
+                return None
             if validate_steer is not None:
                 try:
                     validate_steer(verdict)

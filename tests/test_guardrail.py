@@ -181,8 +181,30 @@ def test_combine_adds_up_tool_calls_and_keeps_the_first_conflicting_value() -> N
 def test_steer_needs_something_to_change() -> None:
     with pytest.raises(ValueError, match="instructions, tool_calls or tool_choice"):
         Steer()
-    # empty instructions change nothing, but a handler may build them from data
+    # a handler may build the instructions from data, so empty ones don't raise
     assert Steer("") == Steer(instructions="")
+
+
+async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def no_instructions(ev: DecisionEvaluated) -> Steer:
+        return Steer("")
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def no_tools(ev: DecisionEvaluated) -> Steer:
+        return Steer("", tool_calls={})
+
+    with caplog.at_level("WARNING", logger="livekit.agents"):
+        assert await _run_user_turn(session, "hello") is None
+    ignored = [r for r in caplog.records if "nothing in it" in r.getMessage()]
+    handlers = [r.__dict__["handler"].rpartition(".")[2] for r in ignored]
+    assert handlers == ["no_instructions", "no_tools"]
+    await guardrail.aclose()
 
 
 @pytest.mark.parametrize(
