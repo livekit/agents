@@ -3,7 +3,7 @@
 Support for [Talking Avatar](https://talking-avatar.dev) realistic avatars: a photorealistic avatar that joins the
 room and speaks your agent's voice, with lip sync, from any LLM, TTS or realtime model.
 
-See the [Talking Avatar LiveKit docs](https://docs.talking-avatar.dev/realistic-avatars/livekit) for more information.
+See the [Talking Avatar integration docs](https://docs.livekit.io/agents/models/avatar/plugins/talkingavatar/) for more information.
 
 ## Installation
 

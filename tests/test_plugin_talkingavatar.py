@@ -114,6 +114,41 @@ async def test_back_to_back_segments_share_one_run():
     assert abs(started[1].created_at - (time.time() - 0.3)) < 0.05  # it began 0.3 s before the end
 
 
+async def test_each_run_is_reported_as_progress():
+    out, _, _, _ = _output()
+    log: list = []
+    out.on("playback_progressed", lambda ev: log.append(("progress", ev.offset, ev.duration)))
+    out.on("playback_finished", lambda ev: log.append(("finished", ev.playback_position)))
+
+    def rounded() -> list:
+        return [(k, *(round(v, 3) for v in vs)) for k, *vs in log]
+
+    await out.capture_frame(_frame(0.2))
+    out._on_event({"type": "speech_started"})
+    out._on_event({"type": "speech_ended", "playedMs": 200})  # the TTS fell behind
+    await out.capture_frame(_frame(0.2))
+    out.flush()
+    await out.capture_frame(_frame(0.3))  # queued back to back with it
+    out.flush()
+    out._on_event({"type": "speech_started"})
+    out._on_event({"type": "speech_ended", "playedMs": 500})  # one run for the rest of both
+    assert rounded() == [
+        ("progress", 0.0, 0.2),
+        ("progress", 0.2, 0.2),
+        ("finished", 0.4),
+        ("progress", 0.0, 0.3),  # only once the segment before it has finished
+        ("finished", 0.3),
+    ]
+
+    await out.capture_frame(_frame(1.0))
+    out.flush()
+    out._on_event({"type": "speech_started"})
+    out.clear_buffer()
+    log.clear()
+    out._on_event({"type": "cleared", "playedMs": 300})
+    assert rounded() == [("progress", 0.0, 0.3), ("finished", 0.3)]
+
+
 async def test_interruption_reports_what_was_heard():
     out, ch, _, finished = _output()
     await out.capture_frame(_frame(1.0))

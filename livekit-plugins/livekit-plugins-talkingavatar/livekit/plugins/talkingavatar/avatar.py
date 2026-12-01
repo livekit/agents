@@ -279,9 +279,23 @@ async def _wait_ready(ws: aiohttp.ClientWebSocketResponse) -> None:
 class _Segment:
     pushed: float = 0.0  # seconds of audio sent
     heard: float = 0.0  # seconds the avatar reported as played
+    heard_at: float = 0.0  # when the last of them played
+    reported: float = 0.0  # seconds reported through on_playback_progressed
     flushed: bool = False
     started: bool = False
     clearing: bool = False
+
+
+def _credit(segments: list[_Segment], played: float) -> None:
+    """Credit a run of ``played`` seconds that ended just now to the segments, in order."""
+    at = time.time() - played
+    for seg in segments:
+        take = min(played, seg.pushed - seg.heard)
+        if take > 0:
+            seg.heard += take
+            played -= take
+            at += take
+            seg.heard_at = at
 
 
 class _AvatarAudioOutput(AudioOutput):
@@ -350,11 +364,11 @@ class _AvatarAudioOutput(AudioOutput):
                 self._segments[0].started = True
                 self.on_playback_started(created_at=time.time())
         elif kind == "speech_ended":
-            self._credit(list(self._segments), event.get("playedMs", 0) / 1000)
+            _credit(list(self._segments), event.get("playedMs", 0) / 1000)
             self._finish_heard()
         elif kind == "cleared":
             cut = self._clears.popleft() if self._clears else []
-            self._credit(cut, event.get("playedMs", 0) / 1000)
+            _credit(cut, event.get("playedMs", 0) / 1000)
             for seg in cut:
                 self._finish(seg, interrupted=True)
 
@@ -362,13 +376,14 @@ class _AvatarAudioOutput(AudioOutput):
         self._closed = True
         self._finish_all()
 
-    @staticmethod
-    def _credit(segments: list[_Segment], played: float) -> None:
-        for seg in segments:
-            take = min(played, seg.pushed - seg.heard)
-            if take > 0:
-                seg.heard += take
-                played -= take
+    def _report_heard(self, seg: _Segment) -> None:
+        # called once the segments before it have finished, so the stretch lands in the right segment
+        duration = seg.heard - seg.reported
+        if duration > 0:
+            self.on_playback_progressed(
+                started_at=seg.heard_at - duration, offset=seg.reported, duration=duration
+            )
+            seg.reported = seg.heard
 
     def _finish_heard(self) -> None:
         while self._segments:
@@ -378,6 +393,7 @@ class _AvatarAudioOutput(AudioOutput):
                 # avatar sent no speech_started of its own: it started `heard` seconds before now
                 seg.started = True
                 self.on_playback_started(created_at=time.time() - seg.heard)
+            self._report_heard(seg)
             if seg.clearing or not seg.flushed or seg.heard < seg.pushed - _PLAYED_TOLERANCE:
                 return
             self._finish(seg, interrupted=False)
@@ -390,5 +406,6 @@ class _AvatarAudioOutput(AudioOutput):
 
     def _finish(self, seg: _Segment, *, interrupted: bool) -> None:
         self._segments.remove(seg)
+        self._report_heard(seg)
         position = seg.pushed if not interrupted else min(seg.heard, seg.pushed)
         self.on_playback_finished(playback_position=position, interrupted=interrupted)
