@@ -1,0 +1,21 @@
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_1929df0914abed::t_e7ede532eef114 416-417,2014,2139-2140,2932-2933,2943-2982,3057-3059
+tests/test_agent_interruptions.py
+  s_1929df0914abed::t_772a012976c547 20,22,39,61-68,766-978
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "79619be575f5f2078a8d27722e7de6c8a6a4dd84",
+  "prompts": {},
+  "sessions": {
+    "s_1929df0914abed": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_1929df0914abed",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
