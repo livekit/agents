@@ -518,3 +518,40 @@ async def test_stt_aclose_closes_only_the_client_it_owns(make_stt: Any, owns_cli
     await stt.aclose()
 
     assert stt._client.is_closed() is owns_client
+
+
+@pytest.mark.parametrize(
+    "model, effort",
+    [
+        ("gpt-5", "minimal"),
+        ("gpt-5.6-sol", "none"),
+        ("gpt-6-sol", "none"),
+        ("gpt-6-luna", "none"),
+        ("gpt-6.1-sol", "low"),
+        ("gpt-4.1", None),
+        ("openai/gpt-5", None),  # another host's name for it: no OpenAI default
+    ],
+)
+def test_default_reasoning_effort_follows_the_shared_table(model: str, effort: str | None) -> None:
+    chat = LLM(model=model, api_key="sk-test")
+    resp = responses.LLM(model=model, api_key="sk-test", use_websocket=False)
+
+    if effort is None:
+        assert not chat._opts.reasoning_effort
+        assert not resp._opts.reasoning
+    else:
+        assert chat._opts.reasoning_effort == effort
+        assert resp._opts.reasoning.effort == effort
+
+
+def test_explicit_reasoning_effort_is_kept() -> None:
+    chat = LLM(model="gpt-6.1-sol", api_key="sk-test", reasoning_effort="high")
+    resp = responses.LLM(
+        model="gpt-6.1-sol",
+        api_key="sk-test",
+        use_websocket=False,
+        reasoning=openai.types.Reasoning(effort="high"),
+    )
+
+    assert chat._opts.reasoning_effort == "high"
+    assert resp._opts.reasoning.effort == "high"

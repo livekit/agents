@@ -57,7 +57,7 @@ from .models import (
     TelnyxChatModels,
     TogetherChatModels,
     XAIChatModels,
-    _supports_reasoning_effort,
+    _default_reasoning_effort,
 )
 from .utils import AsyncAzureADTokenProvider
 
@@ -136,20 +136,11 @@ class LLM(llm.LLM):
         """
         super().__init__()
 
-        if not is_given(reasoning_effort) and _supports_reasoning_effort(model):
-            if model in [
-                "gpt-5.1",
-                "gpt-5.2",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.5",
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-            ]:
-                reasoning_effort = "none"
-            else:
-                reasoning_effort = "minimal"
+        if (
+            not is_given(reasoning_effort)
+            and (effort := _default_reasoning_effort(model)) is not None
+        ):
+            reasoning_effort = effort
 
         self._opts = _LLMOptions(
             model=model,
