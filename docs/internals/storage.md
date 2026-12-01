@@ -10,6 +10,37 @@ Application-facing field saves and independently committed business records
 follow the [context transaction contract](../persistence.md#application-records-and-transactions).
 The storage sections below define how managed transport writes are implemented.
 
+## Task storage separation (proposed)
+
+The [task design](../proposals/a2a-tasks.md) changes the current transport coupling described
+below. It is a docs-only target, not a schema migration. Admission and retry deduplication
+must use request receipts even when no task exists; execution attempts retain their own
+IDs. Logical task identity is optional until work is accepted and stable across attempts.
+
+Persist task input, serializable continuation, pending-input occurrence, terminal output,
+handler/state version, wakeup facts and fenced execution ownership. Create/transition state
+before publishing it. Promotion links the existing receipt to one task atomically; retries
+on another worker return the same context and saved Message or task. A stale owner cannot
+complete or resume canceled work. Do not silently merge waiting work into a new message's task.
+
+A waiting task holds no lease, process, browser object or stream. Independent execution
+ownership redispatches recorded work after a valid input/event/timer. Define storage parity,
+durable wakeups, retention beyond thread idle TTL, and handler migration before claiming
+week-long execution. Task records alone are not a workflow executor. External effects still
+need operation-specific idempotency.
+
+A managed tool returning TaskHandle also needs a durable conversation attachment. Persist
+originating calls, task reference, observed revisions/cursor and pending-input correlation
+before acknowledging the tool result. Reconcile task snapshots with new events to cover
+completion racing subscription. Recover start-before-return through accepted request/origin
+receipts; do not launch another task after an ambiguous start. Repeated attachment must not
+multiply deliveries, and answer reservation must remain single-consumption across observers.
+The exact storage/transaction design remains part of implementation review.
+
+The table/schema and per-message TaskWrite path below describe the current implementation.
+Their migration must preserve history, request batching, authorization, fencing and
+worker-loss handling while removing mandatory task rows. Exact schema/resume APIs await review.
+
 ## Configuration
 
 `Storage` is a host-neutral Rust trait, exposed as the public abstract storage
@@ -706,7 +737,7 @@ One journal per thread, shared by every partition. Each event carries:
 
 | Event                     | What it records                                                                                                       |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `run_started`             | a run began: its task id and channel. A `run_started` with no `run_ended` after it is how an interrupted run is found |
+| `run_started`             | a run began: its optional task id and channel. A `run_started` with no `run_ended` after it is how an interrupted run is found |
 | `run_ended`               | how the run ended: `outcome` (`completed`, `input-required`, `failed`, `canceled`, `rejected`) and `reason`           |
 | `usage`                   | the run's model requests, tokens and tool calls                                                                       |
 | `conversation_item_added` | an item entered the history: a message, a function call, a function call output                                       |

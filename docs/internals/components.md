@@ -20,6 +20,20 @@ ReplyExecution contains an explicit pure plan and resource snapshot; execution d
 dereference into decision state. Related speech attribution and completion facts share one
 activity-owned history, including the intentional late-event retention window.
 
+### Task lifecycle owner (proposed)
+
+The [task design](../proposals/a2a-tasks.md) makes tracked work independent of message
+admission and A2A encoding. Shared Rust decisions own task lifecycle, input/terminal
+transitions and recovery policy; runtime performs claims, wakeups, host calls and I/O.
+Bindings adapt generated contracts without a Python-only task manager. Exact module and
+ABI changes await design approval.
+
+Conversation owners retain task/call/input references and choose presentation. They do not
+replace task IDs on every human turn. A2A projects the same task identity remotely; direct
+Messages and ordinary tools require no task. Request receipts own deduplication even in
+taskless turns. Existing component descriptions below identify current implementation;
+the new lifecycle must preserve scheduling, handoff, cancellation and fencing contracts.
+
 ### State ownership
 
 | Fact | Authority |

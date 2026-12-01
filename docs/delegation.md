@@ -11,6 +11,32 @@ Those observations belong to the conversation's [SessionState](session-state.md)
 The [edge cases](#edge-cases) define question routing, corrections, interruption and mixed-channel
 behavior. **Unspecified** marks details this contract does not define.
 
+## Declared tasks and direct messages (proposed)
+
+The [task design](proposals/a2a-tasks.md) unifies declared local work and A2A task exposure,
+replacing `AsyncToolset` with `@task` / `.as_tool()`. Implementation awaits docs approval.
+A task gives unfinished work an owner while the frontend remains conversational. It can
+span many tools and input exchanges. Local task tools reuse async-tool execution; remote
+communication continues through RemoteAgent. Do not create outer and inner tasks for one
+exposed execution.
+
+A remote may return a direct Message or accepted Task. Messages stay messages; a tool call
+or question in prose does not automatically supply a task lifecycle. An explicit backend
+input outcome suspends its current task and routes the answer back to it. A structured
+agent output can provide that signal without an `ask_customer` tool. Preserve native nested
+input and approval state before mapping completed application output; see the
+[Tau backend design](proposals/a2a-tasks.md#tau-backend-and-imported-agents).
+
+Frontend close detaches observation. Durable execution, wakeups and retention belong to the
+work owner; saving a remote reference or returning `Working` does not schedule custom code.
+
+For declared work, returning a `TaskHandle` from a function tool attaches progress, input
+requests and terminal outcomes to the conversation. `.as_tool()` uses this same mechanism.
+The frontend receives updates without a compulsory model call or announcement for each one.
+Handoff preserves attachment; reconnect reconciles saved references and current task state.
+Remote task observations follow the same ownership/presentation principles without passing
+a Python handle over A2A. See the [handle contract](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
 ## Configure a frontend
 
 ```python

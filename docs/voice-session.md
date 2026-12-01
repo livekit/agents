@@ -5,6 +5,25 @@ models, turn detection and audio. It runs an `Agent`, and it runs it in the
 same thread a text endpoint uses, so a call and a text in one thread
 share one history and one state.
 
+## Task tools and session ownership (proposed)
+
+The [task design](proposals/a2a-tasks.md#ownership-and-asynctoolset-migration) replaces
+`AsyncToolset` with declared work exposed as `task_fn.as_tool()`. The migration is proposed,
+not implemented in this docs PR. Session-owned task tools retain work across agent handoffs
+and publish progress/questions/results to the current frontend. Speech interruption stops
+speech, not the task. Explicit task cancellation selects business work separately.
+
+The frontend can acknowledge work, handle casual conversation, and ask a task's question
+without holding the speaking turn until completion. Validated answers continue the original
+task. Returning a `TaskHandle` from a function tool attaches these updates to the
+conversation; `.as_tool()` is shorthand for starting work and returning that handle.
+Updates do not automatically produce speech or model calls: preserve pacing, batch progress
+and avoid duplicate announcements across agent handoffs. A restored conversation reconciles
+current status, pending input and terminal results before subscribing to later events.
+A closed session detaches presentation; durable work needs its own execution owner,
+storage and redispatch. An in-memory session cannot promise restart recovery. Ordinary tools
+remain available without tasks, and VoiceTask remains a temporary live interaction.
+
 ## The voice door
 
 ```python

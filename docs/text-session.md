@@ -7,6 +7,23 @@ child returns its accepted output to the parent's originating tool call.
 Agent definitions and TextSession configuration are reusable. Conversation state belongs to
 an explicitly bound store. Without a binding, a run starts a fresh conversation.
 
+## Conversation alongside tracked work (proposed)
+
+The [task proposal](proposals/a2a-tasks.md) introduces `@task` / `.as_tool()` and taskless
+A2A conversation; implementation awaits approval. TextSession can invoke declared work and
+retain its task/input references while continuing unrelated turns. Returning a `TaskHandle`
+from a managed function tool establishes this attachment and resolves the originating call
+with a started/status result; `.as_tool()` uses the same path. Later updates belong to the
+conversation, not the now-finished tool invocation. A later request restores the attachment
+and reconciles current status and pending input before observing subsequent updates. Ordinary messages,
+function tools and local child-agent frames do not each need an A2A task.
+
+Native input outcomes retain their recorded continuation. An answer reaches that same work;
+a side question does not complete it or create a replacement. A completed agent invocation
+is a task result only when the execution/adapter treats it as final. Taskless completed
+turns become Messages at a hybrid endpoint. Persistence of the conversation is independent
+of task creation, and application saves remain explicit.
+
 ## Running a conversation
 
 ```python

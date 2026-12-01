@@ -1,5 +1,9 @@
 # AgentServer and entrypoints
 
+> **Task design under review.** Task identity, hybrid replies and ownership changes here
+> describe [the proposed API](proposals/a2a-tasks.md). The current runtime still creates tasks
+> before handlers run and exports `AsyncToolset`. Implementation awaits docs approval.
+
 `AgentServer` serves application entrypoints. Modules can declare doors on
 an `AgentHandler` and the server assembles them. Text endpoints receive A2A
 requests; voice entrypoints attach a `VoiceSession` to a room. Both receive
@@ -32,18 +36,22 @@ async def text(ctx: A2ASessionContext) -> RunResult[Appointment]:
     return result
 ```
 
-Return the full `RunResult` so the transport can map `status="input_required"`
-and `question` to A2A `input-required`, `status="completed"` and `output`
-to a completed task artifact, or `status="no_output"` to a completed task with
-no artifact. The handler saves application fields explicitly
-before returning either result.
+Return the full `RunResult` so native input/approval continuations survive. In the proposed
+hybrid mapping, `status="input_required"` creates or suspends one task. A normal completed
+result becomes a Message when no task exists, or the task's final artifact when it owns the
+work. A no-output turn does not manufacture a business task. Explicit handler transitions
+can request task semantics; see [handler outcomes](#handler-outcomes). Save application
+fields explicitly before returning either result.
 
 Called once per turn with the agent's partition already loaded; a batched burst
 is one call. The return value is the answer, or the handler is an async generator
-that streams it (below); the framework commits the partition and delivers it. A handler that raises ends the task `failed`.
+that streams it (below); the framework commits the partition and delivers it. A handler
+that raises fails its existing task; a taskless failure is a request error, not a fabricated task.
 
-A handler that streams its answer is an async generator (`AsyncIterator[str]`)
-yielding the text as it is produced:
+The following existing streaming handler uses task artifact chunks. Under hybrid A2A it
+requires task ownership before forwarding chunks, or buffers text into a final Message.
+Do not emit task events without a task ID. Exact pre-promotion streaming API is a review gate.
+A handler that streams its answer is an async generator (`AsyncIterator[str]`):
 
 ```python
 @server.a2a_session(endpoint="travel-desk", description="Plans trips.")
@@ -104,7 +112,7 @@ checkpoints shared conversation state; save application fields explicitly.
 | `message_history`   | the agent's history so far                                                                                           |
 | `store`             | managed storage for explicit application-context load/save |
 | `thread`           | the durable thread; see [threads.md](threads.md)                                                                  |
-| `task_id`           | the A2A task this turn answers                                                                                       |
+| `task_id`           | optional: the tracked work this turn answers; absent for taskless conversation                                                                                       |
 | `tasks`             | the partition's recent tasks                                                                                              |
 | `caller_history`    | a delegating caller's conversation, when it sent one; see [multi-agent composition](agents.md#working-with-other-agents)                           |
 | `update(text)`      | a progress message to the client while the turn runs                                                                 |
@@ -136,10 +144,13 @@ reaches, crosses to the turn in the order the handler awaited it:
 - **A departed client.** A client that disconnects or stops reading does not stop the
   turn. The handler keeps running, its reports are dropped from that client's stream
   (`update()` texts still reach the journal), and the answer is committed and
-  available to a later `tasks/get`. Exact tool output still needs a live boundary to accept it;
+  available to `tasks/get` for real tasks, or retry recovery through the saved request
+  receipt for Message replies. Exact tool output still needs a live boundary to accept it;
   a missing observer can fail its delivery waiter without canceling the business task.
-- **After the answer.** A task the handler left running reports into nothing:
-  its reports are dropped, and a checkpoint returns "yield" at once.
+- **After the answer.** Current handler reports cannot outlive their output boundary.
+  The proposed durable task runner owns later work independently and records progress/results
+  for future observation. Returning `Working` alone does not schedule that runner or persist
+  an arbitrary Python continuation. See [durability](proposals/a2a-tasks.md#durability-and-deployment).
 
 | Decorator parameter                 | What                                                                                                                                     |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -542,8 +553,19 @@ InputRequired(question)          # waiting on the person; asked in the facing ag
 Working(message=None)            # transport working status; no Python checkpoint
 ```
 
-When returned as handler transitions, these map to A2A task states `completed`, `failed`, `rejected`,
-`input-required` and `working`.
+When returned as handler transitions, these request task semantics: create tracked work if
+absent, otherwise transition the existing task. `InputRequired` creates only when necessary.
+Returning a normal value or completed `RunResult` without task ownership instead returns a
+Message. Tool returns retain their tool meanings; they do not unconditionally create tasks.
+
+Declared `@task` work owns its lifecycle independently of the HTTP handler. Exposing it over
+A2A preserves that execution's task ID rather than allocating an outer task. Exact endpoint
+registration/direct-start APIs remain in [design review](proposals/a2a-tasks.md).
+
+For a model-driven backend, configure `output_type` to distinguish an application question
+from a final result, then map the completed output to `InputRequired` or `Completed` here.
+First propagate native noncompleted run outcomes. A special `ask_customer` tool is unnecessary;
+see the [Tau integration](proposals/a2a-tasks.md#tau-backend-and-imported-agents).
 
 ## A message while a turn is running
 
@@ -555,10 +577,10 @@ is set. Otherwise the channel is `livekit/channel`, or `a2a` when absent.
 | Policy       | Behaviour                                                                                                                                                                                                                                                                      | Default for                      |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- |
 | `queue`      | each message waits for the running turn, then gets its own turn and its own reply, in the order the messages arrived; nothing merged, nothing cancelled                                                                                                                       | `a2a`, `delegation`, and unlisted channels |
-| `batch`      | the message is queued in the partition's inbox; after `debounce`, every queued message is answered in one turn. The reply goes on the last message's task; the earlier ones complete with no artifact and `livekit/mergedInto` pointing at it                                     | `sms`, `whatsapp`, `email`       |
+| `batch`      | messages are queued and answered together after `debounce`; correlate their request receipts without manufacturing or merging business tasks. Task-addressed input retains its selected task identity; conflicting task destinations must remain separate                                     | `sms`, `whatsapp`, `email`       |
 | `concurrent` | runs take no lease and may overlap; they append to the history and cannot save application fields or routing state. Only for endpoints that do not write application data                                                                                                                                      | opt-in                           |
-| `reject`     | the request fails with `UnsupportedOperationError`, whose data names the running task as `runningTaskId`; no task is created. The client cancels the running task first                                                                                                      | opt-in                           |
-| `live` | one managed conversation serializes model turns while admitted tool bodies continue; each incoming message retains its own task and result source | opt-in |
+| `reject`     | the request fails with `UnsupportedOperationError`; include `runningTaskId` only when actual tracked work exists. Rejecting admission does not create a task                                                                                                      | opt-in                           |
+| `live` | one managed conversation serializes model turns while admitted tool bodies continue; each incoming message retains its request/result correlation and optional task destination | opt-in |
 
 ```python
 @server.a2a_session(
@@ -597,7 +619,8 @@ can run another turn; model invocations are serialized. The tool's progress, exa
 checkpoint and final result keep their original task and handler output boundary. An unrelated
 turn cannot consume them. Finalizing a handler waits for its admitted output.
 
-A new unaddressed message reaches the current local agent and keeps its own transport task.
+A new unaddressed message reaches the current local agent without automatically creating a task.
+Recognized answers continue their original waiting work; side conversation remains taskless.
 An explicit `taskId` selects existing work under the [A2A continuation contract](protocol/a2a.md#answering-a-task).
 Canceling one task targets that task's owned work; it does not cancel other admitted tasks.
 An opaque handler that has not entered managed execution still owns its own cancellation and

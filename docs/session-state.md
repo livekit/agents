@@ -4,6 +4,33 @@
 private model context, the dialogue the person experienced, and observed communication with
 remote agents. Agents and models remain application-supplied configuration.
 
+## Declared work and conversation ownership (proposed)
+
+The [task proposal](proposals/a2a-tasks.md) adds `@task` / `.as_tool()` as the successor to
+`AsyncToolset`; no runtime changes ship here. A conversation retains references to tracked
+work, its originating call and pending inputs. Execution ownership is separate from which
+agent currently speaks. Handoff changes presentation, not task identity or its question's
+destination. Ending a voice session detaches presentation without implicitly canceling
+durable work.
+
+Returning `TaskHandle` from a managed function tool establishes that conversation attachment;
+`task.as_tool()` uses the same mechanism. Retain originating call references, task identity,
+observed revisions/cursors and pending input. Repeated returns attach once per conversation,
+not another task/subscription. On restore, reconcile current state before observing later
+updates; do not restart the work. Validated multiple observers do not gain ownership or
+permission merely by possessing a handle. See the
+[attachment contract](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
+Keep local agent frames/calls, remote communication records and declared task executions
+distinct. A task can contain ordinary tools and local child calls without making each one
+another task. A direct remote Message remains a message. Retain optional task IDs on
+requests and tool activity rather than fabricating a task for every message.
+
+Framework checkpoints save accepted continuation state, not Python stacks or live browser
+objects. The task runner owns execution attempts/wakeups; SessionState owns conversation
+references and input/presentation routing. Restore these references without blindly
+replaying uncertain sends, speech or business effects.
+
 ## Use the existing context binding
 
 Declare a persisted state field beside application data and services:

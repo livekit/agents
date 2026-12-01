@@ -35,6 +35,11 @@ Use [development](development.md) for installation, builds, checks and review co
 
 ## Design proposals
 
+[Tasks and conversational A2A](../proposals/a2a-tasks.md) replaces `AsyncToolset` with
+`@task` / `.as_tool()`, separates request execution from tracked work, and defines the
+durability requirements for local and remote tasks. It includes the Tau adapter and the
+remaining execution/state API decisions. Implementation awaits docs review and approval.
+
 [Shared RoomIO](../proposals/room-io.md) is the alignment proposal for room bindings
 shared by voice, translation, transcription and application-defined sessions.
 It covers shared ownership and bindings with existing legacy protocols; a new
