@@ -19,7 +19,12 @@ from openai.types.realtime import (
     ConversationItemDeleteEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemTruncateEvent,
+    RealtimeConversationItemFunctionCall,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
@@ -1372,6 +1377,49 @@ def _offline_session() -> tuple[RealtimeSession, list[Any]]:
 
     session.send_event = send_event  # type: ignore[method-assign,assignment]
     return session, sent
+
+
+async def test_late_events_of_an_interrupted_response_leave_the_next_one_running() -> None:
+    """The last audio and response.done of a replaced response never reach the new one."""
+    session, _ = _offline_session()
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session._current_generation = None
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.emit = lambda _, ev: generations.append(ev)  # type: ignore[method-assign,misc]
+
+    def created(response_id: str) -> None:
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created", event_id="e", response={"id": response_id}
+            )
+        )
+
+    created("resp_a")
+    created("resp_b")
+    session._handle_response_audio_delta(
+        ResponseAudioDeltaEvent.construct(
+            type="response.output_audio.delta", response_id="resp_a", item_id="a", delta="AAAA"
+        )
+    )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+    call = RealtimeConversationItemFunctionCall(
+        id="call_item", call_id="call", name="get_weather", arguments="{}", type="function_call"
+    )
+    session._handle_response_output_item_done(
+        ResponseOutputItemDoneEvent.construct(
+            type="response.output_item.done", response_id="resp_b", item=call
+        )
+    )
+
+    first, second = generations
+    assert [c async for c in first.function_stream] == []
+    function_ch = cast(utils.aio.Chan[llm.FunctionCall], second.function_stream)
+    assert function_ch.recv_nowait().name == "get_weather"
 
 
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
