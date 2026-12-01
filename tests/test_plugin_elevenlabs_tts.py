@@ -1027,7 +1027,7 @@ async def test_dialogue_recv_loop_parses_audio_and_alignment() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first_ms", "second_ms"), [(1100, 400), (800, 730)])
+@pytest.mark.parametrize(("first_ms", "second_ms"), [(1100, 400), (800, 730), (1050, 40)])
 async def test_dialogue_recv_loop_offsets_chunk_relative_alignment(
     first_ms: int, second_ms: int
 ) -> None:
@@ -1068,11 +1068,12 @@ async def test_dialogue_recv_loop_offsets_chunk_relative_alignment(
     )
 
     next_turn_ms = 500 + first_ms + second_ms
+    last_word_start = min(1600, next_turn_ms) / 1000
     assert [(w, w.start_time, w.end_time) for w in connection.emitter.timed_words] == [
         ("hi ", 0.5, 0.8),
         ("there ", 0.8, 1.4),
-        ("a ", 1.4, 1.6),
-        ("you ", 1.6, next_turn_ms / 1000),
+        ("a ", 1.4, last_word_start),
+        ("you ", last_word_start, min(2000, next_turn_ms) / 1000),
         ("bye ", next_turn_ms / 1000, (next_turn_ms + 400) / 1000),
     ]
 
