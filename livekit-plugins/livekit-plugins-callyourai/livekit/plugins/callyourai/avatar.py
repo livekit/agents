@@ -393,8 +393,6 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 )
                 # the agent's own voice stays in place; a session without video is not kept.
                 # Its id is dropped only once the API has ended it, so aclose() can still do so.
-                if self._room is not None:
-                    self._room.off("participant_disconnected", self._on_participant_disconnected)
                 if self._session_id is not None and not self._closing:
                     with contextlib.suppress(Exception):
                         await self._api.end_session(self._session_id)
@@ -472,6 +470,8 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
             return
         if self._room is None or not self._room.isconnected():
             return
+        if self._audio is None:
+            return  # the avatar never got the agent's speech (it did not arrive): nothing to recover
         if self._recovering is None or self._recovering.done():
             self._recovering = self._spawn(self._recover())
 

@@ -308,6 +308,25 @@ async def test_a_session_that_could_not_be_ended_is_left_for_aclose(
     assert avatar.session_id == "s1"
 
 
+async def test_only_an_avatar_that_has_the_agents_speech_is_recovered(
+    server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, url = server
+    avatar, _ = _started_avatar(stub, url, monkeypatch)
+    avatar._room.isconnected = lambda: True
+    spawned: list[Any] = []
+    monkeypatch.setattr(avatar, "_recover", lambda: "recover")
+    monkeypatch.setattr(avatar, "_spawn", spawned.append)
+    left = SimpleNamespace(identity=avatar.avatar_identity)
+
+    avatar._on_participant_disconnected(left)  # it never arrived: the agent speaks itself
+    assert spawned == []
+
+    avatar._audio = object()  # e.g. Live HD took over after the normal avatar did not arrive
+    avatar._on_participant_disconnected(left)
+    assert spawned == ["recover"]
+
+
 async def test_recovery_holds_new_speech_in_a_fresh_output(
     server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
