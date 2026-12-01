@@ -12,6 +12,7 @@ from livekit.agents import Agent, AgentSession, AgentTask, RunContext, function_
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm.async_toolset import AsyncToolset
 from livekit.agents.llm.chat_context import ChatContext, FunctionCall, FunctionCallOutput
+from livekit.agents.voice import ModelSettings
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import FunctionToolsExecutedEvent, SpeechCreatedEvent
 from livekit.agents.voice.generation import (
@@ -754,15 +755,33 @@ async def test_interrupted_tool_reply_adds_delivery_note_and_clears_on_completio
     actions.add_tts(0.5)
 
     session = create_session(actions)
-    agent = WeatherAgent()
+    seen_notes: list[list[str]] = []
+
+    class RecordingWeatherAgent(WeatherAgent):
+        def llm_node(
+            self,
+            chat_ctx: llm.ChatContext,
+            tools: list[llm.Tool],
+            model_settings: ModelSettings,
+        ):
+            seen_notes.append(_system_notes(chat_ctx))
+            return super().llm_node(chat_ctx, tools, model_settings)
+
+    agent = RecordingWeatherAgent()
 
     await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
 
-    notes = _system_notes(agent.chat_ctx)
-    assert len(notes) == 1, f"expected 1 delivery note after cut-off, got: {notes}"
-    note = notes[0].lower()
+    # Delivery note is injected into the turn's LLM context after cut-off, then cleared
+    # after an uninterrupted reply, without polluting persistent agent.chat_ctx.
+    notes_per_turn = [notes for notes in seen_notes if notes]
+    assert len(notes_per_turn) == 1, f"expected 1 turn with delivery note, got: {seen_notes}"
+    note = notes_per_turn[0][0].lower()
     assert "get_weather" in note
     assert "do not" in note or "already done" in note or "completed" in note
+    assert seen_notes[-1] == [], (
+        f"expected delivery note to clear on completion, got: {seen_notes[-1]}"
+    )
+    assert _system_notes(agent.chat_ctx) == []
 
 
 async def test_interrupted_async_tool_reply_adds_delivery_note() -> None:
@@ -770,10 +789,20 @@ async def test_interrupted_async_tool_reply_adds_delivery_note() -> None:
     knows what the user missed."""
     release_ev = asyncio.Event()
     deferred_reply_ev = asyncio.Event()
+    seen_notes: list[list[str]] = []
 
     class AsyncStatusAgent(Agent):
         def __init__(self) -> None:
             super().__init__(instructions="You are helpful.")
+
+        def llm_node(
+            self,
+            chat_ctx: llm.ChatContext,
+            tools: list[llm.Tool],
+            model_settings: ModelSettings,
+        ):
+            seen_notes.append(_system_notes(chat_ctx))
+            return super().llm_node(chat_ctx, tools, model_settings)
 
         @function_tool
         async def async_status(self, ctx: RunContext) -> str:
@@ -812,21 +841,28 @@ async def test_interrupted_async_tool_reply_adds_delivery_note() -> None:
         await sess.start(agent)
         await asyncio.wait_for(sess.run(user_input="check"), timeout=5.0)
 
+        interrupted_speech: SpeechHandle | None = None
+
         def _on_speech_created(ev: SpeechCreatedEvent) -> None:
+            nonlocal interrupted_speech
             sess.off("speech_created", _on_speech_created)
+            interrupted_speech = ev.speech_handle
             ev.speech_handle.interrupt()
             deferred_reply_ev.set()
 
         sess.on("speech_created", _on_speech_created)
         release_ev.set()
         await asyncio.wait_for(deferred_reply_ev.wait(), timeout=5.0)
+        assert interrupted_speech is not None
+        await asyncio.wait_for(interrupted_speech, timeout=5.0)
         await asyncio.wait_for(sess.run(user_input="hold on"), timeout=5.0)
 
-        notes = _system_notes(agent.chat_ctx)
-        assert len(notes) == 1, (
-            f"expected 1 delivery note for interrupted async reply, got: {notes}"
+        notes_per_turn = [notes for notes in seen_notes if notes]
+        assert len(notes_per_turn) == 1, (
+            f"expected 1 turn with delivery note for interrupted async reply, got: {seen_notes}"
         )
-        assert "async_status" in notes[0]
+        assert "async_status" in notes_per_turn[0][0]
+        assert _system_notes(agent.chat_ctx) == []
 
 
 async def test_duplex_delegated_response_cutoff_sends_commentary_note() -> None:

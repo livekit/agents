@@ -852,6 +852,7 @@ class _ReplyTaskActivity(SimpleNamespace):
                 _update_agent_state=lambda state: None,
             ),
             _realtime_generation_task=_realtime_generation_task,
+            _delivery_tracker=SimpleNamespace(note_for_speech=lambda speech_handle: None),
             generation_calls=generation_calls,
         )
 

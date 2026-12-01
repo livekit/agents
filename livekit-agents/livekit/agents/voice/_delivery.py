@@ -106,7 +106,7 @@ class _DeliveryTracker:
     def note_for_speech(self, speech: SpeechHandle) -> str | None:
         if self._closed or self._pending_note is None:
             return None
-        if any(p.speech is speech for p in self._pending):
+        if any(p.speech is speech or p.speech is None for p in self._pending):
             return self._pending_note
         return None
 
