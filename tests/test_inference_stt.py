@@ -458,6 +458,39 @@ def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
     assert merged == {"keywords": [*configured, "Acme Support"]}
 
 
+def test_meta_dropped_session_keyterms_warn_with_counts_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+        )
+    assert caplog.text == ""  # silent unless asked
+
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+            warn=True,
+        )
+    assert "dropped 1 of 2 session keyterms" in caplog.text
+    assert "Overflow" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": ["Acme"]},
+            session_keyterms=["Acme", "Support"],
+            warn=True,
+        )
+    assert caplog.text == ""  # a duplicate of a configured keyword is not dropped
+
+
 # -- transcript events --
 
 

@@ -294,12 +294,13 @@ def _keyterms_extra_for_model(
     *,
     extra_kwargs: dict[str, Any] | None = None,
     session_keyterms: list[str] | None = None,
+    warn: bool = False,
 ) -> dict[str, Any] | None:
     """Return the provider's keyterm ``extra`` entry: user keyterms (from ``extra_kwargs``)
     merged with the framework ``session_keyterms``.
 
     None if the model has no keyterm prompting, so ``_keyterms_extra_for_model(model) is not
-    None`` is also the capability check.
+    None`` is also the capability check. ``warn`` logs session keyterms that do not fit.
     """
     key = _keyterms_key_for_model(model)
     if key is None:
@@ -327,6 +328,17 @@ def _keyterms_extra_for_model(
                 break
             if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
                 keywords.append(term)
+        if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
+            # counts only: session keyterms come from transcripts
+            logger.warning(
+                "dropped %d of %d session keyterms for model '%s': it accepts at most %d "
+                "keywords of up to %d characters each, and configured keywords come first",
+                len(dropped),
+                len(session_keyterms),
+                model,
+                _META_MAX_KEYWORDS,
+                _META_MAX_KEYWORD_CHARS,
+            )
         return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
 
@@ -1039,7 +1051,10 @@ class STT(stt.STT):
         if keyterms == self._session_keyterms:
             return
         keyterm_extra = _keyterms_extra_for_model(
-            self._opts.model, extra_kwargs=self._opts.extra_kwargs, session_keyterms=keyterms
+            self._opts.model,
+            extra_kwargs=self._opts.extra_kwargs,
+            session_keyterms=keyterms,
+            warn=True,
         )
         if keyterm_extra is None:
             super()._update_session_keyterms(keyterms)  # warn-and-skip for unsupported models
