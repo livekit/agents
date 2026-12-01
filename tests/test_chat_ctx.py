@@ -406,6 +406,88 @@ def test_provider_format_groups_legacy_calls_with_the_longest_assistant_id(
 
 
 @pytest.mark.parametrize(
+    ("earlier_assistant_id", "later_assistant_id"),
+    [("session", "session/lookup"), (None, "session")],
+)
+def test_provider_format_keeps_legacy_calls_before_later_assistant_replies(
+    earlier_assistant_id: str | None, later_assistant_id: str
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up the order")
+    if earlier_assistant_id is not None:
+        ctx.add_message(role="assistant", content="Checking", id=earlier_assistant_id)
+    ctx.items.append(
+        FunctionCall(id="session/lookup/tool", call_id="call", name="lookup_order", arguments="{}")
+    )
+    ctx.items.append(FunctionCallOutput(call_id="call", output="Shipped", is_error=False))
+    ctx.add_message(role="user", content="What about delivery?")
+    ctx.add_message(role="assistant", content="Tomorrow", id=later_assistant_id)
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up the order"},
+        {
+            "role": "assistant",
+            **({"content": "Checking"} if earlier_assistant_id is not None else {}),
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "Shipped"},
+        {"role": "user", "content": "What about delivery?"},
+        {"role": "assistant", "content": "Tomorrow"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call_item_id", "group_id"), [("session/fnc_0", None), ("other/tool", "session")]
+)
+def test_provider_format_keeps_standalone_calls_with_the_same_group(
+    call_item_id: str, group_id: str | None
+) -> None:
+    ctx = ChatContext()
+    ctx.items.append(
+        FunctionCall(
+            id="session/lookup/tool", call_id="legacy", name="lookup_order", arguments="{}"
+        )
+    )
+    ctx.items.append(
+        FunctionCall(
+            id=call_item_id,
+            group_id=group_id,
+            call_id="paired",
+            name="lookup_order",
+            arguments="{}",
+        )
+    )
+    ctx.items.append(FunctionCallOutput(call_id="legacy", output="Shipped", is_error=False))
+    ctx.items.append(FunctionCallOutput(call_id="paired", output="Delivered", is_error=False))
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+                for call_id in ("legacy", "paired")
+            ],
+        },
+        {"role": "tool", "tool_call_id": "legacy", "content": "Shipped"},
+        {"role": "tool", "tool_call_id": "paired", "content": "Delivered"},
+    ]
+
+
+@pytest.mark.parametrize(
     ("user_item_id", "call_item_id"),
     [
         ("session/query", "session/query/tool"),
