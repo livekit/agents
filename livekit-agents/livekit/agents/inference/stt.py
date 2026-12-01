@@ -233,10 +233,13 @@ class MetaOptions(TypedDict, total=False):
         keywords: Terms that bias recognition. Up to 1000 terms, each up to 200 characters.
         language_bias: Languages the audio is expected to contain, as codes (``"es"``) or
             names. Up to 25 languages.
+        diarize: Label each final transcript with a speaker (``"A"``, ``"B"``, ...).
+            A speaker change ends the turn.
     """
 
     keywords: list[str]
     language_bias: list[str]
+    diarize: bool
 
 
 # Diarization is requested via different extra_kwargs keys across
@@ -244,7 +247,7 @@ class MetaOptions(TypedDict, total=False):
 # single-line change and there's no divergence between __init__ and
 # update_options capability inference.
 _DIARIZATION_EXTRA_KEYS: tuple[str, ...] = (
-    "diarize",  # Deepgram, xAI
+    "diarize",  # Deepgram, xAI, Meta
     "speaker_labels",  # AssemblyAI
     "diarization",  # Speechmatics
 )
