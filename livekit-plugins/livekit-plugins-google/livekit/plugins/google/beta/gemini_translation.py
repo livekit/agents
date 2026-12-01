@@ -18,6 +18,8 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from websockets.exceptions import InvalidStatus
+
 import google.auth.credentials
 import google.auth.exceptions
 from google.auth._default_async import default_async
@@ -52,6 +54,9 @@ GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview"]
 DEFAULT_TRANSLATION_MODEL = "gemini-3.5-live-translate-preview"
 # the model is served from the global endpoint only on Vertex AI
 DEFAULT_VERTEX_LOCATION = "global"
+# on the Gemini API the translate models are served on v1beta (and v1alpha), not on the v1
+# that google-genai uses when no version is given, where the handshake fails with a bare 404
+DEFAULT_GEMINI_API_VERSION = "v1beta"
 # a transcript the server does not mark finished ends once its pieces have been quiet this long
 DEFAULT_TRANSCRIPT_SEGMENT_TIMEOUT = 1.0
 
@@ -78,6 +83,11 @@ def _is_setup_error(e: Exception) -> bool:
         return e.code not in _RETRYABLE_CLIENT_CODES
     if isinstance(e, APIError):
         return e.code in _SETUP_REJECTED_CLOSE_CODES
+    if isinstance(e, InvalidStatus):
+        # an HTTP refusal of the websocket upgrade, e.g. a 404 for a model or version the
+        # endpoint does not serve
+        status = e.response.status_code
+        return 400 <= status < 500 and status not in _RETRYABLE_CLIENT_CODES
     if isinstance(e, google.auth.exceptions.GoogleAuthError):
         # bad credentials stay bad, but a refresh lost on the network is worth another try
         transient = (
@@ -391,9 +401,13 @@ class GeminiTranslationSession(TranslationModelSession[None]):
             loop=self._loop,
         )
 
-        http_options = self._opts.http_options or types.HttpOptions(
-            timeout=int(self._opts.conn_options.timeout * 1000)
+        http_options = (
+            self._opts.http_options.model_copy()
+            if self._opts.http_options
+            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
+        if not self._opts.vertexai and not http_options.api_version:
+            http_options.api_version = DEFAULT_GEMINI_API_VERSION
         if not http_options.headers:
             http_options.headers = {}
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"

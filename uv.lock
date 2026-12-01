@@ -3287,6 +3287,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "httpx2" },
     { name = "livekit-agents" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -3297,6 +3298,7 @@ requires-dist = [
     { name = "google-genai", marker = "python_full_version >= '3.10'", specifier = ">=3.2.0" },
     { name = "httpx2", specifier = ">=2.12,<3" },
     { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "websockets", specifier = ">=13.0.0,<18" },
 ]
 
 [[package]]

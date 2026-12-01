@@ -7,7 +7,11 @@ from typing import Any
 
 import google.auth.exceptions
 import pytest
+from google.auth.credentials import AnonymousCredentials
 from google.genai import errors, types
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions
@@ -412,6 +416,64 @@ def test_transient_setup_failures_are_retried() -> None:
     # credentials that are simply wrong stay wrong
     assert _is_setup_error(google.auth.exceptions.RefreshError("invalid_grant"))
     assert _is_setup_error(google.auth.exceptions.DefaultCredentialsError("no credentials"))
+
+    # a websocket upgrade refused with a client error, e.g. a 404 for an unserved model or
+    # version, fails the same way every time; rate limiting and server errors pass
+    def _refused(status: int) -> InvalidStatus:
+        return InvalidStatus(Response(status, "x", Headers()))
+
+    assert _is_setup_error(_refused(404))
+    assert _is_setup_error(_refused(403))
+    assert not _is_setup_error(_refused(429))
+    assert not _is_setup_error(_refused(503))
+
+
+@pytest.mark.parametrize(
+    ("vertexai", "http_options", "expected"),
+    [
+        (False, None, "v1beta"),
+        (False, types.HttpOptions(timeout=5000), "v1beta"),
+        (False, types.HttpOptions(api_version="v1alpha"), "v1alpha"),
+        (True, None, None),
+    ],
+)
+async def test_the_gemini_api_client_uses_a_version_that_serves_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    vertexai: bool,
+    http_options: types.HttpOptions | None,
+    expected: str | None,
+) -> None:
+    """google-genai defaults to v1, where the translate models 404; Vertex keeps its default."""
+    from livekit.plugins.google.beta import gemini_translation
+
+    seen: list[types.HttpOptions] = []
+    real_client = gemini_translation.GenAIClient
+
+    def _client(**kwargs: Any) -> Any:
+        seen.append(kwargs["http_options"])
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(gemini_translation, "GenAIClient", _client)
+    _connect_hook(monkeypatch)
+    model = GeminiTranslationModel(
+        target_language="es",
+        api_key=None if vertexai else "test",
+        vertexai=vertexai,
+        project="test-project" if vertexai else None,
+        credentials=AnonymousCredentials() if vertexai else None,
+        http_options=http_options,
+    )
+    session = model.session()
+    try:
+        assert len(seen) == 1
+        assert seen[0].api_version == expected
+        assert seen[0].headers is not None
+        assert "x-goog-api-client" in seen[0].headers
+        if http_options is not None:
+            # the caller's options are copied, not changed
+            assert http_options.headers is None
+    finally:
+        await session.aclose()
 
 
 async def test_punctuation_trailing_past_the_quiet_does_not_open_the_next_transcript(
