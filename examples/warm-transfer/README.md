@@ -103,7 +103,8 @@ to supervisor C, [Telnyx requires](https://support.telnyx.com/en/articles/131174
 
 The existing `sip_number` and `sip_headers` options of `WarmTransferTask` are enough.
 Both numbers come from the caller's own SIP attributes, so they belong to the same
-inbound call:
+inbound call. The `Diversion` value below is one valid form; Telnyx requires only
+that it identify number B:
 
 ```python
 import re
@@ -128,7 +129,8 @@ def telnyx_caller_id(caller: rtc.RemoteParticipant | None) -> dict:
     }
 ```
 
-Then, in `_start_transfer`, pass those options in place of `sip_number`:
+Then, in `_start_transfer` of `warm_transfer.py`, pass those options in place of
+`sip_number`:
 
 ```python
 return await WarmTransferTask(
