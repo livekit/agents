@@ -279,12 +279,10 @@ class STTRealtime(stt.STT):
                 (``saaras:v4`` only). For best performance, use about 10 terms. Put a
                 phrase such as ``New Delhi`` in one item. Sarvam accepts up to 50 terms
                 of at most 64 characters, within about 8 KB URL-encoded (15 full-length
-                Devanagari terms). Terms are fixed for the lifetime of each connection,
-                and a realtime stream never reconnects, since a new connection is a new
-                session that would lose the open utterance: terms the agent session adds
-                (``stt_context_options``) apply from the next stream, so keyterms
-                detected mid-call do not reach the stream already open. For detected
-                keyterms during a call, use :class:`STT`.
+                Devanagari terms). Terms the agent session adds (``stt_context_options``,
+                including keyterms detected mid-call) are merged in and sent to open
+                streams as a ``config.update``, which Sarvam applies from the next
+                utterance.
             return_timestamps: Whether finals should carry segment-level start and end times.
             api_key: Sarvam API key. Falls back to the ``SARVAM_API_KEY`` environment variable.
             base_url: WebSocket URL of the realtime endpoint.
@@ -392,7 +390,7 @@ class STTRealtime(stt.STT):
         """Update options for this instance and every stream it created.
 
         Options that Sarvam only accepts at connection time (``model``, ``sample_rate``,
-        ``keyterms``, ``return_timestamps``, and ``vad_prefix_padding_ms``) take
+        ``return_timestamps``, and ``vad_prefix_padding_ms``) take
         effect on newly created streams only.
         The remaining options are sent to active streams as an in-band
         ``config.update``, and the boundary-gated ones apply from the next
@@ -407,7 +405,7 @@ class STTRealtime(stt.STT):
             sample_rate: Audio sample rate in Hz; applies to new streams only.
             prompt: Context or terminology hint; ``None`` clears it.
             keyterms: Terms to bias recognition toward (``saaras:v4`` only); ``None``
-                clears them. Applies to new streams only.
+                clears them. Open streams apply them from the next utterance.
             return_timestamps: Segment-level timestamps; applies to new streams only.
             vad_sot_threshold: VAD activation threshold (``vad`` endpointing only).
             vad_min_speech_ms: Minimum speech duration in ms (``vad`` endpointing only).
@@ -464,6 +462,8 @@ class STTRealtime(stt.STT):
                 vad_min_silence_ms=vad_min_silence_ms,
                 vad_prefix_padding_ms=vad_prefix_padding_ms,
             )
+            if is_given(keyterms):
+                stream._update_keyterms(self._opts.keyterms, self._session_keyterms)
 
     def stream(
         self,
@@ -515,17 +515,13 @@ class STTRealtime(stt.STT):
         if not self.capabilities.keyterms:
             super()._update_session_keyterms(keyterms)
             return
-        # Sarvam takes keyterms only when a connection opens, and a realtime stream never
-        # reconnects (a new connection is a new session), so open streams keep theirs and
-        # the merged set applies from the next stream.
         if keyterms == self._session_keyterms:
             return
         self._session_keyterms = list(keyterms)
-        if len(self._streams) > 0:
-            logger.info(
-                "Sarvam realtime STT: updated keyterms apply from the next stream; "
-                "the open stream keeps the terms it connected with"
-            )
+        # Open streams take the merged set in-band; Sarvam applies it from the next
+        # utterance, so the one in progress keeps a consistent config.
+        for stream in self._streams:
+            stream._update_keyterms(self._opts.keyterms, self._session_keyterms)
 
     async def aclose(self) -> None:
         """Close every stream created by this instance and any owned HTTP session."""
@@ -709,6 +705,25 @@ class RealtimeSpeechStream(stt.SpeechStream):
             else:
                 self._pending_config_update.update(update)
 
+    def _update_keyterms(
+        self, user_keyterms: list[str] | None, session_keyterms: list[str]
+    ) -> None:
+        """Queue the merged keyterms for this live connection as a ``config.update``."""
+        if self._opts.model not in KEYTERMS_MODELS:
+            # the connection's model is fixed; the server would reject terms for it
+            return
+        keyterms = merge_keyterms(user_keyterms, session_keyterms, self._opts.model)
+        if keyterms == self._opts.keyterms:
+            return
+        previous_opts = self._opts
+        self._opts = replace(previous_opts, keyterms=keyterms)
+        update = self._config_update_payload(previous_opts, self._opts)
+        if update is not None:
+            if self._pending_config_update is None:
+                self._pending_config_update = update
+            else:
+                self._pending_config_update.update(update)
+
     @staticmethod
     def _config_update_payload(
         previous: RealtimeSTTOptions,
@@ -720,6 +735,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             ("stream_type", previous.stream_type, current.stream_type),
             ("mode", previous.mode, current.mode),
             ("prompt", previous.prompt, current.prompt),
+            ("keyterms", previous.keyterms, current.keyterms),
             ("endpointing", previous.endpointing, current.endpointing),
             ("threshold", previous.vad_sot_threshold, current.vad_sot_threshold),
             (
@@ -735,7 +751,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         )
         for key, old_value, new_value in values:
             if old_value != new_value:
-                if key == "prompt" and new_value is None:
+                if key in ("prompt", "keyterms") and new_value is None:
                     new_value = ""
                 payload[key] = new_value
         return payload if len(payload) > 1 else None
