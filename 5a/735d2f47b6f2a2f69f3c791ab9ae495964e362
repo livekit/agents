@@ -1,0 +1,19 @@
+livekit-agents/livekit/agents/voice/amd/_inference.py
+  s_2f5b489ba4f7de::t_00b14834efadd1 51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a735d2f47b6f2a2f69f3c791ab9ae495964e362",
+  "prompts": {},
+  "sessions": {
+    "s_2f5b489ba4f7de": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7a079538-924c-485b-971f-916ce8270c42",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
