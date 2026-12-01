@@ -130,6 +130,40 @@ def test_wait_until_call_ready_does_not_cancel_watch_on_ready() -> None:
         raise RuntimeError("wait_until_call_ready failure path must still cancel pending tasks")
 
 
+def test_clear_buffer_finishes_pending_even_before_forward() -> None:
+    if "def _finish_pending_playback(" not in _AVATAR:
+        raise RuntimeError("avatar missing _finish_pending_playback")
+    clear = _AVATAR.split("def _on_clear_buffer(", 1)[1].split("def _resample_audio(", 1)[0]
+    if "_finish_pending_playback(interrupted=True)" not in clear:
+        raise RuntimeError("_on_clear_buffer does not finish pending playback")
+    if (
+        "if self._audio_playing or self._bot_speaking:"
+        in clear.split("_finish_pending_playback", 1)[0]
+    ):
+        raise RuntimeError("_on_clear_buffer still gates finish on playing/speaking only")
+    finish = _AVATAR.split("def _finish_pending_playback(", 1)[1].split("def _on_clear_buffer(", 1)[
+        0
+    ]
+    if "_pending_playback_count" not in finish:
+        raise RuntimeError("_finish_pending_playback does not check pending playback count")
+    if "playback_position=self._playback_position if started else 0.0" not in finish:
+        raise RuntimeError("_finish_pending_playback must use 0.0 for unstarted segments")
+
+
+def test_worker_transport_close_finishes_pending_and_raises() -> None:
+    main = _AVATAR.split("async def _main_task(", 1)[1].split("async def aclose(", 1)[0]
+    if 'raise RuntimeError("akapulu avatar worker transport closed")' not in main:
+        raise RuntimeError("_main_task does not raise on unexpected worker close")
+    before_raise, _after = main.split(
+        'raise RuntimeError("akapulu avatar worker transport closed")', 1
+    )
+    if "_finish_pending_playback(interrupted=True)" not in before_raise:
+        raise RuntimeError("worker transport close must finish pending playout before raise")
+    aclose = _AVATAR.split("async def aclose(", 1)[1]
+    if "_finish_pending_playback(interrupted=True)" not in aclose:
+        raise RuntimeError("aclose does not finish pending playback")
+
+
 if __name__ == "__main__":
     test_avatar_skips_publish_when_room_closed()
     test_avatar_aclose_unblocks_idle_and_closes_audio_first()
@@ -138,4 +172,6 @@ if __name__ == "__main__":
     test_avatar_tells_worker_call_ready()
     test_wait_until_call_ready_does_not_cancel_watch_on_ready()
     test_avatar_uses_session_id_not_landing_name()
+    test_clear_buffer_finishes_pending_even_before_forward()
+    test_worker_transport_close_finishes_pending_and_raises()
     print("ok")

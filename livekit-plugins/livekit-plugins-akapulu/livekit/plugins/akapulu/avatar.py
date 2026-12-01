@@ -186,20 +186,37 @@ class AvatarSession(BaseAvatarSession):
         )
         self._video_watch_atask.add_done_callback(self._on_video_watch_done)
 
+    def _finish_pending_playback(self, *, interrupted: bool) -> None:
+        """Complete any captured segment the agent is still waiting on.
+
+        ``QueueAudioOutput`` counts a segment on first capture, including audio
+        queued before the forwarder is ready. Skipping ``notify_playback_finished``
+        leaves ``wait_for_playout`` hung.
+        """
+        if self._audio_buffer is None:
+            self._playback_position = 0.0
+            self._audio_playing = False
+            self._bot_speaking = False
+            return
+        pending = self._audio_buffer._pending_playback_count
+        if pending > 0:
+            started = self._audio_playing or self._bot_speaking
+            self._audio_buffer.notify_playback_finished(
+                playback_position=self._playback_position if started else 0.0,
+                interrupted=interrupted,
+            )
+        self._playback_position = 0.0
+        self._audio_playing = False
+        self._bot_speaking = False
+
     def _on_clear_buffer(self) -> None:
         async def _interrupt() -> None:
             if self._idle_event is not None and not self._idle_event.is_set():
                 self._idle_event.set()
-            if self._audio_playing or self._bot_speaking:
-                if self._audio_buffer is not None:
-                    self._audio_buffer.notify_playback_finished(
-                        playback_position=self._playback_position,
-                        interrupted=True,
-                    )
-                self._playback_position = 0.0
-                self._audio_playing = False
+            started = self._audio_playing or self._bot_speaking
+            self._finish_pending_playback(interrupted=True)
+            if started:
                 await self._send_speaking("bot", "interrupted")
-                self._bot_speaking = False
 
         task = asyncio.create_task(_interrupt())
         task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
@@ -702,6 +719,11 @@ class AvatarSession(BaseAvatarSession):
             for task in done:
                 task.result()
             await utils.aio.cancel_and_wait(*pending)
+            if not self._closed:
+                # Worker sockets ended while the room/agent are still up.
+                # Finish outstanding playout so wait_for_playout cannot hang.
+                self._finish_pending_playback(interrupted=True)
+                raise RuntimeError("akapulu avatar worker transport closed")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -709,6 +731,7 @@ class AvatarSession(BaseAvatarSession):
                 logger.info("akapulu avatar main task stopped after hangup")
                 return
             logger.exception("akapulu avatar main task failed")
+            self._finish_pending_playback(interrupted=True)
             raise
         finally:
             if control is not None and not control.closed:
@@ -724,6 +747,7 @@ class AvatarSession(BaseAvatarSession):
             self._idle_event.set()
         self._audio_ready.set()
         self._call_ready.set()
+        self._finish_pending_playback(interrupted=True)
         if self._audio_ws is not None and not self._audio_ws.closed:
             await self._audio_ws.close()
             self._audio_ws = None
