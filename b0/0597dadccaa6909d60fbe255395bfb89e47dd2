@@ -1,0 +1,14 @@
+tests/test_amd.py
+  h_a827ab16c3c189 2702-2704
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b00597dadccaa6909d60fbe255395bfb89e47dd2",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
