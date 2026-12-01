@@ -32,6 +32,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    MetaOptions,
     OpenAIOptions,
     SpeechStream,
     _keyterms_extra_for_model,
@@ -429,6 +430,17 @@ def test_openai_keyterms_map_to_keywords() -> None:
     assert stt.capabilities.keyterms is True
     assert _keyterms_extra_for_model(
         "openai/gpt-live-transcribe",
+        extra_kwargs={"keywords": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_keyterms_map_to_keywords() -> None:
+    opts: MetaOptions = {"keywords": ["LiveKit"]}
+    stt = _make_stt("meta/muse-voice-transcribe-1.0", extra_kwargs=opts)
+    assert stt.capabilities.keyterms is True
+    assert _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
         extra_kwargs={"keywords": "LiveKit"},
         session_keyterms=["LiveKit", "Aura"],
     ) == {"keywords": ["LiveKit", "Aura"]}

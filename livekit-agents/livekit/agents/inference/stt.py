@@ -279,7 +279,7 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
-    if _is_openai_model(model):
+    if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
     return None
 
@@ -731,7 +731,6 @@ class STT(stt.STT):
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
-        external_endpointing: bool = False,
     ) -> None: ...
 
     @overload
