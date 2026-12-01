@@ -972,6 +972,42 @@ class TestStrictJsonSchema:
             "type": ["string", "integer", "null"]
         }
 
+    def test_enum_intersection_distinguishes_bool_from_int_and_handles_forward_refs(self) -> None:
+        schema: dict[str, Any] = {
+            "$defs": {
+                "Alias": {
+                    "$ref": "#/$defs/Target",
+                    "enum": [True, 2, None],
+                },
+                "Target": {
+                    "anyOf": [{"type": ["integer", "boolean"], "enum": [1, 2]}, {"type": "null"}],
+                },
+            },
+            "type": "object",
+            "properties": {
+                "alias": {"$ref": "#/$defs/Alias"},
+                "direct": {
+                    "anyOf": [{"type": "integer", "enum": [0, 1]}, {"type": "null"}],
+                    "enum": [False, 1, None],
+                },
+            },
+        }
+        strict = _ensure_strict_json_schema(
+            schema, path=(), root=schema, null_sentinel_for_defaults=False
+        )
+        assert strict["$defs"]["Alias"] == {
+            "type": ["integer", "boolean", "null"],
+            "enum": [2, None],
+        }
+        assert strict["$defs"]["Target"] == {
+            "type": ["integer", "boolean", "null"],
+            "enum": [1, 2, None],
+        }
+        assert strict["properties"]["direct"] == {
+            "type": ["integer", "null"],
+            "enum": [1, None],
+        }
+
 
 class _SentinelChildModel(BaseModel):
     x: int = 1
