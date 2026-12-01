@@ -91,10 +91,8 @@ prevent cleanup.
 
 ## Telnyx SIP trunk transfers with the original caller ID
 
-[`telnyx_sip_trunk_warm_transfer.py`](telnyx_sip_trunk_warm_transfer.py) is a
-Telnyx-only variant of `warm_transfer.py`. Use it only when your outbound trunk
-terminates on Telnyx; other SIP providers have their own caller-ID rules, so keep
-`warm_transfer.py` for them.
+This applies only when your outbound trunk terminates on Telnyx. Other SIP providers
+have their own caller-ID rules; keep `warm_transfer.py` as it is for them.
 
 For an inbound call from customer A to your Telnyx number B, followed by a transfer
 to supervisor C, [Telnyx requires](https://support.telnyx.com/en/articles/13117410-how-external-call-transfers-work):
@@ -103,23 +101,57 @@ to supervisor C, [Telnyx requires](https://support.telnyx.com/en/articles/131174
 - The outbound call must present A as the caller and include a SIP `Diversion`
   header identifying B.
 
-`telnyx_caller_id()` does this with the existing `sip_number` and `sip_headers`
-options of `WarmTransferTask`. It reads A from the caller's `sip.phoneNumber`
-attribute and B from `sip.trunkPhoneNumber`, so both numbers come from the same
-inbound call. No CallToken or Telnyx-specific SDK flag is needed.
+The existing `sip_number` and `sip_headers` options of `WarmTransferTask` are enough.
+Both numbers come from the caller's own SIP attributes, so they belong to the same
+inbound call:
 
-1. Set `LIVEKIT_SIP_OUTBOUND_TRUNK` to an outbound trunk that terminates on Telnyx.
-2. Run `python telnyx_sip_trunk_warm_transfer.py dev`.
+```python
+import re
 
-Notes:
+from livekit import rtc
 
-- The example uses the caller linked to the agent session. If that caller is not a
-  SIP participant, or either number is missing or not in E.164 form, it keeps
-  `LIVEKIT_SIP_NUMBER`.
+E164 = re.compile(r"\+[1-9][0-9]{1,14}")
+
+
+def telnyx_caller_id(caller: rtc.RemoteParticipant | None) -> dict:
+    """WarmTransferTask options that show the supervisor the customer's number."""
+    fallback = {"sip_number": SIP_NUMBER}  # your business number
+    if caller is None or caller.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+        return fallback
+    customer_number = caller.attributes.get("sip.phoneNumber", "")
+    telnyx_number = caller.attributes.get("sip.trunkPhoneNumber", "")
+    if not (E164.fullmatch(customer_number) and E164.fullmatch(telnyx_number)):
+        return fallback
+    return {
+        "sip_number": customer_number,
+        "sip_headers": {"Diversion": f"<sip:{telnyx_number}@sip.telnyx.com>;reason=unconditional"},
+    }
+```
+
+Then, in `_start_transfer`, pass those options in place of `sip_number`:
+
+```python
+return await WarmTransferTask(
+    sip_call_to=SUPERVISOR_PHONE_NUMBER,
+    sip_trunk_id=SIP_TRUNK_ID,
+    **telnyx_caller_id(self.session.room_io.linked_participant),
+    chat_ctx=self.chat_ctx,
+    extra_instructions=SUMMARY_INSTRUCTIONS,
+)
+```
+
+Set `LIVEKIT_SIP_OUTBOUND_TRUNK` to an outbound trunk that terminates on Telnyx, and
+`LIVEKIT_SIP_NUMBER` to your business number. No CallToken or Telnyx-specific SDK
+option is needed.
+
+Fallback and troubleshooting notes:
+
+- If the caller is not a SIP participant, or either number is missing or not in E.164
+  form, the supervisor sees `LIVEKIT_SIP_NUMBER` instead.
 - The customer's call stays connected while the supervisor is briefed, which
   satisfies the active-call requirement.
-- There is no automatic fallback: if Telnyx rejects the call, the task fails and the
-  caller conversation resumes.
+- If Telnyx rejects the call, the task fails and the customer conversation resumes;
+  there is no automatic retry from the business number.
 - For `403 Unverified origination number D51`, check that the A-to-B call is still
   active and that `Diversion` names the Telnyx number B that received the call.
   Inspect the outbound SIP INVITE to confirm the header reaches Telnyx.
