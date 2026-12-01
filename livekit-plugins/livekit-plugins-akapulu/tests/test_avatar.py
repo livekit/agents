@@ -46,8 +46,7 @@ def test_avatar_watches_subscribed_track_not_camera_source_filter() -> None:
     )[0]
     if "VideoStream.from_participant" in watch:
         raise RuntimeError(
-            "_watch_avatar_video still uses from_participant "
-            "(misses SOURCE_UNKNOWN publishes)"
+            "_watch_avatar_video still uses from_participant (misses SOURCE_UNKNOWN publishes)"
         )
     if "VideoStream.from_track" not in watch:
         raise RuntimeError("avatar does not decode Avatar video via from_track")
@@ -68,8 +67,6 @@ def test_avatar_uses_shared_call_helpers() -> None:
         raise RuntimeError("avatar still has inline _post_connect")
 
 
-
-
 def test_avatar_uses_session_id_not_landing_name() -> None:
     if "conversation_session_id" in _AVATAR:
         raise RuntimeError("avatar still uses conversation_session_id")
@@ -84,10 +81,11 @@ def test_avatar_uses_session_id_not_landing_name() -> None:
     if "livekit_api_key: NotGivenOr" in _AVATAR:
         raise RuntimeError("start still accepts LiveKit secret kwargs")
 
+
 def test_avatar_tells_worker_call_ready() -> None:
-    mark = _AVATAR.split("async def _mark_call_ready(", 1)[1].split(
-        "def _on_video_watch_done(", 1
-    )[0]
+    mark = _AVATAR.split("async def _mark_call_ready(", 1)[1].split("def _on_video_watch_done(", 1)[
+        0
+    ]
     if '{"type": "call_ready"}' not in mark:
         raise RuntimeError("_mark_call_ready does not send call_ready on the audio socket")
     if "_send_or_queue" not in mark:
@@ -97,9 +95,7 @@ def test_avatar_tells_worker_call_ready() -> None:
     if send_at < 0 or set_at < 0:
         raise RuntimeError("_mark_call_ready missing send or _call_ready.set")
     if send_at > set_at:
-        raise RuntimeError(
-            "_mark_call_ready must send call_ready before setting _call_ready"
-        )
+        raise RuntimeError("_mark_call_ready must send call_ready before setting _call_ready")
 
 
 def test_publish_status_honors_body_ready_before_event() -> None:
@@ -121,27 +117,17 @@ def test_wait_until_call_ready_does_not_cancel_watch_on_ready() -> None:
         "async def _publish_status(", 1
     )[0]
     if "if self._call_ready.is_set():" not in wait:
-        raise RuntimeError(
-            "wait_until_call_ready does not special-case the ready path"
-        )
+        raise RuntimeError("wait_until_call_ready does not special-case the ready path")
     _before, rest = wait.split("if self._call_ready.is_set():", 1)
     ready_path, after_ready = rest.split("for task in pending:", 1)
     if "return" not in ready_path:
-        raise RuntimeError(
-            "wait_until_call_ready ready path must return before cancelling pending"
-        )
+        raise RuntimeError("wait_until_call_ready ready path must return before cancelling pending")
     if "ready_wait.cancel()" not in ready_path:
-        raise RuntimeError(
-            "wait_until_call_ready ready path should only cancel ready_wait"
-        )
+        raise RuntimeError("wait_until_call_ready ready path should only cancel ready_wait")
     if "task.cancel()" in ready_path or "_video_watch_atask" in ready_path:
-        raise RuntimeError(
-            "wait_until_call_ready ready path must not cancel the video watch"
-        )
+        raise RuntimeError("wait_until_call_ready ready path must not cancel the video watch")
     if "task.cancel()" not in after_ready:
-        raise RuntimeError(
-            "wait_until_call_ready failure path must still cancel pending tasks"
-        )
+        raise RuntimeError("wait_until_call_ready failure path must still cancel pending tasks")
 
 
 if __name__ == "__main__":

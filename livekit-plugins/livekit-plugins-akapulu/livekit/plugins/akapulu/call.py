@@ -17,10 +17,14 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from typing import Literal
 
 import aiohttp
+
 from livekit import api
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
+
+_ParticipantKind = Literal["standard", "egress", "ingress", "sip", "agent"]
 
 # LiveKit participant identity / name for the Akapulu Labs worker.
 LIVEKIT_AVATAR_IDENTITY = "Avatar"
@@ -94,7 +98,7 @@ def mint_participant_token(
     room_name: str,
     identity: str,
     name: str,
-    kind: str | None = None,
+    kind: _ParticipantKind | None = None,
     can_publish: bool = True,
     can_subscribe: bool = True,
     can_publish_data: bool = True,
@@ -120,9 +124,7 @@ def mint_participant_token(
         )
     )
     if kind is not None:
-        if type(kind) is not str or not kind.strip():
-            raise RuntimeError("akapulu call kind is missing")
-        token = token.with_kind(kind.strip())
+        token = token.with_kind(kind)
     return token.to_jwt()
 
 

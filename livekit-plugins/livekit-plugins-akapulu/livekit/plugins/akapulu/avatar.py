@@ -21,10 +21,10 @@ import struct
 import time
 import uuid
 from collections.abc import Iterator
-from urllib import error as urllib_error
-from urllib import request as urllib_request
+from urllib import error as urllib_error, request as urllib_request
 
 import aiohttp
+
 from livekit import rtc
 from livekit.agents import (
     NOT_GIVEN,
@@ -132,9 +132,7 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = required_env("LIVEKIT_URL")
         livekit_api_key = required_env("LIVEKIT_API_KEY")
         livekit_api_secret = required_env("LIVEKIT_API_SECRET")
-        if not (
-            livekit_url.startswith("wss://") or livekit_url.startswith("ws://")
-        ):
+        if not (livekit_url.startswith("wss://") or livekit_url.startswith("ws://")):
             raise RuntimeError("LIVEKIT_URL must be wss://")
         if not room.name:
             raise RuntimeError("livekit room name is missing")
@@ -147,7 +145,7 @@ class AvatarSession(BaseAvatarSession):
                 local_identity = job_ctx.local_participant_identity
             except RuntimeError:
                 if not room.isconnected():
-                    raise RuntimeError("failed to get local participant identity")
+                    raise RuntimeError("failed to get local participant identity") from None
                 local_identity = room.local_participant.identity
             if not isinstance(local_identity, str) or not local_identity:
                 raise RuntimeError("local participant identity is missing")
@@ -180,7 +178,7 @@ class AvatarSession(BaseAvatarSession):
 
         self._audio_buffer = QueueAudioOutput(sample_rate=SAMPLE_RATE, wait_playback_start=True)
         await self._audio_buffer.start()
-        self._audio_buffer.on("clear_buffer", self._on_clear_buffer)
+        self._audio_buffer.on("clear_buffer", self._on_clear_buffer)  # type: ignore[arg-type]
         agent_session.output.replace_audio_tail(self._audio_buffer)
         self._main_atask = asyncio.create_task(self._main_task(), name="AkapuluAvatar._main_task")
         self._video_watch_atask = asyncio.create_task(
@@ -207,7 +205,10 @@ class AvatarSession(BaseAvatarSession):
         task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
-        if self._audio_resampler is not None and frame.sample_rate != self._audio_resampler._input_rate:
+        if (
+            self._audio_resampler is not None
+            and frame.sample_rate != self._audio_resampler._input_rate
+        ):
             self._audio_resampler = None
         if self._audio_resampler is None and (
             frame.sample_rate != SAMPLE_RATE or frame.num_channels != 1
@@ -259,11 +260,7 @@ class AvatarSession(BaseAvatarSession):
             await asyncio.sleep(0.5)
 
     def _room_can_publish(self) -> bool:
-        return (
-            not self._closed
-            and self._room is not None
-            and self._room.isconnected()
-        )
+        return not self._closed and self._room is not None and self._room.isconnected()
 
     async def _send_or_queue(self, message: bytes | str) -> None:
         async with self._send_lock:
@@ -292,6 +289,7 @@ class AvatarSession(BaseAvatarSession):
                 state,
             )
             return
+        assert self._room is not None
         speaking = state == "started"
         payload = {
             "type": "speaking",
@@ -306,13 +304,10 @@ class AvatarSession(BaseAvatarSession):
         )
 
     async def _send_speaking(self, who: str, state: str) -> None:
-        await self._send_or_queue(
-            json.dumps({"type": "speaking", "who": who, "state": state})
-        )
+        await self._send_or_queue(json.dumps({"type": "speaking", "who": who, "state": state}))
         await self._publish_speaking(who, state)
         if not self._closed:
             logger.info("akapulu avatar speaking who=%s state=%s", who, state)
-
 
     async def _mark_call_ready(self) -> None:
         if self._ready_emitted or self._closed:
@@ -361,15 +356,11 @@ class AvatarSession(BaseAvatarSession):
                 if room.local_participant.identity == self._avatar_participant_identity:
                     return room.local_participant
             if time.perf_counter() >= deadline:
-                raise TimeoutError(
-                    "akapulu avatar participant was not found for video ready"
-                )
+                raise TimeoutError("akapulu avatar participant was not found for video ready")
             await asyncio.sleep(0.05)
         raise RuntimeError("akapulu avatar closed before Avatar participant joined")
 
-    async def _subscribed_avatar_video_track(
-        self, participant: rtc.Participant
-    ) -> rtc.Track:
+    async def _subscribed_avatar_video_track(self, participant: rtc.Participant) -> rtc.Track:
         """Return Avatar's subscribed video track (any TrackSource).
 
         ``VideoStream.from_participant(..., SOURCE_CAMERA)`` never fires when
@@ -394,9 +385,7 @@ class AvatarSession(BaseAvatarSession):
                     )
                     return track
             if time.perf_counter() >= deadline:
-                raise TimeoutError(
-                    "akapulu avatar video track was not subscribed for video ready"
-                )
+                raise TimeoutError("akapulu avatar video track was not subscribed for video ready")
             await asyncio.sleep(0.05)
         raise RuntimeError("akapulu avatar closed before Avatar video track subscribed")
 
@@ -467,13 +456,9 @@ class AvatarSession(BaseAvatarSession):
                     "akapulu avatar video watch failed before call_is_ready"
                 ) from watch_exc
             if not self._call_ready.is_set():
-                raise RuntimeError(
-                    "akapulu avatar video watch ended without call_is_ready"
-                )
+                raise RuntimeError("akapulu avatar video watch ended without call_is_ready")
         if not self._call_ready.is_set():
-            raise TimeoutError(
-                f"akapulu avatar call_is_ready was not set within {timeout}s"
-            )
+            raise TimeoutError(f"akapulu avatar call_is_ready was not set within {timeout}s")
 
     async def _publish_status(self, body: dict) -> None:
         """Forward Modal worker loading status to the browser over LiveKit data."""
@@ -500,6 +485,7 @@ class AvatarSession(BaseAvatarSession):
                 percent,
             )
             return
+        assert self._room is not None
         payload = {
             "type": "status",
             "call_is_ready": ready_out,
@@ -518,9 +504,7 @@ class AvatarSession(BaseAvatarSession):
             update_text,
         )
 
-    async def _read_control_status(
-        self, control: aiohttp.ClientWebSocketResponse
-    ) -> None:
+    async def _read_control_status(self, control: aiohttp.ClientWebSocketResponse) -> None:
         """Keep reading ``/v1/live`` after streams; status keeps coming until hangup."""
         while not self._closed:
             msg = await control.receive()
@@ -655,8 +639,7 @@ class AvatarSession(BaseAvatarSession):
                                 )
                             )
                             logger.info(
-                                "akapulu avatar speaking who=bot state=stopped "
-                                "(waiting for idle)"
+                                "akapulu avatar speaking who=bot state=stopped (waiting for idle)"
                             )
                             await self._idle_event.wait()
                             self._idle_event = None
@@ -704,9 +687,7 @@ class AvatarSession(BaseAvatarSession):
                                 body.get("next_idx"),
                             )
                             continue
-                        raise RuntimeError(
-                            f"akapulu avatar audio socket rejected text {body!r}"
-                        )
+                        raise RuntimeError(f"akapulu avatar audio socket rejected text {body!r}")
                     raise RuntimeError("akapulu avatar audio socket received playback bytes")
 
             tasks = [
