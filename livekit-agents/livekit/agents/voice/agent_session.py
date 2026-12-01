@@ -1148,9 +1148,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         self.input.audio = self._recorder_io.record_input(self.input.audio)
                         self.output.audio = self._recorder_io.record_output(self.output.audio)
 
-                        defer_audio = not c.enabled and self._opts.recording_options.get(
-                            "defer_audio", False
-                        )
+                        # honoured in console mode too: deferring is a consent decision
+                        defer_audio = self._opts.recording_options.get("defer_audio", False)
                         if ((c.enabled and c.record) or not c.enabled) and not defer_audio:
                             task = asyncio.create_task(
                                 self._recorder_io.start(
@@ -1572,6 +1571,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             )
 
         if self._recorder_io.recording:
+            return
+
+        c = cli.AgentsConsole.get_instance()
+        if c.enabled and not c.record:
+            # the console only writes a recording when run with --record
             return
 
         job_ctx = get_job_context()

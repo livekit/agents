@@ -483,6 +483,28 @@ async def test_defer_audio_attaches_the_recorder_without_starting_it() -> None:
     await _cleanup(session)
 
 
+async def test_defer_audio_is_honoured_by_console_recording() -> None:
+    """``console --record`` must not record what the session deferred until consent."""
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+    console = MagicMock(enabled=True, record=True, io_acquired=True)
+
+    with (
+        _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls,
+        patch(f"{_AGENT_SESSION_MOD}.cli.AgentsConsole.get_instance", return_value=console),
+    ):
+        await session.start(SimpleAgent(), record={"defer_audio": True})
+        assert mock_cls is not None
+        recorder = mock_cls.return_value
+        recorder.start.assert_not_called()
+
+        recorder.recording = False
+        await session.start_recording()
+        recorder.start.assert_awaited_once()
+
+        await _cleanup(session)
+
+
 async def test_audio_recording_starts_with_the_session_by_default() -> None:
     session = _create_simple_session()
     mock_ctx = _make_mock_job_ctx()
