@@ -89,6 +89,7 @@ SpeechmaticsModels = Literal[
 InworldModels = Literal["inworld/inworld-stt-1",]
 GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
+MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -221,6 +222,11 @@ class OpenAIOptions(TypedDict, total=False):
     keywords: list[str]  # literal terms the audio may contain
     delay: Literal["minimal", "low", "medium", "high", "xhigh"]  # latency vs. accuracy
     noise_reduction: Literal["near_field", "far_field"]
+
+
+class MetaOptions(TypedDict, total=False):
+    keywords: list[str]  # up to 1000 terms that bias recognition, each up to 200 characters
+    language_bias: list[str]  # up to 25 expected languages, as codes ("es") or names
 
 
 # Diarization is requested via different extra_kwargs keys across
@@ -513,6 +519,7 @@ STTModels = (
     | InworldModels
     | GoogleModels
     | OpenAIModels
+    | MetaModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -698,6 +705,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: MetaModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[MetaOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -736,6 +761,7 @@ class STT(stt.STT):
             | InworldOptions
             | GoogleOptions
             | OpenAIOptions
+            | MetaOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
