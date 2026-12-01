@@ -294,7 +294,12 @@ class ThreadJobExecutor:
 
         start_req = proto.StartJobRequest()
         start_req.running_job = info
-        await channel.asend_message(self._pch, start_req)
+        try:
+            await channel.asend_message(self._pch, start_req)
+        except Exception:
+            self._running_job = None
+            self._job_status = None
+            raise
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
