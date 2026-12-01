@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -11,7 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIError, APIStatusError
+from livekit.agents import APIConnectOptions, APIError, APIStatusError
 from livekit.agents.llm import ChatContext, decisions
 from livekit.plugins import zoom_ai
 
@@ -82,9 +81,7 @@ class FakeZoomDecisions:
         self.reply: Reply = ok()
 
     async def decide(self, request: web.Request) -> web.Response:
-        self.requests.append(
-            {"headers": dict(request.headers), "json": await request.json(), "at": time.monotonic()}
-        )
+        self.requests.append({"headers": dict(request.headers), "json": await request.json()})
         return await self.reply(request)
 
 
@@ -288,7 +285,7 @@ async def test_bad_request_reports_zoom_reason_without_retry(server, http) -> No
     assert len(fake.requests) == 1
 
 
-async def test_retry_waits_for_retry_after(server, http) -> None:
+async def test_rate_limit_is_retried(server, http) -> None:
     fake, base = server
     good = ok()
 
@@ -308,25 +305,3 @@ async def test_retry_waits_for_retry_after(server, http) -> None:
 
     assert not response.errors
     assert len(fake.requests) == 2
-    assert fake.requests[1]["at"] - fake.requests[0]["at"] >= 0.9
-
-
-async def test_retry_after_longer_than_the_timeout_stops_the_retries(server, http) -> None:
-    fake, base = server
-
-    async def unavailable(request: web.Request) -> web.Response:
-        return web.json_response(
-            {"code": 503, "reason": "SERVICE_UNAVAILABLE", "metadata": {"retry_after_seconds": 30}},
-            status=503,
-        )
-
-    fake.reply = unavailable
-    started = time.monotonic()
-    with pytest.raises(APIConnectionError, match="asked to wait") as excinfo:
-        await make_model(http, base).evaluate(
-            input="x", decisions=QUESTIONS, conn_options=ONE_RETRY
-        )
-
-    assert not excinfo.value.retryable
-    assert len(fake.requests) == 1
-    assert time.monotonic() - started < 2

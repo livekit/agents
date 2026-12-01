@@ -26,13 +26,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import time
 from collections.abc import Mapping
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIError,
@@ -64,25 +64,6 @@ BASE_URL = "https://api.zoom.us/v2/aiservices/decisions"
 # The models that answer caller-defined questions. zoom-guardrails classifies against
 # fixed safety categories and takes no questions, so it doesn't fit DecisionModel.
 DecisionModels = Literal["zoom-decisions", "zoom-decisions-pro"]
-
-
-def _retry_after(headers: Any, body: str) -> float | None:
-    """The wait Zoom asks for before the next request, in seconds, if it gives one.
-
-    ``Retry-After`` comes with a 429; a 503's JSON body carries it as
-    ``metadata.retry_after_seconds``.
-    """
-    value: Any = headers.get("Retry-After")
-    if value is None:
-        try:
-            value = (json.loads(body).get("metadata") or {}).get("retry_after_seconds")
-        except (TypeError, ValueError, AttributeError):  # no body, or not a JSON object
-            return None
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):  # absent, or an HTTP date
-        return None
-    return seconds if seconds > 0 else None
 
 
 class DecisionModel(llm.DecisionModel):
@@ -135,8 +116,6 @@ class DecisionModel(llm.DecisionModel):
             )
         self._url = base + "/decide"
         self._session = http_session
-        # Monotonic time before which no request is sent: the Retry-After Zoom last gave.
-        self._not_before = 0.0
 
     @property
     def model(self) -> str:
@@ -154,18 +133,9 @@ class DecisionModel(llm.DecisionModel):
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
-        # Zoom asks clients to wait out Retry-After before trying again; a request sooner
-        # than that is refused, and would use up the retries before the wait is over.
-        if (wait := self._not_before - time.monotonic()) > 0:
-            if wait >= conn_options.timeout:
-                # longer than an attempt may take: stop the retries
-                raise APIConnectionError(
-                    f"Zoom Decisions asked to wait {wait:.1f}s before the next request",
-                    retryable=False,
-                )
-            await asyncio.sleep(wait)
-
+        # Zoom Decisions takes text only, so ``evaluate`` never passes ``audio``.
         # Each request has its own tracking ID, which Zoom support uses to find it.
         tracking_id = _tracking_id()
         headers = {
@@ -190,8 +160,6 @@ class DecisionModel(llm.DecisionModel):
             ) as resp:
                 text = await resp.text()
                 if resp.status != 200:
-                    if (retry_after := _retry_after(resp.headers, text)) is not None:
-                        self._not_before = max(self._not_before, time.monotonic() + retry_after)
                     # Zoom explains a refusal (a bad API key or question, say) in the body.
                     reason = _zoom_reason(text)
                     raise APIStatusError(
