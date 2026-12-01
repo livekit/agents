@@ -137,10 +137,23 @@ class ResponsesWebsocket:
         ws = await self._acquire_and_send(data, connect_timeout)
         completed = False
         loop = asyncio.get_running_loop()
+        sent_at = loop.time()
+        last_event: str | None = None
+        event_count = 0
         deadline = _next_deadline(loop, receive_timeout)
         try:
             while True:
                 raw_msg = await _receive_before(loop, ws, deadline)
+                if raw_msg is None:
+                    # say where the stream stalled: no event at all points at the provider not
+                    # starting the response, a late one at a stall mid-response
+                    after = f"after {last_event!r}" if last_event else "before the first event"
+                    raise APITimeoutError(
+                        f"timed out waiting for a Responses WebSocket event: none for "
+                        f"{receive_timeout:.1f}s {after} (model={msg.get('model')}, "
+                        f"{event_count} events, {loop.time() - sent_at:.1f}s since the request "
+                        f"was sent)"
+                    )
                 if raw_msg.type == aiohttp.WSMsgType.ERROR:
                     exc = raw_msg.data
                     status_code = exc.status if isinstance(exc, aiohttp.ClientResponseError) else -1
@@ -161,6 +174,8 @@ class ResponsesWebsocket:
                     continue
 
                 event = json.loads(raw_msg.data)
+                last_event = event.get("type")
+                event_count += 1
                 yield event
                 # restart once the consumer asks for more, so its own time doesn't count
                 deadline = _next_deadline(loop, receive_timeout)
@@ -211,15 +226,16 @@ async def _receive_before(
     loop: asyncio.AbstractEventLoop,
     ws: aiohttp.ClientWebSocketResponse,
     deadline: float | None,
-) -> aiohttp.WSMessage:
+) -> aiohttp.WSMessage | None:
+    """Receive the next frame, or return None if the deadline passes first."""
     # receive(timeout=...) restarts its timer on every frame, including the heartbeat
     # pongs it consumes internally, so it can't bound the silence between events
     if deadline is None:
         return await ws.receive()
     try:
         return await asyncio.wait_for(ws.receive(), max(deadline - loop.time(), 0))
-    except asyncio.TimeoutError as e:
-        raise APITimeoutError("timed out waiting for a Responses WebSocket event") from e
+    except asyncio.TimeoutError:
+        return None
 
 
 class _ResponsesOptions(Protocol):
