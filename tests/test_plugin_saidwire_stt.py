@@ -92,3 +92,20 @@ def test_dedupe_cut_window_across_finals():
     assert _kept(s, _final([("shops", 0.95, 1.1), ("near", 1.2, 1.4)])) == ["near"]
     # the window closed once "near" came through: an ordinary repeat is kept
     assert _kept(s, _final([("near", 1.35, 1.6)])) == ["near"]
+
+
+def test_stereo_frames_are_sent_as_mono():
+    import numpy as np
+
+    from livekit import rtc
+    from livekit.plugins.saidwire.stt import _mono_bytes
+
+    left_right = np.array([[100, 300], [-200, 200], [32767, 32767]], dtype=np.int16)
+    stereo = rtc.AudioFrame(
+        data=left_right.tobytes(), sample_rate=16000, num_channels=2, samples_per_channel=3
+    )
+    assert np.frombuffer(_mono_bytes(stereo), dtype=np.int16).tolist() == [200, 0, 32767]
+    mono = rtc.AudioFrame(
+        data=left_right[:, 0].tobytes(), sample_rate=16000, num_channels=1, samples_per_channel=3
+    )
+    assert _mono_bytes(mono) == left_right[:, 0].tobytes()

@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+import numpy as np
 
 from livekit import rtc
 from livekit.agents import (
@@ -522,7 +523,7 @@ class SpeechStream(stt.SpeechStream):
                     frames: list[rtc.AudioFrame] = []
                     flush = False
                     if isinstance(data, rtc.AudioFrame):
-                        frames.extend(bstream.write(data.data.tobytes()))
+                        frames.extend(bstream.write(_mono_bytes(data)))
                     elif isinstance(data, self._FlushSentinel):
                         frames.extend(bstream.flush())
                         flush = True
@@ -861,6 +862,14 @@ class SpeechStream(stt.SpeechStream):
         """True for the answer to the reconnect drain's own Finalize, which no session flush
         is waiting for (answers arrive in order, so it is the last one outstanding)."""
         return self._drain_finalize and self._finalize_outstanding == 1
+
+
+def _mono_bytes(frame: rtc.AudioFrame) -> bytes:
+    """16-bit PCM of a frame as one channel. The API reads mono, so stereo is averaged down."""
+    if frame.num_channels <= 1:
+        return frame.data.tobytes()
+    pcm = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+    return pcm.astype(np.int32).mean(axis=1).astype(np.int16).tobytes()
 
 
 def _consume_result(task: asyncio.Future[Any]) -> None:
