@@ -227,11 +227,12 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             the prediction arrives. AMD completes at the first ``human`` or machine
             prediction. Then you interrupt the agent, hang up, or continue. When the
             session detects the turns, AMD takes its turns and transcripts as it
-            does with the gate. With a realtime model that detects turns itself,
-            AMD classifies each final transcript when it arrives: the AMD STT's, or
-            the session's when AMD has no STT. A final can hold only a part of what
-            the participant says, and each ``uncertain`` prediction for a final
-            counts toward max_uncertain_turns.
+            does with the gate, but the session keeps its min_words filter, and AMD
+            gets no turn that the filter drops. With a realtime model that detects
+            turns itself, AMD classifies each final transcript when it arrives: the
+            AMD STT's, or the session's when AMD has no STT. A final can hold only
+            a part of what the participant says, and each ``uncertain`` prediction
+            for a final counts toward max_uncertain_turns.
             AMD ignores the stage instructions, human_instructions, and
             machine_silence_threshold. ``say()``, ``generate_reply()``, and agent
             handoffs stay available.
@@ -451,7 +452,9 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         activity = self._session._activity
         if activity is None:
             raise RuntimeError("start AgentSession before entering AMD")
-        if self._session._is_closing():
+        # not _is_closing(): shutdown() keeps its finished close task, also after a restart
+        closing_task = self._session._closing_task
+        if self._session._closing or (closing_task and not closing_task.done()):
             # the close has already stopped the AMD it knows of, so nothing would stop this one
             raise RuntimeError("AgentSession is closing")
         if activity._new_turns_blocked or self._session._next_activity is not None:

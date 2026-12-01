@@ -2678,7 +2678,8 @@ async def test_amd_cannot_enter_during_an_agent_handoff(draining: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_amd_cannot_enter_while_the_session_closes() -> None:
+@pytest.mark.parametrize("close", ["aclose", "shutdown"])
+async def test_amd_cannot_enter_while_the_session_closes(close: str) -> None:
     exiting = asyncio.Event()
     release_exit = asyncio.Event()
 
@@ -2689,10 +2690,17 @@ async def test_amd_cannot_enter_while_the_session_closes() -> None:
 
     session = AgentSession(llm=FakeLLM())
     await session.start(ClosingAgent(instructions="Test"))
-    closing = asyncio.create_task(session.aclose())
-    try:
+    closing: asyncio.Future[None]
+    if close == "aclose":
+        closing = asyncio.create_task(session.aclose())
         # the close has passed its AMD cleanup, so it would not stop an AMD that enters now
         await asyncio.wait_for(exiting.wait(), 2)
+    else:
+        # shutdown() only schedules the close, which has not started
+        session.shutdown()
+        assert session._closing_task is not None
+        closing = session._closing_task
+    try:
         detector = AMD(session, llm=None, stt=None)
         with pytest.raises(RuntimeError, match="AgentSession is closing"):
             await detector.__aenter__()
@@ -2701,6 +2709,23 @@ async def test_amd_cannot_enter_while_the_session_closes() -> None:
     finally:
         release_exit.set()
         await closing
+
+
+@pytest.mark.asyncio
+async def test_amd_enters_a_session_that_restarts_after_shutdown() -> None:
+    session = AgentSession(llm=FakeLLM())
+    await session.start(Agent(instructions="Test"))
+    session.shutdown(drain=False)
+    assert session._closing_task is not None
+    await asyncio.wait_for(session._closing_task, 2)
+
+    # the finished close task stays on the session after the restart
+    await session.start(Agent(instructions="Test"))
+    try:
+        async with AMD(session, llm=ClassifierLLM(), stt=None) as detector:
+            assert session.amd is detector
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.asyncio
