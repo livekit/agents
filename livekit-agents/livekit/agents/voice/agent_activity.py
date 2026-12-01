@@ -2151,7 +2151,8 @@ class AgentActivity(RecognitionHooks):
             skip_reply = True
 
         if turn_hooks and not gated and self.stt is None:
-            # ends a turn here when hooks are passive
+            # without an STT this commit ends in no end of turn, so hooks that only
+            # observe get the turn here
             turn_hooks.on_user_turn_committed("", None)
 
         assert self._audio_recognition is not None
@@ -3030,7 +3031,7 @@ class AgentActivity(RecognitionHooks):
 
         turn_hooks = self._session._turn_hooks
         # avoid interruption if the new_transcript is too short
-        # AMD classifies every turn, so short turns are committed while it runs
+        # gated AMD classifies every turn, so short turns are committed while it runs
         if (
             self.stt is not None
             and not (turn_hooks and turn_hooks.gates_replies)

@@ -2678,6 +2678,32 @@ async def test_amd_cannot_enter_during_an_agent_handoff(draining: bool) -> None:
 
 
 @pytest.mark.asyncio
+async def test_amd_cannot_enter_while_the_session_closes() -> None:
+    exiting = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class ClosingAgent(Agent):
+        async def on_exit(self) -> None:
+            exiting.set()
+            await release_exit.wait()
+
+    session = AgentSession(llm=FakeLLM())
+    await session.start(ClosingAgent(instructions="Test"))
+    closing = asyncio.create_task(session.aclose())
+    try:
+        # the close has passed its AMD cleanup, so it would not stop an AMD that enters now
+        await asyncio.wait_for(exiting.wait(), 2)
+        detector = AMD(session, llm=None, stt=None)
+        with pytest.raises(RuntimeError, match="AgentSession is closing"):
+            await detector.__aenter__()
+        assert session.amd is None
+        assert detector.lifecycle is AMDLifecycle.INITIALIZED
+    finally:
+        release_exit.set()
+        await closing
+
+
+@pytest.mark.asyncio
 async def test_tool_handoff_is_cancelled_while_amd_is_running(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -7712,18 +7738,24 @@ async def test_ungated_amd_keeps_its_transcripts_after_a_handoff_to_client_side_
 
 
 async def test_ungated_amd_keeps_the_user_turn_limit() -> None:
-    async with running(gate_replies=False) as (detector, session, _, _):
+    received: asyncio.Queue[UserTurnExceededEvent] = asyncio.Queue()
+
+    class LimitAgent(CustomerAgent):
+        async def on_user_turn_exceeded(self, ev: UserTurnExceededEvent) -> None:
+            received.put_nowait(ev)
+
+    event = UserTurnExceededEvent(
+        transcript="Hi, you've reached Sam.",
+        accumulated_transcript="Hi, you've reached Sam.",
+        accumulated_word_count=50,
+        duration=30.0,
+    )
+    async with running(agent=LimitAgent(), gate_replies=False) as (detector, session, _, _):
         activity = session._activity
         assert activity is not None
-        activity.on_user_turn_exceeded(
-            UserTurnExceededEvent(
-                transcript="Hi, you've reached Sam.",
-                accumulated_transcript="Hi, you've reached Sam.",
-                accumulated_word_count=50,
-                duration=30.0,
-            )
-        )
-        assert activity._user_turn_exceeded_atask is not None  # gated AMD skips the callback
+        activity.on_user_turn_exceeded(event)
+        # gated AMD skips the callback
+        assert await asyncio.wait_for(received.get(), 2) is event
         assert detector.lifecycle is AMDLifecycle.ACTIVE
 
 

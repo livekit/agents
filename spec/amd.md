@@ -194,9 +194,10 @@ model (section 11.2).
 
 Entry checks these conditions in order. A failed check raises the error shown.
 
-1. The session has started, no agent handoff is in progress, and the current Agent
-   is not an `AgentTask` (`RuntimeError`). AMD would reject the task's return to its
-   caller. Ungated AMD accepts an `AgentTask`.
+1. The session has started and is not closing, no agent handoff is in progress, and
+   the current Agent is not an `AgentTask` (`RuntimeError`). A closing session has
+   already stopped the AMD it knows of, so it would not stop a later one. AMD would
+   reject the task's return to its caller. Ungated AMD accepts an `AgentTask`.
 2. If the Agent uses a realtime model, the model has client-side turn detection,
    per-response tool choice, and client-controlled tool replies. Session STT or AMD
    STT exists (`ValueError`). Ungated AMD has other rules for a realtime model
@@ -640,10 +641,14 @@ By default, the participant speaks first. With `opening_text` or
   `wait_until_answered=True` and a SIP participant, that is after the answer. With
   `wait_until_answered=False`, it can be during early media.
 - `opening_text` plays through `say()`. `opening_instructions` plays through
-  `generate_reply()` with `tool_choice="none"`, so the opening cannot call tools.
-  The limits of `generate_reply()` for the model apply. For example, a realtime
-  model that takes no instructions for one reply generates the opening from the
-  session instructions.
+  `generate_reply()` with `tool_choice="none"`, so the opening cannot call tools on
+  a model that takes a tool choice for one reply. The limits of `generate_reply()`
+  for the model apply. For example:
+  - A realtime model that takes no instructions for one reply generates the opening
+    from the session instructions.
+  - A realtime model that takes no tool choice for one reply ignores
+    `tool_choice="none"`, so its opening can call tools. Only ungated AMD accepts
+    such a model (section 17.1).
 - The opening is the only speech that skips the paused reply authorization
   (section 10.1). Every other reply still waits for its turn's prediction.
 - If the participant is already speaking when listening starts, AMD skips the
@@ -652,7 +657,8 @@ By default, the participant speaks first. With `opening_text` or
   participant speech interrupts it like any other speech (section 10.5). AMD does not
   retry a cancelled opening.
 - If AMD completes before the opening plays, for example at `aclose()`, the opening
-  still plays, unless the result forbids a reply (section 12.3).
+  still plays, unless the result forbids a reply (section 12.3). Ungated AMD cancels
+  no speech, so its opening still plays after each result (section 17.2).
 - Do not start speech before AMD when an opening is set, such as a reply in
   `on_enter`. AMD holds that speech, and the opening waits behind it in the speech
   queue.
@@ -757,7 +763,7 @@ deadlines, and cleanup. They do not prove model accuracy.
 | 13 | A prediction that enters a customer-handled stage completes AMD and never allows a reply to its turn. | 9.5, 10.1 | `test_stage_without_instructions_completes_without_a_reply` |
 | 14 | A decision model classifies with one `choice` over the seven categories and never starts menu extraction. | 8.1, 11.2 | `test_decision_model_classifies_with_one_choice_and_skips_menus` |
 | 15 | Only the opening plays before a prediction allows a reply, and participant speech before its playout cancels it. | 10.6 | `test_opening_text_plays_while_other_replies_stay_held`, `test_participant_speech_before_the_opening_plays_cancels_it` |
-| 16 | Ungated AMD never holds, cancels, or changes a reply of the session. Its turn hooks only observe, and it keeps the session's settings and commit paths. The opening is AMD's own speech and keeps its rules (section 10.6). | 17.2 | `test_only_ungated_amd_enters_without_reply_control`, `test_ungated_amd_takes_the_end_of_turn_of_the_session`, `test_ungated_amd_denies_no_reply_after_a_wait_prediction`, `test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent`, `test_manual_realtime_commit_without_amd`, `test_ungated_amd_leaves_replies_and_handoffs_to_the_session`, `test_ungated_amd_keeps_the_interruption_settings`, `test_ungated_amd_keeps_the_preemptive_reply_of_the_session`, `test_ungated_amd_enters_while_an_agent_task_runs`, `test_ungated_amd_lets_a_tool_hand_off_the_agent`, `test_ungated_amd_keeps_the_user_turn_limit` |
+| 16 | Ungated AMD never holds, cancels, or changes a reply of the session. Its turn hooks only observe, and it keeps the session's settings and commit paths. The opening is AMD's own speech and keeps its rules (section 10.6), but completion does not cancel it. | 17.2 | `test_only_ungated_amd_enters_without_reply_control`, `test_ungated_amd_takes_the_end_of_turn_of_the_session`, `test_ungated_amd_denies_no_reply_after_a_wait_prediction`, `test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent`, `test_manual_realtime_commit_without_amd`, `test_ungated_amd_leaves_replies_and_handoffs_to_the_session`, `test_ungated_amd_keeps_the_interruption_settings`, `test_ungated_amd_keeps_the_preemptive_reply_of_the_session`, `test_ungated_amd_enters_while_an_agent_task_runs`, `test_ungated_amd_lets_a_tool_hand_off_the_agent`, `test_ungated_amd_keeps_the_user_turn_limit` |
 | 17 | With client-side turn detection, ungated AMD takes each turn at the session's EOT or at the application's commit, with both transcripts. With server-side turn detection, it classifies each final of one transcript when it arrives. | 17.3 | `test_ungated_amd_takes_the_end_of_turn_of_the_session`, `test_ungated_amd_pairs_the_session_and_amd_transcripts_of_a_turn`, `test_ungated_amd_takes_a_turn_that_the_application_commits`, `test_ungated_amd_classifies_each_final_without_client_side_turn_detection`, `test_ungated_amd_classifies_the_session_stt_final_without_model_transcription`, `test_ungated_amd_classifies_the_session_final_after_its_stt_fails`, `test_ungated_amd_follows_a_handoff_to_another_turn_detection`, `test_ungated_amd_keeps_its_transcripts_after_a_handoff_to_client_side_turn_detection` |
 | 18 | Only ungated AMD enters without the realtime checks. Stages without instructions do not lift the realtime limits. | 5.1, 17.1 | `test_only_ungated_amd_enters_without_reply_control`, `test_ungated_amd_needs_a_transcript_with_a_realtime_model` |
 | 19 | Ungated AMD completes at the first `human` or machine prediction, and at no `uncertain` or `wait` prediction. | 17.4 | `test_ungated_amd_keeps_listening_until_a_human_or_a_machine` |
@@ -851,7 +857,9 @@ way:
   replies work as they do without AMD.
 - It adds no instructions, no DTMF tool, and no user message to the Agent's history.
 - Completion cancels no speech. A reply that plays at a machine prediction continues
-  until the application interrupts it or ends the call.
+  until the application interrupts it or ends the call. An opening that has not
+  played still plays, even after a result that forbids a reply in gated AMD
+  (section 12.3).
 
 Listening setup (section 5.2), `wait_until_answered`, the opening (section 10.6), the
 deadlines, and the events do not change. While the lifecycle is `PENDING`,

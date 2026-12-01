@@ -1131,7 +1131,7 @@ class AudioRecognition:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
 
-        # Turn hooks may use transcripts from a separate STT stream.
+        # Turn hooks that gate replies may use transcripts from a separate STT stream.
         turn_hooks = self._session._turn_hooks
         gated = turn_hooks and turn_hooks.gates_replies
         if (not self._stt and not gated) or self._closing.is_set():

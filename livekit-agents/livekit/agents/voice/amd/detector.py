@@ -225,13 +225,13 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             a prediction, then allows, denies, or directs it. When False, AMD only
             listens and classifies. The agent replies as it does without AMD, before
             the prediction arrives. AMD completes at the first ``human`` or machine
-            prediction. Then you interrupt the agent, hang up, or continue. AMD
-            takes its turns and transcripts as before when the session detects the
-            turns. With a realtime model that detects turns itself, AMD classifies
-            each final transcript when it arrives: the AMD STT's, or the session's
-            when AMD has no STT. A final can hold only a part of what the
-            participant says, and each ``uncertain`` prediction for a final counts
-            toward max_uncertain_turns.
+            prediction. Then you interrupt the agent, hang up, or continue. When the
+            session detects the turns, AMD takes its turns and transcripts as it
+            does with the gate. With a realtime model that detects turns itself,
+            AMD classifies each final transcript when it arrives: the AMD STT's, or
+            the session's when AMD has no STT. A final can hold only a part of what
+            the participant says, and each ``uncertain`` prediction for a final
+            counts toward max_uncertain_turns.
             AMD ignores the stage instructions, human_instructions, and
             machine_silence_threshold. ``say()``, ``generate_reply()``, and agent
             handoffs stay available.
@@ -258,9 +258,10 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             With a realtime model, a cancelled opening can stay in the model's
             server-side history.
         opening_instructions: Instructions for a reply that the agent generates and
-            says first, when AMD starts listening. The reply cannot call tools. Set
-            at most one of opening_text and opening_instructions. The opening follows
-            the same rules as opening_text.
+            says first, when AMD starts listening. The reply cannot call tools,
+            unless a realtime model takes no tool choice for one reply. Set at most
+            one of opening_text and opening_instructions. The opening follows the
+            same rules as opening_text.
         idle_timeout: Silent, inactive time before AMD completes outside voicemail.
         voicemail_idle_timeout: Silent, inactive time in voicemail. Starts after
             playback finishes, to allow a delayed post-message menu to arrive.
@@ -450,6 +451,9 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         activity = self._session._activity
         if activity is None:
             raise RuntimeError("start AgentSession before entering AMD")
+        if self._session._is_closing():
+            # the close has already stopped the AMD it knows of, so nothing would stop this one
+            raise RuntimeError("AgentSession is closing")
         if activity._new_turns_blocked or self._session._next_activity is not None:
             raise RuntimeError("wait for the agent handoff to finish before entering AMD")
         if isinstance(activity.agent, AgentTask) and self._gates_replies:

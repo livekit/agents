@@ -25,7 +25,13 @@ class TurnHooks(Protocol):
     @property
     def gates_replies(self) -> bool:
         """Whether the hooks can hold, deny, or direct a reply. False for hooks that only
-        observe turns: AgentSession then replies as it does without hooks."""
+        observe turns: AgentSession then replies as it does without hooks.
+
+        AgentSession does not enforce this on every path. With False, it skips the hooks
+        for a manual realtime commit, a tool reply, ``say()``, ``generate_reply()``, and
+        a handoff, but the reply to an end of turn still calls them. So hooks that return
+        False must return True from ``should_reply`` at once, keep ``reply_instructions``
+        None, and return the tools of ``on_reply_generation`` unchanged."""
         ...
 
     def on_user_turn_committed(self, transcript: str, end_of_turn_delay: float | None) -> TurnHooks:
