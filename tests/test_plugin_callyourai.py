@@ -291,6 +291,24 @@ async def test_queue_handoff_keeps_the_agents_voice_when_no_video_arrives(
     assert avatar.session_id is None
 
 
+async def test_an_avatar_that_left_before_the_handoff_does_not_get_the_agents_voice(
+    server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub, url = server
+    stub.replies = [(200, {})]
+    avatar, attached = _started_avatar(stub, url, monkeypatch)
+
+    async def yes(*args: Any, **kwargs: Any) -> bool:
+        return True
+
+    for step in ("_wait_until_started", "_wait_for_video", "_wait_for_pause"):
+        monkeypatch.setattr(avatar, step, yes)
+
+    await avatar._join_when_ready()  # the room has no avatar any more
+
+    assert attached == []
+
+
 async def test_a_session_that_could_not_be_ended_is_left_for_aclose(
     server: tuple[_Server, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

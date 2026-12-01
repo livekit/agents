@@ -351,15 +351,17 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
             await asyncio.sleep(2)
         return False
 
+    def _has_video(self, identity: str) -> bool:
+        participant = self._room.remote_participants.get(identity) if self._room else None
+        return participant is not None and any(
+            pub.kind == rtc.TrackKind.KIND_VIDEO for pub in participant.track_publications.values()
+        )
+
     async def _wait_for_video(self, identity: str, timeout: float) -> bool:
         """Wait until ``identity`` is in the room and publishes video."""
         deadline = time.monotonic() + timeout
-        while not self._closing and self._room is not None and time.monotonic() < deadline:
-            participant = self._room.remote_participants.get(identity)
-            if participant is not None and any(
-                pub.kind == rtc.TrackKind.KIND_VIDEO
-                for pub in participant.track_publications.values()
-            ):
+        while not self._closing and time.monotonic() < deadline:
+            if self._has_video(identity):
                 return True
             await asyncio.sleep(0.1)
         return False
@@ -375,11 +377,15 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
 
     async def _join_when_ready(self) -> None:
         try:
-            if await self._wait_until_started(
+            cut = False
+            arrived = await self._wait_until_started(
                 self._session_id, self._wait_seconds, live=True
-            ) and await self._wait_for_video(self._identity, 20):
+            ) and await self._wait_for_video(self._identity, 20)
+            if arrived:
                 # what the agent is saying right now is finished in its own voice
                 cut = not await self._wait_for_pause()
+                arrived = self._has_video(self._identity)  # it may have left meanwhile
+            if arrived:
                 self._attach()
                 logger.info(
                     "avatar joined; the agent's speech goes to it now",
