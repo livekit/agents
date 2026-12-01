@@ -1333,12 +1333,21 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        # a response created during the wait replaces the awaited one
+                        # a response created during the wait replaces the awaited one, and a
+                        # connection that ends never finishes it, so watch the socket too
+                        io_tasks = [task for task in tasks if task is not wait_reconnect_task]
                         while (
                             isinstance(generation := self._current_generation, _ResponseGeneration)
                             and not generation._done_fut.done()
                         ):
-                            await generation._done_fut
+                            await asyncio.wait(
+                                [generation._done_fut, *io_tasks],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ended := [task for task in io_tasks if task.done()]:
+                                for task in ended:
+                                    task.result()
+                                break
                         closing = True
                     break
 
