@@ -749,7 +749,7 @@ def test_results_stay_unheard_after_a_cut_off_reply_until_one_plays_out() -> Non
         generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
     )
     assert note == results.note()
-    assert note is not None and '"FAILED"' in note and 'heard only: "Unfortunately,"' in note
+    assert note is not None and '"FAILED"' in note and 'They heard: "Unfortunately,"' in note
 
     # a reply cut off before a word adds nothing to what the user heard, so no new note
     assert results.on_reply_ended(generated_at=3, text="", interrupted=True, duplex=False) is None
@@ -797,12 +797,33 @@ def test_results_are_kept_for_three_user_turns_at_most() -> None:
 def test_results_are_outputs_that_ask_for_a_reply_and_delegated_responses() -> None:
     output = _failed()
     delegated = _DelegatedResponse(
-        delegation_id="d1", provider="openai", model="m", started_at=1, ended_at=1, text="Done."
+        delegation_id="d1",
+        provider="openai",
+        model="m",
+        started_at=1,
+        ended_at=1,
+        text="Done.",
+        final=True,
     )
     results = _UnheardResults()
     results.add([_failed(reply_required=False), output, output, delegated])
     results.on_reply_ended(generated_at=2, text="", interrupted=True, duplex=False)
-    assert 'these results: "FAILED" "Done.". They heard none of it.' in (results.note() or "")
+    assert '1. "FAILED"\n2. "Done."\nThey heard none of that reply.' in (results.note() or "")
+
+
+def test_a_delegated_call_is_told_by_the_delegation_not_its_output() -> None:
+    """The model that speaks never sees the output, only the delegation's final response."""
+    response = {"delegation_id": "d1", "provider": "openai", "model": "m", "started_at": 1}
+    call = FunctionCall(call_id="c1", name="cancel", arguments="{}")
+    results = _UnheardResults()
+    # an output can land before or after the response that made its call ends
+    results.add([_failed(), _DelegatedResponse(**response, ended_at=1, function_calls=[call])])
+    results.add([_failed()])
+    assert not results
+    results.add([_DelegatedResponse(**response, ended_at=1, text="It failed.", final=True)])
+    assert results._delegated_tool_calls == {}
+    results.on_reply_ended(generated_at=2, text="", interrupted=True, duplex=True)
+    assert '\n1. "It failed."\nThey heard' in (results.note() or "")
 
 
 def test_the_note_goes_again_when_a_reply_that_had_it_is_cut_off() -> None:
@@ -843,9 +864,12 @@ async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not(
 
     (request,) = requests
     note = request.items[-1].text_content or ""  # type: ignore[union-attr]
-    assert note.startswith("The user cut off your reply") and 'heard only: "Unfortunately,"' in note
+    assert (
+        note.startswith("Your last reply may not have told")
+        and 'They heard: "Unfortunately,"' in note
+    )
     assert all(
-        "cut off your reply" not in (i.text_content or "")
+        "may not have told" not in (i.text_content or "")
         for i in session.history.items
         if i.type == "message"
     )

@@ -1385,9 +1385,9 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
 
 # follows a reply that left results unheard, so the next reply tells the user what they missed
 _UNHEARD_RESULTS_NOTE = (
-    "The user cut off your reply about these results: {results}. {heard}\n"
-    "In your next reply, also tell them what they missed from these results, unless what they "
-    "heard already covers it. The calls behind them are done, so don't make them again."
+    "Your last reply may not have told the user these results:\n{results}\n{heard}\n"
+    "If that already told them a result, don't repeat it. In your next reply, tell them the "
+    "rest in your own words. The calls behind these results are done, so don't make them again."
 )
 # id of the pipeline's per-request note, so it is stripped before the request is forwarded
 _UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
@@ -1398,13 +1398,16 @@ _UNHEARD_RESULTS_TURNS = 3
 class _UnheardResults:
     """Results the user must hear, kept until a reply after them plays out.
 
-    A tool output that asks for a reply is one, and so is a delegation's final response. A reply
+    A tool output that asks for a reply is one, unless a delegation made its call, since then the
+    delegation's final response is what the model speaks. A reply
     the user cut off leaves them unheard, and so does a ``duplex`` model's reply after the user
     spoke, since a model that takes its own turns answers the user first.
     """
 
     def __init__(self) -> None:
         self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
+        # calls each running delegation made, whose outputs only its final response tells
+        self._delegated_tool_calls: dict[str | None, set[str]] = {}
         # what the user heard of the reply that left the results, None until a reply does
         self._heard: str | None = None
         # when the note last went out; a reply generated after it had the note
@@ -1418,16 +1421,32 @@ class _UnheardResults:
 
     def add(self, items: Iterable[llm.ChatItem | _DelegatedResponse]) -> None:
         for item in items:
+            if isinstance(item, _DelegatedResponse):
+                calls = self._delegated_tool_calls.setdefault(item.delegation_id, set())
+                calls.update(c.call_id for c in item.function_calls)
+                # an output can land before the response that made its call ends
+                self._results = [
+                    r
+                    for r in self._results
+                    if not (isinstance(r, llm.FunctionCallOutput) and r.call_id in calls)
+                ]
+                if not item.final:
+                    continue
+                del self._delegated_tool_calls[item.delegation_id]
+                if not item.text:
+                    continue
             # an output is recorded again when its call is
-            if isinstance(item, _DelegatedResponse) or (
-                item.type == "function_call_output"
-                and item.reply_required
-                and not any(
+            elif (
+                item.type != "function_call_output"
+                or not item.reply_required
+                or any(item.call_id in c for c in self._delegated_tool_calls.values())
+                or any(
                     isinstance(r, llm.FunctionCallOutput) and r.id == item.id for r in self._results
                 )
             ):
-                self._results.append(item)
-                self._turns = 0
+                continue
+            self._results.append(item)
+            self._turns = 0
 
     def on_user_message(self, msg: llm.ChatMessage) -> None:
         # what the user said before the results arrived is not about them
@@ -1493,11 +1512,13 @@ class _UnheardResults:
         if self._heard is None:
             return None
         return _UNHEARD_RESULTS_NOTE.format(
-            results=" ".join(
-                f'"{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
-                for r in self._results
+            results="\n".join(
+                f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
+                for i, r in enumerate(self._results, 1)
             ),
-            heard=f'They heard only: "{self._heard}"' if self._heard else "They heard none of it.",
+            heard=f'They heard: "{self._heard.strip()}"'
+            if self._heard.strip()
+            else "They heard none of that reply.",
         )
 
 

@@ -2521,8 +2521,7 @@ class AgentActivity(RecognitionHooks):
             logger.warning("failed to note unheard results", extra={"error": str(e)})
 
     def _on_delegated_response(self, ev: _DelegatedResponse) -> None:
-        if ev.final and ev.text:
-            self._unheard_results.add([ev])
+        self._unheard_results.add([ev])
         d_id = ev.delegation_id
         if (delegation := self._delegation_spans.get(d_id)) is None:
             delegation = self._delegation_spans[d_id] = tracer.start_span(

@@ -565,13 +565,13 @@ async def test_a_realtime_speech_the_caller_cut_off_is_noted_as_one_reply() -> N
         model, text="The cancellation", then="didn't go through.", cut="caller"
     )
     (_, note) = update.call_args.args
-    assert '"FAILED"' in note and 'heard only: "The cancellation didn\'t go through."' in note
+    assert '"FAILED"' in note and 'They heard: "The cancellation didn\'t go through."' in note
 
 
 async def test_a_realtime_speech_cut_off_before_a_word_is_noted() -> None:
     update = await _noted_speech(FakeRealtimeModel(), text="", cut="framework")
     (_, note) = update.call_args.args
-    assert "They heard none of it." in note
+    assert "They heard none of that reply." in note
 
 
 async def test_a_realtime_speech_generated_before_a_result_is_not_about_it() -> None:
@@ -602,7 +602,7 @@ async def test_a_realtime_reply_is_judged_by_its_own_generation_only() -> None:
         await asyncio.wait_for(speech.wait_for_playout(), 5)
 
         (_, note) = send.call_args.args
-        assert "They heard none of it." in note
+        assert "They heard none of that reply." in note
 
 
 async def test_a_realtime_reply_interrupted_before_the_model_answers_is_noted() -> None:
@@ -623,7 +623,7 @@ async def test_a_realtime_reply_interrupted_before_the_model_answers_is_noted() 
         await asyncio.wait_for(speech.wait_for_playout(), 5)
 
         (_, note) = send.call_args.args
-        assert "They heard none of it." in note
+        assert "They heard none of that reply." in note
 
 
 async def test_a_final_delegated_response_is_a_result_the_user_must_hear() -> None:
