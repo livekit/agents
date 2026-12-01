@@ -11,7 +11,11 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import AMD, Agent, AgentSession, AMDLifecycle
-from livekit.agents.inference.eot.base import TurnDetectorOptions, _BaseStreamingTurnDetectorStream
+from livekit.agents.inference.eot.base import (
+    PREFIX_PADDING,
+    TurnDetectorOptions,
+    _BaseStreamingTurnDetectorStream,
+)
 from livekit.agents.utils import aio
 from livekit.agents.vad import VADEvent, VADEventType
 from livekit.agents.voice.agent import ModelSettings
@@ -511,16 +515,16 @@ async def test_turn_detector_hears_every_start_of_speech() -> None:
 
 
 async def test_turn_detector_hears_agent_speech() -> None:
-    """Agent speech reaches the detector, with ``interrupted``."""
+    """Agent speech reaches the detector."""
     ar = _vad_recognition()
     stream = MagicMock()
     ar._turn_detector_stream = stream
 
     ar._on_start_of_agent_speech(started_at=10.0)
-    ar._on_end_of_agent_speech(ended_at=12.0, interrupted=True)
+    ar._on_end_of_agent_speech(ended_at=12.0)
 
     stream.on_start_of_agent_speech.assert_called_once_with(10.0)
-    stream.on_end_of_agent_speech.assert_called_once_with(12.0, interrupted=True)
+    stream.on_end_of_agent_speech.assert_called_once_with(12.0)
 
 
 async def test_turn_detector_hears_the_user_end_of_speech_back_dated() -> None:
@@ -579,9 +583,9 @@ def _recognition_with_detector() -> tuple[AudioRecognition, _TurnStartTransport]
     return ar, transport
 
 
-async def test_reply_after_a_backchannel_starts_at_the_agent_end() -> None:
-    """End to end: a backchannel during agent speech opens the turn; the reply after the
-    agent finishes moves the turn start to the agent's end."""
+async def test_reply_after_a_backchannel_starts_the_turn_again() -> None:
+    """End to end: a backchannel during agent speech opens the turn; the agent finishes, so
+    the reply starts the turn again, PREFIX_PADDING before its onset."""
     ar, transport = _recognition_with_detector()
 
     ar._on_start_of_agent_speech(started_at=time.time())
@@ -590,15 +594,14 @@ async def test_reply_after_a_backchannel_starts_at_the_agent_end() -> None:
     await asyncio.sleep(0.6)  # "mm-hm" ends 0.6 s before VAD reports it
     await ar._on_vad_event(_vad_event(VADEventType.END_OF_SPEECH))
     await asyncio.sleep(1.0)
-    agent_end = time.time()
-    ar._on_end_of_agent_speech(ended_at=agent_end, interrupted=False)
+    ar._on_end_of_agent_speech(ended_at=time.time())
     await asyncio.sleep(1.5)
     await ar._on_vad_event(_vad_event(VADEventType.START_OF_SPEECH, speech_duration=0.3))
-    reply_seen_at = time.time()
 
-    first, reply = await _turn_starts_through(ar, transport)
-    assert first == pytest.approx(0.3 + 2.0)  # 2 s before the backchannel onset
-    assert reply == pytest.approx(round(reply_seen_at - agent_end, 3))
+    assert await _turn_starts_through(ar, transport) == [
+        pytest.approx(0.3 + PREFIX_PADDING),  # the backchannel
+        pytest.approx(0.3 + PREFIX_PADDING),  # the reply
+    ]
 
 
 async def test_reply_started_over_the_agent_keeps_its_start() -> None:
@@ -610,13 +613,13 @@ async def test_reply_started_over_the_agent_keeps_its_start() -> None:
     await asyncio.sleep(2.0)
     await ar._on_vad_event(_vad_event(VADEventType.START_OF_SPEECH, speech_duration=0.1))
     await asyncio.sleep(0.2)
-    ar._on_end_of_agent_speech(ended_at=time.time(), interrupted=False)
+    ar._on_end_of_agent_speech(ended_at=time.time())
     await asyncio.sleep(1.4)  # still speaking 0.8 s past the agent end, then silence
     await ar._on_vad_event(_vad_event(VADEventType.END_OF_SPEECH))
     await asyncio.sleep(1.0)
     await ar._on_vad_event(_vad_event(VADEventType.START_OF_SPEECH, speech_duration=0.3))
 
-    assert await _turn_starts_through(ar, transport) == [pytest.approx(0.1 + 2.0)]
+    assert await _turn_starts_through(ar, transport) == [pytest.approx(0.1 + PREFIX_PADDING)]
 
 
 async def test_turn_without_a_known_start_keeps_the_detector_count() -> None:

@@ -591,11 +591,10 @@ class AudioRecognition:
                 user_speaking_span=self._session._user_speaking_span,
             )
 
-    def _on_end_of_agent_speech(self, *, ended_at: float, interrupted: bool) -> None:
+    def _on_end_of_agent_speech(self, *, ended_at: float) -> None:
         """Mark the end of active agent speech.
 
         This can occur while the generation remains active, such as when playout is paused.
-        ``interrupted`` is true when the speech was cut short.
         """
         self._cancel_backchannel_boundary()
         agent_was_speaking = self._agent_speaking
@@ -603,7 +602,7 @@ class AudioRecognition:
         if agent_was_speaking:
             self._endpointing.on_end_of_agent_speech(ended_at=ended_at)
             if self._turn_detector_stream is not None:
-                self._turn_detector_stream.on_end_of_agent_speech(ended_at, interrupted=interrupted)
+                self._turn_detector_stream.on_end_of_agent_speech(ended_at)
 
         # Replayed STT events must observe the post-playout state.
         self._agent_speaking = False

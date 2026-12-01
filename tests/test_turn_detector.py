@@ -187,180 +187,116 @@ async def _turn_starts(
 
 
 class TestTurnStart:
-    """Where the turn starts: the agent's natural end of speech, else PREFIX_PADDING (2 s)
-    before the speech. The transport never counts from before the last flush."""
+    """Where the turn starts: PREFIX_PADDING (0.5 s) before the first onset, and again before
+    a later onset when agent speech came between. The transport never counts from before the
+    last flush."""
 
     @pytest.fixture(autouse=True)
     def _clock(self) -> Any:
         with patch("livekit.agents.inference.eot.base.time.time", return_value=_NOW):
             yield
 
-    async def test_pads_speech_with_no_agent_speech(self, stream: _Stream) -> None:
+    async def test_new_turn_pads_the_onset(self, stream: _Stream) -> None:
         s, transport = stream
         s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [2.5]
+        assert await _turn_starts(s, transport) == [1.0]
 
-    async def test_reply_counts_from_the_agent_end_of_speech(self, stream: _Stream) -> None:
-        """A pause longer than the padding stays in the turn."""
+    async def test_reply_after_the_agent_pads_the_onset(self, stream: _Stream) -> None:
+        """The pause after the agent's end stays out of the turn."""
         s, transport = stream
         s.on_start_of_agent_speech(_NOW - 15.0)
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
+        s.on_end_of_agent_speech(_NOW - 8.0)
         s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [8.0]
+        assert await _turn_starts(s, transport) == [1.0]
 
-    async def test_fast_reply_counts_from_the_agent_end_of_speech(self, stream: _Stream) -> None:
-        """A reply 200 ms after the agent gets 200 ms before its onset, not the padding."""
+    async def test_fast_reply_pads_into_the_agent_speech(self, stream: _Stream) -> None:
         s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 0.7, interrupted=False)
+        s.on_start_of_agent_speech(_NOW - 3.0)
+        s.on_end_of_agent_speech(_NOW - 0.7)
         s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [0.7]
+        assert await _turn_starts(s, transport) == [1.0]
 
-    async def test_agent_end_at_the_onset_starts_the_turn(self, stream: _Stream) -> None:
+    async def test_later_burst_without_agent_speech_keeps_the_start(self, stream: _Stream) -> None:
         s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 0.5, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [0.5]
+        s.on_start_of_user_speech(_NOW - 3.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 2.5)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [3.5]
 
-    async def test_agent_end_after_the_onset_pads(self, stream: _Stream) -> None:
-        """Speech over the agent pads, and a later burst cannot move the start into it."""
+    async def test_reply_after_a_backchannel_starts_again(self, stream: _Stream) -> None:
+        """The agent finished after the backchannel, so the reply is a new turn."""
         s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 0.4, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        s.on_end_of_user_speech(_NOW - 0.3)
-        s.on_start_of_user_speech(_NOW - 0.1, new_turn=False)
-        assert await _turn_starts(s, transport) == [2.5]
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)  # "mm-hm" over the agent
+        s.on_end_of_user_speech(_NOW - 5.6)
+        s.on_end_of_agent_speech(_NOW - 3.0)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 1.5]
 
-    async def test_user_speaking_as_the_agent_finished_keeps_the_count(
-        self, stream: _Stream
-    ) -> None:
-        """A reply started over the agent's last words keeps its start after a pause."""
+    async def test_burst_while_the_agent_still_speaks_starts_again(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.6)
+        s.on_start_of_user_speech(_NOW - 2.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 2.5]
+
+    async def test_interrupted_agent_between_bursts_starts_again(self, stream: _Stream) -> None:
+        """The agent spoke on after the user's "wait", until a transcript interrupted it."""
         s, transport = stream
         s.on_start_of_agent_speech(_NOW - 10.0)
         s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)
-        s.on_end_of_agent_speech(_NOW - 4.7, interrupted=False)
+        s.on_end_of_user_speech(_NOW - 4.6)
+        s.on_end_of_agent_speech(_NOW - 4.0)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [5.5, 1.5]
+
+    async def test_reply_started_over_the_agent_keeps_its_start(self, stream: _Stream) -> None:
+        """The agent finished inside the user's speech, not between two bursts."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)
+        s.on_end_of_agent_speech(_NOW - 4.7)
         s.on_end_of_user_speech(_NOW - 4.5)
         s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [7.0]
+        assert await _turn_starts(s, transport) == [5.5]
 
-    async def test_interrupted_agent_does_not_start_the_turn(self, stream: _Stream) -> None:
-        """An interrupted agent gives no turn, even when the interrupt lands after the user's
-        end of speech."""
-        s, transport = stream
-        s.on_start_of_agent_speech(_NOW - 10.0)
-        s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)  # "wait, actually"
-        s.on_end_of_user_speech(_NOW - 4.6)
-        s.on_end_of_agent_speech(_NOW - 4.0, interrupted=True)  # a final transcript interrupts
-        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [7.0]
-
-    async def test_late_start_of_a_backchannel_keeps_the_agent_end(self, stream: _Stream) -> None:
-        """A backchannel ended before the agent finished, but its start of speech event came
-        after the agent end. The reply still starts at the agent's end."""
-        s, transport = stream
-        s.on_start_of_agent_speech(_NOW - 10.0)
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 3.2, new_turn=True)  # "mm-hm", reported late
-        s.on_end_of_user_speech(_NOW - 3.05)
-        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [5.2, 3.0]
-
-    async def test_user_end_at_the_agent_end_starts_the_turn(self, stream: _Stream) -> None:
+    async def test_agent_end_at_the_user_end_keeps_the_start(self, stream: _Stream) -> None:
         s, transport = stream
         s.on_start_of_agent_speech(_NOW - 10.0)
         s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
         s.on_end_of_user_speech(_NOW - 3.0)
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)
+        s.on_end_of_agent_speech(_NOW - 3.0)
         s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [8.0, 3.0]
+        assert await _turn_starts(s, transport) == [6.5]
 
-    async def test_agent_start_and_end_at_one_instant_is_one_turn(self, stream: _Stream) -> None:
-        """Equal timestamps: call order tells a single utterance from a restart."""
-        s, transport = stream
-        s.on_start_of_agent_speech(_NOW - 3.0)
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [3.0]
-
-    async def test_reply_after_two_agent_utterances_starts_at_the_second(
-        self, stream: _Stream
-    ) -> None:
+    async def test_late_backchannel_start_still_splits(self, stream: _Stream) -> None:
+        """The backchannel's start of speech came after the agent end, but the user's end of
+        speech is before it."""
         s, transport = stream
         s.on_start_of_agent_speech(_NOW - 10.0)
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
-        s.on_start_of_agent_speech(_NOW - 6.0)
-        s.on_end_of_agent_speech(_NOW - 4.0, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [4.0]
-
-    async def test_reply_after_a_resumed_agent_starts_at_its_end(self, stream: _Stream) -> None:
-        """The user's "mm" paused the agent (an interrupted end); the agent resumed and
-        finished. The reply starts at that natural end."""
-        s, transport = stream
-        s.on_start_of_agent_speech(_NOW - 10.0)
-        s.on_start_of_user_speech(_NOW - 7.0, new_turn=True)  # "mm"
-        s.on_end_of_agent_speech(_NOW - 6.8, interrupted=True)  # paused
-        s.on_end_of_user_speech(_NOW - 6.7)
-        s.on_start_of_agent_speech(_NOW - 5.0)  # resumed
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)
+        s.on_end_of_agent_speech(_NOW - 3.0)
+        s.on_start_of_user_speech(_NOW - 3.2, new_turn=True)  # "mm-hm", reported late
+        s.on_end_of_user_speech(_NOW - 3.05)
         s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [9.0, 3.0]
+        assert await _turn_starts(s, transport) == [3.7, 1.5]
 
-    async def test_agent_restart_at_its_end_of_speech_pads(self, stream: _Stream) -> None:
-        """A restart at the instant the agent stopped still counts as a restart."""
+    async def test_agent_start_before_the_onset_splits(self, stream: _Stream) -> None:
         s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)
-        s.on_start_of_agent_speech(_NOW - 3.0)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [2.5]
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.0)
+        s.on_start_of_agent_speech(_NOW - 0.6)
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 1.0]
 
-    async def test_agent_restart_before_the_onset_pads(self, stream: _Stream) -> None:
-        """The agent spoke again first, so the user spoke over it."""
+    async def test_agent_start_after_the_onset_does_not_split(self, stream: _Stream) -> None:
+        """An agent start after the onset (a late VAD event) is not between the bursts."""
         s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
-        s.on_start_of_agent_speech(_NOW - 3.0)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [2.5]
-
-    async def test_agent_restart_after_the_onset_keeps_the_turn(self, stream: _Stream) -> None:
-        """A restart after the onset (a late VAD event) does not take the turn back."""
-        s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.0)
         s.on_start_of_agent_speech(_NOW - 0.2)
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [8.0]
-
-    async def test_reply_after_an_open_burst_moves_the_count(self, stream: _Stream) -> None:
-        """A backchannel opened the turn; the reply after the agent stops starts at its end."""
-        s, transport = stream
-        s.on_start_of_agent_speech(_NOW - 10.0)
-        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)  # "mm-hm" over the agent
-        s.on_end_of_agent_speech(_NOW - 3.0, interrupted=False)  # the user was silent by then
-        # VAD reports the end of "mm-hm" after the agent finished, back-dated to before it
-        s.on_end_of_user_speech(_NOW - 5.6)
-        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [8.0, 3.0]
-
-    async def test_later_burst_without_an_agent_end_keeps_the_start(self, stream: _Stream) -> None:
-        s, transport = stream
-        s.on_start_of_user_speech(_NOW - 3.0, new_turn=True)
-        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [5.0]
-
-    async def test_an_agent_end_is_taken_once(self, stream: _Stream) -> None:
-        """Later bursts of the reply keep its count."""
-        s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
-        s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)
-        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
-        assert await _turn_starts(s, transport) == [8.0]
-
-    async def test_flush_forgets_the_agent_end_of_speech(self, stream: _Stream) -> None:
-        """A flush drops the earlier agent end, so the next turn pads."""
-        s, transport = stream
-        s.on_end_of_agent_speech(_NOW - 8.0, interrupted=False)
-        s.flush()
-        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
-        assert await _turn_starts(s, transport) == [2.5]
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5]
 
 
 class TestStreamRequests:
