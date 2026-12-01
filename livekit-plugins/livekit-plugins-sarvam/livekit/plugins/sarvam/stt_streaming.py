@@ -698,12 +698,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             self._endpointing_update_acknowledged = False
             self._endpointing_update_sent = False
 
-        update = self._config_update_payload(previous_opts, opts)
-        if update is not None:
-            if self._pending_config_update is None:
-                self._pending_config_update = update
-            else:
-                self._pending_config_update.update(update)
+        self._queue_config_update(self._config_update_payload(previous_opts, opts))
 
     def _update_keyterms(
         self, user_keyterms: list[str] | None, session_keyterms: list[str]
@@ -717,12 +712,16 @@ class RealtimeSpeechStream(stt.SpeechStream):
             return
         previous_opts = self._opts
         self._opts = replace(previous_opts, keyterms=keyterms)
-        update = self._config_update_payload(previous_opts, self._opts)
-        if update is not None:
-            if self._pending_config_update is None:
-                self._pending_config_update = update
-            else:
-                self._pending_config_update.update(update)
+        self._queue_config_update(self._config_update_payload(previous_opts, self._opts))
+
+    def _queue_config_update(self, update: dict[str, Any] | None) -> None:
+        """Merge ``update`` into the ``config.update`` sent before the next audio frame."""
+        if update is None:
+            return
+        if self._pending_config_update is None:
+            self._pending_config_update = update
+        else:
+            self._pending_config_update.update(update)
 
     @staticmethod
     def _config_update_payload(
@@ -1269,7 +1268,15 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif event == "session.end":
             extra["audio_duration_s"] = data.get("audio_duration_s")
         elif event == "config.updated":
-            extra["applied"] = data.get("applied")
+            # The server echoes each applied value, and prompts and keyterms come from the
+            # conversation, so the values go under a PII key that redaction drops; the key
+            # names alone stay in the record.
+            applied = data.get("applied")
+            extra["lk.pii.applied"] = applied
+            if isinstance(applied, list):
+                extra["applied_keys"] = [
+                    e.split("=", 1)[0].strip() for e in applied if isinstance(e, str)
+                ]
         elif event == "error":
             extra["error_code"] = data.get("code")
             extra["error_message"] = data.get("message")

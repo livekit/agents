@@ -2142,6 +2142,20 @@ def test_realtime_user_keyterm_update_reaches_open_streams() -> None:
     assert stream._pending_config_update == {"event": "config.update", "keyterms": ""}
 
 
+async def test_config_updated_log_keeps_applied_values_under_a_pii_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = _v4_stream()
+    with caplog.at_level(logging.INFO, logger=stt_streaming.logger.name):
+        await stream._handle_message(
+            {"event": "config.updated", "applied": ["keyterms=['Vistaar']", "mode=translate"]}
+        )
+    record = next(r for r in caplog.records if "config.updated" in r.getMessage())
+    assert not hasattr(record, "applied")
+    assert getattr(record, "lk.pii.applied") == ["keyterms=['Vistaar']", "mode=translate"]
+    assert record.applied_keys == ["keyterms", "mode"]
+
+
 def test_realtime_skips_keyterm_updates_on_a_v3_connection() -> None:
     stream = _make_stream()
     stream._update_keyterms(["Sarvam"], ["Vistaar"])
