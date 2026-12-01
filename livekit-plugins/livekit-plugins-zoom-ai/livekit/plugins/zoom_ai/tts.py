@@ -151,7 +151,7 @@ class TTS(tts.TTS):
         self._url = _check_url(base, "base_url", data="text") + "/synthesize"
         self._session = http_session
         self._opts = _TTSOptions(voice=voice, speed=speed, volume=volume)
-        # Monotonic time before which no request is sent: the Retry-After Zoom last gave.
+        # perf_counter() time before which no request is sent: the Retry-After Zoom last gave.
         self._not_before = 0.0
 
     @property
@@ -164,8 +164,7 @@ class TTS(tts.TTS):
         """The provider name, ``"Zoom"``."""
         return "Zoom"
 
-    @property
-    def _http(self) -> aiohttp.ClientSession:
+    def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
             self._session = utils.http_context.http_session()
         return self._session
@@ -248,7 +247,7 @@ class ChunkedStream(tts.ChunkedStream):
         body = json.dumps(self._payload(text), ensure_ascii=False).encode("utf-8")
         # Zoom asks clients to wait out Retry-After before trying again; a request sooner
         # than that is refused, and would use up the retries before the wait is over.
-        if (wait := self._tts._not_before - time.monotonic()) > 0:
+        if (wait := self._tts._not_before - time.perf_counter()) > 0:
             if wait > self._conn_options.timeout:
                 # longer than a reply can wait: stop the retries (a FallbackAdapter moves on)
                 raise APIConnectionError(
@@ -259,7 +258,7 @@ class ChunkedStream(tts.ChunkedStream):
         try:
             # Leaving this block mid-stream, as an interruption does, closes the
             # connection, which stops synthesis on the server.
-            async with self._tts._http.post(
+            async with self._tts._ensure_session().post(
                 self._tts._url,
                 data=body,
                 headers=self._tts._headers(tracking_id),
@@ -271,7 +270,7 @@ class ChunkedStream(tts.ChunkedStream):
                     reason = _zoom_reason(error)
                     if (retry_after := _retry_after(resp.headers, error)) is not None:
                         self._tts._not_before = max(
-                            self._tts._not_before, time.monotonic() + retry_after
+                            self._tts._not_before, time.perf_counter() + retry_after
                         )
                     raise APIStatusError(
                         f"Zoom TTS error (HTTP {resp.status})" + (f": {reason}" if reason else ""),

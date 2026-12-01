@@ -48,7 +48,7 @@ class FakeZoomTTS:
                 "headers": dict(request.headers),
                 "raw": raw,
                 "json": json.loads(raw),
-                "at": time.monotonic(),
+                "at": time.perf_counter(),
             }
         )
         return await self.reply(request)
@@ -227,6 +227,7 @@ def test_retry_after_parsing() -> None:
     assert zoom_tts._retry_after({"Retry-After": "0"}, "") is None
 
 
+@pytest.mark.virtual_time
 async def test_retry_waits_for_retry_after(server, http) -> None:
     """A retry is sent only after the wait Zoom asked for, not the framework's shorter one."""
     fake, base = server
@@ -264,13 +265,13 @@ async def test_retry_after_longer_than_the_timeout_stops_the_retries(server, htt
         )
 
     fake.reply = unavailable
-    started = time.monotonic()
+    started = time.perf_counter()
     with pytest.raises(APIConnectionError, match="asked to wait") as excinfo:
         await synthesize(make_tts(http, base), "Hi.", ONE_RETRY)
 
     assert not excinfo.value.retryable
     assert len(fake.requests) == 1
-    assert time.monotonic() - started < 2
+    assert time.perf_counter() - started < 2
 
 
 async def test_stream_that_ends_early_is_a_connection_error(server, http) -> None:
