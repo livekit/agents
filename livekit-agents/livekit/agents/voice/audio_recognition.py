@@ -1074,6 +1074,9 @@ class AudioRecognition:
         """
         stream, self._turn_detector_stream = self._turn_detector_stream, None
         self._turn_detector_prediction_fut = None
+        # the adopting recognition never sees this agent speech end
+        if stream is not None and self._agent_speaking:
+            stream.on_end_of_agent_speech(time.time())
         return stream
 
     def _clear_user_turn(self) -> None:

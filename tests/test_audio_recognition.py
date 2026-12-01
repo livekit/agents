@@ -462,7 +462,6 @@ def _vad_recognition() -> AudioRecognition:
     ar._session.options.transcription_timeout = None
     # agent speech hooks, with backchannel boundaries and adaptive interruption off
     ar._agent_speech_started_at = None
-    ar._agent_speech_ended_at = None
     ar._endpointing = MagicMock()
     ar._backchannel_boundary = None
     ar._backchannel_boundary_timer = None
@@ -525,6 +524,38 @@ async def test_turn_detector_hears_agent_speech() -> None:
 
     stream.on_start_of_agent_speech.assert_called_once_with(10.0)
     stream.on_end_of_agent_speech.assert_called_once_with(12.0)
+
+
+@pytest.mark.parametrize("agent_speaking", [True, False])
+async def test_detaching_the_turn_detector_ends_agent_speech(agent_speaking: bool) -> None:
+    """A handoff detaches the stream; agent speech still playing ends there, because the
+    adopting recognition never reports its end."""
+    ar = _vad_recognition()
+    stream = MagicMock()
+    ar._turn_detector_stream = stream
+    if agent_speaking:
+        ar._on_start_of_agent_speech(started_at=10.0)
+
+    assert ar._detach_turn_detector() is stream
+
+    assert stream.on_end_of_agent_speech.called is agent_speaking
+
+
+async def test_handoff_during_agent_speech_keeps_one_turn() -> None:
+    """End to end: the old recognition hands the stream over while its agent speaks. The new
+    recognition's user pauses and speaks again with no agent speech between: one turn."""
+    old, transport = _recognition_with_detector()
+    old._on_start_of_agent_speech(started_at=time.time())
+    new = _vad_recognition()
+    new._turn_detector_stream = old._detach_turn_detector()
+    await asyncio.sleep(1.0)
+    await new._on_vad_event(_vad_event(VADEventType.START_OF_SPEECH, speech_duration=0.3))
+    await asyncio.sleep(0.8)
+    await new._on_vad_event(_vad_event(VADEventType.END_OF_SPEECH))
+    await asyncio.sleep(1.0)
+    await new._on_vad_event(_vad_event(VADEventType.START_OF_SPEECH, speech_duration=0.3))
+
+    assert await _turn_starts_through(new, transport) == [pytest.approx(0.3 + PREFIX_PADDING)]
 
 
 async def test_turn_detector_hears_the_user_end_of_speech_back_dated() -> None:
