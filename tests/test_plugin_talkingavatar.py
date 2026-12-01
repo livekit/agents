@@ -2,6 +2,7 @@ import asyncio
 import json
 import struct
 import time
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import aiohttp
@@ -183,6 +184,30 @@ async def test_lost_connection_does_not_hang_the_agent():
     assert _sent(ch) == []
 
 
+async def test_stereo_audio_is_sent_as_mono():
+    out, ch, _, finished = _output()
+    stereo = rtc.AudioFrame.create(SAMPLE_RATE, 2, 2400)  # 0.1 s
+    await out.capture_frame(stereo)
+    out.flush()
+    assert len(_sent(ch)[0]) == 12 + 2 * 2400  # one sample per sample time, not two
+    out._on_event({"type": "speech_started"})
+    out._on_event({"type": "speech_ended", "playedMs": 100})
+    assert finished == [(0.1, False)]
+
+
+async def test_short_tail_flushed_before_the_run_ends_waits_for_its_own_run():
+    out, _, _, finished = _output()
+    await out.capture_frame(_frame(1.0))
+    out._on_event({"type": "speech_started"})
+    await out.capture_frame(_frame(0.04))  # sent while the avatar's run ends
+    out.flush()
+    out._on_event({"type": "speech_ended", "playedMs": 1000})
+    assert finished == []  # 40 ms are still queued at the avatar
+    out._on_event({"type": "speech_started"})
+    out._on_event({"type": "speech_ended", "playedMs": 40})
+    assert finished == [(1.04, False)]
+
+
 class _FakeAvatarServer:
     """The Talking Avatar realtime API: "ready" for a good key, close 4001 for a bad one."""
 
@@ -190,6 +215,7 @@ class _FakeAvatarServer:
         self.start_msg: dict | None = None
         self.audio_bytes = 0
         self.close_code: int | None = None
+        self.close_on_audio: int | None = None  # close with this code once audio arrives
 
     async def handler(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -202,6 +228,8 @@ class _FakeAvatarServer:
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.BINARY:
                 self.audio_bytes += len(msg.data) - 12
+                if self.close_on_audio:
+                    await ws.close(code=self.close_on_audio)
             elif json.loads(msg.data)["type"] == "clear":
                 await ws.send_json({"type": "cleared", "playedMs": 0})
         self.close_code = ws.close_code
@@ -220,7 +248,11 @@ def _fake_room() -> SimpleNamespace:
     )
 
 
-async def test_session_starts_in_the_room_and_closes():
+_LK = {"livekit_url": "wss://lk.test", "livekit_api_key": "key", "livekit_api_secret": "secret" * 6}
+
+
+@pytest.fixture
+async def fake_server() -> AsyncIterator[tuple[_FakeAvatarServer, str]]:
     server = _FakeAvatarServer()
     app = web.Application()
     app.router.add_get("/", server.handler)
@@ -228,51 +260,66 @@ async def test_session_starts_in_the_room_and_closes():
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    url = f"ws://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"  # type: ignore[union-attr]
-    lk = {
-        "livekit_url": "wss://lk.test",
-        "livekit_api_key": "key",
-        "livekit_api_secret": "secret" * 6,
-    }
-
     try:
-        bad = AvatarSession(
-            api_key="tav_bad", api_url=url, conn_options=APIConnectOptions(max_retry=0)
-        )
-        with pytest.raises(TalkingAvatarException, match="invalid or missing API key"):
-            await bad.start(AgentSession(), _fake_room(), **lk)
-        await bad.aclose()
-
-        session = AgentSession()
-        avatar = AvatarSession(api_key="tav_good", avatar_id="ava7", api_url=url)
-        await avatar.start(session, _fake_room(), **lk)
-
-        start = server.start_msg
-        assert start is not None
-        assert (start["avatar"], start["livekitUrl"], start["sampleRate"]) == (
-            "ava7",
-            "wss://lk.test",
-            24000,
-        )
-        assert start["audio"] == {"publish": True, "trackName": "avatar-audio"}
-        claims = api.TokenVerifier("key", "secret" * 6).verify(start["token"])
-        assert claims.identity == avatar.avatar_identity
-        assert claims.kind == "agent"
-        assert claims.attributes == {ATTRIBUTE_PUBLISH_ON_BEHALF: "agent-1"}
-        assert (
-            claims.video.room == "room-1"
-            and claims.video.room_join
-            and not claims.video.can_subscribe
-        )
-
-        assert session.output.audio is avatar._audio_output
-        await session.output.audio.capture_frame(_frame(0.1))
-        session.output.audio.flush()
-        await asyncio.sleep(0.2)
-        assert server.audio_bytes == 2 * 2400
-
-        await avatar.aclose()
-        await asyncio.sleep(0.1)
-        assert server.close_code == 1000  # billing stops
+        yield server, f"ws://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"  # type: ignore[union-attr]
     finally:
         await runner.cleanup()
+
+
+async def test_session_starts_in_the_room_and_closes(fake_server):
+    server, url = fake_server
+    bad = AvatarSession(api_key="tav_bad", api_url=url, conn_options=APIConnectOptions(max_retry=0))
+    with pytest.raises(TalkingAvatarException, match="invalid or missing API key"):
+        await bad.start(AgentSession(), _fake_room(), **_LK)
+    await bad.aclose()
+
+    session = AgentSession()
+    avatar = AvatarSession(api_key="tav_good", avatar_id="ava7", api_url=url)
+    await avatar.start(session, _fake_room(), **_LK)
+
+    start = server.start_msg
+    assert start is not None
+    assert (start["avatar"], start["livekitUrl"], start["sampleRate"]) == (
+        "ava7",
+        "wss://lk.test",
+        24000,
+    )
+    assert start["audio"] == {"publish": True, "trackName": "avatar-audio"}
+    claims = api.TokenVerifier("key", "secret" * 6).verify(start["token"])
+    assert claims.identity == avatar.avatar_identity
+    assert claims.kind == "agent"
+    assert claims.attributes == {ATTRIBUTE_PUBLISH_ON_BEHALF: "agent-1"}
+    assert (
+        claims.video.room == "room-1" and claims.video.room_join and not claims.video.can_subscribe
+    )
+
+    assert session.output.audio is avatar._audio_output
+    await session.output.audio.capture_frame(_frame(0.1))
+    session.output.audio.flush()
+    await asyncio.sleep(0.2)
+    assert server.audio_bytes == 2 * 2400
+
+    await avatar.aclose()
+    await asyncio.sleep(0.1)
+    assert server.close_code == 1000  # billing stops
+
+
+async def test_provider_close_interrupts_and_ends_the_agent_session(fake_server):
+    server, url = fake_server
+    server.close_on_audio = 4003  # the 3-hour limit
+    session = AgentSession()
+    calls: list = []
+    session.interrupt = lambda force=False: calls.append(("interrupt", force))  # type: ignore[method-assign]
+    session.shutdown = lambda drain=True: calls.append(("shutdown", drain))  # type: ignore[method-assign]
+    avatar = AvatarSession(api_key="tav_good", api_url=url)
+    await avatar.start(session, _fake_room(), **_LK)
+    out = avatar._audio_output
+    assert out is not None
+    out.on("playback_finished", lambda ev: calls.append(("finished", ev.interrupted)))
+
+    await out.capture_frame(_frame(0.1))
+    out.flush()
+    await asyncio.sleep(0.2)
+    # interrupted before its playout is released, so the reply is not taken as fully heard
+    assert calls == [("interrupt", True), ("finished", True), ("shutdown", False)]
+    await avatar.aclose()

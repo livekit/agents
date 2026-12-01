@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+import numpy as np
 
 from livekit import api, rtc
 from livekit.agents import (
@@ -35,8 +36,8 @@ SAMPLE_RATE = 24000
 AUDIO_TRACK_NAME = "avatar-audio"
 # the avatar joins the room before it answers "ready", which takes a few seconds
 READY_TIMEOUT = 20.0
-# the avatar reports whole milliseconds per run of audio
-_PLAYED_TOLERANCE = 0.05
+# the avatar rounds each run of audio it reports to whole milliseconds
+_PLAYED_TOLERANCE_PER_RUN = 0.001
 # each audio message: play time (0: queue it after what is queued), sample rate, then PCM16 mono
 _AUDIO_HEADER = struct.Struct("<dI")
 
@@ -248,13 +249,21 @@ class AvatarSession(BaseAvatarSession):
                 else:
                     self._audio_output._on_event(event)
         finally:
+            session = self._agent_session if not self._closing else None  # None: closed by us
+            if session is not None:
+                # the agent can no longer be heard: interrupt its speech before its playout is
+                # released, so the chat history keeps only what was heard
+                with contextlib.suppress(RuntimeError):  # not running
+                    session.interrupt(force=True)
             self._audio_output._on_closed()
-            if not self._closing:
+            if session is not None:
                 code = self._ws.close_code
                 logger.error(
-                    f"Talking Avatar session ended unexpectedly: {_CLOSE_REASONS.get(code or 0, code)}",
+                    f"Talking Avatar session ended unexpectedly: {_CLOSE_REASONS.get(code or 0, code)}, "
+                    "closing the agent session",
                     extra={"code": code},
                 )
+                session.shutdown(drain=False)
 
 
 async def _wait_ready(ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -281,6 +290,7 @@ class _Segment:
     heard: float = 0.0  # seconds the avatar reported as played
     heard_at: float = 0.0  # when the last of them played
     reported: float = 0.0  # seconds reported through on_playback_progressed
+    runs: int = 0  # avatar runs credited to it
     flushed: bool = False
     started: bool = False
     clearing: bool = False
@@ -293,9 +303,21 @@ def _credit(segments: list[_Segment], played: float) -> None:
         take = min(played, seg.pushed - seg.heard)
         if take > 0:
             seg.heard += take
+            seg.runs += 1
             played -= take
             at += take
             seg.heard_at = at
+
+
+def _downmix(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    samples = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+    mono = samples.astype(np.int32).mean(axis=1).astype(np.int16)
+    return rtc.AudioFrame(
+        data=mono.tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=1,
+        samples_per_channel=frame.samples_per_channel,
+    )
 
 
 class _AvatarAudioOutput(AudioOutput):
@@ -327,6 +349,8 @@ class _AvatarAudioOutput(AudioOutput):
         if self._closed or not frame.samples_per_channel:
             return
         self._current.pushed += frame.duration
+        if frame.num_channels > 1:  # the avatar takes mono, and say() can pass stereo audio
+            frame = _downmix(frame)
         self._send(_AUDIO_HEADER.pack(0, frame.sample_rate) + frame.data.tobytes())
 
     def flush(self) -> None:
@@ -394,7 +418,9 @@ class _AvatarAudioOutput(AudioOutput):
                 seg.started = True
                 self.on_playback_started(created_at=time.time() - seg.heard)
             self._report_heard(seg)
-            if seg.clearing or not seg.flushed or seg.heard < seg.pushed - _PLAYED_TOLERANCE:
+            # anything short of rounding is still queued at the avatar: wait for its next run
+            tolerance = _PLAYED_TOLERANCE_PER_RUN * seg.runs
+            if seg.clearing or not seg.flushed or seg.heard < seg.pushed - tolerance:
                 return
             self._finish(seg, interrupted=False)
 
