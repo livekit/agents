@@ -1,0 +1,19 @@
+livekit-agents/livekit/agents/voice/amd/detector.py
+  s_c7c505e16bc922::t_efd240e6afbe41 230-235,455-457
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cc2c3ffe06fbfcdd806a2d2861c9e97a515ad20a",
+  "prompts": {},
+  "sessions": {
+    "s_c7c505e16bc922": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23253-20c6-7243-b292-a14a5cbdb57d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
