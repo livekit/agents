@@ -407,14 +407,14 @@ class GeminiTranslationSession(TranslationModelSession[None]):
             if self._opts.http_options
             else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
-        if (
-            not self._opts.vertexai
-            and not http_options.api_version
-            # google-genai reads this when http_options has no version (ephemeral tokens
-            # need v1alpha); setting one here would override it, so leave it to the SDK
-            and not os.environ.get("GOOGLE_GENAI_API_VERSION")
-        ):
-            http_options.api_version = DEFAULT_GEMINI_API_VERSION
+        if not self._opts.vertexai and not http_options.api_version:
+            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
+            # version (ephemeral tokens need v1alpha), and lets any value that isn't None
+            # override it, a blank one included. So a blank version counts as none: leave
+            # the variable to the SDK when it is set, and fall back to v1beta when it isn't.
+            http_options.api_version = (
+                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
+            )
         if not http_options.headers:
             http_options.headers = {}
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"

@@ -440,6 +440,9 @@ def test_transient_setup_failures_are_retried() -> None:
         # so does GOOGLE_GENAI_API_VERSION, which google-genai parses ("beta" is an alias)
         (False, None, "v1alpha", "v1alpha"),
         (False, None, "beta", "v1beta"),
+        # a blank version is no version, not an override of the environment
+        (False, types.HttpOptions(api_version=""), "v1alpha", "v1alpha"),
+        (False, types.HttpOptions(api_version=""), None, "v1beta"),
         # Vertex AI keeps its own default
         (True, None, None, "v1beta1"),
     ],
