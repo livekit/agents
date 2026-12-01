@@ -23,11 +23,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from livekit import api, rtc
-from livekit.agents import NOT_GIVEN, AgentSession, NotGivenOr, get_job_context, utils
-from livekit.agents.voice.avatar import AudioSegmentEnd, AvatarSession as BaseAvatarSession
-from livekit.agents.voice.io import AudioOutput
-from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from spatialreal import (
     AvatarSDKError,
     AvatarSession as SpatialRealSession,
@@ -38,6 +33,12 @@ from spatialreal import (
     PlaybackStateEvent,
     new_avatar_session,
 )
+
+from livekit import api, rtc
+from livekit.agents import NOT_GIVEN, AgentSession, NotGivenOr, get_job_context, utils
+from livekit.agents.voice.avatar import AudioSegmentEnd, AvatarSession as BaseAvatarSession
+from livekit.agents.voice.io import AudioOutput
+from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
 from .log import logger
 from .resumable_queue_io import ResumableQueueAudioOutput

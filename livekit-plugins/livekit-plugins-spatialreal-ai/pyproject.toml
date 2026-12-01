@@ -29,7 +29,7 @@ Website = "https://livekit.io/"
 Source = "https://github.com/livekit/agents"
 
 [tool.hatch.version]
-path = "livekit/plugins/spatialreal/version.py"
+path = "livekit/plugins/spatialreal_ai/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["livekit"]

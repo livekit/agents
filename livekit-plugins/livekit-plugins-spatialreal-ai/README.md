@@ -19,9 +19,9 @@ You'll need an API key, an app ID and an avatar ID from SpatialReal. They can be
 variables: `SPATIALREAL_API_KEY`, `SPATIALREAL_APP_ID`, `SPATIALREAL_AVATAR_ID`.
 
 ```python
-from livekit.plugins import spatialreal
+from livekit.plugins import spatialreal_ai
 
-avatar = spatialreal.AvatarSession()
+avatar = spatialreal_ai.AvatarSession()
 await avatar.start(session, room=ctx.room)
 ```
 
@@ -32,7 +32,7 @@ the public one. Name another with `environment=` (or `SPATIALREAL_ENVIRONMENT`),
 URLs for a deployment SpatialReal hands you an address for:
 
 ```python
-avatar = spatialreal.AvatarSession(
+avatar = spatialreal_ai.AvatarSession(
     console_endpoint_url="https://api.private.example",
     ingress_endpoint_url="wss://driven.private.example/v2/driveningress",
 )

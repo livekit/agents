@@ -27,9 +27,9 @@ from spatialreal import (
 from livekit import api, rtc
 from livekit.agents.voice import io as voice_io
 from livekit.agents.voice.avatar import AudioSegmentEnd, QueueAudioOutput
-from livekit.plugins.spatialreal import avatar
-from livekit.plugins.spatialreal.avatar import AvatarSession, _resolve_audio_tail
-from livekit.plugins.spatialreal.resumable_queue_io import ResumableQueueAudioOutput
+from livekit.plugins.spatialreal_ai import avatar
+from livekit.plugins.spatialreal_ai.avatar import AvatarSession, _resolve_audio_tail
+from livekit.plugins.spatialreal_ai.resumable_queue_io import ResumableQueueAudioOutput
 
 pytestmark = pytest.mark.unit
 
