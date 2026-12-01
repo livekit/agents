@@ -3,7 +3,7 @@
 Support for RTZR Streaming STT via WebSocket interface, following the "Streaming STT" guide in the RTZR Developers docs.
 
 - Docs: `https://developers.rtzr.ai/docs/en/`
-- Docs: `https://developers.rtzr.ai/docs/en/stt-streaming/`
+- Streaming STT: `https://developers.rtzr.ai/docs/en/stt-streaming/`
 
 ## Installation
 
@@ -51,8 +51,11 @@ session = AgentSession(
 
 The default `AgentSession` requests a final transcript at turn boundaries. When
 using a standalone stream, call `flush()` to finish an utterance and keep the
-connection open for the next one. If the connection drops, audio already sent
-is not replayed.
+connection open for the next one. If you call `flush()` within 0.5 seconds of a
+final transcript and no speech follows it, the stream sends an empty final
+transcript in reply, because RTZR does not reply to a finalize request for
+speech it already finalized. If the connection drops, audio already sent is not
+replayed.
 
 Keyword boosting (`sommers_ko`, or `whisper` with `language="ko"`):
 

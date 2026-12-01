@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import weakref
 from dataclasses import dataclass, replace
 
@@ -40,11 +41,21 @@ from livekit.agents.types import (
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
-from .rtzrapi import DEFAULT_SAMPLE_RATE, RTZRConnectionError, RTZROpenAPIClient, RTZRStatusError
+from .rtzrapi import (
+    DEFAULT_SAMPLE_RATE,
+    RTZRConnectionError,
+    RTZROpenAPIClient,
+    RTZRStatusError,
+    _format_keywords,
+)
 
 _STREAMING_CHUNK_MS = 200
 _IDLE_TIMEOUT_SECONDS = 25.0
 _RECV_COMPLETION_TIMEOUT = 5.0
+# RTZR does not answer a Finalize when its endpointing already finalized the speech, so a
+# flush this soon after a final, with no speech since, gets an empty final instead. The value
+# matches the 0.5 s rule that AgentSession._commit_user_turn applies to other STTs.
+_RECENT_FINAL_WINDOW = 0.5
 _FINALIZE_MESSAGE = '{"type":"Finalize"}'
 _SUPPORTED_PLUGIN_WS_ENCODINGS = {"LINEAR16"}
 _SUPPORTED_DOMAINS = {"CALL", "MEETING"}
@@ -106,6 +117,8 @@ class STT(stt.STT):
             raise ValueError("RTZR encoding must be LINEAR16")
         if normalized_domain not in _SUPPORTED_DOMAINS:
             raise ValueError("RTZR domain must be CALL or MEETING")
+        if keywords:
+            _format_keywords(keywords)
 
         self._params = _STTOptions(
             model_name=model,
@@ -122,8 +135,6 @@ class STT(stt.STT):
             use_punctuation=use_punctuation,
             keywords=keywords,
         )
-        if keywords and not (model == "sommers_ko" or (model == "whisper" and language == "ko")):
-            logger.warning("RTZR keyword boosting requires sommers_ko or Korean whisper")
         self._client = RTZROpenAPIClient(http_session=http_session)
         self._streams: weakref.WeakSet[SpeechStream] = weakref.WeakSet()
 
@@ -174,8 +185,16 @@ class SpeechStream(stt.RecognizeStream):
         self._opts = replace(stt._params)
         if utils.is_given(language) and self._opts.model_name == "whisper":
             self._opts.language = LanguageCode(language)
+        if self._opts.keywords and not (
+            self._opts.model_name in ("sommers_ko", "whisper")
+            and self._opts.language.language == "ko"
+        ):
+            logger.warning("RTZR keyword boosting requires sommers_ko or Korean whisper; ignoring")
+            self._opts.keywords = None
         self._pending_usage_audio_duration = 0.0
         self._idle_timeout = _IDLE_TIMEOUT_SECONDS
+        # perf_counter time of the last final transcript, cleared by speech or a flush ack
+        self._final_at: float | None = None
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         config = self._rtzr_stt._client.build_config(
@@ -191,7 +210,7 @@ class SpeechStream(stt.RecognizeStream):
             use_profanity_filter=self._opts.use_profanity_filter,
             use_punctuation=self._opts.use_punctuation,
             keywords=self._opts.keywords,
-            language=self._opts.language,
+            language=self._opts.language.language,
         )
 
         try:
@@ -304,6 +323,20 @@ class SpeechStream(stt.RecognizeStream):
             except (asyncio.TimeoutError, utils.aio.ChanClosed):
                 data = None
 
+    def flush(self) -> None:
+        super().flush()
+        if (
+            self._final_at is not None
+            and time.perf_counter() - self._final_at < _RECENT_FINAL_WINDOW
+        ):
+            self._final_at = None
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                    alternatives=[stt.SpeechData(text="", language=self._opts.language)],
+                )
+            )
+
     def _emit_usage_event_if_needed(self) -> None:
         if self._pending_usage_audio_duration <= 0.0:
             return
@@ -325,14 +358,13 @@ class SpeechStream(stt.RecognizeStream):
             raise ValueError("RTZR streaming requires mono audio")
         super().push_frame(frame)
 
-    def _parse_words(self, words: list[dict], *, utterance_start: float) -> list[TimedString]:
-        """Parse word timing data from RTZR response."""
+    def _parse_words(self, words: list[dict]) -> list[TimedString]:
+        """Parse word timing data from RTZR response; word times count from the stream start."""
         return [
             TimedString(
                 text=w.get("text", ""),
-                start_time=utterance_start + w.get("start_at", 0) / 1000.0 + self.start_time_offset,
-                end_time=utterance_start
-                + (w.get("start_at", 0) + w.get("duration", 0)) / 1000.0
+                start_time=w.get("start_at", 0) / 1000.0 + self.start_time_offset,
+                end_time=(w.get("start_at", 0) + w.get("duration", 0)) / 1000.0
                 + self.start_time_offset,
             )
             for w in words
@@ -387,9 +419,7 @@ class SpeechStream(stt.RecognizeStream):
                         language=self._opts.language,
                         start_time=start_time + self.start_time_offset,
                         end_time=start_time + duration + self.start_time_offset,
-                        words=self._parse_words(words, utterance_start=start_time)
-                        if words
-                        else None,
+                        words=self._parse_words(words) if words else None,
                         confidence=alternative.get("confidence", 0.0),
                     )
                 ],
@@ -401,10 +431,8 @@ class SpeechStream(stt.RecognizeStream):
             # Utterance duration includes endpointing silence; word times exclude it.
             if words and words[-1].get("duration", 0) > 0:
                 end_time = (
-                    start_time
-                    + (words[-1].get("start_at", 0) + words[-1]["duration"]) / 1000.0
-                    + self.start_time_offset
-                )
+                    words[-1].get("start_at", 0) + words[-1]["duration"]
+                ) / 1000.0 + self.start_time_offset
                 end_alternatives = [replace(events[-1].alternatives[0], end_time=end_time)]
             events.append(
                 stt.SpeechEvent(
@@ -434,6 +462,10 @@ class SpeechStream(stt.RecognizeStream):
                     if "alternatives" in data:
                         self._mark_provider_progress()
                     for event in events:
+                        if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                            self._final_at = time.perf_counter()
+                        elif event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
+                            self._final_at = None
                         self._event_ch.send_nowait(event)
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSE,

@@ -12,6 +12,7 @@ from aiohttp.test_utils import TestServer
 
 from livekit import rtc
 from livekit.agents import (
+    NOT_GIVEN,
     APIConnectOptions,
     APIStatusError,
     APITimeoutError,
@@ -59,24 +60,30 @@ def test_endpoint_does_not_use_audio_duration_without_word_timing(bare_stream, d
     assert endpoint.alternatives == []
 
 
-def test_endpoint_uses_nested_word_timing_relative_to_the_utterance(bare_stream):
+def test_endpoint_uses_word_timing_relative_to_the_stream(bare_stream):
     stream = bare_stream
+    # a second utterance as RTZR returned it: word times count from the stream start
     message = {
-        "start_at": 38_505,
-        "duration": 6_745,
+        "start_at": 6_625,
+        "duration": 3_730,
         "final": True,
         "alternatives": [
             {
-                "text": "안녕",
-                "words": [{"text": "안녕", "start_at": 5_680, "duration": 280}],
+                "text": "내일 예약해주세요",
+                "words": [
+                    {"text": "내일", "start_at": 7_025, "duration": 180},
+                    {"text": "예약해주세요", "start_at": 8_565, "duration": 920},
+                ],
             }
         ],
     }
     events, _ = stream._process_transcript_event(message, False)
     transcript, endpoint = events[-2:]
-    assert transcript.alternatives[0].words[0].start_time == pytest.approx(7.0 + 44.185)
-    assert transcript.alternatives[0].words[0].end_time == pytest.approx(7.0 + 44.465)
-    assert endpoint.alternatives[0].end_time == pytest.approx(7.0 + 44.465)
+    words = transcript.alternatives[0].words
+    assert words[0].start_time == pytest.approx(7.0 + 7.025)
+    assert words[-1].end_time == pytest.approx(7.0 + 9.485)
+    assert transcript.alternatives[0].end_time == pytest.approx(7.0 + 10.355)
+    assert endpoint.alternatives[0].end_time == pytest.approx(7.0 + 9.485)
 
 
 @pytest.mark.no_concurrent
@@ -297,13 +304,14 @@ async def test_flush_reuses_connection_and_reports_sent_audio(monkeypatch):
         assert [
             (ev.alternatives[0].text, ev.alternatives[0].language)
             for ev in events
-            if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+            if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT and ev.alternatives[0].text
         ] == [("one", "en"), ("two", "en")]
         assert [ev.recognition_usage.audio_duration for ev in events if ev.recognition_usage] == (
             pytest.approx([first.duration, second.duration])
         )
 
 
+@pytest.mark.virtual_time
 @pytest.mark.parametrize("server_endpointed", [True, False], ids=["epd", "finalize-in-flight"])
 async def test_retry_only_sends_new_audio(monkeypatch, server_endpointed):
     async with _stream(monkeypatch, max_retry=1) as (_, stream, sockets):
@@ -326,9 +334,87 @@ async def test_retry_only_sends_new_audio(monkeypatch, server_endpointed):
         finals = [
             ev.alternatives[0].text
             async for ev in stream
-            if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+            if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT and ev.alternatives[0].text
         ]
         assert finals == (["one", "two"] if server_endpointed else ["two"])
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("after_final", ["nothing", "speech", "window_passed"])
+async def test_flush_right_after_final_is_acknowledged(monkeypatch, after_final):
+    async with _stream(monkeypatch) as (_, stream, sockets):
+        stream.push_frame(_frame(1))
+        await wait_until(lambda: sockets and sockets[0].sent)
+        sockets[0].respond({"final": True, "alternatives": [{"text": "one"}]})
+        await wait_until(lambda: stream._final_at is not None)
+        if after_final == "speech":
+            sockets[0].respond({"final": False, "alternatives": [{"text": "tw"}]})
+            await wait_until(lambda: stream._final_at is None)
+        elif after_final == "window_passed":
+            await asyncio.sleep(rtzr_stt._RECENT_FINAL_WINDOW + 0.1)
+        stream.flush()
+        stream.end_input()
+        await wait_until(lambda: "EOS" in sockets[0].sent)
+        await sockets[0].close()
+        finals = [
+            ev.alternatives[0].text
+            async for ev in stream
+            if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        # one acknowledgement per final: the flush from end_input() is not answered again
+        assert finals == (["one", ""] if after_final == "nothing" else ["one"])
+
+
+@pytest.mark.parametrize(
+    ("model", "language", "stream_language", "kept"),
+    [
+        ("sommers_ko", "en", NOT_GIVEN, True),
+        ("sommers_ja", "ja", NOT_GIVEN, False),
+        ("whisper", "Korean", NOT_GIVEN, True),
+        ("whisper", "ko-KR", NOT_GIVEN, True),
+        ("whisper", "en", NOT_GIVEN, False),
+        ("whisper", "en", "ko", True),
+        ("whisper", "ko", "en", False),
+    ],
+)
+async def test_keywords_are_sent_only_for_korean(
+    monkeypatch, model, language, stream_language, kept
+):
+    monkeypatch.setenv("RTZR_CLIENT_ID", "client-id")
+    monkeypatch.setenv("RTZR_CLIENT_SECRET", "client-secret")
+    plugin = rtzr_stt.STT(model=model, language=language, keywords=["안녕"])
+    stream = plugin.stream(language=stream_language)
+    try:
+        assert stream._opts.keywords == (["안녕"] if kept else None)
+    finally:
+        await stream.aclose()
+        await plugin.aclose()
+
+
+async def test_whisper_language_is_sent_as_two_letter_code(monkeypatch):
+    monkeypatch.setenv("RTZR_CLIENT_ID", "client-id")
+    monkeypatch.setenv("RTZR_CLIENT_SECRET", "client-secret")
+    plugin = rtzr_stt.STT(model="whisper", language="ko-KR", keywords=["안녕"])
+    stream = plugin.stream()
+    configs = []
+
+    async def connect(config, **kwargs):
+        configs.append(config)
+        return FakeWebSocket()
+
+    monkeypatch.setattr(plugin._client, "connect_websocket", connect)
+    try:
+        await stream._connect_ws()
+        assert configs[0]["language"] == "ko"
+        assert configs[0]["keywords"]
+    finally:
+        await stream.aclose()
+        await plugin.aclose()
+
+
+def test_invalid_keywords_fail_at_construction():
+    with pytest.raises(ValueError, match="Korean"):
+        rtzr_stt.STT(keywords=["coffee"])
 
 
 async def test_provider_error_reaches_consumer(monkeypatch):
@@ -342,6 +428,7 @@ async def test_provider_error_reaches_consumer(monkeypatch):
         assert "private transcript" not in str(caught.value)
 
 
+@pytest.mark.virtual_time
 async def test_drain_timeout_is_reported(monkeypatch):
     monkeypatch.setattr(rtzr_stt, "_RECV_COMPLETION_TIMEOUT", 0.01)
     async with _stream(monkeypatch, max_retry=1) as (_, stream, sockets):

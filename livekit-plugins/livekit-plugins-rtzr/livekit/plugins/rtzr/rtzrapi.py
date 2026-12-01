@@ -199,8 +199,7 @@ class RTZROpenAPIClient:
     def _ensure_http_session(self) -> aiohttp.ClientSession:
         """Ensure HTTP session is available."""
         if not self._http_session:
-            connector = aiohttp.TCPConnector(enable_cleanup_closed=True)
-            self._http_session = aiohttp.ClientSession(connector=connector)
+            self._http_session = aiohttp.ClientSession()
         return self._http_session
 
     async def close(self) -> None:
@@ -252,11 +251,12 @@ class RTZROpenAPIClient:
         epd_time: float = 0.5,
         noise_threshold: float = 0.60,
         active_threshold: float = 0.80,
+        use_punctuation: bool = False,
+        keywords: Iterable[str | tuple[str, float]] | None = None,
+        *,
         use_itn: bool = True,
         use_disfluency_filter: bool = False,
         use_profanity_filter: bool = False,
-        use_punctuation: bool = False,
-        keywords: Iterable[str | tuple[str, float]] | None = None,
         language: str = "ko",
     ) -> dict[str, str]:
         """Build configuration dictionary for WebSocket connection."""
