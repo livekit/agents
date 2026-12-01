@@ -29,6 +29,13 @@ Framework task state includes stable work identity, accepted input, serializable
 pending questions, output, execution attempts and wakeup ownership. Application fields still
 require explicit saves; persisted data does not serialize runtime services or Python locals.
 
+Returning a handle from a managed function tool checkpoints a conversation attachment before
+reporting work started. Persist originating call references, task identity, observed revisions
+and pending input. Restore observation without restarting work. Correlate the accepted start
+with its origin/receipt so a crash before handle return cannot silently create a second task.
+If completion races attachment, snapshot/event reconciliation must retain the terminal result.
+Attachment is distinct from the runner's execution ownership.
+
 A suspended task releases worker resources. A valid answer, timer or external event schedules
 a bounded continuation under a fresh fenced owner. A task record or `Working` outcome alone
 does not arrange redispatch. Native agent work can resume from saved conversation state;

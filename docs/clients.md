@@ -269,6 +269,15 @@ A task card represents unfinished work and its running, input-required or termin
 Ordinary function calls can be rendered without a task, correlated by context, run and call
 IDs. Do not assume every incoming message or tool call appears in a task listing.
 
+Returning a `TaskHandle` from a managed function tool subscribes its conversation to progress,
+input-required and terminal task updates; `.as_tool()` is shorthand for this attachment.
+A permitted UI can render them without making the speaking agent announce every event.
+The attachment persists across agent handoffs. On reconnect, recover its current snapshot
+and pending questions, then observe later updates. Historical progress replay depends on
+retention/cursor support; current A2A resubscription is still unsupported. A manually started
+task can be observed without attaching a conversation. Exact handle subscription method
+names/transport remain under review in the [proposal](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
 The public A2A stream currently has no general live tool-event feed. The design requires
 an authorized, filtered conversation feed or negotiated extension with reconnect semantics.
 Do not expose the admin journal or private tool arguments/results by default. A closed

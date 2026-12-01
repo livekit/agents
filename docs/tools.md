@@ -83,6 +83,22 @@ frontend stays responsive while work runs. Session integration preserves ownersh
 delivery across agent handoffs. Local execution shares the existing async-tool machinery;
 it does not require an A2A endpoint. A2A exposes the same logical task remotely.
 
+A normal function tool can return `TaskHandle[Output]` to attach work rather than await
+its result. Proposed equivalent to `.as_tool()`:
+
+```python
+@function_tool
+async def investigate(query: str) -> TaskHandle[SearchResult]:
+    return await research.start(query=query)
+```
+
+The executor validates/checkpoints the conversation attachment and records a started/status
+result for the model. Progress, input requests and terminal outcomes then flow to the
+conversation's current frontend. The tool invocation finishes; the task continues under
+its own execution owner. Returning a running or completed handle attaches existing work,
+not a new execution. Restored conversations reconcile status and pending input without
+replaying the start. See the [handle contract](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
 Ordinary `@function_tool` calls, including async functions, remain usable without tasks.
 Calling a tool inside a task does not allocate another task. Completing that tool resolves
 its call; the enclosing work decides when its task is complete. A task's `InputRequired`
@@ -277,6 +293,7 @@ parent conversation while returning only its accepted result.
 | Return or raise | What happens |
 |---|---|
 | a value | the model reads it and continues; `None` follows the mode-specific rule below |
+| `TaskHandle[Output]` (proposed) | attach observation/input routing to the conversation, record a started/status result, and deliver later task events independently; do not serialize the handle as an ordinary tool value |
 | `ToolResult(output, reply_required=False)` | the output is recorded; the call asks for no reply |
 | `ToolResult(text, verbatim=True)` | supplies exact text to the framework's output path; the model receives a separate-delivery note and continues, or the turn ends there with `reply_required=False`; see [human input](#human-input) |
 | raise `ToolError(message)` | the model reads the message as an error output and continues |

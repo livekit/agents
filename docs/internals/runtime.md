@@ -10,6 +10,12 @@ The [task proposal](../proposals/a2a-tasks.md) replaces the AsyncToolset public 
 reusing existing async-tool execution. A task execution owner is independent of the caller's
 speech, handler coroutine and observer stream. Sessions own presentation and input routing;
 the task runner owns attempts, fenced claims, saved continuation and redispatch.
+Returning TaskHandle from a managed function tool asks the conversation owner to validate,
+checkpoint and subscribe an attachment, then resolve the call with a started/status result.
+Task.as_tool uses that same path. Do not serialize host handles or keep the model turn open
+until task completion. Receiving an event does not itself require speech/model execution;
+reuse presentation scheduling, coalescing and exact-delivery rules. Restore attachments by
+reconciling snapshots and cursors, independently of execution recovery.
 
 Waiting releases live resources. A persisted wakeup/input resumes a bounded attempt, not a
 saved Python stack. Cancellation and completion races settle through one lifecycle owner;

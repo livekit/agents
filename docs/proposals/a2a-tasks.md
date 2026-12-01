@@ -39,6 +39,8 @@ The decorator declares work; it creates nothing at import time. `start()` or an 
 through `.as_tool()` starts an execution and obtains a stable task ID. `start()` returns a
 handle rather than waiting for the business result. Exposing a task as a tool validates its
 business arguments and starts the same kind of execution; the frontend remains responsive.
+`.as_tool()` uses the same contract as a function tool that starts work and returns its
+`TaskHandle`: returning the handle attaches that work to the calling conversation.
 The model does not choose IDs or emit lifecycle events. Ordinary functions that happen to
 be async remain ordinary tools unless explicitly declared or wrapped as tasks.
 
@@ -52,6 +54,58 @@ Task execution uses a task context with application dependencies, progress repor
 identity and serializable continuation state. Host bindings preserve context/output types.
 The exact state declaration and resume signature are unresolved; the example above does
 not imply arbitrary Python locals or a browser connection survive restart.
+
+### Returning a handle attaches work
+
+A function tool can return a handle instead of waiting for the task's result. Proposed API:
+
+```python
+@function_tool
+async def investigate(query: str) -> TaskHandle[SearchResult]:
+    return await research.start(query=query)
+```
+
+The managed tool executor recognizes `TaskHandle` as a framework result, not an arbitrary
+value to serialize. Validate task access and checkpoint an attachment between conversation,
+originating tool call and task before acknowledging that work started. The model receives a
+useful started/current-status representation, not the Python object or its credentials.
+The originating tool call resolves with that attachment; later task events arrive through
+the conversation coordinator rather than holding its model turn open until completion.
+
+`research.as_tool()` is the shorthand for validating arguments, starting work and returning
+its handle through this same path. There is no separate task-tool scheduler. Returning an
+existing handle attaches that same work; returning a completed handle presents its current
+terminal result without starting another task. Starting from application code alone does
+not attach a conversation: the caller can observe the handle independently or explicitly
+attach it through a supported managed boundary. Exact non-tool attachment API is undecided.
+
+An attachment subscribes the conversation to authorized task progress, input-required,
+completed, failed and canceled events. The current frontend and permitted UI can observe
+them. An agent handoff changes the presenter, not the attachment. Receiving an update does
+not automatically trigger speech or an LLM call: the coordinator may batch/deduplicate
+progress, respect speech scheduling and surface relevant outcomes. Pending questions and
+terminal results must remain represented even when no live presenter is attached. Internal
+executor logs and private tool data are not automatically frontend updates.
+
+Attachment is observation and input routing, not execution ownership. The durable task
+runner continues to own work. Closing a frontend detaches live presentation without
+canceling the task or deleting its durable reference. Explicit cancellation remains a
+separate authorized operation. An unbound direct tool invocation without a conversation
+owner can return a handle for its caller, but cannot promise automatic frontend delivery.
+
+Persist task references, originating calls, observed revisions/cursors and pending-input
+identity. Restore by reconciling the task snapshot, then subscribing to later updates.
+Replay depends on the chosen retention contract; do not promise all historical progress
+is retained. Reattaching the same task in one conversation must not duplicate subscriptions,
+announcements or answer consumption. Retain multiple originating call references if needed.
+Different authorized conversations may observe the same task without becoming execution
+owners; answer reservation/validation must prevent consuming one pending input twice.
+
+A crash after start but before handle return must recover the same accepted task through
+its start receipt/origin correlation rather than blindly launch another. A crash after
+attachment must recover its subscription and pending questions. Task completion racing
+attachment must be caught by snapshot/event reconciliation. Exact cursor transport and
+start/attachment transaction boundaries remain implementation review decisions.
 
 ### Ownership and AsyncToolset migration
 
@@ -163,6 +217,10 @@ migration and old-version retirement mechanisms remain design decisions.
 
 ## Tool activity and frontend UI
 
+Returning a handle attaches task updates to the conversation; a permitted frontend UI
+can render that work's status independently of whether the speaking agent announces it.
+Do not confuse those task updates with every internal tool or execution event.
+
 Tool activity carries context, run and call IDs, plus an optional task ID. A UI can display
 started/progress/ended activity without a task, and task cards for work that has a lifecycle.
 Promotion preserves prior call IDs and must not replay events as new invocations.
@@ -227,3 +285,6 @@ Acceptance cases cover taskless chat/tools, explicit/implicit creation, agent ha
 same-task input across workers, side conversation, concurrent tasks, direct-message peers,
 retries before/after promotion, worker loss, cancellation races, browser resource recovery,
 observer disconnect, retention, deployment migration and private-history isolation.
+Handle coverage includes new/running/completed returns, duplicate attachment, handoff,
+multiple authorized observers, pending input while offline, completion racing attachment,
+and crashes between start, attachment and tool-result acknowledgement.

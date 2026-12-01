@@ -29,6 +29,14 @@ durable wakeups, retention beyond thread idle TTL, and handler migration before 
 week-long execution. Task records alone are not a workflow executor. External effects still
 need operation-specific idempotency.
 
+A managed tool returning TaskHandle also needs a durable conversation attachment. Persist
+originating calls, task reference, observed revisions/cursor and pending-input correlation
+before acknowledging the tool result. Reconcile task snapshots with new events to cover
+completion racing subscription. Recover start-before-return through accepted request/origin
+receipts; do not launch another task after an ambiguous start. Repeated attachment must not
+multiply deliveries, and answer reservation must remain single-consumption across observers.
+The exact storage/transaction design remains part of implementation review.
+
 The table/schema and per-message TaskWrite path below describe the current implementation.
 Their migration must preserve history, request batching, authorization, fencing and
 worker-loss handling while removing mandatory task rows. Exact schema/resume APIs await review.

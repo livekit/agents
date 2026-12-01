@@ -30,6 +30,13 @@ input and approval state before mapping completed application output; see the
 Frontend close detaches observation. Durable execution, wakeups and retention belong to the
 work owner; saving a remote reference or returning `Working` does not schedule custom code.
 
+For declared work, returning a `TaskHandle` from a function tool attaches progress, input
+requests and terminal outcomes to the conversation. `.as_tool()` uses this same mechanism.
+The frontend receives updates without a compulsory model call or announcement for each one.
+Handoff preserves attachment; reconnect reconciles saved references and current task state.
+Remote task observations follow the same ownership/presentation principles without passing
+a Python handle over A2A. See the [handle contract](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
 ## Configure a frontend
 
 ```python

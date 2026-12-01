@@ -13,6 +13,14 @@ agent currently speaks. Handoff changes presentation, not task identity or its q
 destination. Ending a voice session detaches presentation without implicitly canceling
 durable work.
 
+Returning `TaskHandle` from a managed function tool establishes that conversation attachment;
+`task.as_tool()` uses the same mechanism. Retain originating call references, task identity,
+observed revisions/cursors and pending input. Repeated returns attach once per conversation,
+not another task/subscription. On restore, reconcile current state before observing later
+updates; do not restart the work. Validated multiple observers do not gain ownership or
+permission merely by possessing a handle. See the
+[attachment contract](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
+
 Keep local agent frames/calls, remote communication records and declared task executions
 distinct. A task can contain ordinary tools and local child calls without making each one
 another task. A direct remote Message remains a message. Retain optional task IDs on

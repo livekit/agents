@@ -15,7 +15,12 @@ speech, not the task. Explicit task cancellation selects business work separatel
 
 The frontend can acknowledge work, handle casual conversation, and ask a task's question
 without holding the speaking turn until completion. Validated answers continue the original
-task. A closed session detaches presentation; durable work needs its own execution owner,
+task. Returning a `TaskHandle` from a function tool attaches these updates to the
+conversation; `.as_tool()` is shorthand for starting work and returning that handle.
+Updates do not automatically produce speech or model calls: preserve pacing, batch progress
+and avoid duplicate announcements across agent handoffs. A restored conversation reconciles
+current status, pending input and terminal results before subscribing to later events.
+A closed session detaches presentation; durable work needs its own execution owner,
 storage and redispatch. An in-memory session cannot promise restart recovery. Ordinary tools
 remain available without tasks, and VoiceTask remains a temporary live interaction.
 

@@ -11,7 +11,11 @@ an explicitly bound store. Without a binding, a run starts a fresh conversation.
 
 The [task proposal](proposals/a2a-tasks.md) introduces `@task` / `.as_tool()` and taskless
 A2A conversation; implementation awaits approval. TextSession can invoke declared work and
-retain its task/input references while continuing unrelated turns. Ordinary messages,
+retain its task/input references while continuing unrelated turns. Returning a `TaskHandle`
+from a managed function tool establishes this attachment and resolves the originating call
+with a started/status result; `.as_tool()` uses the same path. Later updates belong to the
+conversation, not the now-finished tool invocation. A later request restores the attachment
+and reconciles current status and pending input before observing subsequent updates. Ordinary messages,
 function tools and local child-agent frames do not each need an A2A task.
 
 Native input outcomes retain their recorded continuation. An answer reaches that same work;
