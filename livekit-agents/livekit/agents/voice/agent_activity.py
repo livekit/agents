@@ -2500,7 +2500,7 @@ class AgentActivity(RecognitionHooks):
     def _on_delegation_created(self, _: llm.DelegationCreatedEvent) -> None:
         self._cancel_delegation_check()
 
-    async def _on_rt_reply_ended(
+    async def _on_realtime_reply_ended(
         self, *, generated_at: float, text: str, interrupted: bool
     ) -> None:
         """Take a realtime reply that ended, and tell the model when it left results unheard."""
@@ -4724,7 +4724,9 @@ class AgentActivity(RecognitionHooks):
                 else:
                     # the response already landed, cancelling the future no longer reaches it
                     self._rt_session.interrupt()
-                await self._on_rt_reply_ended(generated_at=requested_at, text="", interrupted=True)
+                await self._on_realtime_reply_ended(
+                    generated_at=requested_at, text="", interrupted=True
+                )
                 return
 
             try:
@@ -4934,7 +4936,9 @@ class AgentActivity(RecognitionHooks):
                 await tee.aclose()
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
-            await self._on_rt_reply_ended(generated_at=generated_at, text="", interrupted=True)
+            await self._on_realtime_reply_ended(
+                generated_at=generated_at, text="", interrupted=True
+            )
             return  # TODO(theomonnom): remove the message from the serverside history
 
         started_speaking_at: float | None = None
@@ -5300,7 +5304,7 @@ class AgentActivity(RecognitionHooks):
         # this generation is one reply: a message cut off or never played, or a speech interrupted
         # before a word, leaves the results unheard
         reply_cut = any_cut or any_skipped or (speech_handle.interrupted and not trace_text_parts)
-        await self._on_rt_reply_ended(
+        await self._on_realtime_reply_ended(
             generated_at=generated_at, text=" ".join(trace_text_parts), interrupted=reply_cut
         )
 
