@@ -442,6 +442,10 @@ class RecorderAudioOutput(io.AudioOutput):
         self.__segment_since: float | None = None
         self.__started_at: float | None = None
         self.__reported = False
+        # whether the segment in flight is captured: one that began before the recorder
+        # started is left out, since its playback offsets count from audio it never saw
+        self.__in_segment = False
+        self.__capturing = False
 
     @property
     def sample_rate(self) -> int | None:
@@ -497,6 +501,8 @@ class RecorderAudioOutput(io.AudioOutput):
         self.__segment_since = None
         self.__started_at = None
         self.__reported = False
+        self.__in_segment = False
+        self.__capturing = False
 
     def __place(self, *, started_at: float, offset: float, duration: float) -> None:
         """Hand the recorder the captured audio a report covers, at the time it played."""
@@ -529,7 +535,11 @@ class RecorderAudioOutput(io.AudioOutput):
 
         await super().capture_frame(frame)
 
-        if self.__recording_io.recording and self.__recording_io._encoding:
+        if not self.__in_segment:
+            self.__in_segment = True
+            self.__capturing = self.__recording_io.recording
+
+        if self.__capturing and self.__recording_io.recording and self.__recording_io._encoding:
             if not self.__acc:
                 self.__segment_since = time.time()
             self.__acc.append(frame)
