@@ -19,7 +19,12 @@ from openai.types.realtime import (
     ConversationItemDeleteEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemTruncateEvent,
+    RealtimeConversationItemFunctionCall,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
@@ -1106,6 +1111,51 @@ async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None
         await server.close()
 
 
+async def test_the_reconnect_wait_covers_a_response_that_replaced_the_awaited_one() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            if msg.json()["type"] != "response.create":
+                continue
+            # B is created during the reconnect wait, before the late response.done of A
+            for kind, response_id, delay in [
+                ("response.created", "resp_a", 0.1),
+                ("response.created", "resp_b", 0.05),
+                ("response.done", "resp_a", 0.0),
+                ("response.done", "resp_b", 0.0),
+            ]:
+                response = {"id": response_id, "object": "realtime.response", "output": []}
+                await ws.send_json({"type": kind, "event_id": "e", "response": response})
+                await asyncio.sleep(delay)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    order: list[str] = []
+    session.on("metrics_collected", lambda m: m.request_id and order.append(m.request_id))
+    session.on("session_reconnected", lambda _: order.append("reconnected"))
+    try:
+        session.generate_reply()
+        for _ in range(500):
+            if "reconnected" in order:
+                break
+            await asyncio.sleep(0.01)
+        assert order == ["resp_b", "reconnected"]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
 def _audio_session() -> tuple[RealtimeSession, list[Any]]:
     session = RealtimeSession.__new__(RealtimeSession)
     session._input_resampler = None
@@ -1372,6 +1422,49 @@ def _offline_session() -> tuple[RealtimeSession, list[Any]]:
 
     session.send_event = send_event  # type: ignore[method-assign,assignment]
     return session, sent
+
+
+async def test_late_events_of_an_interrupted_response_leave_the_next_one_running() -> None:
+    """The last audio and response.done of a replaced response never reach the new one."""
+    session, _ = _offline_session()
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session._current_generation = None
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.emit = lambda _, ev: generations.append(ev)  # type: ignore[method-assign,misc]
+
+    def created(response_id: str) -> None:
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created", event_id="e", response={"id": response_id}
+            )
+        )
+
+    created("resp_a")
+    created("resp_b")
+    session._handle_response_audio_delta(
+        ResponseAudioDeltaEvent.construct(
+            type="response.output_audio.delta", response_id="resp_a", item_id="a", delta="AAAA"
+        )
+    )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+    call = RealtimeConversationItemFunctionCall(
+        id="call_item", call_id="call", name="get_weather", arguments="{}", type="function_call"
+    )
+    session._handle_response_output_item_done(
+        ResponseOutputItemDoneEvent.construct(
+            type="response.output_item.done", response_id="resp_b", item=call
+        )
+    )
+
+    first, second = generations
+    assert [c async for c in first.function_stream] == []
+    function_ch = cast(utils.aio.Chan[llm.FunctionCall], second.function_stream)
+    assert function_ch.recv_nowait().name == "get_weather"
 
 
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
