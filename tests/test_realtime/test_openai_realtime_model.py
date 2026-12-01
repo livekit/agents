@@ -1111,6 +1111,51 @@ async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None
         await server.close()
 
 
+async def test_the_reconnect_wait_covers_a_response_that_replaced_the_awaited_one() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            if msg.json()["type"] != "response.create":
+                continue
+            # B is created during the reconnect wait, before the late response.done of A
+            for kind, response_id, delay in [
+                ("response.created", "resp_a", 0.1),
+                ("response.created", "resp_b", 0.05),
+                ("response.done", "resp_a", 0.0),
+                ("response.done", "resp_b", 0.0),
+            ]:
+                response = {"id": response_id, "object": "realtime.response", "output": []}
+                await ws.send_json({"type": kind, "event_id": "e", "response": response})
+                await asyncio.sleep(delay)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    order: list[str] = []
+    session.on("metrics_collected", lambda m: m.request_id and order.append(m.request_id))
+    session.on("session_reconnected", lambda _: order.append("reconnected"))
+    try:
+        session.generate_reply()
+        for _ in range(500):
+            if "reconnected" in order:
+                break
+            await asyncio.sleep(0.01)
+        assert order == ["resp_b", "reconnected"]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
 def _audio_session() -> tuple[RealtimeSession, list[Any]]:
     session = RealtimeSession.__new__(RealtimeSession)
     session._input_resampler = None
