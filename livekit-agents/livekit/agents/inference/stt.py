@@ -225,8 +225,18 @@ class OpenAIOptions(TypedDict, total=False):
 
 
 class MetaOptions(TypedDict, total=False):
-    keywords: list[str]  # up to 1000 terms that bias recognition, each up to 200 characters
-    language_bias: list[str]  # up to 25 expected languages, as codes ("es") or names
+    """Options for ``meta/muse-voice-transcribe-1.0``, passed as ``extra_kwargs``.
+
+    The service rejects any key not listed here.
+
+    Attributes:
+        keywords: Terms that bias recognition. Up to 1000 terms, each up to 200 characters.
+        language_bias: Languages the audio is expected to contain, as codes (``"es"``) or
+            names. Up to 25 languages.
+    """
+
+    keywords: list[str]
+    language_bias: list[str]
 
 
 # Diarization is requested via different extra_kwargs keys across
