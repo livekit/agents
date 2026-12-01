@@ -101,7 +101,7 @@ members = [
     "livekit-plugins-simplismart",
     "livekit-plugins-smallestai",
     "livekit-plugins-soniox",
-    "livekit-plugins-spatialreal",
+    "livekit-plugins-spatialreal-ai",
     "livekit-plugins-spatius",
     "livekit-plugins-speechify",
     "livekit-plugins-speechmatics",
@@ -2378,7 +2378,7 @@ soniox = [
     { name = "livekit-plugins-soniox" },
 ]
 spatialreal = [
-    { name = "livekit-plugins-spatialreal" },
+    { name = "livekit-plugins-spatialreal-ai" },
 ]
 spatius = [
     { name = "livekit-plugins-spatius" },
@@ -2516,7 +2516,7 @@ requires-dist = [
     { name = "livekit-plugins-simplismart", marker = "extra == 'simplismart'", editable = "livekit-plugins/livekit-plugins-simplismart" },
     { name = "livekit-plugins-smallestai", marker = "extra == 'smallestai'", editable = "livekit-plugins/livekit-plugins-smallestai" },
     { name = "livekit-plugins-soniox", marker = "extra == 'soniox'", editable = "livekit-plugins/livekit-plugins-soniox" },
-    { name = "livekit-plugins-spatialreal", marker = "extra == 'spatialreal'", editable = "livekit-plugins/livekit-plugins-spatialreal" },
+    { name = "livekit-plugins-spatialreal-ai", marker = "extra == 'spatialreal'", editable = "livekit-plugins/livekit-plugins-spatialreal" },
     { name = "livekit-plugins-spatius", marker = "extra == 'spatius'", editable = "livekit-plugins/livekit-plugins-spatius" },
     { name = "livekit-plugins-speechify", marker = "extra == 'speechify'", editable = "livekit-plugins/livekit-plugins-speechify" },
     { name = "livekit-plugins-speechmatics", marker = "extra == 'speechmatics'", editable = "livekit-plugins/livekit-plugins-speechmatics" },
@@ -3886,7 +3886,7 @@ dependencies = [
 requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
-name = "livekit-plugins-spatialreal"
+name = "livekit-plugins-spatialreal-ai"
 source = { editable = "livekit-plugins/livekit-plugins-spatialreal" }
 dependencies = [
     { name = "livekit-agents" },

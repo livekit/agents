@@ -10,7 +10,7 @@ animation; the SpatialReal client SDK renders the avatar on the viewer's own dev
 ## Installation
 
 ```bash
-pip install livekit-plugins-spatialreal
+pip install livekit-plugins-spatialreal-ai
 ```
 
 ## Pre-requisites
