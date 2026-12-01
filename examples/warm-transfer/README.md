@@ -91,36 +91,73 @@ prevent cleanup.
 
 ## Twilio Elastic SIP Trunking transfers with the original caller ID
 
-[`twilio_sip_trunk_warm_transfer.py`](twilio_sip_trunk_warm_transfer.py) is a
-Twilio-only variant of `warm_transfer.py`. Use it only when your outbound trunk
-terminates on Twilio Elastic SIP Trunking; other SIP providers do not use
-this header, so keep `warm_transfer.py` for them.
+This applies only when your outbound trunk terminates on Twilio Elastic SIP Trunking.
+Other SIP providers do not use this header; keep `warm_transfer.py` as it is for them.
 
 With Twilio's [immutable call forwarding](https://www.twilio.com/en-us/changelog/elastic-sip-trunking---immutable-call-forwarding-with-calltoken-)
-(public beta), Elastic SIP Trunking adds an `X-Twilio-CallToken` header to each
-inbound trunk call. Sending that header back unchanged on the outbound call, with the
-original caller's number as `From`, lets Twilio present the customer's caller ID to
-the supervisor. `twilio_caller_id()` does this with the existing `sip_number` and
-`sip_headers` options of `WarmTransferTask`.
+(public beta), Elastic SIP Trunking adds an `X-Twilio-CallToken` header to each inbound
+trunk call. Sending that header back unchanged on the outbound call, with the customer's
+number as the caller, lets Twilio show the customer's number to the supervisor. The
+existing `sip_number` and `sip_headers` options of `WarmTransferTask` are enough:
 
-1. Enroll your Twilio account in the beta. Without it, Twilio sends no token and
-   rejects forwarded calls that present an unverified caller ID.
+```python
+import json
+
+from livekit import rtc
+from livekit.agents import get_job_context
+
+
+async def twilio_caller_id(caller: rtc.RemoteParticipant | None) -> dict:
+    """WarmTransferTask options that show the supervisor the customer's number."""
+    fallback = {"sip_number": SIP_NUMBER}  # your business number
+    if caller is None or caller.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+        return fallback
+    caller_number = caller.attributes.get("sip.phoneNumber")
+    if not caller_number:
+        return fallback
+    try:
+        response = await get_job_context().room.local_participant.perform_rpc(
+            destination_identity=caller.identity,
+            method="lk.sip.GetRemoteHeaders",
+            payload=json.dumps({"include": ["X-Twilio-CallToken"]}),
+        )
+        headers = json.loads(response).get("headers") or {}
+        token = next((v for k, v in headers.items() if k.lower() == "x-twilio-calltoken"), None)
+    except (rtc.RpcError, ValueError, AttributeError):
+        return fallback
+    if not isinstance(token, str) or not token:
+        return fallback
+    return {"sip_number": caller_number, "sip_headers": {"X-Twilio-CallToken": token}}
+```
+
+Then, in `_start_transfer`, pass those options in place of `sip_number`:
+
+```python
+return await WarmTransferTask(
+    sip_call_to=SUPERVISOR_PHONE_NUMBER,
+    sip_trunk_id=SIP_TRUNK_ID,
+    **await twilio_caller_id(self.session.room_io.linked_participant),
+    chat_ctx=self.chat_ctx,
+    extra_instructions=SUMMARY_INSTRUCTIONS,
+)
+```
+
+Setup:
+
+1. Enroll your Twilio account in the CallToken beta. Without it, Twilio sends no token.
 2. Set `LIVEKIT_SIP_OUTBOUND_TRUNK` to an outbound trunk that terminates on Twilio
-   Elastic SIP Trunking.
-3. Run `python twilio_sip_trunk_warm_transfer.py dev`.
+   Elastic SIP Trunking, and `LIVEKIT_SIP_NUMBER` to your business number.
 
-No inbound trunk changes are needed: the example reads the header from the caller's
-SIP leg with the [`lk.sip.GetRemoteHeaders`](https://docs.livekit.io/telephony/accepting-calls/workflow-setup/)
-RPC, so the token is never stored in participant attributes.
+No inbound trunk changes are needed: `lk.sip.GetRemoteHeaders` reads the header from
+the caller's SIP leg, so the token never goes into participant attributes.
 
-Notes:
+Fallback and safety notes:
 
-- The example uses the caller linked to the agent session. If that caller is not a
-  SIP participant, the header is missing, or `sip.phoneNumber` is hidden by the
-  inbound trunk, it keeps `LIVEKIT_SIP_NUMBER`.
-- The token is only valid with the caller's number from the same inbound call. It
+- If the caller is not a SIP participant, the header is missing, or the inbound trunk
+  hides `sip.phoneNumber`, the supervisor sees `LIVEKIT_SIP_NUMBER` instead.
+- The token is valid only with the customer's number from the same inbound call. It
   does not authorize an arbitrary caller ID.
-- There is no automatic fallback: if Twilio rejects the call, the task fails and the
-  caller conversation resumes.
+- If Twilio rejects the forwarded call, the task fails and the customer conversation
+  resumes; there is no automatic retry from the business number.
 - Keep the token out of prompts, chat history, and logs. RPC responses are recorded in
   traces as PII (`lk.pii.rpc.response`), so keep PII redaction on if you export traces.
