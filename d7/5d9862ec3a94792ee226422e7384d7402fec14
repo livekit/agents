@@ -1,0 +1,25 @@
+livekit-plugins/livekit-plugins-rtzr/README.md
+  s_2f5b489ba4f7de::t_0f4b8d14aa25c5 6,54-58
+livekit-plugins/livekit-plugins-rtzr/livekit/plugins/rtzr/rtzrapi.py
+  s_2f5b489ba4f7de::t_0a610efcb8ea24 202,254-256
+livekit-plugins/livekit-plugins-rtzr/livekit/plugins/rtzr/stt.py
+  s_2f5b489ba4f7de::t_03b8aeaa0d8ea2 19,44-50,55-58,120-121,188-193,196-197,213,326-339,361-362,366-367,422,434-435,465-468
+tests/test_plugin_rtzr_stt.py
+  s_2f5b489ba4f7de::t_d1a69649a6dc20 15,63,65,67-68,72-76,82-86,307,314,337,342-419,431
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d75d9862ec3a94792ee226422e7384d7402fec14",
+  "prompts": {},
+  "sessions": {
+    "s_2f5b489ba4f7de": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7a079538-924c-485b-971f-916ce8270c42",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
