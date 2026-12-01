@@ -130,7 +130,8 @@ async def twilio_caller_id(caller: rtc.RemoteParticipant | None) -> dict:
     return {"sip_number": caller_number, "sip_headers": {"X-Twilio-CallToken": token}}
 ```
 
-Then, in `_start_transfer`, pass those options in place of `sip_number`:
+Then, in `_start_transfer` of `warm_transfer.py`, pass those options in place of
+`sip_number`:
 
 ```python
 return await WarmTransferTask(
@@ -148,16 +149,20 @@ Setup:
 2. Set `LIVEKIT_SIP_OUTBOUND_TRUNK` to an outbound trunk that terminates on Twilio
    Elastic SIP Trunking, and `LIVEKIT_SIP_NUMBER` to your business number.
 
-No inbound trunk changes are needed: `lk.sip.GetRemoteHeaders` reads the header from
-the caller's SIP leg, so the token never goes into participant attributes.
+No inbound header mapping is needed: `lk.sip.GetRemoteHeaders` reads the header from
+the caller's SIP leg. Do not map `X-Twilio-CallToken` into participant attributes.
 
 Fallback and safety notes:
 
-- If the caller is not a SIP participant, the header is missing, or the inbound trunk
-  hides `sip.phoneNumber`, the supervisor sees `LIVEKIT_SIP_NUMBER` instead.
+- If the caller is not a SIP participant, the header is missing, or the dispatch rule
+  hides the caller's number (`hide_phone_number`), the supervisor sees
+  `LIVEKIT_SIP_NUMBER` instead.
 - The token is valid only with the customer's number from the same inbound call. It
   does not authorize an arbitrary caller ID.
 - If Twilio rejects the forwarded call, the task fails and the customer conversation
   resumes; there is no automatic retry from the business number.
+- Twilio tokens can exceed 1 KB. LiveKit accepts SIP header values up to 4 KB;
+  self-hosted SIP servers built on older `livekit/protocol` releases reject values over
+  1,024 bytes before dialing.
 - Keep the token out of prompts, chat history, and logs. RPC responses are recorded in
   traces as PII (`lk.pii.rpc.response`), so keep PII redaction on if you export traces.
