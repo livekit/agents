@@ -2693,14 +2693,15 @@ async def test_amd_cannot_enter_while_the_session_closes(close: str) -> None:
     closing: asyncio.Future[None]
     if close == "aclose":
         closing = asyncio.create_task(session.aclose())
-        # the close has passed its AMD cleanup, so it would not stop an AMD that enters now
-        await asyncio.wait_for(exiting.wait(), 2)
     else:
         # shutdown() only schedules the close, which has not started
         session.shutdown()
         assert session._closing_task is not None
         closing = session._closing_task
     try:
+        if close == "aclose":
+            # the close has passed its AMD cleanup, so it would not stop an AMD that enters now
+            await asyncio.wait_for(exiting.wait(), 2)
         detector = AMD(session, llm=None, stt=None)
         with pytest.raises(RuntimeError, match="AgentSession is closing"):
             await detector.__aenter__()
