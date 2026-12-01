@@ -331,11 +331,10 @@ def _keyterms_extra_for_model(
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
             logger.warning(
-                "dropped %d of %d session keyterms for model '%s': it accepts at most %d "
-                "keywords of up to %d characters each, and configured keywords come first",
+                "dropped %d of %d session keyterms: Muse accepts at most %d keywords "
+                "of up to %d characters each, and configured keywords come first",
                 len(dropped),
                 len(session_keyterms),
-                model,
                 _META_MAX_KEYWORDS,
                 _META_MAX_KEYWORD_CHARS,
             )
