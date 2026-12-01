@@ -62,6 +62,36 @@ async def find_slot(ctx: RunContext[PatientContext], day: str) -> str:
     return slots[0].label
 ```
 
+## Tasks as tools (proposed)
+
+Declare tracked background work with `@task` and expose it to a model with `.as_tool()`.
+This replaces `AsyncToolset`; it is a [docs-only design](proposals/a2a-tasks.md), not an
+implemented decorator. The task definition creates nothing until invoked. The task's
+execution has an owner, stable identity, progress, input requests and a terminal result.
+
+```python
+# Proposed API; the task's serializable state/resume contract is still under review.
+@task
+async def research(ctx: TaskContext, query: str) -> SearchResult:
+    ...
+
+agent = Agent(tools=[research.as_tool()])
+```
+
+The model calls a business capability rather than a generic task-management tool. The
+frontend stays responsive while work runs. Session integration preserves ownership and
+delivery across agent handoffs. Local execution shares the existing async-tool machinery;
+it does not require an A2A endpoint. A2A exposes the same logical task remotely.
+
+Ordinary `@function_tool` calls, including async functions, remain usable without tasks.
+Calling a tool inside a task does not allocate another task. Completing that tool resolves
+its call; the enclosing work decides when its task is complete. A task's `InputRequired`
+suspends that same work rather than completing it or starting a replacement.
+
+The [proposal](proposals/a2a-tasks.md#ownership-and-asynctoolset-migration) owns migration,
+direct-start handles, durability and long-running execution. Task records do not make
+arbitrary Python coroutines restart-resumable. Exact continuation APIs await review.
+
 ## Agents as tools
 
 Tools can delegate to another agent directly, through a local agent tool
@@ -418,8 +448,8 @@ member_services = Agent(..., tools=[Cards(), rewards])
 |---|---|
 | `Toolset(id=, tools=)` | a group of tools; a subclass adds its `@function_tool` methods |
 | `toolset.filtered(predicate)` | the toolset's tools for which `predicate(tool)` is true, as a toolset that sets up and closes with it: `rewards.filtered(lambda tool: tool.info.name != "close_account")` |
-| `AsyncToolset(id=, tools=, tool_handling=)` | on a call, background work from its tools survives a handoff when the toolset is passed to `VoiceSession(tools=)` |
-| `MCPToolset(id=, mcp_server=, tool_options=, idle_timeout=60)` | an `AsyncToolset` of an MCP server's tools, `MCPServerHTTP(url)` or `MCPServerStdio(command, args)`; `idle_timeout` is the seconds its connection stays open after its last run |
+| `task_fn.as_tool()` (proposed) | exposes declared tracked work; session ownership preserves work across handoffs; replaces `AsyncToolset` after migration |
+| `MCPToolset(id=, mcp_server=, tool_options=, idle_timeout=60)` | an MCP server's tools, `MCPServerHTTP(url)` or `MCPServerStdio(command, args)`; `idle_timeout` is the seconds its connection stays open after its last run; the implementation must remove its `AsyncToolset` inheritance during migration |
 | `MCPServerHTTP(url, *, headers=, auth=, init_timeout=5, read_timeout=300, request_timeout=30)` | an MCP server over Streamable HTTP; `headers` a dict and `auth` a bearer token, or either a function of the run's `RunContext` |
 | `MCPServerStdio(command, args, *, env=, cwd=, init_timeout=5, request_timeout=30)` | an MCP server run as a child process, restarted if it exits |
 | `MCPToolOptions(retries=, flags=, on_duplicate=, duplicate_scope=, report_progress=, timeout=)` | one MCP tool's options, keyed by tool name in `tool_options`; `report_progress` turns the server's progress into `ctx.update()`, `timeout` replaces `request_timeout` for that tool |
@@ -494,8 +524,11 @@ tool) or `"name_and_args"` (one with the same arguments). See
 What the model reads around these calls comes from templates set with
 `Agent(tool_handling={"async_options": {...}})`, a `ToolHandlingOptions` whose
 `async_options` is an `AsyncToolOptions` (both exported from `livekit.agents`).
-An `AsyncToolset(tool_handling=)` overrides them for its own tools; the most
-specific wins:
+The current implementation lets `AsyncToolset(tool_handling=)` override them for its
+own tools. The proposed task API preserves per-tool handling and duplicate policies
+through task/session integration before removing that class; exact option placement
+is part of [migration review](proposals/a2a-tasks.md#ownership-and-asynctoolset-migration).
+The most specific configured template wins:
 
 | Template | Rendered for | Arguments |
 |---|---|---|

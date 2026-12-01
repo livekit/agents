@@ -4,6 +4,19 @@ Crate boundaries, decision ownership, runtime composition and the design basis.
 
 [Contributor index](README.md)
 
+## Task execution boundary (proposed)
+
+The [task proposal](../proposals/a2a-tasks.md) separates request admission from tracked
+work. The current A2A path allocates a task before invoking the host; the target allows
+request/run execution without a task and promotes only explicit work or input outcomes.
+`@task` / `.as_tool()` reuse async-tool execution and session coordination. A2A is a
+projection of shared task state rather than the owner of all local background work.
+
+Keep lifecycle decisions in shared Rust, storage/I/O in runtime and execution services,
+and host adaptation in generated bindings. A persistent execution owner must redispatch
+saved work without a live voice or request worker. The proposal is pending review; this
+docs PR changes neither the crate graph nor current execution paths.
+
 ## Execution paths
 
 The public Python API crosses generated ABI bindings into runtime executors and synchronous

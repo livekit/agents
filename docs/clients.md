@@ -1,5 +1,9 @@
 # The backend API
 
+> **Task design under review.** Message-or-Task reply handling below is proposed in
+> [tasks and conversational A2A](proposals/a2a-tasks.md). The current Reply iterator is
+> task-oriented; no client/binding changes ship in this docs PR.
+
 Everything a backend does with threads from outside the agent: the
 platform's threads service, the tokens it mints, and a client for an
 endpoint. The wire underneath is [a2a.md](protocol/a2a.md).
@@ -153,13 +157,17 @@ from node admission and worker authorization. Browser integration is shown
 
 ```python
 from a2a.types import a2a_pb2 as pb
-from livekit.agents.a2a import AgentClient
+from livekit.agents.a2a import AgentClient, Message
 
 client = AgentClient(endpoint_url, token=token)
 reply = await client.send("Where is my order?", thread_id=thread_id)
-print(reply.task_id, reply.thread_id)              # known once the server acknowledged the task
-async for update in reply:                          # progress, then the answer
-    print(pb.TaskState.Name(update.state), update.text)
+# Proposed Reply iteration: Message | TaskUpdate. Task ID may remain None.
+async for update in reply:
+    if isinstance(update, Message):
+        print(update.text)                        # direct answer; no task state
+    else:
+        print(pb.TaskState.Name(update.state), update.text)
+print(reply.task_id, reply.thread_id)              # context learned from either reply kind
 await client.send(answer, thread_id=thread_id, task_id=waiting_task_id)   # answer a waiting task
 await client.cancel(task_id, thread_id=thread_id, reason="the person requested cancellation")
 await client.aclose()
@@ -194,13 +202,17 @@ endpoint answers in it on its own partition
 ([two brains, one thread](internals/storage.md#two-brains-one-thread)). The
 endpoint finds that thread in the project's threads service, so the caller
 needs the same storage: a caller without storage, whose thread lives only in
-memory, gets the task failed `thread-not-found`. The same thread grant reads
+memory, is refused with `thread-not-found`; this does not require a failed task. The same thread grant reads
 the card; with no thread to share, a project credential reads it. Off the
 project's origin it sends no token.
 `chat_ctx` goes as a `chat_ctx` part only to a card that lists the LiveKit
-extension ([conversation data](protocol/a2a.md#conversation-data-part)). Each update is a
-`TaskUpdate`: `state`, `text`, `progress`, `task_id`, `context_id`, `metadata` and `artifacts`.
-Its `state` is the upstream SDK's protobuf `TaskState`, the same type as `Task.status.state`.
+extension ([conversation data](protocol/a2a.md#conversation-data-part)).
+The proposed reply iterator yields a direct `Message` or a `TaskUpdate`. A Message keeps its
+message/context identity and does not receive a synthetic task status. `Reply.task_id` is
+optional until a task is acknowledged; `thread_id` is learned from either kind of response.
+Existing task updates retain `state`, `text`, `progress`, `task_id`, `context_id`, `metadata`
+and `artifacts`.
+A TaskUpdate's `state` is the upstream SDK's protobuf `TaskState`, the same type as `Task.status.state`.
 Compare it with constants such as `pb.TASK_STATE_COMPLETED` or `pb.TASK_STATE_INPUT_REQUIRED`.
 Authentication interruption is preserved as `pb.TASK_STATE_AUTH_REQUIRED`; it does not mean
 the remote task failed or completed. An unspecified observation does not imply an outcome.
@@ -241,14 +253,27 @@ The returned `Reply` is an async iterator. `await reply.aclose()` releases its
 response stream when stopping consumption early. Concurrent pulls raise
 `StreamStateError` without disturbing the accepted pull.
 
-A resume is a `send` with the thread id, its `contextId`: there is no
-separate get or resume call. Retrying a first message with the same
-`message_id` returns the same thread and task, including on another worker.
+A conversation continues with `send` and its thread/context ID. To target existing work,
+include its task ID; task correlation does not by itself prove an answer or consent. A retry
+with the same `message_id` recovers the same thread and saved Message or accepted task,
+including on another worker. Request deduplication does not require a task row.
 
 `tasks/get` and `tasks/list` need the thread's `contextId` beside the standard
 params, a LiveKit addition: a stock A2A client that omits it gets
 `TaskNotFoundError`. Response events are live only; `tasks/resubscribe` is
 unsupported.
+
+## Task and tool activity in the frontend (proposed)
+
+A task card represents unfinished work and its running, input-required or terminal state.
+Ordinary function calls can be rendered without a task, correlated by context, run and call
+IDs. Do not assume every incoming message or tool call appears in a task listing.
+
+The public A2A stream currently has no general live tool-event feed. The design requires
+an authorized, filtered conversation feed or negotiated extension with reconnect semantics.
+Do not expose the admin journal or private tool arguments/results by default. A closed
+observer does not cancel work; await a terminal outcome or send explicit cancellation.
+The [task proposal](proposals/a2a-tasks.md#tool-activity-and-frontend-ui) owns this distinction.
 
 ## Admin reads
 

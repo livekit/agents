@@ -4,6 +4,25 @@
 private model context, the dialogue the person experienced, and observed communication with
 remote agents. Agents and models remain application-supplied configuration.
 
+## Declared work and conversation ownership (proposed)
+
+The [task proposal](proposals/a2a-tasks.md) adds `@task` / `.as_tool()` as the successor to
+`AsyncToolset`; no runtime changes ship here. A conversation retains references to tracked
+work, its originating call and pending inputs. Execution ownership is separate from which
+agent currently speaks. Handoff changes presentation, not task identity or its question's
+destination. Ending a voice session detaches presentation without implicitly canceling
+durable work.
+
+Keep local agent frames/calls, remote communication records and declared task executions
+distinct. A task can contain ordinary tools and local child calls without making each one
+another task. A direct remote Message remains a message. Retain optional task IDs on
+requests and tool activity rather than fabricating a task for every message.
+
+Framework checkpoints save accepted continuation state, not Python stacks or live browser
+objects. The task runner owns execution attempts/wakeups; SessionState owns conversation
+references and input/presentation routing. Restore these references without blindly
+replaying uncertain sends, speech or business effects.
+
 ## Use the existing context binding
 
 Declare a persisted state field beside application data and services:
