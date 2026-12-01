@@ -807,7 +807,7 @@ class AvatarSession(BaseAvatarSession):
         )
 
     @staticmethod
-    def _abort_websocket_transport(websocket) -> None:
+    def _abort_websocket_transport(websocket: ClientConnection) -> None:
         transport = getattr(websocket, "transport", None)
         abort = getattr(transport, "abort", None)
         if callable(abort):
