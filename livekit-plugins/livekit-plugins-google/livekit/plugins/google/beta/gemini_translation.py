@@ -55,7 +55,8 @@ DEFAULT_TRANSLATION_MODEL = "gemini-3.5-live-translate-preview"
 # the model is served from the global endpoint only on Vertex AI
 DEFAULT_VERTEX_LOCATION = "global"
 # on the Gemini API the translate models are served on v1beta (and v1alpha), not on the v1
-# that google-genai uses when no version is given, where the handshake fails with a bare 404
+# that google-genai uses when no version is given, where the handshake fails with a bare 404.
+# Only a fallback: a version from http_options or GOOGLE_GENAI_API_VERSION still wins.
 DEFAULT_GEMINI_API_VERSION = "v1beta"
 # a transcript the server does not mark finished ends once its pieces have been quiet this long
 DEFAULT_TRANSCRIPT_SEGMENT_TIMEOUT = 1.0
@@ -406,7 +407,13 @@ class GeminiTranslationSession(TranslationModelSession[None]):
             if self._opts.http_options
             else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
-        if not self._opts.vertexai and not http_options.api_version:
+        if (
+            not self._opts.vertexai
+            and not http_options.api_version
+            # google-genai reads this when http_options has no version (ephemeral tokens
+            # need v1alpha); setting one here would override it, so leave it to the SDK
+            and not os.environ.get("GOOGLE_GENAI_API_VERSION")
+        ):
             http_options.api_version = DEFAULT_GEMINI_API_VERSION
         if not http_options.headers:
             http_options.headers = {}

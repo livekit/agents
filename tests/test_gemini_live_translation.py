@@ -429,29 +429,44 @@ def test_transient_setup_failures_are_retried() -> None:
 
 
 @pytest.mark.parametrize(
-    ("vertexai", "http_options", "expected"),
+    ("vertexai", "http_options", "env_version", "expected"),
     [
-        (False, None, "v1beta"),
-        (False, types.HttpOptions(timeout=5000), "v1beta"),
-        (False, types.HttpOptions(api_version="v1alpha"), "v1alpha"),
-        (True, None, None),
+        # nothing given: v1beta, not google-genai's v1
+        (False, None, None, "v1beta"),
+        (False, types.HttpOptions(timeout=5000), None, "v1beta"),
+        # a version the caller gives wins
+        (False, types.HttpOptions(api_version="v1alpha"), None, "v1alpha"),
+        (False, types.HttpOptions(api_version="v1beta"), "v1alpha", "v1beta"),
+        # so does GOOGLE_GENAI_API_VERSION, which google-genai parses ("beta" is an alias)
+        (False, None, "v1alpha", "v1alpha"),
+        (False, None, "beta", "v1beta"),
+        # Vertex AI keeps its own default
+        (True, None, None, "v1beta1"),
     ],
 )
 async def test_the_gemini_api_client_uses_a_version_that_serves_the_model(
     monkeypatch: pytest.MonkeyPatch,
     vertexai: bool,
     http_options: types.HttpOptions | None,
-    expected: str | None,
+    env_version: str | None,
+    expected: str,
 ) -> None:
-    """google-genai defaults to v1, where the translate models 404; Vertex keeps its default."""
+    """google-genai defaults to v1, where the translate models 404; a chosen version wins."""
     from livekit.plugins.google.beta import gemini_translation
 
+    if env_version is None:
+        monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_version)
+
     seen: list[types.HttpOptions] = []
+    clients: list[Any] = []
     real_client = gemini_translation.GenAIClient
 
     def _client(**kwargs: Any) -> Any:
         seen.append(kwargs["http_options"])
-        return real_client(**kwargs)
+        clients.append(real_client(**kwargs))
+        return clients[-1]
 
     monkeypatch.setattr(gemini_translation, "GenAIClient", _client)
     _connect_hook(monkeypatch)
@@ -466,7 +481,8 @@ async def test_the_gemini_api_client_uses_a_version_that_serves_the_model(
     session = model.session()
     try:
         assert len(seen) == 1
-        assert seen[0].api_version == expected
+        # the version the SDK settled on, after reading the environment
+        assert clients[0]._api_client._http_options.api_version == expected
         assert seen[0].headers is not None
         assert "x-goog-api-client" in seen[0].headers
         if http_options is not None:
