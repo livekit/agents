@@ -1475,37 +1475,40 @@ class _UnheardResults:
     ) -> str | None:
         """Take a reply that ended, and return the note to send when it left the results unheard.
 
-        A reply is about the results that arrived before it was generated. The note goes again
+        A reply can tell only the results that arrived before it was generated. The note goes again
         when a reply generated after it, which had it, is cut off too.
         """
         self._in_user_turn = False
-        about = {id(r) for r in self._results if _arrived_at(r) < generated_at}
-        if not about:
+        # the results the model had when it generated this reply
+        results_in_context = {id(r) for r in self._results if _arrived_at(r) < generated_at}
+        if not results_in_context:
             return None
-        noted = self.note()
+        heard = self._heard
         if interrupted:
             # a reply cut off before a word adds nothing to what the user heard
-            if text or self._heard is None:
-                self._heard = text
+            if text or heard is None:
+                self._heard = text.strip()
         elif not text:
             return None
         elif (
             duplex
-            and self._heard is None
+            and heard is None
             and self._user_spoke_at is not None
             and self._user_spoke_at < generated_at
         ):
             # a duplex model answered the user first, so the results are still to tell
-            self._heard = text
+            self._heard = text.strip()
         else:
-            self._results = [r for r in self._results if id(r) not in about]
+            self._results = [r for r in self._results if id(r) not in results_in_context]
             self._heard = self._noted_at = self._user_spoke_at = None
             return None
-        note = self.note()
-        if note == noted and (self._noted_at is None or generated_at < self._noted_at):
+        # a note goes out when what the user heard changed, or when this reply had the last note
+        # and still left the results unheard
+        had_note = self._noted_at is not None and generated_at >= self._noted_at
+        if self._heard == heard and not had_note:
             return None
         self._noted_at = time.time()
-        return note
+        return self.note()
 
     def note(self) -> str | None:
         """The note for the next reply, while a reply left the results unheard."""
@@ -1516,8 +1519,8 @@ class _UnheardResults:
                 f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
                 for i, r in enumerate(self._results, 1)
             ),
-            heard=f'They heard: "{self._heard.strip()}"'
-            if self._heard.strip()
+            heard=f'They heard: "{self._heard}"'
+            if self._heard
             else "They heard none of that reply.",
         )
 
