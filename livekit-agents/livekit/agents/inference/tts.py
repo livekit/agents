@@ -86,6 +86,10 @@ AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
 ]
+GoogleModels = Literal[
+    "google/gemini-3.8-flash-lite-tts",
+    "google/gemini-3.8-flash-tts",
+]
 
 TTSModels = (
     CartesiaModels
@@ -95,6 +99,7 @@ TTSModels = (
     | XaiModels
     | FishAudioModels
     | AssemblyAIModels
+    | GoogleModels
 )
 
 
@@ -260,6 +265,12 @@ class AssemblyaiOptions(TypedDict, total=False):
     """AssemblyAI TTS options passed through to LiveKit Inference."""
 
     word_timestamps: bool  # default True; word timings are forwarded as an aligned transcript
+
+
+class GoogleOptions(TypedDict, total=False):
+    """See https://ai.google.dev/gemini-api/docs/speech-generation#controllable"""
+
+    style: str  # natural-language delivery direction, e.g. "calm and warm"; up to 1000 chars
 
 
 TTSEncoding = Literal["pcm_s16le"]
@@ -485,6 +496,25 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
     @overload
     def __init__(
         self,
+        model: GoogleModels,
+        *,
+        voice: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[TTSEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+    ) -> None:
+        pass
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         voice: NotGivenOr[str] = NOT_GIVEN,
@@ -523,6 +553,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             | XaiOptions
             | FishAudioOptions
             | AssemblyaiOptions
+            | GoogleOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         disable_system_default_fallback: bool = False,
