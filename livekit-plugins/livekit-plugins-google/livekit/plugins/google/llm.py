@@ -26,7 +26,6 @@ import google.auth.credentials
 from google.auth._default_async import default_async
 from google.auth.transport import mtls
 from google.genai import Client, types
-from google.genai._api_client import _get_http_client_backend
 from google.genai.errors import APIError, ClientError, ServerError
 from livekit.agents import APIConnectionError, APIStatusError, llm, utils
 from livekit.agents.llm import ToolChoice, utils as llm_utils
@@ -364,8 +363,14 @@ class LLM(llm.LLM):
                     ssl_ctx = mtls.get_default_ssl_context()
                 except Exception:
                     logger.warning("failed to load the default client certificate", exc_info=True)
-            # Let Gen AI choose before adding a transport that would influence auto-detection.
-            http = import_module(_get_http_client_backend(client_http_options))
+            # ask genai for its backend first, since the transport type would decide it
+            try:
+                from google.genai._api_client import _get_http_client_backend
+
+                backend = _get_http_client_backend(client_http_options)
+            except ImportError:
+                backend = "httpx2"
+            http = import_module(backend)
             client_async_args["transport"] = http.AsyncHTTPTransport(verify=ssl_ctx or True)
             client_http_options.async_client_args = client_async_args
         self._client = Client(
