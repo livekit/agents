@@ -103,9 +103,9 @@ def to_chat_ctx(
         if turn["role"] == "tool":
             turn["role"] = "user"
 
-    # Gemini requires the last message to end with user's turn before they can generate
-    # allow tool role since we update it to user in the previous step
-    if inject_dummy_user_message and current_role not in ("user", "tool"):
+    # Gemini needs the last serialized turn to be a user turn. An input message
+    # with no serializable parts may not have produced a turn.
+    if inject_dummy_user_message and (not turns or turns[-1]["role"] != "user"):
         turns.append({"role": "user", "parts": [{"text": "."}]})
 
     return turns, GoogleFormatData(system_messages=system_messages)
