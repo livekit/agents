@@ -1304,10 +1304,9 @@ class RealtimeSession(
                         event["delta"] = event["delta"][:10] + "..."
                     logger.exception("failed to handle event", extra={"lk.pii.event": event})
 
-        tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_send_task(), name="_send_task"),
-        ]
+        recv_task = asyncio.create_task(_recv_task(), name="_recv_task")
+        send_task = asyncio.create_task(_send_task(), name="_send_task")
+        tasks: list[asyncio.Task[Any]] = [recv_task, send_task]
         wait_reconnect_task: asyncio.Task | None = None
         if self._opts.max_session_duration is not None:
             wait_reconnect_task = asyncio.create_task(
@@ -1335,16 +1334,15 @@ class RealtimeSession(
                     ):
                         # a response created during the wait replaces the awaited one, and a
                         # connection that ends never finishes it, so watch the socket too
-                        io_tasks = [task for task in tasks if task is not wait_reconnect_task]
                         while (
                             isinstance(generation := self._current_generation, _ResponseGeneration)
                             and not generation._done_fut.done()
                         ):
                             await asyncio.wait(
-                                [generation._done_fut, *io_tasks],
+                                [generation._done_fut, recv_task, send_task],
                                 return_when=asyncio.FIRST_COMPLETED,
                             )
-                            if ended := [task for task in io_tasks if task.done()]:
+                            if ended := [task for task in (recv_task, send_task) if task.done()]:
                                 for task in ended:
                                     task.result()
                                 break
