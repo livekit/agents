@@ -42,11 +42,6 @@ from spatialreal import (
 from .log import logger
 from .resumable_queue_io import ResumableQueueAudioOutput
 
-__all__ = [
-    "AvatarSession",
-    "SpatialRealException",
-]
-
 DEFAULT_AVATAR_PARTICIPANT_IDENTITY = "spatialreal-avatar"
 DEFAULT_AVATAR_PARTICIPANT_NAME = "spatialreal-avatar"
 DEFAULT_SAMPLE_RATE = 24000
