@@ -14,7 +14,11 @@ from google.genai import types
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.plugins.google.realtime.api_proto import ClientEvents
-from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
+from livekit.plugins.google.realtime.realtime_api import (
+    RealtimeModel,
+    RealtimeSession,
+    _needs_reply_placeholder,
+)
 from livekit.plugins.google.utils import create_function_response
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -27,6 +31,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
         ("gemini-3.8-live", True, False),
         ("gemini-3.8-live-extended-thinking", False, False),
         ("gemini-3.1-flash-live-preview", False, False),
+        ("gemini-4-live", False, False),
         ("gemini-2.5-flash-native-audio-preview-12-2025", False, False),
         ("gemini-live-2.5-flash-native-audio", True, False),
         ("publishers/google/models/gemini-3.8-live", True, False),
@@ -34,6 +39,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
         ("future-live-model", True, False),
         ("gemini-3.8-live-extended-thinking", True, True),
         ("gemini-3.1-flash-live-preview", True, True),
+        ("gemini-4-live", True, True),
         ("gemini-2.5-flash-native-audio-preview-12-2025", True, True),
         ("gemini-live-2.5-flash-native-audio", False, True),
     ],
@@ -1041,6 +1047,7 @@ async def test_failed_send_with_a_queued_update_replays_each_item_once(
     [
         ("gemini-3.8-live", types.Behavior.NON_BLOCKING),
         ("gemini-3.8-live-extended-thinking", types.Behavior.NON_BLOCKING),
+        ("gemini-4-live", types.Behavior.NON_BLOCKING),
         ("gemini-3.1-flash-live-preview", None),
         ("gemini-2.5-flash-native-audio-preview-12-2025", None),
     ],
@@ -1078,6 +1085,55 @@ async def test_update_instructions_role_for_api(
         assert turn.role == expected_role
         assert turn.parts is not None
         assert turn.parts[0].text == "replacement instructions"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gemini-3.8-live", False),
+        ("gemini-3.1-flash-live-preview", False),
+        ("gemini-4-live", False),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", True),
+    ],
+)
+def test_reply_placeholder_follows_the_model(model: str, expected: bool) -> None:
+    """Models that answer the "." placeholder with an empty turn must not be sent it."""
+    assert _needs_reply_placeholder(model) is expected
+
+
+async def test_gemini_4_live_updates_instructions_and_tools_by_context_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini 4 Live takes a context_update on the Gemini API, not only on Vertex AI."""
+    async with _make_session(monkeypatch, model="gemini-4-live", vertexai=False) as session:
+        assert session._realtime_model.capabilities.mutable_tools is True
+        session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._active_session = object()  # type: ignore[assignment]
+        try:
+            await session.update_instructions("replacement instructions")
+
+            @llm.function_tool
+            async def lookup() -> str:
+                """Look something up."""
+                return "found"
+
+            await session.update_tools([lookup])
+
+            sent = await _drain_sent(session)
+            assert all(isinstance(m, types.LiveClientContextUpdate) for m in sent)
+            assert len(sent) == 2
+            instructions_update, tools_update = sent
+            assert isinstance(instructions_update, types.LiveClientContextUpdate)
+            assert instructions_update.system_instruction is not None
+            assert instructions_update.system_instruction.parts is not None
+            assert instructions_update.system_instruction.parts[0].text == (
+                "replacement instructions"
+            )
+            assert isinstance(tools_update, types.LiveClientContextUpdate)
+            assert tools_update.tools is not None
+            assert not session._session_should_close.is_set()
+        finally:
+            session._active_session = None
 
 
 def test_explicit_tool_behavior_wins_over_the_model_default(

@@ -80,6 +80,7 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
     {
         "gemini-3.8-live",
         "gemini-3.8-live-extended-thinking",
+        "gemini-4-live",
         "gemini-3.1-flash-live-preview",
         "gemini-2.5-flash-native-audio-preview-12-2025",
     }
@@ -89,7 +90,7 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
 # generate_reply() appends a "." user turn so Gemini sees a completed turn. These models
 # answer that placeholder with an empty turn instead, so they must not get it, and take
 # reply instructions as a user turn instead.
-MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8")
+MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8", "gemini-4-live")
 
 
 def _needs_reply_placeholder(model: str) -> bool:
@@ -98,7 +99,7 @@ def _needs_reply_placeholder(model: str) -> bool:
 
 # These models declare tools NON_BLOCKING unless the client says otherwise. Sending nothing
 # would leave the server async while we still treat the tools as blocking.
-MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8",)
+MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8", "gemini-4-live")
 
 
 def _default_tool_behavior(model: str) -> NotGivenOr[types.Behavior]:
@@ -116,7 +117,13 @@ def _default_use_parameters_json_schema(model: str) -> bool:
     return any(tag in model for tag in MODELS_WITH_PARAMETERS_JSON_SCHEMA)
 
 
+# These models take a context_update (new instructions and tools mid-session) on both APIs.
+MODELS_WITH_CONTEXT_UPDATE: tuple[str, ...] = ("gemini-4-live",)
+
+
 def _supports_context_update(model: str, use_vertexai: bool) -> bool:
+    if any(tag in model for tag in MODELS_WITH_CONTEXT_UPDATE):
+        return True
     return bool(use_vertexai and "3.8" in model)
 
 
@@ -330,7 +337,7 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live), and to the server default (BLOCKING) elsewhere.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
             use_parameters_json_schema (bool, optional): Whether to declare function tools with `parameters_json_schema` instead of the simplified Gemini schema in `parameters`. The JSON schema keeps keywords the simplified one drops, such as `additionalProperties` on free-form object arguments. Defaults to True on Gemini 3.1 Flash Live and Gemini 3.8 Live, and to False elsewhere.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
