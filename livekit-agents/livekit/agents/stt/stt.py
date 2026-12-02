@@ -409,17 +409,24 @@ class RecognizeStream(ABC):
         def __init__(
             self,
             *,
-            on_audio_enqueued: Callable[[float], None],
+            on_audio_enqueued: Callable[[float, bool], None],
             on_audio_dequeued: Callable[[float], None],
         ) -> None:
             super().__init__()
             self._on_audio_enqueued = on_audio_enqueued
             self._on_audio_dequeued = on_audio_dequeued
 
-        def send_nowait(self, value: rtc.AudioFrame | RecognizeStream._FlushSentinel) -> None:
+        def send_nowait(
+            self,
+            value: rtc.AudioFrame | RecognizeStream._FlushSentinel,
+            *,
+            continues_previous: bool = False,
+        ) -> None:
+            """``continues_previous`` marks a frame captured right after the frame queued
+            before it, however late it is queued."""
             super().send_nowait(value)
             if isinstance(value, rtc.AudioFrame) and value.duration > 0:
-                self._on_audio_enqueued(value.duration)
+                self._on_audio_enqueued(value.duration, continues_previous)
 
         def recv_nowait(self) -> rtc.AudioFrame | RecognizeStream._FlushSentinel:
             value = super().recv_nowait()
@@ -497,8 +504,13 @@ class RecognizeStream(ABC):
             else None
         )
 
-    def _on_audio_enqueued(self, duration: float) -> None:
-        self._input_clock.on_audio_enqueued(duration, time.perf_counter(), self._connection_clock)
+    def _on_audio_enqueued(self, duration: float, continues_previous: bool) -> None:
+        self._input_clock.on_audio_enqueued(
+            duration,
+            time.perf_counter(),
+            self._connection_clock,
+            continues_previous=continues_previous,
+        )
 
     def _on_audio_dequeued(self, duration: float) -> None:
         if self._connection_clock_restart_pending:
@@ -715,8 +727,9 @@ class RecognizeStream(ABC):
         self._check_not_closed()
 
         if self._resampler:
+            # the resampler's tail is audio pushed earlier, not audio captured now
             for frame in self._resampler.flush():
-                self._input_ch.send_nowait(frame)
+                self._input_ch.send_nowait(frame, continues_previous=True)
 
         self._input_ch.send_nowait(self._FlushSentinel())
 

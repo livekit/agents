@@ -1754,7 +1754,7 @@ async def test_manual_eos_precedes_final_received_during_send(switch_to_vad: boo
     stream = _make_stream(endpointing="manual")
     # a separate input channel: this audio does not move the stream's clocks
     stream._input_ch = stt_streaming.stt.RecognizeStream._InputChan(
-        on_audio_enqueued=lambda _: None, on_audio_dequeued=lambda _: None
+        on_audio_enqueued=lambda *_: None, on_audio_dequeued=lambda _: None
     )
     stream._input_ch.send_nowait(stt_streaming.rtc.AudioFrame.create(16000, 1, 8000))
     stream._input_ch.send_nowait(stream._FlushSentinel())

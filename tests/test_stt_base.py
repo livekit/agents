@@ -1379,6 +1379,76 @@ async def test_buffered_audio_after_an_input_gap_is_placed_where_it_was_captured
     await stream.aclose()
 
 
+class _ResamplingAudioStream(RecognizeStream):
+    """Read 16 kHz frames resampled from the pushed audio until the test closes the stream."""
+
+    def __init__(self, *, stt: STT) -> None:
+        super().__init__(stt=stt, conn_options=DEFAULT_API_CONNECT_OPTIONS, sample_rate=16000)
+
+    async def _run(self) -> None:
+        async for _ in self._input_ch:
+            pass
+
+
+async def _push_resampled_audio(stream: RecognizeStream, frames: int) -> None:
+    """Push ``frames`` 20 ms frames of 24 kHz audio, each when its capture ends."""
+    frame = silence_frame(0.02, 24000)
+    for _ in range(frames):
+        await asyncio.sleep(0.02)
+        stream.push_frame(frame)
+    await _wait_until_read(stream)
+
+
+@pytest.mark.parametrize("pause", [0.0, 4.0])
+async def test_resampler_tail_released_by_a_late_flush_ends_where_the_audio_ended(
+    pause: float,
+) -> None:
+    """The tail a flush drains from the resampler is audio pushed before the pause."""
+    stream = _ResamplingAudioStream(stt=_DummySTT())
+    stream.start_time_offset = 30.0
+    try:
+        await _push_resampled_audio(stream, 50)
+        held = 1.0 - stream._input_clock._enqueued_duration
+        assert held > 0  # the resampler still holds the end of the audio
+
+        await asyncio.sleep(pause)
+        stream.flush()
+        await _wait_until_read(stream)
+
+        pushed_end = await _end(stream, 1.0 - held)
+        # the tail continues the audio pushed before it, and the pause follows it
+        assert await _end(stream, 1.0) == pytest.approx(pushed_end + held)
+        assert await _end(stream, 1.0) == pytest.approx(31.0, abs=0.02)
+        await _push_resampled_audio(stream, 10)
+        assert await _start(stream, 1.0) == pytest.approx(31.0 + pause, abs=0.05)
+    finally:
+        await stream.aclose()
+
+
+async def test_audio_continuing_the_previous_audio_carries_no_timing_of_its_own() -> None:
+    input_clock = _InputClock()
+    input_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
+    clock = _ConnectionClock(input_clock, 0.0)
+
+    def times(start: float, end: float) -> tuple[float, float]:
+        data = clock.connection_to_session_timestamps(
+            SpeechData(language="en", text="hello", start_time=start, end_time=end)
+        )
+        return data.start_time, data.end_time
+
+    input_clock.on_audio_enqueued(1.0, 1.0, clock)
+    input_clock.on_audio_enqueued(1.0, 2.0, clock)
+    # a long continuation enqueued late stays on its audio's run
+    input_clock.on_audio_enqueued(0.15, 9.0, clock, continues_previous=True)
+    assert times(2.0, 2.15) == pytest.approx((2.0, 2.15))
+
+    # a continuation leaves the start of a backlog burst open to catch-up audio
+    input_clock.on_audio_enqueued(0.5, 10.0, clock)
+    input_clock.on_audio_enqueued(0.015, 10.0, clock, continues_previous=True)
+    input_clock.on_audio_enqueued(0.5, 10.0, clock)
+    assert times(2.15, 3.165) == pytest.approx((8.985, 10.0))
+
+
 @pytest.mark.parametrize("step", [3600.0, -3600.0])
 async def test_wall_clock_step_adds_and_hides_no_input_gap(
     step: float, monkeypatch: pytest.MonkeyPatch

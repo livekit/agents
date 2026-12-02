@@ -134,14 +134,26 @@ class _InputClock:
         self._dequeued_duration += duration
 
     def on_audio_enqueued(
-        self, duration: float, pushed_at: float, connection_clock: _ConnectionClock
+        self,
+        duration: float,
+        pushed_at: float,
+        connection_clock: _ConnectionClock,
+        *,
+        continues_previous: bool = False,
     ) -> None:
         """Record ``duration`` seconds of audio enqueued at monotonic timestamp ``pushed_at``.
+
+        ``continues_previous`` marks audio captured right after the audio enqueued
+        before it, such as a resampler's tail released on flush: it continues that
+        audio's run however late it is enqueued.
 
         Save the current connection's first-frame timestamp before pruning its run.
         """
         position = self._enqueued_duration
         self._enqueued_duration += duration
+        if continues_previous and self._runs:
+            # the audio extends the newest run and carries no timing of its own
+            return
         # Estimate the frame's start from its enqueue time and duration.
         started_at = pushed_at - duration
         settled = False
