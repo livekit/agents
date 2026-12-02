@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIError,
@@ -123,6 +124,8 @@ class DecisionModel(llm.DecisionModel):
         input: str,
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
+        extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         body = {
             "model": self._model,
@@ -134,7 +137,7 @@ class DecisionModel(llm.DecisionModel):
         try:
             async with session.post(
                 self._url,
-                headers=self._headers,
+                headers={**extra_headers, **self._headers},
                 json=body,
                 timeout=aiohttp.ClientTimeout(total=conn_options.timeout),
             ) as response:
