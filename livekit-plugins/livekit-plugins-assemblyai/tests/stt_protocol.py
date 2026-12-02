@@ -158,7 +158,8 @@ PROVIDERS = (
 )
 
 
-LANGUAGE_CODES_36 = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "ko"]
+# At most 10 codes, each one that Universal-3.6 Pro supports.
+LANGUAGE_CODES_36 = ["en", "es", "fr", "de", "it", "pt", "tr", "ja", "ru", "ko"]
 
 
 class Universal36(Universal):
