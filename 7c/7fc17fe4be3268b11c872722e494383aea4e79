@@ -1,0 +1,19 @@
+livekit-plugins/livekit-plugins-assemblyai/livekit/plugins/assemblyai/stt.py
+  s_9b9d662c4efee7::t_26446acf0341f5 200-201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7c7fc17fe4be3268b11c872722e494383aea4e79",
+  "prompts": {},
+  "sessions": {
+    "s_9b9d662c4efee7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23748-fece-7530-beb8-4486eda84703",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
