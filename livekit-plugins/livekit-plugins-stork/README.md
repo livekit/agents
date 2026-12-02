@@ -54,6 +54,10 @@ The avatar plays that voice itself, slightly delayed so lips and sound line up. 
 attach the agent's audio track to an `<audio>` element (in React, leave
 `<RoomAudioRenderer />` out), or the voice is heard twice.
 
+`attachToRoom` follows agent participants only, and ignores a `stork.avatar` attribute set by
+anyone else. If the named face cannot be loaded, it reports the error and draws the default face.
+An avatar address must not carry a query string or fragment.
+
 ## Notes
 
 - `wait_for_join()` returns at once, because no avatar participant joins.

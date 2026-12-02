@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from urllib.parse import urlsplit
 
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, AgentSession, NotGivenOr, get_job_context, utils
@@ -125,6 +126,13 @@ def _check_avatar(avatar: str) -> str:
     if _LIBRARY_NAME.match(avatar):
         return avatar
     if avatar.startswith("https://") and len(avatar) <= 500 and not re.search(r"\s", avatar):
+        url = urlsplit(avatar)
+        if url.query or url.fragment or not url.netloc:
+            # the browser adds ".json" and ".bin" to the end of the address, so nothing may follow the path
+            raise StorkException(
+                "the avatar address must not have a query string or fragment; "
+                "put the version in the path instead"
+            )
         # an avatar is two files, name.json and name.bin; accept the address with or without one
         return re.sub(r"\.(json|bin)$", "", avatar)
     raise StorkException(

@@ -45,7 +45,15 @@ def test_avatar_values(monkeypatch):
     assert stork.AvatarSession(avatar="https://x.example/me.json").avatar == "https://x.example/me"
     monkeypatch.setenv("STORK_AVATAR", "d")
     assert stork.AvatarSession().avatar == "d"
-    for bad in ["", "http://x.example/me", "A B", "javascript:alert(1)", "https://x.example/a b"]:
+    for bad in [
+        "",
+        "http://x.example/me",
+        "A B",
+        "javascript:alert(1)",
+        "https://x.example/a b",
+        "https://x.example/me.json?v=2",
+        "https://x.example/me#top",
+    ]:
         with pytest.raises(stork.StorkException):
             stork.AvatarSession(avatar=bad)
 
