@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_fbdba381566b8b::t_2bc67161e9b442 549-554,700-715,717-720,724,752,812-814,937-948,965-966,999
+tests/test_plugin_elevenlabs_stt.py
+  s_fbdba381566b8b::t_715dab7059ff1a 82-84,869,881-958
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fa754729b9d35ace8b5a2c982c17981d583e5e9c",
+  "prompts": {},
+  "sessions": {
+    "s_fbdba381566b8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8999e44b-0fac-4f4c-8dfa-2b525b2d002d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
