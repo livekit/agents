@@ -252,6 +252,7 @@ class SpeechStream(stt.SpeechStream):
             await self._http_client.close()
         self._http_client = AWSCRTHTTPClient()
 
+        stream = None
         try:
             config_kwargs: dict[str, Any] = {"region": self._opts.region}
             if self._credentials:
@@ -394,6 +395,10 @@ class SpeechStream(stt.SpeechStream):
                 "AWS Transcribe rejected the stream", status_code=400, body=e.message
             ) from None
         finally:
+            # Close the input stream even if await_output() failed before the tasks started.
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    await stream.input_stream.close()
             if self._http_client is not None:
                 await self._http_client.close()
                 self._http_client = None

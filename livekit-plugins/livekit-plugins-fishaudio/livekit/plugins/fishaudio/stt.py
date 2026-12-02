@@ -33,7 +33,7 @@ from .log import logger
 from .models import STTModels, TurnDetectionMode
 from .tts import DEFAULT_BASE_URL, USER_AGENT
 
-DEFAULT_STT_MODEL: STTModels = "transcribe-stream-1"
+DEFAULT_STT_MODEL: STTModels = "transcribe-stream-2"
 
 _SAMPLE_RATES = (8000, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
 _PROTOCOL_VERSION = 1
@@ -115,7 +115,8 @@ class STT(stt.STT):
 
         Args:
             api_key (NotGivenOr[str]): Fish Audio API key. Reads ``FISH_API_KEY`` if unset.
-            model (STTModels | str): Realtime ASR model. Defaults to ``"transcribe-stream-1"``.
+            model (STTModels | str): Realtime ASR model: ``"transcribe-stream-1"`` or
+                ``"transcribe-stream-2"``. Defaults to ``"transcribe-stream-2"``.
             sample_rate (int): Sample rate of the audio sent to Fish Audio, in Hz: 8000,
                 12000, 16000, 22050, 24000, 32000, 44100 or 48000. Defaults to 16000.
             turn_detection_mode (TurnDetectionMode): How Fish Audio ends a turn. ``"auto"``

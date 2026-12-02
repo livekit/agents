@@ -16,7 +16,7 @@ async def bootstrap(server, request):
 
 class RTZR(Protocol):
     async def open(self, request):
-        assert request.headers["Authorization"] == "bearer test-token"
+        assert request.headers["Authorization"] == "Bearer test-token"
         self.configured = True
 
     async def receive(self, message):
