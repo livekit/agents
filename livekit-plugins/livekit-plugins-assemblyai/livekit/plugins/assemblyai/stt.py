@@ -111,18 +111,16 @@ _U3_PRO_MODELS = (
 
 # Server-side cap on the number of steering codes, mirrored client-side so bad
 # input fails at construction/update time instead of as a websocket error.
-# Universal-3.6 Pro has no documented cap.
+# AssemblyAI accepts at most 10 codes across all models (including Universal-3.6 Pro).
 _MAX_LANGUAGE_CODES = 10
-_UNCAPPED_LANGUAGE_CODES_MODELS = ("universal-3-6-pro",)
 
 
-def _normalize_language_codes(language_codes: str | list[str], model: str) -> list[str]:
+def _normalize_language_codes(language_codes: str | list[str], model: str = "") -> list[str]:
     """Normalize code(s) to bare ISO 639-1 and dedup preserving order.
 
     Accepts a single code or a list, mirroring the server, which takes either.
-    Mirrors the AssemblyAI streaming API's validation rules: at most 10 codes
-    (except on Universal-3.6 Pro), and 'multi' (the unsteered multilingual
-    default) must be sent alone.
+    Mirrors the AssemblyAI streaming API's validation rules: at most 10 codes,
+    and 'multi' (the unsteered multilingual default) must be sent alone.
     """
     if isinstance(language_codes, str):
         # A bare code is shorthand for a one-element list; wrapping here (the
@@ -130,7 +128,7 @@ def _normalize_language_codes(language_codes: str | list[str], model: str) -> li
         # being iterated per-character. "" means "no codes", like [].
         language_codes = [language_codes] if language_codes else []
     normalized = list(dict.fromkeys(LanguageCode(code).language for code in language_codes))
-    if model not in _UNCAPPED_LANGUAGE_CODES_MODELS and len(normalized) > _MAX_LANGUAGE_CODES:
+    if len(normalized) > _MAX_LANGUAGE_CODES:
         raise ValueError(
             f"language_codes accepts at most {_MAX_LANGUAGE_CODES} codes "
             f"(got {len(normalized)} after normalization)"
@@ -234,8 +232,8 @@ class STT(stt.STT):
                 normalization are dropped, preserving order. One code biases the model
                 toward that language — several codes, toward that set — instead of
                 automatically detecting/code-switching across all supported languages.
-                At most 10 codes, except on universal-3-6-pro; 'multi' (the unsteered
-                multilingual default) cannot be combined with other codes. Leave unset to
+                Accepts at most 10 codes after normalization and deduplication.
+                Use 'multi' (the unsteered multilingual default) on its own. Leave unset to
                 use the model's default multilingual behavior. Only supported with the
                 Universal-3 Pro family models. Can be updated mid-session via
                 ``update_options``; pass an empty list (or empty string) there to clear
