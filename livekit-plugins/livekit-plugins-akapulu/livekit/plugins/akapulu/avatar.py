@@ -291,8 +291,9 @@ class AvatarSession(BaseAvatarSession):
         # Interrupt schedules clear_buffer asynchronously; finish here so
         # wait_for_playout cannot hang if that task has not run yet.
         self._finish_pending_playback(interrupted=True)
-        # Unblock connect-phase waits (video ready / audio open) and stop the
-        # forwarder iterator if it is still mid-wait on the queue.
+        # Wake connect-phase waiters (audio open / video ready / forwarder).
+        # This is not a successful call_is_ready: wait_until_call_ready and
+        # _forward_audio still require _ready_emitted from _mark_call_ready.
         self._audio_ready.set()
         self._call_ready.set()
         if self._audio_buffer is not None:
@@ -562,12 +563,16 @@ class AvatarSession(BaseAvatarSession):
             return_when=asyncio.FIRST_COMPLETED,
         )
         if self._call_ready.is_set():
-            # Ready path: never cancel the video watch. Cancelling it can abort
-            # _mark_call_ready after the local event and drop worker call_ready.
+            # Never cancel the video watch on the wake path. Cancelling it can
+            # abort _mark_call_ready after the local event and drop worker
+            # call_ready. Only _ready_emitted means real video-ready success;
+            # worker-loss / aclose also set _call_ready to unblock waiters.
             if ready_wait in pending:
                 ready_wait.cancel()
                 await asyncio.gather(ready_wait, return_exceptions=True)
-            return
+            if self._ready_emitted:
+                return
+            raise RuntimeError("akapulu avatar worker lost before call_is_ready")
         for task in pending:
             task.cancel()
         if pending:
@@ -578,9 +583,9 @@ class AvatarSession(BaseAvatarSession):
                 raise RuntimeError(
                     "akapulu avatar video watch failed before call_is_ready"
                 ) from watch_exc
-            if not self._call_ready.is_set():
+            if not self._ready_emitted:
                 raise RuntimeError("akapulu avatar video watch ended without call_is_ready")
-        if not self._call_ready.is_set():
+        if not self._ready_emitted:
             raise TimeoutError(f"akapulu avatar call_is_ready was not set within {timeout}s")
 
     async def _publish_status(self, body: dict) -> None:
@@ -716,9 +721,18 @@ class AvatarSession(BaseAvatarSession):
                     if "video" in body:
                         raise RuntimeError("akapulu avatar session still has a video socket")
                     audio_url = body.get("audio")
-                    if not isinstance(audio_url, str) or not (
-                        audio_url.startswith("wss://") or audio_url.startswith("ws://")
-                    ):
+                    if not isinstance(audio_url, str):
+                        raise RuntimeError("akapulu avatar audio URL is missing")
+                    if audio_url.startswith("wss://"):
+                        pass
+                    elif audio_url.startswith("ws://"):
+                        # Local hermetic workers use ws:// for both sockets.
+                        # Reject plaintext speech when control itself is TLS.
+                        if worker_wss.startswith("wss://"):
+                            raise RuntimeError(
+                                "akapulu avatar audio URL must use wss:// when control is wss://"
+                            )
+                    else:
                         raise RuntimeError("akapulu avatar audio URL is missing")
                     break
                 raise RuntimeError(f"akapulu avatar session type is {kind!r}")
@@ -730,7 +744,8 @@ class AvatarSession(BaseAvatarSession):
                 assert self._audio_buffer is not None
                 await self._audio_ready.wait()
                 await self._call_ready.wait()
-                if self._closed:
+                # Loss / aclose wake _call_ready without a real video ready.
+                if self._closed or not self._ready_emitted:
                     return
                 async for audio_frame in self._audio_buffer:
                     if self._closed:

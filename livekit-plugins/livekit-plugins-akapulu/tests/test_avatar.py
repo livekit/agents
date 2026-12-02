@@ -120,14 +120,32 @@ def test_wait_until_call_ready_does_not_cancel_watch_on_ready() -> None:
         raise RuntimeError("wait_until_call_ready does not special-case the ready path")
     _before, rest = wait.split("if self._call_ready.is_set():", 1)
     ready_path, after_ready = rest.split("for task in pending:", 1)
-    if "return" not in ready_path:
+    if "if self._ready_emitted:" not in ready_path:
+        raise RuntimeError(
+            "wait_until_call_ready must require _ready_emitted for success "
+            "(worker loss also sets _call_ready)"
+        )
+    if "return" not in ready_path.split("if self._ready_emitted:", 1)[1]:
         raise RuntimeError("wait_until_call_ready ready path must return before cancelling pending")
+    if "worker lost before call_is_ready" not in ready_path:
+        raise RuntimeError("wait_until_call_ready must raise when woken without _ready_emitted")
     if "ready_wait.cancel()" not in ready_path:
         raise RuntimeError("wait_until_call_ready ready path should only cancel ready_wait")
     if "task.cancel()" in ready_path or "_video_watch_atask" in ready_path:
         raise RuntimeError("wait_until_call_ready ready path must not cancel the video watch")
     if "task.cancel()" not in after_ready:
         raise RuntimeError("wait_until_call_ready failure path must still cancel pending tasks")
+
+
+def test_audio_url_rejects_plaintext_when_control_is_tls() -> None:
+    main = _AVATAR.split("async def _main_task(", 1)[1].split("async def aclose(", 1)[0]
+    if 'worker_wss.startswith("wss://")' not in main:
+        raise RuntimeError("_main_task must reject ws:// audio when control is wss://")
+    if "audio URL must use wss://" not in main:
+        raise RuntimeError("_main_task missing plaintext audio rejection error")
+    forward = main.split("async def _forward_audio()", 1)[1].split("async def _recv_audio()", 1)[0]
+    if "not self._ready_emitted" not in forward:
+        raise RuntimeError("_forward_audio must exit when woken without _ready_emitted")
 
 
 def test_clear_buffer_finishes_pending_even_before_forward() -> None:
@@ -228,6 +246,7 @@ if __name__ == "__main__":
     test_avatar_uses_shared_call_helpers()
     test_avatar_tells_worker_call_ready()
     test_wait_until_call_ready_does_not_cancel_watch_on_ready()
+    test_audio_url_rejects_plaintext_when_control_is_tls()
     test_avatar_uses_session_id_not_landing_name()
     test_clear_buffer_finishes_pending_even_before_forward()
     test_worker_transport_close_interrupts_session_then_raises()
