@@ -315,6 +315,7 @@ class SpeechStream(stt.SpeechStream):
         self._pending_commits = 0  # commits the server has not answered yet
         self._committed_until = 0.0  # session audio clock at the end of the last commit
         self._audio_sent = 0.0  # seconds of audio sent on this session
+        self._expiring = False  # the server announced the end of this session
 
     def update_options(
         self,
@@ -455,6 +456,21 @@ class SpeechStream(stt.SpeechStream):
         self._pending_commits = 0
         self._committed_until = 0.0
         self._audio_sent = 0.0
+        self._expiring = False
+
+    def _reconnect_at_pause(self) -> None:
+        """Reconnect an expiring session once nothing heard is waiting for its final.
+
+        Reconnecting at a pause cuts no speech off. If the user is still speaking when the
+        session reaches its limit, the server closes it and the stream reconnects as after
+        any dropped connection.
+        """
+        speaking = bool(self._partial_text.strip() or self._pending_commits)
+        if self._opts.server_vad is not None:
+            speaking = speaking or self._speaking  # the server's VAD heard speech start
+        # once the input has ended, the session's last transcript is still to come
+        if self._expiring and not speaking and not self._input_ch.closed:
+            self._reconnect_event.set()
 
     async def _connect_ws(self) -> _WebSocket:
         params: dict[str, Any] = {
@@ -602,14 +618,18 @@ class SpeechStream(stt.SpeechStream):
                 self._emit_final(text, words, start, end)
             if not text or self._opts.server_vad is not None or event_type == "transcript.done":
                 self._end_speech()
+            self._reconnect_at_pause()
             return bool(event_type == "transcript.done")
         elif event_type == "input_audio_buffer.speech_started":
             self._start_speech()
         elif event_type == "session.expiring":
+            # reconnect before the session limit closes the connection
             logger.info(
-                "Chariot STT session ends in %s seconds and will reconnect",
+                "Chariot STT session ends in %s seconds, reconnecting at the next pause",
                 event.get("seconds_remaining"),
             )
+            self._expiring = True
+            self._reconnect_at_pause()
         elif event_type == "error":
             error = _utils.error_event(event)
             if "code" in event:
