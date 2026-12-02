@@ -474,6 +474,8 @@ class SpeechStream(stt.SpeechStream):
             attempt = self._start_recognition_attempt(
                 config, event_loop, start_time_offset=start_time_offset
             )
+            # a closed attempt's worker exits on its own; drop it with its replay buffer
+            attempts[:] = [previous for previous in attempts if not previous.input_closed]
             attempts.append(attempt)
             self._attempt = attempt
             return attempt
@@ -500,8 +502,10 @@ class SpeechStream(stt.SpeechStream):
                         attempt = start_attempt()
                     elif attempt.done_fut.done() and attempt.error is None:
                         # NVIDIA Speech ended the RPC cleanly after a final transcript.
-                        # Continue on a new RPC with the audio it has not transcribed.
+                        # Continue on a new RPC with the audio it has not transcribed, and
+                        # release the old request iterator, which still waits for audio.
                         chunks, offset, _ = attempt.replay_snapshot()
+                        _close_attempt_input(attempt)
                         attempt = start_replay(chunks, offset)
                     if attempt.start_time_offset is None:
                         attempt.start_time_offset = self.start_time_offset
@@ -586,14 +590,13 @@ class SpeechStream(stt.SpeechStream):
                     "NVIDIA Speech stream failed after a final transcript; not replaying audio"
                 )
                 break
-            # Once the input is drained, the stream retry has no audio to resend, so the
-            # last segment replays its untranscribed audio here.
-            if (
-                not (self._input_ch.closed and self._input_ch.empty())
-                or not replay_audio
-                or not error.retryable
-                or retry_count >= self._conn_options.max_retry
-            ):
+            # Retry the segment here, not through the stream retry: a new stream would join
+            # the replayed audio with the next segment and lose this flush boundary.
+            if not replay_audio or not error.retryable:
+                raise error
+            if retry_count >= self._conn_options.max_retry:
+                # the segment retries used the retry budget
+                error.retryable = False
                 raise error
             self._emit_error(error, recoverable=True)
             await asyncio.sleep(self._conn_options._interval_for_retry(retry_count))

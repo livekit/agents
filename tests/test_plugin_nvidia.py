@@ -282,12 +282,48 @@ async def test_stt_clean_end_after_final_continues_on_a_new_rpc(monkeypatch):
         assert await asyncio.to_thread(first_done.wait, 1)
         await asyncio.sleep(0.05)
         stream.push_frame(_audio_frame(2))
+        while len(calls) < 2:
+            await asyncio.sleep(0.01)
+        # the finished RPC's request iterator is released, not left waiting for audio
+        assert attempts[0].input_closed
+        assert attempts[0].audio_queue.queue[-1] is None
         stream.end_input()
         await asyncio.wait_for(stream._task, 2)
         texts = [e.alternatives[0].text async for e in stream if e.alternatives]
         assert texts == ["part 1", "part 2"]
         assert calls == [[_audio_frame(1).data.tobytes()], [_audio_frame(2).data.tobytes()]]
         assert attempts[1].start_time_offset == pytest.approx(attempts[0].start_time_offset + 0.01)
+    finally:
+        await stream.aclose()
+
+
+async def test_stt_retry_during_flush_keeps_the_segment_boundary(monkeypatch):
+    calls = []
+
+    def responses(audio, config):
+        calls.append(list(audio))
+        if len(calls) == 1:
+            raise APIConnectionError("dropped")
+        yield _response(text=f"part {len(calls)}")
+
+    stream = _mock_stt(monkeypatch, responses).stream(
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
+    )
+    try:
+        # the first flush fails while the input is still open
+        stream.push_frame(_audio_frame(1))
+        stream.flush()
+        stream.push_frame(_audio_frame(2))
+        stream.flush()
+        stream.end_input()
+        await asyncio.wait_for(stream._task, 2)
+        texts = [e.alternatives[0].text async for e in stream if e.alternatives]
+        assert calls == [
+            [_audio_frame(1).data.tobytes()],
+            [_audio_frame(1).data.tobytes()],
+            [_audio_frame(2).data.tobytes()],
+        ]
+        assert texts == ["part 2", "part 3"]
     finally:
         await stream.aclose()
 
