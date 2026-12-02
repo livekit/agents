@@ -53,6 +53,7 @@ def test_avatar_values(monkeypatch):
         "https://x.example/a b",
         "https://x.example/me.json?v=2",
         "https://x.example/me#top",
+        "https://[x.example/me",
     ]:
         with pytest.raises(stork.StorkException):
             stork.AvatarSession(avatar=bad)

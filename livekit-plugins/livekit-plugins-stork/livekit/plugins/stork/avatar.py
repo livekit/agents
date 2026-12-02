@@ -126,7 +126,10 @@ def _check_avatar(avatar: str) -> str:
     if _LIBRARY_NAME.match(avatar):
         return avatar
     if avatar.startswith("https://") and len(avatar) <= 500 and not re.search(r"\s", avatar):
-        url = urlsplit(avatar)
+        try:
+            url = urlsplit(avatar)
+        except ValueError as e:
+            raise StorkException(f"the avatar address is not a valid URL: {e}") from e
         if url.query or url.fragment or not url.netloc:
             # the browser adds ".json" and ".bin" to the end of the address, so nothing may follow the path
             raise StorkException(
