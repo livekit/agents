@@ -79,6 +79,9 @@ def _new_stream(
     stream._language = LanguageCode(language) if language else None
     stream._speaking = False
     stream._final_alternatives = []
+    stream._sent_duration = 0.0
+    stream._padding = []
+    stream._unanswered_commits = 0
     stream._vad = None
     stream._reconnect_event = asyncio.Event()
     stream._stt = elevenlabs_stt.STT(api_key="test-key", model="scribe_v2_realtime")
@@ -863,6 +866,7 @@ async def test_flush_pads_a_short_turn_with_silence() -> None:
         stream.flush()
         await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 1)
 
+        # the first commit is still unanswered, so this flush commits too, all silence
         stream.flush()
         await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 2)
 
@@ -872,6 +876,84 @@ async def test_flush_pads_a_short_turn_with_silence() -> None:
         assert audio == speech + bytes(16000 * 2 * silence_ms // 1000)
     finally:
         await stream.aclose()
+
+
+async def test_flush_without_new_audio_is_answered_without_a_commit() -> None:
+    # the silence a commit would need moves every later provider timestamp
+    ws = _FakeWS()
+    stream = _live_stream(ws)
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(_MIN_COMMIT_MS))
+        stream.flush()
+        await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 1)
+        ws.received.put_nowait(_committed_transcript("hello"))
+        ws.received.put_nowait(_committed_transcript("hello", with_timestamps=True))
+        await _wait_until(
+            lambda: any(e.type == stt.SpeechEventType.FINAL_TRANSCRIPT for e in events)
+        )
+
+        stream.flush()
+        await _wait_until(lambda: events[-1].type == stt.SpeechEventType.END_OF_SPEECH)
+
+        assert sum(msg["commit"] for msg in ws.sent) == 1
+        assert _audio_ms_before_each_commit(ws.sent) == [_MIN_COMMIT_MS]
+        assert [
+            (e.type, e.alternatives[0].text if e.alternatives else None)
+            for e in events
+            if e.type != stt.SpeechEventType.RECOGNITION_USAGE
+        ] == [
+            (stt.SpeechEventType.START_OF_SPEECH, None),
+            (stt.SpeechEventType.FINAL_TRANSCRIPT, "hello"),
+            (stt.SpeechEventType.FINAL_TRANSCRIPT, ""),
+            (stt.SpeechEventType.END_OF_SPEECH, "hello"),
+        ]
+    finally:
+        await stream.aclose()
+        await collector
+
+
+async def test_word_times_leave_out_the_silence_padding_a_short_commit() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(ws, include_timestamps=True)
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(100))
+        stream.flush()  # Scribe hears 100ms of input, then 200ms of padding
+        stream.push_frame(_frame(200))
+        stream.flush()
+        await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 2)
+        final = _committed_transcript("one two", with_timestamps=True)
+        final["words"] = [
+            {"text": "one", "start": 0.0, "end": 0.1},
+            {"text": "two", "start": 0.3, "end": 0.5},
+        ]
+        ws.received.put_nowait(final)
+        await _wait_until(
+            lambda: any(e.type == stt.SpeechEventType.FINAL_TRANSCRIPT for e in events)
+        )
+
+        final_event = next(e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT)
+        one, two = final_event.alternatives[0].words or []
+        # "two" is the input right after "one": 100ms to 300ms
+        assert two.start_time == pytest.approx(one.end_time, abs=1e-3)
+        assert two.end_time - one.start_time == pytest.approx(0.3, abs=1e-3)
+        assert final_event.alternatives[0].end_time == pytest.approx(two.end_time)
+    finally:
+        await stream.aclose()
+        await collector
 
 
 def test_trace_id_from_headers() -> None:
