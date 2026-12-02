@@ -1,0 +1,19 @@
+livekit-plugins/livekit-plugins-assemblyai/tests/stt_protocol.py
+  s_fbdba381566b8b::t_020e14c1f15df8 161-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "487e40097b588395c37ec896d159129642efc7f9",
+  "prompts": {},
+  "sessions": {
+    "s_fbdba381566b8b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8999e44b-0fac-4f4c-8dfa-2b525b2d002d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
