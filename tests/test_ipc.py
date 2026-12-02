@@ -249,6 +249,27 @@ async def _job_entrypoint_raises_after_shutdown(job_ctx: JobContext) -> None:
         trigger_task.cancel()
 
 
+async def _job_entrypoint_one_shutdown_callback_raises(job_ctx: JobContext) -> None:
+    """One shutdown callback raises while another is still working."""
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _failing_shutdown() -> None:
+        raise RuntimeError("shutdown callback failed")
+
+    async def _slow_shutdown() -> None:
+        await asyncio.sleep(1.0)
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_failing_shutdown)
+    job_ctx.add_shutdown_callback(_slow_shutdown)
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("one shutdown callback raises")
+
+
 async def _job_entrypoint_raises(job_ctx: JobContext) -> None:
     start_args: _StartArgs = job_ctx.proc.user_arguments
 
@@ -636,6 +657,36 @@ async def test_shutdown_callback_runs(
 
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert start_args.shutdown_counter.value == 1
+
+
+async def test_shutdown_callback_that_raises_does_not_stop_the_others():
+    """One shutdown callback raising is logged by name; the others still run to completion."""
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    agents_logger = logging.getLogger("livekit.agents")
+    handler = _Collect(level=logging.ERROR)
+    agents_logger.addHandler(handler)
+    proc, start_args = _create_thread_proc(
+        close_timeout=10.0, job_entrypoint_fnc=_job_entrypoint_one_shutdown_callback_raises
+    )
+    try:
+        await proc.start()
+        await proc.initialize()
+
+        await proc.launch_job(_generate_fake_job())
+        await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+        await asyncio.wait_for(proc.aclose(), timeout=30.0)
+    finally:
+        agents_logger.removeHandler(handler)
+
+    assert start_args.shutdown_counter.value == 1, "the slow callback was cut off"
+    failures = [r for r in records if r.getMessage() == "error in shutdown callback"]
+    assert len(failures) == 1
+    assert getattr(failures[0], "callback", "").endswith("_failing_shutdown")
 
 
 @pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
