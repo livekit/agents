@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-nabrah/livekit/plugins/nabrah/stt.py
+  s_2a0a0fffca860b::t_8268b5ebde3bb5 251,253-255,305,402,411,414
+tests/test_plugin_nabrah_stt.py
+  s_2a0a0fffca860b::t_27e1fd24147fd8 10,147-153,155-160,162-171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1119a7d18351f1eeb5d19eda273aa277cbd96265",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
