@@ -867,6 +867,57 @@ async def test_thread_job_shutdown_closes_session_as_job_shutdown():
     assert _close_reasons == [CloseReason.JOB_SHUTDOWN]
 
 
+async def _job_entrypoint_with_failing_shutdown_callback(job_ctx: JobContext) -> None:
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _failing_shutdown_cb() -> None:
+        raise RuntimeError("callback A failed")
+
+    async def _completing_shutdown_cb() -> None:
+        await asyncio.sleep(0.3)
+        assert job.get_job_context() is job_ctx
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_failing_shutdown_cb)
+    job_ctx.add_shutdown_callback(_completing_shutdown_cb)
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("failing callback isolation test")
+
+
+async def test_thread_job_shutdown_isolates_failing_callback() -> None:
+    """An exception in one shutdown callback is logged with its name and does not cut off others."""
+    records: list[logging.LogRecord] = []
+
+    class _CapturingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    agents_logger = logging.getLogger("livekit.agents")
+    handler = _CapturingHandler(level=logging.ERROR)
+    agents_logger.addHandler(handler)
+    try:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_with_failing_shutdown_callback,
+        )
+        await proc.start()
+        await proc.initialize()
+
+        await proc.launch_job(_generate_fake_job())
+        await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+        await asyncio.wait_for(proc.aclose(), timeout=30.0)
+    finally:
+        agents_logger.removeHandler(handler)
+
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert start_args.shutdown_counter.value == 1
+    assert any("_failing_shutdown_cb" in record.getMessage() for record in records)
+
+
 async def test_thread_job_loop_is_closed_after_the_runner_exits():
     """The thread runner owns its job loop, so it must close it the way asyncio.run() does.
     An unclosed loop keeps its selector, self-pipe sockets and scheduled handles until the

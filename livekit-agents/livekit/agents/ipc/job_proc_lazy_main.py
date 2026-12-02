@@ -696,27 +696,34 @@ class _JobProc:
         async def _traced_shutdown_callback(
             callback: Callable[[str], Awaitable[None]],
         ) -> None:
+            name = _callback_name(callback)
             if _is_framework_callback(callback):
                 # framework callbacks (the session's own close) get no span of their own
-                await callback(shutdown_info.reason)
+                try:
+                    await callback(shutdown_info.reason)
+                except Exception:
+                    logger.exception("error while executing shutdown callback %s", name)
                 return
             # a hung callback here is why jobs hit the supervisor's shutdown deadline
             with tracer.start_as_current_span(
                 "shutdown_callback",
-                attributes={trace_types.ATTR_CALLBACK_NAME: _callback_name(callback)},
-            ):
-                await callback(shutdown_info.reason)
+                attributes={trace_types.ATTR_CALLBACK_NAME: name},
+            ) as span:
+                try:
+                    await callback(shutdown_info.reason)
+                except Exception as e:
+                    trace_utils.record_exception(span, e)
+                    logger.exception("error while executing shutdown callback %s", name)
 
         try:
-            shutdown_tasks = []
-            for callback in self._job_ctx._shutdown_callbacks:
-                shutdown_tasks.append(
-                    asyncio.create_task(
-                        _traced_shutdown_callback(callback), name="job_shutdown_callback"
-                    )
+            shutdown_tasks = [
+                asyncio.create_task(
+                    _traced_shutdown_callback(callback), name="job_shutdown_callback"
                 )
+                for callback in list(self._job_ctx._shutdown_callbacks)
+            ]
 
-            await asyncio.gather(*shutdown_tasks)
+            await asyncio.gather(*shutdown_tasks, return_exceptions=True)
         except Exception:
             logger.exception("error while shutting down the job")
 
