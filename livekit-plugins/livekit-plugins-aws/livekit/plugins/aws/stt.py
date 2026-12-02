@@ -47,7 +47,10 @@ try:
         AudioStream,
         AudioStreamAudioEvent,
         BadRequestException,
+        LimitExceededException,
         Result,
+        ServiceError,
+        ServiceUnavailableException,
         StartStreamTranscriptionInput,
         TranscriptEvent,
         TranscriptResultStream,
@@ -393,6 +396,22 @@ class SpeechStream(stt.SpeechStream):
                 raise APIConnectionError("AWS Transcribe stream timed out") from e
             raise APIStatusError(
                 "AWS Transcribe rejected the stream", status_code=400, body=e.message
+            ) from None
+        except ServiceError as e:
+            # The event stream raises these at connect time and mid-stream. The stream quota
+            # and server faults are transient, so they are retryable as 429 and 5xx.
+            if isinstance(e, LimitExceededException):
+                status_code = 429
+            elif isinstance(e, ServiceUnavailableException):
+                status_code = 503
+            elif e.fault == "server":
+                status_code = 500
+            else:
+                status_code = 400
+            raise APIStatusError(
+                f"AWS Transcribe failed ({type(e).__name__})",
+                status_code=status_code,
+                body=e.message,
             ) from None
         finally:
             # Close the input stream even if await_output() failed before the tasks started.

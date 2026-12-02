@@ -369,6 +369,42 @@ async def test_bad_request_preserves_details_without_retrying(monkeypatch):
         await provider.aclose()
 
 
+@pytest.mark.parametrize(
+    ("error", "status_code", "retryable"),
+    [
+        ("InternalFailureException", 500, True),
+        ("ServiceUnavailableException", 503, True),
+        ("LimitExceededException", 429, True),
+        ("ConflictException", 400, False),
+    ],
+)
+async def test_service_error_obeys_retry_policy(monkeypatch, error, status_code, retryable):
+    from aws_sdk_transcribe_streaming import models
+
+    provider, stream, transport = _make_stream(
+        monkeypatch, output_error=getattr(models, error)("detail"), max_retry=2
+    )
+    errors = []
+    provider.on("error", errors.append)
+    try:
+        if retryable:
+            # the fake error is one-shot, so the retry recovers
+            await asyncio.wait_for(transport.restarted.wait(), 1)
+            assert errors[0].recoverable
+        else:
+            with pytest.raises(APIStatusError):
+                async for _ in stream:
+                    pass
+            assert len(transport.configs) == 1
+            assert not errors[0].recoverable
+        assert errors[0].error.status_code == status_code
+        assert errors[0].error.body == "detail"
+        assert errors[0].error.retryable is retryable
+    finally:
+        await stream.aclose()
+        await provider.aclose()
+
+
 async def test_input_stream_closed_when_await_output_fails(monkeypatch):
     provider, stream, transport = _make_stream(monkeypatch, max_retry=0)
 
