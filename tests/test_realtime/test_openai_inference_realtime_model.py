@@ -474,6 +474,41 @@ def test_xai_explicit_turn_detection_is_preserved() -> None:
     assert model.capabilities.can_disable_turn_detection is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [None, "es"])
+async def test_translation_target_survives_reconnect(
+    paused_realtime_main: None, initial: str | None
+) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        target_language=initial,
+    )
+    session = model.session()
+    try:
+        output = session._msg_ch.recv_nowait()["session"]["audio"]["output"]
+        if initial is None:
+            assert "language" not in output
+        else:
+            assert output["language"] == initial
+        session.update_target_language("ja")
+        update = session._msg_ch.recv_nowait()
+        assert update["session"]["audio"] == {"output": {"language": "ja"}}
+        assert (
+            session._create_session_update_event()["session"]["audio"]["output"]["language"] == "ja"
+        )
+    finally:
+        await session.aclose()
+
+
+def test_translation_target_requires_a_translation_model() -> None:
+    with pytest.raises(ValueError, match="target_language requires"):
+        RealtimeModel(
+            "openai/gpt-realtime", api_key="key", api_secret="secret", target_language="es"
+        )
+
+
 def test_google_models_keep_server_turn_detection() -> None:
     model = RealtimeModel("google/gemini-3.8-live", api_key="key", api_secret="secret")
 

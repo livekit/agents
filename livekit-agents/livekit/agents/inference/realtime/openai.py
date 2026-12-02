@@ -77,6 +77,7 @@ class _InferenceOptions:
     provider: str | None
     api_key: str
     api_secret: str
+    target_language: str | None = None
     is_xai: bool = False
 
 
@@ -93,6 +94,7 @@ class RealtimeModel(_RealtimeModel):
         api_secret: str | None = None,
         inference_class: NotGivenOr[InferenceClass | None] = NOT_GIVEN,
         voice: NotGivenOr[str] = NOT_GIVEN,
+        target_language: str | None = None,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         input_audio_transcription: NotGivenOr[AudioTranscription | None] = NOT_GIVEN,
         input_audio_noise_reduction: NotGivenOr[
@@ -110,12 +112,16 @@ class RealtimeModel(_RealtimeModel):
     ) -> None:
         """
         Args:
+            target_language: BCP-47 output language for Gemini Live Translate, such as
+                ``"es"``. When omitted, the gateway defaults to English.
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
         """
         if "/" not in model:
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-realtime'")
+        if target_language is not None and model != "google/gemini-4-live-translate":
+            raise ValueError("target_language requires google/gemini-4-live-translate")
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
@@ -174,6 +180,7 @@ class RealtimeModel(_RealtimeModel):
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
             is_xai=is_xai,
+            target_language=target_language,
         )
         self._provider_label = "LiveKit Inference Realtime"
 
@@ -207,6 +214,7 @@ class RealtimeSession(_RealtimeSession):
         turn_detection_disabled: bool = False,
     ) -> None:
         self._inference_model = realtime_model
+        self._target_language = realtime_model._inference_opts.target_language
         self._is_xai = realtime_model._inference_opts.is_xai
         self._handoff_id: str | None = None
         self._handoff_task: asyncio.Task[None] | None = None
@@ -324,8 +332,25 @@ class RealtimeSession(_RealtimeSession):
 
         session_payload = event.get("session")
         if isinstance(session_payload, dict):
-            session_payload.pop("model", None)
+            if session_payload.pop("model", None) is not None and self._target_language is not None:
+                session_payload["audio"]["output"]["language"] = self._target_language
         return event
+
+    def update_target_language(self, target_language: str) -> None:
+        """Change the output language for this Gemini Live Translate session."""
+        if self._opts.model != "google/gemini-4-live-translate":
+            raise ValueError("target_language requires google/gemini-4-live-translate")
+        if self._target_language != target_language:
+            self._target_language = target_language
+            self.send_event(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "audio": {"output": {"language": target_language}},
+                    },
+                }
+            )
 
     def _create_update_chat_ctx_events(
         self, chat_ctx: llm.ChatContext
