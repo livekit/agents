@@ -15,7 +15,7 @@ import pytest
 from aiohttp import web
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIStatusError, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, stt
 from livekit.agents.stt import SpeechEventType
 from livekit.plugins import chariot
 
@@ -42,7 +42,10 @@ class FakeChariot:
     start_delay: float = 0.0  # delay before the first ASR session starts
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
     expiring_after: str | None = None  # announce the session's end once, after this event
-    expiring_seconds: int = 60  # the time left that the announcement gives
+    vad_commit_bytes: int = 0  # with commit_strategy=vad, commit after this much audio
+    vad_overlap_once: bool = False  # report the next utterance starting before a commit
+    # (connection, announced): that connection reaches its time limit once it starts
+    limit_connection: tuple[int, bool] | None = None
     connections: int = 0
     queries: list[dict[str, str]] = field(default_factory=list)
     received: list[Any] = field(default_factory=list)
@@ -144,9 +147,7 @@ class FakeChariot:
     async def _announce_expiry(self, ws: web.WebSocketResponse, after: str) -> None:
         if self.expiring_after == after:
             self.expiring_after = None
-            await ws.send_json(
-                {"type": "session.expiring", "seconds_remaining": self.expiring_seconds}
-            )
+            await ws.send_json({"type": "session.expiring", "seconds_remaining": 60})
 
     async def asr_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = await self._accept(request)
@@ -156,6 +157,13 @@ class FakeChariot:
             delay, self.start_delay = self.start_delay, 0.0
             await asyncio.sleep(delay)
         await ws.send_json({"type": "session.started", "session_id": "s"})
+        if self.limit_connection and self.connections == self.limit_connection[0]:
+            if self.limit_connection[1]:
+                await ws.send_json({"type": "session.expiring", "seconds_remaining": 0})
+            message = "Maximum session duration reached. Open a new session to continue."
+            await ws.send_json({"type": "error", "code": 4413, "message": message})
+            await ws.close(code=4413, message=b"max session duration reached")
+            return ws
         bytes_per_second = int(request.query["audio_format"].removeprefix("pcm_")) * 2
         heard = 0  # audio bytes since the last commit
         committed = 0.0  # session audio clock at the last commit
@@ -164,9 +172,11 @@ class FakeChariot:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     self.received.append(len(msg.data))
                     if heard == 0:
-                        await self._announce_expiry(ws, "audio")
                         if request.query.get("commit_strategy") == "vad":
-                            await ws.send_json({"type": "input_audio_buffer.speech_started"})
+                            await ws.send_json(
+                                {"type": "input_audio_buffer.speech_started"}
+                                | {"audio_start_ms": int(committed * 1000)}
+                            )
                         await ws.send_json({"type": "transcript.delta", "text": "namaste"})
                         await self._announce_expiry(ws, "transcript.delta")
                         if self.asr_drop:
@@ -174,6 +184,23 @@ class FakeChariot:
                             await ws.close(code=1011, message=b"upstream lost")
                             break
                     heard += len(msg.data)
+                    if self.vad_commit_bytes and heard >= self.vad_commit_bytes:
+                        # the server's VAD ends the utterance
+                        self.commits += 1
+                        end = committed + heard / bytes_per_second
+                        if self.vad_overlap_once:
+                            # the next utterance began during the silence before this commit
+                            self.vad_overlap_once = False
+                            await ws.send_json(
+                                {"type": "input_audio_buffer.speech_started"}
+                                | {"audio_start_ms": int(end * 1000) + 100}
+                            )
+                        await ws.send_json(
+                            {"type": "transcript.committed", "text": f"segment {self.commits}"}
+                            | {"start": committed, "end": end}
+                        )
+                        await self._announce_expiry(ws, "transcript.committed")
+                        committed, heard = end, 0
                     continue
                 event = json.loads(msg.data)
                 self.received.append(event)
@@ -541,17 +568,97 @@ async def test_stt_dropped_connection_ends_the_utterance_and_keeps_its_words() -
     assert finals == ["namaste", "the tail"]
 
 
-async def test_stt_expiring_session_reconnects_at_the_next_pause() -> None:
-    # announced between utterances: the stream moves to a new session at once, without
-    # the error a server close at the session limit would report
-    fake = FakeChariot(expiring_after="transcript.committed")
+async def test_stt_expiring_session_is_renewed_at_the_turns_flush() -> None:
+    # the turn's flush ends the expiring session with input.done: its closing transcript
+    # answers the flush with the whole turn, and the next session takes the audio after it
+    fake = FakeChariot(expiring_after="transcript.delta")
     async with stt_server(fake) as stt:
         errors: list[Any] = []
         stt.on("error", errors.append)
         stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        for frame in _frames(140):  # one 100 ms chunk goes out, 40 ms stays buffered
+            stream.push_frame(frame)
+        await wait_until(lambda: stream._expiring)
+        for frame in _frames(100):  # the turn goes on in the same session
+            stream.push_frame(frame)
+        stream.flush()  # the turn ends
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        await reader
+    alts = [ev.alternatives[0] for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert [alt.text for alt in alts] == ["the tail", "the tail"]
+    # the flush's final covers the whole turn: 240 ms, the buffered 40 ms included
+    assert alts[0].end_time - alts[0].start_time == pytest.approx(0.24, abs=1e-3)
+    assert not any(m == {"type": "input.commit"} for m in fake.received)
+    assert sum(m for m in fake.received if isinstance(m, int)) == 340 * 32
+    assert errors == []
+
+
+async def test_stt_expiring_flush_with_nothing_new_is_answered() -> None:
+    # a flush with no audio since the last commit still ends the expiring session, and its
+    # empty closing transcript answers the flush
+    fake = FakeChariot(expiring_after="transcript.committed")
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
         for frame in _frames(100):
             stream.push_frame(frame)
         stream.flush()
+        await wait_until(lambda: stream._expiring)
+        stream.flush()  # nothing new: answered by the session's closing transcript
+        await wait_until(lambda: fake.connections == 2)
+        stream.end_input()
+        await reader
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["segment 1", ""]
+
+
+async def test_stt_expiring_session_ends_normally_at_end_of_input() -> None:
+    # the flush end_input() sends is no turn boundary to renew at: the stream just ends
+    fake = FakeChariot(expiring_after="transcript.delta")
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: stream._expiring)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail"]
+    assert fake.connections == 1
+
+
+async def test_stt_expiring_session_with_server_vad_is_renewed_after_an_utterance() -> None:
+    # with server VAD, the expiring session ends when the server ends the next utterance
+    fake = FakeChariot(expiring_after="transcript.committed", vad_commit_bytes=100 * 32)
+    async with stt_server(fake, server_vad={}) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):  # an utterance, then the announcement
+            stream.push_frame(frame)
+        await wait_until(lambda: stream._expiring)
+        for frame in _frames(100):  # the next utterance ends the session
+            stream.push_frame(frame)
         await wait_until(lambda: fake.connections == 2)
         for frame in _frames(100):
             stream.push_frame(frame)
@@ -560,22 +667,20 @@ async def test_stt_expiring_session_reconnects_at_the_next_pause() -> None:
     finals = [
         ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
     ]
-    assert finals == ["segment 1", "the tail"]
+    assert finals == ["segment 1", "segment 2", "segment 3"]
+    assert sum(m for m in fake.received if isinstance(m, int)) == 300 * 32
     assert errors == []
 
 
-async def test_stt_expiring_session_keeps_the_audio_it_was_sent() -> None:
-    # announced after the server got audio but before any transcript: the old session is
-    # sent the audio still buffered and transcribes it before it ends, and the new session
-    # gets the audio after it
-    fake = FakeChariot(expiring_after="audio")
+async def test_stt_session_limit_reconnects_without_an_error() -> None:
+    # no turn boundary came before the announced limit: the session's 4413 error and close
+    # are a reconnect, not a failure
+    fake = FakeChariot(limit_connection=(1, True))
     async with stt_server(fake) as stt:
         errors: list[Any] = []
         stt.on("error", errors.append)
         stream = stt.stream(conn_options=NO_RETRY)
-        for frame in _frames(140):  # one 100 ms chunk goes out, 40 ms stays buffered
-            stream.push_frame(frame)
-        await wait_until(lambda: fake.connections == 2)
+        await wait_until(lambda: fake.connections == 2)  # with no retries allowed
         for frame in _frames(100):
             stream.push_frame(frame)
         stream.end_input()
@@ -583,42 +688,56 @@ async def test_stt_expiring_session_keeps_the_audio_it_was_sent() -> None:
     finals = [
         ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
     ]
-    assert finals == ["the tail", "the tail"]
-    # every pushed frame reached a session: 240 ms of 16 kHz 16-bit audio
-    assert sum(m for m in fake.received if isinstance(m, int)) == 240 * 32
+    assert finals == ["the tail"]
     assert errors == []
 
 
-async def test_stt_session_is_renewed_before_the_limit_without_a_pause() -> None:
-    # still speaking as the session nears its limit: it is renewed just before the limit
-    # anyway, with no audio lost and no speech event for the switch
-    fake = FakeChariot(expiring_after="transcript.delta", expiring_seconds=5)
+async def test_stt_unannounced_session_limit_is_an_error() -> None:
+    # a 4413 the server did not announce is not a renewal: reconnecting on it could loop
+    fake = FakeChariot(limit_connection=(1, False))
     async with stt_server(fake) as stt:
-        errors: list[Any] = []
-        stt.on("error", errors.append)
         stream = stt.stream(conn_options=NO_RETRY)
+        stream.end_input()
+        with pytest.raises(APIConnectionError):
+            async for _ in stream:
+                pass
+    assert fake.connections == 1
+
+
+async def test_stt_server_vad_renewal_waits_out_an_utterance_that_already_began() -> None:
+    # the server heard the next utterance start before the commit arrived: renewing there
+    # would cut it in two, so the session ends at the commit after it instead
+    fake = FakeChariot(
+        expiring_after="transcript.delta", vad_commit_bytes=100 * 32, vad_overlap_once=True
+    )
+    async with stt_server(fake, server_vad={}) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        finals = lambda: [  # noqa: E731
+            ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: finals() == ["segment 1"])
         for frame in _frames(100):
             stream.push_frame(frame)
         await wait_until(lambda: fake.connections == 2)
-        for frame in _frames(100):
-            stream.push_frame(frame)
         stream.end_input()
-        events = _without_usage([ev async for ev in stream])
-    types = [ev.type for ev in events]
-    assert types.count(SpeechEventType.START_OF_SPEECH) == 1
-    assert types.count(SpeechEventType.END_OF_SPEECH) == 1
-    assert types[-1] == SpeechEventType.END_OF_SPEECH
-    finals = [
-        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
-    ]
-    assert finals == ["the tail", "the tail"]
-    assert sum(m for m in fake.received if isinstance(m, int)) == 200 * 32
-    assert errors == []
+        await reader
+    assert finals() == ["segment 1", "segment 2"]
+    # the second utterance went to the old session in full, which then ended
+    assert fake.received[:3] == [3200, 3200, {"type": "input.done"}]
 
 
 async def test_stt_session_end_marker_from_another_connection_is_skipped() -> None:
     # a connection that fails before its send loop reaches its session-end marker leaves it
-    # queued; the next connection skips it instead of ending the stream
+    # queued; the next connection skips it instead of ending its session on it
     fake = FakeChariot()
     async with stt_server(fake) as stt:
         stream = stt.stream(conn_options=NO_RETRY)
@@ -632,55 +751,7 @@ async def test_stt_session_end_marker_from_another_connection_is_skipped() -> No
     ]
     assert finals == ["the tail"]
     assert sum(m for m in fake.received if isinstance(m, int)) == 100 * 32
-
-
-async def test_stt_renewal_mid_utterance_does_not_end_the_speech() -> None:
-    # with server VAD, the end can be announced as speech begins, before the server reports
-    # it: the session is renewed mid-utterance, and its end must not read as the end of speech
-    fake = FakeChariot(expiring_after="audio")
-    async with stt_server(fake, server_vad={}) as stt:
-        stream = stt.stream(conn_options=NO_RETRY)
-        for frame in _frames(100):
-            stream.push_frame(frame)
-        await wait_until(lambda: fake.connections == 2)
-        for frame in _frames(100):
-            stream.push_frame(frame)
-        stream.end_input()
-        events = _without_usage([ev async for ev in stream])
-    types = [ev.type for ev in events]
-    assert types.count(SpeechEventType.START_OF_SPEECH) == 1
-    assert types.count(SpeechEventType.END_OF_SPEECH) == 1
-    assert types[-1] == SpeechEventType.END_OF_SPEECH
-    finals = [
-        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
-    ]
-    assert finals == ["the tail", "the tail"]
-
-
-async def test_stt_expiring_session_waits_for_the_utterance_to_end() -> None:
-    # announced mid-utterance: the stream reconnects after that utterance's final, so
-    # none of it is cut off
-    fake = FakeChariot(expiring_after="transcript.delta")
-    async with stt_server(fake) as stt:
-        stream = stt.stream(conn_options=NO_RETRY)
-        events: list[stt.SpeechEvent] = []
-
-        async def read() -> None:
-            async for ev in stream:
-                events.append(ev)
-
-        reader = asyncio.create_task(read())
-        for frame in _frames(100):
-            stream.push_frame(frame)
-        await wait_until(lambda: stream._expiring)
-        stream.flush()
-        await wait_until(lambda: fake.connections == 2)
-        stream.end_input()
-        await reader
-    finals = [
-        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
-    ]
-    assert finals == ["segment 1"]
+    assert fake.connections == 1
 
 
 @pytest.mark.virtual_time
