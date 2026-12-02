@@ -598,6 +598,7 @@ class RealtimeSession(llm.RealtimeSession):
         # and Vertex is unverified
         self._replay_tool_history = not self._opts.vertexai and "2.5" not in self._opts.model
 
+        self._session_id: str | None = None
         self._session_resumption_handle: str | None = (
             self._opts.session_resumption.handle
             if is_given(self._opts.session_resumption)
@@ -893,6 +894,10 @@ class RealtimeSession(llm.RealtimeSession):
         return False
 
     @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
     def session_resumption_handle(self) -> str | None:
         return self._session_resumption_handle
 
@@ -1084,9 +1089,10 @@ class RealtimeSession(llm.RealtimeSession):
                     model=self._opts.model, config=config
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
+                    self._session_id = session.session_id
                     logger.info(
                         "connected to Gemini Realtime API",
-                        extra={"gemini_session_id": session.session_id},
+                        extra={"session_id": self._session_id},
                     )
                     async with self._session_lock:
                         self._active_session = session
