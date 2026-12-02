@@ -1,0 +1,19 @@
+livekit-plugins/livekit-plugins-rime/README.md
+  s_58abec3b054e33::t_c3a7ddae78f996 75,103-105
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "be4914e2a36f14a712f78a8f8f7c41d41c41ef86",
+  "prompts": {},
+  "sessions": {
+    "s_58abec3b054e33": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_58abec3b054e33",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
