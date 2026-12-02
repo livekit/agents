@@ -234,9 +234,12 @@ class AvatarSession(BaseAvatarSession):
         generation only truncates chat history when the speech handle itself is
         interrupted. Interrupt the session first so unheard suffix is not saved
         as a full reply.
+
+        Do not set ``_idle_event`` here. That would wake the audio forwarder into
+        its successful ``interrupted=False`` path while the room is still up.
+        Caller must cancel sibling worker tasks first; interrupted playout is
+        reported only from this path.
         """
-        if self._idle_event is not None and not self._idle_event.is_set():
-            self._idle_event.set()
         session = self._agent_session
         if session is not None:
             try:
@@ -745,9 +748,19 @@ class AvatarSession(BaseAvatarSession):
                 ),
             ]
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-            await utils.aio.cancel_and_wait(*pending)
+            # Cancel siblings before transport-loss handling, including when a
+            # done task raises. Otherwise waking idle (or racing completion)
+            # can report interrupted=False for unheard speech.
+            first_error: BaseException | None = None
+            try:
+                for task in done:
+                    task.result()
+            except BaseException as exc:
+                first_error = exc
+            if pending:
+                await utils.aio.cancel_and_wait(*pending)
+            if first_error is not None:
+                raise first_error
             if not self._closed:
                 # Worker sockets ended while the room/agent are still up.
                 await self._on_worker_transport_lost()

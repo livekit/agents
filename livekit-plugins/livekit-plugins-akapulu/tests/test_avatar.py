@@ -159,12 +159,26 @@ def test_worker_transport_close_interrupts_session_then_raises() -> None:
     if "await session.interrupt(force=True)" not in lost:
         raise RuntimeError("worker transport loss must interrupt the AgentSession speech handle")
     if "_finish_pending_playback(interrupted=True)" not in lost:
-        raise RuntimeError("worker transport loss must finish pending playout after interrupt")
+        raise RuntimeError(
+            "worker transport loss must still finish pending playout if interrupt fails"
+        )
+    if "_idle_event.set()" in lost:
+        raise RuntimeError("worker transport loss must not wake the forwarder idle path")
     main = _AVATAR.split("async def _main_task(", 1)[1].split("async def aclose(", 1)[0]
     if "await self._on_worker_transport_lost()" not in main:
         raise RuntimeError("_main_task does not call _on_worker_transport_lost")
     if "_WorkerTransportClosed" not in main:
         raise RuntimeError("_main_task does not raise _WorkerTransportClosed")
+    wait_block = main.split("return_when=asyncio.FIRST_COMPLETED)", 1)[1]
+    cancel_at = wait_block.find("await utils.aio.cancel_and_wait(*pending)")
+    lost_at = wait_block.find("await self._on_worker_transport_lost()")
+    error_at = wait_block.find("if first_error is not None:")
+    if cancel_at < 0 or lost_at < 0 or error_at < 0:
+        raise RuntimeError("_main_task must cancel pending, re-raise first_error, then handle loss")
+    if not (cancel_at < error_at < lost_at):
+        raise RuntimeError(
+            "cancel siblings before re-raising task errors / transport-loss handling"
+        )
     aclose = _AVATAR.split("async def aclose(", 1)[1]
     if "_finish_pending_playback(interrupted=True)" not in aclose:
         raise RuntimeError("aclose does not finish pending playback")
