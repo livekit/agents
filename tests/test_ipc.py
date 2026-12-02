@@ -638,6 +638,52 @@ async def test_shutdown_callback_runs(
     assert start_args.shutdown_counter.value == 1
 
 
+@pytest.mark.virtual_time
+async def test_shutdown_waits_for_other_callbacks_when_one_fails(caplog: pytest.LogCaptureFixture):
+    from livekit.agents.ipc import job_proc_lazy_main
+
+    runner = job_proc_lazy_main._JobProc(
+        _initialize_proc,
+        _job_entrypoint,
+        None,
+        session_end_timeout=10.0,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    room = MagicMock(disconnect=AsyncMock())
+    ctx = JobContext(
+        proc=MagicMock(),
+        info=_generate_fake_job(),
+        room=room,
+        on_connect=lambda: None,
+        on_shutdown=lambda reason: None,
+        inference_executor=MagicMock(),
+    )
+    runner._job_ctx = ctx
+    runner._room = room
+    runner._client = MagicMock(send=AsyncMock())
+    finished: list[str] = []
+
+    async def broken_callback() -> None:
+        raise RuntimeError("callback cleanup failed")
+
+    async def flush_results(reason: str) -> None:
+        await asyncio.sleep(1)
+        finished.append(reason)
+
+    ctx.add_shutdown_callback(broken_callback)
+    ctx.add_shutdown_callback(flush_results)
+    entrypoint = asyncio.create_task(asyncio.sleep(0))
+    await entrypoint
+
+    await runner._shutdown_job(
+        entrypoint, job_proc_lazy_main._ShutdownInfo(user_initiated=True, reason="test complete")
+    )
+
+    assert finished == ["test complete"]
+    assert "callback cleanup failed" in caplog.text
+    assert "broken_callback" in caplog.text
+
+
 @pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
 async def test_entrypoint_error_reports_failure(executor_type: job.JobExecutorType):
     if executor_type == job.JobExecutorType.PROCESS:

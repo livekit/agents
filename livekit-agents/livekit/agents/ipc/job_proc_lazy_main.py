@@ -696,29 +696,27 @@ class _JobProc:
         async def _traced_shutdown_callback(
             callback: Callable[[str], Awaitable[None]],
         ) -> None:
-            if _is_framework_callback(callback):
-                # framework callbacks (the session's own close) get no span of their own
-                await callback(shutdown_info.reason)
-                return
-            # a hung callback here is why jobs hit the supervisor's shutdown deadline
-            with tracer.start_as_current_span(
-                "shutdown_callback",
-                attributes={trace_types.ATTR_CALLBACK_NAME: _callback_name(callback)},
-            ):
-                await callback(shutdown_info.reason)
-
-        try:
-            shutdown_tasks = []
-            for callback in self._job_ctx._shutdown_callbacks:
-                shutdown_tasks.append(
-                    asyncio.create_task(
-                        _traced_shutdown_callback(callback), name="job_shutdown_callback"
-                    )
+            try:
+                if _is_framework_callback(callback):
+                    # framework callbacks (the session's own close) get no span of their own
+                    await callback(shutdown_info.reason)
+                    return
+                # a hung callback here is why jobs hit the supervisor's shutdown deadline
+                with tracer.start_as_current_span(
+                    "shutdown_callback",
+                    attributes={trace_types.ATTR_CALLBACK_NAME: _callback_name(callback)},
+                ):
+                    await callback(shutdown_info.reason)
+            except Exception:
+                logger.exception(
+                    "error while executing shutdown callback %s", _callback_name(callback)
                 )
 
-            await asyncio.gather(*shutdown_tasks)
-        except Exception:
-            logger.exception("error while shutting down the job")
+        shutdown_tasks = [
+            asyncio.create_task(_traced_shutdown_callback(callback), name="job_shutdown_callback")
+            for callback in self._job_ctx._shutdown_callbacks
+        ]
+        await asyncio.gather(*shutdown_tasks)
 
     async def _wait_for_simulation_finalize(self, session_host: SessionHost) -> None:
         # the simulator asks for the on_simulation_end verdict only once it has judged
