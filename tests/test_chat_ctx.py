@@ -30,6 +30,28 @@ _IMAGE_BYTES = b"fake image bytes"
 
 
 @pytest.mark.parametrize(
+    ("trailing_text", "inject_dummy", "expected_roles", "expected_text"),
+    [
+        ("", True, ["user", "model", "user"], "."),
+        ("", False, ["user", "model"], "What name should I use?"),
+        ("Avery", True, ["user", "model", "user"], "Avery"),
+    ],
+)
+def test_google_trailing_user_turn(
+    trailing_text: str, inject_dummy: bool, expected_roles: list[str], expected_text: str
+) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["I need a taxi."])
+    chat_ctx.add_message(role="assistant", content=["What name should I use?"])
+    chat_ctx.add_message(role="user", content=[trailing_text])
+
+    turns, _ = chat_ctx.to_provider_format(format="google", inject_dummy_user_message=inject_dummy)
+
+    assert [turn["role"] for turn in turns] == expected_roles
+    assert turns[-1]["parts"] == [{"text": expected_text}]
+
+
+@pytest.mark.parametrize(
     ("mime_type", "expected_format"),
     [
         ("image/jpeg", "jpeg"),

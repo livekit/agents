@@ -21,7 +21,7 @@ class LLM(OpenAILLM):
     def __init__(
         self,
         *,
-        model: str | LLMModels = "llama-3.3-70b-versatile",
+        model: str | LLMModels = "openai/gpt-oss-120b",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         user: NotGivenOr[str] = NOT_GIVEN,
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
@@ -41,6 +41,8 @@ class LLM(OpenAILLM):
     ):
         """
         Create a new instance of Groq LLM.
+
+        The default model is ``openai/gpt-oss-120b``.
 
         ``api_key`` must be set to your Groq API key, either using the argument or by setting
         the ``GROQ_API_KEY`` environmental variable.

@@ -316,7 +316,7 @@ class SpeechStream(stt.RecognizeStream):
             )
             self._speaking = False
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
-        else:
+        elif self._stt._opts.interim_results:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
