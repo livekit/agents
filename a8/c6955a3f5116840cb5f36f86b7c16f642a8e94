@@ -1,0 +1,29 @@
+tests/test_plugin_google_gemini_stt.py
+  s_99238e8d87e6aa::t_3892f6f73fb23d 49-83
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/beta/gemini_stt.py
+  s_99238e8d87e6aa::t_de2238128285aa 316-318
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/stt.py
+  s_99238e8d87e6aa::t_031ad8c7300fb5 45,1084-1085
+livekit-plugins/livekit-plugins-meta/livekit/plugins/meta/stt.py
+  s_99238e8d87e6aa::t_7ff30a047d2720 435-437
+tests/stt_harness/test_contract.py
+  s_99238e8d87e6aa::t_4b331acfb402f8 12,391
+tests/test_stt_sdk_contract.py
+  s_99238e8d87e6aa::t_93bf524fe90e79 9,89,91-92
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a8c6955a3f5116840cb5f36f86b7c16f642a8e94",
+  "prompts": {},
+  "sessions": {
+    "s_99238e8d87e6aa": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e836e8f1-2f3c-484e-a2ab-496436354b34",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
