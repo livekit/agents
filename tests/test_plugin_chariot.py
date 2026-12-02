@@ -42,6 +42,7 @@ class FakeChariot:
     start_delay: float = 0.0  # delay before the first ASR session starts
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
     expiring_after: str | None = None  # announce the session's end once, after this event
+    expiring_seconds: int = 60  # the time left that the announcement gives
     connections: int = 0
     queries: list[dict[str, str]] = field(default_factory=list)
     received: list[Any] = field(default_factory=list)
@@ -143,7 +144,9 @@ class FakeChariot:
     async def _announce_expiry(self, ws: web.WebSocketResponse, after: str) -> None:
         if self.expiring_after == after:
             self.expiring_after = None
-            await ws.send_json({"type": "session.expiring", "seconds_remaining": 60})
+            await ws.send_json(
+                {"type": "session.expiring", "seconds_remaining": self.expiring_seconds}
+            )
 
     async def asr_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = await self._accept(request)
@@ -584,6 +587,74 @@ async def test_stt_expiring_session_keeps_the_audio_it_was_sent() -> None:
     # every pushed frame reached a session: 240 ms of 16 kHz 16-bit audio
     assert sum(m for m in fake.received if isinstance(m, int)) == 240 * 32
     assert errors == []
+
+
+async def test_stt_session_is_renewed_before_the_limit_without_a_pause() -> None:
+    # still speaking as the session nears its limit: it is renewed just before the limit
+    # anyway, with no audio lost and no speech event for the switch
+    fake = FakeChariot(expiring_after="transcript.delta", expiring_seconds=5)
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = _without_usage([ev async for ev in stream])
+    types = [ev.type for ev in events]
+    assert types.count(SpeechEventType.START_OF_SPEECH) == 1
+    assert types.count(SpeechEventType.END_OF_SPEECH) == 1
+    assert types[-1] == SpeechEventType.END_OF_SPEECH
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail", "the tail"]
+    assert sum(m for m in fake.received if isinstance(m, int)) == 200 * 32
+    assert errors == []
+
+
+async def test_stt_session_end_marker_from_another_connection_is_skipped() -> None:
+    # a connection that fails before its send loop reaches its session-end marker leaves it
+    # queued; the next connection skips it instead of ending the stream
+    fake = FakeChariot()
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        stream._input_ch.send_nowait(chariot.stt._SessionEnd(0))  # connections count from 1
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail"]
+    assert sum(m for m in fake.received if isinstance(m, int)) == 100 * 32
+
+
+async def test_stt_renewal_mid_utterance_does_not_end_the_speech() -> None:
+    # with server VAD, the end can be announced as speech begins, before the server reports
+    # it: the session is renewed mid-utterance, and its end must not read as the end of speech
+    fake = FakeChariot(expiring_after="audio")
+    async with stt_server(fake, server_vad={}) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = _without_usage([ev async for ev in stream])
+    types = [ev.type for ev in events]
+    assert types.count(SpeechEventType.START_OF_SPEECH) == 1
+    assert types.count(SpeechEventType.END_OF_SPEECH) == 1
+    assert types[-1] == SpeechEventType.END_OF_SPEECH
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail", "the tail"]
 
 
 async def test_stt_expiring_session_waits_for_the_utterance_to_end() -> None:
