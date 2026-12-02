@@ -102,7 +102,11 @@ class AvatarSession(BaseAvatarSession):
         self._audio_resampler: rtc.AudioResampler | None = None
         self._seq = 0
         self._bot_speaking = False
+        # PCM seconds forwarded to the worker (can run ahead of what was heard).
         self._playback_position = 0.0
+        # Wall clock when notify_playback_started ran; used to estimate heard
+        # duration on interrupt without a worker played-progress signal.
+        self._playback_started_at: float | None = None
         self._audio_playing = False
         self._pending: list[bytes | str] = []
         self._audio_ws: aiohttp.ClientWebSocketResponse | None = None
@@ -192,6 +196,28 @@ class AvatarSession(BaseAvatarSession):
         )
         self._video_watch_atask.add_done_callback(self._on_video_watch_done)
 
+    def _reported_playback_position(self, *, interrupted: bool) -> float:
+        """Position the agent should use when finishing a segment.
+
+        Sent PCM can run ahead of user-heard audio. On interrupt, cap by wall
+        clock since playback started so chat truncation does not keep unheard
+        suffix. Normal completion still uses the full sent duration after idle.
+        """
+        sent = self._playback_position
+        if not interrupted:
+            return sent
+        started_at = self._playback_started_at
+        if started_at is None:
+            return 0.0
+        heard = max(0.0, time.perf_counter() - started_at)
+        return min(sent, heard)
+
+    def _reset_playback_state(self) -> None:
+        self._playback_position = 0.0
+        self._playback_started_at = None
+        self._audio_playing = False
+        self._bot_speaking = False
+
     def _finish_pending_playback(self, *, interrupted: bool) -> None:
         """Complete any captured segment the agent is still waiting on.
 
@@ -200,20 +226,17 @@ class AvatarSession(BaseAvatarSession):
         leaves ``wait_for_playout`` hung.
         """
         if self._audio_buffer is None:
-            self._playback_position = 0.0
-            self._audio_playing = False
-            self._bot_speaking = False
+            self._reset_playback_state()
             return
         pending = self._audio_buffer._pending_playback_count
         if pending > 0:
             started = self._audio_playing or self._bot_speaking
+            position = self._reported_playback_position(interrupted=interrupted) if started else 0.0
             self._audio_buffer.notify_playback_finished(
-                playback_position=self._playback_position if started else 0.0,
+                playback_position=position,
                 interrupted=interrupted,
             )
-        self._playback_position = 0.0
-        self._audio_playing = False
-        self._bot_speaking = False
+        self._reset_playback_state()
 
     def _on_clear_buffer(self) -> None:
         async def _interrupt() -> None:
@@ -666,6 +689,7 @@ class AvatarSession(BaseAvatarSession):
                             await self._send_speaking("bot", "started")
                             if self._closed:
                                 return
+                            self._playback_started_at = time.perf_counter()
                             self._audio_buffer.notify_playback_started()
                         for resampled in self._resample_audio(audio_frame):
                             if self._closed:
@@ -693,17 +717,16 @@ class AvatarSession(BaseAvatarSession):
                             await self._idle_event.wait()
                             self._idle_event = None
                             if self._closed:
-                                self._audio_playing = False
-                                self._bot_speaking = False
+                                self._reset_playback_state()
                                 return
                             await self._publish_speaking("bot", "stopped")
                             self._audio_buffer.notify_playback_finished(
-                                playback_position=self._playback_position,
+                                playback_position=self._reported_playback_position(
+                                    interrupted=False
+                                ),
                                 interrupted=False,
                             )
-                            self._playback_position = 0.0
-                            self._audio_playing = False
-                            self._bot_speaking = False
+                            self._reset_playback_state()
                             logger.info("akapulu avatar speaking who=bot state=stopped after idle")
 
             async def _recv_audio() -> None:

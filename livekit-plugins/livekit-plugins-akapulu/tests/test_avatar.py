@@ -146,8 +146,19 @@ def test_clear_buffer_finishes_pending_even_before_forward() -> None:
     ]
     if "_pending_playback_count" not in finish:
         raise RuntimeError("_finish_pending_playback does not check pending playback count")
-    if "playback_position=self._playback_position if started else 0.0" not in finish:
+    if "_reported_playback_position(interrupted=interrupted)" not in finish:
+        raise RuntimeError("_finish_pending_playback must use _reported_playback_position")
+    if "else 0.0" not in finish and ": 0.0" not in finish:
         raise RuntimeError("_finish_pending_playback must use 0.0 for unstarted segments")
+    reported = _AVATAR.split("def _reported_playback_position(", 1)[1].split(
+        "def _reset_playback_state(", 1
+    )[0]
+    if "min(sent, heard)" not in reported:
+        raise RuntimeError(
+            "interrupt playback position must cap sent PCM by wall-clock heard estimate"
+        )
+    if "_playback_started_at" not in _AVATAR:
+        raise RuntimeError("avatar missing _playback_started_at for heard estimate")
 
 
 def test_worker_transport_close_interrupts_session_then_raises() -> None:
