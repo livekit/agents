@@ -46,6 +46,41 @@ async def test_earlier_turn_complete_cannot_replace_the_last_transcript(monkeypa
         assert not errors
 
 
+@pytest.mark.usefixtures("job_process")
+@pytest.mark.real_time
+async def test_unanswered_active_turn_is_a_timeout(monkeypatch):
+    from livekit.agents import APITimeoutError
+
+    from .stt_harness.discovery import provider_by_name
+    from .stt_harness.drivers import make_audio_segments, open_stream, push_audio
+    from .stt_harness.protocol import Transcript
+    from .stt_harness.server import STTServer
+
+    provider = provider_by_name("gemini")
+    first = make_audio_segments(provider)[0]
+    server = STTServer(provider, segments=(first,))
+    server.processing_stalled = True
+    server.release_results.clear()
+    async with open_stream(provider, monkeypatch, server=server) as (
+        stream,
+        collector,
+        _,
+        events,
+        _,
+    ):
+        push_audio(stream, provider, first)
+        await asyncio.wait_for(server.wait_for_audio(len(first.audio)), 1)
+        # a partial opens a turn, so the drain must wait for its final
+        await server.connections[0].protocol.send_transcript(
+            Transcript(first.text, False, 0, 0.4, 0)
+        )
+        while not any(event.alternatives for event in events):
+            await asyncio.sleep(0.01)
+        stream.end_input()
+        with pytest.raises(APITimeoutError):
+            await asyncio.wait_for(collector, provider.final_response_timeout + 1)
+
+
 class _Transcription:
     def __init__(
         self,

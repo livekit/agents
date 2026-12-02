@@ -432,11 +432,9 @@ class SpeechStream(stt.RecognizeStream):
         except asyncio.CancelledError:
             raise
         except APIError as exc:
-            if self._audio_consumed and exc.retryable:
-                raise APIConnectionError(
-                    "Meta Muse realtime ASR failed after audio was consumed",
-                    retryable=False,
-                ) from None
+            if self._audio_consumed:
+                # a new session cannot resend the consumed audio; keep the error type
+                exc.retryable = False
             raise
         except Exception as exc:
             phase = "audio streaming" if self._audio_consumed else "connection"

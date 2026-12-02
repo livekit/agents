@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import pytest
 
-from livekit.agents import APIError, APIStatusError, stt, utils
+from livekit.agents import APIError, APIStatusError, APITimeoutError, stt, utils
 
 from .discovery import websocket_providers
 from .drivers import make_audio_segments, open_stream, push_audio, wait_for_final
@@ -388,7 +388,7 @@ async def test_pongs_do_not_confirm_final_completion(provider, monkeypatch):
         stream.end_input()
         await asyncio.wait_for(server.final_requested.wait(), 1)
         if provider.require_completion:
-            with pytest.raises(APIError):
+            with pytest.raises(APITimeoutError):
                 await asyncio.wait_for(collector, provider.final_response_timeout + 1)
             assert errors and not errors[-1].recoverable
         else:

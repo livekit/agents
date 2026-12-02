@@ -313,6 +313,9 @@ class RecognizeStream(stt.RecognizeStream):
             ) from None
         except asyncio.CancelledError:
             raise
+        except (APIConnectionError, APIStatusError):
+            # livekit errors from the connection tasks keep their type and retry policy
+            raise
         except Exception as e:
             log = logger.debug if _is_session_duration_close(e) else logger.warning
             log(

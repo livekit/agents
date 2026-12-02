@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIError, stt, utils
+from livekit.agents import APIConnectOptions, APIError, APITimeoutError, stt, utils
 
 from .stt_harness.discovery import provider_by_name, sdk_providers
 from .stt_harness.drivers import collect_events
@@ -86,8 +86,10 @@ async def test_incomplete_shutdown_is_an_error(connection, failure):
     server.fail_stop = failure == "stop_write"
     stream.push_frame(rtc.AudioFrame.create(16000, 1, 3200))
     stream.end_input()
-    with pytest.raises(APIError):
+    with pytest.raises(APIError) as exc_info:
         await asyncio.wait_for(collector, 1)
+    if failure == "missing_ack":
+        assert isinstance(exc_info.value, APITimeoutError)
 
 
 @pytest.mark.parametrize("draining", [False, True])

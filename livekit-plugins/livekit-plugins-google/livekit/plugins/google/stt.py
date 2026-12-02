@@ -42,6 +42,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -1080,6 +1081,8 @@ class SpeechStream(stt.SpeechStream):
                     raise APIStatusError(
                         f"{e.message} {e.details}", status_code=e.code or -1
                     ) from e
+            except APIError:
+                raise
             except Exception as e:
                 raise APIConnectionError() from e
 
