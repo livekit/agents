@@ -41,7 +41,13 @@ await avatar.start(session, room=ctx.room)  # after ctx.connect(), before sessio
 await session.start(agent=..., room=ctx.room)
 ```
 
-On the page, connect with `livekit-client`, mount the MeshLite web SDK with a `sessionToken` function that calls the agent's `meshlite.session_token` RPC, and attach the room (`avatar.attachLiveKit(room)`). See the [MeshLite LiveKit guide](https://meshlite.io/docs#livekit).
+On the page, in this order:
+
+1. Mount the MeshLite web SDK with a `sessionToken` function that calls the agent's `meshlite.session_token` RPC.
+2. Attach the room with `avatar.attachLiveKit(room)`, **before** connecting. The SDK then receives the agent's voice from the first word, and queues it until the face is ready.
+3. Connect with `livekit-client` (`room.connect(...)`).
+
+See the [MeshLite LiveKit guide](https://meshlite.io/docs#livekit).
 
 ## Notes
 
