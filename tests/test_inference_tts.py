@@ -325,6 +325,31 @@ def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        (
+            "rime/coda",
+            {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]},
+        ),
+        ("cartesia/sonic-3", {"pronunciation_dict_id": "dict_123"}),
+    ],
+)
+def test_session_create_sends_pronunciation_options_as_extra(
+    model: str, extra: dict[str, Any]
+) -> None:
+    tts = _make_tts(
+        model,
+        extra_kwargs=extra,
+        fallback=FallbackModel(model=model, voice="", extra_kwargs=extra),
+    )
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["extra"] == extra
+    assert payload["fallback"]["models"][0]["extra"] == extra
+
+
+@pytest.mark.parametrize(
     ("model", "key"),
     [
         ("google/gemini-3.8-flash-tts", "gemini"),
