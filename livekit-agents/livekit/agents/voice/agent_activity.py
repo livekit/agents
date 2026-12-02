@@ -2960,12 +2960,15 @@ class AgentActivity(RecognitionHooks):
                         handle.interrupted
                         # the interruption timeout marks the handle done before its tasks finish
                         and all(task.done() for task in handle._tasks)
-                        # an attempt for the same words is left to the turn commit
+                        # an attempt the turn commit can still adopt is left to it
                         and (
                             (preemptive := self._preemptive_generation) is None
                             or not _transcripts_equivalent(
                                 preemptive.info.new_transcript, info.new_transcript
                             )
+                            or not preemptive.chat_ctx.is_equivalent(self._agent.chat_ctx)
+                            or preemptive.tools != self.tools
+                            or preemptive.tool_choice != self._tool_choice
                         )
                         # the turn is not committed or cleared, and the user added no words
                         and recognition is not None

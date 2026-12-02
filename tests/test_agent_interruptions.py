@@ -983,6 +983,34 @@ async def test_refused_preemptive_reply_follows_the_user_turn(
         await asyncio.gather(session.aclose(), return_exceptions=True)
 
 
+async def test_refused_preemptive_reply_replaces_an_outdated_attempt() -> None:
+    gated = _GatedLLM()
+    session: AgentSession[None] = AgentSession(llm=gated)
+    await session.start(agent=Agent(instructions="qualify the caller"))
+    activity = session._activity
+    assert activity is not None
+    try:
+        # a preflight starts a reply before the agent speaks
+        _hear_final_transcript(activity, "what is the rate")
+        stale = activity._preemptive_generation
+        assert stale is not None
+
+        handle = session.generate_reply(instructions="tell them about the rates")
+        await _wait_until(lambda: session.current_speech is handle)
+        _hear_final_transcript(activity, "What is the rate?")
+        handle.interrupt()
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+
+        # the older reply misses the interrupted speech, so the commit could not adopt it
+        assert not stale.chat_ctx.is_equivalent(activity.agent.chat_ctx)
+        preemptive = activity._preemptive_generation
+        assert preemptive is not None and preemptive is not stale
+        assert preemptive.chat_ctx.is_equivalent(activity.agent.chat_ctx)
+    finally:
+        gated.gate.set()
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
 # --- cancelling a waiter never cancels the turn it waits on ----------------------------
 
 
