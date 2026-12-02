@@ -771,8 +771,11 @@ async def _run_barge_in(
     can_pause_audio: bool,
     first_reply_tool_calls: list[FunctionToolCall] | None = None,
     on_session: Callable[[AgentSession], None] | None = None,
-) -> tuple[float, list[str]]:
-    """Barge in on a long reply; return when the reply to it starts and the LLM requests."""
+) -> tuple[float, list[tuple[str, list[str]]]]:
+    """Barge in on a long reply; return when the reply to it starts and the LLM requests.
+
+    Each request is recorded as its last user message and the types of its chat items.
+    """
     actions = FakeActions()
     actions.add_user_speech(0.5, 2.5, "Tell me a story.")
     actions.add_llm("Here is a long story for you ... the end.", tool_calls=first_reply_tool_calls)
@@ -787,14 +790,15 @@ async def _run_barge_in(
     session.on("agent_state_changed", agent_state_events.append)
 
     # the last user message of each LLM request
-    requests: list[str] = []
+    requests: list[tuple[str, list[str]]] = []
     model = session.llm
     assert isinstance(model, LLM)
     chat = model.chat
 
     def _recording_chat(*, chat_ctx: ChatContext, **kwargs: Any) -> LLMStream:
         user_messages = [m for m in chat_ctx.messages() if m.role == "user"]
-        requests.append((user_messages[-1].text_content or "") if user_messages else "")
+        last_user_text = (user_messages[-1].text_content or "") if user_messages else ""
+        requests.append((last_user_text, [item.type for item in chat_ctx.items]))
         return chat(chat_ctx=chat_ctx, **kwargs)
 
     model.chat = _recording_chat  # type: ignore[method-assign]
@@ -815,7 +819,7 @@ async def test_barge_in_reply_starts_preemptively(can_pause_audio: bool) -> None
 
     # from the final transcript: 6.2 + 0.3 (llm) + 0.3 (tts); from the turn commit it is 7.1s
     check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
-    assert requests.count(BARGE_IN) == 1
+    assert [text for text, _ in requests].count(BARGE_IN) == 1
 
 
 async def test_barge_in_reply_includes_the_interrupted_tool_results() -> None:
@@ -829,7 +833,10 @@ async def test_barge_in_reply_includes_the_interrupted_tool_results() -> None:
 
     # a reply started before the tool result was committed is discarded at the turn commit
     check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
-    assert requests.count(BARGE_IN) == 1
+    barge_in_requests = [item_types for text, item_types in requests if text == BARGE_IN]
+    assert len(barge_in_requests) == 1
+    assert "function_call" in barge_in_requests[0]
+    assert "function_call_output" in barge_in_requests[0]
 
 
 @pytest.mark.parametrize(
@@ -865,7 +872,7 @@ async def test_barge_in_reply_starts_from_a_preflight(preflight: str) -> None:
     )
 
     check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
-    assert requests.count(BARGE_IN) == 1
+    assert [text for text, _ in requests].count(BARGE_IN) == 1
 
 
 async def test_barge_in_on_the_greeting_offers_every_tool() -> None:

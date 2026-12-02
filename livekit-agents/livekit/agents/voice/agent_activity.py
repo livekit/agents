@@ -2950,6 +2950,8 @@ class AgentActivity(RecognitionHooks):
                 hook_context = contextvars.copy_context()
 
                 def _retry_after_interrupted_speech(handle: SpeechHandle) -> None:
+                    # a handle keeps its done callbacks; drop this one with its captured context
+                    handle.remove_done_callback(_retry_after_interrupted_speech)
                     if self._refused_preemptive_info is not info:
                         return
                     self._refused_preemptive_info = None
