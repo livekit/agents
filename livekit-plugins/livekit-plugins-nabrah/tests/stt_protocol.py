@@ -53,7 +53,6 @@ PROVIDERS = (
             RequestError("auth", body={"type": "error", "message": "Invalid API key"}),
         ),
         completion_unknown_reason="Nabrah's public specification does not define EOF completion",
-        expected_attempts_after_audio=1,
         transport_fixture=TransportFixture(
             "nabrah",
             plugin("nabrah.stt"),
