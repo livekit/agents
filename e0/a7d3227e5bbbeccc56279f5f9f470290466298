@@ -1,0 +1,27 @@
+livekit-agents/livekit/agents/stt/stt.py
+  s_2a0a0fffca860b::t_93bf5e1dcb5197 696
+livekit-plugins/livekit-plugins-cartesia/livekit/plugins/cartesia/_recognize_streams/auto_finalize_recognize_stream.py
+  s_2a0a0fffca860b::t_ed82a64f799291 326-327
+livekit-plugins/livekit-plugins-deepgram/livekit/plugins/deepgram/stt.py
+  s_2a0a0fffca860b::t_047f1570967096 680
+livekit-plugins/livekit-plugins-deepgram/livekit/plugins/deepgram/stt_v2.py
+  s_2a0a0fffca860b::t_111da01e0e4f60 504
+livekit-plugins/livekit-plugins-smallestai/livekit/plugins/smallestai/stt.py
+  s_2a0a0fffca860b::t_5390a8abd8e5e4 558-559
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0a7d3227e5bbbeccc56279f5f9f470290466298",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
