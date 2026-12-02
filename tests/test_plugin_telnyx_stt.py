@@ -15,7 +15,7 @@ from typing import Any
 import aiohttp
 import pytest
 
-from livekit.agents import APIConnectOptions
+from livekit.agents import APIConnectOptions, stt
 
 pytestmark = pytest.mark.plugin("telnyx")
 
@@ -108,22 +108,20 @@ class _FakeSession:
         self.closed = True
 
 
-def _stream(session: _FakeSession):
+def _stream(session: _FakeSession, **stt_kwargs: Any):
     from livekit.plugins.telnyx import STT
 
-    instance = STT(api_key="test-key", http_session=session)  # type: ignore[arg-type]
+    instance = STT(api_key="test-key", http_session=session, **stt_kwargs)  # type: ignore[arg-type]
     return instance.stream(conn_options=_FAST_RETRY)
 
 
-async def test_socket_is_opened_with_a_heartbeat():
-    """aiohttp defaults `heartbeat` to None, so without it the read side of a
-    half-open socket parks forever and the retry in `_main_task`, which only runs
-    when something raises, never gets a turn."""
+async def test_socket_exposes_control_frames_to_monitor():
+    """Control frames must reach the shared monitor to reset its silence deadline."""
     session = _FakeSession(_ParkedSocket)
     stream = _stream(session)
     try:
         await _wait_until(lambda: len(session.kwargs) == 1)
-        assert session.kwargs[0].get("heartbeat") == 30.0
+        assert session.kwargs[0].get("autoping") is False
     finally:
         await stream.aclose()
 
@@ -137,5 +135,39 @@ async def test_heartbeat_timeout_reconnects_without_spinning():
     try:
         await _wait_until(lambda: len(session.sockets) > 1)
         assert session.sockets[0].receives == 1
+    finally:
+        await stream.aclose()
+
+
+def _drive_transcripts(stream) -> list[stt.SpeechEventType]:
+    stream._process_stream_event({"transcript": "hello wor", "is_final": False})
+    stream._process_stream_event({"transcript": "hello world", "is_final": True})
+    types = []
+    while not stream._event_ch.empty():
+        types.append(stream._event_ch.recv_nowait().type)
+    return types
+
+
+async def test_interim_results_false_drops_interim_transcripts():
+    stream = _stream(_FakeSession(_ParkedSocket), interim_results=False)
+    try:
+        assert _drive_transcripts(stream) == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.FINAL_TRANSCRIPT,
+            stt.SpeechEventType.END_OF_SPEECH,
+        ]
+    finally:
+        await stream.aclose()
+
+
+async def test_interim_results_default_emits_interim_transcripts():
+    stream = _stream(_FakeSession(_ParkedSocket))
+    try:
+        assert _drive_transcripts(stream) == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+            stt.SpeechEventType.FINAL_TRANSCRIPT,
+            stt.SpeechEventType.END_OF_SPEECH,
+        ]
     finally:
         await stream.aclose()

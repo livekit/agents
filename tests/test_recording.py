@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import ssl
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,12 +18,17 @@ import pytest
 from google.rpc import error_details_pb2, status_pb2
 
 from livekit.agents import Agent, AgentSession
+from livekit.agents.llm import ChatContext, ChatMessage, FunctionCall, FunctionCallOutput
+from livekit.agents.metrics import LLMModelUsage
+from livekit.agents.observability import Tagger
 from livekit.agents.telemetry.traces import _upload_session_report
 from livekit.agents.voice.agent_session import (
     _RECORDING_ALL_OFF,
     _RECORDING_ALL_ON,
     RecordingOptions,
 )
+from livekit.agents.voice.events import CloseEvent, CloseReason
+from livekit.agents.voice.report import SessionReport
 from livekit.protocol import metrics as proto_metrics
 
 from .fake_io import FakeAudioInput, FakeAudioOutput, FakeTextOutput
@@ -75,13 +82,20 @@ def _make_mock_job_ctx(enable_recording: bool = True) -> MagicMock:
     mock_ctx.job.agent_name = "test-agent"
     mock_ctx.room.name = "test-room"
     mock_ctx._primary_agent_session = None
+    mock_ctx._redaction_enabled = False
     mock_ctx.session_directory = Path("/tmp/test-session")
     return mock_ctx
 
 
 @contextlib.contextmanager
-def _patch_job_ctx(mock_ctx: MagicMock, *, patch_recorder: bool = False) -> Iterator[None]:
-    """Patch get_job_context and optionally RecorderIO."""
+def _patch_job_ctx(
+    mock_ctx: MagicMock, *, patch_recorder: bool = False
+) -> Iterator[MagicMock | None]:
+    """Patch get_job_context and optionally RecorderIO.
+
+    Yields the mocked RecorderIO class when patch_recorder=True (so a test can assert on its
+    constructor args via mock_cls.call_args), otherwise None.
+    """
     with patch(f"{_AGENT_SESSION_MOD}.get_job_context", return_value=mock_ctx):
         if patch_recorder:
             with patch(f"{_AGENT_SESSION_MOD}.RecorderIO") as mock_cls:
@@ -91,9 +105,9 @@ def _patch_job_ctx(mock_ctx: MagicMock, *, patch_recorder: bool = False) -> Iter
                 recorder.start = AsyncMock()
                 recorder.aclose = AsyncMock()
                 mock_cls.return_value = recorder
-                yield
+                yield mock_cls
         else:
-            yield
+            yield None
 
 
 def _make_mock_report(recording_options: RecordingOptions | None = None) -> MagicMock:
@@ -108,10 +122,17 @@ def _make_mock_report(recording_options: RecordingOptions | None = None) -> Magi
     report.audio_recording_path = None
     report.audio_recording_started_at = None
     report.duration = 10.0
+    report.sdk_version = "1.0.0"
     report.started_at = 1000.0
     report.timestamp = 1010.0
     report.options = MagicMock()
     report.options.recording_options = recording_options or _RECORDING_ALL_ON.copy()
+    # a fresh dict per call: the session summary edits the one it gets
+    report.to_dict.side_effect = lambda **_: {
+        "job_id": "job-1",
+        "audio_recording_path": None,
+        "usage": None,
+    }
     return report
 
 
@@ -380,14 +401,33 @@ async def test_init_recording_called_with_options() -> None:
         await session.start(SimpleAgent(), record=custom)
 
     # _resolve_recording_options merges with defaults, so the result should match
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == {
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == {
         "audio": True,
         "traces": True,
         "logs": False,
         "transcript": True,
         "redaction": True,
     }
+    await _cleanup(session)
+
+
+@pytest.mark.parametrize("job_redaction", [False, True])
+@pytest.mark.parametrize("session_redaction", [False, True])
+async def test_session_redaction_uses_resolved_job_state(
+    job_redaction: bool, session_redaction: bool
+) -> None:
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+    mock_ctx.job.enable_redaction = True
+    mock_ctx._redaction_enabled = job_redaction
+
+    with _patch_job_ctx(mock_ctx):
+        await session.start(
+            SimpleAgent(), record={**_RECORDING_ALL_OFF, "redaction": session_redaction}
+        )
+
+    assert session._redaction_enabled is (job_redaction or session_redaction)
     await _cleanup(session)
 
 
@@ -399,8 +439,8 @@ async def test_init_recording_called_even_when_all_false() -> None:
     with _patch_job_ctx(mock_ctx):
         await session.start(SimpleAgent(), record=False)
 
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == _RECORDING_ALL_OFF
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == _RECORDING_ALL_OFF
     await _cleanup(session)
 
 
@@ -412,8 +452,8 @@ async def test_init_recording_defers_to_job_enable_recording() -> None:
     with _patch_job_ctx(mock_ctx, patch_recorder=True):
         await session.start(SimpleAgent())
 
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == _RECORDING_ALL_ON
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == _RECORDING_ALL_ON
     await _cleanup(session)
 
 
@@ -425,7 +465,7 @@ async def test_init_recording_called_when_job_recording_disabled() -> None:
     with _patch_job_ctx(mock_ctx):
         await session.start(SimpleAgent())
 
-    mock_ctx.init_recording.assert_called_once()
+    mock_ctx._init_recording.assert_called_once()
     assert session.options.recording_options == _RECORDING_ALL_OFF
     await _cleanup(session)
 
@@ -465,6 +505,74 @@ async def test_upload_transcript_only() -> None:
     assert "header" in part_names
     assert "chat_history" in part_names
     assert "audio" not in part_names
+
+
+@pytest.fixture
+def job_token_source(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """The observability token of the job, as telemetry reads it in token mode."""
+    tokens: dict[str, str] = {"token": "job-token"}
+    monkeypatch.setattr(
+        f"{_TRACES_MOD}._job_token_sources", {"AJ_job": lambda: tokens.get("token")}
+    )
+    return tokens
+
+
+@pytest.mark.usefixtures("job_token_source")
+@pytest.mark.parametrize("token_mode", [True, False], ids=["token_mode", "key_mode"])
+async def test_upload_authorization(token_mode: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Token mode sends the job's token; with a key and secret the upload signs one."""
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "" if token_mode else "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "" if token_mode else "secret")
+    report = _make_mock_report({"audio": False, "traces": False, "logs": False, "transcript": True})
+    mock_http = _make_mock_http()
+
+    with _patch_upload_deps():
+        if token_mode:
+            # nothing is signed: an AccessToken without a key and secret may raise
+            with patch(f"{_TRACES_MOD}.api.AccessToken", side_effect=ValueError):
+                await _call_upload(report, http_session=mock_http)
+        else:
+            await _call_upload(report, http_session=mock_http)
+
+    authorization = mock_http.post.call_args.kwargs["headers"]["Authorization"]
+    assert authorization == ("Bearer job-token" if token_mode else "Bearer test-jwt")
+
+
+@pytest.mark.usefixtures("job_token_source")
+@pytest.mark.parametrize("token_mode", [True, False], ids=["token_mode", "key_mode"])
+def test_telemetry_auth_header(token_mode: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.telemetry.traces import _AuthHeaderProvider
+
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "" if token_mode else "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "" if token_mode else "secret")
+    with patch(f"{_TRACES_MOD}.api.AccessToken") as mock_at:
+        _stub_access_token(mock_at)
+        headers = _AuthHeaderProvider()()
+
+    assert headers == {"Authorization": "Bearer job-token" if token_mode else "Bearer test-jwt"}
+
+
+def test_telemetry_auth_header_follows_the_job_token(
+    job_token_source: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token the job renewed after the provider was created is sent on the next export,
+    and the worker token never is."""
+    from livekit.agents.telemetry.traces import _AuthHeaderProvider
+
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.delenv("LIVEKIT_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_API_SECRET", raising=False)
+    provider = _AuthHeaderProvider()
+    assert provider() == {"Authorization": "Bearer job-token"}
+
+    job_token_source["token"] = "renewed-job-token"
+    assert provider() == {"Authorization": "Bearer renewed-job-token"}
+
+    job_token_source.clear()
+    with pytest.raises(RuntimeError, match="no observability token"):
+        provider()
 
 
 async def test_upload_uses_extended_timeout() -> None:
@@ -631,6 +739,31 @@ async def test_upload_session_report_marks_stt_keyterms_as_pii() -> None:
     assert stt_context_options["keyterms"] == ["Acme Corp"]
 
 
+async def test_upload_session_report_with_tool_call() -> None:
+    # livekit-protocol 1.1.28 added FunctionCall.extra, and agents 1.7.0-1.8.8 copied the
+    # SDK's nested extra into it: every report with a tool call failed to upload
+    report = _make_mock_report({"audio": False, "traces": False, "logs": False, "transcript": True})
+    call = FunctionCall(
+        call_id="call-1",
+        name="lookup",
+        arguments="{}",
+        extra={"google": {"thought_signature": b"sig"}, "__livekit_agents_tool_non_blocking": True},
+    )
+    output = FunctionCallOutput(call_id="call-1", name="lookup", output="ok", is_error=False)
+    report.chat_history.items = [call, output]
+
+    with _patch_upload_deps() as mock_logger:
+        await _call_upload(report, http_session=_make_mock_http())
+
+    items = [
+        c.kwargs["attributes"]["chat.item"]
+        for c in mock_logger.emit.call_args_list
+        if c.kwargs.get("body") == "chat item"
+    ]
+    assert items[0]["function_call"]["name"] == "lookup"
+    assert items[1]["function_call_output"]["output"] == "ok"
+
+
 def test_session_report_constructor_includes_recording_options_in_options() -> None:
     from livekit.agents.voice.report import SessionReport
 
@@ -658,6 +791,22 @@ def test_session_report_constructor_includes_recording_options_in_options() -> N
 
     serialized_recording_options["audio"] = True
     assert report.options.recording_options["audio"] is False
+
+
+def test_make_session_report_duration_without_audio_recording() -> None:
+    from livekit.agents.job import JobContext
+
+    session = _create_simple_session()
+    session._started_at = time.time() - 5.0
+
+    ctx = object.__new__(JobContext)
+    ctx._info = SimpleNamespace(job=_make_mock_job_ctx().job)
+    ctx._tagger = Tagger()
+    report = ctx.make_session_report(session)
+
+    assert report.audio_recording_started_at is None
+    assert report.duration is not None
+    assert report.duration > 0
 
 
 async def test_upload_audio_only_no_file() -> None:
@@ -733,6 +882,67 @@ async def test_upload_multipart_header_carries_simulation_redaction() -> None:
     assert header.redaction_enabled is True
 
 
+def _make_report(**kwargs: Any) -> SessionReport:
+    """Create a real SessionReport so the summary sees real ``to_dict`` output."""
+    options = AgentSession().options
+    options.recording_options = {"audio": False, "traces": False, "logs": False, "transcript": True}
+    return SessionReport(
+        job_id="job-1",
+        room_id="room-1",
+        room="test-room",
+        options=options,
+        events=kwargs.pop("events", []),
+        chat_history=ChatContext(kwargs.pop("chat_items", [])),
+        duration=12.5,
+        started_at=1000.0,
+        timestamp=1010.0,
+        sdk_version="1.0.0",
+        **kwargs,
+    )
+
+
+async def _upload_and_read_header(
+    report: SessionReport | MagicMock,
+) -> proto_metrics.MetricsRecordingHeader:
+    mock_http = _make_mock_http()
+    with _patch_upload_deps():
+        await _call_upload(report, http_session=mock_http)
+
+    mp_writer = mock_http.post.call_args.kwargs.get("data") or mock_http.post.call_args[1]["data"]
+    parts = _get_multipart_parts(mp_writer)
+    return proto_metrics.MetricsRecordingHeader.FromString(parts["header"]._value)
+
+
+def _expected_summary(report: SessionReport) -> dict[str, Any]:
+    return report.to_dict(include_chat_history=False, include_events=False)
+
+
+async def test_upload_header_carries_session_summary() -> None:
+    report = _make_report(
+        agent_name="support",
+        tags=["vip"],
+        chat_items=[ChatMessage(role="user", content=["hi"])],
+        model_usage=[LLMModelUsage(provider="openai", model="gpt-4o", input_tokens=10)],
+        events=[CloseEvent(reason=CloseReason.PARTICIPANT_DISCONNECTED)],
+    )
+
+    header = await _upload_and_read_header(report)
+
+    summary = json.loads(header.session_summary)
+    assert summary == _expected_summary(report)
+    assert "chat_history" not in summary
+    assert "events" not in summary
+    assert header.duration == 12500
+
+
+async def test_session_summary_empty_session() -> None:
+    report = _make_report()
+
+    header = await _upload_and_read_header(report)
+
+    assert json.loads(header.session_summary) == _expected_summary(report)
+
+
 def test_job_context_otel_metadata_includes_redaction_option() -> None:
     from livekit.agents.job import JobContext
 
@@ -750,17 +960,19 @@ def _make_simulation_context(*, run_id: str, job_id: str) -> object:
     return SimulationContext(dispatch, MagicMock())
 
 
-def test_job_context_otel_metadata_includes_simulation_identity() -> None:
+@pytest.mark.parametrize("redaction", [False, True])
+def test_job_context_otel_metadata_includes_simulation_identity(redaction: bool) -> None:
     from livekit.agents.job import JobContext
 
     ctx = object.__new__(JobContext)
     sim = _make_simulation_context(run_id="run_abc", job_id="job_def")
     ctx.simulation_context = MagicMock(return_value=sim)
 
-    assert ctx._otel_metadata() == {
+    assert ctx._otel_metadata({"redaction": redaction}, redaction_enabled=redaction) == {
         "lk.simulation.enabled": True,
         "lk.simulation.run_id": "run_abc",
         "lk.simulation.job_id": "job_def",
+        **({"lk.redaction.enabled": True} if redaction else {}),
     }
 
 
@@ -776,17 +988,23 @@ def test_job_context_otel_metadata_omits_blank_simulation_ids() -> None:
     assert ctx._otel_metadata() == {"lk.simulation.enabled": True}
 
 
-def test_job_context_init_recording_enables_session_redaction() -> None:
+@pytest.mark.parametrize("simulation", [False, True])
+@pytest.mark.parametrize("project_redaction", [False, True])
+@pytest.mark.parametrize("session_redaction", [False, True])
+def test_job_context_init_recording_resolves_redaction(
+    simulation: bool, project_redaction: bool, session_redaction: bool
+) -> None:
     from livekit.agents.job import JobContext
 
     ctx = object.__new__(JobContext)
     ctx._info = SimpleNamespace(
-        job=SimpleNamespace(enable_redaction=False),
+        job=SimpleNamespace(enable_redaction=project_redaction),
         url="",
     )
     ctx._recording_initialized = False
     ctx._redaction_enabled = False
     ctx._early_log_handler = None
+    ctx.simulation_context = MagicMock(return_value=object() if simulation else None)
 
     ctx.init_recording(
         {
@@ -794,11 +1012,11 @@ def test_job_context_init_recording_enables_session_redaction() -> None:
             "traces": False,
             "logs": False,
             "transcript": False,
-            "redaction": True,
+            "redaction": session_redaction,
         }
     )
 
-    assert ctx._redaction_enabled is True
+    assert ctx._redaction_enabled is (session_redaction or (project_redaction and not simulation))
 
 
 @pytest.mark.parametrize(
@@ -808,8 +1026,9 @@ def test_job_context_init_recording_enables_session_redaction() -> None:
         pytest.param(False, True, id="session-redaction"),
     ],
 )
+@pytest.mark.parametrize("simulation", [False, True])
 def test_job_context_init_recording_rejects_audio_without_transcript_when_redacted(
-    project_redaction: bool, session_redaction: bool
+    project_redaction: bool, session_redaction: bool, simulation: bool
 ) -> None:
     from livekit.agents.job import JobContext
 
@@ -821,9 +1040,15 @@ def test_job_context_init_recording_rejects_audio_without_transcript_when_redact
     ctx._recording_initialized = False
     ctx._redaction_enabled = project_redaction
     ctx._early_log_handler = None
+    ctx.simulation_context = MagicMock(return_value=object() if simulation else None)
 
-    with pytest.raises(
-        ValueError, match="audio upload requires transcript upload when redaction is enabled"
+    redaction_enabled = session_redaction or (project_redaction and not simulation)
+    with (
+        pytest.raises(
+            ValueError, match="audio upload requires transcript upload when redaction is enabled"
+        )
+        if redaction_enabled
+        else contextlib.nullcontext()
     ):
         ctx.init_recording(
             {
@@ -1660,3 +1885,126 @@ async def test_recorder_io_not_created_when_audio_false() -> None:
 
     assert session._recorder_io is None
     await _cleanup(session)
+
+
+async def test_recorder_io_receives_bit_rate_options_from_record_dict() -> None:
+    """Ensure session.start forwards recorder options to RecorderIO."""
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        assert mock_cls is not None
+        await session.start(
+            SimpleAgent(),
+            record={"audio": True, "bit_rate": 32000, "constant_bit_rate": True},
+        )
+        assert mock_cls.call_args.kwargs["bit_rate"] == 32000
+        assert mock_cls.call_args.kwargs["constant_bit_rate"] is True
+        await _cleanup(session)
+
+
+async def test_recorder_io_defaults() -> None:
+    """record=True should leave bit rate defaults (None, False) to RecorderIO."""
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        assert mock_cls is not None
+        await session.start(SimpleAgent(), record=True)
+        assert mock_cls.call_args.kwargs["bit_rate"] is None
+        assert mock_cls.call_args.kwargs["constant_bit_rate"] is False
+        await _cleanup(session)
+
+
+@pytest.mark.parametrize("audio", [True, False])
+async def test_invalid_recorder_bit_rate_rejected(audio: bool) -> None:
+    """Invalid recorder options must fail before session startup creates room tasks."""
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx):
+        with pytest.raises(ValueError, match="bit_rate"):
+            await session.start(SimpleAgent(), record={"audio": audio, "bit_rate": 1_000_000})
+
+    assert mock_ctx._primary_agent_session is None
+    assert session._room_io is None
+    assert not session._started
+
+
+def test_telemetry_token_comes_from_a_job_that_still_has_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Jobs that run in threads share the pipeline: when the job that started last ends and
+    its token expires, the exports use the token of a job that still renews its own."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+    tokens: dict[str, str | None] = {"AJ_a": "token-a", "AJ_b": "token-b"}
+    traces._set_job_token_source("AJ_a", lambda: tokens["AJ_a"])
+    traces._set_job_token_source("AJ_b", lambda: tokens["AJ_b"])
+
+    assert traces._job_observability_token() == "token-b"
+    assert traces._job_observability_token("AJ_a") == "token-a"  # a job's own upload
+
+    traces._end_job_token_source("AJ_b")
+    tokens["AJ_b"] = None  # the job ended and its last token expired
+    assert traces._job_observability_token() == "token-a"
+    assert traces._job_observability_token("AJ_b") == "token-a"
+
+    traces._set_job_token_source("AJ_c", lambda: "token-c")
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_c"]
+
+
+def test_telemetry_token_source_of_a_running_job_is_kept_while_it_has_no_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job that still runs can be without a token for a moment, while it waits to ask
+    again: another job that starts then must not drop its source."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+    tokens: dict[str, str | None] = {"AJ_a": None, "AJ_b": "token-b"}
+    traces._set_job_token_source("AJ_a", lambda: tokens["AJ_a"])
+    traces._set_job_token_source("AJ_b", lambda: tokens["AJ_b"])
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_b"]
+
+    tokens["AJ_a"] = "token-a"  # the retry got it
+    traces._end_job_token_source("AJ_b")
+    tokens["AJ_b"] = None
+    assert traces._job_observability_token() == "token-a"
+
+
+def test_telemetry_token_source_is_set_while_another_job_sets_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Jobs in threads register at the same time: a source added during another job's
+    registration must not make that one fail."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+
+    def _source_a() -> str:
+        traces._job_token_sources.setdefault("AJ_c", lambda: "token-c")  # the other thread
+        return "token-a"
+
+    traces._set_job_token_source("AJ_a", _source_a)
+    traces._end_job_token_source("AJ_a")  # its source is read when the next job starts
+    traces._set_job_token_source("AJ_b", lambda: "token-b")
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_c", "AJ_b"]
+
+
+def test_setup_cloud_tracer_skips_the_log_handler_after_the_hand_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents import _hosted_logs
+    from livekit.agents.telemetry import traces as traces_mod
+
+    monkeypatch.setattr(_hosted_logs, "_handed_off", True)
+    with _stub_cloud_tracer_deps():
+        _setup_cloud_tracer_for_job()
+        cloud = traces_mod._cloud
+        assert cloud._log_batch_processor is not None
+        assert cloud.log_handler is None or cloud.log_handler not in logging.getLogger().handlers

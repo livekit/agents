@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from livekit.protocol import agent
+
 from .. import utils
 from ..job import JobContext, JobProcess, RunningJobInfo
 from ..log import logger
@@ -48,6 +50,9 @@ class ThreadJobExecutor:
         high_ping_threshold: float,
         http_proxy: str | None,
         loop: asyncio.AbstractEventLoop,
+        on_join_timing: Callable[[agent.JobJoinTiming], None] | None = None,
+        create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
+        | None = None,
     ) -> None:
         self._loop = loop
         self._opts = _ProcOpts(
@@ -66,6 +71,7 @@ class ThreadJobExecutor:
         self._user_args: Any | None = None
         self._job_status: JobStatus | None = None
         self._running_job: RunningJobInfo | None = None
+        self._on_join_timing = on_join_timing
 
         self._main_atask: asyncio.Task[None] | None = None
         self._initialize_fut = asyncio.Future[None]()
@@ -77,6 +83,8 @@ class ThreadJobExecutor:
         self._thread: threading.Thread | None = None
         self._inference_executor = inference_executor
         self._inference_tasks: set[asyncio.Task[None]] = set()
+        self._create_job_token = create_job_token
+        self._job_token_tasks: set[asyncio.Task[None]] = set()
         self._id = utils.shortuuid("THEXEC_")
 
     @property
@@ -125,11 +133,11 @@ class ThreadJobExecutor:
                 pch = await duplex_unix._AsyncDuplex.open(mp_pch)
                 self._pch = pch
 
-                self._join_fut = asyncio.Future[None]()
+                self._join_fut = asyncio.Future[int]()
 
-                def _on_join() -> None:
+                def _on_join(exitcode: int) -> None:
                     with contextlib.suppress(RuntimeError):
-                        self._loop.call_soon_threadsafe(self._join_fut.set_result, None)
+                        self._loop.call_soon_threadsafe(self._join_fut.set_result, exitcode)
 
                 targs = job_proc_lazy_main.ThreadStartArgs(
                     mp_cch=mp_cch,
@@ -260,6 +268,19 @@ class ThreadJobExecutor:
                 proto.InferenceResponse(request_id=inf_req.request_id, error=str(e)),
             )
 
+    async def _do_create_job_token(self, req: proto.CreateJobTokenRequest) -> None:
+        resp = proto.CreateJobTokenResponse(request_id=req.request_id)
+        try:
+            if self._create_job_token is None or self._running_job is None:
+                raise RuntimeError("cannot create a job token: no running job")
+
+            res = await self._create_job_token(self._running_job.job.id, req.claims)
+            resp.token, resp.expires_at = res.token, res.expires_at
+        except Exception as e:
+            resp.error = str(e)
+
+        await channel.asend_message(self._pch, resp)
+
     async def launch_job(self, info: RunningJobInfo) -> None:
         """start/assign a job to the executor"""
         if self._running_job is not None:
@@ -273,7 +294,12 @@ class ThreadJobExecutor:
 
         start_req = proto.StartJobRequest()
         start_req.running_job = info
-        await channel.asend_message(self._pch, start_req)
+        try:
+            await channel.asend_message(self._pch, start_req)
+        except Exception:
+            self._running_job = None
+            self._job_status = None
+            raise
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
@@ -287,7 +313,7 @@ class ThreadJobExecutor:
         ping_task = asyncio.create_task(self._ping_task())
         monitor_task = asyncio.create_task(self._monitor_task())
 
-        await self._join_fut
+        exitcode = await self._join_fut
 
         # the thread closes its end of the duplex before signaling the join, so the monitor
         # task ends on its own once it has read what the thread sent last (ShutdownRequestAck
@@ -298,12 +324,12 @@ class ThreadJobExecutor:
             await asyncio.wait_for(asyncio.shield(monitor_task), timeout=1.0)
 
         await utils.aio.cancel_and_wait(ping_task, monitor_task)
-        await utils.aio.cancel_and_wait(*self._inference_tasks)
+        await utils.aio.cancel_and_wait(*self._inference_tasks, *self._job_token_tasks)
 
         with contextlib.suppress(duplex_unix.DuplexClosed):
             await self._pch.aclose()
 
-        self._job_status = JobStatus.SUCCESS
+        self._job_status = JobStatus.SUCCESS if exitcode == 0 else JobStatus.FAILED
 
     @utils.log_exceptions(logger=logger)
     async def _monitor_task(self) -> None:
@@ -339,6 +365,14 @@ class ThreadJobExecutor:
                     task = asyncio.create_task(self._do_inference_task(msg))
                     self._inference_tasks.add(task)
                     task.add_done_callback(self._inference_tasks.discard)
+
+                if isinstance(msg, proto.JoinTiming) and self._on_join_timing:
+                    self._on_join_timing(msg.timing)
+
+                if isinstance(msg, proto.CreateJobTokenRequest):
+                    token_task = asyncio.create_task(self._do_create_job_token(msg))
+                    self._job_token_tasks.add(token_task)
+                    token_task.add_done_callback(self._job_token_tasks.discard)
         finally:
             # this task is the sole reader of the IPC channel; once it ends, the thread is gone
             # (channel closed) or being torn down (cancelled). resolve the shutdown futures here
@@ -367,5 +401,7 @@ class ThreadJobExecutor:
             extra["job_id"] = self._running_job.job.id
             extra["room"] = self._running_job.job.room.name
             extra["room_id"] = self._running_job.job.room.sid
+            if self._running_job.job.agent_name:
+                extra["agent_name"] = self._running_job.job.agent_name
 
         return extra
