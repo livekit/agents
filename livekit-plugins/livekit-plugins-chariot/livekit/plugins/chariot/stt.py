@@ -56,6 +56,8 @@ KEEPALIVE_INTERVAL = 15.0
 USAGE_INTERVAL = 5.0
 # `recognize()` uploads audio as one file, which the API accepts up to this length
 MAX_RECOGNIZE_SECONDS = 180.0
+# With no pause before its time limit, a session is renewed this long before the limit anyway
+RENEW_MARGIN = 5.0
 
 CLOSE_TIMEOUT = 1.0
 
@@ -296,6 +298,9 @@ class STT(stt.STT):
 class _SessionEnd(stt.RecognizeStream._FlushSentinel):
     """Queued in the input after the audio meant for an expiring session."""
 
+    def __init__(self, connection_no: int) -> None:
+        self.connection_no = connection_no  # the connection it ends; a later one skips it
+
 
 class SpeechStream(stt.SpeechStream):
     """Streams audio over `WSS /v1/asr/ws` and receives interim and final transcripts."""
@@ -321,6 +326,8 @@ class SpeechStream(stt.SpeechStream):
         self._audio_sent = 0.0  # seconds of audio sent on this session
         self._expiring = False  # the server announced the end of this session
         self._renewing = False  # a new session follows once the expiring one has drained
+        self._connection_no = 0  # counts connections, so a session-end marker ends only its own
+        self._renew_timer: asyncio.TimerHandle | None = None  # renews before the limit
 
     def update_options(
         self,
@@ -357,6 +364,7 @@ class SpeechStream(stt.SpeechStream):
 
         async def send_task(ws: _WebSocket) -> None:
             nonlocal closing
+            connection_no = self._connection_no
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
                 num_channels=1,
@@ -364,6 +372,8 @@ class SpeechStream(stt.SpeechStream):
             )
             uncommitted = False  # audio sent since the last commit
             async for data in self._input_ch:
+                if isinstance(data, _SessionEnd) and data.connection_no != connection_no:
+                    continue  # left by a connection that failed before reaching it
                 session_end = isinstance(data, _SessionEnd)
                 flush = isinstance(data, self._FlushSentinel) and not session_end
                 if isinstance(data, rtc.AudioFrame):
@@ -450,18 +460,25 @@ class SpeechStream(stt.SpeechStream):
                     with contextlib.suppress(BaseException):
                         await session
             finally:
+                if self._renew_timer is not None:
+                    self._renew_timer.cancel()  # the renewal deadline was this connection's
+                    self._renew_timer = None
                 if ws is not None:
                     await _close(ws)
 
     def _start_session(self) -> None:
         """Reset per-session state for a new connection."""
+        self._connection_no += 1
         partial = self._partial_text.strip()
         if self._pending_commits or partial:
             # the old connection ended before it finalized what it heard: the words are kept,
             # and an agent waiting on a flush gets them instead of waiting out its timeout
             words = self._partial_words or None
             self._emit_final(partial, words, self._committed_until, self._audio_sent)
-        self._end_speech()  # the next utterance starts with its own START_OF_SPEECH
+        if not self._renewing:
+            # the next utterance starts with its own START_OF_SPEECH; a renewal is no pause
+            # in the speech, so an utterance in progress carries on in the new session
+            self._end_speech()
         self._partial_text = ""
         self._partial_words = []
         self._pending_commits = 0
@@ -470,22 +487,31 @@ class SpeechStream(stt.SpeechStream):
         self._expiring = False
         self._renewing = False
 
-    def _reconnect_at_pause(self) -> None:
-        """Move an expiring session to a new one once nothing heard waits for its final.
+    def _renew_session(self, *, at_limit: bool = False) -> None:
+        """Move an expiring session to a new one, at a pause or, failing that, at its limit.
 
         The session ends where the input reaches the marker queued here: it is sent the audio
         queued before the marker and transcribes it before closing, and the new session gets
-        the audio after it, so no speech is lost. Switching at a pause also keeps an
-        utterance in one session. If the user is still speaking when the session reaches its
-        limit, the server closes it and the stream reconnects as after any dropped connection.
+        the audio after it, so no speech is lost. The switch emits no speech events. It waits
+        for a pause, when nothing heard is waiting for its final, so that an utterance stays
+        in one session, unless the session is about to reach its time limit.
         """
         speaking = bool(self._partial_text.strip() or self._pending_commits)
         if self._opts.server_vad is not None:
             speaking = speaking or self._speaking  # the server's VAD heard speech start
         # once the input has ended, the session's last transcript is still to come
-        if self._expiring and not self._renewing and not speaking and not self._input_ch.closed:
+        if (
+            self._expiring
+            and not self._renewing
+            and (at_limit or not speaking)
+            and not self._input_ch.closed
+        ):
             self._renewing = True
-            self._input_ch.send_nowait(_SessionEnd())
+            self._input_ch.send_nowait(_SessionEnd(self._connection_no))
+
+    def _renew_session_at_limit(self) -> None:
+        self._renew_timer = None
+        self._renew_session(at_limit=True)
 
     async def _connect_ws(self) -> _WebSocket:
         params: dict[str, Any] = {
@@ -631,20 +657,30 @@ class SpeechStream(stt.SpeechStream):
                 self._committed_until = max(self._committed_until, end)
             if event_type == "transcript.committed" or text:
                 self._emit_final(text, words, start, end)
-            if not text or self._opts.server_vad is not None or event_type == "transcript.done":
+            # the end of a session being renewed is no end of the speech
+            renewal = event_type == "transcript.done" and self._renewing
+            speech_ended = (
+                not text or self._opts.server_vad is not None or event_type == "transcript.done"
+            )
+            if speech_ended and not renewal:
                 self._end_speech()
-            self._reconnect_at_pause()
+            self._renew_session()
             return bool(event_type == "transcript.done")
         elif event_type == "input_audio_buffer.speech_started":
             self._start_speech()
         elif event_type == "session.expiring":
-            # reconnect before the session limit closes the connection
+            # renew the session before its time limit closes the connection
+            remaining = float(event.get("seconds_remaining") or 0.0)
             logger.info(
-                "Chariot STT session ends in %s seconds, reconnecting at the next pause",
-                event.get("seconds_remaining"),
+                "Chariot STT session ends in %s seconds, renewing it at the next pause",
+                remaining,
             )
             self._expiring = True
-            self._reconnect_at_pause()
+            self._renew_session()
+            if not self._renewing and self._renew_timer is None:
+                self._renew_timer = asyncio.get_running_loop().call_later(
+                    max(0.0, remaining - RENEW_MARGIN), self._renew_session_at_limit
+                )
         elif event_type == "error":
             error = _utils.error_event(event)
             if "code" in event:
