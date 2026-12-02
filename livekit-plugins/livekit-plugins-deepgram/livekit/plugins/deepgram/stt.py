@@ -677,9 +677,7 @@ class SpeechStream(stt.SpeechStream):
                 await ws.send_str(SpeechStream._CLOSE_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
                 # a mid-write socket drop surfaces here as a raw connection error.
-                # if the close is expected (aclose or the http session closing) just
-                # return; otherwise re-raise as a retryable APIError so _main_task
-                # reconnects, symmetric with recv_task.
+                # report it as a retryable APIError, like recv_task.
                 raise APIConnectionError("deepgram connection closed unexpectedly") from e
 
         @utils.log_exceptions(logger=logger)

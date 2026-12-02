@@ -555,8 +555,8 @@ class SpeechStream(stt.SpeechStream):
                 drain_started.set()
                 await ws.send_str(SpeechStream._CLOSE_STREAM_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
-                # A dropped socket surfaces on the write side first. Expected closes just
-                # return; anything else reconnects through _run, like recv_task.
+                # A dropped socket surfaces on the write side first. Report it as a
+                # retryable APIError, like recv_task.
                 raise APIConnectionError("Smallest AI STT connection closed unexpectedly") from e
 
         @utils.log_exceptions(logger=logger)

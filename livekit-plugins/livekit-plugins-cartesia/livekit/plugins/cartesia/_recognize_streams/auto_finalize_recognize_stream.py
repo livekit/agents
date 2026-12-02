@@ -323,8 +323,8 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         # invocation by the base class) starts fresh. Without this, stale
         # `_speaking=True` silently drops the next turn.start,
         # `_current_transcript` can leak into turn.eager_end / turn.end
-        # transcript fallbacks, and a stale `_drain_started` event makes recv_task
-        # suppress legitimate unexpected-close failures on the new connection.
+        # transcript fallbacks, and a stale `_drain_started` event stops the keepalive
+        # and hides an early close on the new connection from the coordinator.
         self._speaking = False
         self._current_transcript = ""
         self._speech_duration = 0.0
