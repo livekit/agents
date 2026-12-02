@@ -1,0 +1,27 @@
+livekit-agents/livekit/agents/stt/stt.py
+  s_b3b559adb5794d::t_7a486f12e407f1 694
+livekit-plugins/livekit-plugins-assemblyai/livekit/plugins/assemblyai/stt.py
+  s_b3b559adb5794d::t_ab4d92470f8361 47,804-814
+livekit-plugins/livekit-plugins-mistralai/tests/stt_protocol.py
+  s_b3b559adb5794d::t_7aacbd5d98173e 46
+tests/test_plugin_assemblyai_stt.py
+  s_b3b559adb5794d::t_51e246023927af 2192-2212
+tests/test_plugin_google_gemini_stt.py
+  s_b3b559adb5794d::t_b1cfa800852141 77-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "573ce652679445ec0529b8febdc64edd41c0372d",
+  "prompts": {},
+  "sessions": {
+    "s_b3b559adb5794d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_b3b559adb5794d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
