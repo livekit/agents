@@ -72,5 +72,10 @@ Streaming processes input one sentence at a time, so the first audio waits for a
 Inputs longer than 2,000 characters are split across synthesis requests.
 A network error after audio has been emitted can leave the reply incomplete; the plugin does not automatically retry that request.
 
+The plugin supports LiveKit Agents 1.9.0 and later.
+On 1.9.0, a session with TTS-aligned transcripts and transcription synchronization disabled can include unspoken words in captions and conversation history.
+This can occur when synthesis plays some audio, fails before returning any timestamps, and the session stays open.
+Use LiveKit Agents 1.9.1 or later for the [upstream fix](https://github.com/livekit/agents/pull/8775).
+
 Streaming WAV uses 32 kHz mono; streaming MP3 uses 44.1 kHz mono.
 The output format and sample rate cannot be changed after constructing the TTS instance.
