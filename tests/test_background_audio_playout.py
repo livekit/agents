@@ -8,15 +8,20 @@ import pytest
 import pytest_asyncio
 
 from livekit import rtc
-from livekit.agents import BackgroundAudioPlayer
+from livekit.agents import AgentStateChangedEvent, AudioConfig, BackgroundAudioPlayer
 
 pytestmark = pytest.mark.unit
 
 
-@pytest_asyncio.fixture
-async def player() -> AsyncIterator[BackgroundAudioPlayer]:
+@pytest.fixture
+def room() -> MagicMock:
     room = MagicMock(spec=rtc.Room)
     room.local_participant.publish_track = AsyncMock()
+    return room
+
+
+@pytest_asyncio.fixture
+async def player(room: MagicMock) -> AsyncIterator[BackgroundAudioPlayer]:
     player = BackgroundAudioPlayer()
     await player.start(room=room)
     try:
@@ -103,3 +108,48 @@ async def test_zero_sample_sound_finishes_without_playout(player: BackgroundAudi
 
     with patch.object(player._audio_source, "capture_frame", side_effect=blocked_capture):
         await asyncio.wait_for(player.play(empty()).wait_for_playout(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.virtual_time
+async def test_thinking_restarts_while_previous_fade_plays_out(room: MagicMock) -> None:
+    session: rtc.EventEmitter[str] = rtc.EventEmitter()
+    player = BackgroundAudioPlayer(thinking_sound=AudioConfig("thinking.wav", fade_out=0.1))
+    await player.start(room=room, agent_session=session)  # type: ignore[arg-type]
+
+    async def cue(path: str) -> AsyncIterator[rtc.AudioFrame]:
+        while True:
+            yield rtc.AudioFrame.create(48000, 1, 4800)
+
+    async def capture(frame: rtc.AudioFrame) -> None:
+        await asyncio.sleep(frame.duration)
+
+    thinking = AgentStateChangedEvent(old_state="speaking", new_state="thinking")
+    speaking = AgentStateChangedEvent(old_state="thinking", new_state="speaking")
+    try:
+        with (
+            patch(
+                "livekit.agents.voice.background_audio.audio_frames_from_file", side_effect=cue
+            ) as decode,
+            patch.object(player._audio_source, "capture_frame", side_effect=capture),
+            patch.object(
+                type(player._audio_source),
+                "queued_duration",
+                new_callable=PropertyMock,
+                return_value=1.0,
+            ),
+        ):
+            session.emit("agent_state_changed", thinking)
+            await asyncio.sleep(0.15)
+            first = player._thinking_handle
+            assert first is not None
+            session.emit("agent_state_changed", speaking)
+            await asyncio.sleep(0.5)
+            assert not first.done()
+
+            session.emit("agent_state_changed", thinking)
+            await asyncio.sleep(0.01)
+            assert decode.call_count == 2
+            assert not first.done()
+    finally:
+        await player.aclose()

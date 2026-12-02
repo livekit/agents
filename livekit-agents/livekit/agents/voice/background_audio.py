@@ -462,6 +462,9 @@ class BackgroundAudioPlayer:
                     if stop_t is not None and (t - stop_t) >= int(fade_out * frame.sample_rate):
                         break
             finally:
+                # A new thinking cue may start while the previous cue drains locally.
+                if self._thinking_handle is play_handle:
+                    self._thinking_handle = None
                 # A zero-length source has no local playout to wait for.
                 if not t:
                     play_handle._mark_playout_done()
