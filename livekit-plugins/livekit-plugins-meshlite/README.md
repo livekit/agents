@@ -2,7 +2,13 @@
 
 Support for the [MeshLite](https://meshlite.io) avatar: a lip-synced face rendered in the visitor's own browser.
 
-Unlike the other avatar plugins, MeshLite adds no participant and no video track to the room. The agent keeps its own STT, LLM and TTS (or realtime model). The plugin sends the agent's voice to the visitor's page over the avatar data-stream protocol (`lk.audio_stream`, `lk.clear_buffer`, `lk.playback_started`, `lk.playback_finished`), and the MeshLite web SDK on that page plays it in sync with the face. Interruptions and the played-back position work as with the other avatar plugins.
+The agent keeps its own STT, LLM and TTS (or realtime model). The plugin does three things:
+
+1. **Starts the MeshLite session.** With your MeshLite secret key, the agent creates the avatar session on the MeshLite API (`POST /api/v1/client-sessions`). The session token is short-lived, single-use, and bound to your website origin and publishable key.
+2. **Hands the token to the visitor's page only**, through the `meshlite.session_token` RPC. Only the visitor participant gets it; the secret key never enters the room.
+3. **Routes the agent's voice to that page** over the avatar data-stream protocol (`lk.audio_stream`, `lk.clear_buffer`, `lk.playback_started`, `lk.playback_finished`). The MeshLite web SDK plays it in sync with the face. After each reply, the plugin also tells the page the reply language (`meshlite.set_language`: English, French or Mandarin) so the lip model follows the conversation.
+
+MeshLite adds no participant and no video track to the room.
 
 ## Installation
 
@@ -12,7 +18,14 @@ pip install livekit-plugins-meshlite
 
 ## Pre-requisites
 
-The agent side needs no MeshLite key. The visitor's page needs the MeshLite web SDK and a MeshLite session token that your server creates with your MeshLite secret key. See the [MeshLite LiveKit guide](https://meshlite.io/docs#livekit).
+From the [MeshLite console](https://console.meshlite.io): a secret key, a publishable key of the same workspace, your website origin declared in the console, and optionally an avatar id.
+
+```bash
+MESHLITE_API_KEY=ml_sk_...
+MESHLITE_PUBLISHABLE_KEY=ml_pk_...
+MESHLITE_ORIGIN=https://www.example.com
+MESHLITE_AVATAR_ID=...          # optional, workspace default otherwise
+```
 
 ## Usage
 
@@ -22,16 +35,15 @@ from livekit.plugins import meshlite
 
 session = AgentSession(stt=..., llm=..., tts=...)
 
-avatar = meshlite.AvatarSession()  # the first standard participant, or visitor_identity="..."
-await avatar.start(session, room=ctx.room)  # before session.start()
+avatar = meshlite.AvatarSession()  # reads the MESHLITE_* variables above
+await avatar.start(session, room=ctx.room)  # after ctx.connect(), before session.start()
 
 await session.start(agent=..., room=ctx.room)
 ```
 
-On the page, connect with `livekit-client` and hand the room to the web SDK (`controller.attachLiveKit(room)`). Do not subscribe to an agent audio track: the voice arrives as a data stream.
+On the page, connect with `livekit-client`, mount the MeshLite web SDK with a `sessionToken` function that calls the agent's `meshlite.session_token` RPC, and attach the room (`avatar.attachLiveKit(room)`). See the [MeshLite LiveKit guide](https://meshlite.io/docs#livekit).
 
 ## Notes
 
-- `avatar_identity` is the visitor's identity, since the avatar lives in the visitor's page. `aclose()` never removes a participant from the room.
 - Room recordings (egress) do not contain the agent's voice, because no audio track is published.
 - A full example agent with its page: [meshlite-avatar/livekit-plugins-meshlite](https://github.com/meshlite-avatar/livekit-plugins-meshlite/tree/main/examples/browser-avatar).

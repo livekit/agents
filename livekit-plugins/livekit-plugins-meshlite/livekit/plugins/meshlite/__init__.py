@@ -15,22 +15,47 @@
 """MeshLite avatar plugin for LiveKit Agents.
 
 MeshLite renders a lip-synced avatar in the visitor's own browser, with the
-MeshLite web SDK. The agent keeps its own STT, LLM and TTS (or realtime model);
-this plugin routes the agent's voice to the visitor's page::
+MeshLite web SDK. The agent keeps its own STT, LLM and TTS (or realtime model).
+This plugin starts the MeshLite session with your MeshLite secret key, hands
+its single-use token to the visitor's page, and routes the agent's voice to
+that page::
 
     from livekit.plugins import meshlite
 
-    avatar = meshlite.AvatarSession()
+    avatar = meshlite.AvatarSession(origin="https://www.example.com")
     await avatar.start(session, room=ctx.room)
     await session.start(agent=..., room=ctx.room)
 
 See https://meshlite.io/docs#livekit for the page side.
 """
 
-from .avatar import DEFAULT_SAMPLE_RATE, AvatarSession
+from .api import DEFAULT_API_URL, MeshLiteError
+from .avatar import (
+    DEFAULT_SAMPLE_RATE,
+    SESSION_BUSY_ERROR,
+    SESSION_FAILED_ERROR,
+    SESSION_LIMIT_ERROR,
+    SESSION_TOKEN_RPC,
+    SET_LANGUAGE_RPC,
+    AvatarSession,
+)
+from .languages import MESHLITE_LANGUAGES, spoken_language_of
 from .version import __version__
 
-__all__ = ["AvatarSession", "DEFAULT_SAMPLE_RATE", "__version__"]
+__all__ = [
+    "DEFAULT_API_URL",
+    "DEFAULT_SAMPLE_RATE",
+    "MESHLITE_LANGUAGES",
+    "SESSION_BUSY_ERROR",
+    "SESSION_FAILED_ERROR",
+    "SESSION_LIMIT_ERROR",
+    "SESSION_TOKEN_RPC",
+    "SET_LANGUAGE_RPC",
+    "AvatarSession",
+    "MeshLiteError",
+    "__version__",
+    "spoken_language_of",
+]
 
 from livekit.agents import Plugin
 
