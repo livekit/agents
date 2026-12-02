@@ -500,6 +500,63 @@ async def test_prompt_options_are_serialized_in_mocked_stream_request(
     assert session.calls[0]["json"]["prompt"] == expected_prompt
 
 
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (
+            {"prompt_options": PromptOptions(emotion_type="smart")},
+            "ssfm-v21 supports preset emotion only",
+        ),
+        (
+            {"output_options": OutputOptions(volume=0, target_lufs=-16)},
+            "volume and target_lufs cannot be used together",
+        ),
+        (
+            {"prompt_options": PromptOptions(previous_text="Before")},
+            "previous_text and next_text require smart emotion",
+        ),
+    ],
+)
+def test_invalid_options_fail_on_initialization_and_update(
+    options: dict[str, Any], error: str
+) -> None:
+    session = _FakeSession([])
+    with pytest.raises(ValueError, match=error):
+        _make_tts(session, **options)
+
+    speech = _make_tts(session)
+    with pytest.raises(ValueError, match=error):
+        speech.update_options(**options)
+
+    assert session.calls == []
+
+
+async def test_invalid_model_update_keeps_previous_options() -> None:
+    record = _record(_wav_bytes(), words=[])
+    session = _FakeSession([record, record])
+    speech = _make_tts(
+        session,
+        voice="voice-1",
+        model="ssfm-v31",
+        prompt_options=PromptOptions(emotion_type="smart"),
+    )
+    with pytest.raises(ValueError, match="ssfm-v21 supports preset emotion only"):
+        speech.update_options(model="ssfm-v21", voice="voice-2")
+
+    await _synthesize(speech)
+    speech.update_options(model="ssfm-v21", voice="voice-2", prompt_options=PromptOptions())
+    await _synthesize(speech)
+
+    first, second = (call["json"] for call in session.calls)
+    assert (first["model"], first["voice_id"], first["prompt"]["emotion_type"]) == (
+        "ssfm-v31",
+        "voice-1",
+        "smart",
+    )
+    assert (second["model"], second["voice_id"]) == ("ssfm-v21", "voice-2")
+    assert "emotion_type" not in second["prompt"]
+
+
 async def test_character_granularity_uses_character_spans() -> None:
     session = _FakeSession(
         [

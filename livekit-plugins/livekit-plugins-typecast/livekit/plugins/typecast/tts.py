@@ -93,6 +93,13 @@ class _TTSOptions:
     output_options: OutputOptions
     timestamp_granularity: Literal["word", "character"]
 
+    def serialize_options(self) -> tuple[dict[str, object], dict[str, object]]:
+        prompt = self.prompt_options.to_dict()
+        if self.model == "ssfm-v21":
+            if prompt.pop("emotion_type") != "preset":
+                raise ValueError("ssfm-v21 supports preset emotion only")
+        return prompt, self.output_options.to_dict()
+
 
 class TTS(tts.TTS):
     def __init__(
@@ -157,6 +164,7 @@ class TTS(tts.TTS):
             output_options=output,
             timestamp_granularity=timestamp_granularity,
         )
+        self._opts.serialize_options()
         self._session = http_session
 
     @property
@@ -265,16 +273,20 @@ class TTS(tts.TTS):
             and output_options.audio_format != self._opts.output_options.audio_format
         ):
             raise ValueError("audio_format cannot be changed after initialization")
-        if is_given(model):
-            self._opts.model = model
-        if is_given(voice):
-            self._opts.voice = voice
-        if is_given(language):
-            self._opts.language = language
-        if is_given(prompt_options):
-            self._opts.prompt_options = prompt_options
-        if is_given(output_options):
-            self._opts.output_options = output_options
+        options = replace(
+            self._opts,
+            model=model if is_given(model) else self._opts.model,
+            voice=voice if is_given(voice) else self._opts.voice,
+            language=language if is_given(language) else self._opts.language,
+            prompt_options=prompt_options
+            if is_given(prompt_options)
+            else self._opts.prompt_options,
+            output_options=output_options
+            if is_given(output_options)
+            else self._opts.output_options,
+        )
+        options.serialize_options()
+        self._opts = options
 
     def synthesize(
         self,
@@ -453,17 +465,13 @@ class ChunkedStream(tts.ChunkedStream):
         self._last_word_end = None
 
         # Build API payload
-        prompt = self._opts.prompt_options.to_dict()
-        if self._opts.model == "ssfm-v21":
-            if prompt.get("emotion_type") != "preset":
-                raise ValueError("ssfm-v21 supports preset emotion only")
-            prompt.pop("emotion_type")
+        prompt, output = self._opts.serialize_options()
         payload: dict = {
             "text": self._input_text,
             "model": self._opts.model,
             "voice_id": self._opts.voice,
             "prompt": prompt,
-            "output": self._opts.output_options.to_dict(),
+            "output": output,
         }
 
         # Add optional parameters
