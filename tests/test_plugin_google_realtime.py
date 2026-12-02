@@ -116,6 +116,57 @@ async def test_thinking_level_reaches_connect_config(
         assert config.generation_config.thinking_config == thinking_config
 
 
+@pytest.mark.parametrize(
+    ("options", "env_version", "expected"),
+    [
+        # nothing given: v1beta, not google-genai's v1
+        ({}, None, "v1beta"),
+        ({"http_options": types.HttpOptions(timeout=5000)}, None, "v1beta"),
+        # a version the caller gives wins
+        ({"api_version": "v1alpha"}, None, "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="v1alpha")}, None, "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="v1beta")}, "v1alpha", "v1beta"),
+        # so does GOOGLE_GENAI_API_VERSION, which google-genai parses ("beta" is an alias)
+        ({}, "v1alpha", "v1alpha"),
+        ({}, "beta", "v1beta"),
+        # a blank version is no version, not an override of the environment
+        ({"http_options": types.HttpOptions(api_version="")}, "v1alpha", "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="")}, None, "v1beta"),
+        # affective dialog keeps its v1alpha
+        ({"enable_affective_dialog": True}, None, "v1alpha"),
+        # Vertex AI keeps its own default
+        (
+            {
+                "vertexai": True,
+                "project": "test-project",
+                "location": "us-central1",
+                "credentials": AnonymousCredentials(),
+            },
+            None,
+            "v1beta1",
+        ),
+    ],
+)
+async def test_the_client_uses_a_version_that_serves_live_models(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    env_version: str | None,
+    expected: str,
+) -> None:
+    """google-genai defaults the Gemini API to v1, where the Live models 404."""
+    if env_version is None:
+        monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_version)
+    caller_http_options = options.get("http_options")
+    async with _make_session(monkeypatch, model="gemini-4-live", **options) as session:
+        # the version the SDK settled on, after reading the environment
+        assert session._client._api_client._http_options.api_version == expected
+        if caller_http_options is not None:
+            # the caller's options are copied, not changed
+            assert caller_http_options.headers is None
+
+
 def test_gemini_3_8_live_allows_empty_thinking_config() -> None:
     RealtimeModel(
         model="gemini-3.8-live",

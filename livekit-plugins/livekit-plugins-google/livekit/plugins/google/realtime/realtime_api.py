@@ -65,6 +65,11 @@ class _ChatCtxToolResponse(types.LiveClientToolResponse):
 # stop rejecting tool calls after this many in a row to avoid a loop (tool_choice="none")
 MAX_TOOL_CALL_REJECTIONS = 3
 
+# On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
+# google-genai uses when no version is given, where the handshake fails with a bare 404.
+# Only a fallback: api_version, http_options or GOOGLE_GENAI_API_VERSION still wins.
+DEFAULT_GEMINI_API_VERSION = "v1beta"
+
 # Known VertexAI models for the Live API
 # See: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api
 KNOWN_VERTEXAI_MODELS: frozenset[str] = frozenset(
@@ -560,11 +565,21 @@ class RealtimeSession(llm.RealtimeSession):
         ):
             api_version = "v1alpha"
 
-        http_options = self._opts.http_options or types.HttpOptions(
-            timeout=int(self._opts.conn_options.timeout * 1000)
+        http_options = (
+            self._opts.http_options.model_copy()
+            if self._opts.http_options
+            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
         if api_version:
             http_options.api_version = api_version
+        elif not self._opts.vertexai and not http_options.api_version:
+            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
+            # version, and lets any value that isn't None override it, a blank one included.
+            # So a blank version counts as none: leave the variable to the SDK when it is set,
+            # and fall back to v1beta when it isn't.
+            http_options.api_version = (
+                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
+            )
         if not http_options.headers:
             http_options.headers = {}
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
