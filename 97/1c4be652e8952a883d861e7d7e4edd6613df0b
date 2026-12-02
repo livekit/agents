@@ -1,0 +1,25 @@
+livekit-agents/livekit/agents/stt/clock.py
+  s_2a0a0fffca860b::t_13a3ddaef0da6a 137-142,146-149,154-158
+livekit-agents/livekit/agents/stt/stt.py
+  s_2a0a0fffca860b::t_94a9cf385531e2 412,419-429,432,510-516,733,735
+tests/test_plugin_sarvam_stt_streaming.py
+  s_2a0a0fffca860b::t_4cef0a70ed0ff6 1757
+tests/test_stt_base.py
+  s_2a0a0fffca860b::t_b74393a36e2839 1382-1427
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "971c4be652e8952a883d861e7d7e4edd6613df0b",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
