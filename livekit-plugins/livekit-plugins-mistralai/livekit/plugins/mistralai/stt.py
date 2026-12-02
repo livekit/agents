@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, TypedDict
 
 import httpx2  # mistralai raises httpx2.TimeoutException from its http client
+from websockets.exceptions import ConnectionClosed
 
 from livekit import rtc
 from livekit.agents import (
@@ -574,23 +575,26 @@ class SpeechStream(stt.RecognizeStream):
         self._current_text = ""
         self._preflight_text = ""
 
-        async for message in connection._websocket:
-            try:
-                event = json.loads(message)
-            except ValueError:
-                logger.warning("ignoring a message that is not valid json")
-                continue
+        try:
+            async for message in connection._websocket:
+                try:
+                    event = json.loads(message)
+                except ValueError:
+                    logger.warning("ignoring a message that is not valid json")
+                    continue
 
-            if isinstance(event, dict):
-                await self._on_event(connection, event)
-                if event.get("type") == "transcription.done":
-                    # Flushes each have a done response; end_audio has a separate one.
-                    if self._pending_flushes:
+                if isinstance(event, dict):
+                    await self._on_event(connection, event)
+                    if event.get("type") == "transcription.done" and self._pending_flushes:
                         self._pending_flushes -= 1
-                    else:
-                        return
-
-        raise APIConnectionError("Mistral STT closed before transcription.done")
+        except ConnectionClosed:
+            # No transcription.done answers input_audio.end: the server answers each flush,
+            # then drops the socket without a close frame.
+            if not self._audio_ended or self._pending_flushes:
+                raise
+            return
+        if self._pending_flushes:
+            raise APIConnectionError("Mistral STT closed before it answered every flush")
 
     async def _on_event(self, connection: RealtimeConnection, event: dict[str, Any]) -> None:
         event_type = event.get("type")

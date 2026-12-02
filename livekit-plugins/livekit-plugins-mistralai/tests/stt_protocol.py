@@ -1,4 +1,4 @@
-"""Voxtral Realtime: created, update, append, text deltas, end, transcription.done."""
+"""Voxtral Realtime: created, update, append, text deltas, flush and transcription.done, end."""
 
 import asyncio
 import base64
@@ -40,11 +40,11 @@ class Voxtral(Protocol):
                 self.turn_open = True
             await peer.accept_audio(base64.b64decode(event["audio"], validate=True))
         elif kind == "input_audio.end":
+            # The live service sends no transcription.done for the end. It answers the pending
+            # flushes, then drops the socket.
             peer.end_input()
-            if peer.final_offset < len(peer.audio):
-                await peer.finalize()
-            else:
-                peer.send(self.done_message(""), final=True)
+            await peer.finalize()
+            peer.close()
         else:
             assert kind == "input_audio.flush"
             await peer.finalize()
@@ -112,7 +112,6 @@ PROVIDERS = (
         uses_websocket_monitor=False,
         pools_connections=True,
         supports_prewarm=True,
-        completion_on_close=False,
         live_constructor="livekit.plugins.mistralai.stt:STT",
         required_env=("MISTRAL_API_KEY",),
         live_options={"model": "voxtral-mini-transcribe-realtime-2602"},

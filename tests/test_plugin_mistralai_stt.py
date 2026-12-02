@@ -236,10 +236,7 @@ async def test_provider_progress_resets_retries_without_transcript(processing):
     stream._on_provider_progress = None
     stream._num_retries = 2
     stream._pending_flushes = 0
-    from livekit.agents import APIConnectionError
-
-    with pytest.raises(APIConnectionError, match="transcription.done"):
-        await stream._recv_task(Connection())
+    await stream._recv_task(Connection())
     assert stream._num_retries == (0 if processing else 2)
 
 
@@ -396,13 +393,11 @@ async def test_batch_voxtral3_diarization_preserves_speaker_labels():
 @pytest.mark.parametrize(
     "provider_name", ["mistralai", "mistralai_voxtral3", "mistralai_voxtral3_diarized"]
 )
-@pytest.mark.parametrize("completion", ["done", "close", "silent"])
-async def test_flush_completion_cannot_replace_end_audio_completion(
-    provider_name, completion, monkeypatch
-):
+@pytest.mark.parametrize("completion", ["close", "drop", "silent"])
+async def test_end_audio_completes_when_the_server_closes(provider_name, completion, monkeypatch):
     from dataclasses import replace
 
-    from livekit.agents import APIConnectionError, APITimeoutError, stt
+    from livekit.agents import APITimeoutError, stt
     from tests.stt_harness.discovery import provider_by_name
     from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
     from tests.stt_harness.server import json_message
@@ -426,14 +421,15 @@ async def test_flush_completion_cannot_replace_end_audio_completion(
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(collector), 0.05)
         peer = server.connections[0]
-        if completion == "done":
-            peer.send(peer.protocol.done_message(""))
-            await asyncio.wait_for(collector, 1)
-            assert not errors
-        else:
-            if completion == "close":
-                await peer.ws.close()
-            expected = APIConnectionError if completion == "close" else APITimeoutError
-            with pytest.raises(expected):
+        if completion == "silent":
+            with pytest.raises(APITimeoutError):
                 await asyncio.wait_for(collector, 1)
             assert errors and not errors[-1].recoverable
+        else:
+            # the live service drops the socket without a close frame
+            if completion == "drop":
+                peer.abort()
+            else:
+                await peer.ws.close()
+            await asyncio.wait_for(collector, 1)
+            assert not errors
