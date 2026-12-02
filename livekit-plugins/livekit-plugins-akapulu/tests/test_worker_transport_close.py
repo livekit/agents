@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 
 import aiohttp
 from aiohttp import web
+
 from livekit import rtc
 from livekit.agents.voice.avatar import QueueAudioOutput
-
 from livekit.plugins.akapulu.avatar import SAMPLE_RATE, AvatarSession, _WorkerTransportClosed
 
 
@@ -123,9 +123,7 @@ async def test_worker_transport_close_shuts_down_and_second_playout_does_not_han
     )
     avatar._agent_session = session  # type: ignore[assignment]
     avatar._http = aiohttp.ClientSession()
-    avatar._audio_buffer = QueueAudioOutput(
-        sample_rate=SAMPLE_RATE, wait_playback_start=True
-    )
+    avatar._audio_buffer = QueueAudioOutput(sample_rate=SAMPLE_RATE, wait_playback_start=True)
     await avatar._audio_buffer.start()
     avatar._session_id = str(uuid.uuid4())
 
@@ -194,9 +192,7 @@ class _expect_worker_closed:
 
 
 def test_worker_transport_close_shuts_down_and_second_playout_does_not_hang_sync() -> None:
-    asyncio.run(
-        test_worker_transport_close_shuts_down_and_second_playout_does_not_hang()
-    )
+    asyncio.run(test_worker_transport_close_shuts_down_and_second_playout_does_not_hang())
 
 
 if __name__ == "__main__":
