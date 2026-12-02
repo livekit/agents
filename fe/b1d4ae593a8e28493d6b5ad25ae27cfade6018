@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-speechmatics/pyproject.toml
+  s_2a0a0fffca860b::t_462d3c8799dbe7 28-29
+uv.lock
+  s_2a0a0fffca860b::t_9baba4cab478f7 3940,3948
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "feb1d4ae593a8e28493d6b5ad25ae27cfade6018",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
