@@ -1006,14 +1006,14 @@ class SpeechStream(stt.SpeechStream):
             try:
                 await asyncio.wait_for(finish(), timeout=self._conn_options.timeout)
             except (aiohttp.ClientError, ConnectionError):
-                # Already gone, so session.close went unsent: the receive task reports how
-                # the session ended, such as an error event Scribe sent before it closed.
+                # session.close went unsent, so Scribe never confirmed the close. Report the
+                # error Scribe sent before the socket closed (e.g. a fatal error) if any.
                 await asyncio.wait({recv}, timeout=1.0)
-                if not recv.done():
-                    raise APIConnectionError(
-                        "Zoom Scribe Live connection closed unexpectedly"
-                    ) from None
-                recv.result()
+                if recv.done() and recv.exception() is not None:
+                    recv.result()
+                raise APIConnectionError(
+                    "Zoom Scribe Live connection closed unexpectedly"
+                ) from None
             except asyncio.TimeoutError:
                 logger.warning("Zoom Scribe Live did not confirm session.close; closing")
 

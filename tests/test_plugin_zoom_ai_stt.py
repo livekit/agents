@@ -1653,16 +1653,25 @@ async def test_live_turn_detection_none_failed_commit_answers_the_flush(http) ->
 
 
 @pytest.mark.virtual_time
-async def test_live_error_sent_while_the_close_write_fails_is_raised(http) -> None:
+@pytest.mark.parametrize(
+    ("ending", "error"),
+    [("fatal_error", APIStatusError), ("abnormal_close", APIConnectionError)],
+)
+async def test_live_failed_close_write_is_raised(http, ending: str, error: type) -> None:
     stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
     scribe.confirm_close = False
 
     async def fail_on_close(session: MemorySession, event: dict[str, Any]) -> None:
         if event == CLOSE:
-            # Scribe reports a fatal error, then the socket is gone before the write
-            session.reply(
-                {"type": "error", "error": {"code": "x", "message": "boom", "fatal": True}}
-            )
+            # the socket is gone before the write, after a fatal error or without one
+            if ending == "fatal_error":
+                session.reply(
+                    {"type": "error", "error": {"code": "x", "message": "boom", "fatal": True}}
+                )
+            else:
+                session._incoming.put_nowait(
+                    aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
+                )
             await asyncio.sleep(0)
             raise ConnectionResetError("Cannot write to closing transport")
 
@@ -1673,8 +1682,10 @@ async def test_live_error_sent_while_the_close_write_fails_is_raised(http) -> No
     await wait_until(lambda: len(scribe.sessions) == 1, "session")
     scribe.sessions[0].reply({"type": "session.updated"})  # a later fatal error is retryable
     stream.end_input()
-    with pytest.raises(APIStatusError, match="boom") as exc:
+    with pytest.raises(error) as exc:
         await asyncio.wait_for(collector, 5)
+    if ending == "fatal_error":
+        assert "boom" in exc.value.message
 
     # the input is used up: a retry would end a new session cleanly and hide the error
     assert exc.value.retryable is False
