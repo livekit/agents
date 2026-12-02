@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/stt.py
+  s_18cb44a1917b2e::t_32346742ed41d0 50,52-53,400-415
+tests/test_plugin_aws_stt.py
+  s_18cb44a1917b2e::t_cb3d0c387152a5 372-407
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5241e31c45ac4e0a0ebc6d4e7a08dadcb268a825",
+  "prompts": {},
+  "sessions": {
+    "s_18cb44a1917b2e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_18cb44a1917b2e",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
