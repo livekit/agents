@@ -217,9 +217,6 @@ class CartesiaOptions(TypedDict, total=False):
     add_timestamps: bool
     add_phoneme_timestamps: bool
     use_normalized_timestamps: bool
-    # sonic-3 family only. Must be a dictionary LiveKit Inference can access;
-    # an ID from your own Cartesia account won't resolve.
-    pronunciation_dict_id: str
 
 
 class DeepgramOptions(TypedDict, total=False):

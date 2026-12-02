@@ -324,23 +324,12 @@ def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
     assert payload["extra"] == {"style": "calm and warm"}
 
 
-@pytest.mark.parametrize(
-    ("model", "extra"),
-    [
-        (
-            "rime/coda",
-            {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]},
-        ),
-        ("cartesia/sonic-3", {"pronunciation_dict_id": "dict_123"}),
-    ],
-)
-def test_session_create_sends_pronunciation_options_as_extra(
-    model: str, extra: dict[str, Any]
-) -> None:
+def test_session_create_sends_rime_custom_lexicon_as_extra() -> None:
+    extra = {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]}
     tts = _make_tts(
-        model,
+        "rime/coda",
         extra_kwargs=extra,
-        fallback=FallbackModel(model=model, voice="", extra_kwargs=extra),
+        fallback=FallbackModel(model="rime/coda", voice="", extra_kwargs=extra),
     )
 
     payload = _build_session_create_payload(tts._opts)
