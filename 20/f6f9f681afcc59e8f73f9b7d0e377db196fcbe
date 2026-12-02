@@ -1,0 +1,29 @@
+livekit-agents/livekit/agents/stt/stt.py
+  s_9b9d662c4efee7::t_ebaf91e4b74d0b 669-675,678-690,700-702
+tests/test_stt_connection.py
+  s_2a0a0fffca860b::t_ab420e7125a265 5,8,385-418
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "20f6f9f681afcc59e8f73f9b7d0e377db196fcbe",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_9b9d662c4efee7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23748-fece-7530-beb8-4486eda84703",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
