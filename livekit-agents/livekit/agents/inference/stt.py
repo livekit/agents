@@ -89,6 +89,7 @@ SpeechmaticsModels = Literal[
 InworldModels = Literal["inworld/inworld-stt-1",]
 GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
+MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -223,12 +224,30 @@ class OpenAIOptions(TypedDict, total=False):
     noise_reduction: Literal["near_field", "far_field"]
 
 
+class MetaOptions(TypedDict, total=False):
+    """Options for ``meta/muse-voice-transcribe-1.0``, passed as ``extra_kwargs``.
+
+    The service rejects any key not listed here.
+
+    Attributes:
+        keywords: Terms that bias recognition. Up to 1000 terms, each up to 200 characters.
+        language_bias: Languages the audio is expected to contain, as codes (``"es"``) or
+            names. Up to 25 languages.
+        diarize: Label each final transcript with a speaker (``"A"``, ``"B"``, ...).
+            A speaker change ends the turn.
+    """
+
+    keywords: list[str]
+    language_bias: list[str]
+    diarize: bool
+
+
 # Diarization is requested via different extra_kwargs keys across
 # providers. Keep this list in one place so adding a new provider is a
 # single-line change and there's no divergence between __init__ and
 # update_options capability inference.
 _DIARIZATION_EXTRA_KEYS: tuple[str, ...] = (
-    "diarize",  # Deepgram, xAI
+    "diarize",  # Deepgram, xAI, Meta
     "speaker_labels",  # AssemblyAI
     "diarization",  # Speechmatics
 )
@@ -260,9 +279,14 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
-    if _is_openai_model(model):
+    if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
     return None
+
+
+# The gateway refuses a Muse session whose keywords break either limit (MetaOptions).
+_META_MAX_KEYWORDS = 1000
+_META_MAX_KEYWORD_CHARS = 200
 
 
 def _keyterms_extra_for_model(
@@ -270,12 +294,13 @@ def _keyterms_extra_for_model(
     *,
     extra_kwargs: dict[str, Any] | None = None,
     session_keyterms: list[str] | None = None,
+    warn: bool = False,
 ) -> dict[str, Any] | None:
     """Return the provider's keyterm ``extra`` entry: user keyterms (from ``extra_kwargs``)
     merged with the framework ``session_keyterms``.
 
     None if the model has no keyterm prompting, so ``_keyterms_extra_for_model(model) is not
-    None`` is also the capability check.
+    None`` is also the capability check. ``warn`` logs session keyterms that do not fit.
     """
     key = _keyterms_key_for_model(model)
     if key is None:
@@ -295,6 +320,25 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
+    if isinstance(model, str) and model.startswith("meta/"):
+        # configured keywords pass through as given; session terms fill what room is left
+        keywords = list(dict.fromkeys(existing))
+        for term in session_keyterms:
+            if len(keywords) >= _META_MAX_KEYWORDS:
+                break
+            if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
+                keywords.append(term)
+        if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
+            # counts only: session keyterms come from transcripts
+            logger.warning(
+                "dropped %d of %d session keyterms: Muse accepts at most %d keywords "
+                "of up to %d characters each, and configured keywords come first",
+                len(dropped),
+                len(session_keyterms),
+                _META_MAX_KEYWORDS,
+                _META_MAX_KEYWORD_CHARS,
+            )
+        return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
 
 
@@ -513,6 +557,7 @@ STTModels = (
     | InworldModels
     | GoogleModels
     | OpenAIModels
+    | MetaModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -698,6 +743,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: MetaModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[MetaOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -736,6 +799,7 @@ class STT(stt.STT):
             | InworldOptions
             | GoogleOptions
             | OpenAIOptions
+            | MetaOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
@@ -986,7 +1050,10 @@ class STT(stt.STT):
         if keyterms == self._session_keyterms:
             return
         keyterm_extra = _keyterms_extra_for_model(
-            self._opts.model, extra_kwargs=self._opts.extra_kwargs, session_keyterms=keyterms
+            self._opts.model,
+            extra_kwargs=self._opts.extra_kwargs,
+            session_keyterms=keyterms,
+            warn=True,
         )
         if keyterm_extra is None:
             super()._update_session_keyterms(keyterms)  # warn-and-skip for unsupported models
