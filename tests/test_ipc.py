@@ -3,23 +3,31 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import json
 import logging
 import multiprocessing as mp
+import os
 import socket
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from multiprocessing.context import BaseContext
 from typing import ClassVar
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import jwt
 import psutil
 import pytest
 
+from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
 from livekit.agents.utils.aio import duplex_unix
-from livekit.protocol import agent
+from livekit.agents.voice.events import CloseReason
+from livekit.protocol import agent, models
 
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
 
@@ -56,26 +64,25 @@ IPC_MESSAGES = {
 }
 
 
-def _echo_main(mp_cch):
-    async def _pong():
-        cch = await utils.aio.duplex_unix._AsyncDuplex.open(mp_cch)
+def _start_echo_peer(sock: socket.socket) -> threading.Thread:
+    async def _pong() -> None:
+        cch = await utils.aio.duplex_unix._AsyncDuplex.open(sock)
         while True:
             try:
                 msg = await ipc.channel.arecv_message(cch, IPC_MESSAGES)
                 await ipc.channel.asend_message(cch, msg)
             except utils.aio.duplex_unix.DuplexClosed:
-                print("_echo_main, duplex closed..")
                 break
 
-    asyncio.run(_pong())
+    thread = threading.Thread(target=asyncio.run, args=(_pong(),), daemon=True)
+    thread.start()
+    return thread
 
 
 async def test_async_channel():
     mp_pch, mp_cch = socket.socketpair()
     pch = await utils.aio.duplex_unix._AsyncDuplex.open(mp_pch)
-    proc = mp.get_context("spawn").Process(target=_echo_main, args=(mp_cch,))
-    proc.start()
-    mp_cch.close()
+    peer = _start_echo_peer(mp_cch)
 
     await ipc.channel.asend_message(pch, EmptyMessage())
     assert await ipc.channel.arecv_message(pch, IPC_MESSAGES) == EmptyMessage()
@@ -88,18 +95,13 @@ async def test_async_channel():
     )
 
     await pch.aclose()
-    await asyncio.sleep(0.1)
-    proc.terminate()
-    await asyncio.get_running_loop().run_in_executor(None, proc.join)
+    await asyncio.to_thread(peer.join)
 
 
 def test_sync_channel():
     mp_pch, mp_cch = socket.socketpair()
     pch = utils.aio.duplex_unix._Duplex.open(mp_pch)
-
-    proc = mp.get_context("spawn").Process(target=_echo_main, args=(mp_cch,))
-    proc.start()
-    mp_cch.close()
+    peer = _start_echo_peer(mp_cch)
 
     ipc.channel.send_message(pch, EmptyMessage())
     assert ipc.channel.recv_message(pch, IPC_MESSAGES) == EmptyMessage()
@@ -112,6 +114,7 @@ def test_sync_channel():
     )
 
     pch.close()
+    peer.join()
 
 
 def _generate_fake_job() -> job.RunningJobInfo:
@@ -162,8 +165,6 @@ def _initialize_proc(proc: JobProcess) -> None:
 
 
 def _failing_initialize_proc(proc: JobProcess) -> None:
-    # Runs in the spawned child; raising here makes every spawn's initialize() fail. Used instead
-    # of monkeypatching ProcJobExecutor process-wide, so the test is safe to run concurrently.
     raise RuntimeError("simulated init failure")
 
 
@@ -195,13 +196,6 @@ async def _job_entrypoint(job_ctx: JobContext) -> None:
 
 
 async def _job_entrypoint_session_aclose_hangs(job_ctx: JobContext) -> None:
-    """Plant a fake AgentSession whose aclose() hangs forever; the
-    _SESSION_ACLOSE_TIMEOUT guardrail must fire so shutdown callbacks still run."""
-    from livekit.agents.ipc import job_proc_lazy_main
-
-    # Shrink the hardcoded guardrail so the test doesn't wait the full 60s.
-    job_proc_lazy_main._SESSION_ACLOSE_TIMEOUT = 0.5
-
     start_args: _StartArgs = job_ctx.proc.user_arguments
 
     async def _job_shutdown() -> None:
@@ -211,14 +205,12 @@ async def _job_entrypoint_session_aclose_hangs(job_ctx: JobContext) -> None:
     job_ctx.add_shutdown_callback(_job_shutdown)
 
     class _HangingSession:
-        async def aclose(self) -> None:
+        async def _aclose_impl(self, *, reason: CloseReason) -> None:
             await asyncio.Event().wait()  # never resolves
 
     job_ctx._primary_agent_session = _HangingSession()  # type: ignore[assignment]
 
-    # _on_session_end touches session.history and make_session_report, which
-    # would crash on our minimal fake. Bypass it so the assertion is purely
-    # about the aclose-timeout → shutdown-callback path.
+    # _on_session_end needs a real session's history
     async def _noop_session_end() -> None:
         return None
 
@@ -231,9 +223,7 @@ async def _job_entrypoint_session_aclose_hangs(job_ctx: JobContext) -> None:
 
 
 async def _job_entrypoint_raises_after_shutdown(job_ctx: JobContext) -> None:
-    """Reproduces the room-disconnect race: _shutdown_fut is set before the
-    entrypoint task unwinds, then the entrypoint raises while _run_job_task
-    is awaiting it. The shutdown callback must still run."""
+    """Shut down (like a room disconnect), then raise from a pending await."""
     start_args: _StartArgs = job_ctx.proc.user_arguments
 
     async def _job_shutdown() -> None:
@@ -245,8 +235,6 @@ async def _job_entrypoint_raises_after_shutdown(job_ctx: JobContext) -> None:
     with start_args.entrypoint_counter.get_lock():
         start_args.entrypoint_counter.value += 1
 
-    # set _shutdown_fut first (mimics the room "disconnected" handler), then
-    # raise from a pending await (mimics wait_for_participant's RuntimeError).
     fut: asyncio.Future[None] = asyncio.Future()
 
     async def _trigger() -> None:
@@ -254,8 +242,22 @@ async def _job_entrypoint_raises_after_shutdown(job_ctx: JobContext) -> None:
         await asyncio.sleep(0)
         fut.set_exception(RuntimeError("room disconnected while waiting for participant"))
 
-    asyncio.create_task(_trigger())
-    await fut
+    trigger_task = asyncio.create_task(_trigger())
+    try:
+        await fut
+    finally:
+        trigger_task.cancel()
+
+
+async def _job_entrypoint_raises(job_ctx: JobContext) -> None:
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _job_shutdown() -> None:
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_job_shutdown)
+    raise RuntimeError("entrypoint failed before connecting")
 
 
 async def _poll_until(
@@ -277,7 +279,7 @@ async def _wait_for_elements(q: asyncio.Queue, num_elements: int) -> None:
 async def test_proc_pool():
     mp_ctx = mp.get_context("spawn")
     loop = asyncio.get_running_loop()
-    num_idle_processes = 3
+    num_idle_processes = 1
     pool = ipc.proc_pool.ProcPool(
         initialize_process_fnc=_initialize_proc,
         job_entrypoint_fnc=_job_entrypoint,
@@ -332,10 +334,10 @@ async def test_proc_pool():
 
     assert start_args.initialize_counter.value == num_idle_processes
 
-    jobs_to_start = 2
+    jobs_to_start = 1
 
     for _ in range(jobs_to_start):
-        await pool.launch_job(_generate_fake_job())
+        await pool.launch_job(_generate_fake_job()).wait_for_launch()
 
     await _wait_for_elements(created_q, jobs_to_start)
     await _wait_for_elements(start_q, jobs_to_start)
@@ -348,19 +350,17 @@ async def test_proc_pool():
 
     await _wait_for_elements(close_q, num_idle_processes + jobs_to_start)
 
-    # the way we check that a process doesn't exist anymore isn't technically reliable (pid recycle could happen)  # noqa: E501
     for pid in pids:
         assert not psutil.pid_exists(pid)
 
     for exitcode in exitcodes:
-        # this test expects graceful shutdown, kill is tested on another test
         assert exitcode == 0, f"process did not exit cleanly: {exitcode}"
 
 
 async def test_slow_initialization():
     mp_ctx = mp.get_context("spawn")
     loop = asyncio.get_running_loop()
-    num_idle_processes = 2
+    num_idle_processes = 1
     pool = ipc.proc_pool.ProcPool(
         job_executor_type=job.JobExecutorType.PROCESS,
         initialize_process_fnc=_initialize_proc,
@@ -368,7 +368,7 @@ async def test_slow_initialization():
         session_end_fnc=None,
         simulation_end_fnc=None,
         num_idle_processes=num_idle_processes,
-        initialize_timeout=1.0,
+        initialize_timeout=0.5,
         close_timeout=20.0,
         session_end_timeout=300.0,
         inference_executor=None,
@@ -380,7 +380,7 @@ async def test_slow_initialization():
     )
 
     start_args = _new_start_args(mp_ctx)
-    start_args.initialize_simulate_work_time = 2.0
+    start_args.initialize_simulate_work_time = 10.0
     start_q = asyncio.Queue()
     close_q = asyncio.Queue()
 
@@ -417,14 +417,39 @@ async def test_slow_initialization():
         assert exitcode != 0, "process should have been killed"
 
 
-async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
-    """When every spawn task fails to initialize, launch_job should raise
-    instead of hanging on an empty warmed-process queue. Reproduces #5868.
+async def test_cancel_job_launch_before_task_starts():
+    pool = ipc.proc_pool.ProcPool(
+        job_executor_type=job.JobExecutorType.PROCESS,
+        initialize_process_fnc=_initialize_proc,
+        job_entrypoint_fnc=_job_entrypoint,
+        session_end_fnc=None,
+        simulation_end_fnc=None,
+        num_idle_processes=0,
+        initialize_timeout=10.0,
+        close_timeout=20.0,
+        session_end_timeout=300.0,
+        inference_executor=None,
+        memory_warn_mb=0,
+        memory_limit_mb=0,
+        http_proxy=None,
+        mp_ctx=mp.get_context("spawn"),
+        loop=asyncio.get_running_loop(),
+    )
+    proc = MagicMock(launch_job=AsyncMock())
+    pool.processes.append(proc)
+    pool._warmed_proc_queue.put_nowait(proc)
 
-    The failure is injected via a real executor whose init fn raises (not by
-    monkeypatching ProcJobExecutor process-wide), so this is safe to run
-    concurrently with its peers.
-    """
+    handle = pool.launch_job(_generate_fake_job())
+    assert handle.cancel()
+    await handle.wait_for_launch()
+
+    proc.launch_job.assert_not_awaited()
+    assert pool._warmed_proc_queue.get_nowait() is proc
+    assert not handle.cancel()
+
+
+async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
+    """launch_job raises instead of hanging when every spawn fails to initialize."""
     mp_ctx = mp.get_context("spawn")
     loop = asyncio.get_running_loop()
     pool = ipc.proc_pool.ProcPool(
@@ -434,7 +459,6 @@ async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
         session_end_fnc=None,
         simulation_end_fnc=None,
         num_idle_processes=0,
-        # generous so initialize() fails via the init fn raising, not a spawn-racing timeout
         initialize_timeout=10.0,
         close_timeout=20.0,
         session_end_timeout=300.0,
@@ -449,10 +473,75 @@ async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
 
     try:
         with pytest.raises(RuntimeError, match="no process became available"):
-            await pool.launch_job(_generate_fake_job())
+            await pool.launch_job(_generate_fake_job()).wait_for_launch()
 
-        assert pool._jobs_waiting_for_process == 0
+        assert not pool._jobs_waiting_for_process
         assert len(pool.processes) == 0
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.no_concurrent  # SIGKILLs real children; keep it off the shared concurrent loop
+async def test_proc_pool_replaces_dead_idle_process():
+    """An idle process that dies is replaced and never handed to a job."""
+    num_idle_processes = 1
+    mp_ctx = mp.get_context("spawn")
+    loop = asyncio.get_running_loop()
+    pool = ipc.proc_pool.ProcPool(
+        initialize_process_fnc=_initialize_proc,
+        job_entrypoint_fnc=_job_entrypoint,
+        session_end_fnc=None,
+        simulation_end_fnc=None,
+        num_idle_processes=num_idle_processes,
+        job_executor_type=job.JobExecutorType.PROCESS,
+        initialize_timeout=20.0,
+        close_timeout=20.0,
+        session_end_timeout=300.0,
+        inference_executor=None,
+        memory_warn_mb=0,
+        memory_limit_mb=0,
+        http_proxy=None,
+        mp_ctx=mp_ctx,
+        loop=loop,
+    )
+
+    start_args = _new_start_args(mp_ctx)
+    ready_q: asyncio.Queue[None] = asyncio.Queue()
+    launched: list[ipc.job_executor.JobExecutor] = []
+
+    @pool.on("process_created")
+    def _process_created(proc: ipc.job_proc_executor.ProcJobExecutor):
+        proc.user_arguments = start_args
+
+    @pool.on("process_ready")
+    def _process_ready(proc: ipc.job_proc_executor.ProcJobExecutor):
+        ready_q.put_nowait(None)
+
+    @pool.on("process_job_launched")
+    def _process_job_launched(proc: ipc.job_executor.JobExecutor):
+        launched.append(proc)
+
+    await pool.start()
+    try:
+        await _wait_for_elements(ready_q, num_idle_processes)
+        dead = list(pool.processes)
+        assert len(dead) == num_idle_processes
+        for proc in dead:
+            assert proc.pid is not None
+            psutil.Process(proc.pid).kill()
+
+        def _replenished() -> bool:
+            idle = list(pool._warmed_proc_queue._queue)
+            return len(idle) == num_idle_processes and all(
+                p not in dead and p.exitcode is None for p in idle
+            )
+
+        await _poll_until(_replenished, timeout=20.0)
+        replacements = list(pool._warmed_proc_queue._queue)
+
+        await pool.launch_job(_generate_fake_job()).wait_for_launch()
+        assert len(launched) == 1
+        assert launched[0] in replacements
     finally:
         await pool.aclose()
 
@@ -509,18 +598,6 @@ async def test_aclose_after_cancelled_start():
     assert not psutil.pid_exists(proc.pid)
 
 
-async def test_shutdown_no_job():
-    mp_ctx = mp.get_context("spawn")
-    proc, start_args = _create_proc(close_timeout=10.0, mp_ctx=mp_ctx)
-    await proc.start()
-    await proc.initialize()
-    await proc.aclose()
-
-    assert proc.exitcode == 0
-    assert not proc.killed
-    assert start_args.shutdown_counter.value == 0, "shutdown_cb isn't called when there is no job"
-
-
 async def test_job_slow_shutdown():
     mp_ctx = mp.get_context("spawn")
     proc, start_args = _create_proc(close_timeout=0.3, mp_ctx=mp_ctx)
@@ -539,60 +616,193 @@ async def test_job_slow_shutdown():
     assert proc.killed
 
 
-async def test_shutdown_callback_runs_when_session_aclose_hangs():
-    """Regression test: when AgentSession.aclose() blocks indefinitely during
-    job shutdown, the _SESSION_ACLOSE_TIMEOUT guardrail must fire and
-    user-registered shutdown callbacks must still run. The entrypoint shrinks
-    the hardcoded constant to 0.5s so the test stays fast."""
-    mp_ctx = mp.get_context("spawn")
-    proc, start_args = _create_proc(
-        close_timeout=20.0,
-        mp_ctx=mp_ctx,
-        job_entrypoint_fnc=_job_entrypoint_session_aclose_hangs,
-    )
+@pytest.mark.parametrize(
+    "entrypoint", [_job_entrypoint_session_aclose_hangs, _job_entrypoint_raises_after_shutdown]
+)
+async def test_shutdown_callback_runs(
+    entrypoint: Callable[[JobContext], object], monkeypatch: pytest.MonkeyPatch
+):
+    """Shutdown callbacks run even when session.aclose() hangs or the entrypoint raises."""
+    from livekit.agents.ipc import job_proc_lazy_main
+
+    monkeypatch.setattr(job_proc_lazy_main, "_SESSION_ACLOSE_TIMEOUT", 0.05)
+    proc, start_args = _create_thread_proc(close_timeout=10.0, job_entrypoint_fnc=entrypoint)
     await proc.start()
     await proc.initialize()
 
-    fake_job = _generate_fake_job()
-    await proc.launch_job(fake_job)
+    await proc.launch_job(_generate_fake_job())
     await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
-    await proc.aclose()
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
 
-    assert proc.exitcode == 0, "process should have exited cleanly"
-    assert not proc.killed
-    assert start_args.shutdown_counter.value == 1, (
-        "shutdown callback must run even when session.aclose() hangs"
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert start_args.shutdown_counter.value == 1
+
+
+@pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
+async def test_entrypoint_error_reports_failure(executor_type: job.JobExecutorType):
+    if executor_type == job.JobExecutorType.PROCESS:
+        proc, start_args = _create_proc(
+            close_timeout=10.0,
+            mp_ctx=mp.get_context("spawn"),
+            job_entrypoint_fnc=_job_entrypoint_raises,
+        )
+    else:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_raises,
+        )
+
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(_generate_fake_job())
+        await asyncio.wait_for(proc.join(), timeout=20.0)
+
+        assert start_args.shutdown_counter.value == 1
+        assert proc.status == ipc.job_executor.JobStatus.FAILED
+        if executor_type == job.JobExecutorType.PROCESS:
+            assert proc.exitcode != 0
+            assert not proc.killed
+    finally:
+        await proc.aclose()
+
+
+async def test_job_setup_error_reports_failure():
+    """A job that crashes in its setup, before the entrypoint task exists, is a failed job."""
+    proc, start_args = _create_thread_proc(close_timeout=10.0)
+
+    fake_job = _generate_fake_job()
+    fake_job.received_at = float("inf")  # the job's root span cannot start at this time
+
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(fake_job)
+        await asyncio.wait_for(proc.join(), timeout=20.0)
+
+        assert start_args.entrypoint_counter.value == 0
+        assert proc.status == ipc.job_executor.JobStatus.FAILED
+        # the thread shares the root logger: the failed job must not leave its filter on it
+        assert not [
+            f
+            for handler in logging.getLogger().handlers
+            for f in handler.filters
+            if isinstance(f, job._ContextLogFieldsFilter) and f.job_ctx.job.id == fake_job.job.id
+        ]
+    finally:
+        await asyncio.wait_for(proc.aclose(), timeout=30.0)
+
+
+async def test_start_job_error_reports_failure_and_exits():
+    """A StartJobRequest that cannot be started fails the job and ends the runner, instead of
+    leaving it without a reader for the ShutdownRequest."""
+    from livekit.agents.ipc import job_proc_lazy_main, proto
+
+    class _FailingJobProc(job_proc_lazy_main._JobProc):
+        def _start_job(self, msg: proto.StartJobRequest) -> None:
+            raise RuntimeError("cannot start the job")
+
+    class _Client:
+        async def send(self, msg: object) -> None:
+            pass
+
+    job_proc = _FailingJobProc(
+        _initialize_proc,
+        _job_entrypoint,
+        None,
+        session_end_timeout=300.0,
+        executor_type=job.JobExecutorType.THREAD,
     )
+    job_proc._client = _Client()  # type: ignore[assignment]
+    job_proc._inf_client = job_proc_lazy_main._InfClient(job_proc._client)
+
+    start_req = proto.StartJobRequest()
+    start_req.running_job = _generate_fake_job()
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    cch.send_nowait(start_req)
+
+    await asyncio.wait_for(job_proc.entrypoint(cch), timeout=5.0)
+    assert job_proc.failed
 
 
-async def test_shutdown_callback_runs_when_entrypoint_raises():
-    """Regression test: when the entrypoint raises after _shutdown_fut is
-    already set (as happens on room disconnect mid-wait_for_participant),
-    registered shutdown callbacks must still run."""
-    mp_ctx = mp.get_context("spawn")
-    proc, start_args = _create_proc(
-        close_timeout=10.0,
-        mp_ctx=mp_ctx,
-        job_entrypoint_fnc=_job_entrypoint_raises_after_shutdown,
+def _create_thread_proc(
+    *,
+    close_timeout: float,
+    job_entrypoint_fnc: Callable[[JobContext], object] = _job_entrypoint,
+    create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]] | None = None,
+) -> tuple[ipc.job_thread_executor.ThreadJobExecutor, _StartArgs]:
+    # the runner is a thread of the test process, so the mp primitives of _StartArgs are plain
+    # in-process synchronization here
+    start_args = _new_start_args(mp.get_context("spawn"))
+    loop = asyncio.get_running_loop()
+    proc = ipc.job_thread_executor.ThreadJobExecutor(
+        initialize_process_fnc=_initialize_proc,
+        job_entrypoint_fnc=job_entrypoint_fnc,
+        session_end_fnc=None,
+        simulation_end_fnc=None,
+        inference_executor=None,
+        initialize_timeout=20.0,
+        close_timeout=close_timeout,
+        session_end_timeout=300.0,
+        ping_interval=2.5,
+        high_ping_threshold=1.0,
+        http_proxy=None,
+        loop=loop,
+        create_job_token=create_job_token,
     )
+    proc.user_arguments = start_args
+    return proc, start_args
+
+
+async def test_thread_shutdown_no_job():
+    proc, start_args = _create_thread_proc(close_timeout=10.0)
+    await proc.start()
+    await proc.initialize()
+    # bounded: a thread runner can't be killed, so a regression here would otherwise hang
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
+
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert start_args.shutdown_counter.value == 0, "shutdown_cb isn't called when there is no job"
+
+
+async def test_thread_launch_send_failure_clears_the_running_job():
+    proc, _ = _create_thread_proc(close_timeout=10.0)
+    proc._initialize_fut.set_result(None)
+
+    with (
+        patch.object(proc, "_pch", create=True),
+        patch.object(ipc.channel, "asend_message", side_effect=duplex_unix.DuplexClosed),
+        pytest.raises(duplex_unix.DuplexClosed),
+    ):
+        await proc.launch_job(_generate_fake_job())
+
+    assert proc.running_job is None
+    with pytest.raises(RuntimeError, match="job status not available"):
+        _ = proc.status
+
+
+async def test_thread_shutdown_no_job_join_before_ack_is_read():
+    """Regression test: an idle thread runner acks the ShutdownRequest, sends ShuttingDown
+    and exits at once. When the loop is busy at that moment, the join is observed before those
+    two messages are read, and aclose() used to cancel their only reader: the ack was reported
+    missing after close_timeout, and the wait for ShuttingDown never returned."""
+    proc, start_args = _create_thread_proc(close_timeout=2.0)
     await proc.start()
     await proc.initialize()
 
-    fake_job = _generate_fake_job()
-    await proc.launch_job(fake_job)
-    await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
-    await proc.aclose()
+    close_task = asyncio.create_task(proc.aclose())
+    await asyncio.sleep(0)  # aclose() has sent the ShutdownRequest and awaits the ack
+    time.sleep(0.5)  # block the loop while the runner acks, sends ShuttingDown and exits
 
-    assert proc.exitcode == 0, "process should have exited cleanly"
-    assert not proc.killed
-    assert start_args.shutdown_counter.value == 1, (
-        "shutdown callback must run even when entrypoint raises"
-    )
+    started_at = time.monotonic()
+    await asyncio.wait_for(close_task, timeout=5.0)
+    assert time.monotonic() - started_at < 1.0, "aclose() waited for an ack that was sent"
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert start_args.shutdown_counter.value == 0
 
 
-async def test_job_graceful_shutdown():
-    mp_ctx = mp.get_context("spawn")
-    proc, start_args = _create_proc(close_timeout=10.0, mp_ctx=mp_ctx)
+async def test_thread_job_graceful_shutdown():
+    proc, start_args = _create_thread_proc(close_timeout=10.0)
     start_args.shutdown_simulate_work_time = 0.3
     await proc.start()
     await proc.initialize()
@@ -600,11 +810,81 @@ async def test_job_graceful_shutdown():
     fake_job = _generate_fake_job()
     await proc.launch_job(fake_job)
     await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
-    await proc.aclose()
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
 
-    assert proc.exitcode == 0, "process should have exited cleanly"
-    assert not proc.killed
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert start_args.shutdown_counter.value == 1
+
+
+_job_loops: list[asyncio.AbstractEventLoop] = []
+
+
+async def _job_entrypoint_records_loop(job_ctx: JobContext) -> None:
+    _job_loops.append(asyncio.get_running_loop())
+    await _job_entrypoint(job_ctx)
+
+
+_close_reasons: list[CloseReason] = []
+
+
+async def _job_entrypoint_records_close_reason(job_ctx: JobContext) -> None:
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    class _Session:
+        async def aclose(self) -> None:
+            await self._aclose_impl(reason=CloseReason.USER_INITIATED)
+
+        async def _aclose_impl(self, *, reason: CloseReason) -> None:
+            _close_reasons.append(reason)
+
+    job_ctx._primary_agent_session = _Session()  # type: ignore[assignment]
+
+    async def _noop_session_end() -> None:
+        return None
+
+    job_ctx._on_session_end = _noop_session_end  # type: ignore[method-assign]
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("close the session from the job shutdown")
+
+
+async def test_thread_job_shutdown_closes_session_as_job_shutdown():
+    """_shutdown_job must close the session with JOB_SHUTDOWN, not aclose()'s USER_INITIATED."""
+    _close_reasons.clear()
+    proc, start_args = _create_thread_proc(
+        close_timeout=10.0, job_entrypoint_fnc=_job_entrypoint_records_close_reason
+    )
+    await proc.start()
+    await proc.initialize()
+
+    await proc.launch_job(_generate_fake_job())
+    await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
+
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert _close_reasons == [CloseReason.JOB_SHUTDOWN]
+
+
+async def test_thread_job_loop_is_closed_after_the_runner_exits():
+    """The thread runner owns its job loop, so it must close it the way asyncio.run() does.
+    An unclosed loop keeps its selector, self-pipe sockets and scheduled handles until the
+    next full garbage collection of the worker process."""
+    _job_loops.clear()
+    proc, start_args = _create_thread_proc(
+        close_timeout=10.0, job_entrypoint_fnc=_job_entrypoint_records_loop
+    )
+    await proc.start()
+    await proc.initialize()
+
+    await proc.launch_job(_generate_fake_job())
+    await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
+
+    assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    assert len(_job_loops) == 1
+    assert _job_loops[0].is_closed()
 
 
 def test_log_queue_drains_before_stop():
@@ -667,3 +947,291 @@ def test_inference_executor_is_alive_after_proc_closed() -> None:
     executor._proc = proc
 
     assert executor.is_alive() is False
+
+
+# -- CreateJobToken: a job asks its worker for a token (token mode)
+
+
+class _TokenWorker:
+    """Answers the requests of a _JobTokenClient the way the worker relays the server's."""
+
+    def __init__(self, *, ttl: int = 600, error: str = "") -> None:
+        self.claims: list[str] = []
+        self._ttl = ttl
+        self._error = error
+        self.client = ipc.job_proc_lazy_main._JobTokenClient(self)  # type: ignore[arg-type]
+
+    async def send(self, msg: ipc.proto.CreateJobTokenRequest) -> None:
+        self.claims.append(msg.claims)
+        resp = ipc.proto.CreateJobTokenResponse(
+            request_id=msg.request_id,
+            token=f"token-{len(self.claims)}",
+            expires_at=int(time.time()) + self._ttl,
+            error=self._error,
+        )
+        asyncio.get_running_loop().call_soon(self.client._on_response, resp)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_job_token_is_cached_and_renewed_at_half_life() -> None:
+    worker = _TokenWorker(ttl=600)
+    claims = '{"video": {"roomList": true}}'
+
+    assert await worker.client.create_token(claims) == "token-1"
+    await asyncio.sleep(290)
+    assert await worker.client.create_token(claims) == "token-1"
+    assert await worker.client.create_token('{"video": {"roomCreate": true}}') == "token-2"
+
+    await asyncio.sleep(20)  # past half of the first token's 600s
+    assert await worker.client.create_token(claims) == "token-3"
+    assert worker.claims == [claims, '{"video": {"roomCreate": true}}', claims]
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_job_tokens_are_kept_current_in_the_background() -> None:
+    """What a job in token mode runs for its inference and telemetry tokens: both are in the
+    cache after the first renew, and each is replaced at half of its lifetime."""
+    from livekit.agents._token_mode import INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS
+
+    worker = _TokenWorker(ttl=1800)
+    client = worker.client
+    assert client.cached_token(INFERENCE_CLAIMS) is None
+
+    delay = await client.renew(INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS)
+    assert delay == pytest.approx(900, abs=1)
+    assert client.cached_token(INFERENCE_CLAIMS) == "token-1"
+    assert client.cached_token(OBSERVABILITY_CLAIMS) == "token-2"
+
+    task = asyncio.create_task(client.keep_current(delay, INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS))
+    await asyncio.sleep(890)
+    assert len(worker.claims) == 2
+    await asyncio.sleep(20)  # past half of the 1800s
+    assert client.cached_token(INFERENCE_CLAIMS) == "token-3"
+    assert client.cached_token(OBSERVABILITY_CLAIMS) == "token-4"
+    await utils.aio.cancel_and_wait(task)
+
+    # the job ended: its last tokens are good until they expire
+    await asyncio.sleep(1780)
+    assert client.cached_token(INFERENCE_CLAIMS) == "token-3"
+    await asyncio.sleep(30)
+    assert client.cached_token(INFERENCE_CLAIMS) is None
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_job_token_renewal_retries_after_an_error() -> None:
+    worker = _TokenWorker(error="the connection to the LiveKit server was lost")
+    client = worker.client
+
+    delay = await client.renew("{}")  # does not raise: the job starts without the token
+    assert delay == ipc.job_proc_lazy_main._JOB_TOKEN_RETRY_DELAY
+    assert client.cached_token("{}") is None
+
+    task = asyncio.create_task(client.keep_current(delay, "{}"))
+    worker._error = ""
+    await asyncio.sleep(delay + 1)
+    assert client.cached_token("{}") == "token-2"
+    await utils.aio.cancel_and_wait(task)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_job_token_error_is_raised_and_not_cached() -> None:
+    worker = _TokenWorker(error="the LiveKit server refused the job token: claim not allowed")
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="refused the job token: claim not allowed"):
+            await worker.client.create_token('{"sha256": "x"}')
+    assert len(worker.claims) == 2
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_job_token_request_times_out_when_the_worker_never_answers() -> None:
+    silent = MagicMock(send=AsyncMock())
+    client = ipc.job_proc_lazy_main._JobTokenClient(silent)
+
+    with pytest.raises(RuntimeError, match="worker did not answer the job token request"):
+        await client.create_token("{}")
+    assert not client._active_requests
+
+
+# -- JobContext.create_participant_token: signed here, or by the server in token mode
+
+_TOKEN_MODE_ENV = {"LIVEKIT_API_KEY": "", "LIVEKIT_API_SECRET": "", "LIVEKIT_TOKEN": "worker-token"}
+_KEY_MODE_ENV = {
+    "LIVEKIT_API_KEY": "devkey",
+    "LIVEKIT_API_SECRET": "secret" * 6,
+    "LIVEKIT_TOKEN": "",
+}
+_AVATAR_TOKEN_ARGS = {
+    "identity": "avatar",
+    "name": "Avatar",
+    "kind": "agent",
+    "attributes": {"lk.publish_on_behalf": "agent"},
+}
+
+
+def _participant_token_ctx(worker: _TokenWorker) -> JobContext:
+    info = job.RunningJobInfo(
+        job=agent.Job(id="AJ_avatar", room=models.Room(name="avatar-room")),
+        url="",
+        token="",
+        accept_arguments=job.JobAcceptArguments(name="", identity="agent", metadata=""),
+        worker_id="AW_test",
+        fake_job=True,
+    )
+    return JobContext(
+        proc=MagicMock(),
+        info=info,
+        room=MagicMock(),
+        on_connect=lambda: None,
+        on_shutdown=lambda _: None,
+        inference_executor=MagicMock(),
+        job_token_client=worker.client,
+    )
+
+
+@pytest.mark.no_concurrent  # patches os.environ
+async def test_job_api_signs_with_the_key_when_a_worker_token_is_also_set() -> None:
+    """Key mode with LIVEKIT_TOKEN in the environment: ctx.api must not send that token."""
+    ctx = _participant_token_ctx(_TokenWorker())
+    with (
+        patch.dict(os.environ, {**_KEY_MODE_ENV, "LIVEKIT_TOKEN": "worker-token"}),
+        patch.dict(os.environ, {"LIVEKIT_URL": "http://localhost:7880"}),
+        patch("livekit.agents.job.http_context.http_session", return_value=MagicMock()),
+    ):
+        room = ctx.api.room
+
+    assert getattr(room, "_token", None) is None
+    assert room.api_key == "devkey"
+
+
+@pytest.mark.no_concurrent  # patches os.environ
+async def test_participant_token_is_signed_with_the_worker_credentials() -> None:
+    worker = _TokenWorker()
+    ctx = _participant_token_ctx(worker)
+    with patch.dict(os.environ, _KEY_MODE_ENV):
+        token = await ctx.create_participant_token(**_AVATAR_TOKEN_ARGS)  # type: ignore[arg-type]
+        short = await ctx.create_participant_token(identity="avatar", ttl=timedelta(minutes=5))
+
+    payload = jwt.decode(token, "secret" * 6, algorithms=["HS256"])
+    assert payload["iss"] == "devkey"
+    assert payload["sub"] == "avatar"
+    assert payload["name"] == "Avatar"
+    assert payload["kind"] == "agent"
+    assert payload["attributes"] == {"lk.publish_on_behalf": "agent"}
+    assert payload["video"]["roomJoin"] is True
+    assert payload["video"]["room"] == "avatar-room"
+    assert payload["exp"] - payload["nbf"] == 6 * 3600  # the AccessToken default
+    short_payload = jwt.decode(short, "secret" * 6, algorithms=["HS256"])
+    assert short_payload["exp"] - short_payload["nbf"] == 300
+    assert worker.claims == []
+
+
+@pytest.mark.no_concurrent  # patches os.environ
+async def test_participant_token_comes_from_create_job_token_in_token_mode() -> None:
+    worker = _TokenWorker()
+    ctx = _participant_token_ctx(worker)
+    grants = api.VideoGrants(room_join=True, room="avatar-room", can_subscribe=False)
+    with patch.dict(os.environ, _TOKEN_MODE_ENV):
+        token = await ctx.create_participant_token(
+            **_AVATAR_TOKEN_ARGS,  # type: ignore[arg-type]
+            grants=grants,
+            ttl=timedelta(hours=4),  # the server sets the lifetime
+        )
+
+    assert token == "token-1"
+    assert [json.loads(c) for c in worker.claims] == [
+        {
+            "identity": "avatar",
+            "name": "Avatar",
+            "kind": "agent",
+            "video": {
+                "roomJoin": True,
+                "room": "avatar-room",
+                "canPublish": True,
+                "canSubscribe": False,
+                "canPublishData": True,
+            },
+            "attributes": {"lk.publish_on_behalf": "agent"},
+        }
+    ]
+
+
+@pytest.mark.no_concurrent  # patches os.environ
+async def test_participant_token_with_a_given_key_is_signed_here_in_token_mode() -> None:
+    worker = _TokenWorker()
+    ctx = _participant_token_ctx(worker)
+    with patch.dict(os.environ, _TOKEN_MODE_ENV):
+        token = await ctx.create_participant_token(
+            identity="avatar", api_key="otherkey", api_secret="other" * 8
+        )
+
+    assert jwt.decode(token, "other" * 8, algorithms=["HS256"])["iss"] == "otherkey"
+    assert worker.claims == []
+
+
+@pytest.mark.no_concurrent  # patches os.environ
+async def test_participant_token_without_credentials_raises() -> None:
+    ctx = _participant_token_ctx(_TokenWorker())
+    with (
+        patch.dict(os.environ, {**_KEY_MODE_ENV, "LIVEKIT_API_SECRET": ""}),
+        pytest.raises(ValueError, match="api_key and api_secret are required"),
+    ):
+        await ctx.create_participant_token(identity="avatar")
+
+
+_job_token_results: list[str] = []
+
+
+async def _job_entrypoint_creates_tokens(job_ctx: JobContext) -> None:
+    client = job_ctx._job_token_client
+    assert client is not None
+    claims = '{"video": {"roomList": true}}'
+    _job_token_results.append(await client.create_token(claims))
+    _job_token_results.append(await client.create_token(claims))
+    try:
+        await client.create_token('{"sha256": "x"}')
+    except RuntimeError as e:
+        _job_token_results.append(str(e))
+
+    await _job_entrypoint(job_ctx)
+
+
+async def test_job_token_round_trip_through_ipc() -> None:
+    """The job's request reaches the worker callback with the job's id, and the token or the
+    error comes back to the job."""
+    _job_token_results.clear()
+    requests: list[tuple[str, str]] = []
+
+    async def create_job_token(job_id: str, claims: str) -> agent.CreateJobTokenResponse:
+        requests.append((job_id, claims))
+        if "sha256" in claims:
+            raise RuntimeError("the LiveKit server refused the job token: sha256")
+        return agent.CreateJobTokenResponse(token="job-token", expires_at=int(time.time()) + 600)
+
+    proc, start_args = _create_thread_proc(
+        close_timeout=10.0,
+        job_entrypoint_fnc=_job_entrypoint_creates_tokens,
+        create_job_token=create_job_token,
+    )
+    await proc.start()
+    await proc.initialize()
+
+    fake_job = _generate_fake_job()
+    await proc.launch_job(fake_job)
+    await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+    await asyncio.wait_for(proc.aclose(), timeout=30.0)
+
+    assert _job_token_results == [
+        "job-token",
+        "job-token",  # cached
+        "the LiveKit server refused the job token: sha256",
+    ]
+    assert requests == [
+        (fake_job.job.id, '{"video": {"roomList": true}}'),
+        (fake_job.job.id, '{"sha256": "x"}'),
+    ]

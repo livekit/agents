@@ -8,6 +8,9 @@ from collections.abc import Awaitable, Callable
 from multiprocessing.context import BaseContext
 from typing import Any
 
+from livekit.protocol import agent
+
+from .. import _hosted_logs
 from ..job import JobContext, JobProcess, RunningJobInfo
 from ..log import logger
 from ..telemetry import metrics
@@ -39,6 +42,9 @@ class ProcJobExecutor(SupervisedProc):
         http_proxy: str | None,
         mp_ctx: BaseContext,
         loop: asyncio.AbstractEventLoop,
+        on_join_timing: Callable[[agent.JobJoinTiming], None] | None = None,
+        create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
+        | None = None,
     ) -> None:
         super().__init__(
             initialize_timeout=initialize_timeout,
@@ -62,7 +68,10 @@ class ProcJobExecutor(SupervisedProc):
         self._simulation_end_fnc = simulation_end_fnc
         self._session_end_timeout = session_end_timeout
         self._inference_executor = inference_executor
+        self._on_join_timing = on_join_timing
         self._inference_tasks: set[asyncio.Task[None]] = set()
+        self._create_job_token = create_job_token
+        self._job_token_tasks: set[asyncio.Task[None]] = set()
         self._id = shortuuid("PCEXEC_")
 
     @property
@@ -125,8 +134,14 @@ class ProcJobExecutor(SupervisedProc):
                     task = asyncio.create_task(self._do_inference_task(msg))
                     self._inference_tasks.add(task)
                     task.add_done_callback(self._inference_tasks.discard)
+                if isinstance(msg, proto.JoinTiming) and self._on_join_timing:
+                    self._on_join_timing(msg.timing)
+                if isinstance(msg, proto.CreateJobTokenRequest):
+                    token_task = asyncio.create_task(self._do_create_job_token(msg))
+                    self._job_token_tasks.add(token_task)
+                    token_task.add_done_callback(self._job_token_tasks.discard)
         finally:
-            await aio.cancel_and_wait(*self._inference_tasks)
+            await aio.cancel_and_wait(*self._inference_tasks, *self._job_token_tasks)
 
     @log_exceptions(logger=logger)
     async def _supervise_task(self) -> None:
@@ -136,6 +151,8 @@ class ProcJobExecutor(SupervisedProc):
             if self._running_job:
                 metrics.job_ended()
                 self._job_status = JobStatus.SUCCESS if self.exitcode == 0 else JobStatus.FAILED
+            if self._running_job and self.exitcode is not None:
+                _hosted_logs.mark_process_done(self._running_job.job.id)
 
     async def _do_inference_task(self, inf_req: proto.InferenceRequest) -> None:
         if self._inference_executor is None:
@@ -159,6 +176,19 @@ class ProcJobExecutor(SupervisedProc):
                 self._pch,
                 proto.InferenceResponse(request_id=inf_req.request_id, error=str(e)),
             )
+
+    async def _do_create_job_token(self, req: proto.CreateJobTokenRequest) -> None:
+        resp = proto.CreateJobTokenResponse(request_id=req.request_id)
+        try:
+            if self._create_job_token is None or self._running_job is None:
+                raise RuntimeError("cannot create a job token: no running job")
+
+            res = await self._create_job_token(self._running_job.job.id, req.claims)
+            resp.token, resp.expires_at = res.token, res.expires_at
+        except Exception as e:
+            resp.error = str(e)
+
+        await channel.asend_message(self._pch, resp)
 
     async def launch_job(self, info: RunningJobInfo) -> None:
         """start/assign a job to the process"""
@@ -188,5 +218,8 @@ class ProcJobExecutor(SupervisedProc):
         if self._running_job:
             extra["job_id"] = self._running_job.job.id
             extra["room"] = self._running_job.job.room.name
+            extra["room_id"] = self._running_job.job.room.sid
+            if self._running_job.job.agent_name:
+                extra["agent_name"] = self._running_job.job.agent_name
 
         return extra

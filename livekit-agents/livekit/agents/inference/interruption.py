@@ -31,10 +31,11 @@ from livekit import rtc
 
 from .. import utils
 from .._exceptions import APIConnectionError, APIError, APIStatusError
+from .._token_mode import token_mode_token
 from ..log import logger
 from ..metrics.base import InterruptionMetrics, Metadata
 from ..telemetry import trace_types
-from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
+from ..types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from ..utils import (
     AudioArrayBuffer,
     BoundedDict,
@@ -49,12 +50,15 @@ from ._utils import (
 )
 
 SAMPLE_RATE = 16000
-MIN_INTERRUPTION_DURATION = 0.025 * 2  # 25ms per frame, 2 consecutive frames
+MIN_INTERRUPTION_DURATION = 0.025 * 2  # The SDK default maps to two frames
 MAX_AUDIO_DURATION = 3  # 3 seconds
 DETECTION_INTERVAL = 0.1  # 0.1 second
 AUDIO_PREFIX_DURATION = 1.0  # 1.0 second
 REMOTE_INFERENCE_TIMEOUT = 0.7  # 700ms
 _FRAMES_PER_SECOND = 40
+# Do not reconnect after an error. The session falls back to VAD-based
+# interruption instead, which is faster than a reconnect to a slow backend.
+DEFAULT_INTERRUPTION_CONN_OPTIONS = APIConnectOptions(max_retry=0)
 
 
 class InterruptionDetectionError(BaseModel):
@@ -311,7 +315,7 @@ class AdaptiveInterruptionDetector(
             if api_key
             else os.getenv("LIVEKIT_INFERENCE_API_KEY", os.getenv("LIVEKIT_API_KEY", ""))
         )
-        if not lk_api_key:
+        if not lk_api_key and token_mode_token() is None:
             raise ValueError(
                 "api_key is required, either as argument or set LIVEKIT_API_KEY environmental variable"
             )
@@ -321,7 +325,7 @@ class AdaptiveInterruptionDetector(
             if api_secret
             else os.getenv("LIVEKIT_INFERENCE_API_SECRET", os.getenv("LIVEKIT_API_SECRET", ""))
         )
-        if not lk_api_secret:
+        if not lk_api_secret and token_mode_token() is None:
             raise ValueError(
                 "api_secret is required, either as argument or set LIVEKIT_API_SECRET environmental variable"
             )
@@ -388,7 +392,7 @@ class AdaptiveInterruptionDetector(
         return self._session
 
     def stream(
-        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+        self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
     ) -> InterruptionWebSocketStream:
         try:
             stream = InterruptionWebSocketStream(model=self, conn_options=conn_options)
@@ -816,17 +820,29 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                 await self._num_requests.increment()
                 created_at = perf_counter_ns()
                 header = struct.pack("<Q", created_at)  # 8 bytes
-                await ws.send_bytes(header + audio_data.tobytes())
                 self._cache[created_at] = InterruptionCacheEntry(
                     created_at=created_at,
                     speech_input=audio_data,
                 )
+                try:
+                    # Register before yielding so a speech boundary can invalidate this request.
+                    await ws.send_bytes(header + audio_data.tobytes())
+                except BaseException:
+                    self._cache.pop(created_at, None)
+                    raise
 
             closing_ws = True
+            if ws.closed:
+                return
             msg = InterruptionWSSessionCloseMessage(
                 type=InterruptionWSMessageType.SESSION_CLOSE,
             )
-            await ws.send_str(msg.model_dump_json())
+            try:
+                await ws.send_str(msg.model_dump_json())
+            except ConnectionResetError:
+                # aiohttp raises ConnectionResetError (ClientConnectionResetError on newer
+                # versions) if the peer wins the close race. session.close is best-effort.
+                return
 
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             nonlocal closing_ws
@@ -885,15 +901,20 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                         if (
                             overlap_started_at := self._overlap_started_at
                         ) is not None and self._overlap_started:
-                            entry = self._cache.set_or_update(
+                            entry = self._cache.update_value(
                                 created_at,
-                                lambda c=created_at: InterruptionCacheEntry(created_at=c),  # type: ignore[misc]
                                 total_duration=(perf_counter_ns() - created_at) / 1e9,
                                 probabilities=np.array(msg.probabilities, dtype=np.float32),
                                 is_interruption=True,
                                 prediction_duration=msg.prediction_duration,
                                 detection_delay=time.time() - overlap_started_at,
                             )
+                            if entry is None:
+                                logger.trace(
+                                    "ignoring interruption verdict outside the current speech",
+                                    extra={"created_at": created_at},
+                                )
+                                continue
                             if self._user_speech_span:
                                 self._update_user_speech_span(self._user_speech_span, entry)
                                 self._user_speech_span = None
@@ -920,15 +941,20 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                         if (
                             overlap_started_at := self._overlap_started_at
                         ) is not None and self._overlap_started:
-                            entry = self._cache.set_or_update(
+                            entry = self._cache.update_value(
                                 created_at,
-                                lambda c=created_at: InterruptionCacheEntry(created_at=c),  # type: ignore[misc]
                                 total_duration=(perf_counter_ns() - created_at) / 1e9,
                                 prediction_duration=msg.prediction_duration,
                                 probabilities=np.array(msg.probabilities, dtype=np.float32),
                                 is_interruption=False,
                                 detection_delay=time.time() - overlap_started_at,
                             )
+                            if entry is None:
+                                logger.trace(
+                                    "ignoring interruption result outside the current speech",
+                                    extra={"created_at": created_at},
+                                )
+                                continue
                             logger.trace(
                                 "interruption inference done",
                                 extra={
@@ -980,15 +1006,15 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                     self._reconnect_event.clear()
                 finally:
                     closing_ws = True
-                    if ws is not None and not ws.closed:
-                        await ws.close()
-                        ws = None
                     await aio.gracefully_cancel(*tasks, wait_reconnect_task)
                     tasks_group.cancel()
                     try:
                         tasks_group.exception()
                     except asyncio.CancelledError:
                         pass
+                    if ws is not None and not ws.closed:
+                        await ws.close()
+                        ws = None
             finally:
                 closing_ws = True
                 if ws is not None and not ws.closed:
@@ -1055,14 +1081,17 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
 def _estimate_probability(
     probabilities: npt.NDArray[np.float32] | None, window_size: float = MIN_INTERRUPTION_DURATION
 ) -> float:
-    """
-    Estimate the probability of the interruption event based on the probabilities of the frames.
-    The estimated probability is the maximum of the minimum of every window_size consecutive frames.
+    """Estimate the reported interruption probability from the returned frame scores.
+
+    Return the nth-highest score across all frames. Divide ``window_size``
+    in seconds by 0.025 and round up to get n.
+    Return 0.0 if the probabilities are missing or there are fewer than n frames.
+    The server determines the interruption verdict separately.
     """
     if probabilities is None:
         return 0.0
 
-    n_th = math.ceil(window_size / 0.025)  # 25ms per frame
+    n_th = math.ceil(window_size / 0.025)
     if len(probabilities) < n_th:
         return 0.0
 

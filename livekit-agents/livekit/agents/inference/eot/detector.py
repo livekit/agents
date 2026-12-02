@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import aiohttp
 
 from ... import utils
+from ..._token_mode import token_mode_token
 from ...language import LanguageCode
 from ...log import logger
 from ...types import (
@@ -48,9 +50,10 @@ class TurnDetector(_BaseStreamingTurnDetector):
         """
         Args:
             local_fallback: Whether a ``v1`` detector may degrade to the local
-                ``v1-mini`` model when the gateway fails. False keeps it cloud-only,
-                so the mini weights (~108MB, resident for the process' life) are never
-                loaded and turns commit on the endpointing delay instead.
+                ``v1-mini`` model when the gateway fails. False keeps it cloud-only, and
+                turns commit on the endpointing delay instead. The worker still preloads
+                the mini weights (~450MB RSS) under ``forkserver`` unless
+                ``LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0`` is set.
         """
         auto = not is_given(version)
         resolved_version: TurnDetectorVersions = (
@@ -82,9 +85,9 @@ class TurnDetector(_BaseStreamingTurnDetector):
             missing: list[str] = []
             if not lk_base_url:
                 missing.append("LIVEKIT_INFERENCE_URL")
-            if not lk_api_key:
+            if not lk_api_key and token_mode_token() is None:
                 missing.append("LIVEKIT_API_KEY")
-            if not lk_api_secret:
+            if not lk_api_secret and token_mode_token() is None:
                 missing.append("LIVEKIT_API_SECRET")
             if missing:
                 if auto:
@@ -129,6 +132,23 @@ class TurnDetector(_BaseStreamingTurnDetector):
     @property
     def model(self) -> TurnDetectorModels:
         return self._model
+
+    def describe_options(self) -> dict[str, Any]:
+        """What the session report shows for this detector (``telemetry.DescribesOptions``):
+        the model and where it runs, plus the threshold overrides when the user set any.
+        Server-calibrated defaults are not repeated here; credentials and endpoints never."""
+        options: dict[str, Any] = {
+            "model": self.model,
+            "provider": self.provider,
+            "sample_rate": self._opts.sample_rate,
+            "local_fallback": self._local_fallback,
+        }
+        thresholds = self._opts.thresholds
+        if is_given(thresholds.overrides):
+            options["threshold_overrides"] = thresholds.overrides
+        if is_given(thresholds.backchannel_overrides):
+            options["backchannel_threshold_overrides"] = thresholds.backchannel_overrides
+        return options
 
     def _warn_threshold_override(self) -> None:
         thresholds = self._opts.thresholds

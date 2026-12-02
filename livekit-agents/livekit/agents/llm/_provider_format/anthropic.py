@@ -7,7 +7,11 @@ from typing import Any
 
 from livekit.agents import llm
 
-from .utils import convert_mid_conversation_instructions, group_tool_calls
+from .utils import (
+    convert_mid_conversation_instructions,
+    group_tool_calls,
+    parse_tool_call_arguments,
+)
 
 
 @dataclass
@@ -33,7 +37,11 @@ def to_chat_ctx(
         chat_items.extend(group.flatten())
 
     for msg in chat_items:
-        if msg.type == "message" and msg.role == "system" and (text := msg.raw_text_content):
+        if (
+            msg.type == "message"
+            and msg.role in ("system", "developer")
+            and (text := msg.raw_text_content)
+        ):
             system_messages.append(text)
             continue
 
@@ -54,7 +62,7 @@ def to_chat_ctx(
             for c in msg.content:
                 if isinstance(c, llm.ImageContent):
                     content.append(_to_image_content(c))
-                elif isinstance(c, llm.AudioContent):
+                elif isinstance(c, (llm.AudioContent, llm.CacheBreakpoint)):
                     pass
                 elif c:
                     # str or Instructions
@@ -65,7 +73,7 @@ def to_chat_ctx(
                     "id": msg.call_id,
                     "type": "tool_use",
                     "name": msg.name,
-                    "input": json.loads(msg.arguments or "{}"),
+                    "input": parse_tool_call_arguments(msg),
                 }
             )
         elif msg.type == "function_call_output":

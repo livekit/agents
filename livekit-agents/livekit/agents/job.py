@@ -23,8 +23,10 @@ import logging
 import multiprocessing as mp
 import os
 import tempfile
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum, unique
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -33,16 +35,36 @@ from urllib.parse import urlparse
 import aiohttp
 
 from livekit import api, rtc
-from livekit.api.access_token import Claims
+from livekit.api.access_token import AccessToken, Claims, VideoGrants
 from livekit.protocol import agent, models
 
+from ._hosted_logs import JobOutput, logs_handed_off
+from ._token_mode import OBSERVABILITY_CLAIMS, token_mode_token
 from .log import logger
 from .observability import Tagger
-from .telemetry import _upload_session_report, otel_metrics
-from .telemetry.traces import _BufferingHandler, _setup_cloud_tracer, _shutdown_telemetry
+from .telemetry import (
+    _upload_session_report,
+    otel_metrics,
+    rpc as rpc_tracing,
+    session_context,
+    trace_types,
+    utils as telemetry_utils,
+)
+from .telemetry.traces import (
+    _BufferingHandler,
+    _cloud_log_handler,
+    _discard_cloud_tracer,
+    _JobTelemetry,
+    _prepare_cloud_tracer,
+    _set_job_token_source,
+    _setup_cloud_tracer,
+    _shutdown_telemetry,
+)
 from .types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
+    ATTRIBUTE_SIMULATION_JOB_ID,
+    ATTRIBUTE_SIMULATION_RUN_ID,
     ATTRIBUTE_SIMULATOR,
     ATTRIBUTE_SIMULATOR_DISPATCH,
     NotGivenOr,
@@ -68,8 +90,10 @@ def _observability_url(livekit_url: str) -> str | None:
 
 if TYPE_CHECKING:
     from .ipc.inference_executor import InferenceExecutor
+    from .ipc.job_proc_lazy_main import _JobTokenClient
     from .simulation import SimulationContext
     from .voice.agent_session import AgentSession, RecordingOptions
+    from .voice.remote_session import SessionHost
     from .voice.report import SessionReport
 
 
@@ -138,6 +162,23 @@ class RunningJobInfo:
     token: str
     worker_id: str
     fake_job: bool
+    # dispatch timeline, unix seconds; 0.0 when unknown (simulation, console, resumed jobs)
+    received_at: float = 0.0
+    """The worker received the availability request."""
+    accepted_at: float = 0.0
+    """The request handler accepted the job."""
+    assigned_at: float = 0.0
+    """The server's assignment (room token) arrived."""
+    launched_at: float = 0.0
+    """A process was acquired from the pool and handed the job."""
+    # the same instants on the host's monotonic clock, for durations a wall clock step
+    # cannot skew; time.monotonic() is system-wide, so comparable across job processes
+    received_mono: float = 0.0
+    accepted_mono: float = 0.0
+    assigned_mono: float = 0.0
+    launched_mono: float = 0.0
+    launched_warm: bool = False
+    """An idle warmed process took the job; False when one had to be spawned."""
 
 
 DEFAULT_PARTICIPANT_KINDS: list[rtc.ParticipantKind.ValueType] = [
@@ -174,6 +215,9 @@ class _ContextLogFieldsFilter(logging.Filter):
 
 
 class JobContext:
+    _hosted_output: JobOutput | None = None
+    _rejected_recording: tuple[bool, bool] | None = None
+
     _PARTICIPANT_ENTRYPOINT_CALLBACK = Callable[
         ["JobContext", rtc.RemoteParticipant], Coroutine[None, None, None]
     ]
@@ -188,6 +232,7 @@ class JobContext:
         on_connect: Callable[[], None],
         on_shutdown: Callable[[str], None],
         inference_executor: InferenceExecutor,
+        job_token_client: _JobTokenClient | None = None,
     ) -> None:
         self._proc = proc
         self._info = info
@@ -207,12 +252,16 @@ class JobContext:
         self._pending_tasks = list[asyncio.Task[Any]]()
         self._room.on("participant_connected", self._participant_available)
         self._inf_executor = inference_executor
+        self._job_token_client = job_token_client
 
         self._log_fields: dict[str, Any] = {}
         self._log_filter = _ContextLogFieldsFilter(self)
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._primary_agent_session: AgentSession | None = None
+        # owned by the job rather than the session, so on_simulation_end can still be
+        # asked for after the agent ends the call
+        self._session_host: SessionHost | None = None
 
         # Lazily built from the job's simulation attributes; None when not under a
         # simulation. _simulation_resolved guards the one-time parse.
@@ -232,10 +281,20 @@ class JobContext:
             self._session_directory = Path(self._tempdir.name)
 
         self._connected = False
+        # monotonic, the first connect() call: the end of the entrypoint's own work before it
+        self._connect_called_mono = 0.0
+        # monotonic, connect() returned: the SDK returns once the primary transport connected
+        self._connected_mono = 0.0
         self._lock = asyncio.Lock()
         self._tagger = Tagger()
         self._recording_initialized = False
+        self._redaction_enabled = info.job.enable_redaction and self.simulation_context() is None
         self._early_log_handler: _BufferingHandler | None = None
+        # this job's cloud-telemetry registration, set by init_recording():
+        # span/log/metric attribution and upload gating resolve from it (the
+        # OTel providers are shared across possibly-concurrent jobs). None while
+        # the job has no registration to release.
+        self._telemetry_state: _JobTelemetry | None = None
 
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
@@ -249,9 +308,37 @@ class JobContext:
             return
         if not _observability_url(self._info.url):
             return
+        if logs_handed_off():
+            return
 
         self._early_log_handler = _BufferingHandler()
         logging.getLogger().addHandler(self._early_log_handler)
+
+    def _job_token(self, claims: str) -> str | None:
+        """Token mode: the token the job keeps current for ``claims``, if it has one."""
+        if self._job_token_client is None:
+            return None
+        return self._job_token_client.cached_token(claims)
+
+    def _prepare_telemetry(self) -> None:
+        """Have the cloud trace pipeline up before the job's first span; whether anything is
+        uploaded is decided in ``init_recording``, and the job's spans are held until then."""
+        if self._info.fake_job:
+            return
+        obs_url = _observability_url(self._info.url)
+        if not obs_url:
+            return
+        try:
+            if token_mode_token() is not None:
+                _set_job_token_source(self.job.id, lambda: self._job_token(OBSERVABILITY_CLAIMS))
+            _prepare_cloud_tracer(
+                room_id=self.job.room.sid,
+                job_id=self.job.id,
+                agent_name=self.job.agent_name,
+                observability_url=obs_url,
+            )
+        except Exception:
+            logger.exception("failed to prepare the cloud trace pipeline")
 
     def _stop_log_buffering(self) -> None:
         """Remove the buffering handler without replaying."""
@@ -273,14 +360,13 @@ class JobContext:
         if not replay:
             return
 
-        # find the OTLP LoggingHandler that _setup_cloud_tracer just added
-        from opentelemetry.sdk._logs import LoggingHandler
-
-        for h in logging.getLogger().handlers:
-            if isinstance(h, LoggingHandler):
-                for record in handler.buffer:
-                    h.emit(record)
-                break
+        # replay through the framework's own OTLP handler that _setup_cloud_tracer
+        # just attached — the integrator may have their own OTel LoggingHandler on
+        # the root logger, and the buffered records must not be routed into it
+        otlp_handler = _cloud_log_handler()
+        if otlp_handler is not None and otlp_handler in logging.getLogger().handlers:
+            for record in handler.buffer:
+                otlp_handler.emit(record)
 
     async def _on_session_end(self) -> None:
         from .cli import AgentsConsole
@@ -326,12 +412,23 @@ class JobContext:
                     report=report,
                     tagger=self._tagger,
                     http_session=http_context.http_session(),
-                    metadata=self._otel_metadata(report.options.recording_options),
+                    metadata=self._otel_metadata(
+                        report.options.recording_options,
+                        redaction_enabled=self._redaction_enabled,
+                    ),
                 )
             except Exception:
                 logger.exception("failed to upload the session report to LiveKit Cloud")
 
-    def _on_cleanup(self) -> None:
+    async def _on_cleanup(self) -> None:
+        if self._hosted_output is not None and not self._recording_initialized:
+            # no session decided: export, and LiveKit Cloud applies the project setting
+            logs, redaction = self._rejected_recording or (
+                True,
+                self.job.enable_redaction,
+            )
+            self._hosted_output.decide(logs=logs, redaction=redaction)
+
         # if session.start() was never reached and server wanted recording,
         # set up OTLP now and flush buffered crash logs
         if self._early_log_handler is not None and not self._recording_initialized:
@@ -345,8 +442,16 @@ class JobContext:
                 logger.exception("failed to initialize crash log upload")
                 self._stop_log_buffering()
 
-        self._tempdir.cleanup()
-        _shutdown_telemetry()
+        def _cleanup_blocking() -> None:
+            self._tempdir.cleanup()
+            # per job: flushes this job's telemetry, leaves a concurrent job's untouched
+            if self._telemetry_state is not None:
+                _shutdown_telemetry(self.job.id)
+            # a job that never registered still had spans held for it by the gate
+            _discard_cloud_tracer(self.job.id)
+
+        # exporter flushes and the tempdir cleanup block; keep them off the event loop
+        await asyncio.to_thread(_cleanup_blocking)
 
         for handler in self._handlers_with_filter:
             handler.removeFilter(self._log_filter)
@@ -404,6 +509,8 @@ class JobContext:
             events=session._recorded_events,
             chat_history=session.history.copy(),
             model_usage=session.usage.model_usage,
+            agent_name=self.job.agent_name,
+            tags=sorted(self._tagger.tags),
         )
 
         if recorder_io:
@@ -412,6 +519,9 @@ class JobContext:
             if recorder_io.recording_started_at:
                 sr.audio_recording_started_at = recorder_io.recording_started_at
                 sr.duration = sr.timestamp - sr.audio_recording_started_at
+
+        if sr.duration is None and sr.started_at:
+            sr.duration = sr.timestamp - sr.started_at
 
         return sr
 
@@ -423,8 +533,82 @@ class JobContext:
         When starting via the worker, values passed in `WorkerOptions` are exported to
         LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET so this API is always
         usable inside job entrypoints.
+
+        In token mode (LIVEKIT_TOKEN without an API key and secret), each call gets a
+        token with the grants it needs from the server, through the worker.
         """
-        return api.LiveKitAPI(session=http_context.http_session())
+        if self._job_token_client is not None and token_mode_token() is not None:
+            return api.LiveKitAPI(
+                token_provider=self._job_token_client.token_provider,
+                session=http_context.http_session(),
+            )
+
+        # given here: without them LiveKitAPI prefers a LIVEKIT_TOKEN in the environment
+        return api.LiveKitAPI(
+            api_key=os.environ.get("LIVEKIT_API_KEY"),
+            api_secret=os.environ.get("LIVEKIT_API_SECRET"),
+            session=http_context.http_session(),
+        )
+
+    async def create_participant_token(
+        self,
+        *,
+        identity: str,
+        name: str = "",
+        kind: AccessToken.ParticipantKind | None = None,
+        attributes: dict[str, str] | None = None,
+        grants: VideoGrants | None = None,
+        ttl: timedelta | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+    ) -> str:
+        """Creates a token for another participant to join the room, such as an avatar worker.
+
+        The token is signed with ``api_key`` and ``api_secret`` when both are given, else with
+        LIVEKIT_API_KEY and LIVEKIT_API_SECRET. In token mode (LIVEKIT_TOKEN without an API
+        key and secret), the server creates it through the worker and sets its lifetime.
+
+        Args:
+            identity: identity of the participant.
+            name: display name of the participant.
+            kind: participant kind, such as ``"agent"``.
+            attributes: participant attributes.
+            grants: video grants; defaults to joining the job's room.
+            ttl: lifetime of a token signed here; defaults to that of ``AccessToken``.
+                Ignored in token mode.
+            api_key: API key to sign with, in place of LIVEKIT_API_KEY.
+            api_secret: API secret to sign with, in place of LIVEKIT_API_SECRET.
+        """
+        if grants is None:
+            grants = VideoGrants(room_join=True, room=self._info.job.room.name)
+
+        if (
+            not (api_key and api_secret)
+            and self._job_token_client is not None
+            and token_mode_token() is not None
+        ):
+            claims = Claims(
+                identity=identity, name=name, kind=kind or "", video=grants, attributes=attributes
+            )
+            return await self._job_token_client.token_provider(claims)
+
+        api_key = api_key or os.getenv("LIVEKIT_API_KEY")
+        api_secret = api_secret or os.getenv("LIVEKIT_API_SECRET")
+        if not api_key or not api_secret:
+            raise ValueError(
+                "api_key and api_secret are required to create a participant token: pass them, "
+                "or set LIVEKIT_API_KEY and LIVEKIT_API_SECRET"
+            )
+
+        token = AccessToken(api_key, api_secret)
+        token.with_identity(identity).with_name(name).with_grants(grants)
+        if kind is not None:
+            token.with_kind(kind)
+        if attributes is not None:
+            token.with_attributes(attributes)
+        if ttl is not None:
+            token.with_ttl(ttl)
+        return token.to_jwt()
 
     @property
     def proc(self) -> JobProcess:
@@ -576,6 +760,10 @@ class JobContext:
             async def wrapper(_: str) -> None:
                 await callback()  # type: ignore
 
+            # the job_shutdown trace labels callbacks by name and tells framework ones by module
+            wrapper.__name__ = getattr(callback, "__name__", wrapper.__name__)
+            wrapper.__qualname__ = getattr(callback, "__qualname__", wrapper.__qualname__)
+            wrapper.__module__ = getattr(callback, "__module__", wrapper.__module__)
             self._shutdown_callbacks.append(wrapper)
 
     async def wait_for_participant(
@@ -595,7 +783,15 @@ class JobContext:
         if not self._room.isconnected():
             await self.connect()
 
-        return await wait_for_participant(self._room, identity=identity, kind=kind)
+        # nests under session_start when the session is starting, else the ambient context
+        with session_context.session_span(
+            "wait_for_participant",
+            attributes={trace_types.ATTR_ROOM_IO_PARTICIPANT_FILTER: identity is not None},
+            job_ctx=self,
+        ) as span:
+            participant = await wait_for_participant(self._room, identity=identity, kind=kind)
+            span.set_attributes(telemetry_utils.participant_attributes(participant))
+            return participant
 
     @deprecate_params({"e2ee": "Use `encryption` instead."})
     async def connect(
@@ -619,6 +815,7 @@ class JobContext:
         async with self._lock:
             if self._connected:
                 return
+            self._connect_called_mono = self._connect_called_mono or time.monotonic()
 
             encryption = encryption or e2ee
             room_options = rtc.RoomOptions(
@@ -628,7 +825,28 @@ class JobContext:
                 single_peer_connection=single_peer_connection,
             )
 
-            await self._room.connect(self._info.url, self._info.token, options=room_options)
+            with session_context.session_span(
+                "room_connect",
+                attributes={
+                    trace_types.ATTR_ROOM_NAME: self._info.job.room.name,
+                    trace_types.ATTR_ROOM_SID: self._info.job.room.sid,
+                    trace_types.ATTR_ROOM_AUTO_SUBSCRIBE: AutoSubscribe(auto_subscribe).value,
+                    trace_types.ATTR_ROOM_E2EE: encryption is not None,
+                },
+                job_ctx=self,
+            ) as connect_span:
+                await self._room.connect(self._info.url, self._info.token, options=room_options)
+                self._connected_mono = time.monotonic()
+                connect_span.set_attributes(
+                    {
+                        trace_types.ATTR_PARTICIPANT_ID: self._room.local_participant.sid,
+                        trace_types.ATTR_PARTICIPANT_IDENTITY: self._room.local_participant.identity,  # noqa: E501
+                        trace_types.ATTR_ROOM_REMOTE_PARTICIPANT_COUNT: len(
+                            self._room.remote_participants
+                        ),
+                    }
+                )
+            rpc_tracing.install(self._room.local_participant)
             self._on_connect()
 
             # Always registered: the callback ignores participants without the
@@ -797,11 +1015,34 @@ class JobContext:
         self._participant_entrypoints.append((entrypoint_fnc, kind))
 
     def init_recording(self, options: RecordingOptions) -> None:
+        self._init_recording(options)
+
+    def _init_recording(
+        self, options: RecordingOptions, *, export_job_log_file: bool | None = None
+    ) -> None:
+        """Set up recording for the job.
+
+        Args:
+            options: What this SDK uploads to LiveKit Cloud.
+            export_job_log_file: Whether the job's hosted log file is exported. ``None``
+                follows ``options["logs"]``.
+        """
+        redaction_enabled = options.get("redaction", False) or (
+            self.job.enable_redaction and self.simulation_context() is None
+        )
+        logs = options.get("logs", True) if export_job_log_file is None else export_job_log_file
+        if redaction_enabled and options.get("audio", True) and not options.get("transcript", True):
+            self._rejected_recording = (logs, redaction_enabled)
+            raise ValueError("audio upload requires transcript upload when redaction is enabled")
+        if self._hosted_output is not None and not self._recording_initialized:
+            self._hosted_output.decide(logs=logs, redaction=redaction_enabled)
+
         if self._recording_initialized:
             self._stop_log_buffering()
             return
 
         self._recording_initialized = True
+        self._redaction_enabled = redaction_enabled
 
         needs_cloud = (
             options.get("traces", True)
@@ -815,14 +1056,14 @@ class JobContext:
             return
 
         logger.debug("configuring session recording")
-        _setup_cloud_tracer(
+        self._telemetry_state = _setup_cloud_tracer(
             room_id=self.job.room.sid,
             job_id=self.job.id,
             agent_name=self.job.agent_name,
             observability_url=obs_url,
             enable_traces=options["traces"],
             enable_logs=options["logs"],
-            metadata=self._otel_metadata(options),
+            metadata=self._otel_metadata(options, redaction_enabled=redaction_enabled),
         )
         # init_recording is typically called during session.start(), at which point a bunch of
         # the logs would have already been emitted. we want to capture all of the logs as it
@@ -869,11 +1110,23 @@ class JobContext:
     def token_claims(self) -> Claims:
         return api.TokenVerifier().verify(self._info.token, verify_signature=False)
 
-    def _otel_metadata(self, options: RecordingOptions | None = None) -> dict[str, Any] | None:
+    def _otel_metadata(
+        self, options: RecordingOptions | None = None, *, redaction_enabled: bool = False
+    ) -> dict[str, Any] | None:
         metadata: dict[str, Any] = {}
-        if self.simulation_context() is not None:
+        if (sim := self.simulation_context()) is not None:
             metadata[ATTRIBUTE_SIMULATION_ENABLED] = True
-        if options and options.get("redaction", False):
+            # The run/job ids ride every span and log so a run can be aggregated as a
+            # whole. Omitted when blank rather than sent empty: an absent attribute
+            # reads as "not a simulation" downstream, an empty one as a run named "".
+            if sim.simulation_run_id:
+                metadata[ATTRIBUTE_SIMULATION_RUN_ID] = sim.simulation_run_id
+            if sim.simulation_job_id:
+                metadata[ATTRIBUTE_SIMULATION_JOB_ID] = sim.simulation_job_id
+        # stamped on every span and log so redaction can be resolved per-record, off the
+        # record itself, rather than from the ambient job context. Takes the resolved
+        # flag so project-wide redaction counts, not just the per-session option.
+        if redaction_enabled or (options and options.get("redaction", False)):
             metadata[ATTRIBUTE_REDACTION_ENABLED] = True
         return metadata or None
 

@@ -8,7 +8,11 @@ from typing import Any, Literal
 from livekit.agents import llm
 from livekit.agents.log import logger
 
-from .utils import convert_mid_conversation_instructions, group_tool_calls
+from .utils import (
+    convert_mid_conversation_instructions,
+    group_tool_calls,
+    parse_tool_call_arguments,
+)
 
 
 @dataclass
@@ -21,8 +25,11 @@ def to_chat_ctx(
     *,
     inject_dummy_user_message: bool = True,
     thought_signatures: dict[str, bytes] | None = None,
+    merge_dynamic_instructions: bool = True,
 ) -> tuple[list[dict], GoogleFormatData]:
-    chat_ctx = convert_mid_conversation_instructions(chat_ctx)
+    chat_ctx = convert_mid_conversation_instructions(
+        chat_ctx, merge_dynamic_instructions=merge_dynamic_instructions
+    )
 
     turns: list[dict] = []
     system_messages: list[str] = []
@@ -30,7 +37,11 @@ def to_chat_ctx(
     parts: list[dict] = []
 
     for msg in itertools.chain(*(group.flatten() for group in group_tool_calls(chat_ctx))):
-        if msg.type == "message" and msg.role == "system" and (text := msg.raw_text_content):
+        if (
+            msg.type == "message"
+            and msg.role in ("system", "developer")
+            and (text := msg.raw_text_content)
+        ):
             system_messages.append(text)
             continue
 
@@ -53,7 +64,7 @@ def to_chat_ctx(
             for content in msg.content:
                 if isinstance(content, llm.ImageContent):
                     parts.append(_to_image_part(content))
-                elif isinstance(content, llm.AudioContent):
+                elif isinstance(content, (llm.AudioContent, llm.CacheBreakpoint)):
                     pass
                 elif content and isinstance(content, dict):
                     parts.append({"text": json.dumps(content)})
@@ -65,7 +76,7 @@ def to_chat_ctx(
                 "function_call": {
                     "id": msg.call_id,
                     "name": msg.name,
-                    "args": json.loads(msg.arguments or "{}"),
+                    "args": parse_tool_call_arguments(msg),
                 }
             }
             # Inject thought_signature if available (Gemini 3 multi-turn function calling)
@@ -92,9 +103,9 @@ def to_chat_ctx(
         if turn["role"] == "tool":
             turn["role"] = "user"
 
-    # Gemini requires the last message to end with user's turn before they can generate
-    # allow tool role since we update it to user in the previous step
-    if inject_dummy_user_message and current_role not in ("user", "tool"):
+    # Gemini needs the last serialized turn to be a user turn. An input message
+    # with no serializable parts may not have produced a turn.
+    if inject_dummy_user_message and (not turns or turns[-1]["role"] != "user"):
         turns.append({"role": "user", "parts": [{"text": "."}]})
 
     return turns, GoogleFormatData(system_messages=system_messages)
@@ -129,39 +140,28 @@ def to_fnc_ctx(
     tools: list[dict[str, Any]] = []
     for tool in tool_ctx.function_tools.values():
         if isinstance(tool, llm.RawFunctionTool):
-            info = tool.info
-            schema = {
-                "name": info.name,
-                "description": info.raw_schema.get("description", ""),
-            }
-            if use_parameters_json_schema:
-                schema["parameters_json_schema"] = info.raw_schema.get("parameters", {})
-            else:
-                # Gemini Live doesn't support parameters_json_schema, use the simplified JSON Schema instead
-                # see: https://github.com/googleapis/python-genai/issues/1147
-                from livekit.plugins.google.utils import _GeminiJsonSchema
+            name = tool.info.name
+            description = tool.info.raw_schema.get("description", "")
+            # a raw schema is author-written and goes through as it is
+            json_schema: dict[str, Any] | None = tool.info.raw_schema.get("parameters")
+        else:
+            fnc = llm.utils.build_legacy_openai_schema(tool, internally_tagged=True)
+            name, description = fnc["name"], fnc["description"]
+            # this builder always writes an object; an empty one means no arguments
+            json_schema = fnc["parameters"] if fnc["parameters"].get("properties") else None
 
-                schema["parameters"] = (
-                    _GeminiJsonSchema(info.raw_schema.get("parameters", {})).simplify() or None
-                )
-
-            if tool_behavior is not None:
-                schema["behavior"] = tool_behavior
-            tools.append(schema)
-
-        elif isinstance(tool, llm.FunctionTool):
+        schema: dict[str, Any] = {"name": name, "description": description}
+        if use_parameters_json_schema:
+            schema["parameters_json_schema"] = json_schema or None
+        else:
+            # older Gemini Live models don't support parameters_json_schema, use the simplified
+            # JSON Schema instead, see: https://github.com/googleapis/python-genai/issues/1147
             from livekit.plugins.google.utils import _GeminiJsonSchema
 
-            fnc = llm.utils.build_legacy_openai_schema(tool, internally_tagged=True)
-            json_schema = _GeminiJsonSchema(fnc["parameters"]).simplify()
+            schema["parameters"] = _GeminiJsonSchema(json_schema or {}).simplify() or None
 
-            schema = {
-                "name": fnc["name"],
-                "description": fnc["description"],
-                "parameters": json_schema or None,
-            }
-            if tool_behavior is not None:
-                schema["behavior"] = tool_behavior
-            tools.append(schema)
+        if tool_behavior is not None:
+            schema["behavior"] = tool_behavior
+        tools.append(schema)
 
     return tools
