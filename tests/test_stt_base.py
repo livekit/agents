@@ -1513,8 +1513,11 @@ async def test_reverse_remap_has_no_stream_position_before_the_retained_history(
 
     assert stream._input_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
     assert reverse(_transcript(30.2, 30.8).alternatives[0]) is None
+    # a segment in the retained history has a position, unless one of its words is older
+    assert reverse(_transcript(30.0 + 700.98, 30.0 + 700.99).alternatives[0]) is not None
     old_word = [TimedString("hello", start_time=30.2, end_time=30.8)]
-    assert reverse(_transcript(0.0, 730.99, words=old_word).alternatives[0]) is None
+    stale = _transcript(30.0 + 700.98, 30.0 + 700.99, words=old_word).alternatives[0]
+    assert reverse(stale) is None
     # a start of 0 is a known time when the end is known
     assert reverse(_transcript(0.0, 730.99).alternatives[0]) is None
     # frame 70 was captured from 700.98 to 701.0
