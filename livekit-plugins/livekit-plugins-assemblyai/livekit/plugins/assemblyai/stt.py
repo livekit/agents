@@ -197,8 +197,8 @@ class STT(stt.STT):
                 normalization are dropped, preserving order. One code biases the model
                 toward that language — several codes, toward that set — instead of
                 automatically detecting/code-switching across all supported languages.
-                At most 10 codes, except on universal-3-6-pro; 'multi' (the unsteered
-                multilingual default) cannot be combined with other codes. Leave unset to
+                Accepts at most 10 codes after normalization and deduplication.
+                Use 'multi' (the unsteered multilingual default) on its own. Leave unset to
                 use the model's default multilingual behavior. Only supported with the
                 Universal-3 Pro family models. Can be updated mid-session via
                 ``update_options``; pass an empty list (or empty string) there to clear
