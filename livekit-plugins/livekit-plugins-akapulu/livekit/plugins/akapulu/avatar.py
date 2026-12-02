@@ -118,6 +118,9 @@ class AvatarSession(BaseAvatarSession):
         self._video_watch_atask: asyncio.Task | None = None
         self._closed = False
         self._send_lock = asyncio.Lock()
+        # One-shot: worker loss / video-ready failure ends the AgentSession.
+        self._worker_loss_handled = False
+        self._loss_drain_atask: asyncio.Task | None = None
 
     @property
     def avatar_identity(self) -> str:
@@ -251,18 +254,28 @@ class AvatarSession(BaseAvatarSession):
         task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     async def _on_worker_transport_lost(self) -> None:
-        """Mark active speech interrupted, then finish outstanding playout.
+        """Interrupt the active reply, finish playout, and end the session.
 
         ``notify_playback_finished(interrupted=True)`` alone is not enough:
         generation only truncates chat history when the speech handle itself is
         interrupted. Interrupt the session first so unheard suffix is not saved
         as a full reply.
 
+        After that, ``_main_task`` ends and nothing restarts the forwarder, but
+        ``QueueAudioOutput`` from ``start()`` would still be the session audio
+        tail. Later replies would queue into nobody and hang on
+        ``wait_for_playout``. The avatar is the only audio path, so end the
+        ``AgentSession`` with ``shutdown(drain=False)`` instead of leaving a
+        dead sink. Also close the queue channel so a raced capture cannot hang
+        ``wait_for_playout`` either.
+
         Do not set ``_idle_event`` here. That would wake the audio forwarder into
         its successful ``interrupted=False`` path while the room is still up.
-        Caller must cancel sibling worker tasks first; interrupted playout is
-        reported only from this path.
+        When called from ``_main_task``, siblings are already cancelled.
         """
+        if self._worker_loss_handled:
+            return
+        self._worker_loss_handled = True
         session = self._agent_session
         if session is not None:
             try:
@@ -272,9 +285,36 @@ class AvatarSession(BaseAvatarSession):
                     "akapulu avatar session interrupt skipped after worker loss",
                     exc_info=True,
                 )
+            # End the call: no reconnect path; a dead worker must not leave the
+            # queue as a hung audio tail for later replies.
+            session.shutdown(drain=False)
         # Interrupt schedules clear_buffer asynchronously; finish here so
         # wait_for_playout cannot hang if that task has not run yet.
         self._finish_pending_playback(interrupted=True)
+        # Unblock connect-phase waits (video ready / audio open) and stop the
+        # forwarder iterator if it is still mid-wait on the queue.
+        self._audio_ready.set()
+        self._call_ready.set()
+        if self._audio_buffer is not None:
+            self._audio_buffer._data_ch.close()
+        if self._audio_ws is not None and not self._audio_ws.closed:
+            await self._audio_ws.close()
+        # A capture that races after close can still bump pending playback in
+        # QueueAudioOutput before ChanClosed; drain those until aclose.
+        if self._loss_drain_atask is None:
+            self._loss_drain_atask = asyncio.create_task(
+                self._drain_pending_after_worker_loss(),
+                name="AkapuluAvatar._drain_pending_after_worker_loss",
+            )
+            self._loss_drain_atask.add_done_callback(
+                lambda t: t.exception() if not t.cancelled() else None
+            )
+
+    async def _drain_pending_after_worker_loss(self) -> None:
+        """Finish any pending playout left after the worker is gone."""
+        while not self._closed:
+            self._finish_pending_playback(interrupted=True)
+            await asyncio.sleep(0.05)
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         if (
@@ -406,12 +446,23 @@ class AvatarSession(BaseAvatarSession):
     def _on_video_watch_done(self, task: asyncio.Task) -> None:
         if task.cancelled():
             return
+        if self._closed or self._ready_emitted or self._worker_loss_handled:
+            return
         exc = task.exception()
         if exc is not None:
             logger.exception(
                 "akapulu avatar video watch failed before call_is_ready",
                 exc_info=exc,
             )
+        else:
+            logger.error("akapulu avatar video watch ended without call_is_ready")
+        # Same hung-tail problem as worker socket loss: _forward_audio waits on
+        # _call_ready forever and later replies never finish playout.
+        loss_task = asyncio.create_task(
+            self._on_worker_transport_lost(),
+            name="AkapuluAvatar._on_worker_transport_lost_from_video_watch",
+        )
+        loss_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
     async def _find_avatar_participant(self) -> rtc.Participant:
         assert self._room is not None
@@ -665,7 +716,9 @@ class AvatarSession(BaseAvatarSession):
                     if "video" in body:
                         raise RuntimeError("akapulu avatar session still has a video socket")
                     audio_url = body.get("audio")
-                    if not isinstance(audio_url, str) or not audio_url.startswith("wss://"):
+                    if not isinstance(audio_url, str) or not (
+                        audio_url.startswith("wss://") or audio_url.startswith("ws://")
+                    ):
                         raise RuntimeError("akapulu avatar audio URL is missing")
                     break
                 raise RuntimeError(f"akapulu avatar session type is {kind!r}")
@@ -814,6 +867,9 @@ class AvatarSession(BaseAvatarSession):
         self._audio_ready.set()
         self._call_ready.set()
         self._finish_pending_playback(interrupted=True)
+        if self._loss_drain_atask is not None and not self._loss_drain_atask.done():
+            await utils.aio.cancel_and_wait(self._loss_drain_atask)
+            self._loss_drain_atask = None
         if self._audio_ws is not None and not self._audio_ws.closed:
             await self._audio_ws.close()
             self._audio_ws = None

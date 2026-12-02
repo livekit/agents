@@ -169,12 +169,31 @@ def test_worker_transport_close_interrupts_session_then_raises() -> None:
     )[0]
     if "await session.interrupt(force=True)" not in lost:
         raise RuntimeError("worker transport loss must interrupt the AgentSession speech handle")
+    if "session.shutdown(drain=False)" not in lost:
+        raise RuntimeError(
+            "worker transport loss must shutdown the AgentSession so later "
+            "replies do not hang on QueueAudioOutput wait_for_playout"
+        )
+    if "_data_ch.close()" not in lost:
+        raise RuntimeError("worker transport loss must close the audio queue channel")
+    if "_drain_pending_after_worker_loss" not in lost:
+        raise RuntimeError(
+            "worker transport loss must drain pending playout after the queue closes"
+        )
     if "_finish_pending_playback(interrupted=True)" not in lost:
         raise RuntimeError(
             "worker transport loss must still finish pending playout if interrupt fails"
         )
     if "_idle_event.set()" in lost:
         raise RuntimeError("worker transport loss must not wake the forwarder idle path")
+    watch_done = _AVATAR.split("def _on_video_watch_done(", 1)[1].split(
+        "async def _find_avatar_participant(", 1
+    )[0]
+    if "_on_worker_transport_lost" not in watch_done:
+        raise RuntimeError(
+            "video watch failure must call _on_worker_transport_lost "
+            "(otherwise _forward_audio waits on _call_ready forever)"
+        )
     main = _AVATAR.split("async def _main_task(", 1)[1].split("async def aclose(", 1)[0]
     if "await self._on_worker_transport_lost()" not in main:
         raise RuntimeError("_main_task does not call _on_worker_transport_lost")
