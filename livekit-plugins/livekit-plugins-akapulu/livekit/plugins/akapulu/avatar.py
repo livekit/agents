@@ -97,7 +97,6 @@ class AvatarSession(BaseAvatarSession):
             except ValueError as exc:
                 raise RuntimeError("session_id must be a UUID") from exc
         self._audio_buffer: QueueAudioOutput | None = None
-        self._agent_session: AgentSession | None = None
         self._main_atask: asyncio.Task | None = None
         self._http: aiohttp.ClientSession | None = None
         self._audio_resampler: rtc.AudioResampler | None = None
@@ -181,7 +180,8 @@ class AvatarSession(BaseAvatarSession):
             reused_session,
         )
 
-        self._agent_session = agent_session
+        # Base AvatarSession.start already stored agent_session and registered
+        # the conversation listener; do not reassign or clear that reference.
         self._audio_buffer = QueueAudioOutput(sample_rate=SAMPLE_RATE, wait_playback_start=True)
         await self._audio_buffer.start()
         self._audio_buffer.on("clear_buffer", self._on_clear_buffer)  # type: ignore[arg-type]
@@ -778,7 +778,6 @@ class AvatarSession(BaseAvatarSession):
         self._audio_ready.set()
         self._call_ready.set()
         self._finish_pending_playback(interrupted=True)
-        self._agent_session = None
         if self._audio_ws is not None and not self._audio_ws.closed:
             await self._audio_ws.close()
             self._audio_ws = None
