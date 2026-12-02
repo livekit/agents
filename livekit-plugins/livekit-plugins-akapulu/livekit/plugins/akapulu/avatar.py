@@ -583,9 +583,12 @@ class AvatarSession(BaseAvatarSession):
                 raise RuntimeError(
                     "akapulu avatar video watch failed before call_is_ready"
                 ) from watch_exc
-            if not self._ready_emitted:
+            if not self._ready_emitted or not self._call_ready.is_set():
                 raise RuntimeError("akapulu avatar video watch ended without call_is_ready")
-        if not self._ready_emitted:
+        # Require both flags. _mark_call_ready sets _ready_emitted before
+        # publish/send and only then sets _call_ready; a timeout cancel in
+        # between must not look like success.
+        if not self._call_ready.is_set() or not self._ready_emitted:
             raise TimeoutError(f"akapulu avatar call_is_ready was not set within {timeout}s")
 
     async def _publish_status(self, body: dict) -> None:

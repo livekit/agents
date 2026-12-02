@@ -135,6 +135,10 @@ def test_wait_until_call_ready_does_not_cancel_watch_on_ready() -> None:
         raise RuntimeError("wait_until_call_ready ready path must not cancel the video watch")
     if "task.cancel()" not in after_ready:
         raise RuntimeError("wait_until_call_ready failure path must still cancel pending tasks")
+    if "if not self._call_ready.is_set() or not self._ready_emitted:" not in after_ready:
+        raise RuntimeError(
+            "wait_until_call_ready timeout path must require both _call_ready and _ready_emitted"
+        )
 
 
 def test_audio_url_rejects_plaintext_when_control_is_tls() -> None:
