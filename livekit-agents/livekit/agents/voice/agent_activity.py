@@ -2768,6 +2768,12 @@ class AgentActivity(RecognitionHooks):
             and not current_speech.interrupted
             and current_speech.allow_interruptions
             and (self._paused_speech is None or self._paused_speech.handle is not current_speech)
+            # forwarding may have started already, with nothing left to release a pause taken
+            # while the first frame is awaited
+            and (
+                self._session.agent_state != "thinking"
+                or self._session.options.interruption["hold_reply_while_user_speaking"]
+            )
         ):
             # EOS arms false-interruption resume. A final transcript or a
             # replying turn commit interrupts the paused handle.

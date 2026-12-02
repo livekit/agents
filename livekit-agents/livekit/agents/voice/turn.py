@@ -195,14 +195,14 @@ class InterruptionOptions(TypedDict, total=False):
     """Seconds of silence after an interruption before it is
     classified as false. ``None`` disables. Defaults to ``2.0``."""
     hold_reply_while_user_speaking: bool
-    """Keep a reply's audio paused while the caller is still making sound, when the
-    pause was recorded with the agent *thinking* rather than speaking.
+    """Hold a reply that has not started playing while the caller makes a sound.
 
     ``True`` (the default) waits for end of speech, plus
     ``false_interruption_timeout`` when the sound was long enough to count as an
-    interruption. ``False`` starts the reply as soon as its audio is ready, which
-    is what 1.6.x did: on a phone line, breaths and short "mm" sounds near the
-    start of a reply otherwise add dead air before the agent answers.
+    interruption. ``False`` does not hold it for a sound that starts while the agent
+    is thinking, so breaths and short "mm" sounds add no dead air. A sound that
+    reaches ``min_duration`` while the first audio is awaited still pauses the reply,
+    and a caller who goes on to speak may hear its first words before it stops.
 
     Interruptions that arrive while the agent is already speaking are unaffected."""
     backchannel_boundary: float | tuple[float, float] | None
