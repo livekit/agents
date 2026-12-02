@@ -1,0 +1,23 @@
+livekit-plugins/livekit-plugins-mistralai/livekit/plugins/mistralai/stt.py
+  s_2a0a0fffca860b::t_9f3a579254df95 12,578-588,590-597
+livekit-plugins/livekit-plugins-mistralai/tests/stt_protocol.py
+  s_2a0a0fffca860b::t_90553340359b0a 1,43-44,46-47
+tests/test_plugin_mistralai_stt.py
+  s_2a0a0fffca860b::t_8d1bd5163f463c 239,396-397,400,424-425,428-435
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d921a60ff1954c87b8119d7d9800d64598406150",
+  "prompts": {},
+  "sessions": {
+    "s_2a0a0fffca860b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6292824e-a735-4276-824b-33ae7fe03364",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
