@@ -666,16 +666,28 @@ class RecognizeStream(ABC):
             try:
                 self._start_time = time.time()
                 return await self._run()
-            except (APIError, aiohttp.ClientResponseError) as exception:
+            except (
+                APIError,
+                aiohttp.ClientError,
+                ConnectionError,
+                OSError,
+                asyncio.TimeoutError,
+            ) as exception:
                 # _run has stopped reading, so the next frame read is the next connection's
                 self._input_ch.restart_provider_clock()
-                # Some providers use aiohttp directly. Preserve HTTP status and
-                # retry policy without retaining request headers in the cause.
-                e = (
-                    APIStatusError(exception.message, status_code=exception.status)
-                    if isinstance(exception, aiohttp.ClientResponseError)
-                    else exception
-                )
+                # Some providers connect with aiohttp outside _run_connection_tasks. Map their
+                # errors the same way, and drop request headers from an HTTP status error.
+                e: APIError
+                if isinstance(exception, APIError):
+                    e = exception
+                elif isinstance(exception, aiohttp.ClientResponseError):
+                    e = APIStatusError(exception.message, status_code=exception.status)
+                elif isinstance(exception, asyncio.TimeoutError):
+                    e = APITimeoutError("STT connection operation timed out")
+                    e.__cause__ = exception
+                else:
+                    e = APIConnectionError("STT connection operation failed")
+                    e.__cause__ = exception
                 if (
                     not e.retryable
                     or max_retries == 0
@@ -685,7 +697,9 @@ class RecognizeStream(ABC):
                     self._emit_error(e, recoverable=False)
                     if e is exception:
                         raise
-                    raise e from None
+                    if isinstance(exception, aiohttp.ClientResponseError):
+                        raise e from None
+                    raise e from exception
                 elif self._num_retries == max_retries:
                     self._emit_error(e, recoverable=False)
                     raise APIConnectionError(

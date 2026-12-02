@@ -2,9 +2,10 @@
 
 import asyncio
 
+import aiohttp
 import pytest
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError
+from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, stt
 
 from .fake_stt import FakeSTT
 
@@ -378,6 +379,40 @@ async def test_drained_input_is_not_retried_even_for_a_retryable_error(error):
             assert len(errors) == 1
             assert not errors[0].recoverable
     finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (aiohttp.ClientOSError(61, "Connection refused"), APIConnectionError),
+        (asyncio.TimeoutError(), APITimeoutError),
+    ],
+)
+async def test_raw_transport_error_from_run_is_retried(error, expected):
+    class ConnectFails(stt.RecognizeStream):
+        attempts = 0
+
+        async def _run(self) -> None:
+            # e.g. ws_connect fails before _run_connection_tasks starts
+            self.attempts += 1
+            raise error
+
+    provider = FakeSTT()
+    errors = []
+    provider.on("error", errors.append)
+    speech = ConnectFails(
+        stt=provider, conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
+    )
+    try:
+        with pytest.raises(APIConnectionError):
+            async for _ in speech:
+                pass
+        assert speech.attempts == 2
+        assert [error.recoverable for error in errors] == [True, False]
+        assert all(type(error.error) is expected for error in errors)
+    finally:
+        await speech.aclose()
         await provider.aclose()
 
 
