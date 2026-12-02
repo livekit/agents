@@ -1172,6 +1172,37 @@ async def test_live_input_gap_mid_turn_closes_the_session_for_its_final(
     assert len(fake.sessions) == 1  # no session while the input is quiet
 
 
+@pytest.mark.virtual_time
+async def test_live_final_ended_by_the_close_keeps_its_speech_end(
+    http, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A final the close returns has no silence window after its speech."""
+    monkeypatch.setattr(zoom_stt, "INPUT_GAP_S", 0.2)
+    stream, scribe = memory_stream(http, silence_duration_ms=350)
+
+    async def final_on_close(session: MemorySession, event: dict[str, Any]) -> None:
+        if event == CLOSE:
+            session.reply(completed(0, 200))
+
+    scribe.on_control = final_on_close
+    events, collector = collect_events(stream)
+    for f in speech(0.2):
+        stream.push_frame(f)
+    await wait_until(
+        lambda: len(scribe.sessions) == 1 and len(scribe.sessions[0].audio) == 6400, "audio"
+    )
+    scribe.sessions[0].reply({"type": "input_audio_buffer.speech_started", "audio_start_ms": 0})
+    await wait_until(lambda: bool(final_texts(events)), "final")
+    await stream.aclose()
+    collector.cancel()
+
+    [started] = [e for e in events if e.type == SpeechEventType.START_OF_SPEECH]
+    [final] = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert scribe.sessions[0].controls == [CLOSE]  # the input gap closed the session
+    assert started.speech_start_time is not None and final.speech_end_time is not None
+    assert final.speech_end_time - started.speech_start_time == pytest.approx(0.2, abs=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # turn_detection="none": LiveKit's VAD ends the turn, each flush commits
 # ---------------------------------------------------------------------------
@@ -1621,6 +1652,35 @@ async def test_live_turn_detection_none_failed_commit_answers_the_flush(http) ->
     assert final_texts(events) == [""]
 
 
+@pytest.mark.virtual_time
+async def test_live_error_sent_while_the_close_write_fails_is_raised(http) -> None:
+    stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
+    scribe.confirm_close = False
+
+    async def fail_on_close(session: MemorySession, event: dict[str, Any]) -> None:
+        if event == CLOSE:
+            # Scribe reports a fatal error, then the socket is gone before the write
+            session.reply(
+                {"type": "error", "error": {"code": "x", "message": "boom", "fatal": True}}
+            )
+            await asyncio.sleep(0)
+            raise ConnectionResetError("Cannot write to closing transport")
+
+    scribe.on_control = fail_on_close
+    events, collector = collect_events(stream)
+    for f in speech(0.2):
+        stream.push_frame(f)
+    await wait_until(lambda: len(scribe.sessions) == 1, "session")
+    scribe.sessions[0].reply({"type": "session.updated"})  # a later fatal error is retryable
+    stream.end_input()
+    with pytest.raises(APIStatusError, match="boom") as exc:
+        await asyncio.wait_for(collector, 5)
+
+    # the input is used up: a retry would end a new session cleanly and hide the error
+    assert exc.value.retryable is False
+    assert len(scribe.sessions) == 1
+
+
 async def test_live_turn_detection_none_silence_duration_change_keeps_the_session(
     scribe, http, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1726,6 +1786,46 @@ async def test_live_session_error_leaves_unread_input_for_the_retry(http) -> Non
     await wait_until(lambda: len(scribe.sessions) == 2, "retry")
     await wait_until(lambda: len(scribe.sessions[1].audio) == 3200, "queued input")
     assert len(first.audio) == 3200
+    await stream.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("interruption", ["connect_fails", "options_change"])
+async def test_live_frame_that_wakes_an_idle_stream_starts_the_next_session(
+    http, interruption: str
+) -> None:
+    stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
+
+    def marked(value: int) -> rtc.AudioFrame:
+        return rtc.AudioFrame(bytes([value, 0]) * 320, 16000, 1, 320)
+
+    stream.push_frame(marked(1))
+    await asyncio.sleep(zoom_stt.IDLE_CLOSE_S + 1)
+    assert scribe.sessions[0].controls == [CLOSE]
+
+    connect = stream._connect_ws
+    attempts = 0
+
+    async def interrupted_connect() -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and interruption == "connect_fails":
+            raise APIConnectionError("failed to connect to Zoom Scribe Live")
+        session = await connect()
+        if attempts == 1:
+            stream.update_options(language="fr-FR")
+        return session
+
+    stream._connect_ws = interrupted_connect  # type: ignore[method-assign]
+    wake, *rest = [marked(value) for value in (2, 3, 4)]
+    for f in (wake, *rest):
+        stream.push_frame(f)
+    expected = b"".join(f.data.tobytes() for f in (wake, *rest))
+    await wait_until(lambda: bool(scribe.sessions[-1].audio == expected), "audio after idle")
+
+    assert all(not session.audio for session in scribe.sessions[1:-1])
+    # the session's clock starts at the wake frame, after the 20 ms frame before it
+    assert stream._connection_clock._start_position == pytest.approx(0.02)
     await stream.aclose()
 
 
