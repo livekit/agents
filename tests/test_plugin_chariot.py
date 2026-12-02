@@ -43,6 +43,8 @@ class FakeChariot:
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
     expiring_after: str | None = None  # announce the session's end once, after this event
     vad_commit_bytes: int = 0  # with commit_strategy=vad, commit after this much audio
+    vad_commit_lag_bytes: int = 0  # delay the first commit until this much later audio arrived
+    vad_lag_events: tuple[str, ...] = ("input_audio_buffer.speech_started", "transcript.delta")
     vad_overlap_once: bool = False  # report the next utterance starting before a commit
     # (connection, announced): that connection reaches its time limit once it starts
     limit_connection: tuple[int, bool] | None = None
@@ -167,11 +169,13 @@ class FakeChariot:
         bytes_per_second = int(request.query["audio_format"].removeprefix("pcm_")) * 2
         heard = 0  # audio bytes since the last commit
         committed = 0.0  # session audio clock at the last commit
+        speech_pending = False
         try:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     self.received.append(len(msg.data))
                     if heard == 0:
+                        speech_pending = True
                         if request.query.get("commit_strategy") == "vad":
                             await ws.send_json(
                                 {"type": "input_audio_buffer.speech_started"}
@@ -184,10 +188,13 @@ class FakeChariot:
                             await ws.close(code=1011, message=b"upstream lost")
                             break
                     heard += len(msg.data)
-                    if self.vad_commit_bytes and heard >= self.vad_commit_bytes:
+                    if self.vad_commit_bytes and heard >= (
+                        self.vad_commit_bytes + self.vad_commit_lag_bytes
+                    ):
                         # the server's VAD ends the utterance
                         self.commits += 1
-                        end = committed + heard / bytes_per_second
+                        lag, self.vad_commit_lag_bytes = self.vad_commit_lag_bytes, 0
+                        end = committed + (heard - lag) / bytes_per_second
                         if self.vad_overlap_once:
                             # the next utterance began during the silence before this commit
                             self.vad_overlap_once = False
@@ -200,7 +207,17 @@ class FakeChariot:
                             | {"start": committed, "end": end}
                         )
                         await self._announce_expiry(ws, "transcript.committed")
-                        committed, heard = end, 0
+                        committed, heard = end, lag
+                        speech_pending = bool(lag and self.vad_lag_events)
+                        if lag:
+                            # speech started in the later audio, but its report arrives after
+                            # the previous utterance's delayed commit
+                            for kind in self.vad_lag_events:
+                                await ws.send_json(
+                                    {"type": kind, "audio_start_ms": int(end * 1000) + 100}
+                                    if kind == "input_audio_buffer.speech_started"
+                                    else {"type": kind, "text": "next turn"}
+                                )
                     continue
                 event = json.loads(msg.data)
                 self.received.append(event)
@@ -215,10 +232,11 @@ class FakeChariot:
                     )
                     await self._announce_expiry(ws, "transcript.committed")
                     committed, heard = end, 0
+                    speech_pending = False
                 elif event["type"] == "input.done":
                     audio_seconds = committed + heard / bytes_per_second
                     await ws.send_json(
-                        {"type": "transcript.done", "text": "the tail" if heard else ""}
+                        {"type": "transcript.done", "text": "the tail" if speech_pending else ""}
                         | {"audio_seconds": audio_seconds}
                     )
                     await ws.close()
@@ -735,13 +753,113 @@ async def test_stt_server_vad_renewal_waits_out_an_utterance_that_already_began(
     assert fake.received[:3] == [3200, 3200, {"type": "input.done"}]
 
 
+@pytest.mark.parametrize(
+    "signals",
+    [
+        ("input_audio_buffer.speech_started",),
+        ("transcript.delta",),
+        ("input_audio_buffer.speech_started", "transcript.delta"),
+    ],
+    ids=["speech-start", "transcript-text", "both"],
+)
+async def test_stt_vad_renewal_rechecks_speech_reported_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    signals: tuple[str, ...],
+) -> None:
+    # the commit arrives late, after the next utterance began, and the server reports that
+    # speech after the commit queued the renewal: the session stays until the next commit
+    fake = FakeChariot(
+        expiring_after="transcript.delta",
+        vad_commit_bytes=100 * 32,
+        vad_commit_lag_bytes=200 * 32,
+        vad_lag_events=signals,
+    )
+    async with stt_server(fake, server_vad={}) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        speech_reported = asyncio.Event()
+        process_event = stream._process_event
+        input_recv = stream._input_ch.recv
+
+        def observe_speech_report(event: dict[str, Any]) -> bool:
+            done = process_event(event)
+            if stream._renewing and event["type"] == signals[-1]:
+                speech_reported.set()
+            return done
+
+        async def recv_after_speech_report() -> rtc.AudioFrame | stt.RecognizeStream._FlushSentinel:
+            data = await input_recv()
+            if isinstance(data, chariot.stt._SessionEnd):
+                # this ordering, made deterministic: the commit queues the marker, the
+                # receive loop handles the speech report, then the send loop reaches the
+                # marker (a report after input.done is sent is past any recheck)
+                await speech_reported.wait()
+            return data
+
+        monkeypatch.setattr(stream, "_process_event", observe_speech_report)
+        monkeypatch.setattr(stream._input_ch, "recv", recv_after_speech_report)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        finals = lambda: [  # noqa: E731
+            ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        for frame in _frames(300):
+            stream.push_frame(frame)
+        # the first commit covers 100 ms; another 200 ms already reached the server, but
+        # the report of speech in it arrives after that commit
+        await wait_until(
+            lambda: bool(finals()) and stream._input_ch.empty() and not stream._renewing
+        )
+        assert fake.connections == 1
+        assert {"type": "input.done"} not in fake.received
+        assert finals() == ["segment 1"]
+        assert sum(ev.type == SpeechEventType.END_OF_SPEECH for ev in events) == 1
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: fake.connections == 2)
+        stream.end_input()
+        await reader
+    assert finals() == ["segment 1", "segment 2"]
+    assert sum(m for m in fake.received if isinstance(m, int)) == 400 * 32
+
+
+@pytest.mark.parametrize("lag_ms", [500, 2400])
+async def test_stt_delayed_vad_commit_with_trailing_silence_still_renews(lag_ms: int) -> None:
+    # the commit arrives late, with only silence after its utterance: the session renews
+    fake = FakeChariot(
+        expiring_after="transcript.delta",
+        vad_commit_bytes=100 * 32,
+        vad_commit_lag_bytes=lag_ms * 32,
+        vad_lag_events=(),  # audio after the boundary is silence, with no speech reports
+    )
+    async with stt_server(fake, server_vad={}) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100 + lag_ms):
+            stream.push_frame(frame)
+        # the commit ends at 100 ms though much more audio was sent: the silence streamed
+        # while the server transcribed must not hold the renewal back
+        await wait_until(lambda: fake.connections == 2)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["segment 1"]
+    assert fake.received.count({"type": "input.done"}) == 2
+    assert sum(m for m in fake.received if isinstance(m, int)) == (100 + lag_ms) * 32
+
+
 async def test_stt_session_end_marker_from_another_connection_is_skipped() -> None:
     # a connection that fails before its send loop reaches its session-end marker leaves it
     # queued; the next connection skips it instead of ending its session on it
     fake = FakeChariot()
     async with stt_server(fake) as stt:
         stream = stt.stream(conn_options=NO_RETRY)
-        stream._input_ch.send_nowait(chariot.stt._SessionEnd(0))  # connections count from 1
+        stream._input_ch.send_nowait(chariot.stt._SessionEnd(0, 0.0))  # connections count from 1
         for frame in _frames(100):
             stream.push_frame(frame)
         stream.end_input()

@@ -296,8 +296,9 @@ class STT(stt.STT):
 class _SessionEnd(stt.RecognizeStream._FlushSentinel):
     """Queued in the input where a session that is about to reach its time limit ends."""
 
-    def __init__(self, connection_no: int) -> None:
+    def __init__(self, connection_no: int, boundary: float) -> None:
         self.connection_no = connection_no  # the connection it ends; a later one skips it
+        self.boundary = boundary  # the end, on the session audio clock, of the utterance before
 
 
 class _SessionLimitReached(Exception):
@@ -374,8 +375,18 @@ class SpeechStream(stt.SpeechStream):
             )
             uncommitted = False  # audio sent since the last commit
             async for data in self._input_ch:
-                if isinstance(data, _SessionEnd) and data.connection_no != connection_no:
-                    continue  # left by a connection that failed before reaching it
+                if isinstance(data, _SessionEnd):
+                    if data.connection_no != connection_no:
+                        continue  # left by a connection that failed before reaching it
+                    # speech the server reports after the commit that queued this marker is the
+                    # next utterance; audio past the boundary alone is no sign of it, as it can
+                    # be the silence streamed while the server transcribed the one before
+                    if self._partial_text.strip() or (
+                        self._speech_started_at is not None
+                        and self._speech_started_at >= data.boundary
+                    ):
+                        self._renewing = False
+                        continue  # finish the reported utterance before renewing
                 session_end = isinstance(data, _SessionEnd)
                 flush = isinstance(data, self._FlushSentinel) and not session_end
                 if isinstance(data, rtc.AudioFrame):
@@ -661,7 +672,7 @@ class SpeechStream(stt.SpeechStream):
             ):
                 # the server's VAD ended an utterance: the expiring session ends at this pause
                 self._renewing = True
-                self._input_ch.send_nowait(_SessionEnd(self._connection_no))
+                self._input_ch.send_nowait(_SessionEnd(self._connection_no, end))
             return bool(event_type == "transcript.done")
         elif event_type == "input_audio_buffer.speech_started":
             if isinstance(started_ms := event.get("audio_start_ms"), (int, float)):
