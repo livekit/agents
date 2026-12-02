@@ -691,9 +691,9 @@ class RecognizeStream(ABC):
                 if (
                     not e.retryable
                     or max_retries == 0
+                    # a retry cannot help once the input is closed and every frame was read
                     or (self._input_ch.closed and self._input_ch.empty())
                 ):
-                    # A retry cannot help: the input is closed and every frame was read.
                     self._emit_error(e, recoverable=False)
                     if e is exception:
                         raise

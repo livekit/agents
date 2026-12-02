@@ -2189,3 +2189,24 @@ async def test_unexpected_close_reports_session_and_close_code(monkeypatch, capl
     assert exc_info.value.status_code == 4008
     assert "session expired" in str(exc_info.value.body)
     assert "session=test-session code=4008" in caplog.text
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_standard_close_code_logs_session_and_keeps_retry_policy(monkeypatch, caplog):
+    from livekit.agents.utils.aio.websocket import WebSocketCloseError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        with caplog.at_level("WARNING", logger="livekit.plugins.assemblyai"):
+            # the WebSocket monitor raises for standard close codes
+            await server.connections[0].ws.close(code=1011, message=b"internal error")
+            with pytest.raises(WebSocketCloseError) as exc_info:
+                await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.close_code == 1011
+    assert exc_info.value.retryable
+    assert "session=test-session code=1011 reason=internal error" in caplog.text

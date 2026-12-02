@@ -74,8 +74,12 @@ async def test_unanswered_active_turn_is_a_timeout(monkeypatch):
         await server.connections[0].protocol.send_transcript(
             Transcript(first.text, False, 0, 0.4, 0)
         )
-        while not any(event.alternatives for event in events):
-            await asyncio.sleep(0.01)
+
+        async def wait_for_partial():
+            while not any(event.alternatives for event in events):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_partial(), 1)
         stream.end_input()
         with pytest.raises(APITimeoutError):
             await asyncio.wait_for(collector, provider.final_response_timeout + 1)

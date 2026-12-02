@@ -43,7 +43,7 @@ class Voxtral(Protocol):
             # The live service sends no transcription.done for the end. It answers the pending
             # flushes, then drops the socket.
             peer.end_input()
-            await peer.finalize()
+            peer.server.final_requested.set()
             peer.close()
         else:
             assert kind == "input_audio.flush"
