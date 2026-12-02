@@ -94,7 +94,7 @@ class TTS(tts.TTS):
         api_key: str | None = None,
         base_url: str = _utils.BASE_URL,
         http_session: aiohttp.ClientSession | None = None,
-        sentence_tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
+        tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of Chariot TTS.
@@ -113,7 +113,7 @@ class TTS(tts.TTS):
             api_key (str): Chariot API key. Defaults to the CHARIOT_API_KEY environment variable.
             base_url (str): API base URL. Defaults to "https://api.chariot.in".
             http_session (aiohttp.ClientSession): Optional aiohttp session to use for requests.
-            sentence_tokenizer (tokenize.SentenceTokenizer): Splits a reply into the sentences
+            tokenizer (tokenize.SentenceTokenizer): Splits a reply into the sentences
                 that are generated one at a time. Defaults to blingfire.
         """
         super().__init__(
@@ -132,10 +132,8 @@ class TTS(tts.TTS):
             base_url=base_url.rstrip("/"),
         )
         self._session = http_session
-        self._sentence_tokenizer = (
-            sentence_tokenizer
-            if is_given(sentence_tokenizer)
-            else tokenize.blingfire.SentenceTokenizer()
+        self._tokenizer = (
+            tokenizer if is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer()
         )
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -429,7 +427,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         # pause while the LLM is still writing
         deadline: float | None = None
         send_lock = asyncio.Lock()
-        sent_stream = self._tts._sentence_tokenizer.stream()
+        sent_stream = self._tts._tokenizer.stream()
 
         async def _send(ws: _WebSocket, message: dict[str, Any]) -> None:
             async with send_lock:

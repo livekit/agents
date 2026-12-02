@@ -41,6 +41,7 @@ class FakeChariot:
     heartbeat: float | None = None  # ping every this often; close a connection that misses one
     start_delay: float = 0.0  # delay before the first ASR session starts
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
+    expiring_after: str | None = None  # announce the session's end once, after this event
     connections: int = 0
     queries: list[dict[str, str]] = field(default_factory=list)
     received: list[Any] = field(default_factory=list)
@@ -139,6 +140,11 @@ class FakeChariot:
             await resp.write(PCM)
         return resp
 
+    async def _announce_expiry(self, ws: web.WebSocketResponse, after: str) -> None:
+        if self.expiring_after == after:
+            self.expiring_after = None
+            await ws.send_json({"type": "session.expiring", "seconds_remaining": 60})
+
     async def asr_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = await self._accept(request)
         if ws is None:
@@ -158,6 +164,7 @@ class FakeChariot:
                         if request.query.get("commit_strategy") == "vad":
                             await ws.send_json({"type": "input_audio_buffer.speech_started"})
                         await ws.send_json({"type": "transcript.delta", "text": "namaste"})
+                        await self._announce_expiry(ws, "transcript.delta")
                         if self.asr_drop:
                             self.asr_drop = False
                             await ws.close(code=1011, message=b"upstream lost")
@@ -175,6 +182,7 @@ class FakeChariot:
                         {"type": "transcript.committed", "text": text, "start": committed}
                         | {"end": end, "words": words}
                     )
+                    await self._announce_expiry(ws, "transcript.committed")
                     committed, heard = end, 0
                 elif event["type"] == "input.done":
                     audio_seconds = committed + heard / bytes_per_second
@@ -527,6 +535,55 @@ async def test_stt_dropped_connection_ends_the_utterance_and_keeps_its_words() -
     assert [ev.type for ev in events] == [start, interim, final, end, start, interim, final, end]
     finals = [ev.alternatives[0].text for ev in events if ev.type == final]
     assert finals == ["namaste", "the tail"]
+
+
+async def test_stt_expiring_session_reconnects_at_the_next_pause() -> None:
+    # announced between utterances: the stream moves to a new session at once, without
+    # the error a server close at the session limit would report
+    fake = FakeChariot(expiring_after="transcript.committed")
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.flush()
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["segment 1", "the tail"]
+    assert errors == []
+
+
+async def test_stt_expiring_session_waits_for_the_utterance_to_end() -> None:
+    # announced mid-utterance: the stream reconnects after that utterance's final, so
+    # none of it is cut off
+    fake = FakeChariot(expiring_after="transcript.delta")
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: stream._expiring)
+        stream.flush()
+        await wait_until(lambda: fake.connections == 2)
+        stream.end_input()
+        await reader
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["segment 1"]
 
 
 @pytest.mark.virtual_time
