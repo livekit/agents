@@ -478,6 +478,7 @@ def _vad_recognition() -> AudioRecognition:
     ar._audio_interim_transcript = ""
     ar._last_speaking_time = None
     ar._transcription_timeout_handle = None
+    ar._active_vad_speech_started_at = None
     ar._turn_speech_duration = 0.0
     ar._hooks = MagicMock()
     ar._session = MagicMock()

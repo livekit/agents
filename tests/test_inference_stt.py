@@ -33,6 +33,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    MetaOptions,
     OpenAIOptions,
     SpeechStream,
     _keyterms_extra_for_model,
@@ -432,6 +433,62 @@ def test_openai_keyterms_map_to_keywords() -> None:
         extra_kwargs={"keywords": "LiveKit"},
         session_keyterms=["LiveKit", "Aura"],
     ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_keyterms_map_to_keywords() -> None:
+    opts: MetaOptions = {"keywords": ["LiveKit"]}
+    stt = _make_stt("meta/muse-voice-transcribe-1.0", extra_kwargs=opts)
+    assert stt.capabilities.keyterms is True
+    assert _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    merged = _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": configured},
+        session_keyterms=["product-0", "x" * 201, "Acme Support", "Overflow"],
+    )
+    # configured first and untouched; a duplicate and an over-long term are skipped;
+    # only one session term fits under the 1,000 cap
+    assert merged == {"keywords": [*configured, "Acme Support"]}
+
+
+def test_meta_dropped_session_keyterms_warn_with_counts_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+        )
+    assert caplog.text == ""  # silent unless asked
+
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+            warn=True,
+        )
+    assert "dropped 1 of 2 session keyterms" in caplog.text
+    assert "Overflow" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": ["Acme"]},
+            session_keyterms=["Acme", "Support"],
+            warn=True,
+        )
+    assert caplog.text == ""  # a duplicate of a configured keyword is not dropped
 
 
 # -- transcript events --
