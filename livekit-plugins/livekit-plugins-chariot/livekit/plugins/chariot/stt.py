@@ -293,6 +293,10 @@ class STT(stt.STT):
         self._streams.clear()
 
 
+class _SessionEnd(stt.RecognizeStream._FlushSentinel):
+    """Queued in the input after the audio meant for an expiring session."""
+
+
 class SpeechStream(stt.SpeechStream):
     """Streams audio over `WSS /v1/asr/ws` and receives interim and final transcripts."""
 
@@ -316,6 +320,7 @@ class SpeechStream(stt.SpeechStream):
         self._committed_until = 0.0  # session audio clock at the end of the last commit
         self._audio_sent = 0.0  # seconds of audio sent on this session
         self._expiring = False  # the server announced the end of this session
+        self._renewing = False  # a new session follows once the expiring one has drained
 
     def update_options(
         self,
@@ -359,7 +364,8 @@ class SpeechStream(stt.SpeechStream):
             )
             uncommitted = False  # audio sent since the last commit
             async for data in self._input_ch:
-                flush = isinstance(data, self._FlushSentinel)
+                session_end = isinstance(data, _SessionEnd)
+                flush = isinstance(data, self._FlushSentinel) and not session_end
                 if isinstance(data, rtc.AudioFrame):
                     frames = audio_bstream.write(data.data.tobytes())
                 else:
@@ -369,6 +375,8 @@ class SpeechStream(stt.SpeechStream):
                     await ws.send_bytes(frame.data.tobytes())
                     uncommitted = True
                     self._report_usage(frame.duration)
+                if session_end:
+                    break  # the expiring session transcribes what it was sent, then ends
 
                 # end_input() flushes as it closes the input; input.done below transcribes that
                 # audio as the session's tail, so the flush needs no commit of its own
@@ -416,6 +424,7 @@ class SpeechStream(stt.SpeechStream):
 
         while True:
             ws: _WebSocket | None = None
+            closing = False
             try:
                 ws = await self._connect_ws()
                 self._input_ch.restart_provider_clock()
@@ -430,7 +439,9 @@ class SpeechStream(stt.SpeechStream):
                     )
                     if session in done:
                         session.result()
-                        return
+                        if not self._renewing:
+                            return
+                        continue  # the expiring session drained; the next one takes the input
                     self._reconnect_event.clear()
                 finally:
                     # stop this connection's tasks before the next one reads the input, so no
@@ -457,20 +468,24 @@ class SpeechStream(stt.SpeechStream):
         self._committed_until = 0.0
         self._audio_sent = 0.0
         self._expiring = False
+        self._renewing = False
 
     def _reconnect_at_pause(self) -> None:
-        """Reconnect an expiring session once nothing heard is waiting for its final.
+        """Move an expiring session to a new one once nothing heard waits for its final.
 
-        Reconnecting at a pause cuts no speech off. If the user is still speaking when the
-        session reaches its limit, the server closes it and the stream reconnects as after
-        any dropped connection.
+        The session ends where the input reaches the marker queued here: it is sent the audio
+        queued before the marker and transcribes it before closing, and the new session gets
+        the audio after it, so no speech is lost. Switching at a pause also keeps an
+        utterance in one session. If the user is still speaking when the session reaches its
+        limit, the server closes it and the stream reconnects as after any dropped connection.
         """
         speaking = bool(self._partial_text.strip() or self._pending_commits)
         if self._opts.server_vad is not None:
             speaking = speaking or self._speaking  # the server's VAD heard speech start
         # once the input has ended, the session's last transcript is still to come
-        if self._expiring and not speaking and not self._input_ch.closed:
-            self._reconnect_event.set()
+        if self._expiring and not self._renewing and not speaking and not self._input_ch.closed:
+            self._renewing = True
+            self._input_ch.send_nowait(_SessionEnd())
 
     async def _connect_ws(self) -> _WebSocket:
         params: dict[str, Any] = {

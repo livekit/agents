@@ -161,6 +161,7 @@ class FakeChariot:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     self.received.append(len(msg.data))
                     if heard == 0:
+                        await self._announce_expiry(ws, "audio")
                         if request.query.get("commit_strategy") == "vad":
                             await ws.send_json({"type": "input_audio_buffer.speech_started"})
                         await ws.send_json({"type": "transcript.delta", "text": "namaste"})
@@ -557,6 +558,31 @@ async def test_stt_expiring_session_reconnects_at_the_next_pause() -> None:
         ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
     ]
     assert finals == ["segment 1", "the tail"]
+    assert errors == []
+
+
+async def test_stt_expiring_session_keeps_the_audio_it_was_sent() -> None:
+    # announced after the server got audio but before any transcript: the old session is
+    # sent the audio still buffered and transcribes it before it ends, and the new session
+    # gets the audio after it
+    fake = FakeChariot(expiring_after="audio")
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(140):  # one 100 ms chunk goes out, 40 ms stays buffered
+            stream.push_frame(frame)
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail", "the tail"]
+    # every pushed frame reached a session: 240 ms of 16 kHz 16-bit audio
+    assert sum(m for m in fake.received if isinstance(m, int)) == 240 * 32
     assert errors == []
 
 
