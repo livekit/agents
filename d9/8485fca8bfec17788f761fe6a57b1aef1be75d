@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-inworld/livekit/plugins/inworld/stt.py
+  s_20ffa1db812066::t_c901bb8fbc87d7 387-388
+livekit-plugins/livekit-plugins-inworld/tests/stt_protocol.py
+  s_20ffa1db812066::t_315ea9a935d081 25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d98485fca8bfec17788f761fe6a57b1aef1be75d",
+  "prompts": {},
+  "sessions": {
+    "s_20ffa1db812066": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_20ffa1db812066",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
