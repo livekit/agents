@@ -596,6 +596,7 @@ class _FakeLiveSession:
     """Stands in for the genai live session and records what the plugin sends."""
 
     def __init__(self) -> None:
+        self.session_id = "gemini-session-1"
         self.sent: list[tuple[str, object]] = []
         self._closed = asyncio.Event()
 
@@ -671,6 +672,17 @@ def _texts(sent: list[tuple[str, object]]) -> list[list[str]]:
         for kind, turns in sent
         if kind == "content"
     ]
+
+
+async def test_connect_exposes_and_logs_the_gemini_session_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.google"):
+        async with _connected_session(monkeypatch, handle=None) as (session, _):
+            assert session.session_id == "gemini-session-1"
+
+    connected = [r for r in caplog.records if r.getMessage() == "connected to Gemini Realtime API"]
+    assert [r.session_id for r in connected] == ["gemini-session-1"]
 
 
 async def test_fresh_session_replays_chat_ctx(monkeypatch: pytest.MonkeyPatch) -> None:
