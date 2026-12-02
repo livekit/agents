@@ -34,6 +34,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    APIStatusError,
     LanguageCode,
     stt,
     utils,
@@ -806,8 +807,19 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    raise APIConnectionError(
-                        "assemblyai STT closed before its final response completed"
+                    # Termination ends a session; any close before it is unexpected.
+                    logger.warning(
+                        "AssemblyAI WebSocket closed unexpectedly "
+                        "session=%s code=%s data=%s extra=%s",
+                        self._session_id,
+                        ws.close_code,
+                        msg.data,
+                        msg.extra,
+                    )
+                    raise APIStatusError(
+                        "AssemblyAI connection closed unexpectedly",
+                        status_code=ws.close_code or -1,
+                        body=f"{msg.data=} {msg.extra=}",
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:

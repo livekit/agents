@@ -2168,3 +2168,24 @@ async def test_manual_end_input_terminates_without_force_endpoint():
         assert [_ms(msg) for msg in ws.sent if isinstance(msg, bytes)] == [50, 50, 30]
     finally:
         await stream.aclose()
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_unexpected_close_reports_session_and_close_code(monkeypatch, caplog):
+    from livekit.agents import APIStatusError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        with caplog.at_level("WARNING", logger="livekit.plugins.assemblyai"):
+            # an application close code, such as an expired session
+            await server.connections[0].ws.close(code=4008, message=b"session expired")
+            with pytest.raises(APIStatusError) as exc_info:
+                await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.status_code == 4008
+    assert "session expired" in str(exc_info.value.body)
+    assert "session=test-session code=4008" in caplog.text
