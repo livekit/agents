@@ -1084,6 +1084,10 @@ class RealtimeSession(llm.RealtimeSession):
                     model=self._opts.model, config=config
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
+                    logger.info(
+                        "connected to Gemini Realtime API",
+                        extra={"gemini_session_id": session.session_id},
+                    )
                     async with self._session_lock:
                         self._active_session = session
                         if self._session_should_close.is_set():
