@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt_streaming.py
+  s_82900d3fd1f335::t_b59bcea8bcdcf7 1106-1118
+tests/test_plugin_sarvam_stt_streaming.py
+  s_82900d3fd1f335::t_1ed57f75dbb005 1397-1419
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0cd947726d9b100da5f1d70f6e7c7877b6efd1da",
+  "prompts": {},
+  "sessions": {
+    "s_82900d3fd1f335": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_82900d3fd1f335",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
