@@ -22,10 +22,10 @@ class Inworld(Protocol):
             assert event == {"closeStream": {}}
             peer.end_input()
             await peer.finalize()
+            # The live service sends the last finals, then usage, and keeps the socket open.
             peer.send(
                 {"result": {"usage": {"transcribedAudioMs": len(peer.audio) / 32}}}, final=True
             )
-            peer.close()
 
     async def send_transcript(self, result):
         self.connection.send(

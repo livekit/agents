@@ -384,6 +384,8 @@ class SpeechStream(stt.SpeechStream):
                         continue
                     self._process_stream_event(data)
                     result = data.get("result", {})
+                    # After closeStream the live service sends the last finals, then usage,
+                    # and keeps the socket open, so usage ends the stream.
                     if self._drain_started.is_set() and "usage" in result:
                         return
                     if "speechStarted" in result or "transcription" in result:
