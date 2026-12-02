@@ -4,9 +4,10 @@ import asyncio
 import base64
 import json
 import os
+import re
 import weakref
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypedDict, cast, overload
+from typing import Any, Literal, TypedDict, cast, get_args, overload
 from urllib.parse import urlencode
 
 import aiohttp
@@ -23,7 +24,8 @@ from .._exceptions import (
 from .._token_mode import token_mode_token
 from ..language import LanguageCode
 from ..log import logger
-from ..tts._provider_format import drop_bracket_cues
+from ..tokenize._basic_word import split_words
+from ..tts._provider_format import drop_bracket_cues, split_expr_markup
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -79,12 +81,22 @@ FishAudioModels = Literal[
     "fishaudio/s2.1-pro",
     "fishaudio/s2.1-pro-free",
     "fishaudio/s2-pro",
+    "fishaudio/s3-pro",
     "fishaudio/drama-3",
 ]
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
 ]
+GoogleModels = Literal[
+    "google/gemini-3.8-flash-lite-tts",
+    "google/gemini-3.8-flash-tts",
+]
+# models whose gateway request takes a delivery style per transcript (extra.style)
+_GEMINI_STYLE_MODELS = frozenset(get_args(GoogleModels))
+# the gateway refuses a longer extra.style
+_GEMINI_MAX_STYLE_CHARS = 1000
+_GEMINI_EXPRESSION_MARKER_RE = re.compile(r'<expr\b(?=[^>]*type="expression")[^>]*?/\s*>')
 
 TTSModels = (
     CartesiaModels
@@ -94,6 +106,7 @@ TTSModels = (
     | XaiModels
     | FishAudioModels
     | AssemblyAIModels
+    | GoogleModels
 )
 
 
@@ -259,6 +272,12 @@ class AssemblyaiOptions(TypedDict, total=False):
     """AssemblyAI TTS options passed through to LiveKit Inference."""
 
     word_timestamps: bool  # default True; word timings are forwarded as an aligned transcript
+
+
+class GoogleOptions(TypedDict, total=False):
+    """See https://ai.google.dev/gemini-api/docs/speech-generation#controllable"""
+
+    style: str  # natural-language delivery direction, e.g. "calm and warm"; up to 1000 chars
 
 
 TTSEncoding = Literal["pcm_s16le"]
@@ -477,6 +496,27 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[AssemblyaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+    ) -> None:
+        pass
+
+    @overload
+    def __init__(
+        self,
+        model: GoogleModels,
+        *,
+        voice: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[TTSEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -522,6 +562,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             | XaiOptions
             | FishAudioOptions
             | AssemblyaiOptions
+            | GoogleOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         disable_system_default_fallback: bool = False,
@@ -629,6 +670,9 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
                 return ""  # older inworld models don't support markup
             elif provider == "fishaudio" and "drama" in model:
                 return "fishaudio_drama"  # free-form direction instead of fixed emotions
+            elif provider == "google":
+                # the delivery marker rides each transcript's extra.style (_gemini_packets)
+                return "gemini" if model in _GEMINI_STYLE_MODELS else ""
             return provider
 
         # llm_instructions / normalize / convert are inherited from the base Markup,
@@ -800,6 +844,44 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         await self._pool.aclose()
 
 
+# a no-break space between two non-space characters joins them into one word, as in the
+# amount "1\u202f234,56\u00a0€"
+_INNER_NO_BREAK_SPACES = re.compile(r"(?<=\S)[\u00a0\u2007\u202f]+(?=\S)")
+
+
+def _split_plain_words(text: str) -> list[tuple[str, int, int]]:
+    """Split text like the basic word tokenizer, keeping no-break spaces inside a word."""
+    # mask them with a same-length placeholder so offsets still index the original text
+    masked = _INNER_NO_BREAK_SPACES.sub(lambda m: "_" * len(m.group()), text)
+    return [
+        (text[start:end], start, end)
+        for _, start, end in split_words(masked, ignore_punctuation=False, split_cjk_clauses=True)
+    ]
+
+
+def _gemini_packets(text: str, extra: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Split a sentence at each ``expression`` marker into (transcript, extra) pairs.
+
+    Gemini reads aloud any text it is given, so the marker leaves the words and becomes
+    that span's ``extra.style``, joined after the configured ``style``. Every pair names
+    ``style``, empty included: the gateway keeps the last style it was sent, so a span
+    without a marker would otherwise inherit the one before it.
+    """
+    base = str(extra.get("style") or "")
+    bounds = [0, *(m.start() for m in _GEMINI_EXPRESSION_MARKER_RE.finditer(text)), len(text)]
+    packets: list[tuple[str, dict[str, Any]]] = []
+    for a, b in zip(bounds, bounds[1:], strict=False):
+        words, markers = split_expr_markup(text[a:b])
+        if not (words := words.strip()):
+            continue
+        marker = next((t["value"] for t in markers if t["type"] == "expression"), "")
+        style = ", ".join(p for p in (base, marker) if p)
+        if len(style) > _GEMINI_MAX_STYLE_CHARS:
+            style = base
+        packets.append((words, {**extra, "style": style}))
+    return packets
+
+
 class SynthesizeStream(tts.SynthesizeStream):
     """Streamed API using websockets"""
 
@@ -829,7 +911,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         provider = self._opts.model.split("/")[0]
         text_stream: tokenize.WordStream | tokenize.SentenceStream
         if provider == "gradium" and not self._expressive:
-            text_stream = tokenize.basic.WordTokenizer(ignore_punctuation=False).stream()
+            text_stream = tokenize.BufferedWordStream(
+                tokenizer=_split_plain_words, min_token_len=1, min_ctx_len=1
+            )
         else:
             text_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
         input_sent_event = asyncio.Event()
@@ -847,25 +931,32 @@ class SynthesizeStream(tts.SynthesizeStream):
             base_pkt: dict[str, Any] = {}
             base_pkt["type"] = "input_transcript"
             async for ev in text_stream:
-                token_pkt = base_pkt.copy()
                 # Re-normalize the emitted text: tags split across input chunks
                 # aren't caught by the per-chunk normalize in _input_task
                 normalized = normalize_markup(self._markup_key, ev.token)
                 converted = convert_markup(self._markup_key, normalized)
-                token_pkt["transcript"] = converted + " "
-                generation_config: dict[str, Any] = {}
-                if self._opts.voice:
-                    generation_config["voice"] = self._opts.voice
-                if self._opts.model:
-                    generation_config["model"] = self._opts.model
-                if self._opts.language:
-                    generation_config["language"] = self._opts.language
-                token_pkt["generation_config"] = generation_config
-                token_pkt["extra"] = self._opts.extra_kwargs if self._opts.extra_kwargs else {}
-                self._mark_started()
-                payload = json.dumps(token_pkt)
-                await ws.send_str(payload)
-                input_sent_event.set()
+                extra = self._opts.extra_kwargs if self._opts.extra_kwargs else {}
+                packets = (
+                    _gemini_packets(converted, extra)
+                    if self._markup_key == "gemini"
+                    else [(converted, extra)]
+                )
+                for transcript, packet_extra in packets:
+                    token_pkt = base_pkt.copy()
+                    token_pkt["transcript"] = transcript + " "
+                    generation_config: dict[str, Any] = {}
+                    if self._opts.voice:
+                        generation_config["voice"] = self._opts.voice
+                    if self._opts.model:
+                        generation_config["model"] = self._opts.model
+                    if self._opts.language:
+                        generation_config["language"] = self._opts.language
+                    token_pkt["generation_config"] = generation_config
+                    token_pkt["extra"] = packet_extra
+                    self._mark_started()
+                    payload = json.dumps(token_pkt)
+                    await ws.send_str(payload)
+                    input_sent_event.set()
 
             end_pkt = {
                 "type": "session.flush",

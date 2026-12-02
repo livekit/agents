@@ -523,3 +523,12 @@ async def test_setup_asks_for_server_logs_only_when_enabled(drain, ctor, expecte
     tts, _, ws = _make_tts([READY, AUDIO, EOS], tts_kwargs=ctor)
     await drain(tts, CONN_OPTS)
     assert ws.sent[0].get("log_level") == expected
+
+
+@pytest.mark.parametrize("drain", [_drain, _drain_stream])
+async def test_setup_asks_for_48khz_pcm_by_name(drain):
+    # a bare "pcm" is the model's own rate, which a self-hosted server may not run at
+    tts, _, ws = _make_tts([READY, AUDIO, EOS])
+    await drain(tts, CONN_OPTS)
+    assert ws.sent[0]["output_format"] == "pcm_48000"
+    assert tts.sample_rate == 48000
