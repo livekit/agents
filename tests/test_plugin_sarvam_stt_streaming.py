@@ -1395,6 +1395,29 @@ async def test_streaming_process_messages_raises_on_realtime_rejection_close() -
 
 
 @pytest.mark.asyncio
+async def test_streaming_process_messages_explains_a_standard_close_code() -> None:
+    stream = _make_stream()
+
+    ws = SimpleNamespace(
+        receive=lambda: asyncio.sleep(
+            0,
+            result=SimpleNamespace(
+                type=stt_streaming.aiohttp.WSMsgType.CLOSE,
+                data=1003,
+                extra="invalid key",
+            ),
+        ),
+        close_code=1003,
+    )
+
+    with pytest.raises(WebSocketCloseError) as excinfo:
+        await stream._process_messages(ws)
+
+    assert excinfo.value.close_code == 1003
+    assert excinfo.value.message == "Sarvam realtime STT authentication, quota, or rate limit error"
+
+
+@pytest.mark.asyncio
 async def test_streaming_process_messages_stops_after_session_end() -> None:
     stream = _make_stream()
 

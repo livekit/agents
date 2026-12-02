@@ -1103,7 +1103,19 @@ class RealtimeSpeechStream(stt.SpeechStream):
             ws, liveness_timeout=self._conn_options.liveness_timeout
         )
         while True:
-            msg = await monitor.receive()
+            try:
+                msg = await monitor.receive()
+            except WebSocketCloseError as e:
+                # the monitor raises for standard close codes; keep Sarvam's meaning for them
+                self._logger.error(
+                    "Sarvam realtime STT WebSocket closed unexpectedly",
+                    extra={
+                        **self._build_log_context(),
+                        "close_code": e.close_code,
+                        "close_reason": e.body,
+                    },
+                )
+                raise self._error_from_close(e.close_code, e.body) from None
             if msg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     await self._handle_message(json.loads(msg.data))
