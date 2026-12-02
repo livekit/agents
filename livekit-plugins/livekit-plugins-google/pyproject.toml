@@ -36,6 +36,9 @@ dependencies = [
     "livekit-agents>=1.9.0",
     # Vertex AI uses an httpx2 client (OpenAI SDK 3), as google-genai 3 does.
     "httpx2>=2.12,<3",
+    # GeminiTranslationModel tells a refused Live handshake (websockets InvalidStatus) from a
+    # dropped one; same range as google-genai's.
+    "websockets>=13.0.0,<18",
 ]
 
 [project.urls]
