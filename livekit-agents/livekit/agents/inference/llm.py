@@ -355,7 +355,14 @@ XAIModels = Literal[
     "xai/grok-4.5",
 ]
 
-LLMModels = OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels
+MetaModels = Literal[
+    "meta/muse-spark-1.3",
+    "meta/muse-wonder-1.0",
+]
+
+LLMModels = (
+    OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels | MetaModels
+)
 
 
 PromptCacheOptions: TypeAlias = completion_create_params.PromptCacheOptions
