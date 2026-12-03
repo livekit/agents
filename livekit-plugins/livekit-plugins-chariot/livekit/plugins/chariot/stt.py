@@ -659,8 +659,9 @@ class SpeechStream(stt.SpeechStream):
                 self._pending_commits = 0
             if event_type == "transcript.committed" or text or answers_flush:
                 self._emit_final(text, words, start, end)
-            if not text or self._opts.server_vad is not None or event_type == "transcript.done":
-                self._end_speech()
+            # a final ends the utterance: with manual flushes it answers the flush that ended
+            # the user's turn, and the next utterance starts with its own START_OF_SPEECH
+            self._end_speech()
             if (
                 event_type == "transcript.committed"
                 and self._opts.server_vad is not None
@@ -689,8 +690,9 @@ class SpeechStream(stt.SpeechStream):
             if event.get("code") == _utils.CLOSE_SESSION_LIMIT and self._expiring:
                 raise _SessionLimitReached()  # announced: the close that follows ends the session
             error = _utils.error_event(event)
-            if "code" in event:
-                raise error  # the server ends the session after a coded error
+            if isinstance(event.get("code"), int):
+                raise error  # a close code: the server ends the session after it
+            # a refused message, on a connection that stays open
             logger.warning("Chariot STT refused a message: %s", error.message)
         return False
 
