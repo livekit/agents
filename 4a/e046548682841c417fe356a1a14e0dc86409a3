@@ -1,0 +1,73 @@
+livekit-agents/livekit/agents/worker.py
+  s_64f4ed07eec395::t_527b4925856f28 1305,1311
+livekit-agents/livekit/agents/evals/evaluation.py
+  s_64f4ed07eec395::t_527b4925856f28 172-176
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/streaming_v2_stt.py
+  s_64f4ed07eec395::t_527b4925856f28 409-414
+livekit-plugins/livekit-plugins-soniox/livekit/plugins/soniox/tts.py
+  s_64f4ed07eec395::t_527b4925856f28 548-553
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/experimental/realtime/realtime_model.py
+  s_64f4ed07eec395::t_527b4925856f28 1659-1662,1719-1722,1726-1729
+livekit-agents/livekit/agents/llm/_realtime/openai.py
+  s_64f4ed07eec395::t_527b4925856f28 1595-1599,2085-2089,2106-2110,2174-2175,2517-2518
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_64f4ed07eec395::t_527b4925856f28 4759,4761
+livekit-agents/livekit/agents/stt/fallback_adapter.py
+  s_64f4ed07eec395::t_527b4925856f28 203-205,210-212,259-263,457-458,533-534
+livekit-agents/livekit/agents/inference/eot/transports.py
+  s_64f4ed07eec395::t_527b4925856f28 334-335
+livekit-agents/livekit/agents/voice/room_io/_input.py
+  s_64f4ed07eec395::t_cee52237effade 517
+livekit-agents/livekit/agents/__main__.py
+  s_64f4ed07eec395::t_527b4925856f28 33-37,55-59
+livekit-plugins/livekit-plugins-gladia/livekit/plugins/gladia/stt.py
+  s_64f4ed07eec395::t_cee52237effade 950
+livekit-agents/livekit/agents/llm/llm.py
+  s_64f4ed07eec395::t_527b4925856f28 371-376
+livekit-plugins/livekit-plugins-krisp/livekit/plugins/krisp/_krisp.py
+  s_64f4ed07eec395::t_cee52237effade 290-292
+livekit-plugins/livekit-plugins-anam/livekit/plugins/anam/api.py
+  s_64f4ed07eec395::t_527b4925856f28 176-181,188-193
+livekit-agents/livekit/agents/llm/fallback_adapter.py
+  s_64f4ed07eec395::t_527b4925856f28 304-308,311-315
+livekit-agents/livekit/agents/utils/connection_pool.py
+  s_64f4ed07eec395::t_527b4925856f28 95-99
+livekit-agents/livekit/agents/llm/decision_fallback_adapter.py
+  s_64f4ed07eec395::t_527b4925856f28 221-223,293-297
+livekit-agents/livekit/agents/voice/generation.py
+  s_64f4ed07eec395::t_527b4925856f28 954
+livekit-plugins/livekit-plugins-liveavatar/livekit/plugins/liveavatar/api.py
+  s_64f4ed07eec395::t_527b4925856f28 129-130
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/tts.py
+  s_64f4ed07eec395::t_cee52237effade 1323-1327
+livekit-agents/livekit/agents/inference/interruption.py
+  s_64f4ed07eec395::t_527b4925856f28 483-488
+livekit-agents/livekit/agents/tts/fallback_adapter.py
+  s_64f4ed07eec395::t_527b4925856f28 278-280,461-463
+livekit-agents/livekit/agents/tts/tts.py
+  s_64f4ed07eec395::t_527b4925856f28 449-455,669-675
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/realtime/realtime_api.py
+  s_64f4ed07eec395::t_527b4925856f28 1273-1275
+livekit-plugins/livekit-plugins-did/livekit/plugins/did/api.py
+  s_64f4ed07eec395::t_527b4925856f28 85-91
+livekit-plugins/livekit-plugins-neuphonic/livekit/plugins/neuphonic/tts.py
+  s_64f4ed07eec395::t_cee52237effade 468-470
+livekit-agents/livekit/agents/stt/stt.py
+  s_64f4ed07eec395::t_527b4925856f28 273-279,715,720
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4ae046548682841c417fe356a1a14e0dc86409a3",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
