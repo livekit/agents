@@ -20,7 +20,6 @@ import dataclasses
 import json
 import math
 import os
-import time
 import weakref
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -33,6 +32,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     LanguageCode,
     stt,
@@ -109,18 +109,16 @@ _U3_PRO_MODELS = (
 
 # Server-side cap on the number of steering codes, mirrored client-side so bad
 # input fails at construction/update time instead of as a websocket error.
-# Universal-3.6 Pro has no documented cap.
+# AssemblyAI accepts at most 10 codes across all models (including Universal-3.6 Pro).
 _MAX_LANGUAGE_CODES = 10
-_UNCAPPED_LANGUAGE_CODES_MODELS = ("universal-3-6-pro",)
 
 
-def _normalize_language_codes(language_codes: str | list[str], model: str) -> list[str]:
+def _normalize_language_codes(language_codes: str | list[str], model: str = "") -> list[str]:
     """Normalize code(s) to bare ISO 639-1 and dedup preserving order.
 
     Accepts a single code or a list, mirroring the server, which takes either.
-    Mirrors the AssemblyAI streaming API's validation rules: at most 10 codes
-    (except on Universal-3.6 Pro), and 'multi' (the unsteered multilingual
-    default) must be sent alone.
+    Mirrors the AssemblyAI streaming API's validation rules: at most 10 codes,
+    and 'multi' (the unsteered multilingual default) must be sent alone.
     """
     if isinstance(language_codes, str):
         # A bare code is shorthand for a one-element list; wrapping here (the
@@ -128,7 +126,7 @@ def _normalize_language_codes(language_codes: str | list[str], model: str) -> li
         # being iterated per-character. "" means "no codes", like [].
         language_codes = [language_codes] if language_codes else []
     normalized = list(dict.fromkeys(LanguageCode(code).language for code in language_codes))
-    if model not in _UNCAPPED_LANGUAGE_CODES_MODELS and len(normalized) > _MAX_LANGUAGE_CODES:
+    if len(normalized) > _MAX_LANGUAGE_CODES:
         raise ValueError(
             f"language_codes accepts at most {_MAX_LANGUAGE_CODES} codes "
             f"(got {len(normalized)} after normalization)"
@@ -232,8 +230,8 @@ class STT(stt.STT):
                 normalization are dropped, preserving order. One code biases the model
                 toward that language — several codes, toward that set — instead of
                 automatically detecting/code-switching across all supported languages.
-                At most 10 codes, except on universal-3-6-pro; 'multi' (the unsteered
-                multilingual default) cannot be combined with other codes. Leave unset to
+                Accepts at most 10 codes after normalization and deduplication.
+                Use 'multi' (the unsteered multilingual default) on its own. Leave unset to
                 use the model's default multilingual behavior. Only supported with the
                 Universal-3 Pro family models. Can be updated mid-session via
                 ``update_options``; pass an empty list (or empty string) there to clear
@@ -627,7 +625,6 @@ class SpeechStream(stt.SpeechStream):
         self._config_update_queue: asyncio.Queue[dict] = asyncio.Queue()
         self._session_id: str | None = None
         self._expires_at: int | None = None
-        self._last_frame_sent_at: float | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -734,12 +731,10 @@ class SpeechStream(stt.SpeechStream):
 
     async def _run(self) -> None:
         """Run a single websocket connection to AssemblyAI."""
-        closing_ws = False
+        drain_started = asyncio.Event()
         self._last_preflight_start_time = 0.0
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
-
             samples_per_buffer = self._opts.sample_rate // round(1 / self._opts.buffer_size_seconds)
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
@@ -776,7 +771,6 @@ class SpeechStream(stt.SpeechStream):
                     for frame in frames:
                         self._speech_duration += frame.duration
                         await ws.send_bytes(frame.data.tobytes())
-                        self._last_frame_sent_at = time.time()
 
                     # In manual mode a flush ends the turn: ForceEndpoint goes out after the
                     # flushed audio so the final covers it. It's skipped when input is
@@ -784,57 +778,25 @@ class SpeechStream(stt.SpeechStream):
                     if manual_mode and isinstance(data, self._FlushSentinel) and not input_ending:
                         await ws.send_str(_FORCE_ENDPOINT_MSG)
 
-                closing_ws = True
+                drain_started.set()
                 logger.debug("AssemblyAI sending close message session=%s", self._session_id)
                 await ws.send_str(SpeechStream._CLOSE_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
-                if closing_ws or self._session.closed:
-                    return
                 raise APIConnectionError("AssemblyAI connection closed unexpectedly") from e
 
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
-            consecutive_timeouts = 0
             monitor = utils.aio.WebSocketMonitor(
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
             while True:
-                try:
-                    msg = await asyncio.wait_for(monitor.receive(), timeout=5)
-                    consecutive_timeouts = 0
-                except asyncio.TimeoutError:
-                    if closing_ws:
-                        break
-                    consecutive_timeouts += 1
-                    # First warning at 15s, then every 15s while silence continues.
-                    # `session=None` here means WS connected but AAI never sent `Begin`.
-                    if consecutive_timeouts % 3 == 0:
-                        logger.warning(
-                            "AssemblyAI no messages received for %ds session=%s",
-                            consecutive_timeouts * 5,
-                            self._session_id,
-                        )
-                        # If the send side is also idle, the stall is upstream
-                        # of this plugin (no audio reaching us). Otherwise
-                        # frames are flowing and the stall is downstream.
-                        if self._last_frame_sent_at is not None:
-                            send_idle_s = time.time() - self._last_frame_sent_at
-                            if send_idle_s >= 15:
-                                logger.warning(
-                                    "AssemblyAI no audio frames sent for %.0fs session=%s",
-                                    send_idle_s,
-                                    self._session_id,
-                                )
-                    continue
+                msg = await monitor.receive()
 
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    if closing_ws:  # close is expected, see SpeechStream.aclose
-                        return
-
+                    # Termination ends a session; any close before it is unexpected.
                     logger.warning(
                         "AssemblyAI WebSocket closed unexpectedly "
                         "session=%s code=%s data=%s extra=%s",
@@ -860,8 +822,12 @@ class SpeechStream(stt.SpeechStream):
                 try:
                     data = json.loads(msg.data)
                     self._process_stream_event(data)
+                    if data.get("type") == "Termination":
+                        return
                     if data.get("type") in ("SpeechStarted", "Turn"):
                         self._mark_provider_progress()
+                except APIError:
+                    raise
                 except Exception:
                     logger.exception(
                         "failed to process AssemblyAI message session=%s",
@@ -877,15 +843,12 @@ class SpeechStream(stt.SpeechStream):
         ws: aiohttp.ClientWebSocketResponse | None = None
         try:
             ws = await self._connect_ws()
-            config_task = asyncio.create_task(send_config_task(ws))
-            tasks = [
+            await self._run_connection_tasks(
                 asyncio.create_task(send_task(ws)),
                 asyncio.create_task(recv_task(ws)),
-            ]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                await utils.aio.gracefully_cancel(config_task, *tasks)
+                background=[asyncio.create_task(send_config_task(ws))],
+                drain_started=drain_started,
+            )
         finally:
             if ws is not None:
                 await ws.close()
@@ -997,6 +960,17 @@ class SpeechStream(stt.SpeechStream):
 
     def _process_stream_event(self, data: dict) -> None:
         message_type = data.get("type")
+
+        if message_type == "Error":
+            code = data.get("error_code")
+            error_text = data.get("error", "")
+            # 3006 also covers inactivity; only malformed requests are permanent.
+            invalid_message = code == 3006 and error_text.startswith("Invalid ")
+            rate_limited = code == 1008 and "Too many concurrent sessions" in error_text
+            raise APIError(
+                f"AssemblyAI STT error (code={code})",
+                retryable=rate_limited or (code not in (1008, 3007) and not invalid_message),
+            )
 
         if message_type == "Begin":
             self._session_id = data.get("id")

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import copy
 import dataclasses
 import json
@@ -41,7 +42,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlparse
 
 import aiohttp
@@ -772,7 +773,8 @@ class SpeechStream(stt.SpeechStream):
                     self._zoom._live_url,
                     protocols=("live-asr",),
                     headers=self._zoom._headers(tracking_id),
-                    heartbeat=30.0,  # notice a dead connection; audio keeps Scribe's session alive
+                    # WebSocketMonitor probes the connection; audio keeps Scribe's session alive
+                    autoping=False,
                 ),
                 self._conn_options.timeout,
             )
@@ -888,6 +890,10 @@ class SpeechStream(stt.SpeechStream):
         loop = asyncio.get_running_loop()
         self._closing = False
         last_input_at = loop.time()  # last input audio sent
+        outcome: Literal["ended", "reconnect", "idle"] = "ended"
+        drain_started = asyncio.Event()  # the input is no longer read; session.close follows
+        input_ended = asyncio.Event()  # no later session can return what this one owes
+        receiver_done = asyncio.Event()
 
         async def send_audio(frame: rtc.AudioFrame) -> None:
             nonlocal last_input_at
@@ -900,7 +906,7 @@ class SpeechStream(stt.SpeechStream):
                 self._uncommitted = True
             last_input_at = loop.time()
 
-        async def send_task() -> None:
+        async def send_input() -> None:
             """Send input as it arrives. Return when the input ends."""
             try:
                 if self._wake_frame is not None:
@@ -930,7 +936,7 @@ class SpeechStream(stt.SpeechStream):
                     return
                 raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly") from e
 
-        async def idle_task() -> None:
+        async def idle_wait() -> None:
             """Return once the input has been quiet for too long to keep the session."""
             # Scribe Live ends a session after 30 s without audio (e.g. the user muted) and
             # has no keepalive message. Audio that was not captured can't be sent in its
@@ -946,16 +952,60 @@ class SpeechStream(stt.SpeechStream):
                 if not self._manual_commit and self._speech_started and quiet >= INPUT_GAP_S:
                     return
 
+        async def send_failed(e: BaseException) -> NoReturn:
+            # A failed write usually means Scribe closed the socket. Give the receiver a
+            # moment to report the error event Scribe sent first (e.g. an unsupported
+            # language). A failed session.close waits only for an event already received
+            # (e.g. a fatal error), so ending the input isn't held up.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(receiver_done.wait(), 0.1 if self._closing else 1.0)
+            raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly") from e
+
+        async def sender() -> None:
+            """Send input until it ends, goes idle or the options change, then close the session.
+
+            Scribe answers session.close with the finals it owes, then session.closed.
+            """
+            nonlocal outcome
+            send = self._send_task = asyncio.create_task(send_input())
+            if self._reconnect_event.is_set():
+                self._stop_sending()  # the options changed while this session was connecting
+            idle = asyncio.create_task(idle_wait())
+            wait_reconnect = asyncio.create_task(self._reconnect_event.wait())
+            try:
+                await asyncio.wait(
+                    {send, idle, wait_reconnect}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if send.done() and not send.cancelled():
+                    send.result()
+                    outcome = "ended"
+                    input_ended.set()
+                else:
+                    outcome = "reconnect" if self._reconnect_event.is_set() else "idle"
+                await utils.aio.gracefully_cancel(send, idle, wait_reconnect)
+                self._closing = True
+                drain_started.set()
+                await ws.send_str(json.dumps({"type": "session.close"}))
+            except (APIConnectionError, aiohttp.ClientError, ConnectionError) as e:
+                await send_failed(e)
+            finally:
+                self._send_task = None
+                await utils.aio.gracefully_cancel(send, idle, wait_reconnect)
+
         async def recv_task() -> None:
             try:
                 await receive()
             finally:
+                receiver_done.set()
                 # The session ended or failed: the blocked sender must not read more input.
                 self._stop_sending()
 
         async def receive() -> None:
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                msg = await monitor.receive()
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
@@ -994,60 +1044,14 @@ class SpeechStream(stt.SpeechStream):
                 except Exception:
                     logger.exception("failed to process Zoom Scribe message")
 
-        async def close_session() -> None:
-            """Stop reading input, then let Scribe finish: it sends the finals it owes."""
-            self._closing = True
-
-            async def finish() -> None:
-                await utils.aio.gracefully_cancel(send, idle)
-                await ws.send_str(json.dumps({"type": "session.close"}))
-                await recv
-
-            try:
-                await asyncio.wait_for(finish(), timeout=self._conn_options.timeout)
-            except (aiohttp.ClientError, ConnectionError):
-                # session.close went unsent, so Scribe never confirmed the close. Report the
-                # error Scribe sent before the socket closed (e.g. a fatal error) if any.
-                await asyncio.wait({recv}, timeout=1.0)
-                if recv.done() and recv.exception() is not None:
-                    recv.result()
-                raise APIConnectionError(
-                    "Zoom Scribe Live connection closed unexpectedly"
-                ) from None
-            except asyncio.TimeoutError:
-                logger.warning("Zoom Scribe Live did not confirm session.close; closing")
-
-        send = self._send_task = asyncio.create_task(send_task())
-        if self._reconnect_event.is_set():
-            self._stop_sending()  # the options changed while this session was connecting
-        recv = asyncio.create_task(recv_task())
-        idle = asyncio.create_task(idle_task())
-        wait_reconnect = asyncio.create_task(self._reconnect_event.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {send, recv, idle, wait_reconnect}, return_when=asyncio.FIRST_COMPLETED
-            )
-            input_ended = send in done and not send.cancelled()
-            if input_ended:
-                try:
-                    send.result()
-                except APIConnectionError:
-                    # A failed send usually means Scribe closed the socket; prefer the
-                    # error event it sent first (e.g. an unsupported language).
-                    await asyncio.wait({recv}, timeout=1.0)
-                    if recv.done() and isinstance(recv.exception(), APIStatusError):
-                        recv.result()
-                    raise
-            if recv in done:
-                recv.result()  # Scribe ended the session, or reported an error
-                raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly")
-            await close_session()
-            if input_ended:
-                return "ended"
-            return "reconnect" if self._reconnect_event.is_set() else "idle"
-        finally:
-            self._send_task = None
-            await utils.aio.gracefully_cancel(send, recv, idle, wait_reconnect)
+        await self._run_connection_tasks(
+            asyncio.create_task(sender()),
+            asyncio.create_task(recv_task()),
+            drain_started=drain_started,
+            # A session closed for idle input or new options owes finals a timeout can drop.
+            require_completion=input_ended,
+        )
+        return outcome
 
     def _speech_end_time(self, end_ms: int) -> float | None:
         """Session audio time of the end of speech for a final ending at ``end_ms``.
@@ -1072,6 +1076,13 @@ class SpeechStream(stt.SpeechStream):
         # Scribe's audio_*_ms count the audio sent to this session, which is the audio
         # read since the stream's connection clock restarted.
         kind = ev.get("type")
+        if kind in (
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "transcription.delta",
+            "transcription.completed",
+        ):
+            self._mark_provider_progress()
         if kind == "input_audio_buffer.speech_started":
             # With turn_detection="none", Scribe opens its next turn right after each
             # commit; LiveKit's VAD owns the user's turn.

@@ -20,10 +20,10 @@ import logging
 import os
 import queue
 import threading
-from collections import Counter
-from collections.abc import Generator
+from collections import Counter, deque
+from collections.abc import Callable, Generator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import riva.client
@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 
 EndpointingMode = Literal["low_latency"]
 InferenceMode = Literal["auto", "streaming", "offline"]
+
+_MAX_REPLAY_AUDIO_SECONDS = 30
+_PCM_BYTES_PER_SAMPLE = 2
 
 
 @dataclass(frozen=True)
@@ -381,15 +384,51 @@ class STT(stt.STT):
 class _RecognitionAttempt:
     """One streaming RPC. NVIDIA counts its timestamps from the first audio it receives."""
 
-    # Transport to the SDK's blocking request generator, not retained after it is read.
     audio_queue: queue.Queue[bytes | None]
-    # Completes after the worker scheduled its last response on the event loop.
     done_fut: asyncio.Future[None]
+    bytes_per_second: int
     thread: threading.Thread | None = None
     input_closed: bool = False
-    received_final_transcript: bool = False
-    # Set when the stream stops waiting for the worker; its late responses are dropped.
+    # Set when the connection attempt that owns this RPC ends; its results are then ignored.
     abandoned: bool = False
+    error: APIError | None = None
+    final_transcript_emitted: bool = False
+    replay_audio: deque[bytes] = field(default_factory=deque)
+    replay_audio_bytes: int = 0
+    final_transcript_received: bool = False
+    replay_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def buffer_for_replay(self, audio: bytes, *, max_bytes: int) -> None:
+        with self.replay_lock:
+            self.final_transcript_emitted = False
+            self.replay_audio.append(audio)
+            self.replay_audio_bytes += len(audio)
+            while self.replay_audio_bytes > max_bytes:
+                oldest = self.replay_audio.popleft()
+                excess = self.replay_audio_bytes - max_bytes
+                if len(oldest) > excess:
+                    self.replay_audio.appendleft(oldest[excess:])
+                self.replay_audio_bytes -= min(len(oldest), excess)
+
+    def mark_final_transcript(self) -> None:
+        with self.replay_lock:
+            self.final_transcript_emitted = True
+            self.final_transcript_received = True
+            self.replay_audio.clear()
+            self.replay_audio_bytes = 0
+
+    def replay_snapshot(self) -> tuple[list[bytes], float, bool]:
+        """Return the audio not yet transcribed, its duration, and whether a final ended it.
+
+        The audio is the most recent the RPC received, so it ends at the last frame read.
+        """
+        with self.replay_lock:
+            duration = self.replay_audio_bytes / self.bytes_per_second
+            return list(self.replay_audio), duration, self.final_transcript_emitted
+
+    def received_final_transcript(self) -> bool:
+        with self.replay_lock:
+            return self.final_transcript_received
 
 
 def _close_attempt_input(attempt: _RecognitionAttempt) -> None:
@@ -398,23 +437,7 @@ def _close_attempt_input(attempt: _RecognitionAttempt) -> None:
         attempt.audio_queue.put(None)
 
 
-async def _join_attempt(attempt: _RecognitionAttempt) -> None:
-    if attempt.thread is None or not attempt.thread.is_alive():
-        return
-    await asyncio.to_thread(attempt.thread.join, 1.0)
-    if attempt.thread.is_alive():
-        logger.warning("NVIDIA Speech recognition worker did not stop within one second")
-
-
 class SpeechStream(stt.SpeechStream):
-    """Recognize each flushed segment with one streaming RPC.
-
-    An RPC starts at the first frame read after the previous RPC ended, so its
-    timestamps count from the audio that restarts the stream's connection clock.
-    Audio is not replayed: when an RPC ends, audio it received without returning a
-    final transcript is lost, and unread input stays queued for the next RPC.
-    """
-
     def __init__(self, *, stt: STT, conn_options: APIConnectOptions, language: str):
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=stt._opts.sample_rate)
         self._stt = stt
@@ -422,112 +445,161 @@ class SpeechStream(stt.SpeechStream):
 
         self._speaking = False
         self._request_id = ""
-
-        self._asr_service = self._stt._ensure_asr_service()
+        self._max_replay_bytes = (
+            stt._opts.sample_rate * _PCM_BYTES_PER_SAMPLE * _MAX_REPLAY_AUDIO_SECONDS
+        )
+        self._asr_service: riva.client.ASRService | None = None
+        self._attempt: _RecognitionAttempt | None = None
+        self._failed: asyncio.Future[None] | None = None
+        # Uncommitted audio of a failed connection and its duration, replayed by the next one.
+        self._replay: tuple[list[bytes], float] | None = None
 
     async def _run(self) -> None:
+        # Each connection owns its channel. Closing it also cancels a stalled RPC.
+        riva_auth = auth.create_riva_auth(
+            api_key=self._stt.nvidia_api_key,
+            function_id=self._stt._opts.function_id,
+            server=self._stt._opts.server,
+            use_ssl=self._stt._opts.use_ssl,
+        )
+        self._asr_service = riva.client.ASRService(riva_auth)
         config = self._create_streaming_config()
         event_loop = asyncio.get_running_loop()
-        attempt: _RecognitionAttempt | None = None
-        input_aiter = self._input_ch.__aiter__()
-        input_task = asyncio.create_task(anext(input_aiter))
+        self._failed = event_loop.create_future()
+        drain_started = asyncio.Event()
+        attempts: list[_RecognitionAttempt] = []
+
+        def start_attempt() -> _RecognitionAttempt:
+            attempt = self._start_recognition_attempt(config, event_loop)
+            # a closed attempt's worker exits on its own; drop it with its replay buffer
+            attempts[:] = [previous for previous in attempts if not previous.input_closed]
+            attempts.append(attempt)
+            self._attempt = attempt
+            return attempt
+
+        def start_replay(chunks: list[bytes], replayed_duration: float) -> _RecognitionAttempt:
+            # The replayed audio was read already: the new RPC's clock starts at its first
+            # sample, replayed_duration before the next frame read.
+            self._restart_connection_clock(replayed_duration=replayed_duration)
+            attempt = start_attempt()
+            for chunk in chunks:
+                attempt.buffer_for_replay(chunk, max_bytes=self._max_replay_bytes)
+                attempt.audio_queue.put(chunk)
+            return attempt
+
+        async def send() -> None:
+            replay, self._replay = self._replay, None
+            # Open the RPC before audio arrives so a rejected session fails early.
+            attempt: _RecognitionAttempt | None = (
+                start_replay(*replay) if replay is not None else start_attempt()
+            )
+            async for data in self._input_ch:
+                if isinstance(data, rtc.AudioFrame):
+                    audio_bytes = data.data.tobytes()
+                    if not audio_bytes:
+                        continue
+                    if attempt is None:
+                        attempt = start_attempt()
+                    elif attempt.done_fut.done() and attempt.error is None:
+                        # NVIDIA Speech ended the RPC cleanly after a final transcript.
+                        # Continue on a new RPC with the audio it has not transcribed, and
+                        # release the old request iterator, which still waits for audio.
+                        # The frame just read follows the replayed audio on the new RPC.
+                        chunks, duration, _ = attempt.replay_snapshot()
+                        _close_attempt_input(attempt)
+                        attempt = start_replay(chunks, duration + data.duration)
+                    attempt.buffer_for_replay(audio_bytes, max_bytes=self._max_replay_bytes)
+                    attempt.audio_queue.put(audio_bytes)
+                elif isinstance(data, self._FlushSentinel) and attempt is not None:
+                    if self._input_ch.closed and self._input_ch.empty():
+                        drain_started.set()
+                    await self._finish_recognition_segment(attempt, start_replay)
+                    attempt = None
+                    # the send loop reads no audio while a segment drains, so the next frame it
+                    # reads is the first one the next RPC receives
+                    self._restart_connection_clock()
+
+            drain_started.set()
+            if attempt is not None:
+                await self._finish_recognition_segment(attempt, start_replay)
 
         try:
-            while True:
-                waiters: set[asyncio.Future[Any]] = {input_task}
-                if attempt is not None:
-                    waiters.add(attempt.done_fut)
-                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-
-                # Handle input read before the RPC ended first: it was read on that
-                # RPC's clock. The read in progress is left for the next RPC.
-                if input_task.done():
-                    try:
-                        data = input_task.result()
-                    except StopAsyncIteration:
-                        break
-                    if isinstance(data, rtc.AudioFrame):
-                        audio_bytes = data.data.tobytes()
-                        if audio_bytes:
-                            if attempt is None:
-                                attempt = self._start_recognition_attempt(config, event_loop)
-                            if not attempt.done_fut.done():
-                                attempt.audio_queue.put(audio_bytes)
-                    elif isinstance(data, self._FlushSentinel) and attempt is not None:
-                        flushed, attempt = attempt, None
-                        await self._finish_recognition_attempt(flushed, flushed=True)
-                    input_task = asyncio.create_task(anext(input_aiter))
-
-                if attempt is not None and attempt.done_fut.done():
-                    # Leave unread audio queued while the old RPC is joined.
-                    input_task.cancel()
-                    with suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await input_task
-                    ended, attempt = attempt, None
-                    await self._finish_recognition_attempt(ended, flushed=False)
-                    input_task = asyncio.create_task(anext(input_aiter))
-        except APIError as e:
-            if self._input_ch.closed and self._input_ch.empty():
-                # No input is left for a retry: it would report an empty flush as success.
-                e.retryable = False
-            raise
+            await self._run_connection_tasks(
+                asyncio.create_task(send()),
+                self._failed,
+                sender_waits_for_completion=True,
+                drain_started=drain_started,
+            )
         finally:
-            # A cancelled read leaves its item in the channel.
-            input_task.cancel()
-            with suppress(asyncio.CancelledError, StopAsyncIteration):
-                await input_task
-            if attempt is not None:
-                # No clock restart happens before this: late responses still belong to it.
-                _close_attempt_input(attempt)
-                with suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                    await asyncio.wait_for(asyncio.shield(attempt.done_fut), timeout=1.0)
-                await _join_attempt(attempt)
+            self._failed.cancel()
+            failed_attempt, self._attempt = self._attempt, None
+            if failed_attempt is not None:
+                chunks, duration, _ = failed_attempt.replay_snapshot()
+                if chunks:
+                    self._replay = (chunks, duration)
+            for attempt in attempts:
                 attempt.abandoned = True
+                _close_attempt_input(attempt)
+            riva_auth.channel.close()
 
     def _start_recognition_attempt(
         self,
         config: riva.client.StreamingRecognitionConfig,
         event_loop: asyncio.AbstractEventLoop,
     ) -> _RecognitionAttempt:
+        assert self._asr_service is not None
         attempt = _RecognitionAttempt(
             audio_queue=queue.Queue(),
             done_fut=event_loop.create_future(),
+            bytes_per_second=self._stt._opts.sample_rate * _PCM_BYTES_PER_SAMPLE,
         )
-        recognition_thread = threading.Thread(
+        attempt.thread = threading.Thread(
             target=self._recognition_worker,
-            args=(config, attempt, event_loop),
+            args=(config, attempt, self._asr_service, event_loop),
             name="nvidia-asr-recognition",
             daemon=True,
         )
-        attempt.thread = recognition_thread
-        recognition_thread.start()
+        attempt.thread.start()
         return attempt
 
-    async def _finish_recognition_attempt(
-        self, attempt: _RecognitionAttempt, *, flushed: bool
+    async def _finish_recognition_segment(
+        self,
+        attempt: _RecognitionAttempt,
+        start_replay: Callable[[list[bytes], float], _RecognitionAttempt],
     ) -> None:
-        """End an RPC and restart the connection clock for the next one.
-
-        ``flushed`` ends the RPC at a flush. Otherwise the RPC ended on its own, which
-        is an error unless it returned a final transcript first.
-
-        Raises:
-            APIError: The RPC failed, or ended on its own without a final transcript.
-        """
-        _close_attempt_input(attempt)
-        try:
-            # The worker scheduled every response before completing this future, so
-            # all of them are on the event channel once it is done.
-            await attempt.done_fut
-            if not flushed and not attempt.received_final_transcript:
-                raise APIConnectionError("NVIDIA Speech streaming STT ended unexpectedly")
-        finally:
-            await _join_attempt(attempt)
-            # Reached without the worker's completion only when cancelled.
-            attempt.abandoned = True
-            self._finish_speech_segment()
-            # The next frame read starts the next RPC and its clock.
-            self._restart_connection_clock()
+        retry_count = 0
+        while True:
+            _close_attempt_input(attempt)
+            try:
+                # One RPC drains, not the whole STT stream.
+                await asyncio.wait_for(
+                    asyncio.shield(attempt.done_fut), self._conn_options.final_response_timeout
+                )
+            except asyncio.TimeoutError:
+                raise APITimeoutError("NVIDIA Speech STT final response timed out") from None
+            error = attempt.error
+            if error is None:
+                break
+            replay_audio, replay_duration, final_transcript_emitted = attempt.replay_snapshot()
+            if final_transcript_emitted and not replay_audio:
+                logger.warning(
+                    "NVIDIA Speech stream failed after a final transcript; not replaying audio"
+                )
+                break
+            # Retry the segment here, not through the stream retry: a new stream would join
+            # the replayed audio with the next segment and lose this flush boundary.
+            if not replay_audio or not error.retryable:
+                raise error
+            if retry_count >= self._conn_options.max_retry:
+                # the segment retries used the retry budget
+                error.retryable = False
+                raise error
+            self._emit_error(error, recoverable=True)
+            await asyncio.sleep(self._conn_options._interval_for_retry(retry_count))
+            retry_count += 1
+            attempt = start_replay(replay_audio, replay_duration)
+        self._attempt = None
+        self._finish_speech_segment()
 
     def _finish_speech_segment(self) -> None:
         if self._speaking:
@@ -553,36 +625,43 @@ class SpeechStream(stt.SpeechStream):
         self,
         config: riva.client.StreamingRecognitionConfig,
         attempt: _RecognitionAttempt,
+        service: riva.client.ASRService,
         event_loop: asyncio.AbstractEventLoop,
     ) -> None:
-        """Run the blocking RPC, handing each response to the event loop in arrival order."""
         error: Exception | None = None
         try:
-            audio_generator = self._audio_chunk_generator(attempt.audio_queue)
-
-            response_generator = self._asr_service.streaming_response_generator(
-                audio_generator, config
+            responses = service.streaming_response_generator(
+                self._audio_chunk_generator(attempt.audio_queue), config
             )
-
-            for response in response_generator:
-                event_loop.call_soon_threadsafe(self._handle_response, attempt, response)
-
+            for response in responses:
+                if attempt.abandoned:
+                    break
+                event_loop.call_soon_threadsafe(self._handle_response, response, attempt)
         except Exception as e:
             error = e
         finally:
-            event_loop.call_soon_threadsafe(self._complete_done_future, attempt.done_fut, error)
+            # Cancellation may finish the agent loop before the SDK thread exits.
+            with suppress(RuntimeError):
+                event_loop.call_soon_threadsafe(self._complete_attempt, attempt, error)
 
-    def _complete_done_future(
-        self, done_fut: asyncio.Future[None], error: Exception | None
-    ) -> None:
-        if done_fut.done():
+    def _complete_attempt(self, attempt: _RecognitionAttempt, error: Exception | None) -> None:
+        if attempt.done_fut.done():
             return
         if error is not None:
-            done_fut.set_exception(
-                to_api_error(error, operation="NVIDIA Speech streaming STT request")
+            attempt.error = to_api_error(error, operation="NVIDIA Speech streaming STT request")
+        attempt.done_fut.set_result(None)
+
+        # The sender handles the end of an RPC whose input it closed.
+        if attempt.abandoned or attempt.input_closed:
+            return
+        if self._failed is None or self._failed.done():
+            return
+        if attempt.error is not None:
+            self._failed.set_exception(attempt.error)
+        elif not attempt.received_final_transcript():
+            self._failed.set_exception(
+                APIConnectionError("NVIDIA Speech STT stream ended before input ended")
             )
-        else:
-            done_fut.set_result(None)
 
     def _audio_chunk_generator(
         self, audio_queue: queue.Queue[bytes | None]
@@ -591,26 +670,16 @@ class SpeechStream(stt.SpeechStream):
         The NVIDIA Speech SDK requires a generator for realtime STT, so the LiveKit
         async input channel is bridged through a thread-safe queue.
         """
-        while True:
-            audio_chunk = audio_queue.get()
+        yield from iter(audio_queue.get, None)
 
-            if not audio_chunk:
-                break
-
-            yield audio_chunk
-
-    def _handle_response(self, attempt: _RecognitionAttempt, response: Any) -> None:
-        """Emit a response's events. Runs on the stream's event loop."""
-        if attempt.abandoned:
-            # A later RPC may own the connection clock by now.
-            return
-        if not hasattr(response, "results") or not response.results:
+    def _handle_response(self, response: Any, attempt: _RecognitionAttempt) -> None:
+        if attempt.abandoned or not getattr(response, "results", None):
             return
 
         self._request_id = f"nvidia-{id(response)}"
 
         for result in response.results:
-            if not hasattr(result, "alternatives") or not result.alternatives:
+            if not getattr(result, "alternatives", None):
                 continue
 
             self._mark_provider_progress()
@@ -627,25 +696,28 @@ class SpeechStream(stt.SpeechStream):
                     stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                 )
 
+            speech_data = _convert_to_speech_data(
+                alternative,
+                language=LanguageCode(self._language),
+                enable_diarization=self._stt._opts.enable_diarization,
+                is_final=is_final,
+            )
+
+            event_type = (
+                stt.SpeechEventType.FINAL_TRANSCRIPT
+                if is_final
+                else stt.SpeechEventType.INTERIM_TRANSCRIPT
+            )
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
-                    type=stt.SpeechEventType.FINAL_TRANSCRIPT
-                    if is_final
-                    else stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                    type=event_type,
                     request_id=self._request_id,
-                    alternatives=[
-                        _convert_to_speech_data(
-                            alternative,
-                            language=LanguageCode(self._language),
-                            enable_diarization=self._stt._opts.enable_diarization,
-                            is_final=is_final,
-                        )
-                    ],
+                    alternatives=[speech_data],
                 )
             )
 
             if is_final:
-                attempt.received_final_transcript = True
+                attempt.mark_final_transcript()
                 self._speaking = False
                 self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
 

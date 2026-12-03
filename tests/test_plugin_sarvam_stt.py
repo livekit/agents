@@ -22,6 +22,7 @@ from livekit.agents import (
     APITimeoutError,
     stt,
 )
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.plugins import sarvam
 from livekit.plugins.sarvam import _utils, stt as sarvam_stt
 
@@ -145,31 +146,38 @@ async def test_non_json_text_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    ("messages", "close_code", "body"),
+    ("messages", "close_code", "expected_code", "reason"),
     [
         # a 1000 close with an error reason is still a failure
         (
             [SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None, extra="invalid model")],
             1000,
-            {"msg_type": "CLOSED", "close_code": 1000, "close_reason": "invalid model"},
+            1000,
+            "invalid model",
         ),
         (
             [SimpleNamespace(type=aiohttp.WSMsgType.CLOSE, data=4000, extra="invalid model")],
             None,
-            {"msg_type": "CLOSE", "close_code": 4000, "close_reason": "invalid model"},
+            4000,
+            "invalid model",
         ),
         # the socket iterator ending on a non-graceful close code
-        ([], 4000, {"msg_type": "CLOSED", "close_code": 4000, "close_reason": None}),
+        ([], 4000, 4000, None),
     ],
     ids=["error-reason", "non-graceful", "after-loop"],
 )
 async def test_unexpected_close_raises(
-    messages: list[SimpleNamespace], close_code: int | None, body: dict[str, Any]
+    messages: list[SimpleNamespace],
+    close_code: int | None,
+    expected_code: int,
+    reason: str | None,
 ) -> None:
-    with pytest.raises(APIStatusError) as excinfo:
+    with pytest.raises(WebSocketCloseError) as excinfo:
         await _bare_stream()._process_messages(_FakeWS(messages, close_code=close_code))
 
-    assert excinfo.value.body == body
+    assert excinfo.value.close_code == expected_code
+    assert excinfo.value.body == reason
+    assert "closed unexpectedly" in excinfo.value.message
 
 
 async def test_recognize_forces_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -519,33 +527,72 @@ async def test_end_input_settles_on_an_empty_transcript(session: _Session) -> No
 
 @pytest.mark.virtual_time
 async def test_end_input_times_out_when_the_utterance_never_finishes(session: _Session) -> None:
+    """The turn still closes before the timeout fails the stream."""
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
-        stream = model.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.2))
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=1.0)
+        )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
         await _expect_audio(session.ws, frame)
         await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
         stream.end_input()
 
-        with pytest.raises(APITimeoutError, match="final transcript"):
-            async for _ in stream:
-                pass
+        events = []
+        with pytest.raises(APITimeoutError):
+            async for event in stream:
+                events.append(event.type)
+
+        assert events == [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.END_OF_SPEECH]
+        assert session.ws.closed
 
 
 @pytest.mark.virtual_time
-async def test_end_input_grace_does_not_count_against_timeout(
+async def test_end_input_grace_fits_a_short_final_response_timeout(
     session: _Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A timeout shorter than the grace still lets a clean stream end."""
+    """A final_response_timeout shorter than the grace still lets an idle stream end cleanly."""
     monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.1)
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
-        stream = model.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.02))
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.05)
+        )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
         await _expect_audio(session.ws, frame)
         stream.end_input()
         assert await session.ws.next_message() == {"type": "flush"}
         assert [event async for event in stream] == []
+        assert session.ws.closed
+
+
+@pytest.mark.virtual_time
+async def test_end_input_delivers_speech_that_starts_late_in_a_short_deadline(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Speech found after half the deadline still gets its final within the deadline."""
+    monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.5)
+    async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.4)
+        )
+        frame = _frame(50, 1, 16000)
+        stream.push_frame(frame)
+        await _expect_audio(session.ws, frame)
+        stream.end_input()
+        assert await session.ws.next_message() == {"type": "flush"}
+
+        await asyncio.sleep(0.25)
+        await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+        await asyncio.sleep(0.07)
+        await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
+        await stream._handle_transcript_data(
+            {"data": {"transcript": "check my balance", "language_code": "en-IN"}}
+        )
+        events = [event async for event in stream]
+
+        finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+        assert [e.alternatives[0].text for e in finals] == ["check my balance"]
         assert session.ws.closed
 
 

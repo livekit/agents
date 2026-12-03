@@ -322,7 +322,9 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
         except Exception as e:
             raise APIConnectionError() from e
 
-        input_ended = asyncio.Event()
+        drain_started = asyncio.Event()
+        close_sent = asyncio.Event()
+        recv_ended = False
 
         async def _send() -> None:
             # LiveKit resamples to SAMPLE_RATE for us; the chunker only re-chunks.
@@ -353,6 +355,8 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
 
             async def flush() -> None:
                 await append(chunker.flush())
+                if self._input_ch.closed and self._input_ch.empty():
+                    drain_started.set()
                 await send_item(None)
 
             # `end_input()` pushes a flush sentinel *and then* closes the channel,
@@ -368,15 +372,20 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     else:
                         await append(chunker.write(data.data.tobytes()))
                         flushed = False
-                if not flushed:
-                    await flush()
-                # The server delivers every final it still owes, then closes
-                # with 1000; that close is what ends `_recv`.
-                await ws.send_str(json.dumps({"type": "close"}))
-            finally:
-                input_ended.set()
+            except asyncio.CancelledError:
+                if not recv_ended:
+                    raise
+                return  # the connection ended; the input left unread stays queued
+            if not flushed:
+                await flush()
+            drain_started.set()
+            # The server drains the work it still owes, then closes with 1000;
+            # that close is what ends `_recv`.
+            await ws.send_str(json.dumps({"type": "close"}))
+            close_sent.set()
 
         async def _recv() -> None:
+            nonlocal recv_ended
             try:
                 monitor = utils.aio.WebSocketMonitor(
                     ws, liveness_timeout=self._conn_options.liveness_timeout
@@ -389,15 +398,13 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                         aiohttp.WSMsgType.CLOSING,
                     ):
                         # The server closes with 1000 only in answer to `close`, after
-                        # delivering every final it owed. Any other close, even once the
-                        # input has ended, may have taken a final with it.
-                        if input_ended.is_set() and ws.close_code == aiohttp.WSCloseCode.OK:
+                        # draining the work it owed. Any other close, even once the
+                        # input has ended, may have taken a final with it. The monitor
+                        # raises for transport errors and failure close codes.
+                        code = msg.data if isinstance(msg.data, int) else ws.close_code
+                        if close_sent.is_set() and code == aiohttp.WSCloseCode.OK:
                             return
-                        raise APIConnectionError(
-                            f"Baseten closed the STT websocket (code {ws.close_code})"
-                        )
-                    if msg.type is aiohttp.WSMsgType.ERROR:
-                        raise APIConnectionError(f"websocket error: {ws.exception()}")
+                        raise APIConnectionError(f"Baseten closed the STT websocket (code {code})")
                     if msg.type is not aiohttp.WSMsgType.TEXT:
                         continue
 
@@ -500,16 +507,19 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                         self._speaking = False
             finally:
                 # Stop the blocked sender before queued input can wake it.
+                recv_ended = True
                 send_task.cancel()
 
         try:
             await ws.send_str(json.dumps(self._opts.session_update()))
             send_task = asyncio.create_task(_send(), name="streaming-v2-stt-send")
-            recv_task = asyncio.create_task(_recv(), name="streaming-v2-stt-recv")
-            try:
-                await asyncio.gather(send_task, recv_task)
-            finally:
-                await utils.aio.gracefully_cancel(send_task, recv_task)
+            # Every flush is answered and `close` drains the rest before its 1000
+            # close, so that close is required.
+            await self._run_connection_tasks(
+                send_task,
+                asyncio.create_task(_recv(), name="streaming-v2-stt-recv"),
+                drain_started=drain_started,
+            )
         except (APIConnectionError, APIStatusError, APITimeoutError):
             raise
         except Exception as e:

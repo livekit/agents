@@ -20,7 +20,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
+from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    APITimeoutError,
+)
 from livekit.agents.stt import SpeechEvent, SpeechEventType
 from livekit.plugins import zoom_ai
 from livekit.plugins.zoom_ai import stt as zoom_stt
@@ -215,6 +221,10 @@ class MemorySession:
 
     async def receive(self) -> aiohttp.WSMessage:
         return await self._incoming.get()
+
+    async def ping(self, message: bytes = b"") -> None:
+        # answers the stream's liveness probe, as Scribe's socket does
+        self._incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, message, None))
 
     async def close(self) -> None:
         pass
@@ -1089,6 +1099,39 @@ async def test_live_reconnects_when_the_session_ends(
     assert fake.sessions[1].controls == [{"type": "session.close"}]
 
 
+async def test_live_missing_session_closed_fails_within_the_final_response_budget(
+    http,
+) -> None:
+    """Scribe ends a session.close with session.closed; without it the drain times out."""
+
+    async def ignore_close(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("live-asr",))
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["type"] == (
+                "session.update"
+            ):
+                await ws.send_json({"type": "session.updated"})
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/live", ignore_close)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        url = str(server.make_url("/live")).replace("http://", "ws://")
+        stt = make_stt(http, (url, "http://localhost/transcribe"))
+        stream = stt.stream(
+            conn_options=APIConnectOptions(max_retry=0, timeout=5, final_response_timeout=0.2)
+        )
+        started = time.monotonic()
+        with pytest.raises(APITimeoutError):
+            await run_stream(stream, frames(0.1))
+        assert time.monotonic() - started < 2
+    finally:
+        await server.close()
+
+
 async def test_live_rejected_settings_are_not_retried(
     scribe, http, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1572,7 +1615,7 @@ async def test_live_turn_detection_none_dropped_session_answers_its_commit(scrib
 
 @pytest.mark.virtual_time
 async def test_live_turn_detection_none_unconfirmed_close_answers_the_commit(http) -> None:
-    """The wait for Scribe to finish a closing session ends with the connect timeout."""
+    """The wait for Scribe to finish a closing session ends with the final response timeout."""
     stream, scribe = memory_stream(http, turn_detection="none")
     scribe.confirm_close = False
     events, collector = collect_events(stream)
@@ -1581,7 +1624,7 @@ async def test_live_turn_detection_none_unconfirmed_close_answers_the_commit(htt
     stream.flush()
     await wait_until(lambda: commits_pending(stream) == 1, "commit sent")
     stream.update_options(language="fr-FR")
-    await asyncio.sleep(NO_RETRY.timeout - 1)
+    await asyncio.sleep(DEFAULT_API_CONNECT_OPTIONS.final_response_timeout - 1)
     assert len(scribe.sessions) == 1 and final_texts(events) == []
     await asyncio.sleep(2)
     assert len(scribe.sessions) == 2 and final_texts(events) == [""]
@@ -1591,7 +1634,8 @@ async def test_live_turn_detection_none_unconfirmed_close_answers_the_commit(htt
 
 @pytest.mark.virtual_time
 async def test_live_reconnect_bounds_a_blocked_close_write(http) -> None:
-    stream, scribe = memory_stream(http)
+    """A close write that never returns times out like a missing final, and is retried."""
+    stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
     blocked = asyncio.Event()
 
     async def block_close(session: MemorySession, event: dict[str, Any]) -> None:
@@ -1606,7 +1650,7 @@ async def test_live_reconnect_bounds_a_blocked_close_write(http) -> None:
     )
     stream.update_options(language="fr-FR")
     try:
-        await asyncio.sleep(NO_RETRY.timeout + 1)
+        await asyncio.sleep(DEFAULT_API_CONNECT_OPTIONS.final_response_timeout + 1)
         assert len(scribe.sessions) == 2
         assert scribe.sessions[0].controls == [CLOSE]
     finally:
@@ -1790,8 +1834,11 @@ async def test_live_session_error_leaves_unread_input_for_the_retry(http) -> Non
         lambda: bool(scribe.sessions) and len(scribe.sessions[0].audio) == 3200, "audio"
     )
     first = scribe.sessions[0]
-    # Scribe ends the session, and input arrives before the stream's tasks run again
+    # Scribe ends the session, and input arrives once the session stops reading it
+    sender = stream._send_task
+    assert sender is not None
     first.reply({"type": "session.closed", "reason": "time_limit"})
+    await wait_until(sender.done, "the session stops reading input")
     for f in frames(0.1):
         stream.push_frame(f)
     await wait_until(lambda: len(scribe.sessions) == 2, "retry")

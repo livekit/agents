@@ -273,7 +273,7 @@ async def test_preflight_bounds_restart_with_the_connection_clock():
 
     import aiohttp
 
-    from livekit.agents import APIStatusError
+    from livekit.agents import APIConnectionError
 
     def turn(utterance: str, *words: tuple[str, int, int]) -> MagicMock:
         data = {
@@ -304,7 +304,7 @@ async def test_preflight_bounds_restart_with_the_connection_clock():
 
     preflights = []
     for _ in connections:
-        with pytest.raises(APIStatusError):
+        with pytest.raises(APIConnectionError):
             await stream._run()
         stream._restart_connection_clock()  # as the retry loop does
         while not stream._event_ch.empty():
@@ -1319,16 +1319,17 @@ async def test_language_codes_max_10():
         STT(api_key="test-key", model="u3-rt-pro", language_codes=codes)
 
 
-async def test_language_codes_uncapped_on_universal_3_6_pro():
-    """Universal-3.6 Pro has no documented cap, so more than 10 codes are accepted."""
+async def test_language_codes_max_10_on_universal_3_6_pro():
+    """Universal-3.6 Pro is capped at 10 codes like other U3 Pro models."""
     from livekit.plugins.assemblyai import STT
 
     codes = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "ko"]
-    stt = STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
-    assert stt._opts.language_codes == codes
+    with pytest.raises(ValueError, match="at most 10"):
+        STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
 
-    stt.update_options(language_codes=codes + ["zu"])
-    assert stt._opts.language_codes == codes + ["zu"]
+    stt = STT(api_key="test-key", model="universal-3-6-pro")
+    with pytest.raises(ValueError, match="at most 10"):
+        stt.update_options(language_codes=codes)
 
 
 async def test_language_codes_max_10_on_stt_3_7_realtime_agent():
@@ -2341,3 +2342,44 @@ async def test_manual_end_input_terminates_without_force_endpoint():
         assert [_ms(msg) for msg in ws.sent if isinstance(msg, bytes)] == [50, 50, 30]
     finally:
         await stream.aclose()
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_unexpected_close_reports_session_and_close_code(monkeypatch, caplog):
+    from livekit.agents import APIStatusError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        with caplog.at_level("WARNING", logger="livekit.plugins.assemblyai"):
+            # an application close code, such as an expired session
+            await server.connections[0].ws.close(code=4008, message=b"session expired")
+            with pytest.raises(APIStatusError) as exc_info:
+                await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.status_code == 4008
+    assert "session expired" in str(exc_info.value.body)
+    assert "session=test-session code=4008" in caplog.text
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_standard_close_code_keeps_retry_policy(monkeypatch):
+    from livekit.agents.utils.aio.websocket import WebSocketCloseError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        # the WebSocket monitor raises for standard close codes
+        await server.connections[0].ws.close(code=1011, message=b"internal error")
+        with pytest.raises(WebSocketCloseError) as exc_info:
+            await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.close_code == 1011
+    assert exc_info.value.body == "internal error"
+    assert exc_info.value.retryable

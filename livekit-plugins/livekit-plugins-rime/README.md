@@ -72,17 +72,13 @@ stream handles each VAD utterance. Select `revised_hypotheses` (the default) for
 replacement partials or `append_fragments` for permanent fragments:
 
 ```python
-from livekit.agents import APIConnectOptions, AgentSession
-from livekit.agents.voice.agent_session import SessionConnectOptions
+from livekit.agents import AgentSession
 from livekit.plugins import rime, silero
 
 detector = silero.VAD.load()
 session = AgentSession(
     vad=detector,
     stt=rime.STT(vad=detector, output_contract="append_fragments"),
-    conn_options=SessionConnectOptions(
-        stt_conn_options=APIConnectOptions(timeout=120, max_retry=0),
-    ),
     # Configure your LLM and TTS as usual.
 )
 ```
@@ -104,8 +100,9 @@ again. `flush()` drains the segment and resets the detector; `end_input()` also
 finishes an active utterance. `aclose()` cancels it without creating a final.
 
 Options and merged session keyterms are captured at each utterance start.
-Streaming timeouts include speaking and upload time: use a sufficiently long
-`stt_conn_options.timeout` (the example uses 120 seconds). Live audio is never
+Speech in progress has no overall deadline. After the audio of an utterance ends,
+`stt_conn_options.final_response_timeout` (10 seconds by default) limits the wait
+for its final transcript. Live audio is never
 replayed automatically, regardless of `max_retry`. SDK errors retain the request
 ID without including provider messages. Utterances are transcribed one at a time;
 later utterances wait in the VAD event stream until the previous request finishes.

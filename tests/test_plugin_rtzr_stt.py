@@ -255,13 +255,17 @@ async def test_expiring_token_refresh_is_shared_by_concurrent_callers(monkeypatc
 
 
 @asynccontextmanager
-async def _stream(monkeypatch, *, max_retry=0, language="ko"):
+async def _stream(monkeypatch, *, max_retry=0, language="ko", final_response_timeout=10.0):
     monkeypatch.setenv("RTZR_CLIENT_ID", "client-id")
     monkeypatch.setenv("RTZR_CLIENT_SECRET", "client-secret")
     plugin = rtzr_stt.STT(model="whisper")
     stream = plugin.stream(
         language=language,
-        conn_options=APIConnectOptions(max_retry=max_retry, retry_interval=0.0),
+        conn_options=APIConnectOptions(
+            max_retry=max_retry,
+            retry_interval=0.0,
+            final_response_timeout=final_response_timeout,
+        ),
     )
     sockets = []
 
@@ -433,8 +437,11 @@ async def test_provider_error_reaches_consumer(monkeypatch):
 
 @pytest.mark.virtual_time
 async def test_drain_timeout_is_reported(monkeypatch):
-    monkeypatch.setattr(rtzr_stt, "_RECV_COMPLETION_TIMEOUT", 0.01)
-    async with _stream(monkeypatch, max_retry=1) as (_, stream, sockets):
+    async with _stream(monkeypatch, max_retry=1, final_response_timeout=0.01) as (
+        _,
+        stream,
+        sockets,
+    ):
         stream.push_frame(_frame(1, samples=400))
         await wait_until(lambda: sockets)
         stream.end_input()
