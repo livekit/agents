@@ -47,7 +47,7 @@ class AvatarSession(BaseAvatarSession):
     participant. The frontend uses the ``stork-live`` npm package to draw it.
 
     Args:
-        avatar: A face from Stork's free library (``"a"`` to ``"d"``), or the
+        avatar: A face from Stork's free library (``"a"`` to ``"h"``), or the
             https address of an avatar file of your own, without its extension.
             Falls back to the ``STORK_AVATAR`` environment variable, then ``"a"``.
     """

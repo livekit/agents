@@ -31,7 +31,7 @@ pip install livekit-plugins-stork
 ```python
 from livekit.plugins import stork
 
-avatar = stork.AvatarSession(avatar="a")  # "a" to "d" are free library faces
+avatar = stork.AvatarSession(avatar="a")  # "a" to "h" are free library faces
 await avatar.start(session, room=ctx.room)
 
 await session.start(room=ctx.room, agent=...)  # leave audio output enabled
