@@ -367,10 +367,11 @@ class RealtimeSession(_RealtimeSession):
     def update_options(
         self, *, target_language: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
     ) -> None:
+        if is_given(target_language):
+            _check_translation_model(self._opts.model)
         super().update_options(**kwargs)
         if not is_given(target_language):
             return
-        _check_translation_model(self._opts.model)
         if self._target_language != target_language:
             self._target_language = target_language
             self.send_event(

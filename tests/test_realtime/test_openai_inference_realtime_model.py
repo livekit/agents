@@ -573,6 +573,24 @@ def test_translation_target_requires_a_translation_model() -> None:
         model.update_options(target_language="es")
 
 
+@pytest.mark.asyncio
+async def test_rejected_translation_target_sends_no_partial_update(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel("openai/gpt-realtime", api_key="key", api_secret="secret")
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        with pytest.raises(ValueError, match="target_language requires"):
+            model.update_options(target_language="es", voice="ash")
+        with pytest.raises(ValueError, match="target_language requires"):
+            session.update_options(target_language="es", voice="ash")
+        assert session._msg_ch.empty()
+        assert session._opts.voice != "ash"
+    finally:
+        await session.aclose()
+
+
 def test_google_models_keep_server_turn_detection() -> None:
     model = RealtimeModel("google/gemini-3.8-live", api_key="key", api_secret="secret")
 
