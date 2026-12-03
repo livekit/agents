@@ -719,7 +719,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         )
 
         self._forward_audio_atask: asyncio.Task[None] | None = None
-        # the user's audio format, which input silence matches; known once a frame arrives
+        # the user's audio rate, which input silence matches; known once a frame arrives
         self._input_sample_rate: int | None = None
         self._forward_video_atask: asyncio.Task[None] | None = None
         self._update_activity_atask: asyncio.Task[None] | None = None
@@ -2243,7 +2243,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         async for frame in audio_input:
             self._input_sample_rate = frame.sample_rate
-            if self._activity is not None:
+            # a disabled input is dropped here too, for an input that ignores on_detached
+            if self._activity is not None and self.input.audio_enabled:
                 self._activity.push_audio(frame)
 
     @utils.log_exceptions(logger=logger)

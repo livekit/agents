@@ -105,6 +105,7 @@ from .generation import (
     update_expressive_instructions,
     update_instructions,
 )
+from .room_io.types import AudioInputOptions
 from .speech_handle import DEFAULT_INPUT_DETAILS, InputDetails, InterruptionSource, SpeechHandle
 from .tool_executor import (
     _reply_tool_choice,
@@ -363,7 +364,6 @@ class AgentActivity(RecognitionHooks):
         self._agent, self._session = agent, sess
         self._rt_session: llm.RealtimeSession | None = None
         self._input_silence_atask: asyncio.Task[None] | None = None
-        self._input_audio_off = asyncio.Event()
         # a turn the model did not delegate waits to be judged until the agent has stopped speaking
         # for the grace period; the options are read per turn, since a fallback swap changes them
         # the detector whose usage this activity reports, since it is what calls it
@@ -1218,6 +1218,7 @@ class AgentActivity(RecognitionHooks):
                         self._rt_session._agent_session = None
                     resources.rt_session = self._rt_session
                     self._rt_session = None  # prevent _close_session from closing it
+                    self._on_input_audio_changed()
                     resources.delegation_spans, self._delegation_spans = self._delegation_spans, {}
 
         except Exception:
@@ -1352,6 +1353,7 @@ class AgentActivity(RecognitionHooks):
             # the fallback adapter's session needs the AgentSession to drive interrupt/generate_reply on swap
             if isinstance(self._rt_session, _FallbackRealtimeSession):
                 self._rt_session._agent_session = self._session
+            self._on_input_audio_changed()
 
             remove_instructions(self._agent._chat_ctx)
 
@@ -1373,11 +1375,6 @@ class AgentActivity(RecognitionHooks):
             )
 
             self._realtime_spans = utils.BoundedDict[str, trace.Span](maxsize=100)
-            if capabilities.continuous_input_required:
-                self._on_input_audio_changed()
-                self._input_silence_atask = asyncio.create_task(
-                    self._input_silence_task(), name="AgentActivity._input_silence_task"
-                )
             if not capabilities.audio_output and not self.tts and self._session.output.audio:
                 logger.error(
                     "audio output is enabled but RealtimeModel has no audio modality "
@@ -1715,6 +1712,7 @@ class AgentActivity(RecognitionHooks):
 
         if self._input_silence_atask is not None:
             await utils.aio.cancel_and_wait(self._input_silence_atask)
+            self._input_silence_atask = None
 
         if self._rt_session is not None:
             rt_session, realtime_spans = self._rt_session, self._realtime_spans
@@ -1832,31 +1830,38 @@ class AgentActivity(RecognitionHooks):
             self._audio_recognition._push_audio(frame, stt_frame=stt_frame)
 
     def _on_input_audio_changed(self) -> None:
+        """Feed a duplex model silence while the user's audio input is disabled."""
         agent_input = self._session.input
-        if agent_input.audio is not None and agent_input.audio_enabled:
-            self._input_audio_off.clear()
-        else:
-            self._input_audio_off.set()
+        if (
+            isinstance(self.llm, llm.DuplexRealtimeAdapter)
+            and self._rt_session is not None
+            and agent_input.audio is not None
+            and not agent_input.audio_enabled
+        ):
+            if self._input_silence_atask is not None:
+                return
 
-    @utils.log_exceptions(logger=logger)
-    async def _input_silence_task(self) -> None:
-        # the model stalls without input audio, so silence stands in while the user's audio is off;
-        # only the model gets it, VAD and STT hear nothing as they would without the model
-        while True:
-            await self._input_audio_off.wait()
-            # no frame yet means no format to match, so this round stays quiet
-            sample_rate = self._session._input_sample_rate
-            silence = (
-                utils.audio.silence_frame(0.1, sample_rate) if sample_rate is not None else None
+            # a duplex model speaks only as its input advances; the silence takes the user's rate
+            # so the plugin keeps its resampler, or RoomIO's default before the first frame
+            sample_rate = self._session._input_sample_rate or AudioInputOptions.sample_rate
+            silence = utils.audio.silence_frame(0.1, sample_rate)
+
+            @utils.log_exceptions(logger=logger)
+            async def _push_silence(rt_session: llm.RealtimeSession) -> None:
+                loop = asyncio.get_running_loop()
+                next_push = loop.time()
+                while True:
+                    rt_session.push_audio(silence)
+                    # a loop that fell behind resumes from now instead of sending a backlog
+                    next_push = max(next_push + silence.duration, loop.time())
+                    await asyncio.sleep(next_push - loop.time())
+
+            self._input_silence_atask = asyncio.create_task(
+                _push_silence(self._rt_session), name="AgentActivity._push_silence"
             )
-            next_push = time.monotonic()
-            while self._input_audio_off.is_set():
-                if self._rt_session is None:
-                    return  # handed over to the next activity
-                if silence is not None:
-                    self._rt_session.push_audio(silence)
-                next_push += 0.1
-                await asyncio.sleep(max(0.0, next_push - time.monotonic()))
+        elif self._input_silence_atask is not None:
+            self._input_silence_atask.cancel()
+            self._input_silence_atask = None
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
         if not self._started:
