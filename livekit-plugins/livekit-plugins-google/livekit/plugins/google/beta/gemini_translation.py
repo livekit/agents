@@ -49,7 +49,7 @@ from livekit.agents.utils import audio as audio_utils, is_given
 from ..log import logger
 from ..version import __version__
 
-GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview"]
+GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview", "gemini-4-live-translate"]
 
 DEFAULT_TRANSLATION_MODEL = "gemini-3.5-live-translate-preview"
 # the model is served from the global endpoint only on Vertex AI
