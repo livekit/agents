@@ -12,6 +12,7 @@ OpenAIRealtimeModels = Literal[
 GoogleRealtimeModels = Literal[
     "google/gemini-3.8-live",
     "google/gemini-3.8-live-extended-thinking",
+    "google/gemini-4-live",
     "google/gemini-live",
 ]
 
@@ -21,7 +22,11 @@ XAIRealtimeModels = Literal[
     "xai/grok-voice-3.0",
 ]
 
-RealtimeModels = OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels
+RimeRealtimeModels = Literal["rime/prism"]
+
+RealtimeModels = (
+    OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels | RimeRealtimeModels
+)
 
 OpenAIDuplexModels = Literal["openai/gpt-live-1"]
 

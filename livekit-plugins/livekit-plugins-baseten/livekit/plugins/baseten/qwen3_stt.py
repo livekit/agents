@@ -269,6 +269,7 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
                 self._backend._ensure_session().ws_connect(
                     self._backend._model_endpoint,
                     headers={"Authorization": f"Api-Key {self._backend._api_key}"},
+                    autoping=False,
                 ),
                 timeout=self._conn_options.timeout,
             )
@@ -281,9 +282,11 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
         except Exception as e:
             raise APIConnectionError() from e
 
-        input_ended = asyncio.Event()
+        drain_started = asyncio.Event()
+        pending_commits = 0
 
         async def _send() -> None:
+            nonlocal pending_commits
             # LiveKit resamples to SAMPLE_RATE for us; this only re-chunks into
             # the ~100ms frames the server expects.
             chunker = utils.audio.AudioByteStream(
@@ -312,6 +315,9 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
                 async for data in self._input_ch:
                     if isinstance(data, self._FlushSentinel):
                         await append(chunker.flush())
+                        pending_commits += 1
+                        if self._input_ch.closed and self._input_ch.empty():
+                            drain_started.set()
                         await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
                         committed = True
                     else:
@@ -319,24 +325,27 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
                         committed = False
                 if not committed:
                     await append(chunker.flush())
+                    pending_commits += 1
                     await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
             finally:
-                input_ended.set()
+                drain_started.set()
 
         async def _recv() -> None:
+            nonlocal pending_commits
             speaking = False
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                msg = await monitor.receive()
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    if input_ended.is_set():
-                        return
-                    raise APIConnectionError("Baseten closed the STT websocket")
-                if msg.type is aiohttp.WSMsgType.ERROR:
-                    raise APIConnectionError(f"websocket error: {ws.exception()}")
+                    raise APIConnectionError(
+                        "baseten STT closed before its final response completed"
+                    )
                 if msg.type is not aiohttp.WSMsgType.TEXT:
                     continue
 
@@ -354,6 +363,7 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
                 segments = event.get("segments") or []
                 text = " ".join(s.get("text", "") for s in segments).strip()
                 is_final = bool(event.get("is_final"))
+                self._mark_provider_progress()
 
                 # Only real words open a turn. An empty final (VAD closed on
                 # noise, recognizer returned nothing) would otherwise emit
@@ -383,17 +393,18 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
                         speaking = False
                     # Only the commit-triggered final ends the session; VAD
                     # finals just close a turn and the stream keeps going.
-                    if event.get("is_end_of_audio_flush") and input_ended.is_set():
-                        return
+                    if event.get("is_end_of_audio_flush"):
+                        pending_commits -= 1
+                        if pending_commits == 0 and drain_started.is_set():
+                            return
 
         try:
             await ws.send_str(json.dumps(self._opts.handshake()))
-            send_task = asyncio.create_task(_send(), name="qwen3-stt-send")
-            recv_task = asyncio.create_task(_recv(), name="qwen3-stt-recv")
-            try:
-                await asyncio.gather(send_task, recv_task)
-            finally:
-                await utils.aio.gracefully_cancel(send_task, recv_task)
+            await self._run_connection_tasks(
+                asyncio.create_task(_send(), name="qwen3-stt-send"),
+                asyncio.create_task(_recv(), name="qwen3-stt-recv"),
+                drain_started=drain_started,
+            )
         except (APIConnectionError, APIStatusError, APITimeoutError):
             raise
         except Exception as e:

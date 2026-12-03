@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+from typing import Literal
 
 import aiohttp
 
@@ -23,6 +25,11 @@ from .log import logger
 SAMPLE_RATE = 24000
 _AVATAR_AGENT_IDENTITY = "tavus-avatar-agent"
 _AVATAR_AGENT_NAME = "tavus-avatar-agent"
+_APP_MESSAGES_TOPIC = "app_messages"
+
+Emotion = Literal[
+    "neutral", "happiness", "sadness", "anger", "fear", "surprise", "disgust", "contempt"
+]
 
 
 class AvatarSession(BaseAvatarSession):
@@ -90,23 +97,20 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise TavusException(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
+        if not livekit_url:
+            raise TavusException("livekit_url must be set by arguments or environment variables")
 
         job_ctx = get_job_context()
         local_participant_identity = job_ctx.local_participant_identity
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=room.name))
+        livekit_token = await job_ctx.create_participant_token(
+            kind="agent",
+            identity=self._avatar_participant_identity,
+            name=self._avatar_participant_name,
+            grants=api.VideoGrants(room_join=True, room=room.name),
             # allow the avatar agent to publish audio and video on behalf of your local agent
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity})
-            .to_jwt()
+            attributes={ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity},
+            api_key=livekit_api_key or None,
+            api_secret=livekit_api_secret or None,
         )
 
         logger.debug("starting avatar session")
@@ -123,4 +127,45 @@ class AvatarSession(BaseAvatarSession):
                 sample_rate=SAMPLE_RATE,
                 wait_remote_track=rtc.TrackKind.KIND_VIDEO,
             ),
+        )
+
+    async def aclose(self) -> None:
+        await super().aclose()
+
+        if self.conversation_id is not None:
+            conversation_id, self.conversation_id = self.conversation_id, None
+            # the replica keeps running until the conversation ends
+            try:
+                await self._api.end_conversation(conversation_id)
+            except Exception:
+                logger.warning(
+                    "failed to end the tavus conversation",
+                    extra={"conversation_id": conversation_id},
+                    exc_info=True,
+                )
+
+    async def set_emotion(self, emotion: Emotion) -> None:
+        """Set the avatar's facial emotion.
+
+        The avatar keeps the emotion until the next call; an unsupported emotion
+        sets 'neutral'. Call it after wait_for_join(): an emotion sent before the
+        avatar joins the room is dropped.
+
+        Args:
+            emotion: The emotion to express, e.g. 'neutral', 'happiness', 'sadness'.
+        """
+        if self._room is None:
+            logger.warning("set_emotion() called before start()")
+            return
+
+        message = {
+            "message_type": "conversation",
+            "event_type": "conversation.set_emotion",
+            "properties": {"emotion": emotion},
+        }
+        await self._room.local_participant.publish_data(
+            json.dumps(message).encode(),
+            reliable=True,
+            topic=_APP_MESSAGES_TOPIC,
+            destination_identities=[self._avatar_participant_identity],
         )

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, utils
+from livekit.agents import APIConnectionError, APIError, APIStatusError, utils
 from livekit.agents.metrics import STTMetrics
 from livekit.agents.stt import (
     STT,
@@ -23,7 +24,7 @@ from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.agents.utils.audio import AudioBuffer
 from livekit.agents.vad import VAD, VADCapabilities, VADEvent, VADEventType, VADStream
 
-from .fake_stt import FakeSTT
+from .fake_stt import FakeRecognizeStream, FakeSTT
 from .fake_vad import FakeVAD
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
@@ -361,7 +362,8 @@ async def test_stt_fallback() -> None:
     await fallback_adapter.aclose()
 
 
-async def test_stt_stream_fallback_propagates_start_time_offset() -> None:
+@pytest.mark.parametrize("set_late", [False, True])
+async def test_stt_stream_fallback_propagates_start_time_offset(set_late: bool) -> None:
     # A mid-stream fallback must anchor each leg's timestamps to the original input
     # timeline by seeding start_time_offset; otherwise a leg created after the switch
     # emits timestamps relative to the switch moment, placing post-switch transcripts
@@ -372,18 +374,29 @@ async def test_stt_stream_fallback_propagates_start_time_offset() -> None:
     fallback_adapter = FallbackAdapterTester([fake1, fake2])
 
     stream = fallback_adapter.stream()
+    if set_late:
+        # the first leg is created before the caller sets the offset
+        await asyncio.sleep(0.1)
     # simulate that audio input started 30s before this stream was created
+    set_at = time.time()
     stream.start_time_offset = 30.0
+    frame = utils.audio.silence_frame(0.02, 16000)
 
     async with stream:
+        # the first leg reads its first frame 5s after creation and anchors on it;
+        # fake1 fails once the input ends, and the second leg picks up the timeline there
+        await asyncio.sleep(5.0)
+        pushed_at = time.time()
+        stream.push_frame(frame)
         stream.end_input()
         async for _ in stream:
             pass
+        switched_at = time.time()
 
     leg1 = fake1.stream_ch.recv_nowait()
     leg2 = fake2.stream_ch.recv_nowait()
-    assert leg1.start_time_offset >= 30.0
-    assert leg2.start_time_offset >= 30.0
+    assert leg1.start_time_offset == pytest.approx(30.0 + pushed_at - frame.duration - set_at)
+    assert leg2.start_time_offset == pytest.approx(30.0 + switched_at - set_at, abs=0.05)
 
     await fallback_adapter.aclose()
 
@@ -406,6 +419,57 @@ async def test_stt_stream_fallback() -> None:
     assert not fallback_adapter.availability_changed_ch(fake1).recv_nowait().available
 
     await fallback_adapter.aclose()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIStatusError("request rejected", status_code=401),
+        APIError("audio cannot be replayed", retryable=False),
+        APIConnectionError("connection lost after audio was sent", retryable=False),
+    ],
+    ids=["http", "provider_message", "connection"],
+)
+async def test_non_retryable_error_allows_background_recovery(streamed, error):
+    primary = FakeSTT(fake_exception=error)
+    backup = FakeSTT(fake_transcript="backup")
+    adapter = FallbackAdapterTester([primary, backup], max_retry_per_stt=3, retry_interval=0)
+
+    @adapter.on("stt_availability_changed")
+    def restore_primary(event):
+        if event.stt is primary and not event.available:
+            primary.update_options(fake_exception=None, fake_transcript="primary")
+
+    availability = adapter.availability_changed_ch(primary)
+    try:
+        if streamed:
+            async with adapter.stream() as stream:
+                failed_stream = await primary.stream_ch.recv()
+                # Fail the provider connection while the public stream remains open.
+                failed_stream.end_input()
+                event = await asyncio.wait_for(stream.__anext__(), 1)
+                assert event.alternatives[0].text == "backup"
+                assert not (await availability.recv()).available
+                assert (await asyncio.wait_for(availability.recv(), 1)).available
+                assert failed_stream.attempt == 1
+                primary.stream_ch.recv_nowait()  # the recovery probe
+                with pytest.raises(ChanEmpty):
+                    primary.stream_ch.recv_nowait()
+                stream.end_input()
+                assert [event async for event in stream] == []
+        else:
+            event = await adapter.recognize([])
+            assert event.alternatives[0].text == "backup"
+            assert not (await availability.recv()).available
+            assert (await asyncio.wait_for(availability.recv(), 1)).available
+            primary.recognize_ch.recv_nowait()  # the failed request
+            primary.recognize_ch.recv_nowait()  # the recovery probe
+            with pytest.raises(ChanEmpty):
+                primary.recognize_ch.recv_nowait()
+            assert (await adapter.recognize([])).alternatives[0].text == "primary"
+    finally:
+        await adapter.aclose()
 
 
 async def test_stt_recover() -> None:
@@ -445,6 +509,63 @@ class _ImmediateFailStream(RecognizeStream):
 
     async def _run(self) -> None:
         raise APIConnectionError("immediate fail")
+
+
+@pytest.mark.parametrize("max_retry", [0, 1, 3])
+async def test_slow_stream_failures_exhaust_budget_before_fallback(max_retry: int) -> None:
+    class FailingStream(FakeRecognizeStream):
+        async def _run(self) -> None:
+            await asyncio.sleep(6.0)
+            raise APIConnectionError("liveness timeout")
+
+    class FailingSTT(FakeSTT):
+        def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+            return FailingStream(stt=self, conn_options=conn_options)
+
+    primary = FailingSTT()
+    backup = FakeSTT(fake_transcript="backup")
+    errors: list[bool] = []
+    primary.on("error", lambda event: errors.append(event.recoverable))
+    fallback = FallbackAdapter(
+        [primary, backup],
+        # Each failure takes longer than the connect timeout. This must not reset retries.
+        attempt_timeout=3.0,
+        max_retry_per_stt=max_retry,
+        retry_interval=0.0,
+    )
+    try:
+        async with fallback.stream() as stream:
+
+            async def first_transcript() -> str:
+                async for event in stream:
+                    if event.alternatives:
+                        return event.alternatives[0].text
+                raise AssertionError("no fallback transcript")
+
+            assert await asyncio.wait_for(first_transcript(), 30.0) == "backup"
+            assert errors == [True] * max_retry + [False]
+    finally:
+        await fallback.aclose()
+
+
+async def test_provider_progress_resets_fallback_budget_without_transcripts() -> None:
+    class ProgressStream(FakeRecognizeStream):
+        async def _run(self) -> None:
+            self._mark_provider_progress()
+
+    class ProgressSTT(FakeSTT):
+        def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+            return ProgressStream(stt=self, conn_options=conn_options)
+
+    fallback = FallbackAdapter([ProgressSTT()])
+    stream = fallback.stream(conn_options=APIConnectOptions(max_retry=3))
+    stream._num_retries = 2
+    try:
+        await stream._task
+        assert stream._num_retries == 0
+    finally:
+        await stream.aclose()
+        await fallback.aclose()
 
 
 class _BrokenPushStream(RecognizeStream):
@@ -530,3 +651,104 @@ async def test_stt_stream_recovery_failure_doesnt_block_main() -> None:
     assert events[0].alternatives[0].text == "hello world"
 
     await fallback.aclose()
+
+
+@pytest.mark.parametrize("supports_flush", [(True, True), (True, False), (False, True)])
+async def test_manual_flush_requires_support_from_every_fallback(supports_flush) -> None:
+    instances = [FakeSTT(), FakeSTT()]
+    for instance, supported in zip(instances, supports_flush, strict=True):
+        instance.capabilities.manual_flush = supported
+    adapter = FallbackAdapter(instances)
+    try:
+        assert adapter.capabilities.manual_flush is all(supports_flush)
+        instances[0].capabilities.manual_flush = False
+        assert adapter.capabilities.manual_flush is False
+        for instance in instances:
+            instance.capabilities.manual_flush = True
+        assert adapter.capabilities.manual_flush is True
+    finally:
+        await adapter.aclose()
+
+
+async def test_attempt_timeout_preserves_the_final_response_budget(monkeypatch):
+    primary = FakeSTT(fake_transcript="words")
+    received = []
+    original_stream = primary.stream
+
+    def stream(**kwargs):
+        received.append(kwargs["conn_options"])
+        return original_stream(**kwargs)
+
+    monkeypatch.setattr(primary, "stream", stream)
+    adapter = FallbackAdapter([primary], attempt_timeout=0.01)
+    try:
+        async with adapter.stream(
+            conn_options=APIConnectOptions(final_response_timeout=3)
+        ) as speech:
+            speech.end_input()
+            async for _ in speech:
+                pass
+        assert received
+        assert received[0].timeout == 0.01
+        assert received[0].final_response_timeout == 3
+    finally:
+        await adapter.aclose()
+        await primary.aclose()
+
+
+async def test_stream_reports_the_live_childs_manual_flush() -> None:
+    class _FixedFlushStream(FakeRecognizeStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._manual_flush = self._stt.capabilities.manual_flush
+
+        @property
+        def manual_flush(self) -> bool:
+            return self._manual_flush
+
+    class _FixedFlushSTT(FakeSTT):
+        def stream(self, **kwargs: Any) -> FakeRecognizeStream:
+            stream = _FixedFlushStream(
+                stt=self, conn_options=kwargs.get("conn_options", DEFAULT_API_CONNECT_OPTIONS)
+            )
+            self._stream_ch.send_nowait(stream)
+            return stream
+
+    instances = [_FixedFlushSTT(), _FixedFlushSTT()]
+    for instance in instances:
+        instance.capabilities.manual_flush = True
+    adapter = FallbackAdapter(instances)
+    try:
+        async with adapter.stream() as stream:
+            await asyncio.wait_for(instances[0].stream_ch.recv(), timeout=1)
+            # a model switch on the primary turns its capability off; the live child keeps it
+            instances[0].capabilities.manual_flush = False
+            assert not adapter.capabilities.manual_flush
+            assert stream.manual_flush
+            stream.end_input()
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize("primary_streams", [True, False])
+async def test_prewarm_reaches_only_the_primary(primary_streams: bool) -> None:
+    """A non-streaming primary is wrapped in a StreamAdapter, which must forward prewarm too."""
+
+    class _PrewarmableSTT(FakeSTT):
+        def __init__(self, *, streaming: bool) -> None:
+            super().__init__()
+            self._capabilities = STTCapabilities(streaming=streaming, interim_results=False)
+            self.prewarm_count = 0
+
+        def prewarm(self) -> None:
+            self.prewarm_count += 1
+
+    primary = _PrewarmableSTT(streaming=primary_streams)
+    secondary = _PrewarmableSTT(streaming=True)
+    fallback_adapter = FallbackAdapter([primary, secondary], vad=FakeVAD())
+    try:
+        fallback_adapter.prewarm()
+    finally:
+        await fallback_adapter.aclose()
+
+    assert (primary.prewarm_count, secondary.prewarm_count) == (1, 0)
