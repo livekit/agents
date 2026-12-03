@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-microsoft-ai/livekit/plugins/microsoft_ai/stt.py
+  s_2f5b489ba4f7de::t_138733a6e2a88d 372
+tests/test_microsoft_ai_stt.py
+  s_2f5b489ba4f7de::t_70d9e4cac57f78 23,1003-1018
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ee1c605bb3ddeb340ebc97ab6e45bb44071f0bbc",
+  "prompts": {},
+  "sessions": {
+    "s_2f5b489ba4f7de": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7a079538-924c-485b-971f-916ce8270c42",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
