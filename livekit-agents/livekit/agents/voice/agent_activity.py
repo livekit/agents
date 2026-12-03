@@ -4100,6 +4100,8 @@ class AgentActivity(RecognitionHooks):
             self._unheard_results.on_user_message(new_message)
         if (note := self._unheard_results.note()) is not None:
             chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+            # the note carries every result, even one whose output the request left out
+            newest_output_at = time.time()
 
         tasks: list[asyncio.Task[Any]] = []
         # the spans of this generation record their input against the last committed one
@@ -4238,9 +4240,11 @@ class AgentActivity(RecognitionHooks):
         if speech_handle.interrupted:
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
-            self._unheard_results.on_reply_ended(
-                generated_at=newest_output_at, text="", interrupted=True, duplex=False
-            )
+            # a discarded preemptive generation never was a reply to the user
+            if speech_handle.scheduled:
+                self._unheard_results.on_reply_ended(
+                    generated_at=newest_output_at, text="", interrupted=True, duplex=False
+                )
             await utils.aio.cancel_and_wait(*tasks, wait_for_scheduled)
             return
 

@@ -875,6 +875,28 @@ async def test_the_pipeline_note_stops_on_the_fourth_user_turn() -> None:
     assert noted == [True, True, True, False]
 
 
+async def test_a_discarded_preemptive_reply_leaves_no_note() -> None:
+    session = AgentSession(vad=None, turn_handling={"turn_detection": None})
+    await session.start(Agent(instructions="test", llm=FakeLLM()))
+    try:
+        activity = session._activity
+        assert activity is not None
+        activity._agent._chat_ctx.insert(
+            [FunctionCall(call_id="c1", name="cancel", arguments="{}", created_at=0.5), _failed()]
+        )
+        activity._unheard_results.add([_failed()])
+        handle = activity._generate_reply(
+            user_message=llm.ChatMessage(role="user", content=["Reschedule."]),
+            chat_ctx=activity._agent.chat_ctx.copy(),
+            schedule_speech=False,
+        )
+        handle._cancel()
+        await handle
+        assert activity._unheard_results.note() is None
+    finally:
+        await session.aclose()
+
+
 async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not() -> None:
     requests: list[ChatContext] = []
 
@@ -958,9 +980,6 @@ async def test_a_tool_continuation_gets_no_note_once_the_reply_told_the_results(
     try:
         assert session._activity is not None
         _cut_off(session._activity._unheard_results)
-        session._activity._agent._chat_ctx.insert(
-            [FunctionCall(call_id="c1", name="cancel", arguments="{}", created_at=0.5), _failed()]
-        )
         await session.run(user_input="Reschedule.")
     finally:
         await session.aclose()
