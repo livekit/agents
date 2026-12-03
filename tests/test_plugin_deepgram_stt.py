@@ -563,7 +563,21 @@ async def test_flux_chunk_size_preserves_audio_and_flushes_tail(
         await instance.aclose()
 
 
-async def _run_flux_usage_stream(*, audio_seconds: float, end_input: bool) -> float:
+class _SlowCloseWS(_LiveWS):
+    """A socket whose close handshake takes a while, with no audio in flight."""
+
+    def __init__(self, close_delay: float) -> None:
+        super().__init__()
+        self._close_delay = close_delay
+
+    async def close(self) -> None:
+        await asyncio.sleep(self._close_delay)
+        await super().close()
+
+
+async def _run_flux_usage_stream(
+    *, audio_seconds: float, end_input: bool, close_delay: float = 0.0
+) -> float:
     """Push audio through a real STTv2 stream on a fake socket, close it, and
     return the total audio_duration it reported as usage."""
     from typing import Any, cast
@@ -572,7 +586,7 @@ async def _run_flux_usage_stream(*, audio_seconds: float, end_input: bool) -> fl
     from livekit.plugins.deepgram import STTv2
 
     sample_rate = 16000
-    ws = _LiveWS()
+    ws = _SlowCloseWS(close_delay) if close_delay else _LiveWS()
     instance = STTv2(
         api_key="test-key",
         sample_rate=sample_rate,
@@ -632,6 +646,13 @@ async def test_flux_usage_reports_unflushed_audio_when_closed():
 async def test_flux_usage_not_double_counted_after_end_input():
     reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=True)
     assert reported == pytest.approx(3.0, abs=0.05)
+
+
+async def test_flux_usage_slow_close_does_not_add_audio():
+    # Deepgram bills STT on the audio it receives, so time spent closing the socket
+    # with no audio in flight must not be reported as processed audio.
+    reported = await _run_flux_usage_stream(audio_seconds=0.5, end_input=False, close_delay=1.0)
+    assert reported == pytest.approx(0.5, abs=0.05)
 
 
 class _URLRecordingSession:
