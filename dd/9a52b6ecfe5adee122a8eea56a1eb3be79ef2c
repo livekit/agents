@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-assemblyai/livekit/plugins/assemblyai/stt.py
+  s_1f59cc66fa3d8b::t_0ebe49c181f694 801
+tests/test_plugin_assemblyai_stt.py
+  s_1f59cc66fa3d8b::t_a69b4c1689e0b1 2196,2205-2208,2211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dd9a52b6ecfe5adee122a8eea56a1eb3be79ef2c",
+  "prompts": {},
+  "sessions": {
+    "s_1f59cc66fa3d8b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23b82-de1b-7b41-81b2-c9e85c78b5be",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
