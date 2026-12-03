@@ -43,7 +43,7 @@ from livekit.agents import (
     stt,
 )
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
-from livekit.agents.utils import AudioBuffer, is_given
+from livekit.agents.utils import AudioBuffer, aio, is_given
 from livekit.agents.voice.io import TimedString
 
 from . import auth
@@ -417,6 +417,8 @@ class SpeechStream(stt.SpeechStream):
         self._request_id = ""
         self._asr_service: riva.client.ASRService | None = None
         self._failed: asyncio.Future[None] | None = None
+        # The sender's read of the next input item, cancelled when its RPC ends.
+        self._input_read: asyncio.Future[Any] | None = None
 
     async def _run(self) -> None:
         # Each connection owns its channel. Closing it also cancels a stalled RPC.
@@ -443,18 +445,46 @@ class SpeechStream(stt.SpeechStream):
         async def send() -> None:
             # Open the RPC before audio arrives so a rejected session fails early.
             attempt: _RecognitionAttempt | None = start_attempt()
-            async for data in self._input_ch:
+            while True:
+                # Check how the RPC ended before taking input: audio read for an RPC that
+                # failed would be lost, and stays queued for the retry instead.
+                if attempt is not None and attempt.done_fut.done():
+                    if attempt.error is not None:
+                        raise attempt.error
+                    if not attempt.received_final_transcript:
+                        raise APIConnectionError(
+                            "NVIDIA Speech STT stream ended before input ended"
+                        )
+                    # NVIDIA Speech ended the RPC cleanly after a final transcript, and the
+                    # clock restarted: the next frame read starts the next RPC. Release the
+                    # old request iterator, which still waits for audio.
+                    _close_attempt_input(attempt)
+                    attempt = None
+                if self._input_ch.empty():
+                    # _complete_attempt cancels this read when the RPC ends before it runs
+                    self._input_read = read = asyncio.ensure_future(self._input_ch.recv())
+                    try:
+                        await asyncio.wait({read})
+                    finally:
+                        self._input_read = None
+                        if not read.done():
+                            read.cancel()
+                            with suppress(asyncio.CancelledError, aio.ChanClosed):
+                                await read
+                    if read.cancelled():
+                        continue
+                    try:
+                        data = read.result()
+                    except aio.ChanClosed:
+                        break
+                else:
+                    data = self._input_ch.recv_nowait()
+
                 if isinstance(data, rtc.AudioFrame):
                     audio_bytes = data.data.tobytes()
                     if not audio_bytes:
                         continue
                     if attempt is None:
-                        attempt = start_attempt()
-                    elif attempt.done_fut.done() and attempt.error is None:
-                        # NVIDIA Speech ended the RPC cleanly after a final transcript, and
-                        # restarted the clock for the next RPC, which starts at this frame.
-                        # Release the old request iterator, which still waits for audio.
-                        _close_attempt_input(attempt)
                         attempt = start_attempt()
                     attempt.audio_queue.put(audio_bytes)
                 elif isinstance(data, self._FlushSentinel) and attempt is not None:
@@ -576,6 +606,9 @@ class SpeechStream(stt.SpeechStream):
         # The sender handles the end of an RPC whose input it closed.
         if attempt.abandoned or attempt.input_closed:
             return
+        # The sender checks how the RPC ended before it reads more input.
+        if self._input_read is not None:
+            self._input_read.cancel()
         if self._failed is None or self._failed.done():
             return
         if attempt.error is not None:

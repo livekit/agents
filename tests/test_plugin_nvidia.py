@@ -418,15 +418,22 @@ async def test_stt_clean_end_after_final_starts_the_next_rpc_at_the_next_frame(m
             calls[-1].extend(audio)
 
     stream = _mock_stt(monkeypatch, responses).stream()
+    restarted = asyncio.Event()
+    restart_connection_clock = stream._restart_connection_clock
+
+    def restart():
+        restart_connection_clock()
+        restarted.set()
+
+    monkeypatch.setattr(stream, "_restart_connection_clock", restart)
     try:
         stream.start_time_offset = 7.0
         clock.push(stream, 1)  # session [7.00, 7.01]
         first = None
         while first is None or not first.alternatives:
             first = await asyncio.wait_for(anext(stream), 1)
-        # the first RPC has ended: the next frame starts the next one
-        for _ in range(5):
-            await asyncio.sleep(0)
+        # the final can arrive before the RPC's end: wait until the stream handled the end
+        await asyncio.wait_for(restarted.wait(), 1)
         clock.now += 5.0
         clock.push(stream, 2)  # session [12.01, 12.02]
         stream.end_input()
@@ -436,6 +443,56 @@ async def test_stt_clean_end_after_final_starts_the_next_rpc_at_the_next_frame(m
         assert _word_times(transcripts[0]) == pytest.approx((7.0, 7.01), rel=0, abs=1e-6)
         assert _word_times(transcripts[1]) == pytest.approx((12.01, 12.02), rel=0, abs=1e-6)
     finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("termination", ["error", "stopped"])
+async def test_stt_input_read_after_the_rpc_ended_waits_for_the_retry(monkeypatch, termination):
+    """Audio queued when the stream learns its RPC ended is not taken by the dead RPC."""
+    calls = []
+    took_audio, end = threading.Event(), threading.Event()
+
+    def responses(audio, config):
+        chunks = [next(audio)]
+        calls.append(chunks)
+        if len(calls) == 1:
+            took_audio.set()
+            assert end.wait(2)
+            if termination == "error":
+                raise APIConnectionError("dropped")
+            return
+        chunks.extend(audio)
+        yield _response()
+
+    threads = []
+    start_attempt = nvidia_stt.SpeechStream._start_recognition_attempt
+
+    def record(self, *args):
+        attempt = start_attempt(self, *args)
+        threads.append(attempt.thread)
+        return attempt
+
+    monkeypatch.setattr(nvidia_stt.SpeechStream, "_start_recognition_attempt", record)
+    stream = _mock_stt(monkeypatch, responses).stream(
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
+    )
+    try:
+        stream.push_frame(_audio_frame(1))
+        assert await asyncio.to_thread(took_audio.wait, 1)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the sender waits for input
+        # The RPC's end reaches the event loop before the sender wakes for this input.
+        end.set()
+        threads[0].join(1)
+        stream.push_frame(_audio_frame(2))
+        stream.push_frame(_audio_frame(3))
+        stream.end_input()
+        await asyncio.wait_for(stream._task, 2)
+        texts = [e.alternatives[0].text async for e in stream if e.alternatives]
+        assert calls == [_pcm(1), _pcm(2, 3)]
+        assert texts == ["hello"]
+    finally:
+        end.set()
         await stream.aclose()
 
 
