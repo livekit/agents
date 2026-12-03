@@ -332,8 +332,13 @@ class RealtimeSession(_RealtimeSession):
 
         session_payload = event.get("session")
         if isinstance(session_payload, dict):
-            if session_payload.pop("model", None) is not None and self._target_language is not None:
-                session_payload["audio"]["output"]["language"] = self._target_language
+            has_model = session_payload.pop("model", None) is not None
+            audio = session_payload.get("audio")
+            # tools-only updates carry model but no audio
+            if has_model and self._target_language is not None and isinstance(audio, dict):
+                if not isinstance(audio.get("output"), dict):
+                    audio["output"] = {}
+                audio["output"]["language"] = self._target_language
         return event
 
     def update_target_language(self, target_language: str) -> None:

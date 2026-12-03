@@ -502,6 +502,27 @@ async def test_translation_target_survives_reconnect(
         await session.aclose()
 
 
+@pytest.mark.asyncio
+async def test_translation_target_skips_tools_only_updates(paused_realtime_main: None) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        target_language="es",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        update = session._create_tools_update_event([])
+        assert "model" not in update["session"]
+        assert "audio" not in update["session"]
+        session.update_target_language("ja")
+        session._msg_ch.recv_nowait()
+        assert "audio" not in session._create_tools_update_event([])["session"]
+    finally:
+        await session.aclose()
+
+
 def test_translation_target_requires_a_translation_model() -> None:
     with pytest.raises(ValueError, match="target_language requires"):
         RealtimeModel(
