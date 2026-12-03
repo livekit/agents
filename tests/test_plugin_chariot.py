@@ -41,6 +41,7 @@ class FakeChariot:
     heartbeat: float | None = None  # ping every this often; close a connection that misses one
     start_delay: float = 0.0  # delay before the first ASR session starts
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
+    refuse_message: dict[str, Any] | None = None  # sent once after the first audio; stays open
     expiring_after: str | None = None  # announce the session's end once, after this event
     vad_commit_bytes: int = 0  # with commit_strategy=vad, commit after this much audio
     vad_commit_lag_bytes: int = 0  # delay the first commit until this much later audio arrived
@@ -174,6 +175,9 @@ class FakeChariot:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     self.received.append(len(msg.data))
+                    if self.refuse_message:
+                        await ws.send_json({"type": "error", **self.refuse_message})
+                        self.refuse_message = None
                     if heard == 0:
                         speech_pending = True
                         if request.query.get("commit_strategy") == "vad":
@@ -499,6 +503,60 @@ async def test_stt_flush_commits_and_returns_the_final_transcript() -> None:
     sizes = [m for m in fake.received if isinstance(m, int)]
     assert sizes == [3200, 3200, 1600]
     assert fake.received[-1] == {"type": "input.done"}
+
+
+async def test_stt_each_turn_gets_its_own_speech_events() -> None:
+    # with manual flushes, each turn's final ends its speech, so the next turn starts anew
+    fake = FakeChariot()
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        finals = lambda: [  # noqa: E731
+            ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.flush()
+        await wait_until(lambda: finals() == ["segment 1"])
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.flush()
+        await wait_until(lambda: finals() == ["segment 1", "segment 2"])
+        stream.end_input()
+        await reader
+    turn = [
+        SpeechEventType.START_OF_SPEECH,
+        SpeechEventType.INTERIM_TRANSCRIPT,
+        SpeechEventType.FINAL_TRANSCRIPT,
+        SpeechEventType.END_OF_SPEECH,
+    ]
+    assert [ev.type for ev in _without_usage(events)] == turn + turn
+
+
+async def test_stt_refused_message_keeps_the_stream_running() -> None:
+    # a refused message has a text code and the connection stays open: logged, not raised
+    error = {"code": "bad_request", "message": "unknown message type: x"}
+    fake = FakeChariot(refuse_message=error)
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail"]
+    assert errors == []
+    assert fake.connections == 1
 
 
 async def test_stt_server_vad_lets_the_server_split_utterances() -> None:
