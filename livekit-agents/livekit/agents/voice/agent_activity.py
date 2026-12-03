@@ -413,6 +413,8 @@ class AgentActivity(RecognitionHooks):
         self._speech_tasks: list[asyncio.Task[Any]] = []
 
         self._preemptive_generation: _PreemptiveGeneration | None = None
+        # the latest attempt refused while a speech was not done; only it is retried
+        self._refused_preemptive_info: _PreemptiveGenerationInfo | None = None
         self._preemptive_generation_count: int = 0
         # LLM input recorded for the last committed generation (RecordingOptions.input_delta)
         self._input_delta = input_delta.InputDeltaTracker()
@@ -2009,6 +2011,7 @@ class AgentActivity(RecognitionHooks):
         return handle
 
     def _cancel_preemptive_generation(self) -> None:
+        self._refused_preemptive_info = None
         if self._preemptive_generation is not None:
             self._preemptive_generation.speech_handle._cancel()
             self._preemptive_generation = None
@@ -2133,6 +2136,8 @@ class AgentActivity(RecognitionHooks):
         skip_reply: bool = False,
         return_handle: bool = False,
     ) -> asyncio.Future[str] | asyncio.Future[CommitUserTurnResult]:
+        # the commit owns the reply to this turn from here on
+        self._refused_preemptive_info = None
         completion = _TurnCompletion() if return_handle else None
         turn_hooks = self._session._turn_hooks
         gated = turn_hooks and turn_hooks.gates_replies
@@ -2924,15 +2929,61 @@ class AgentActivity(RecognitionHooks):
         )
 
     def on_preemptive_generation(self, info: _PreemptiveGenerationInfo) -> None:
+        # a newer attempt supersedes a refused one
+        self._refused_preemptive_info = None
         preemptive_opts = self.preemptive_generation_opts
         if (
             not preemptive_opts["enabled"]
             or self._scheduling_paused
             or self._new_turns_blocked
-            or (self._current_speech is not None and not self._current_speech.interrupted)
             or not isinstance(self.llm, llm.LLM)
         ):
             return
+
+        if (current_speech := self._current_speech) is not None:
+            if not current_speech.done():
+                # retry this preemptive generation when the blocking speech is interrupted: a
+                # reply started now would miss the interrupted reply and tool results that the
+                # speech writes to the chat context before it is done.
+                # done callbacks run in the context the handle was created in (e.g. on_enter,
+                # which hides IGNORE_ON_ENTER tools), so the retry keeps this hook's context
+                hook_context = contextvars.copy_context()
+
+                def _retry_after_interrupted_speech(handle: SpeechHandle) -> None:
+                    # a handle keeps its done callbacks; drop this one with its captured context
+                    handle.remove_done_callback(_retry_after_interrupted_speech)
+                    if self._refused_preemptive_info is not info:
+                        return
+                    self._refused_preemptive_info = None
+                    recognition = self._audio_recognition
+                    if (
+                        handle.interrupted
+                        # the interruption timeout marks the handle done before its tasks finish
+                        and all(task.done() for task in handle._tasks)
+                        # an attempt the turn commit can still adopt is left to it
+                        and (
+                            (preemptive := self._preemptive_generation) is None
+                            or not _transcripts_equivalent(
+                                preemptive.info.new_transcript, info.new_transcript
+                            )
+                            or not preemptive.chat_ctx.is_equivalent(self._agent.chat_ctx)
+                            or preemptive.tools != self.tools
+                            or preemptive.tool_choice != self._tool_choice
+                        )
+                        # the turn is not committed or cleared, and the user added no words
+                        and recognition is not None
+                        and _transcripts_equivalent(
+                            info.new_transcript, recognition._current_transcript
+                        )
+                    ):
+                        hook_context.run(self.on_preemptive_generation, info)
+
+                self._refused_preemptive_info = info
+                current_speech.add_done_callback(_retry_after_interrupted_speech)
+                return
+
+            if not current_speech.interrupted:
+                return
 
         # a newer attempt supersedes the current one; if one is created below it continues the
         # discarded attempt's agent_turn (the cancelled speech only ends once the loop runs)
@@ -3007,6 +3058,9 @@ class AgentActivity(RecognitionHooks):
     def on_end_of_turn(self, info: _EndOfTurnInfo) -> bool:
         # IMPORTANT: This method is sync to avoid it being cancelled by the AudioRecognition
         # We explicitly create a new task here
+
+        # the turn is decided: its reply comes from the commit, or not at all
+        self._refused_preemptive_info = None
 
         if self._scheduling_paused or self._new_turns_blocked:
             self._cancel_preemptive_generation()
