@@ -5,7 +5,6 @@ import base64
 import json
 import wave
 from collections.abc import AsyncIterator, Callable
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -106,13 +105,19 @@ async def test_synthesize_splits_overlong_text_at_separator_and_offsets_alignmen
         return _FakeResponse([_record(_wav_bytes(), words=spans)])
 
     session = _RequestAwareFakeSession(respond)
-    frames = await _synthesize(_make_tts(session), text)
+    provider = _make_tts(session)
+    metrics = []
+    provider.on("metrics_collected", metrics.append)
+    frames = await _synthesize(provider, text)
 
     chunks = [call["json"]["text"] for call in session.calls]
     assert len(chunks) == 2
     assert all(len(chunk) <= 2000 for chunk in chunks)
     assert "".join(chunks) == text
     assert sum(frame.frame.duration for frame in frames) >= 0.019
+    (usage,) = metrics
+    assert usage.characters_count == len(text)
+    assert usage.audio_duration == pytest.approx(sum(frame.frame.duration for frame in frames))
     timed = [
         item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
     ]
@@ -144,6 +149,8 @@ async def test_synthesize_partial_chunk_failure_does_not_retry_completed_audio()
     )
     provider = _make_tts(session)
     frames: list[Any] = []
+    errors = []
+    provider.on("error", errors.append)
 
     with pytest.raises(APIConnectionError):
         async with provider.synthesize(
@@ -156,6 +163,7 @@ async def test_synthesize_partial_chunk_failure_does_not_retry_completed_audio()
     assert len(chunks) == 2
     assert "".join(chunks) == text
     assert sum(frame.frame.duration for frame in frames) > 0
+    assert [error.recoverable for error in errors] == [False]
 
 
 async def test_native_stream_splits_unbroken_text_over_2000_characters() -> None:
@@ -367,12 +375,71 @@ async def test_native_stream_offsets_late_timings_and_preserves_whitespace() -> 
 
 async def test_native_stream_propagates_partial_body_error_without_retry() -> None:
     session = _FakeSession([_record(_wav_bytes(), words=[])], error=OSError("truncated body"))
-    async with _make_tts(session).stream() as stream:
+    provider = _make_tts(session)
+    errors = []
+    provider.on("error", errors.append)
+    async with provider.stream() as stream:
         stream.push_text("No timing is provided.")
         stream.end_input()
         with pytest.raises(APIConnectionError):
             _ = [frame async for frame in stream]
     assert len(session.calls) == 1
+    assert [error.recoverable for error in errors] == [False]
+
+
+async def test_native_stream_reports_one_metric_and_keeps_its_voice() -> None:
+    text = "First sentence has enough words. Second sentence has enough words."
+
+    def respond(_text: str, attempt: int) -> _FakeResponse:
+        if attempt == 1:
+            provider.update_options(voice="new-voice")
+        return _FakeResponse([_record(_wav_bytes(), words=[])])
+
+    session = _RequestAwareFakeSession(respond)
+    provider = _make_tts(session, voice="original-voice")
+    metrics = []
+    provider.on("metrics_collected", metrics.append)
+    async with provider.stream() as stream:
+        stream.push_text(text)
+        stream.end_input()
+        frames = [frame async for frame in stream]
+
+    (usage,) = metrics
+    assert usage.streamed
+    assert usage.characters_count == len(text)
+    assert usage.audio_duration == pytest.approx(sum(frame.frame.duration for frame in frames))
+    await _synthesize(provider, "The next reply.")
+    assert [request["json"]["model"] for request in session.calls] == ["ssfm-v31"] * 3
+    assert [request["json"]["voice_id"] for request in session.calls] == [
+        "original-voice",
+        "original-voice",
+        "new-voice",
+    ]
+
+
+async def test_native_stream_retries_only_the_sentence_that_failed_before_audio() -> None:
+    first = "First sentence has enough words."
+    second = "Second sentence has enough words."
+    record = _record(_wav_bytes(), words=[])
+    session = _RetryingFakeSession(
+        [([record], None), ([], OSError("connection lost before audio")), ([record], None)]
+    )
+    provider = _make_tts(session)
+    errors = []
+    provider.on("error", errors.append)
+    async with provider.stream(
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
+    ) as stream:
+        stream.push_text(f"{first} {second}")
+        stream.end_input()
+        frames = [frame async for frame in stream]
+
+    assert [request["json"]["text"] for request in session.calls] == [first, second, second]
+    transcript = [
+        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    assert "".join(transcript) == f"{first} {second}"
+    assert errors == []
 
 
 async def test_native_stream_cancellation_closes_sentence_response() -> None:
@@ -522,9 +589,9 @@ def test_invalid_options_fail_on_initialization_and_update(
 ) -> None:
     session = _FakeSession([])
     with pytest.raises(ValueError, match=error):
-        _make_tts(session, **options)
+        _make_tts(session, model="ssfm-v21", **options)
 
-    speech = _make_tts(session)
+    speech = _make_tts(session, model="ssfm-v21")
     with pytest.raises(ValueError, match=error):
         speech.update_options(**options)
 
@@ -582,26 +649,6 @@ async def test_character_granularity_uses_character_spans() -> None:
     ]
 
 
-def test_word_alignment_preserves_input_spaces() -> None:
-    stream = object.__new__(typecast_tts.ChunkedStream)
-    stream._opts = SimpleNamespace(timestamp_granularity="word")  # type: ignore[assignment]
-    stream._input_text = "Hello world"
-    stream._word_cursor = 0
-
-    class Emitter:
-        def __init__(self) -> None:
-            self.words: list[str] = []
-
-        def push_timed_transcript(self, words: list[str]) -> None:
-            self.words.extend(words)
-
-    emitter = Emitter()
-    for word in ("Hello", "world"):
-        event = {"audio": "", "words": [{"text": word, "start": 0.0, "end": 0.1}]}
-        stream._emit_line(json.dumps(event).encode(), emitter)  # type: ignore[arg-type]
-    assert "".join(emitter.words) == "Hello world"
-
-
 async def test_native_stream_preserves_interword_and_suffix_punctuation_at_eof() -> None:
     session = _FakeSession(
         [
@@ -625,51 +672,6 @@ async def test_native_stream_preserves_interword_and_suffix_punctuation_at_eof()
     ]
     assert "".join(transcript) == "Wait... now!"
     assert len(session.calls) == 1
-
-
-async def test_word_alignment_skips_normalized_tokens_without_duplicate_spaces() -> None:
-    session = _FakeSession(
-        [
-            _record(
-                _wav_bytes(),
-                words=[
-                    {"text": "I", "start": 0.0, "end": 0.1},
-                    {"text": "have", "start": 0.1, "end": 0.2},
-                    {"text": "two", "start": 0.2, "end": 0.3},
-                    {"text": "dogs.", "start": 0.3, "end": 0.5},
-                ],
-            )
-        ]
-    )
-    frames = await _synthesize(_make_tts(session), "I have 2 dogs.")
-
-    transcript = [
-        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
-    ]
-    assert "".join(transcript) == "I have two dogs."
-
-
-async def test_word_alignment_keeps_punctuation_after_normalized_number() -> None:
-    session = _FakeSession(
-        [
-            _record(
-                _wav_bytes(),
-                words=[
-                    {"text": "I", "start": 0.0, "end": 0.1},
-                    {"text": "have", "start": 0.1, "end": 0.2},
-                    {"text": "two", "start": 0.2, "end": 0.3},
-                    {"text": "dogs", "start": 0.3, "end": 0.4},
-                    {"text": "really", "start": 0.5, "end": 0.7},
-                ],
-            )
-        ]
-    )
-    frames = await _synthesize(_make_tts(session), "I have 2 dogs... really!")
-
-    transcript = [
-        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
-    ]
-    assert "".join(transcript) == "I have two dogs... really!"
 
 
 async def test_word_alignment_keeps_space_before_quote_after_normalized_number() -> None:

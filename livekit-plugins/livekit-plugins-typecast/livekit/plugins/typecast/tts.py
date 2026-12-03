@@ -18,9 +18,8 @@ import asyncio
 import base64
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterable, Iterator
 from dataclasses import dataclass, replace
-from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
@@ -45,7 +44,15 @@ from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
-from .models import DEFAULT_VOICE_ID, OutputOptions, PromptOptions, TTSLanguages, TTSModels, Voice
+from .models import (
+    DEFAULT_VOICE_ID,
+    OutputOptions,
+    PromptOptions,
+    TimestampGranularity,
+    TTSLanguages,
+    TTSModels,
+    Voice,
+)
 
 API_BASE_URL = "https://api.typecast.ai/v1/text-to-speech"
 AUTHORIZATION_HEADER = "X-API-KEY"
@@ -91,7 +98,14 @@ class _TTSOptions:
     language: str | None
     prompt_options: PromptOptions
     output_options: OutputOptions
-    timestamp_granularity: Literal["word", "character"]
+    timestamp_granularity: TimestampGranularity
+
+    def snapshot(self) -> _TTSOptions:
+        return replace(
+            self,
+            prompt_options=replace(self.prompt_options),
+            output_options=replace(self.output_options),
+        )
 
     def serialize_options(self) -> tuple[dict[str, object], dict[str, object]]:
         prompt = self.prompt_options.to_dict()
@@ -105,14 +119,13 @@ class TTS(tts.TTS):
     def __init__(
         self,
         *,
-        model: TTSModels | str = "ssfm-v21",
+        model: TTSModels | str = "ssfm-v31",
         voice: str = DEFAULT_VOICE_ID,
         api_key: str | None = None,
         language: NotGivenOr[TTSLanguages | str] = NOT_GIVEN,
         prompt_options: NotGivenOr[PromptOptions] = NOT_GIVEN,
         output_options: NotGivenOr[OutputOptions] = NOT_GIVEN,
-        sample_rate: int | None = None,
-        timestamp_granularity: Literal["word", "character"] = "word",
+        timestamp_granularity: TimestampGranularity = "word",
         http_session: aiohttp.ClientSession | None = None,
         base_url: str = API_BASE_URL,
     ) -> None:
@@ -120,14 +133,12 @@ class TTS(tts.TTS):
         Create a new instance of Typecast TTS.
 
         Args:
-            model: TTS model to use (default: "ssfm-v21")
+            model: TTS model to use (default: "ssfm-v31")
             voice: Voice ID for synthesis (default: DEFAULT_VOICE_ID)
             api_key: Typecast API key. If not provided, will use TYPECAST_API_KEY environment variable
             language: Language code in ISO 639-3 format (e.g., "eng", "kor", "jpn")
             prompt_options: Options for emotional expression (emotion_preset, emotion_intensity)
             output_options: Options for audio output (volume, audio_pitch, audio_tempo, audio_format)
-            sample_rate: Optional format-specific streaming sample rate: 32000 for WAV,
-                44100 for MP3. Other values are rejected.
             timestamp_granularity: Emit word or character alignment.
             http_session: Optional aiohttp ClientSession
             base_url: API endpoint URL
@@ -136,8 +147,6 @@ class TTS(tts.TTS):
         if output.audio_format not in ("wav", "mp3"):
             raise ValueError("audio_format must be 'wav' or 'mp3'")
         actual_sample_rate = 32000 if output.audio_format == "wav" else 44100
-        if sample_rate is not None and sample_rate != actual_sample_rate:
-            raise ValueError(f"{output.audio_format} streaming uses {actual_sample_rate} Hz")
         if timestamp_granularity not in ("word", "character"):
             raise ValueError("timestamp_granularity must be 'word' or 'character'")
         super().__init__(
@@ -253,7 +262,6 @@ class TTS(tts.TTS):
         language: NotGivenOr[TTSLanguages | str] = NOT_GIVEN,
         prompt_options: NotGivenOr[PromptOptions] = NOT_GIVEN,
         output_options: NotGivenOr[OutputOptions] = NOT_GIVEN,
-        sample_rate: NotGivenOr[int] = NOT_GIVEN,
     ) -> None:
         """
         Update TTS options.
@@ -264,10 +272,7 @@ class TTS(tts.TTS):
             language: Language code (ISO 639-3)
             prompt_options: Emotion settings
             output_options: Audio output settings
-            sample_rate: Sample rate in Hz
         """
-        if is_given(sample_rate) and sample_rate != self.sample_rate:
-            raise ValueError("sample_rate cannot be changed")
         if (
             is_given(output_options)
             and output_options.audio_format != self._opts.output_options.audio_format
@@ -320,6 +325,7 @@ class _SynthesizeStream(tts.SynthesizeStream):
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         super().__init__(tts=tts, conn_options=replace(conn_options, max_retry=0))
         self._typecast = tts
+        self._opts = tts._opts.snapshot()
         self._sentence_conn_options = conn_options
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
@@ -359,7 +365,12 @@ class _SynthesizeStream(tts.SynthesizeStream):
                     self._mark_started()
                     duration = await _forward_chunk(
                         output_emitter,
-                        self._typecast.synthesize(text, conn_options=self._sentence_conn_options),
+                        _RequestStream(
+                            tts=self._typecast,
+                            input_text=text,
+                            conn_options=self._sentence_conn_options,
+                            opts=self._opts,
+                        ),
                         duration,
                         leading=part[: len(part) - len(part.lstrip())],
                         trailing=part[len(part.rstrip()) :],
@@ -423,7 +434,7 @@ class ChunkedStream(tts.ChunkedStream):
             conn_options = replace(conn_options, max_retry=0)
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._tts: TTS = tts
-        self._opts = replace(opts if opts is not None else tts._opts)
+        self._opts = opts if opts is not None else tts._opts.snapshot()
         self._word_cursor = 0
         self._word_tracking = True
         self._last_word = ""
@@ -434,10 +445,9 @@ class ChunkedStream(tts.ChunkedStream):
         Internal method to run TTS synthesis.
         Fetches audio from Typecast API and emits it in chunks.
         """
-        request_id = utils.shortuuid()
         if len(self._input_text) > _MAX_TEXT_LENGTH:
             output_emitter.initialize(
-                request_id=request_id,
+                request_id=utils.shortuuid(),
                 sample_rate=self._opts.sample_rate,
                 num_channels=NUM_CHANNELS,
                 mime_type="audio/pcm",
@@ -449,7 +459,7 @@ class ChunkedStream(tts.ChunkedStream):
                     continue
                 duration = await _forward_chunk(
                     output_emitter,
-                    ChunkedStream(
+                    _RequestStream(
                         tts=self._tts,
                         input_text=part,
                         conn_options=self._part_conn_options,
@@ -459,6 +469,10 @@ class ChunkedStream(tts.ChunkedStream):
                 )
             return
 
+        await self._request_audio(output_emitter)
+
+    async def _request_audio(self, output_emitter: tts.AudioEmitter) -> None:
+        request_id = utils.shortuuid()
         self._word_cursor = 0
         self._word_tracking = True
         self._last_word = ""
@@ -592,8 +606,7 @@ class ChunkedStream(tts.ChunkedStream):
                 text = span["text"]
                 if field == "words":
                     position = self._input_text.find(text, self._word_cursor)
-                    tracking = getattr(self, "_word_tracking", True)
-                    if tracking and position >= 0:
+                    if self._word_tracking and position >= 0:
                         prefix = self._input_text[self._word_cursor : position]
                         separator = (
                             prefix
@@ -604,7 +617,7 @@ class ChunkedStream(tts.ChunkedStream):
                         self._word_cursor = position + len(span["text"])
                     else:
                         self._word_tracking = False
-                        previous = getattr(self, "_last_word", "")
+                        previous = self._last_word
                         if (
                             previous
                             and any(char.isspace() for char in self._input_text)
@@ -651,3 +664,17 @@ class ChunkedStream(tts.ChunkedStream):
         if audio:
             emitter.push(audio)
         return bool(audio)
+
+
+class _RequestStream(ChunkedStream):
+    """Reuse request retries and decoding while the outer stream emits events."""
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        await self._request_audio(output_emitter)
+
+    async def _metrics_monitor_task(self, event_aiter: AsyncIterable[tts.SynthesizedAudio]) -> None:
+        async for _ in event_aiter:
+            pass
+
+    def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
+        self._current_attempt_has_error = True
