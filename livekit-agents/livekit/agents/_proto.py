@@ -95,6 +95,7 @@ def encode_chat_item(item: ChatItem) -> _pb.ChatContext.ChatItem:
                 call_id=item.call_id,
                 arguments=item.arguments,
                 name=item.name,
+                extra=_string_map(item.extra),
                 created_at=encode_timestamp(item.created_at),
             )
         )
