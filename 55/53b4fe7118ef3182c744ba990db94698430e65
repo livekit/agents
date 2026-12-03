@@ -1,0 +1,29 @@
+livekit-plugins/livekit-plugins-nvidia/livekit/plugins/nvidia/stt.py
+  s_64f4ed07eec395::t_a3e82bab4ddf09 46,420-421,448-482,609-611
+tests/test_plugin_nvidia.py
+  s_a3941c2604be24::t_454451b6ad8447 421-428,435-436,449-498
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5553b4fe7118ef3182c744ba990db94698430e65",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_a3941c2604be24": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_a3941c2604be24",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
