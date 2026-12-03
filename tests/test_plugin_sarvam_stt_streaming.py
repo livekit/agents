@@ -2215,6 +2215,35 @@ def test_realtime_keyterms_capability_follows_the_model() -> None:
         ).update_options(model="saaras:v3-realtime")
 
 
+def test_realtime_manual_flush_capability_follows_endpointing() -> None:
+    # The agent session flushes the stream at end of speech only when the STT reports
+    # manual_flush, and in manual endpointing only that flush ends Sarvam's utterance.
+    assert not stt_streaming.STTRealtime(api_key="sk_test").capabilities.manual_flush
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="manual")
+    assert stt.capabilities.manual_flush
+    stt.update_options(endpointing="vad")
+    assert not stt.capabilities.manual_flush
+    stt.update_options(endpointing="manual")
+    assert stt.capabilities.manual_flush
+    stt.update_options(language="en-IN")  # an unrelated update keeps it
+    assert stt.capabilities.manual_flush
+
+
+async def test_realtime_stream_reports_manual_flush_to_the_session() -> None:
+    stt = stt_streaming.STTRealtime(
+        api_key="sk_test",
+        endpointing="manual",
+        http_session=object(),  # type: ignore[arg-type]
+    )
+    stream = stt.stream()
+    try:
+        assert stream.manual_flush
+        stt.update_options(endpointing="vad")
+        assert not stream.manual_flush
+    finally:
+        await stream.aclose()
+
+
 def _keepalive_ws() -> tuple[SimpleNamespace, list[bytes], list[str]]:
     audio: list[bytes] = []
     events: list[str] = []

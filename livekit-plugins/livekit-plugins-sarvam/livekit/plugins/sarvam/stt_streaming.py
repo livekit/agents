@@ -272,7 +272,9 @@ class STTRealtime(stt.STT):
             mode: Task applied to finals: ``transcribe``, ``translate``, ``verbatim``,
                 ``translit``, or ``codemix``.
             endpointing: ``vad`` for server-side turn detection, or ``manual`` when the
-                caller delimits turns by flushing the stream.
+                caller delimits turns by flushing the stream. With ``manual``, give the
+                ``AgentSession`` a VAD: the STT then reports ``manual_flush``, so the
+                session flushes the stream at each end of speech.
             encoding: Wire encoding: ``linear16``, ``linear32``, ``mulaw``, or ``alaw``.
             sample_rate: Audio sample rate in Hz; ``8000`` or ``16000``.
             prompt: Optional context or terminology hint used to bias decoding.
@@ -306,6 +308,8 @@ class STTRealtime(stt.STT):
                 offline_recognize=False,
                 # framework keyterms (session config + detection) only reach saaras:v4
                 keyterms=model in KEYTERMS_MODELS,
+                # in manual endpointing only a flush ends the turn, so ask the session for one
+                manual_flush=endpointing == "manual",
             )
         )
 
@@ -446,7 +450,11 @@ class STTRealtime(stt.STT):
         )
         self._opts = opts
         # framework keyterms (session config + detection) only reach saaras:v4
-        self._capabilities = replace(self._capabilities, keyterms=opts.model in KEYTERMS_MODELS)
+        self._capabilities = replace(
+            self._capabilities,
+            keyterms=opts.model in KEYTERMS_MODELS,
+            manual_flush=opts.endpointing == "manual",
+        )
         # Forward the given fields only, so a stream created with a per-stream
         # override (e.g. `stream(language=...)`) keeps it through unrelated updates.
         for stream in self._streams:
