@@ -1,0 +1,31 @@
+livekit-plugins/livekit-plugins-rime/README.md
+  s_65faefd826dbff::t_10f32c66ca227c 104-108
+tests/test_plugin_rime_stt.py
+  s_65faefd826dbff::t_dc8483912833b1 648,657-659,661-662,665,670-716
+livekit-plugins/livekit-plugins-rime/livekit/plugins/rime/_stt_stream.py
+  s_64f4ed07eec395::t_77467f6e3835d9 38-39,45-50,81,83-84,94-97,101,106,110,114,116,118-120,137,148,150-151,153-157,169-179,188,199-203,205-207,210-218,267,271,275-276
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4a3e4955341ea895e15c41bf3c0c5e2baeff8fa7",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_65faefd826dbff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8fafccb7-fa66-462f-9973-336ef79064c1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
