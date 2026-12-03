@@ -1066,6 +1066,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
             tasks: list[asyncio.Task[None]] = []
 
+            # the I/O a failed start puts back: the caller's, and the console's once acquired
+            kept_io = (
+                self.input.audio,
+                self.input.video,
+                self.output.audio,
+                self.output.transcription,
+            )
             c = cli.AgentsConsole.get_instance()
             if c.enabled and not c.io_acquired:
                 if self.input.audio is not None or self.output.audio is not None:
@@ -1075,6 +1082,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     )
 
                 c.acquire_io(loop=self._loop, session=self)
+                kept_io = (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                )
 
                 if (tcp_transport := c._tcp_transport) is not None:
                     self._attach_session_host(
@@ -1206,12 +1219,14 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await self._session_host.start()
             except Exception as e:
                 trace_utils.record_exception(session_start_span, e)
-                # aclose skips a session that never started, so a failed start closes what it opened;
-                # the I/O is detached first, as aclose does, so a retry attaches fresh endpoints
-                self.input.audio = None
-                self.input.video = None
-                self.output.audio = None
-                self.output.transcription = None
+                # aclose skips a session that never started, so a failed start closes what it
+                # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                ) = kept_io
                 if self._activity is not None:
                     await self._activity.aclose()
                     self._activity = None

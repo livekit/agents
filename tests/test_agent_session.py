@@ -3020,15 +3020,15 @@ async def test_pipeline_multi_segment_interrupted() -> None:
     assert "How are you?" not in (assistant_msgs[0].text_content or "")
 
 
-async def test_a_failed_start_is_closed_like_aclose() -> None:
+async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -> None:
     """aclose skips a session that never started, so start closes what it opened."""
     from .fake_io import FakeAudioInput
 
     model = FakeRealtimeModel()
     model.bring_up_error = RuntimeError("cannot start")
     session = AgentSession(llm=model)
-    session.input.audio = FakeAudioInput()
+    session.input.audio = audio_input = FakeAudioInput()
     with pytest.raises(RuntimeError, match="cannot start"):
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
-    assert session.input.audio is None
+    assert session.input.audio is audio_input
