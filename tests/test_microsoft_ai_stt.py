@@ -20,6 +20,7 @@ from livekit.agents import (
     stt,
     vad,
 )
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.plugins import microsoft_ai
 
 from .microsoft_ai_fakes import (
@@ -997,6 +998,22 @@ async def test_provider_errors_preserve_status_without_echoing_body(code: str, s
     assert not caught.value.retryable
     assert "do-not-log" not in str(caught.value)
     session.ws_connect.assert_awaited_once()
+
+
+async def test_close_errors_drop_the_close_reason() -> None:
+    socket = FakeSocket(auto_commit=False)
+    instance, _ = provider(socket)
+    async with instance, instance.stream(conn_options=OPTIONS) as stream:
+        stream.push_frame(audio_frame())
+        await socket.wait_sent("input_audio_buffer.append")
+        socket.incoming.put_nowait(
+            aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1011, "do-not-log-transcript")
+        )
+        with pytest.raises(WebSocketCloseError) as caught:
+            await collect(stream)
+    assert caught.value.close_code == 1011
+    assert caught.value.body is None
+    assert "do-not-log" not in repr(caught.value)
 
 
 async def test_audio_overflow_is_bounded_and_surfaces_to_both_callers() -> None:

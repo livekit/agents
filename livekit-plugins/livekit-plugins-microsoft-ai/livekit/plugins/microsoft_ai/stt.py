@@ -369,6 +369,7 @@ class SpeechStream(stt.RecognizeStream):
         try:
             message = await monitor.receive()
         except WebSocketCloseError as error:
+            # keep provider text out of errors, see _provider_error
             error.body = None
             raise
         except APIConnectionError as error:
