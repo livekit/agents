@@ -1,4 +1,5 @@
 from .address import GetAddressResult, GetAddressTask
+from .confirm_action import ConfirmActionResult, ConfirmActionTask
 from .credit_card import GetCreditCardResult, GetCreditCardTask
 from .dob import GetDOBResult, GetDOBTask
 from .dtmf_inputs import GetDtmfResult, GetDtmfTask
@@ -10,6 +11,8 @@ from .utils import WorkflowInstructions
 from .warm_transfer import TwilioConnectorWarmTransferTask, WarmTransferResult, WarmTransferTask
 
 __all__ = [
+    "ConfirmActionTask",
+    "ConfirmActionResult",
     "GetEmailTask",
     "GetEmailResult",
     "GetAddressTask",
