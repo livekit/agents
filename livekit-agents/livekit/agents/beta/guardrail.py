@@ -88,6 +88,7 @@ class _Check:
     timeout: float
     on_error: GuardrailOnError
     eager: bool = False
+    enabled: bool = True
 
     @property
     def name(self) -> str:
@@ -246,28 +247,51 @@ class DecisionGuardrail:
 
         return decorator
 
-    def update_decisions(
-        self, handler: Callable[..., Any], *, decisions: Mapping[str, Decision]
+    def update_options(
+        self,
+        handler: Callable[..., Any],
+        /,
+        *,
+        decisions: NotGivenOr[Mapping[str, Decision]] = NOT_GIVEN,
+        input: NotGivenOr[GuardrailInput] = NOT_GIVEN,
+        timeout: NotGivenOr[float] = NOT_GIVEN,
+        on_error: NotGivenOr[GuardrailOnError] = NOT_GIVEN,
+        enabled: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
-        """Replace the decisions a registered check evaluates.
+        """Change a registered check. Options left out keep their current value.
 
         Can be called from any handler, including the check's own, for example to stop
         asking about something already settled. Evaluations already running keep their
-        decisions; the new ones apply from the next evaluation.
+        options; the new ones apply from the next evaluation.
 
         Args:
             handler: The function the check was registered with.
             decisions: The new decisions, evaluated together in one request.
+            input: ``"turn"`` or ``"history"``, as at registration.
+            timeout: The new timeout, in seconds.
+            on_error: ``"allow"`` or ``"block"``. ``on_agent_turn`` checks don't use it.
+            enabled: ``False`` stops running the check until it is enabled again.
         """
-        self._validate(decisions)
-        checks = [check for check in self._checks if check.handler is handler]
+        if is_given(decisions):
+            self._validate(decisions)
+        checks = self._checks_for(handler=handler)
         if not checks:
             raise ValueError(f"no guardrail check is registered with {handler!r}")
         for check in checks:
-            check.decisions = dict(decisions)
-            # an eager evaluation of the old decisions can't be reused
-            if (eager := self._eager.pop(id(check), None)) is not None:
-                eager.task.cancel()
+            if is_given(decisions):
+                check.decisions = dict(decisions)
+            if is_given(input):
+                check.input = input
+            if is_given(timeout):
+                check.timeout = timeout
+            if is_given(on_error):
+                check.on_error = on_error
+            if is_given(enabled):
+                check.enabled = enabled
+            # an eager evaluation of the old input or decisions can't be reused
+            if is_given(decisions) or is_given(input) or is_given(enabled):
+                if (eager := self._eager.pop(id(check), None)) is not None:
+                    eager.task.cancel()
 
     async def aclose(self) -> None:
         if self._closed:
@@ -277,7 +301,8 @@ class DecisionGuardrail:
         self._session.off("conversation_item_added", self._on_conversation_item_added)
         if self._session._guardrail is self:
             self._session._guardrail = None
-        self._reset_turn()
+        for eager in self._take_turn().values():
+            eager.task.cancel()
         await aio.cancel_and_wait(*self._tasks)
         if self._owns_model:
             await self._model.aclose()
@@ -314,17 +339,16 @@ class DecisionGuardrail:
             raise ValueError("a guardrail check needs at least one decision")
         _validate_decisions(decisions, capabilities=self._model.capabilities)
 
-    def _checks_for(self, hook: GuardrailHook) -> list[_Check]:
-        return [check for check in self._checks if check.hook == hook]
-
-    def _spawn(self, coro: Awaitable[Any]) -> None:
-        task = asyncio.ensure_future(coro)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    def _reset_turn(self) -> None:
-        for eager in self._take_turn().values():
-            eager.task.cancel()
+    def _checks_for(
+        self,
+        hook: GuardrailHook | None = None,
+        *,
+        handler: Callable[..., Any] | None = None,
+    ) -> list[_Check]:
+        """The enabled checks on ``hook``, or every check registered with ``handler``."""
+        if handler is not None:
+            return [check for check in self._checks if check.handler is handler]
+        return [check for check in self._checks if check.enabled and check.hook == hook]
 
     def _take_turn(self) -> dict[int, _EagerEvaluation]:
         """End the user turn in progress and hand over its eager evaluations.
@@ -359,13 +383,24 @@ class DecisionGuardrail:
             # only the newest transcript matters: drop the evaluation still running
             if (previous := self._eager.get(id(check))) is not None:
                 previous.task.cancel()
-            evaluate_input = self._user_turn_input(check, self._turn_text, self._agent_history())
+            evaluate_input: str | llm.ChatContext = self._turn_text
+            input_text = self._turn_text
+            if check.input == "history":
+                # the context the reply is generated from, before on_user_turn_completed
+                # edits it; outside a running agent, the session history
+                try:
+                    history = self._session.current_agent.chat_ctx
+                except RuntimeError:
+                    history = self._session.history
+                chat_ctx = history.copy()
+                chat_ctx.add_message(role="user", content=self._turn_text)
+                evaluate_input, input_text = chat_ctx, _format_transcript(chat_ctx)
             task = asyncio.ensure_future(
                 self._model.evaluate(input=evaluate_input, decisions=check.decisions)
             )
             task.add_done_callback(_retrieve_exception)
             self._eager[id(check)] = _EagerEvaluation(
-                input=_as_text(evaluate_input), decisions=check.decisions, task=task
+                input=input_text, decisions=check.decisions, task=task
             )
 
     def _on_conversation_item_added(self, ev: ConversationItemAddedEvent) -> None:
@@ -378,7 +413,7 @@ class DecisionGuardrail:
                 evaluate_input: str | llm.ChatContext = text
                 if check.input == "history":
                     evaluate_input = self._session.history.copy()
-                self._spawn(
+                task = asyncio.ensure_future(
                     self._run_check(
                         check,
                         evaluate_input,
@@ -387,17 +422,8 @@ class DecisionGuardrail:
                         item_id=ev.item.id,
                     )
                 )
-
-    def _agent_history(self) -> llm.ChatContext:
-        """The conversation an eager ``input="history"`` check is sent before the turn.
-
-        This is the context the reply is generated from, before ``on_user_turn_completed``
-        edits it; outside a running agent, the session history.
-        """
-        try:
-            return self._session.current_agent.chat_ctx
-        except RuntimeError:
-            return self._session.history
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
 
     @staticmethod
     def _user_turn_input(
@@ -408,51 +434,6 @@ class DecisionGuardrail:
         chat_ctx = history.copy()
         chat_ctx.add_message(role="user", content=text)
         return chat_ctx
-
-    async def _user_turn_verdicts(
-        self,
-        *,
-        chat_ctx: llm.ChatContext,
-        user_message: llm.ChatMessage,
-        eager: dict[int, _EagerEvaluation],
-    ) -> list[_Verdict]:
-        checks = self._checks_for("user_turn")
-        transcript = user_message.text_content or ""
-
-        pending: list[Awaitable[_Verdict]] = []
-        for check in checks:
-            evaluate_input = self._user_turn_input(check, transcript, chat_ctx)
-            evaluation: asyncio.Task[DecisionResponse] | None = None
-            if (prior := eager.pop(id(check), None)) is not None:
-                # reuse only if the model saw the same input, including any changes the
-                # agent's on_user_turn_completed made to the context, and the same
-                # decisions. A failed one is evaluated again rather than falling to on_error
-                if (
-                    prior.decisions is check.decisions
-                    and not _failed(prior.task)
-                    and _normalize(prior.input) == _normalize(_as_text(evaluate_input))
-                ):
-                    evaluation = prior.task
-                else:
-                    prior.task.cancel()
-            pending.append(
-                self._run_check(check, evaluate_input, input_text=transcript, evaluation=evaluation)
-            )
-        return list(await asyncio.gather(*pending))
-
-    async def _sentence_verdicts(
-        self, *, reply: str, chat_ctx: llm.ChatContext, speech_id: str
-    ) -> list[_Verdict]:
-        pending: list[Awaitable[_Verdict]] = []
-        for check in self._checks_for("agent_sentence"):
-            evaluate_input: str | llm.ChatContext = reply
-            if check.input == "history":
-                evaluate_input = chat_ctx.copy()
-                evaluate_input.add_message(role="assistant", content=reply)
-            pending.append(
-                self._run_check(check, evaluate_input, input_text=reply, speech_id=speech_id)
-            )
-        return list(await asyncio.gather(*pending))
 
     async def _run_check(
         self,
@@ -558,10 +539,36 @@ class DecisionGuardrail:
                     "on_error; add an STT to the session to check realtime turns"
                 )
             return _combine([Block() if c.on_error == "block" else None for c in checks])
-        verdicts = await self._user_turn_verdicts(
-            chat_ctx=chat_ctx, user_message=user_message, eager=eager
-        )
-        return _combine(verdicts)
+        transcript = user_message.text_content or ""
+        pending: list[Awaitable[_Verdict]] = []
+        for check in checks:
+            evaluate_input = self._user_turn_input(check, transcript, chat_ctx)
+            evaluation: asyncio.Task[DecisionResponse] | None = None
+            if (prior := eager.pop(id(check), None)) is not None:
+                # reuse only if the model saw the same input, including any changes the
+                # agent's on_user_turn_completed made to the context, and the same
+                # decisions. A failed one is evaluated again rather than falling to on_error
+                task = prior.task
+                failed = task.done() and (
+                    task.cancelled() or task.exception() is not None or bool(task.result().errors)
+                )
+                input_text = (
+                    evaluate_input
+                    if isinstance(evaluate_input, str)
+                    else _format_transcript(evaluate_input)
+                )
+                if (
+                    prior.decisions is check.decisions
+                    and not failed
+                    and " ".join(prior.input.split()) == " ".join(input_text.split())
+                ):
+                    evaluation = task
+                else:
+                    task.cancel()
+            pending.append(
+                self._run_check(check, evaluate_input, input_text=transcript, evaluation=evaluation)
+            )
+        return _combine(list(await asyncio.gather(*pending)))
 
     async def _gate_agent_sentences(
         self,
@@ -585,10 +592,18 @@ class DecisionGuardrail:
         reply = ""
 
         async def _check(reply_so_far: str) -> Block | None:
-            verdicts = await self._sentence_verdicts(
-                reply=reply_so_far, chat_ctx=chat_ctx, speech_id=speech_id
-            )
-            verdict = _combine(verdicts)
+            pending: list[Awaitable[_Verdict]] = []
+            for check in self._checks_for("agent_sentence"):
+                evaluate_input: str | llm.ChatContext = reply_so_far
+                if check.input == "history":
+                    evaluate_input = chat_ctx.copy()
+                    evaluate_input.add_message(role="assistant", content=reply_so_far)
+                pending.append(
+                    self._run_check(
+                        check, evaluate_input, input_text=reply_so_far, speech_id=speech_id
+                    )
+                )
+            verdict = _combine(list(await asyncio.gather(*pending)))
             return verdict if isinstance(verdict, Block) else None
 
         def _submit(text: str) -> None:
@@ -672,24 +687,6 @@ def _combine(verdicts: list[_Verdict]) -> Block | Steer | None:
 # a sentence with its pending check (None for whitespace, which isn't checked), or a
 # segment boundary passed through unchanged
 _SentenceItem = tuple[str, "asyncio.Task[Block | None] | None"] | FlushSentinel
-
-
-def _normalize(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _as_text(evaluate_input: str | llm.ChatContext) -> str:
-    """The text a decision model receives for this input."""
-    if isinstance(evaluate_input, str):
-        return evaluate_input
-    return _format_transcript(evaluate_input)
-
-
-def _failed(task: asyncio.Task[DecisionResponse]) -> bool:
-    """Whether a finished evaluation raised or left a decision without a result."""
-    if not task.done():
-        return False
-    return task.cancelled() or task.exception() is not None or bool(task.result().errors)
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:

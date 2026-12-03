@@ -321,7 +321,7 @@ async def test_handler_can_switch_the_decisions_it_checks() -> None:
         seen.append(sorted(ev.response.results))
         if ev.get("abusive", 0.0) > 0.5:
             # warned once: from now on only check whether the issue got resolved
-            guardrail.update_decisions(before_reply, decisions=RESOLVED)
+            guardrail.update_options(before_reply, decisions=RESOLVED)
             return Block(say="Please keep it civil.")
         return None
 
@@ -345,7 +345,7 @@ async def test_eager_evaluation_of_replaced_decisions_is_not_reused() -> None:
         "user_input_transcribed", UserInputTranscribedEvent(transcript="hello", is_final=True)
     )
     await asyncio.sleep(0)
-    guardrail.update_decisions(before_reply, decisions=RESOLVED)
+    guardrail.update_options(before_reply, decisions=RESOLVED)
 
     await _run_user_turn(session, "hello")
     # the eager result covered the same transcript but the old decisions: evaluated again
@@ -354,7 +354,7 @@ async def test_eager_evaluation_of_replaced_decisions_is_not_reused() -> None:
     await guardrail.aclose()
 
 
-def test_update_decisions_needs_a_registered_handler_and_decisions() -> None:
+def test_update_options_needs_a_registered_handler_and_decisions() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
 
@@ -363,9 +363,28 @@ def test_update_decisions_needs_a_registered_handler_and_decisions() -> None:
         return None
 
     with pytest.raises(ValueError, match="at least one decision"):
-        guardrail.update_decisions(before_reply, decisions={})
+        guardrail.update_options(before_reply, decisions={})
     with pytest.raises(ValueError, match="no guardrail check"):
-        guardrail.update_decisions(lambda ev: None, decisions=RESOLVED)
+        guardrail.update_options(lambda ev: None, decisions=RESOLVED)
+
+
+async def test_update_options_disables_and_changes_a_check() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: DecisionEvaluated) -> Block | None:
+        return Block() if ev.get("abusive", 0.0) > 0.5 else None
+
+    guardrail.update_options(before_reply, enabled=False)
+    assert await _run_user_turn(session, "you idiot") is None
+    assert model.inputs == []
+
+    guardrail.update_options(before_reply, enabled=True, input="history", on_error="block")
+    assert await _run_user_turn(session, "you idiot") == Block()
+    # the history input sends the conversation as a transcript, not the bare turn
+    assert model.inputs and model.inputs[-1] != "you idiot"
 
 
 async def _no_block(block: Block) -> None:
@@ -588,7 +607,7 @@ def test_decisions_are_validated_against_the_model_capabilities() -> None:
         return None
 
     with pytest.raises(ValueError, match="does not support 'choice'"):
-        guardrail.update_decisions(after_reply, decisions=topic)
+        guardrail.update_options(after_reply, decisions=topic)
 
 
 async def test_eager_checks_skip_realtime_server_turn_detection() -> None:
