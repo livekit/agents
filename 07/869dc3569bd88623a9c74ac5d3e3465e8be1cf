@@ -1,0 +1,81 @@
+livekit-plugins/livekit-plugins-did/livekit/plugins/did/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 16,89
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_64f4ed07eec395::t_2939d47611aa72 4696,5378,5498
+livekit-plugins/livekit-plugins-synthesia/livekit/plugins/synthesia/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 23,135
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 42,435,1293,1413
+tests/test_telemetry_redaction.py
+  s_64f4ed07eec395::t_2939d47611aa72 960
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 49,666
+livekit-plugins/livekit-plugins-simli/livekit/plugins/simli/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 23,237,264,327
+tests/test_audio_recognition.py
+  s_64f4ed07eec395::t_2939d47611aa72 19,134
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  s_64f4ed07eec395::t_2939d47611aa72 49,1711
+livekit-plugins/livekit-plugins-atmee/livekit/plugins/atmee/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 33,446,456
+livekit-plugins/livekit-plugins-inworld/livekit/plugins/inworld/tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 39,561,1105
+livekit-plugins/livekit-plugins-atmee/livekit/plugins/atmee/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 43,345
+livekit-plugins/livekit-plugins-vakyam/livekit/plugins/vakyam/tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 41,312
+livekit-plugins/livekit-plugins-anam/livekit/plugins/anam/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 14,180,192
+livekit-agents/livekit/agents/log.py
+  s_64f4ed07eec395::t_2939d47611aa72 31,33
+livekit-plugins/livekit-plugins-keyframe/livekit/plugins/keyframe/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 14,112
+livekit-plugins/livekit-plugins-synthesia/livekit/plugins/synthesia/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 31,352
+livekit-plugins/livekit-plugins-runway/livekit/plugins/runway/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 22,194,233,277
+livekit-plugins/livekit-plugins-bland/livekit/plugins/bland/tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 35,240,542
+livekit-agents/livekit/agents/voice/generation.py
+  s_64f4ed07eec395::t_9957cc30c6cef8 910,928,953,1209
+livekit-plugins/livekit-plugins-liveavatar/livekit/plugins/liveavatar/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 8-9,132
+livekit-agents/livekit/agents/voice/audio_recognition.py
+  s_64f4ed07eec395::t_2939d47611aa72 860,883
+livekit-plugins/livekit-plugins-bey/livekit/plugins/bey/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 20,170
+livekit-plugins/livekit-plugins-bithuman/livekit/plugins/bithuman/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 29,692
+livekit-plugins/livekit-plugins-lemonslice/livekit/plugins/lemonslice/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 21,290
+livekit-plugins/livekit-plugins-tavus/livekit/plugins/tavus/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 16,240
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/_endpoint.py
+  s_64f4ed07eec395::t_d27a0e50a4ce65 57
+tests/test_plugin_vakyam_tts.py
+  s_64f4ed07eec395::t_2939d47611aa72 12,282
+livekit-plugins/livekit-plugins-trugen/livekit/plugins/trugen/avatar.py
+  s_64f4ed07eec395::t_2939d47611aa72 20,173
+livekit-agents/livekit/agents/llm/utils.py
+  s_64f4ed07eec395::t_9957cc30c6cef8 701,720,726,1002,1050,1085
+livekit-plugins/livekit-plugins-avatario/livekit/plugins/avatario/api.py
+  s_64f4ed07eec395::t_2939d47611aa72 17,147
+livekit-plugins/livekit-plugins-reson8/livekit/plugins/reson8/stt.py
+  s_64f4ed07eec395::t_2939d47611aa72 39,902
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "07869dc3569bd88623a9c74ac5d3e3465e8be1cf",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
