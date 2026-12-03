@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -350,6 +351,11 @@ class SpeechStreamv2(stt.SpeechStream):
         self._reconfigure_atask: asyncio.Task[None] | None = None
         # one warning per stream: a reconnect rebuilds the config and must not re-warn
         self._language_hint_warned = False
+        # Track how much duration has already been reported so we can emit
+        # the connection-lifetime remainder on close, matching what Deepgram
+        # actually bills (which includes WebSocket open/teardown overhead
+        # beyond the pushed audio frames).
+        self._reported_duration: float = 0.0
 
     def update_options(
         self,
@@ -539,8 +545,10 @@ class SpeechStreamv2(stt.SpeechStream):
         ws: aiohttp.ClientWebSocketResponse | None = None
 
         while True:
+            conn_start_time = 0.0
             try:
                 ws = await self._connect_ws()
+                conn_start_time = time.perf_counter()
                 drain_started.clear()
                 self._input_ch.restart_provider_clock()
                 # expose the connection for in-band Configure updates
@@ -561,6 +569,18 @@ class SpeechStreamv2(stt.SpeechStream):
                     self._reconfigure_atask = None
                 if ws is not None:
                     await ws.close()
+                    # Deepgram bills WebSocket lifetime, not just audio
+                    # frames pushed.  Emit the remainder between the
+                    # connection's wall-clock lifetime and the frame
+                    # durations we've already reported so usage reflects
+                    # what the provider actually charges for.
+                    if conn_start_time:
+                        self._audio_duration_collector.flush()
+                        lifetime = time.perf_counter() - conn_start_time
+                        remainder = lifetime - self._reported_duration
+                        if remainder > 0:
+                            self._on_audio_duration_report(remainder)
+                        self._reported_duration = 0.0
 
     def _sends_language_hint(self) -> bool:
         """Whether this connection carries the hint, warning once per stream when it cannot."""
@@ -662,6 +682,7 @@ class SpeechStreamv2(stt.SpeechStream):
         return ws
 
     def _on_audio_duration_report(self, duration: float) -> None:
+        self._reported_duration += duration
         usage_event = stt.SpeechEvent(
             type=stt.SpeechEventType.RECOGNITION_USAGE,
             request_id=self._request_id,

@@ -563,6 +563,77 @@ async def test_flux_chunk_size_preserves_audio_and_flushes_tail(
         await instance.aclose()
 
 
+async def _run_flux_usage_stream(*, audio_seconds: float, end_input: bool) -> float:
+    """Push audio through a real STTv2 stream on a fake socket, close it, and
+    return the total audio_duration it reported as usage."""
+    from typing import Any, cast
+
+    from livekit import rtc
+    from livekit.plugins.deepgram import STTv2
+
+    sample_rate = 16000
+    ws = _LiveWS()
+    instance = STTv2(
+        api_key="test-key",
+        sample_rate=sample_rate,
+        http_session=cast(Any, SimpleNamespace(closed=False)),
+    )
+    stream = instance.stream()
+
+    async def connect():
+        return ws
+
+    stream._connect_ws = connect
+
+    reported: list[float] = []
+    report_usage = stream._on_audio_duration_report
+
+    def record_usage(duration: float) -> None:
+        reported.append(duration)
+        report_usage(duration)
+
+    # the collector holds its own reference to the callback, so patch both paths
+    stream._on_audio_duration_report = record_usage
+    stream._audio_duration_collector._callback = record_usage
+
+    input_samples = sample_rate // 100  # 10 ms RTC frames
+    total_frames = int(audio_seconds * 100)
+    try:
+        for _ in range(total_frames):
+            stream.push_frame(
+                rtc.AudioFrame(
+                    data=b"\x00\x00" * input_samples,
+                    sample_rate=sample_rate,
+                    num_channels=1,
+                    samples_per_channel=input_samples,
+                )
+            )
+        expected_chunks = int(audio_seconds * 1000) // 50  # default 50 ms chunks
+        if end_input:
+            stream.end_input()
+            await _wait_until(lambda: "CloseStream" in ws.wire)
+        else:
+            await _wait_until(lambda: ws.wire.count("audio") == expected_chunks)
+    finally:
+        # closing without end_input is what happens when the caller hangs up
+        await stream.aclose()
+        await instance.aclose()
+
+    return sum(reported)
+
+
+async def test_flux_usage_reports_unflushed_audio_when_closed():
+    # All audio is pushed well inside one 5 s collector window, so before the fix
+    # nothing was reported when the stream was closed without end_input.
+    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=False)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
+async def test_flux_usage_not_double_counted_after_end_input():
+    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=True)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
 class _URLRecordingSession:
     """Hands out a fresh socket per connect and keeps every URL it was asked to open."""
 
