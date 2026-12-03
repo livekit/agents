@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 
 from livekit import api, rtc
-from livekit.agents import AgentServer, JobContext, JobExecutorType, utils
+from livekit.agents import AgentServer, JobContext, JobExecutorType, WorkerPermissions, utils
 from livekit.agents.cli import proto
 from livekit.agents.cli.cli import _run_worker
 from livekit.agents.inference_runner import _InferenceRunner
@@ -825,6 +825,43 @@ async def test_registration_bearer(token_mode: bool) -> None:
     else:
         claims = api.TokenVerifier("devkey", "secret" * 6).verify(bearer)
         assert claims.video is not None and claims.video.agent
+
+
+async def test_register_sends_sensitive_data_permission() -> None:
+    registered: asyncio.Future[agent.WorkerMessage] = asyncio.get_running_loop().create_future()
+
+    async def agent_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for packet in ws:
+            if not registered.done():
+                registered.set_result(agent.WorkerMessage.FromString(packet.data))
+            reply = agent.ServerMessage(register=_register_response("AW_t", agent_protocol=2))
+            await ws.send_bytes(reply.SerializeToString())
+        return ws
+
+    async with _fake_livekit(agent_ws) as port:
+        server = AgentServer(
+            ws_url=f"ws://127.0.0.1:{port}",
+            api_key="devkey",
+            api_secret="secret" * 6,
+            num_idle_processes=0,
+            permissions=WorkerPermissions(
+                can_receive_sensitive_data=[models.SensitivityClass.SC_CALL_INPUT]
+            ),
+        )
+        server.rtc_session()(_noop_entrypoint)
+        server._simulation = True  # skip the health HTTP server
+        task = asyncio.create_task(server.run(devmode=True))
+        try:
+            message = await asyncio.wait_for(registered, timeout=10)
+        finally:
+            await server.aclose()
+            await task
+
+    assert list(message.register.allowed_permissions.can_receive_sensitive_data) == [
+        models.SensitivityClass.SC_CALL_INPUT
+    ]
 
 
 def test_token_mode_needs_no_key_or_secret() -> None:

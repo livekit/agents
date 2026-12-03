@@ -132,6 +132,7 @@ class WorkerPermissions:
     can_publish_data: bool = True
     can_update_metadata: bool = True
     can_publish_sources: list[models.TrackSource] = field(default_factory=list)
+    can_receive_sensitive_data: list[models.SensitivityClass] = field(default_factory=list)
     hidden: bool = False
 
 
@@ -1221,6 +1222,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         can_publish_data=self._permissions.can_publish_data,
                         can_update_metadata=self._permissions.can_update_metadata,
                         can_publish_sources=self._permissions.can_publish_sources,
+                        can_receive_sensitive_data=self._permissions.can_receive_sensitive_data,
                         hidden=self._permissions.hidden,
                         agent=True,
                     )
