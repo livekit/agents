@@ -1206,7 +1206,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await self._session_host.start()
             except Exception as e:
                 trace_utils.record_exception(session_start_span, e)
-                # aclose skips a session that never started, so a failed start closes what it opened
+                # aclose skips a session that never started, so a failed start closes what it opened;
+                # the I/O is detached first, as aclose does, so a retry attaches fresh endpoints
+                self.input.audio = None
+                self.input.video = None
+                self.output.audio = None
+                self.output.transcription = None
                 if self._activity is not None:
                     await self._activity.aclose()
                     self._activity = None
