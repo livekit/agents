@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/stt.py
+  s_65faefd826dbff::t_66c90bb87f138c 696-700,912-913,925-927,965-969,973-987,1022-1023,1124,1126-1136,1153,1181,1184-1186,1192-1193,1213,1225
+tests/test_plugin_zoom_ai_stt.py
+  s_65faefd826dbff::t_e008a5ebdb464e 1018-1020,1022-1030,1063,1068,1070,1076-1078,1545-1547,1550-1553,1824-1894,2041-2046
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "75875093fc6530795ee2b01af2eb09ec908985db",
+  "prompts": {},
+  "sessions": {
+    "s_65faefd826dbff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8fafccb7-fa66-462f-9973-336ef79064c1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
