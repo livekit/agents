@@ -1,0 +1,57 @@
+livekit-agents/livekit/agents/voice/generation.py
+  s_64f4ed07eec395::t_df2ccb67c02d05 26,959
+livekit-agents/livekit/agents/beta/translation/translation_session.py
+  s_64f4ed07eec395::t_ed70a3c4e05efb 14
+  s_64f4ed07eec395::t_6b9032c3483d6d 540
+livekit-agents/livekit/agents/log.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 31,33
+  s_64f4ed07eec395::t_df2ccb67c02d05 29-30,34-35
+  s_64f4ed07eec395::t_ed70a3c4e05efb 32
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 5804
+  s_64f4ed07eec395::t_df2ccb67c02d05 30,3912,5183,5321
+livekit-agents/livekit/agents/inference/avatar.py
+  s_64f4ed07eec395::t_df2ccb67c02d05 20,463,471
+tests/test_telemetry_redaction.py
+  s_64f4ed07eec395::t_c83f44ccae0652 38,953,958-963
+scripts/check_exception_logging.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 10
+  s_64f4ed07eec395::t_ed70a3c4e05efb 130
+  s_64f4ed07eec395::t_9e7eaf6c1c91d9 131
+livekit-agents/livekit/agents/voice/agent_session.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 1442
+  s_64f4ed07eec395::t_ed70a3c4e05efb 1440-1441,1443
+tests/test_check_exception_logging.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 43-44
+livekit-agents/livekit/agents/worker.py
+  s_64f4ed07eec395::t_f86ceb4c63b56d 56
+  s_64f4ed07eec395::t_6b9032c3483d6d 1310
+livekit-agents/livekit/agents/telemetry/trace_types.py
+  s_64f4ed07eec395::t_6b9032c3483d6d 255-256
+livekit-agents/livekit/agents/llm/delegation.py
+  s_64f4ed07eec395::t_ed70a3c4e05efb 10,204
+  s_64f4ed07eec395::t_6b9032c3483d6d 205
+tests/test_plugin_rime.py
+  s_64f4ed07eec395::t_77a4768821a6c9 2151-2155,2157
+  s_64f4ed07eec395::t_b14ccb348ac0db 2158
+livekit-agents/livekit/agents/llm/_realtime/openai.py
+  s_64f4ed07eec395::t_f86ceb4c63b56d 87
+  s_64f4ed07eec395::t_ed70a3c4e05efb 2176,2178-2179
+  s_64f4ed07eec395::t_6b9032c3483d6d 1598,2177,2522
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "972a2316f39459f198b5d6b1a9890ed64ade630c",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
