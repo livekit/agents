@@ -1,0 +1,31 @@
+livekit-agents/livekit/agents/_exceptions.py
+  s_e42b84c157fa69::t_7a0ad3a3c89714 136-141
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/stt.py
+  s_e42b84c157fa69::t_ddcd1506c7a286 429
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_e42b84c157fa69::t_8446a31741b981 765
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/stt.py
+  s_e42b84c157fa69::t_a7d65f8d508137 896
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  s_e42b84c157fa69::t_25acc7df94449f 1502-1504
+tests/test_exceptions.py
+  s_e42b84c157fa69::t_381384406c23c8 79-88
+tests/test_plugin_sarvam_stt.py
+  s_e42b84c157fa69::t_0649de5a9801d1 552,555,558-560
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1a854a5fa0624be1e21a2421c8941e46515af6f8",
+  "prompts": {},
+  "sessions": {
+    "s_e42b84c157fa69": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_e42b84c157fa69",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
