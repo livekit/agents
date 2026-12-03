@@ -1,0 +1,33 @@
+livekit-agents/livekit/agents/stt/clock.py
+  s_b59058568daad6::t_f3657d154bb2f2 113,118
+livekit-agents/livekit/agents/stt/stt.py
+  s_b59058568daad6::t_de9e421ba79da8 523,526-527
+livekit-plugins/livekit-plugins-nvidia/livekit/plugins/nvidia/stt.py
+  s_b59058568daad6::t_1989e64fce4d9e 23-24,26,384,386,393,403-410,438,445,454-456,458,463,471,486-487,508-523,583,587-591,647
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  s_b59058568daad6::t_339e753b6ae696 1006,1307-1308,1313-1314,1446,1494-1496,1501-1514,1558
+livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/stt.py
+  s_b59058568daad6::t_dc0c4c2012e48e 849-851,857,865,870-871,874,880,910-911
+tests/test_plugin_nvidia.py
+  s_b59058568daad6::t_79a6e071d90de8 215-216,243,246,248-250,252-254,257,259,261-263,266,268,271-275,279-287,289-300,302-306,309-314,316-321,323-324,329-330,332,335-338,340-349,351-355,360-361,366,368-371,375-378,383-384,387-389,391,393-403,409-410,415-418,420,423-432,434-437,533
+tests/test_plugin_sarvam_stt.py
+  s_b59058568daad6::t_1d417830930391 1004,1016,1018,1022,1024,1026,1029,1036,1039,1051-1052,1055-1056
+tests/test_plugin_zoom_ai_stt.py
+  s_b59058568daad6::t_34467f695780a7 1852,1855,1882,1886-1887
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3dbfcd21bf601e7188887f1687ee80d9eb09648e",
+  "prompts": {},
+  "sessions": {
+    "s_b59058568daad6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_b59058568daad6",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
