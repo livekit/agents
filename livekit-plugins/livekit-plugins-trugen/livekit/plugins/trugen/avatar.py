@@ -156,7 +156,7 @@ class AvatarSession(BaseAvatarSession):
             except Exception as e:
                 if isinstance(e, APIStatusError):
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
+                        "failed to call TruGen API",
                         extra={
                             "error_message": e.message,
                             "retryable": e.retryable,
@@ -168,7 +168,7 @@ class AvatarSession(BaseAvatarSession):
                         raise
                 else:
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
+                        "failed to call TruGen API",
                         extra={"lk.pii.error": str(e), "error_type": type(e).__name__},
                     )
 

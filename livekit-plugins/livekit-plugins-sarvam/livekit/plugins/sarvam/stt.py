@@ -383,7 +383,7 @@ def _calculate_audio_duration(
             # Single AudioFrame
             return buffer.samples_per_channel / buffer.sample_rate
     except Exception as e:
-        logger.warning("Could not calculate audio duration", exc_info=e)
+        logger.warning("failed to calculate audio duration", exc_info=e)
     return 0.0
 
 
@@ -734,7 +734,6 @@ class STT(stt.STT):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    self._logger.error(f"Sarvam API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Sarvam API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -797,7 +796,7 @@ class STT(stt.STT):
             # Preserve provider-originated status/body/retry metadata.
             raise
         except Exception as e:
-            self._logger.error("Error during Sarvam STT processing", exc_info=e)
+            self._logger.error("failed to process Sarvam STT response", exc_info=e)
             raise APIConnectionError(f"Unexpected error in Sarvam STT: {e}") from e
 
     def stream(
@@ -1193,7 +1192,7 @@ class SpeechStream(stt.SpeechStream):
                 await utils.aio.cancel_and_wait(*tasks_to_cancel)
             except Exception as e:
                 self._logger.warning(
-                    "Error cancelling tasks", extra=self._build_log_context(), exc_info=e
+                    "failed to cancel tasks", extra=self._build_log_context(), exc_info=e
                 )
 
         # Close WebSocket
@@ -1203,7 +1202,7 @@ class SpeechStream(stt.SpeechStream):
                 self._logger.debug("WebSocket closed", extra=self._build_log_context())
         except Exception as e:
             self._logger.warning(
-                "Error closing WebSocket", extra=self._build_log_context(), exc_info=e
+                "failed to close WebSocket", extra=self._build_log_context(), exc_info=e
             )
         finally:
             self._ws = None
@@ -1215,7 +1214,7 @@ class SpeechStream(stt.SpeechStream):
                 self._logger.debug("HTTP session closed", extra=self._build_log_context())
         except Exception as e:
             self._logger.warning(
-                "Error closing session", extra=self._build_log_context(), exc_info=e
+                "failed to close session", extra=self._build_log_context(), exc_info=e
             )
         finally:
             self._client_request_id = None
@@ -1318,7 +1317,7 @@ class SpeechStream(stt.SpeechStream):
             )
         except Exception as e:
             self._logger.error(
-                "Failed to send initial configuration",
+                "failed to send initial configuration",
                 extra=self._build_log_context(),
                 exc_info=True,
             )
@@ -1340,7 +1339,7 @@ class SpeechStream(stt.SpeechStream):
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             async with self._connection_lock:
                 self._connection_state = ConnectionState.FAILED
-            self._logger.error("Connection failed", extra=self._build_log_context(), exc_info=e)
+            self._logger.error("connection failed", extra=self._build_log_context(), exc_info=e)
             raise APIConnectionError(f"Failed to connect to STT WebSocket: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             async with self._connection_lock:
@@ -1351,7 +1350,7 @@ class SpeechStream(stt.SpeechStream):
             async with self._connection_lock:
                 self._connection_state = ConnectionState.FAILED
             self._logger.error(
-                "Unexpected error in STT WebSocket session",
+                "Sarvam STT WebSocket session failed",
                 extra=self._build_log_context(),
                 exc_info=True,
             )
@@ -1454,7 +1453,7 @@ class SpeechStream(stt.SpeechStream):
                     await ws.close()
             except Exception as e:
                 self._logger.warning(
-                    "Error closing WebSocket", extra=self._build_log_context(), exc_info=e
+                    "failed to close WebSocket", extra=self._build_log_context(), exc_info=e
                 )
         return False
 
@@ -1560,7 +1559,7 @@ class SpeechStream(stt.SpeechStream):
             await asyncio.wait_for(self._utterance_resolved.wait(), RECONNECT_SETTLE_TIMEOUT)
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             self._logger.warning(
-                "Open utterance not transcribed before reconnect",
+                "open utterance was not transcribed before reconnect",
                 extra=self._build_log_context(),
                 exc_info=e,
             )
@@ -1669,7 +1668,7 @@ class SpeechStream(stt.SpeechStream):
 
                     except Exception:
                         self._logger.error(
-                            "Error processing audio frame",
+                            "failed to process audio frame",
                             extra=self._build_log_context(),
                             exc_info=True,
                         )
@@ -1698,7 +1697,7 @@ class SpeechStream(stt.SpeechStream):
 
         except Exception:
             self._logger.error(
-                "Error in audio processing",
+                "failed to process audio",
                 extra={**self._build_log_context(), "chunks_sent": chunks_sent},
                 exc_info=True,
             )
@@ -1734,7 +1733,7 @@ class SpeechStream(stt.SpeechStream):
                                 body={"raw_message": msg.data},
                             ) from e
                         self._logger.warning(
-                            "Invalid JSON received from WebSocket",
+                            "invalid JSON received from WebSocket",
                             extra={
                                 **self._build_log_context(),
                                 "lk.pii.raw_data": msg.data,
@@ -1748,7 +1747,7 @@ class SpeechStream(stt.SpeechStream):
                         raise
                     except Exception as e:
                         self._logger.error(
-                            "Error processing WebSocket message",
+                            "failed to process WebSocket message",
                             extra={
                                 **self._build_log_context(),
                                 "lk.pii.error": str(e),
@@ -1803,7 +1802,9 @@ class SpeechStream(stt.SpeechStream):
             raise
         except Exception:
             self._logger.error(
-                "Error in message processing loop", extra=self._build_log_context(), exc_info=True
+                "failed to process Sarvam STT messages",
+                extra=self._build_log_context(),
+                exc_info=True,
             )
             raise
 
@@ -1842,7 +1843,7 @@ class SpeechStream(stt.SpeechStream):
 
         except KeyError as e:
             self._logger.warning(
-                "Missing required field in message",
+                "missing required field in message",
                 extra={**self._build_log_context(), "lk.pii.data": data},
                 exc_info=e,
             )
@@ -1851,7 +1852,7 @@ class SpeechStream(stt.SpeechStream):
             raise
         except Exception as e:
             self._logger.error(
-                "Unexpected error handling message",
+                "failed to handle Sarvam STT message",
                 extra={**self._build_log_context(), "lk.pii.data": data},
                 exc_info=True,
             )
@@ -1945,7 +1946,7 @@ class SpeechStream(stt.SpeechStream):
 
         except Exception:
             self._logger.error(
-                "Error processing transcript data",
+                "failed to process transcript data",
                 extra={**self._build_log_context(), "lk.pii.transcript_data": transcript_data},
                 exc_info=True,
             )
@@ -2014,7 +2015,7 @@ class SpeechStream(stt.SpeechStream):
 
         except Exception:
             self._logger.error(
-                "Error processing VAD event",
+                "failed to process VAD event",
                 extra={**self._build_log_context(), "lk.pii.event_data": event_data},
                 exc_info=True,
             )
@@ -2023,25 +2024,9 @@ class SpeechStream(stt.SpeechStream):
     async def _handle_error_message(self, data: dict) -> None:
         """Handle error messages from the API."""
         error_data = data.get("data", {}) if isinstance(data.get("data"), dict) else {}
-        error_info = (
-            data.get("error")
-            or error_data.get("error")
-            or error_data.get("message")
-            or "Unknown error"
-        )
         error_code = data.get("code", error_data.get("code", "unknown"))
         raw_error_message = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         self._maybe_set_server_request_id(data)
-
-        self._logger.error(
-            f"API error received: {error_info}",
-            extra={
-                **self._build_log_context(),
-                "error_code": error_code,
-                "error_info": error_info,
-                "lk.pii.raw_message": data,
-            },
-        )
 
         status_code = int(error_code) if isinstance(error_code, int) else -1
         if isinstance(error_code, str) and error_code.isdigit():

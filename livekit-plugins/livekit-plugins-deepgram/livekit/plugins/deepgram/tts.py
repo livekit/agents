@@ -173,7 +173,7 @@ class TTS(tts.TTS):
             except asyncio.TimeoutError:
                 pass
         except Exception as e:
-            logger.warning("Error during WebSocket close sequence", exc_info=e)
+            logger.warning("failed to complete WebSocket close handshake", exc_info=e)
         finally:
             await ws.close()
 

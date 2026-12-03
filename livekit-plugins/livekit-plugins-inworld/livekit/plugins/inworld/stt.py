@@ -307,18 +307,14 @@ class SpeechStream(stt.SpeechStream):
             except APIConnectionError:
                 raise
             except asyncio.TimeoutError as e:
-                logger.error("Timeout during Inworld STT connection", exc_info=e)
                 raise APITimeoutError("Timeout connecting to Inworld STT API") from e
             except aiohttp.ClientResponseError as e:
-                logger.error("Inworld STT status error", exc_info=e)
                 raise APIStatusError(
                     message=e.message, status_code=e.status, request_id=None, body=None
                 ) from e
             except aiohttp.ClientError as e:
-                logger.error("Inworld STT connection error", exc_info=e)
                 raise APIConnectionError(f"Inworld STT connection error: {e}") from e
             except Exception as e:
-                logger.exception("Unexpected error in Inworld STT")
                 raise APIConnectionError(f"Unexpected error: {e}") from e
             finally:
                 if self._ws is not None:
@@ -338,7 +334,6 @@ class SpeechStream(stt.SpeechStream):
                 try:
                     await self._ws.send_str(json.dumps({"endTurn": {}}))
                 except Exception as e:
-                    logger.error("Error sending endTurn", exc_info=e)
                     raise APIConnectionError("Inworld STT connection closed unexpectedly") from e
             elif isinstance(data, rtc.AudioFrame):
                 self._audio_duration_collector.push(data.duration)
@@ -347,7 +342,6 @@ class SpeechStream(stt.SpeechStream):
                 try:
                     await self._ws.send_str(json.dumps({"audioChunk": {"content": audio_b64}}))
                 except Exception as e:
-                    logger.error("Error sending audio chunk", exc_info=e)
                     raise APIConnectionError("Inworld STT connection closed unexpectedly") from e
 
         self._audio_duration_collector.flush()
@@ -373,31 +367,23 @@ class SpeechStream(stt.SpeechStream):
         if not self._ws:
             return
 
-        try:
-            async for msg in utils.aio.WebSocketMonitor(
-                self._ws, liveness_timeout=self._conn_options.liveness_timeout
-            ):
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    try:
-                        data = json.loads(msg.data)
-                    except json.JSONDecodeError:
-                        continue
-                    self._process_stream_event(data)
-                    result = data.get("result", {})
-                    # After closeStream the live service sends the last finals, then usage,
-                    # and keeps the socket open, so usage ends the stream.
-                    if self._drain_started.is_set() and "usage" in result:
-                        return
-                    if "speechStarted" in result or "transcription" in result:
-                        self._mark_provider_progress()
-        except APIConnectionError:
-            raise
-        except aiohttp.ClientError as e:
-            logger.error("WebSocket error while receiving", exc_info=e)
-            raise
-        except Exception as e:
-            logger.error("Unexpected error receiving messages", exc_info=e)
-            raise
+        async for msg in utils.aio.WebSocketMonitor(
+            self._ws, liveness_timeout=self._conn_options.liveness_timeout
+        ):
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except json.JSONDecodeError as e:
+                    logger.debug("failed to parse Inworld STT message; skipping it", exc_info=e)
+                    continue
+                self._process_stream_event(data)
+                result = data.get("result", {})
+                # After closeStream the live service sends the last finals, then usage,
+                # and keeps the socket open, so usage ends the stream.
+                if self._drain_started.is_set() and "usage" in result:
+                    return
+                if "speechStarted" in result or "transcription" in result:
+                    self._mark_provider_progress()
 
     def _process_stream_event(self, data: dict) -> None:
         result = data.get("result", {})

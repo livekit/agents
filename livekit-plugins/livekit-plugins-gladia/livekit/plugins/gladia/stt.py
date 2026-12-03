@@ -400,7 +400,7 @@ class STT(stt.STT):
 
         except asyncio.TimeoutError as e:
             # Catch timeout during connection or initial phase
-            logger.error("Timeout during Gladia connection/initialization", exc_info=e)
+            logger.error("timed out connecting to or initializing Gladia", exc_info=e)
             raise APITimeoutError("Timeout connecting to or initializing Gladia session") from e
         except aiohttp.ClientResponseError as e:
             # Error during session initialization POST request
@@ -418,7 +418,7 @@ class STT(stt.STT):
         except Exception as e:
             # Catch-all for other unexpected errors
             logger.exception(
-                "Unexpected error during Gladia synchronous recognition"
+                "Gladia batch recognition failed"
             )  # Use logger.exception to include stack trace
             raise APIConnectionError(f"An unexpected error occurred: {e}") from e
 
@@ -446,7 +446,7 @@ class STT(stt.STT):
                     )
                 return await res.json()  # type: ignore
         except Exception as e:
-            logger.exception("Failed to initialize Gladia session")
+            logger.exception("failed to initialize Gladia session")
             raise APIConnectionError(f"Failed to initialize Gladia session: {str(e)}") from e
 
     def _create_speech_event(

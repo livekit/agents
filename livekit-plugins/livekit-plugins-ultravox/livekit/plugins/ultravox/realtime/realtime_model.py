@@ -854,7 +854,7 @@ class RealtimeSession(
                     if lk_ultravox_debug:
                         logger.debug(">>>", extra={"lk.pii.event": msg_dict})
             except Exception:
-                logger.error("Error sending message", exc_info=True)
+                logger.error("failed to send Ultravox message", exc_info=True)
                 break
 
         self._closing = True
@@ -880,7 +880,7 @@ class RealtimeSession(
                     self._handle_ultravox_event(event)
 
                 except Exception:
-                    logger.error("Error handling message", exc_info=True)
+                    logger.error("failed to handle Ultravox message", exc_info=True)
 
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 self._handle_audio_data(msg.data)
@@ -1249,7 +1249,7 @@ class RealtimeSession(
             )
             current_gen.audio_ch.send_nowait(frame)
         except Exception as e:
-            logger.error("Error processing audio data", exc_info=e)
+            logger.error("failed to process audio data", exc_info=e)
 
     def commit_audio(self) -> None:
         logger.warning("commit audio is not supported by Ultravox.")

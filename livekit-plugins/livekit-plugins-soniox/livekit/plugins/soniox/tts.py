@@ -822,10 +822,6 @@ class _Connection:
                 if not stream_id:
                     # Connection-level message (only errors are expected here).
                     if resp.get("error_code"):
-                        logger.error(
-                            f"Soniox TTS connection-level error: "
-                            f"{resp.get('error_code')} - {resp.get('error_message')}"
-                        )
                         self._fail_all(
                             APIStatusError(
                                 message=resp.get("error_message", "Unknown error"),
@@ -844,10 +840,6 @@ class _Connection:
 
                 # Per-stream error.
                 if resp.get("error_code"):
-                    logger.error(
-                        f"Soniox TTS error: {resp.get('error_code')} - {resp.get('error_message')}",
-                        extra={"stream_id": stream_id},
-                    )
                     if not stream.waiter.done():
                         code: int = resp.get("error_code", 500)
                         # 408/429 are transient (timeout, rate limit); 5xx is
@@ -941,7 +933,7 @@ class _Connection:
             try:
                 await self._ws.close()
             except Exception as e:
-                logger.debug("Error closing Soniox TTS WebSocket", exc_info=e)
+                logger.debug("failed to close Soniox TTS WebSocket", exc_info=e)
 
         # Cancel all loops except the current task (avoid self-deadlock).
         current = asyncio.current_task()

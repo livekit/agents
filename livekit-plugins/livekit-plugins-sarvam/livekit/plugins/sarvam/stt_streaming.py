@@ -980,7 +980,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             )
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             self._logger.error(
-                "Failed to connect to Sarvam realtime STT WebSocket",
+                "failed to connect to Sarvam realtime STT WebSocket",
                 extra={
                     **self._build_log_context(),
                     "lk.pii.url": ws_url,
@@ -1004,7 +1004,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             raise
         except Exception as e:
             self._logger.error(
-                "Unexpected Sarvam realtime STT WebSocket connection error",
+                "Sarvam realtime STT WebSocket connection failed",
                 extra={
                     **self._build_log_context(),
                     "lk.pii.url": ws_url,

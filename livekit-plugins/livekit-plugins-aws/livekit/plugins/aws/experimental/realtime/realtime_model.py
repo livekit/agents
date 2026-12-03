@@ -248,22 +248,16 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
         self._cached_expiry = None
 
         try:
-            logger.debug("[CREDS] Attempting to load AWS credentials")
+            logger.debug("loading AWS credentials")
             credentials = self.session.get_credentials()
             if not credentials:
-                logger.error("[CREDS] Unable to load AWS credentials")
                 raise ValueError("Unable to load AWS credentials")
 
             creds = credentials.get_frozen_credentials()
 
             # Ensure credentials are valid
             if not creds.access_key or not creds.secret_key:
-                logger.error("AWS credentials are incomplete")
                 raise ValueError("AWS credentials are incomplete")
-
-            logger.debug(
-                f"[CREDS] AWS credentials loaded successfully. AWS_ACCESS_KEY_ID: {creds.access_key[:4]}***"
-            )
 
             # Get expiration time if available (for temporary credentials)
             expiry_time = getattr(credentials, "_expiry_time", None)
@@ -281,17 +275,19 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
                 # Session will restart 3 minutes before expiration
                 self._cached_expiry = expiry_time.timestamp() - 180
                 logger.debug(
-                    f"[CREDS] Cached credentials with expiry. "
-                    f"expiry_time={expiry_time}, restart_before={self._cached_expiry}"
+                    "cached temporary AWS credentials",
+                    extra={
+                        "expires_at": expiry_time.isoformat(),
+                        "refresh_at_s": self._cached_expiry,
+                    },
                 )
             else:
                 # Static credentials don't have an inherent expiration attribute, cache indefinitely
                 self._cached_expiry = None
-                logger.debug("[CREDS] Cached static credentials (no expiry)")
+                logger.debug("cached static AWS credentials")
 
             return identity
         except Exception as e:
-            logger.error("[CREDS] Failed to load AWS credentials", exc_info=e)
             raise ValueError(f"Failed to load AWS credentials: {str(e)}")  # noqa: B904
 
     def get_credential_expiry_time(self) -> float | None:
@@ -314,7 +310,7 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
                 return float(expiry_time.timestamp())
             return None
         except Exception as e:
-            logger.warning("[CREDS] Failed to get credential expiry", exc_info=e)
+            logger.warning("failed to read AWS credential expiration", exc_info=e)
             return None
 
 
@@ -791,7 +787,7 @@ class RealtimeSession(  # noqa: F811
             logger.debug("[SESSION] Recycle timer cancelled")
             raise
         except Exception as e:
-            logger.error("[SESSION] Error in recycle timer", exc_info=e)
+            logger.error("failed to recycle Nova Sonic session", exc_info=e)
 
     async def _graceful_session_recycle(self) -> None:
         """Gracefully recycle the session, preserving conversation state."""
@@ -816,7 +812,7 @@ class RealtimeSession(  # noqa: F811
                 logger.debug("[SESSION] No more pending tool results")
                 break
             except Exception as e:
-                logger.warning("[SESSION] Error draining tool result", exc_info=e)
+                logger.warning("failed to drain pending Nova Sonic tool results", exc_info=e)
                 break
 
         # Step 2: Signal tasks to stop
@@ -850,7 +846,7 @@ class RealtimeSession(  # noqa: F811
                 if not self._stream_response.input_stream.closed:
                     await self._stream_response.input_stream.close()
             except Exception as e:
-                logger.debug("[SESSION] Error closing stream (expected)", exc_info=e)
+                logger.debug("failed to close Nova Sonic input stream", exc_info=e)
 
         # Step 6: Reset state for new session
         self._stream_response = None
@@ -1128,7 +1124,7 @@ class RealtimeSession(  # noqa: F811
 
             logger.debug("Stream initialized successfully")
         except Exception as e:
-            logger.debug("Failed to initialize stream", exc_info=e)
+            logger.debug("failed to initialize Nova Sonic stream", exc_info=e)
             raise
         return self
 
@@ -1663,7 +1659,7 @@ class RealtimeSession(  # noqa: F811
                         await self._restart_session(ve)
                     elif "Tool Response parsing error" in ve.message:
                         # Tool parsing errors are recoverable - log and continue
-                        logger.warning("Tool response parsing error (recoverable)", exc_info=ve)
+                        logger.warning("failed to parse Nova Sonic tool response", exc_info=ve)
 
                         # Close current generation to unblock the model
                         if self._current_generation:
@@ -1692,7 +1688,7 @@ class RealtimeSession(  # noqa: F811
                         )
                         # Don't raise - continue processing
                     else:
-                        logger.error("Validation error", exc_info=ve)
+                        logger.error("Nova Sonic validation failed", exc_info=ve)
                         self.emit(
                             "error",
                             llm.RealtimeModelError(
@@ -1739,7 +1735,7 @@ class RealtimeSession(  # noqa: F811
                     break
                 except Exception as e:
                     err_msg = getattr(e, "message", str(e))
-                    logger.error("Response processing error", exc_info=e)
+                    logger.error("failed to process Nova Sonic response", exc_info=e)
                     request_id = None
                     try:
                         request_id = err_msg.split(" ")[0].split("=")[1]

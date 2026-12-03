@@ -1674,7 +1674,9 @@ class RealtimeSession(llm.RealtimeSession):
                         )
                         current_gen.audio_ch.send_nowait(frame)
                     except ValueError as e:
-                        logger.error("Error creating audio frame from Gemini data", exc_info=e)
+                        logger.error(
+                            "failed to create audio frame from Gemini response", exc_info=e
+                        )
 
         if input_transcription := server_content.input_transcription:
             text = input_transcription.text

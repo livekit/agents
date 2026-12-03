@@ -241,7 +241,7 @@ class _InworldConnection:
             )
         except Exception as e:
             logger.warning(
-                "Failed to connect to Inworld TTS WebSocket",
+                "failed to connect to Inworld TTS WebSocket",
                 extra={"request_id": request_id, "lk.pii.error": str(e) or type(e).__name__},
             )
             await self._handle_connection_error(APIConnectionError())
@@ -556,7 +556,7 @@ class _InworldConnection:
                 await self._ws.close()
             except Exception as e:
                 logger.debug(
-                    "Error closing Inworld TTS WebSocket",
+                    "failed to close Inworld TTS WebSocket",
                     extra={"lk.pii.error": str(e), "error_type": type(e).__name__},
                 )
 
@@ -1098,7 +1098,11 @@ class SynthesizeStream(tts.SynthesizeStream):
         except Exception as e:
             logger.error(
                 "Inworld stream error",
-                extra={"context_id": context_id, "lk.pii.error": e, "error_type": type(e).__name__},
+                extra={
+                    "context_id": context_id,
+                    "lk.pii.error": str(e),
+                    "error_type": type(e).__name__,
+                },
             )
             connection.close_context(context_id, cancel=True)
             raise APIConnectionError() from e

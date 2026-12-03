@@ -369,9 +369,7 @@ class SpeechStream(stt.SpeechStream):
             except APIError:
                 raise
             except asyncio.TimeoutError as e:
-                logger.error(
-                    "Timeout during Soniox Speech-to-Text API connection/initialization", exc_info=e
-                )
+                logger.error("timed out connecting to or initializing Soniox STT", exc_info=e)
                 raise APITimeoutError(
                     "Timeout connecting to or initializing Soniox Speech-to-Text API session"
                 ) from e
@@ -389,7 +387,7 @@ class SpeechStream(stt.SpeechStream):
                 raise APIConnectionError(f"Soniox Speech-to-Text API connection error: {e}") from e
 
             except Exception as e:
-                logger.exception("Unexpected error occurred")
+                logger.exception("Soniox STT failed")
                 raise APIConnectionError(f"An unexpected error occurred: {e}") from e
             # Close the WebSocket connection on finish.
             finally:
@@ -407,7 +405,7 @@ class SpeechStream(stt.SpeechStream):
         except (aiohttp.ClientError, ConnectionError) as e:
             raise APIConnectionError("Soniox STT keepalive write failed") from e
         except Exception as e:
-            logger.error("Error while sending keep alive message", exc_info=e)
+            logger.error("failed to send Soniox STT keepalive", exc_info=e)
 
     async def _prepare_audio_task(self) -> None:
         """Read audio frames and enqueue PCM data for sending."""
@@ -648,7 +646,6 @@ class SpeechStream(stt.SpeechStream):
                     if has_error:
                         err_code = content.get("error_code")
                         err_msg = content.get("error_message", "Unknown Soniox STT error")
-                        logger.error(f"WebSocket error: {err_code} - {err_msg}")
                         status_code = int(err_code) if isinstance(err_code, int) else -1
                         if isinstance(err_code, str) and err_code.isdigit():
                             status_code = int(err_code)
@@ -664,8 +661,8 @@ class SpeechStream(stt.SpeechStream):
 
                 except APIError:
                     raise
-                except Exception:
-                    logger.exception("Error processing message")
+                except Exception as e:
+                    logger.debug("failed to process Soniox STT message; skipping it", exc_info=e)
 
         except asyncio.CancelledError:
             # Normal shutdown — don't trigger reconnect.

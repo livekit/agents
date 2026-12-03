@@ -583,11 +583,6 @@ class TTS(tts.TTS):
                 timeout,
             )
         except Exception as e:
-            logger.error(
-                "Failed to connect to Sarvam TTS WebSocket",
-                extra={"url": ws_url, "lk.pii.error": str(e), "error_type": type(e).__name__},
-                exc_info=True,
-            )
             raise APIConnectionError(f"WebSocket connection failed: {e}") from e
 
         self._start_keepalive(ws)
@@ -900,7 +895,6 @@ class ChunkedStream(tts.ChunkedStream):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error(f"Sarvam TTS API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Sarvam TTS API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -1081,10 +1075,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                     raise APIConnectionError(
                         "Sarvam TTS WebSocket transport closed before send completed"
                     ) from e
-                logger.error("Error in send task", extra=self._build_log_context(), exc_info=True)
+                logger.error(
+                    "failed to send Sarvam TTS data", extra=self._build_log_context(), exc_info=True
+                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             except Exception as e:
-                logger.error("Error in send task", extra=self._build_log_context(), exc_info=True)
+                logger.error(
+                    "failed to send Sarvam TTS data", extra=self._build_log_context(), exc_info=True
+                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             finally:
                 input_sent_event.set()
@@ -1141,9 +1139,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             break
 
                     elif msg.type == aiohttp.WSMsgType.ERROR:
-                        error_msg = f"WebSocket error: {msg.data}"
-                        logger.error(error_msg, extra=self._build_log_context())
-                        raise APIConnectionError(error_msg)
+                        raise APIConnectionError(f"WebSocket error: {msg.data}")
 
             except asyncio.TimeoutError as e:
                 logger.error("WebSocket received timeout", extra=self._build_log_context())
@@ -1167,12 +1163,16 @@ class SynthesizeStream(tts.SynthesizeStream):
                         "Sarvam TTS WebSocket transport closed during receive"
                     ) from e
                 logger.error(
-                    "Error in receive task", extra=self._build_log_context(), exc_info=True
+                    "failed to receive Sarvam TTS data",
+                    extra=self._build_log_context(),
+                    exc_info=True,
                 )
                 raise
             except Exception:
                 logger.error(
-                    "Error in receive task", extra=self._build_log_context(), exc_info=True
+                    "failed to receive Sarvam TTS data",
+                    extra=self._build_log_context(),
+                    exc_info=True,
                 )
                 raise
 
@@ -1230,7 +1230,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             self._connection_state = ConnectionState.FAILED
-            logger.error("Connection failed", extra=self._build_log_context(), exc_info=e)
+            logger.error("connection failed", extra=self._build_log_context(), exc_info=e)
             raise APIConnectionError(f"Failed to connect to TTS WebSocket: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             self._connection_state = ConnectionState.FAILED
@@ -1238,7 +1238,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         except Exception as e:
             self._connection_state = ConnectionState.FAILED
             logger.error(
-                "Unexpected error in WebSocket session",
+                "Sarvam TTS WebSocket session failed",
                 extra=self._build_log_context(),
                 exc_info=True,
             )
@@ -1287,7 +1287,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         except json.JSONDecodeError as e:
             logger.warning(
-                "Invalid JSON in WebSocket message",
+                "invalid JSON in WebSocket message",
                 extra={**self._build_log_context(), "lk.pii.raw_data": msg_data[:200]},
                 exc_info=e,
             )
@@ -1297,7 +1297,9 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise
         except Exception as e:
             logger.error(
-                "Error processing WebSocket message", extra=self._build_log_context(), exc_info=True
+                "failed to process WebSocket message",
+                extra=self._build_log_context(),
+                exc_info=True,
             )
             raise APIStatusError(
                 message=f"Message processing error: {e}. Raw server message: {msg_data}",

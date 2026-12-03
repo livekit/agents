@@ -108,7 +108,7 @@ class _KrispLicenseSDKManager:
                     cls._module.globalDestroy()
                     logger.debug("Krisp Audio SDK (license) destroyed")
                 except Exception as e:
-                    logger.error("Error during Krisp SDK cleanup", exc_info=e)
+                    logger.error("failed to clean up Krisp SDK", exc_info=e)
                 finally:
                     cls._module = None
                     cls._sample_rates = None
@@ -187,7 +187,7 @@ class _KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
             self._module = _KrispLicenseSDKManager.acquire(license_key)
             self._sdk_acquired = True
         except Exception as e:
-            logger.error("Failed to acquire Krisp SDK", exc_info=e)
+            logger.error("failed to acquire Krisp SDK", exc_info=e)
             raise
 
         try:
@@ -245,7 +245,7 @@ class _KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
             self._out_buf = np.empty(0, dtype=np.int16)
             logger.info("Krisp session created successfully")
         except Exception as e:
-            logger.error("Failed to create Krisp session", exc_info=e)
+            logger.error("failed to create Krisp session", exc_info=e)
             raise
 
     def _process(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:

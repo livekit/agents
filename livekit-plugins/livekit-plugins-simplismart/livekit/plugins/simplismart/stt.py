@@ -446,7 +446,7 @@ class SpeechStream(stt.SpeechStream):
             )
         except Exception as e:
             logger.error(
-                "Failed to send initial configuration",
+                "failed to send initial configuration",
                 extra={"request_id": self._request_id},
                 exc_info=True,
             )
@@ -499,7 +499,7 @@ class SpeechStream(stt.SpeechStream):
 
         except Exception:
             logger.error(
-                "Error processing transcript data",
+                "failed to process transcript data",
                 extra={"request_id": self._request_id, "lk.pii.transcript_text": transcript_text},
                 exc_info=True,
             )
