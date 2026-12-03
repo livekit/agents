@@ -1,0 +1,29 @@
+livekit-agents/livekit/agents/utils/aio/websocket.py
+  s_2f5b489ba4f7de::t_f12b251dafacfd 25-28
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_2f5b489ba4f7de::t_565a20356c3673 764-765
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/stt.py
+  s_2f5b489ba4f7de::t_c3f5a930bee999 895-896
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt_streaming.py
+  s_2f5b489ba4f7de::t_00eaa4b99bf59f 1165,1173
+tests/test_plugin_sarvam_stt_streaming.py
+  s_2f5b489ba4f7de::t_4fc734b2b9e7c2 1394
+tests/test_websocket_monitor.py
+  s_2f5b489ba4f7de::t_69e9ed6d9f339d 294
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c650df02617ec6d3cca900693ba3ca51fe27e310",
+  "prompts": {},
+  "sessions": {
+    "s_2f5b489ba4f7de": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7a079538-924c-485b-971f-916ce8270c42",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
