@@ -159,7 +159,7 @@ class TTS(tts.TTS):
                 model_name = "chirp_3"
                 logger.debug(
                     "selected a Google TTS voice model",
-                    extra={"model": model_name, "lk.pii.voice": voice_name or voice_cloning_key},
+                    extra={"model": model_name},
                 )
             else:
                 model_name = "gemini-2.5-flash-tts"
