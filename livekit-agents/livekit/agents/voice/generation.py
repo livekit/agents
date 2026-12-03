@@ -1385,9 +1385,9 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
 
 # follows a reply that left results unheard, so the next reply tells the user what they missed
 _UNHEARD_RESULTS_NOTE = (
-    "Your reply before this note was cut off, so the user may not have heard these results:\n"
-    "{results}\n{heard}\nUnless a reply after this note told them, tell them only what they did "
-    "not hear, in your own words. The calls behind these results are done, so don't make them again."
+    "Your last reply may not have told the user these results:\n{results}\n{heard}\n"
+    "If that already told them a result, don't repeat it. In your next reply, tell them the "
+    "rest in your own words. The calls behind these results are done, so don't make them again."
 )
 # the note quotes at most this tail of the heard reply
 _UNHEARD_RESULTS_HEARD_MAX_CHARS = 200

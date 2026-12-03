@@ -920,11 +920,11 @@ async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not(
     (request,) = requests
     note = request.items[-1].text_content or ""  # type: ignore[union-attr]
     assert (
-        note.startswith("Your reply before this note was cut off")
+        note.startswith("Your last reply may not have told")
         and 'They heard up to: "Unfortunately,"' in note
     )
     assert all(
-        "may not have heard" not in (i.text_content or "")
+        "may not have told" not in (i.text_content or "")
         for i in session.history.items
         if i.type == "message"
     )
