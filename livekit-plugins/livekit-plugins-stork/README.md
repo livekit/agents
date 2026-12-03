@@ -10,7 +10,7 @@ there from the agent's voice. So this plugin does very little on the server:
 - No avatar worker joins the room, and there is no video track. A standard LiveKit video
   renderer has nothing to show.
 - The agent keeps publishing its voice to the room as usual. Audio output is not redirected.
-- There is no API key. The library faces are free and carry a "Powered by stork.ai" mark.
+- The agent needs no API key. The page passes a free site key (not needed on localhost); sessions are free and unlimited. The library faces are free and carry a "Powered by stork.ai" mark.
 
 The plugin tells the frontend which avatar to draw, through the `stork.avatar` attribute on
 the agent participant. Your frontend draws it with the open source
@@ -46,7 +46,7 @@ In the frontend:
 ```js
 import { attachToRoom } from 'stork-live/livekit'
 
-const face = await attachToRoom(room, canvas, { audioContext })
+const face = await attachToRoom(room, canvas, { audioContext, siteKey: 'pk_stork_…' })   // free key from stork.ai/dashboard/live
 ```
 
 `attachToRoom` draws the face the agent named and moves its lips with the agent's voice.
