@@ -474,10 +474,10 @@ def _tool_output(
 
 @asynccontextmanager
 async def _make_connected_session(
-    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False
+    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False, **options: Any
 ) -> AsyncIterator[RealtimeSession]:
     """A session that believes it is connected; client events queue in `_msg_ch`."""
-    async with _make_session(monkeypatch) as session:
+    async with _make_session(monkeypatch, **options) as session:
         if non_blocking_tools:
             session._opts.tool_behavior = types.Behavior.NON_BLOCKING
         session._msg_ch = utils.aio.Chan[ClientEvents]()
@@ -555,6 +555,98 @@ async def test_blocking_tools_send_the_response_and_warn_it_cannot_be_silent(
         warnings = [r for r in caplog.records if "wants no reply" in r.message]
         assert len(warnings) == 2, "every update reports what it could not keep quiet"
         assert [r.functions for r in warnings] == [["lookup"], ["search"]]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "thinking_level, reply_required, scheduling",
+    [
+        (None, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, True, types.FunctionResponseScheduling.WHEN_IDLE),
+        (types.ThinkingLevel.LOW, False, None),
+        (types.ThinkingLevel.MEDIUM, False, None),
+        (types.ThinkingLevel.HIGH, False, None),
+        (types.ThinkingLevel.HIGH, True, None),
+    ],
+)
+async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+    thinking_level: types.ThinkingLevel | None,
+    reply_required: bool,
+    scheduling: types.FunctionResponseScheduling | None,
+) -> None:
+    """Above MINIMAL thinking, gemini-4-live closes with 1007 on any `scheduling` value."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._start_new_generation()
+        session._handle_tool_calls(_tool_call())
+        await _drain_sent(session)
+
+        chat_ctx = session.chat_ctx.copy()
+        chat_ctx.items.append(_tool_output(reply_required=reply_required))
+        await session.update_chat_ctx(chat_ctx)
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling == scheduling
+
+
+async def test_gemini_4_live_background_reasoning_rejects_tool_calls_without_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error sent back for a call made under tool_choice='none' carries no scheduling either."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._reject_tool_calls(_tool_call().function_calls or [])
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling is None
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "thinking_level", "warns"),
+    [
+        ("gemini-4-live", False, types.ThinkingLevel.LOW, True),
+        ("gemini-4-live", False, types.ThinkingLevel.MINIMAL, False),
+        ("gemini-4-live", True, types.ThinkingLevel.LOW, False),
+        ("gemini-3.8-live-extended-thinking", False, types.ThinkingLevel.LOW, False),
+    ],
+)
+def test_scheduling_warns_when_background_reasoning_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    vertexai: bool,
+    thinking_level: types.ThinkingLevel,
+    warns: bool,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "fake-project")
+    with caplog.at_level(logging.WARNING):
+        RealtimeModel(
+            model=model,
+            vertexai=vertexai,
+            credentials=AnonymousCredentials(),
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+        )
+
+    assert any("rejects scheduling" in r.message for r in caplog.records) == warns
 
 
 @pytest.mark.parametrize("vertexai", [False, True])
