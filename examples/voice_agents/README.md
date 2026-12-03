@@ -24,6 +24,10 @@ session = AgentSession(
 
 - [`basic_agent.py`](./basic_agent.py) - A fundamental voice agent with STT, turn detection, preemptive generation, and metrics collection; switch its LLM to `inference.responses.LLM` for OpenAI models over the Responses API
 
+### Tools and Business Rules
+
+- [`support_agent.py`](./support_agent.py) - A support agent whose tools carry the business rules: deciding facts in the tool result, policy checks that raise `ToolError` with what to say, and a tool that speaks while it works
+
 ### MCP & External Integrations
 
 - [`mcp/`](./mcp/) - Model Context Protocol (MCP) integration examples
