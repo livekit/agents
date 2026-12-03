@@ -1512,7 +1512,11 @@ class SpeechStream(stt.SpeechStream):
                         f"Buffered audio not sent before reconnect: {e!r}",
                         extra=self._build_log_context(),
                     )
-            return
+            # The receiver keeps running during the write: an utterance Sarvam opened
+            # meanwhile is closed here like any other.
+            final_due = self._eos_emitted_for_utterance and not self._utterance_resolved.is_set()
+            if not self._speaking and not self._pending_eos and not final_due:
+                return
 
         self._settling_for_reconnect = True
         try:

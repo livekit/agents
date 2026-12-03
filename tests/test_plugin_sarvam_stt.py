@@ -758,6 +758,44 @@ async def test_reconnect_closes_the_open_utterance_on_the_old_connection(
 
 
 @pytest.mark.virtual_time
+async def test_reconnect_closes_an_utterance_that_opens_during_the_buffered_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Speech Sarvam reports while the buffered audio goes out is closed on that connection."""
+    session, stt = _reconnect_stt(monkeypatch)
+    stream = stt.stream()
+    await _wait_until(lambda: len(session.sockets) == 1)
+    old = session.sockets[0]
+    send_str = old.send_str
+
+    async def speech_starts_during_the_write(data: str) -> None:
+        await send_str(data)
+        if "audio" in json.loads(data):
+            # the receiver handles START_SPEECH while the write waits to drain
+            await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+
+    old.send_str = speech_starts_during_the_write  # type: ignore[method-assign]
+    frame = _pcm_frame(30, 1)  # short of a 50 ms chunk, so it sits in the buffer
+    stream.push_frame(frame)
+    await _wait_until(lambda: len(stream._audio_buffer) > 0)
+    stream.update_options(language="hi-IN", model="saaras:v4")
+    await _wait_until(lambda: {"type": "flush"} in old.sent)
+    await stream._handle_transcript_data({"data": {"transcript": "नमस्ते", "language_code": "hi-IN"}})
+
+    await _wait_until(lambda: len(session.sockets) == 2)
+    events = [event.type for event in await _next_events(stream, 4)]
+    assert events == [
+        sarvam_stt.stt.SpeechEventType.START_OF_SPEECH,
+        sarvam_stt.stt.SpeechEventType.RECOGNITION_USAGE,
+        sarvam_stt.stt.SpeechEventType.FINAL_TRANSCRIPT,
+        sarvam_stt.stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    assert not stream._speaking
+    await stream.aclose()
+    await stt.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_reconnect_waits_for_the_flushed_transcript(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
