@@ -1,0 +1,23 @@
+tests/test_plugin_google_tts_gender.py
+  s_64f4ed07eec395::t_05b0802ae1e2dc 3-4,13-20,22-23
+  s_64f4ed07eec395::t_1d1f046f55e784 21
+  s_64f4ed07eec395::t_d44f21bf937780 24-25
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/tts.py
+  s_64f4ed07eec395::t_f67c228e66c3e8 162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0e3ebb21e67ac21ba60071effd5e304a9bdbab57",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
