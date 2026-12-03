@@ -2090,6 +2090,79 @@ def test_realtime_merges_session_keyterms_into_new_streams(
     assert stt._opts.keyterms == ["Bulbul"]  # session terms never leak into user terms
 
 
+def _v4_stream(keyterms: list[str] | None = None) -> stt_streaming.RealtimeSpeechStream:
+    stream = _make_stream()
+    stream._opts = stt_streaming.RealtimeSTTOptions(
+        language="hi-IN", api_key="sk_test", model="saaras:v4", keyterms=keyterms
+    )
+    return stream
+
+
+async def test_realtime_sends_session_keyterms_to_open_streams_in_band() -> None:
+    stt = stt_streaming.STTRealtime(
+        api_key="sk_test",
+        model="saaras:v4",
+        keyterms=["Sarvam"],
+        http_session=object(),  # type: ignore[arg-type]
+    )
+    stream = _v4_stream(["Sarvam"])
+    stt._streams.add(stream)
+
+    stt._update_session_keyterms(["Vistaar", "Sarvam"])
+
+    assert stream._opts.keyterms == ["Sarvam", "Vistaar"]
+    assert await _flush_pending_config_update(stream) == [
+        {"event": "config.update", "keyterms": ["Sarvam", "Vistaar"]}
+    ]
+
+    stt._update_session_keyterms(["Vistaar", "Sarvam"])  # unchanged: nothing sent
+    assert stream._pending_config_update is None
+
+
+def test_realtime_user_keyterm_update_reaches_open_streams() -> None:
+    stt = stt_streaming.STTRealtime(
+        api_key="sk_test",
+        model="saaras:v4",
+        http_session=object(),  # type: ignore[arg-type]
+    )
+    stream = _v4_stream()
+    stt._streams.add(stream)
+    stt._update_session_keyterms(["Vistaar"])
+
+    stt.update_options(keyterms=["Bulbul"])
+    assert stream._pending_config_update == {
+        "event": "config.update",
+        "keyterms": ["Bulbul", "Vistaar"],
+    }
+
+    stream._pending_config_update = None
+    stt._update_session_keyterms([])
+    stt.update_options(keyterms=None)
+    assert stream._opts.keyterms is None
+    assert stream._pending_config_update == {"event": "config.update", "keyterms": ""}
+
+
+async def test_config_updated_log_keeps_applied_values_under_a_pii_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = _v4_stream()
+    with caplog.at_level(logging.INFO, logger=stt_streaming.logger.name):
+        await stream._handle_message(
+            {"event": "config.updated", "applied": ["keyterms=['Vistaar']", "mode=translate"]}
+        )
+    record = next(r for r in caplog.records if "config.updated" in r.getMessage())
+    assert not hasattr(record, "applied")
+    assert getattr(record, "lk.pii.applied") == ["keyterms=['Vistaar']", "mode=translate"]
+    assert record.applied_keys == ["keyterms", "mode"]
+
+
+def test_realtime_skips_keyterm_updates_on_a_v3_connection() -> None:
+    stream = _make_stream()
+    stream._update_keyterms(["Sarvam"], ["Vistaar"])
+    assert stream._opts.keyterms is None
+    assert stream._pending_config_update is None
+
+
 def test_realtime_on_v3_warns_that_session_keyterms_are_unsupported(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
