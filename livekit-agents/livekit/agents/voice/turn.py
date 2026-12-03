@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, NamedTuple, Protocol, runtime_checkable
 
 from typing_extensions import TypedDict
 
@@ -17,6 +17,16 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given
+from .speech_handle import SpeechHandle
+
+
+class CommitUserTurnResult(NamedTuple):
+    """The transcript and reply from an explicit user turn commit."""
+
+    transcript: str
+    """The audio transcript collected by the commit, or an empty string if unavailable."""
+    speech_handle: SpeechHandle | None
+    """The scheduled reply, if the commit produced one."""
 
 
 @dataclass
@@ -74,7 +84,10 @@ class _StreamingTurnDetectorStream(Protocol):
     def cancel_inference(self, *, timed_out: bool = False) -> None: ...
     def flush(self, reason: str | None = None) -> None: ...
     def push_audio(self, frame: rtc.AudioFrame) -> None: ...
-    def on_start_of_turn(self, started_at: float) -> None: ...
+    def on_start_of_agent_speech(self, started_at: float) -> None: ...
+    def on_end_of_agent_speech(self, ended_at: float) -> None: ...
+    def on_end_of_user_speech(self, ended_at: float) -> None: ...
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None: ...
     def end_input(self) -> None: ...
     async def aclose(self) -> None: ...
 

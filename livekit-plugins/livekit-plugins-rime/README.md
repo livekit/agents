@@ -6,8 +6,8 @@ See [https://docs.livekit.io/agents/integrations/tts/rime/](https://docs.livekit
 
 ## Installation
 
-TTS supports Python 3.10 or newer. STT requires Python 3.11 or newer, LiveKit Agents
-1.8.11 or newer, and the optional `stt` extra.
+TTS supports Python 3.10 or newer. STT requires Python 3.11 or newer and the
+optional `stt` extra.
 
 ```bash
 pip install livekit-plugins-rime
@@ -25,9 +25,9 @@ STT uses the Rime Python SDK and requires Python 3.11 or newer. Install the `stt
 pip install 'livekit-plugins-rime[stt]'
 ```
 
-The extra installs `livekit-agents>=1.8.11` and `rimelabs-sdk>=0.1.0a30`, which provides
-unary transcription, revised-hypothesis streaming, and append-fragment streaming.
-STT requires core fixes for non-retryable recognition errors.
+The extra installs `rimelabs-sdk>=0.1.0a30`, which provides unary transcription,
+revised-hypothesis streaming, and append-fragment streaming. It also requires a
+`livekit-agents` release with core fixes for non-retryable recognition errors.
 On Python 3.10, the SDK dependency is skipped even when the extra is requested;
 upgrade Python to use STT. TTS does not require the SDK.
 
@@ -277,7 +277,8 @@ session = AgentSession(llm=model)
 
 ### LiveKit compatibility
 
-The plugin package requires `livekit-agents>=1.8.11`. Prism requires Python 3.11
+The plugin package declares its minimum `livekit-agents` version in
+`pyproject.toml`. Prism requires Python 3.11
 or later and the `realtime` extra. Earlier installation checks covered LiveKit
 1.7.1 and 1.8.0 through 1.8.10 with `rimelabs-sdk==0.1.0a28`.
 These checks apply to the PR build. Future package releases can raise the minimum
@@ -285,10 +286,11 @@ LiveKit version; check their declared requirements before upgrading.
 
 Keep the application's LiveKit version pinned when adding the plugin.
 Install the plugin from the PR commit into a Python 3.11+ virtual
-environment. Replace `<commit>` with its full commit ID:
+environment. Replace `<version>` with your pinned LiveKit version and `<commit>`
+with the full commit ID:
 
 ```sh
-uv pip install --no-sources 'livekit-agents==1.8.11' \
+uv pip install --no-sources 'livekit-agents==<version>' \
   'livekit-plugins-rime[realtime] @ git+https://github.com/naszzz/agents.git@<commit>#subdirectory=livekit-plugins/livekit-plugins-rime'
 ```
 
