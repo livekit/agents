@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from bisect import bisect_right
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,44 @@ _INPUT_GAP_TOLERANCE = 0.1
 _INPUT_RUN_HISTORY = 300.0
 # Allow floating-point error in summed frame durations, below one audio sample.
 _INPUT_RUN_BOUNDARY_TOLERANCE = 1e-6
+
+
+def _translate_speech_data(
+    speech_data: SpeechData,
+    translate: Callable[[float | None, float | None], tuple[float | None, float | None]],
+    start_time_offset: float,
+) -> SpeechData:
+    """Copy ``speech_data`` with segment and word bounds passed through ``translate``.
+
+    ``translate`` takes and returns a span; ``None`` is an unknown bound. A segment end
+    of 0 is unknown; when its start is also 0, both bounds are unknown. Word bounds use
+    ``NOT_GIVEN`` for unknown times, and words get ``start_time_offset``. Other fields
+    are preserved, and the source data and words are left unchanged.
+    """
+    start_time, end_time = translate(
+        speech_data.start_time if speech_data.start_time or speech_data.end_time else None,
+        speech_data.end_time or None,
+    )
+    words = speech_data.words
+    if words is not None:
+        translated_words = []
+        for word in words:
+            word_start, word_end = translate(
+                word.start_time if is_given(word.start_time) else None,
+                word.end_time if is_given(word.end_time) else None,
+            )
+            translated_words.append(
+                TimedString(
+                    str(word),
+                    start_time=NOT_GIVEN if word_start is None else word_start,
+                    end_time=NOT_GIVEN if word_end is None else word_end,
+                    confidence=word.confidence,
+                    start_time_offset=start_time_offset,
+                    speaker_id=word.speaker_id,
+                )
+            )
+        words = translated_words
+    return replace(speech_data, start_time=start_time or 0.0, end_time=end_time or 0.0, words=words)
 
 
 @dataclass(frozen=True)
@@ -57,13 +96,13 @@ class _InputRun:
     ended_at: float | None = None
 
 
-class _InputClock:
-    """Translate between stream positions and session timestamps.
+class _SessionClock:
+    """Translate stream positions to session timestamps.
 
     A stream position is the audio duration from the stream's first frame, in
-    seconds, excluding input gaps. A session timestamp is the elapsed time since
-    the session start, including gaps. Runs estimate audio timing from frame
-    enqueue times. Use this clock on the stream's event loop.
+    seconds, excluding input gaps; it is continuous. A session timestamp is the
+    elapsed time since the session start, including gaps. Runs estimate audio
+    timing from frame enqueue times. Use this clock on the stream's event loop.
 
     When audio arrives faster than normal playback speed, an unsettled run can
     move its start earlier, bounded by the end of the preceding audio. A settled
@@ -76,13 +115,14 @@ class _InputClock:
     used only for translating speech bounds.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, start_position: float = 0.0) -> None:
+        """``start_position`` is the stream position of the stream's first frame."""
         self._session_start: _SessionStart | None = None
         self._start_time_offset = 0.0
 
         self._runs: deque[_InputRun] = deque()
-        self._enqueued_duration = 0.0
-        self._dequeued_duration = 0.0
+        self._enqueued_duration = start_position
+        self._dequeued_duration = start_position
 
     def set_session_timeline(self, offset: float) -> None:
         """Set the session start to ``offset`` seconds ago, replacing any earlier value."""
@@ -217,91 +257,75 @@ class _InputClock:
                 )
             self._runs.popleft()
 
-    def session_to_stream_timestamps(self, speech_data: SpeechData) -> SpeechData | None:
-        """Copy segment and word timestamps from the session timeline to stream positions.
+    def _stream_to_session_timestamp(self, position: float, *, after_gap: bool) -> float:
+        """Session timestamp of a stream position; requires a session start and audio."""
+        assert self._session_start is not None
+        return (
+            self._stream_to_monotonic_timestamp(position, after_gap=after_gap)
+            - self._session_start.monotonic_timestamp
+        )
 
-        A timestamp within a gap maps to the stream position at the gap. While a
-        run's clock is stopped, inverse timestamps clamp to its stop position. At
-        a shared boundary, starts use the following run and ends use the preceding
-        run. Zero-length spans use the preceding run for both bounds. Preserve unknown
-        bounds and other fields. Leave the source data and words unchanged.
-        Return ``None`` before audio is enqueued, and when a timestamp precedes
-        the retained run history (``_INPUT_RUN_HISTORY``).
+    def _stream_to_session_timestamps(
+        self, start: float | None, end: float | None
+    ) -> tuple[float | None, float | None]:
+        """Convert a span of stream positions to session timestamps.
 
-        TODO: @chenghao-mou This is solely for multi_speaker_adapter.py because
-        RMS is measured on the input stream and the events are already on the session
-        timeline.
+        ``None`` means an unknown bound. At a gap, starts belong to the following
+        audio and ends to the preceding audio; see ``_ConnectionClock`` for examples.
+        Before audio can be placed, positions count from the declared session offset.
         """
-        session_start = self._session_start
-        runs = self._runs
-        if session_start is None or not runs:
-            return None
-        monotonic_start = session_start.monotonic_timestamp
-
-        start_time, end_time = speech_data.start_time, speech_data.end_time
-        words = speech_data.words
-        if runs[0].pushed_duration > 0:
-            # Skip timestamps from pruned runs instead of selecting later audio.
-            # A start of 0 is known when the end is known.
-            times = [start_time] if start_time or end_time else []
-            times += [end_time] if end_time else []
-            times += [word.start_time for word in words or [] if is_given(word.start_time)]
-            times += [word.end_time for word in words or [] if is_given(word.end_time)]
-            if any(monotonic_start + t < runs[0].started_at for t in times):
-                return None
-
-        def position(timeline_time: float | None, *, after_gap: bool) -> float | None:
-            if timeline_time is None:
-                return None
-            timestamp = monotonic_start + timeline_time
-            last = len(runs) - 1
-            boundary = timestamp + (
-                _INPUT_RUN_BOUNDARY_TOLERANCE if after_gap else -_INPUT_RUN_BOUNDARY_TOLERANCE
+        if self._session_start is None or not self._runs:
+            offset = self._start_time_offset
+            return (
+                None if start is None else offset + start,
+                None if end is None else offset + end,
             )
-            index = max(0, bisect_right(runs, boundary, key=lambda run: run.started_at) - 1)
-            run = runs[index]
-            if index == last or (
-                index == last - 1
-                and timestamp - self._run_ended_at(index) > _INPUT_RUN_BOUNDARY_TOLERANCE
-            ):
-                # This stream position depends on the newest run's start time.
-                runs[last].settled = True
-            run_end = runs[index + 1].pushed_duration if index < last else self._enqueued_duration
-            if run.ended_at is not None:
-                timestamp = min(timestamp, run.ended_at)
-            return min(
-                max(run.pushed_duration + (timestamp - run.started_at), run.pushed_duration),
-                run_end,
-            )
+        has_length = start is None or end is None or end - start > _INPUT_RUN_BOUNDARY_TOLERANCE
+        return (
+            None
+            if start is None
+            else self._stream_to_session_timestamp(start, after_gap=has_length),
+            None if end is None else self._stream_to_session_timestamp(end, after_gap=False),
+        )
 
-        def span(start: float | None, end: float | None) -> tuple[float | None, float | None]:
-            has_length = start is None or end is None or end - start > _INPUT_RUN_BOUNDARY_TOLERANCE
-            return position(start, after_gap=has_length), position(end, after_gap=False)
+    def stream_to_session_timestamps(self, speech_data: SpeechData) -> SpeechData:
+        """Copy segment and word bounds from stream positions to the session timeline."""
+        # words carry their connection's first stream position; it is placed as a start
+        start_time_offset, _ = self._stream_to_session_timestamps(
+            speech_data.words[0].start_time_offset
+            if speech_data.words and is_given(speech_data.words[0].start_time_offset)
+            else None,
+            None,
+        )
+        return _translate_speech_data(
+            speech_data, self._stream_to_session_timestamps, start_time_offset or 0.0
+        )
 
-        if words is not None:
-            translated_words = []
-            for word in words:
-                word_start, word_end = span(
-                    word.start_time if is_given(word.start_time) else None,
-                    word.end_time if is_given(word.end_time) else None,
-                )
-                translated_words.append(
-                    TimedString(
-                        str(word),
-                        start_time=NOT_GIVEN if word_start is None else word_start,
-                        end_time=NOT_GIVEN if word_end is None else word_end,
-                        confidence=word.confidence,
-                        start_time_offset=0.0,
-                        speaker_id=word.speaker_id,
-                    )
-                )
-            words = translated_words
-        start, end = span(start_time if start_time or end_time else None, end_time or None)
+    def translate_event_timestamps(self, event: SpeechEvent) -> SpeechEvent:
+        """Copy ``event`` from stream positions to session timestamps.
+
+        Speech bounds become wall-clock timestamps.
+        """
+        speech_start_time, speech_end_time = self._wall_clock_speech_bounds(
+            *self._stream_to_session_timestamps(event.speech_start_time, event.speech_end_time)
+        )
         return replace(
-            speech_data,
-            start_time=start or 0.0,
-            end_time=end or 0.0,
-            words=words,
+            event,
+            alternatives=[self.stream_to_session_timestamps(alt) for alt in event.alternatives],
+            speech_start_time=speech_start_time,
+            speech_end_time=speech_end_time,
+        )
+
+    def _wall_clock_speech_bounds(
+        self, start: float | None, end: float | None
+    ) -> tuple[float | None, float | None]:
+        """Speech bounds as wall-clock timestamps; unknown without a session start."""
+        if self._session_start is None:
+            return None, None
+        wall_start = self._session_start.wall_timestamp
+        return (
+            None if start is None else wall_start + start,
+            None if end is None else wall_start + end,
         )
 
     def _run_ended_at(self, index: int) -> float:
@@ -343,10 +367,11 @@ class _InputClock:
 
 
 class _ConnectionClock:
-    """Translate connection timestamps to session timestamps.
+    """Translate connection timestamps to stream positions and session timestamps.
 
     A connection timestamp counts audio seconds from the connection's first frame.
-    ``start_position`` is that frame's stream position.
+    ``start_position`` is that frame's stream position, so a connection timestamp
+    plus ``start_position`` is a stream position.
 
     Example:
         | Event                  | Wall clock | Stream position | Connection's start_position |
@@ -362,25 +387,25 @@ class _ConnectionClock:
     unused.
     """
 
-    def __init__(self, input_clock: _InputClock, start_position: float) -> None:
-        self._input_clock = input_clock
+    def __init__(self, session_clock: _SessionClock, start_position: float) -> None:
+        self._session_clock = session_clock
         self._start_position = start_position
         self._first_frame_at: float | None = None
 
     @property
     def start_time_offset(self) -> float:
         """Session timestamp of this connection's first audio frame, in seconds."""
-        input_clock = self._input_clock
+        session_clock = self._session_clock
         start_position = self._start_position
-        session_start = input_clock.session_start
-        if session_start is None or not input_clock._runs:
+        session_start = session_clock.session_start
+        if session_start is None or not session_clock._runs:
             # Use the declared offset until audio can be placed.
-            return input_clock._start_time_offset
+            return session_clock._start_time_offset
         if (first_frame_at := self._first_frame_at) is None:
-            first_frame_at = input_clock._stream_to_monotonic_timestamp(
+            first_frame_at = session_clock._stream_to_monotonic_timestamp(
                 start_position, after_gap=True
             )
-            if input_clock._enqueued_duration - start_position > _INPUT_RUN_BOUNDARY_TOLERANCE:
+            if session_clock._enqueued_duration - start_position > _INPUT_RUN_BOUNDARY_TOLERANCE:
                 self._first_frame_at = first_frame_at
         return first_frame_at - session_start.monotonic_timestamp
 
@@ -413,17 +438,16 @@ class _ConnectionClock:
         """
         if start is None and end is None:
             return None, None
-        input_clock = self._input_clock
+        session_clock = self._session_clock
         start_position = self._start_position
-        session_start = input_clock.session_start
+        session_start = session_clock.session_start
         start_time_offset = self.start_time_offset
-        if session_start is None or not input_clock._runs:
+        if session_start is None or not session_clock._runs:
             return (
                 None if start is None else start_time_offset + start,
                 None if end is None else start_time_offset + end,
             )
 
-        monotonic_start = session_start.monotonic_timestamp
         has_length = start is None or end is None or end - start > _INPUT_RUN_BOUNDARY_TOLERANCE
 
         def place(connection_time: float | None, *, after_gap: bool) -> float | None:
@@ -432,65 +456,53 @@ class _ConnectionClock:
             if connection_time <= _INPUT_RUN_BOUNDARY_TOLERANCE:
                 # Connection timestamp 0 belongs to its first frame, after any input gap.
                 return start_time_offset + connection_time
-            timestamp = input_clock._stream_to_monotonic_timestamp(
+            return session_clock._stream_to_session_timestamp(
                 start_position + connection_time, after_gap=after_gap
             )
-            return timestamp - monotonic_start
 
         return place(start, after_gap=has_length), place(end, after_gap=False)
 
     def connection_to_session_timestamps(self, speech_data: SpeechData) -> SpeechData:
-        """Copy segment and word timestamps from the connection timeline to the session timeline.
-
-        Preserve unknown bounds and other fields. Leave the source data and words
-        unchanged. A segment end of 0 is unknown; when its start is also 0, both
-        bounds are unknown. Word bounds use ``NOT_GIVEN`` for unknown times.
-        """
-        start_time, end_time = self._connection_to_session_timestamps(
-            speech_data.start_time if speech_data.start_time or speech_data.end_time else None,
-            speech_data.end_time or None,
+        """Copy segment and word bounds from the connection timeline to the session timeline."""
+        return _translate_speech_data(
+            speech_data, self._connection_to_session_timestamps, self.start_time_offset
         )
-        words = speech_data.words
-        if words is not None:
-            start_time_offset = self.start_time_offset
-            translated_words = []
-            for word in words:
-                word_start, word_end = self._connection_to_session_timestamps(
-                    word.start_time if is_given(word.start_time) else None,
-                    word.end_time if is_given(word.end_time) else None,
-                )
-                translated_words.append(
-                    TimedString(
-                        str(word),
-                        start_time=NOT_GIVEN if word_start is None else word_start,
-                        end_time=NOT_GIVEN if word_end is None else word_end,
-                        confidence=word.confidence,
-                        start_time_offset=start_time_offset,
-                        speaker_id=word.speaker_id,
-                    )
-                )
-            words = translated_words
-        return replace(
-            speech_data, start_time=start_time or 0.0, end_time=end_time or 0.0, words=words
+
+    def _connection_to_stream_timestamps(
+        self, start: float | None, end: float | None
+    ) -> tuple[float | None, float | None]:
+        start_position = self._start_position
+        return (
+            None if start is None else start_position + start,
+            None if end is None else start_position + end,
+        )
+
+    def connection_to_stream_timestamps(self, speech_data: SpeechData) -> SpeechData:
+        """Copy segment and word bounds from the connection timeline to stream positions."""
+        return _translate_speech_data(
+            speech_data, self._connection_to_stream_timestamps, self._start_position
         )
 
     def translate_event_timestamps(self, event: SpeechEvent) -> SpeechEvent:
         """Copy ``event`` with translated transcript timestamps and wall-clock speech bounds."""
-        speech_start_time, speech_end_time = self._connection_to_session_timestamps(
-            event.speech_start_time, event.speech_end_time
+        speech_start_time, speech_end_time = self._session_clock._wall_clock_speech_bounds(
+            *self._connection_to_session_timestamps(event.speech_start_time, event.speech_end_time)
         )
-        session_start = self._input_clock.session_start
-        if session_start is None:
-            speech_start_time = speech_end_time = None
-        else:
-            if speech_start_time is not None:
-                speech_start_time += session_start.wall_timestamp
-            if speech_end_time is not None:
-                speech_end_time += session_start.wall_timestamp
-
         return replace(
             event,
             alternatives=[self.connection_to_session_timestamps(alt) for alt in event.alternatives],
+            speech_start_time=speech_start_time,
+            speech_end_time=speech_end_time,
+        )
+
+    def translate_event_to_stream_positions(self, event: SpeechEvent) -> SpeechEvent:
+        """Copy ``event`` with transcript timestamps and speech bounds as stream positions."""
+        speech_start_time, speech_end_time = self._connection_to_stream_timestamps(
+            event.speech_start_time, event.speech_end_time
+        )
+        return replace(
+            event,
+            alternatives=[self.connection_to_stream_timestamps(alt) for alt in event.alternatives],
             speech_start_time=speech_start_time,
             speech_end_time=speech_end_time,
         )

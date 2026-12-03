@@ -288,14 +288,14 @@ def attach_provider_audio_channels(
         owner._init_channels(translate_timestamps=True)
         event_ch = _RecordingEventChan(owner)
     owner._event_ch = event_ch
-    owner._input_clock.set_session_timeline(start_time_offset)
+    owner._session_clock.set_session_timeline(start_time_offset)
     if input_started_at is not None:
         # move the wall-clock start only; the declared offset stays
-        owner._input_clock._session_start = _SessionStart.from_wall_timestamp(input_started_at)
+        owner._session_clock._session_start = _SessionStart.from_wall_timestamp(input_started_at)
     if owner is not stream:
         stream._input_ch = owner._input_ch  # type: ignore[attr-defined]
         stream._event_ch = event_ch  # type: ignore[attr-defined]
-        stream._input_clock = owner._input_clock  # type: ignore[attr-defined]
+        stream._session_clock = owner._session_clock  # type: ignore[attr-defined]
     return event_ch.events
 
 

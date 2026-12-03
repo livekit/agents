@@ -225,59 +225,23 @@ async def test_stt_fallback() -> None:
     await fallback_adapter.aclose()
 
 
+@pytest.mark.parametrize("step", [0.0, 3600.0, -3600.0])
 @pytest.mark.parametrize("set_late", [False, True])
-async def test_stt_stream_fallback_propagates_start_time_offset(set_late: bool) -> None:
-    # A mid-stream fallback must anchor each leg's timestamps to the original input
-    # timeline by seeding start_time_offset; otherwise a leg created after the switch
-    # emits timestamps relative to the switch moment, placing post-switch transcripts
-    # far in the past for consumers that anchor them to the input start.
+async def test_stt_stream_fallback_places_each_legs_results_on_the_stream_timeline(
+    set_late: bool, step: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each leg reports stream positions that continue the stream's, so a leg created after
+    a switch places its results after the audio before it, even across a wall-clock step."""
     fake1 = FakeSTT(fake_exception=APIConnectionError("fake1 failed"))
     fake2 = FakeSTT(fake_transcript="hello world")
-
     fallback_adapter = FallbackAdapterTester([fake1, fake2])
 
     stream = fallback_adapter.stream()
     if set_late:
         # the first leg is created before the caller sets the offset
         await asyncio.sleep(0.1)
-    # simulate that audio input started 30s before this stream was created
-    set_at = time.time()
-    stream.start_time_offset = 30.0
-    frame = utils.audio.silence_frame(0.02, 16000)
-
-    async with stream:
-        # the first leg reads its first frame 5s after creation and anchors on it;
-        # fake1 fails once the input ends, and the second leg picks up the timeline there
-        await asyncio.sleep(5.0)
-        pushed_at = time.time()
-        stream.push_frame(frame)
-        stream.end_input()
-        async for _ in stream:
-            pass
-        switched_at = time.time()
-
-    leg1 = fake1.stream_ch.recv_nowait()
-    leg2 = fake2.stream_ch.recv_nowait()
-    assert leg1.start_time_offset == pytest.approx(30.0 + pushed_at - frame.duration - set_at)
-    assert leg2.start_time_offset == pytest.approx(30.0 + switched_at - set_at, abs=0.05)
-
-    await fallback_adapter.aclose()
-
-
-@pytest.mark.parametrize("step", [3600.0, -3600.0])
-async def test_stt_stream_fallback_keeps_the_session_start_across_a_wall_clock_step(
-    step: float, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each leg continues the stream's timeline from the same session start."""
-    fake1 = FakeSTT(fake_exception=APIConnectionError("fake1 failed"))
-    fake2 = FakeSTT(fake_transcript="hello world")
-    fallback_adapter = FallbackAdapterTester([fake1, fake2])
-
-    stream = fallback_adapter.stream()
     set_at = time.perf_counter()
-    stream.start_time_offset = 30.0
-    session_start = stream._input_clock.session_start
-    assert session_start is not None
+    stream.start_time_offset = 30.0  # audio input started 30s before this
     frame = utils.audio.silence_frame(0.02, 16000)
 
     wall_clock = time.time
@@ -286,17 +250,29 @@ async def test_stt_stream_fallback_keeps_the_session_start_across_a_wall_clock_s
         await asyncio.sleep(5.0)
         pushed_at = time.perf_counter()
         stream.push_frame(frame)
-        stream.end_input()
+        stream.end_input()  # fake1 fails once the input ends; fake2 takes over
         async for _ in stream:
             pass
-        switched_at = time.perf_counter()
 
     leg1 = fake1.stream_ch.recv_nowait()
     leg2 = fake2.stream_ch.recv_nowait()
-    for leg in (leg1, leg2):
-        assert leg._input_clock.session_start is session_start
-    assert leg1.start_time_offset == pytest.approx(30.0 + pushed_at - frame.duration - set_at)
-    assert leg2.start_time_offset == pytest.approx(30.0 + switched_at - set_at, abs=0.05)
+    assert leg1._emits_stream_positions and leg2._emits_stream_positions
+    # leg 2 starts after the frame leg 1 read
+    assert leg2._connection_clock._start_position == pytest.approx(frame.duration)
+    for leg, connection_time, session_time in (
+        (leg1, 0.0, 30.0 + pushed_at - frame.duration - set_at),
+        (leg2, 0.0, 30.0 + pushed_at - set_at),
+    ):
+        event = SpeechEvent(
+            type=SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[
+                SpeechData(language="en", text="hi", start_time=connection_time, end_time=0.01)
+            ],
+        )
+        placed = stream._session_clock.translate_event_timestamps(
+            leg._translate_event_timestamps(event)
+        )
+        assert placed.alternatives[0].start_time == pytest.approx(session_time, abs=1e-3)
 
     await fallback_adapter.aclose()
 
@@ -324,7 +300,7 @@ async def test_stt_stream_fallback_forwards_provider_times_placed_once(nested: b
     await push_live_audio(1.0)
 
     provider_stream = await asyncio.wait_for(provider.stream_ch.recv(), 1.0)
-    while provider_stream._input_clock.dequeued_duration < 2.0 - 1e-6:
+    while provider_stream._session_clock.dequeued_duration < 2.0 - 1e-6:
         await asyncio.sleep(0)
     for start, end in ((0.5, 0.8), (1.5, 1.8)):  # on the provider's clock
         provider_stream._event_ch.send_nowait(

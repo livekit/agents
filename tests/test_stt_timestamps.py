@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from typing import Literal
 
 import pytest
@@ -142,9 +142,8 @@ async def test_speech_timestamps_follow_first_audio(
         )
         # The word ends 0.6s after the last frame starts. A reused stream has also
         # received the pre-handoff frame.
-        while not stream._input_ch.empty():
-            await asyncio.sleep(0)
-        provider_end_time = stream._input_clock.dequeued_duration - frame.duration + 0.6
+        await _wait_for(stream._input_ch.empty, "the provider to read the audio")
+        provider_end_time = stream._session_clock.dequeued_duration - frame.duration + 0.6
         now = first_audio_at + 0.9
         stream._event_ch.send_nowait(
             stt.SpeechEvent(
@@ -239,8 +238,10 @@ async def test_speech_timestamps_follow_the_audio_across_input_gaps(
                 now = captured_from + (i + 1) * frame.duration
                 target = pushed + 1
                 recognition._push_audio(frame)
-                while pushed < target or not stream._input_ch.empty():
-                    await asyncio.sleep(0)
+                await _wait_for(
+                    lambda target=target: pushed >= target and stream._input_ch.empty(),
+                    f"the provider to read frame {target}",
+                )
 
         # the provider receives 4s of audio in 12s: 1010-1011, 1016-1017 and 1020-1022
         await push_audio(1010.0, 1.0)
@@ -368,7 +369,7 @@ async def test_recreated_stream_keeps_the_session_start_across_a_wall_clock_step
     await session.start(Agent(instructions="test"))
     try:
         stream = await asyncio.wait_for(provider.stream_ch.recv(), timeout=1.0)
-        session_start = stream._input_clock.session_start
+        session_start = stream._session_clock.session_start
         assert session_start is not None
 
         monotonic += 20.0
@@ -379,7 +380,7 @@ async def test_recreated_stream_keeps_the_session_start_across_a_wall_clock_step
         stream = await asyncio.wait_for(provider.stream_ch.recv(), timeout=1.0)
         provider.update_options(fake_exception=None)
 
-        assert stream._input_clock.session_start is session_start
+        assert stream._session_clock.session_start is session_start
         recognition = session._activity._audio_recognition
         assert recognition is not None
         assert recognition._input_started_at == session_start.wall_timestamp
@@ -388,8 +389,10 @@ async def test_recreated_stream_keeps_the_session_start_across_a_wall_clock_step
         captured_from = monotonic
         monotonic += frame.duration
         recognition._push_audio(frame)
-        while stream._input_clock.dequeued_duration < frame.duration:
-            await asyncio.sleep(0)
+        await _wait_for(
+            lambda: stream._session_clock.dequeued_duration >= frame.duration,
+            "the replacement stream to read its first frame",
+        )
         stream._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
@@ -402,3 +405,16 @@ async def test_recreated_stream_keeps_the_session_start_across_a_wall_clock_step
         )
     finally:
         await session.aclose()
+
+
+async def _wait_for(condition: Callable[[], bool], what: str, timeout: float = 1.0) -> None:
+    """Yield until ``condition`` holds; fail naming ``what`` after ``timeout`` seconds."""
+
+    async def poll() -> None:
+        while not condition():
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(poll(), timeout)
+    except asyncio.TimeoutError:
+        pytest.fail(f"timed out waiting for {what}")

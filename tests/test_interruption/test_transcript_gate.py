@@ -13,7 +13,7 @@ import pytest
 from livekit import rtc
 from livekit.agents import ModelSettings
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
-from livekit.agents.stt.clock import _ConnectionClock, _InputClock
+from livekit.agents.stt.clock import _ConnectionClock, _SessionClock
 from livekit.agents.voice.audio_recognition import AudioRecognition, _STTPipeline
 
 pytestmark = pytest.mark.unit
@@ -308,8 +308,8 @@ async def test_backchannel_is_discarded_when_the_input_paused_before_it(
     monkeypatch.setattr(time, "time", lambda: now)
     # the input clock measures elapsed time on the monotonic clock
     monkeypatch.setattr(time, "perf_counter", lambda: now)
-    input_clock = _InputClock()
-    input_clock.set_session_timeline(0.0)  # the session input starts now
+    session_clock = _SessionClock()
+    session_clock.set_session_timeline(0.0)  # the session input starts now
     connection_clock: _ConnectionClock | None = None
     frame = rtc.AudioFrame.create(16000, 1, 1600)
 
@@ -318,9 +318,9 @@ async def test_backchannel_is_discarded_when_the_input_paused_before_it(
         for i in range(round(duration / frame.duration)):
             now = captured_from + (i + 1) * frame.duration
             if connection_clock is None:
-                connection_clock = _ConnectionClock(input_clock, 0.0)
-            input_clock.on_audio_enqueued(frame.duration, now, connection_clock)
-            input_clock.on_audio_dequeued(frame.duration)
+                connection_clock = _ConnectionClock(session_clock, 0.0)
+            session_clock.on_audio_enqueued(frame.duration, now, connection_clock)
+            session_clock.on_audio_dequeued(frame.duration)
 
     push_audio(990.0, 4.0)
     resumed_at = 994.0 + input_gap
@@ -335,7 +335,7 @@ async def test_backchannel_is_discarded_when_the_input_paused_before_it(
         _event("mm-hmm", created_at=now, end_time=backchannel_end)
     )
     recognition = _make_recognition(vad_sos=None, agent_sos=1000.0, end_boundary=1.0)
-    session_start = input_clock.session_start
+    session_start = session_clock.session_start
     assert session_start is not None
     recognition._stt_pipeline = MagicMock(input_started_at=session_start.wall_timestamp)
     recognition._stt_aligned_transcript = True

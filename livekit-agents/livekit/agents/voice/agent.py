@@ -560,7 +560,7 @@ class Agent:
                         # the pipeline keeps the session start's monotonic timestamp, so
                         # a wall-clock step before a recreated stream does not move it
                         assert pipeline.session_start is not None
-                        stream._input_clock.session_start = pipeline.session_start
+                        stream._session_clock.session_start = pipeline.session_start
 
                     pipeline = _STTPipelineContextVar.get(None)
                     if pipeline:

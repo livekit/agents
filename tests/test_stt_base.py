@@ -21,7 +21,7 @@ from livekit.agents.stt import (
     StreamAdapter,
     STTCapabilities,
 )
-from livekit.agents.stt.clock import _ConnectionClock, _InputClock, _SessionStart
+from livekit.agents.stt.clock import _ConnectionClock, _SessionClock, _SessionStart
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, TimedString
 from livekit.agents.utils import is_given
 from livekit.agents.utils.audio import AudioBuffer, silence_frame
@@ -491,7 +491,7 @@ async def _send(
 ) -> SpeechEvent:
     """Translate with the selected connection clock and return the event."""
     if connection_start is not None:
-        return _ConnectionClock(stream._input_clock, connection_start).translate_event_timestamps(
+        return _ConnectionClock(stream._session_clock, connection_start).translate_event_timestamps(
             event
         )
     stream._event_ch.send_nowait(event)
@@ -596,7 +596,7 @@ async def test_event_channel_places_the_edge_of_an_input_gap_by_what_happens_the
     await _push_live_audio(stream, 1.0, frame_duration=0.1)
     await asyncio.sleep(5.0)
     await _push_live_audio(stream, 1.0, frame_duration=0.1)
-    assert stream._input_clock._runs[1].pushed_duration != 1.0
+    assert stream._session_clock._runs[1].pushed_duration != 1.0
 
     # compared to 0.1 ms: the wall clock is an epoch float
     assert await _end(stream, 1.0) == pytest.approx(31.0, abs=1e-4)
@@ -702,8 +702,8 @@ async def test_event_channel_keeps_unknown_times_and_every_other_field() -> None
     await stream.aclose()
 
 
-async def test_reverse_remap_returns_stream_positions_across_input_gaps() -> None:
-    """Reverse remapped times to stream positions across gaps and a nonzero session origin."""
+async def test_stream_positions_map_to_the_same_session_times_across_input_gaps() -> None:
+    """Connection times taken through stream positions land where they land directly."""
     stream = _ProviderAudioStream(stt=_DummySTT())
     stream.start_time_offset = 30.0
     await _push_live_audio(stream, 1.0)
@@ -711,134 +711,93 @@ async def test_reverse_remap_returns_stream_positions_across_input_gaps() -> Non
     await _push_live_audio(stream, 1.0)
     await asyncio.sleep(3.0)
     await _push_live_audio(stream, 1.0)
-    reverse = stream._input_clock.session_to_stream_timestamps
+    connection_clock, session_clock = stream._connection_clock, stream._session_clock
 
-    def positions(start: float, end: float) -> tuple[float, float]:
-        reversed_data = reverse(_transcript(start, end).alternatives[0])
-        assert reversed_data is not None
-        return reversed_data.start_time, reversed_data.end_time
-
-    # one connection that read the stream from its start: connection time is stream position
-    placed = await _emit(stream, 0.5, 2.5)
-    assert (placed.start_time, placed.end_time) == pytest.approx((30.5, 40.5))
-    assert positions(placed.start_time, placed.end_time) == pytest.approx((0.5, 2.5), abs=1e-4)
-
-    # both edges of a gap, and any time within it, share one stream position
-    assert positions(31.0, 36.0) == pytest.approx((1.0, 1.0), abs=1e-4)
-    assert positions(33.0, 38.5) == pytest.approx((1.0, 2.0), abs=1e-4)
-    assert positions(36.2, 39.9) == pytest.approx((1.2, 2.0), abs=1e-4)
-    # times outside the audio clamp to its bounds
-    assert positions(10.0, 100.0) == pytest.approx((0.0, 3.0), abs=1e-4)
+    for start, end, expected in (
+        (0.5, 2.5, (30.5, 40.5)),  # crosses both gaps
+        (0.5, 1.0, (30.5, 31.0)),  # ends at a gap
+        (1.0, 1.5, (36.0, 36.5)),  # starts at a gap
+        (1.0, 1.0, (31.0, 31.0)),  # zero length at a gap
+    ):
+        data = SpeechData(language="en", text="hello", start_time=start, end_time=end)
+        direct = connection_clock.connection_to_session_timestamps(data)
+        positions = connection_clock.connection_to_stream_timestamps(data)
+        assert (positions.start_time, positions.end_time) == (start, end)
+        placed = session_clock.stream_to_session_timestamps(positions)
+        assert (placed.start_time, placed.end_time) == pytest.approx(expected)
+        assert (placed.start_time, placed.end_time) == (direct.start_time, direct.end_time)
     await stream.aclose()
 
 
-async def test_reverse_remap_keeps_unknown_times_and_every_other_field() -> None:
-    """Copy reversed timestamps while preserving unknown bounds and other fields."""
+async def test_stream_positions_keep_unknown_times_and_every_other_field() -> None:
     stream = _ProviderAudioStream(stt=_DummySTT())
-    stream.start_time_offset = 30.0
     await _push_live_audio(stream, 1.0)
-    await asyncio.sleep(5.0)
-    await _push_live_audio(stream, 1.0)
-    reverse = stream._input_clock.session_to_stream_timestamps
-
+    clock = _ConnectionClock(stream._session_clock, 0.5)  # a connection started 0.5 s in
     words = [
-        TimedString(
-            "hello",
-            start_time=30.5,
-            end_time=30.9,
-            confidence=0.7,
-            start_time_offset=30.0,
-            speaker_id="S1",
-        ),
+        TimedString("hello", start_time=0.1, end_time=0.3, confidence=0.7, speaker_id="S1"),
         TimedString("there"),  # no times
-        TimedString("friend", start_time=36.2),  # no end
+        TimedString("friend", start_time=0.4),  # no end
     ]
-    metadata = {"provider": {"start": 0.5}}
-    remapped = SpeechData(
+    metadata = {"provider": {"start": 0.1}}
+    data = SpeechData(
         language="en",
         text="hello there friend",
-        start_time=30.5,
-        end_time=36.4,
+        start_time=0.1,
+        end_time=0.45,
         confidence=0.9,
         speaker_id="S1",
-        is_primary_speaker=True,
         words=words,
-        source_languages=["fr"],
-        source_texts=["bonjour"],
         metadata=metadata,
     )
-    remapped_before = dataclasses.replace(remapped)
+    before = dataclasses.replace(data)
 
-    reversed_data = reverse(remapped)
+    positions = clock.connection_to_stream_timestamps(data)
 
-    assert reversed_data is not None and reversed_data is not remapped
-    assert (reversed_data.start_time, reversed_data.end_time) == pytest.approx((0.5, 1.4), abs=1e-4)
-    assert reversed_data == dataclasses.replace(
-        remapped,
-        start_time=reversed_data.start_time,
-        end_time=reversed_data.end_time,
-        words=reversed_data.words,
+    assert (positions.start_time, positions.end_time) == pytest.approx((0.6, 0.95))
+    assert positions == dataclasses.replace(
+        data, start_time=positions.start_time, end_time=positions.end_time, words=positions.words
     )
-    # Provider metadata stays unchanged.
-    assert reversed_data.metadata is metadata and metadata == {"provider": {"start": 0.5}}
-    assert reversed_data.words is not None
-    hello, there, friend = reversed_data.words
+    assert positions.metadata is metadata
+    assert positions.words is not None
+    hello, there, friend = positions.words
     assert (str(hello), hello.confidence, hello.speaker_id) == ("hello", 0.7, "S1")
-    assert (hello.start_time, hello.end_time) == pytest.approx((0.5, 0.9), abs=1e-4)
+    assert (hello.start_time, hello.end_time) == pytest.approx((0.6, 0.8))
     assert not is_given(there.start_time) and not is_given(there.end_time)
-    assert friend.start_time == pytest.approx(1.2, abs=1e-4) and not is_given(friend.end_time)
-    # stream positions count from the stream's first frame
-    assert [w.start_time_offset for w in reversed_data.words] == [0.0, 0.0, 0.0]
-
+    assert friend.start_time == pytest.approx(0.9) and not is_given(friend.end_time)
+    # words count from the connection's first frame, at stream position 0.5
+    assert [w.start_time_offset for w in positions.words] == [0.5, 0.5, 0.5]
     untimed = SpeechData(language="en", text="hello")
-    assert reverse(untimed) == untimed
-    start_only = reverse(SpeechData(language="en", text="hello", start_time=36.5))
-    assert start_only is not None
-    assert (start_only.start_time, start_only.end_time) == (pytest.approx(1.5, abs=1e-4), 0.0)
-
+    assert clock.connection_to_stream_timestamps(untimed) == untimed
     # Leave the caller's data and words unchanged.
-    assert remapped == remapped_before and remapped.words is words
-    assert hello is not words[0]
-    assert (words[0].start_time, words[0].end_time, words[0].start_time_offset) == (
-        30.5,
-        30.9,
-        30.0,
-    )
+    assert data == before and data.words is words and hello is not words[0]
     await stream.aclose()
 
 
-async def test_reverse_remap_continues_stream_positions_across_a_reconnect() -> None:
-    """Return the position in the whole stream, not the new connection's offset."""
+async def test_stream_emitting_positions_counts_from_its_wrapping_stream() -> None:
+    """A wrapped stream reports stream positions that continue its wrapper's, across a
+    reconnect, and its speech bounds are positions too."""
     stream = _ProviderAudioStream(stt=_DummySTT())
-    stream.start_time_offset = 30.0
+    stream._emit_stream_positions(7.0)  # the wrapper had read 7 s before this stream
     await _push_live_audio(stream, 1.0)
-    await asyncio.sleep(5.0)
+    placed = await _send(stream, dataclasses.replace(_transcript(0.2, 0.8), speech_start_time=0.2))
+    assert (placed.alternatives[0].start_time, placed.alternatives[0].end_time) == pytest.approx(
+        (7.2, 7.8)
+    )
+    assert placed.speech_start_time == pytest.approx(7.2)
+
+    await asyncio.sleep(5.0)  # a gap is no position
     stream._restart_connection_clock()
     await _push_live_audio(stream, 1.0)
-
-    # the new connection counts from its first frame
-    words = [TimedString("hello", start_time=0.5, end_time=0.8)]
-    placed = await _emit(stream, 0.5, 0.8, words=words)
-    assert (placed.start_time, placed.end_time) == pytest.approx((36.5, 36.8))
-
-    reversed_data = stream._input_clock.session_to_stream_timestamps(placed)
-    assert reversed_data is not None and reversed_data.words is not None
-    assert (reversed_data.start_time, reversed_data.end_time) == pytest.approx((1.5, 1.8), abs=1e-4)
-    word = reversed_data.words[0]
-    assert (word.start_time, word.end_time) == pytest.approx((1.5, 1.8), abs=1e-4)
-    assert word.start_time_offset == 0.0
+    assert (await _emit(stream, 0.5, 0.9)).end_time == pytest.approx(8.9)
     await stream.aclose()
 
 
-async def test_reverse_remap_has_no_stream_position_before_the_first_audio() -> None:
-    """Without audio there is no stream clock, with or without a declared offset."""
-    data = _transcript(30.5, 30.8).alternatives[0]
-
+async def test_stream_positions_before_any_audio_count_from_the_declared_offset() -> None:
     stream = _ProviderAudioStream(stt=_DummySTT())
-    assert stream._input_clock.session_to_stream_timestamps(data) is None
     stream.start_time_offset = 30.0
-    assert stream._input_clock.session_to_stream_timestamps(data) is None
-    assert (data.start_time, data.end_time) == (30.5, 30.8)
+    data = SpeechData(language="en", text="hello", start_time=0.5, end_time=0.8)
+    placed = stream._session_clock.stream_to_session_timestamps(data)
+    assert (placed.start_time, placed.end_time) == pytest.approx((30.5, 30.8))
     await stream.aclose()
 
 
@@ -1047,12 +1006,12 @@ async def test_earlier_connection_clock_keeps_delayed_result_timestamps() -> Non
     stream.start_time_offset = 30.0
 
     await _push_live_audio(stream, 1.0)
-    first_connection_clock = _ConnectionClock(stream._input_clock, 0.0)
+    first_connection_clock = _ConnectionClock(stream._session_clock, 0.0)
     await asyncio.sleep(5.0)
     stream._restart_connection_clock()
     await _push_live_audio(stream, 1.0)
 
-    assert stream._input_clock.dequeued_duration == pytest.approx(2.0)
+    assert stream._session_clock.dequeued_duration == pytest.approx(2.0)
     # The earlier connection's clock is kept after the next connection reads audio.
     delayed = first_connection_clock.translate_event_timestamps(_transcript(0.5, 0.8)).alternatives[
         0
@@ -1084,7 +1043,7 @@ async def test_start_time_offset_stays_when_the_input_history_is_dropped() -> No
         stream.push_frame(frame)
     await _wait_until_read(stream)
 
-    assert stream._input_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
+    assert stream._session_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
     assert stream.start_time_offset == pytest.approx(30.0)
     # recent audio keeps its place: frame 70 was captured at 700.98
     recent = 1.0 + 69.5 * frame.duration
@@ -1161,16 +1120,8 @@ async def test_event_channel_keeps_a_bounded_history_of_input_gaps() -> None:
     # frame n was captured 10s after frame n - 1 was pushed
     assert await _end(stream, 99.5 * frame.duration) == pytest.approx(30.0 + 999.99)
     assert await _end(stream, 80.5 * frame.duration) == pytest.approx(30.0 + 809.99)
-    assert len(stream._input_clock._runs) < 40
+    assert len(stream._session_clock._runs) < 40
     await stream.aclose()
-
-
-def _stream_positions(stream: RecognizeStream, start: float, end: float) -> tuple[float, float]:
-    reversed_data = stream._input_clock.session_to_stream_timestamps(
-        _transcript(start, end).alternatives[0]
-    )
-    assert reversed_data is not None
-    return reversed_data.start_time, reversed_data.end_time
 
 
 @pytest.mark.parametrize("pause", [0.0, 1.0])
@@ -1190,7 +1141,6 @@ async def test_silence_pushed_in_a_burst_keeps_the_place_of_earlier_speech(pause
 
     speech = await _emit(stream, 1.1, 3.9)
     assert (speech.start_time, speech.end_time) == pytest.approx((36.1, 38.9))
-    assert _stream_positions(stream, 36.1, 38.9) == pytest.approx((1.1, 3.9), abs=1e-4)
 
     # live audio resumes while the 2 s of silence are still ahead of real time
     await asyncio.sleep(pause)
@@ -1198,13 +1148,9 @@ async def test_silence_pushed_in_a_burst_keeps_the_place_of_earlier_speech(pause
     resumed_at = 39.0 + pause
 
     assert await _end(stream, 6.5) == pytest.approx(resumed_at + 0.5)
-    assert _stream_positions(stream, resumed_at + 0.5, resumed_at + 0.9) == pytest.approx(
-        (6.5, 6.9), abs=1e-4
-    )
     # the earlier speech stays in place, in both directions
     speech = await _emit(stream, 1.1, 3.9)
     assert (speech.start_time, speech.end_time) == pytest.approx((36.1, 38.9))
-    assert _stream_positions(stream, 36.1, 38.9) == pytest.approx((1.1, 3.9), abs=1e-4)
     # the silence ends where the live audio resumed; times stay in order
     assert await _end(stream, 5.9) <= await _end(stream, 6.5)
     assert stream.start_time_offset == pytest.approx(30.0)
@@ -1227,7 +1173,6 @@ async def test_live_audio_right_after_a_burst_is_placed_when_it_is_pushed() -> N
 
     def check_resumed_speech(resumed: SpeechData) -> None:
         assert (resumed.start_time, resumed.end_time) == pytest.approx((39.02, 39.08))
-        assert _stream_positions(stream, 39.02, 39.08) == pytest.approx((6.02, 6.08), abs=1e-4)
 
     check_resumed_speech(await _emit(stream, 6.02, 6.08))
     # the silence has no time of its own: it shares the time it was pushed at
@@ -1238,44 +1183,6 @@ async def test_live_audio_right_after_a_burst_is_placed_when_it_is_pushed() -> N
     assert await _end(stream, 5.0) == pytest.approx(39.0)
     assert await _end(stream, 6.9) == pytest.approx(39.9)
     await stream.aclose()
-
-
-async def test_inverse_bounds_keep_their_side_of_a_stopped_run() -> None:
-    input_clock = _InputClock()
-    input_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
-    clock = _ConnectionClock(input_clock, 0.0)
-    for pushed_at in (1.0, 7.0, 8.0, 9.0):
-        input_clock.on_audio_enqueued(1.0, pushed_at, clock)
-    earlier = clock.connection_to_session_timestamps(
-        SpeechData(language="en", text="hello", start_time=3.0, end_time=4.0)
-    )
-    for _ in range(10):
-        input_clock.on_audio_enqueued(0.2, 9.0, clock)
-    input_clock.on_audio_enqueued(0.02, 9.02, clock)
-
-    reversed_earlier = input_clock.session_to_stream_timestamps(earlier)
-    assert reversed_earlier is not None
-    assert (reversed_earlier.start_time, reversed_earlier.end_time) == pytest.approx((3.0, 4.0))
-    for bounds, expected in (
-        ((8.0, 9.0), (3.0, 4.0)),
-        ((9.0, 9.02), (6.0, 6.02)),
-        ((9.0, 9.0), (4.0, 4.0)),
-    ):
-        data = SpeechData(
-            language="en",
-            text="hello",
-            start_time=bounds[0],
-            end_time=bounds[1],
-            words=[TimedString("hello", start_time=bounds[0], end_time=bounds[1])],
-        )
-        reversed_data = input_clock.session_to_stream_timestamps(data)
-        assert reversed_data is not None
-        assert (reversed_data.start_time, reversed_data.end_time) == pytest.approx(expected)
-        assert reversed_data.words is not None
-        assert (
-            reversed_data.words[0].start_time,
-            reversed_data.words[0].end_time,
-        ) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(
@@ -1300,18 +1207,14 @@ async def test_delayed_result_does_not_fix_the_start_of_a_run_it_does_not_use(
     await _wait_until_read(stream)
     delayed = await _emit(stream, 0.2, 0.8)
     assert (delayed.start_time, delayed.end_time) == pytest.approx((30.2, 30.8))
-    assert _stream_positions(stream, 30.2, 30.8) == pytest.approx((0.2, 0.8), abs=1e-4)
 
     for _ in range(round(burst / frame.duration) - 1):
         stream.push_frame(frame)
     await _wait_until_read(stream)
 
-    assert len(stream._input_clock._runs) == runs
+    assert len(stream._session_clock._runs) == runs
     placed = await _emit(stream, 1.1, 1.4)
     assert (placed.start_time, placed.end_time) == pytest.approx(speech, abs=1e-3)
-    assert _stream_positions(stream, placed.start_time, placed.end_time) == pytest.approx(
-        (1.1, 1.4), abs=1e-4
-    )
     await stream.aclose()
 
 
@@ -1334,7 +1237,6 @@ async def test_placed_event_keeps_its_stream_position_when_later_audio_arrives_e
         for _ in range(early_frames):
             stream.push_frame(second)
         await _wait_until_read(stream)
-        assert _stream_positions(stream, 35.0, 36.0) == pytest.approx((1.0, 2.0), abs=1e-4)
         again = await _emit(stream, 1.0, 2.0)
         assert (again.start_time, again.end_time) == pytest.approx((35.0, 36.0))
     await stream.aclose()
@@ -1355,8 +1257,7 @@ async def test_catch_up_audio_does_not_move_a_run_that_placed_an_event() -> None
         stream.push_frame(frame)
     await _wait_until_read(stream)
 
-    assert len(stream._input_clock._runs) == 1
-    assert _stream_positions(stream, 30.2, 30.8) == pytest.approx((0.2, 0.8), abs=1e-4)
+    assert len(stream._session_clock._runs) == 1
     assert await _end(stream, 0.8) == pytest.approx(30.8)
     await stream.aclose()
 
@@ -1375,7 +1276,6 @@ async def test_buffered_audio_after_an_input_gap_is_placed_where_it_was_captured
     buffered = await _emit(stream, 1.0, 2.0)
     assert (buffered.start_time, buffered.end_time) == pytest.approx((39.0, 40.0))
     assert await _end(stream, 2.5) == pytest.approx(40.5)
-    assert _stream_positions(stream, 39.5, 40.5) == pytest.approx((1.5, 2.5), abs=1e-4)
     await stream.aclose()
 
 
@@ -1408,7 +1308,7 @@ async def test_resampler_tail_released_by_a_late_flush_ends_where_the_audio_ende
     stream.start_time_offset = 30.0
     try:
         await _push_resampled_audio(stream, 50)
-        held = 1.0 - stream._input_clock._enqueued_duration
+        held = 1.0 - stream._session_clock._enqueued_duration
         assert held > 0  # the resampler still holds the end of the audio
 
         await asyncio.sleep(pause)
@@ -1426,9 +1326,9 @@ async def test_resampler_tail_released_by_a_late_flush_ends_where_the_audio_ende
 
 
 async def test_audio_continuing_the_previous_audio_carries_no_timing_of_its_own() -> None:
-    input_clock = _InputClock()
-    input_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
-    clock = _ConnectionClock(input_clock, 0.0)
+    session_clock = _SessionClock()
+    session_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
+    clock = _ConnectionClock(session_clock, 0.0)
 
     def times(start: float, end: float) -> tuple[float, float]:
         data = clock.connection_to_session_timestamps(
@@ -1436,16 +1336,16 @@ async def test_audio_continuing_the_previous_audio_carries_no_timing_of_its_own(
         )
         return data.start_time, data.end_time
 
-    input_clock.on_audio_enqueued(1.0, 1.0, clock)
-    input_clock.on_audio_enqueued(1.0, 2.0, clock)
+    session_clock.on_audio_enqueued(1.0, 1.0, clock)
+    session_clock.on_audio_enqueued(1.0, 2.0, clock)
     # a long continuation enqueued late stays on its audio's run
-    input_clock.on_audio_enqueued(0.15, 9.0, clock, continues_previous=True)
+    session_clock.on_audio_enqueued(0.15, 9.0, clock, continues_previous=True)
     assert times(2.0, 2.15) == pytest.approx((2.0, 2.15))
 
     # a continuation leaves the start of a backlog burst open to catch-up audio
-    input_clock.on_audio_enqueued(0.5, 10.0, clock)
-    input_clock.on_audio_enqueued(0.015, 10.0, clock, continues_previous=True)
-    input_clock.on_audio_enqueued(0.5, 10.0, clock)
+    session_clock.on_audio_enqueued(0.5, 10.0, clock)
+    session_clock.on_audio_enqueued(0.015, 10.0, clock, continues_previous=True)
+    session_clock.on_audio_enqueued(0.5, 10.0, clock)
     assert times(2.15, 3.165) == pytest.approx((8.985, 10.0))
 
 
@@ -1469,7 +1369,7 @@ async def test_wall_clock_step_adds_and_hides_no_input_gap(
     assert await _end(stream, 1.5) == pytest.approx(31.5)
     assert await _end(stream, 2.5) == pytest.approx(37.5)
     assert stream.start_time_offset == pytest.approx(30.0)
-    session_start = stream._input_clock.session_start
+    session_start = stream._session_clock.session_start
     assert session_start is not None
     assert session_start.wall_timestamp == pytest.approx(t0 - 30.0, rel=0, abs=1e-4)
     placed = await _speech_bounds(stream, 0.5, 2.5, since=t0)
@@ -1482,7 +1382,7 @@ async def test_clock_made_by_a_plugin_keeps_its_origin_when_the_input_history_is
     stream = _ProviderAudioStream(stt=_DummySTT())
     stream.start_time_offset = 30.0
     frame = silence_frame(0.02, 16000)
-    clock = _ConnectionClock(stream._input_clock, 0.0)  # made before any audio
+    clock = _ConnectionClock(stream._session_clock, 0.0)  # made before any audio
 
     await _push_live_audio(stream, 1.0)
     assert clock.start_time_offset == pytest.approx(30.0)
@@ -1491,40 +1391,11 @@ async def test_clock_made_by_a_plugin_keeps_its_origin_when_the_input_history_is
         stream.push_frame(frame)
     await _wait_until_read(stream)
 
-    assert stream._input_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
+    assert stream._session_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
     assert clock.start_time_offset == pytest.approx(30.0)
     recent = 1.0 + 69.5 * frame.duration
     placed = clock.translate_event_timestamps(_transcript(0.0, recent)).alternatives[0]
     assert (placed.start_time, placed.end_time) == pytest.approx((30.0, 30.0 + 700.99))
-    await stream.aclose()
-
-
-async def test_reverse_remap_has_no_stream_position_before_the_retained_history() -> None:
-    """A time older than the retained runs has no position; it must not read later audio."""
-    stream = _ProviderAudioStream(stt=_DummySTT())
-    stream.start_time_offset = 30.0
-    frame = silence_frame(0.02, 16000)
-    await _push_live_audio(stream, 1.0)
-    for _ in range(70):
-        await asyncio.sleep(10.0)
-        stream.push_frame(frame)
-    await _wait_until_read(stream)
-    reverse = stream._input_clock.session_to_stream_timestamps
-
-    assert stream._input_clock._runs[0].pushed_duration > 1.0  # the first run is dropped
-    assert reverse(_transcript(30.2, 30.8).alternatives[0]) is None
-    # a segment in the retained history has a position, unless one of its words is older
-    assert reverse(_transcript(30.0 + 700.98, 30.0 + 700.99).alternatives[0]) is not None
-    old_word = [TimedString("hello", start_time=30.2, end_time=30.8)]
-    stale = _transcript(30.0 + 700.98, 30.0 + 700.99, words=old_word).alternatives[0]
-    assert reverse(stale) is None
-    # a start of 0 is a known time when the end is known
-    assert reverse(_transcript(0.0, 730.99).alternatives[0]) is None
-    # frame 70 was captured from 700.98 to 701.0
-    recent = 1.0 + 69 * frame.duration
-    assert _stream_positions(stream, 30.0 + 700.98, 30.0 + 701.0) == pytest.approx(
-        (recent, recent + frame.duration), abs=1e-4
-    )
     await stream.aclose()
 
 

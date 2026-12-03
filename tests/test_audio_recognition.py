@@ -17,7 +17,7 @@ from livekit.agents.inference.eot.base import (
     TurnDetectorOptions,
     _BaseStreamingTurnDetectorStream,
 )
-from livekit.agents.stt.clock import _ConnectionClock, _InputClock
+from livekit.agents.stt.clock import _ConnectionClock, _SessionClock
 from livekit.agents.utils import aio
 from livekit.agents.vad import VADEvent, VADEventType
 from livekit.agents.voice.agent import ModelSettings
@@ -413,10 +413,10 @@ def test_pipeline_session_start_survives_a_wall_clock_step(
         session_start.wall_timestamp += step  # type: ignore[misc]
 
     # a stream that continues the session reads the same start on both clocks
-    input_clock = _InputClock()
-    input_clock.session_start = session_start
-    assert input_clock.session_start is session_start
-    assert _ConnectionClock(input_clock, 0.0).start_time_offset == 10.0
+    session_clock = _SessionClock()
+    session_clock.session_start = session_start
+    assert session_clock.session_start is session_start
+    assert _ConnectionClock(session_clock, 0.0).start_time_offset == 10.0
 
 
 async def test_reused_stt_pipeline_keeps_input_anchor_and_rebinds_node() -> None:

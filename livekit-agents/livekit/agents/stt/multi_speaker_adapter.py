@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -72,6 +72,10 @@ class MultiSpeakerAdapter(STT):
         return self._stt
 
     @property
+    def _supports_stream_positions(self) -> bool:
+        return self._stt._supports_stream_positions
+
+    @property
     def model(self) -> str:
         return self._stt.model
 
@@ -133,8 +137,12 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
             primary_detection_options=stt._opt,
             primary_format=stt._primary_format,
             background_format=stt._background_format,
-            session_to_stream_timestamps=self._input_clock.session_to_stream_timestamps,
         )
+
+    def _emit_stream_positions(self, start_position: float) -> None:
+        super()._emit_stream_positions(start_position)
+        # the detector measures audio at this stream's positions
+        self._detector._pushed_duration = start_position
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SpeechEvent]) -> None:
         # the wrapped stream already reports usage for this audio and the adapter re-emits it,
@@ -147,13 +155,8 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
 
     async def _run(self) -> None:
         async def _forward_input(stream: RecognizeStream) -> None:
-            seeded = False
             async for frame in self._input_ch:
                 if isinstance(frame, rtc.AudioFrame):
-                    input_clock = self._input_clock
-                    if not seeded and (session_start := input_clock.session_start) is not None:
-                        stream._input_clock.session_start = session_start
-                        seeded = True
                     stream.push_frame(frame)
                     self._detector.push_audio(frame)
                 elif isinstance(frame, self._FlushSentinel):
@@ -166,6 +169,8 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
             async for ev in stream:
                 updated_ev = self._detector.on_stt_event(ev)
                 if updated_ev is not None:
+                    if positions and not self._emits_stream_positions:
+                        updated_ev = self._session_clock.translate_event_timestamps(updated_ev)
                     self._event_ch.send_nowait(updated_ev)
                 elif ev.type == SpeechEventType.FINAL_TRANSCRIPT:
                     # send an empty final transcript to clear the interim results
@@ -178,6 +183,12 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
 
         stream = self._wrapped_stt.stream(language=self._language, conn_options=self._conn_options)
         stream._on_provider_progress = self._mark_provider_progress
+        # The wrapped stream reports stream positions: the detector measures the audio at
+        # them, and this stream's clock, which saw when the audio arrived, maps them to the
+        # session timeline. A stream that reports session times itself is forwarded as is.
+        positions = self._wrapped_stt._supports_stream_positions
+        if positions:
+            stream._emit_stream_positions(self._session_clock.dequeued_duration)
         tasks = [
             asyncio.create_task(
                 _forward_input(stream), name="DiarizationAdapterWrapper.forward_input"
@@ -231,15 +242,11 @@ class _PrimarySpeakerDetector:
         primary_detection_options: NotGivenOr[PrimarySpeakerDetectionOptions] = NOT_GIVEN,
         primary_format: str = "{text}",
         background_format: str = "{text}",
-        session_to_stream_timestamps: Callable[[SpeechData], SpeechData | None] | None = None,
     ):
         """Primary speaker detector. It detects the primary speaker based on RMS,
         formats the primary and background speakers separately, or suppresses the background speaker.
 
-        ``session_to_stream_timestamps`` returns a copy of a transcript with stream
-        positions, or None when no position is known. The detector uses the copy
-        only for RMS lookup and activity timing. Without it, event times are stream
-        positions.
+        Event times are stream positions: the audio duration pushed before them.
 
         Args:
             detect_primary_speaker (bool, optional): Whether to detect primary speaker. Defaults to True.
@@ -255,7 +262,6 @@ class _PrimarySpeakerDetector:
         self._detect_primary = detect_primary_speaker
         self._suppress_background = suppress_background_speaker
         self._opt = primary_detection_options or PrimarySpeakerDetectionOptions()
-        self._session_to_stream_timestamps = session_to_stream_timestamps
 
         if self._suppress_background and not self._detect_primary:
             logger.warning(
@@ -360,29 +366,21 @@ class _PrimarySpeakerDetector:
             # so leave the current primary in place rather than clearing it
             return
 
-        # RMS lookup and speaker decay use stream positions.
-        timing: SpeechData | None = sd
-        if self._session_to_stream_timestamps is not None:
-            timing = self._session_to_stream_timestamps(sd)
-        if timing is None:
-            return
-        end_time = timing.end_time
-
-        rms = self._get_rms_for_timerange(timing.start_time, end_time)
+        rms = self._get_rms_for_timerange(sd.start_time, sd.end_time)
         if rms is None:
             return
 
         # update speaker data
         speaker_id = sd.speaker_id
         if data := self._speaker_data.get(speaker_id):
-            data.last_activity_time = end_time
+            data.last_activity_time = sd.end_time
             data.rms = data.rms * self._opt.rms_smoothing_factor + rms * (
                 1 - self._opt.rms_smoothing_factor
             )
         else:
             self._speaker_data[speaker_id] = _PrimarySpeakerDetector.SpeakerData(
                 speaker_id=speaker_id,
-                last_activity_time=end_time,
+                last_activity_time=sd.end_time,
                 rms=rms,
             )
 

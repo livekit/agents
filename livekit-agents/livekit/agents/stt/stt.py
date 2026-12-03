@@ -36,7 +36,7 @@ from ..types import (
 )
 from ..utils import AudioBuffer, aio, is_given
 from ..utils.audio import calculate_audio_duration
-from .clock import _ConnectionClock, _InputClock
+from .clock import _ConnectionClock, _SessionClock
 
 if TYPE_CHECKING:
     from ..llm.chat_context import MetricsMetadata
@@ -244,6 +244,15 @@ class STT(
     @property
     def requires_timestamp_translation(self) -> bool:
         """Whether the event channel must translate timestamps to the session timeline."""
+        return self._requires_timestamp_translation
+
+    @property
+    def _supports_stream_positions(self) -> bool:
+        """Whether this STT's streams can emit stream positions for a wrapping stream.
+
+        See ``RecognizeStream._emit_stream_positions``. A stream that emits session or
+        wall-clock times itself cannot.
+        """
         return self._requires_timestamp_translation
 
     @abstractmethod
@@ -490,9 +499,10 @@ class RecognizeStream(ABC):
 
     def _init_channels(self, *, translate_timestamps: bool) -> None:
         """Create the input and event channels and the clocks they report to."""
-        self._input_clock = _InputClock()
-        self._connection_clock = _ConnectionClock(self._input_clock, 0.0)
+        self._session_clock = _SessionClock()
+        self._connection_clock = _ConnectionClock(self._session_clock, 0.0)
         self._connection_clock_restart_pending = True
+        self._emits_stream_positions = False
 
         self._input_ch = RecognizeStream._InputChan(
             on_audio_enqueued=self._on_audio_enqueued, on_audio_dequeued=self._on_audio_dequeued
@@ -504,7 +514,7 @@ class RecognizeStream(ABC):
         )
 
     def _on_audio_enqueued(self, duration: float, continues_previous: bool) -> None:
-        self._input_clock.on_audio_enqueued(
+        self._session_clock.on_audio_enqueued(
             duration,
             time.perf_counter(),
             self._connection_clock,
@@ -514,11 +524,26 @@ class RecognizeStream(ABC):
     def _on_audio_dequeued(self, duration: float) -> None:
         if self._connection_clock_restart_pending:
             self._connection_clock_restart_pending = False
-            self._connection_clock = self._input_clock.start_connection()
-        self._input_clock.on_audio_dequeued(duration)
+            self._connection_clock = self._session_clock.start_connection()
+        self._session_clock.on_audio_dequeued(duration)
 
     def _translate_event_timestamps(self, event: SpeechEvent) -> SpeechEvent:
+        if self._emits_stream_positions:
+            return self._connection_clock.translate_event_to_stream_positions(event)
         return self._connection_clock.translate_event_timestamps(event)
+
+    def _emit_stream_positions(self, start_position: float) -> None:
+        """Emit event timestamps as stream positions for the stream that wraps this one.
+
+        A wrapping stream (an adapter) forwards its input here and translates the events
+        to the session timeline with its own clock, which saw when the audio arrived.
+        ``start_position`` is the wrapping stream's position of the first frame it
+        forwards, so this stream's positions continue its positions. Call before the
+        first frame is pushed, and only when ``STT._supports_stream_positions`` is true.
+        """
+        self._session_clock = _SessionClock(start_position)
+        self._connection_clock = _ConnectionClock(self._session_clock, start_position)
+        self._emits_stream_positions = True
 
     def _restart_connection_clock(self) -> None:
         """Start the next connection's clock when its first frame is read.
@@ -556,7 +581,7 @@ class RecognizeStream(ABC):
     def start_time_offset(self, value: float) -> None:
         if value < 0:
             raise ValueError("start_time_offset must be non-negative")
-        self._input_clock.set_session_timeline(value)
+        self._session_clock.set_session_timeline(value)
 
     @property
     def start_time(self) -> float:

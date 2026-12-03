@@ -560,16 +560,68 @@ async def test_primary_speaker_follows_the_audio_across_input_gaps(
         await adapter.aclose()
 
 
+async def test_primary_speaker_is_measured_on_audio_pushed_in_a_burst() -> None:
+    """Audio that arrives at once has no session time of its own, but the detector still
+    measures it: a louder speaker in a burst becomes primary."""
+    provider = _DiarizedSTT()
+    adapter = MultiSpeakerAdapter(stt=provider)
+    stream = adapter.stream(conn_options=_CONN)
+
+    def second_of(amplitude: int) -> list[rtc.AudioFrame]:
+        return [
+            rtc.AudioFrame(
+                data=amplitude.to_bytes(2, "little", signed=True) * 1600,
+                sample_rate=16000,
+                num_channels=1,
+                samples_per_channel=1600,
+            )
+            for _ in range(10)
+        ]
+
+    async def recognize(speaker_id: str, second: int) -> SpeechData:
+        provider.streams[0]._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[_speech_data(speaker_id, second + 0.2, second + 0.8)],
+            )
+        )
+        return (await asyncio.wait_for(stream.__anext__(), timeout=1.0)).alternatives[0]
+
+    try:
+        for frame in second_of(1000):  # speaker A, live
+            await asyncio.sleep(0.1)
+            stream.push_frame(frame)
+        for frame in second_of(3000):  # a louder speaker B, pushed at once
+            stream.push_frame(frame)
+        await asyncio.wait_for(_wait_until_read(provider, 2.0), timeout=1.0)
+
+        assert (await recognize("A", 0)).is_primary_speaker
+        louder = await recognize("B", 1)
+        assert louder.is_primary_speaker
+        # the burst shares the time it was pushed at
+        assert louder.start_time == pytest.approx(louder.end_time, abs=1e-3)
+    finally:
+        await stream.aclose()
+        await adapter.aclose()
+
+
+async def _wait_until_read(provider: _DiarizedSTT, duration: float) -> None:
+    while not provider.streams or provider.streams[0]._session_clock.dequeued_duration < (
+        duration - 1e-6
+    ):
+        await asyncio.sleep(0)
+
+
 @pytest.mark.parametrize("step", [3600.0, -3600.0])
-async def test_wrapped_stream_keeps_the_session_start_across_a_wall_clock_step(
+async def test_adapter_places_results_on_its_timeline_across_a_wall_clock_step(
     step: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The wrapped stream continues the adapter stream's timeline from the same session start."""
+    """The wrapped stream reports stream positions; the adapter places them on its timeline."""
     provider = _DiarizedSTT()
     adapter = MultiSpeakerAdapter(stt=provider)
     stream = adapter.stream(conn_options=_CONN)
     stream.start_time_offset = 30.0
-    session_start = stream._input_clock.session_start
+    session_start = stream._session_clock.session_start
     assert session_start is not None
 
     wall_clock = time.time
@@ -582,10 +634,10 @@ async def test_wrapped_stream_keeps_the_session_start_across_a_wall_clock_step(
             await asyncio.sleep(frame.duration)  # a frame is pushed when its capture ends
             stream.push_frame(frame)
         wrapped = provider.streams[0]
-        while wrapped._input_clock.dequeued_duration < 1.0 - 1e-6:
-            await asyncio.sleep(0)
+        await asyncio.wait_for(_wait_until_read(provider, 1.0), timeout=1.0)
 
-        assert wrapped._input_clock.session_start is session_start
+        assert wrapped._emits_stream_positions
+        assert stream._session_clock.session_start is session_start
         wrapped._event_ch.send_nowait(
             SpeechEvent(
                 type=SpeechEventType.FINAL_TRANSCRIPT,

@@ -35,7 +35,7 @@ def _make_stream(stt: STT | None = None) -> SpeechStream:
     with patch("livekit.agents.stt.stt.asyncio.create_task", side_effect=_fake_create_task):
         stream = stt.stream()
     # place the wall-clock start without declaring an offset
-    stream._input_clock._session_start = _SessionStart.from_wall_timestamp(_INPUT_STARTED_AT)
+    stream._session_clock._session_start = _SessionStart.from_wall_timestamp(_INPUT_STARTED_AT)
     return stream
 
 
@@ -139,7 +139,7 @@ async def test_auto_mode_turn_events():
 
 async def test_timestamps_follow_the_stream_offset():
     stream = _make_stream()
-    stream._input_clock._start_time_offset = 2.0
+    stream._session_clock._start_time_offset = 2.0
     _user_turn(stream)
     stream._process_message(_committed())
 
