@@ -649,6 +649,47 @@ def test_scheduling_warns_when_background_reasoning_ignores_it(
     assert any("rejects scheduling" in r.message for r in caplog.records) == warns
 
 
+@pytest.mark.parametrize(
+    ("thinking_level", "raises"),
+    [(types.ThinkingLevel.LOW, True), (types.ThinkingLevel.MINIMAL, False), (None, False)],
+)
+def test_gemini_4_live_rejects_blocking_tools_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, thinking_level: types.ThinkingLevel | None, raises: bool
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    options: dict[str, Any] = {
+        "model": "gemini-4-live",
+        "thinking_config": types.ThinkingConfig(thinking_level=thinking_level),
+        "tool_behavior": types.Behavior.BLOCKING,
+    }
+
+    if raises:
+        with pytest.raises(ValueError, match="does not support tool_behavior=BLOCKING"):
+            RealtimeModel(**options)
+    else:
+        RealtimeModel(**options)
+
+
+async def test_gemini_4_live_ignores_blocking_update_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _make_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as session:
+        with caplog.at_level(logging.WARNING):
+            session._realtime_model.update_options(tool_behavior=types.Behavior.BLOCKING)
+            session.update_options(tool_behavior=types.Behavior.BLOCKING)
+
+        assert session._opts.tool_behavior == types.Behavior.NON_BLOCKING
+        assert not session._session_should_close.is_set()
+        warnings = [
+            r for r in caplog.records if "tool_behavior=BLOCKING will be ignored" in r.message
+        ]
+        assert len(warnings) == 2
+
+
 @pytest.mark.parametrize("vertexai", [False, True])
 def test_function_response_scheduling_only_for_gemini_api(vertexai: bool) -> None:
     """Vertex AI rejects `scheduling`, so it is set only for the Gemini API."""

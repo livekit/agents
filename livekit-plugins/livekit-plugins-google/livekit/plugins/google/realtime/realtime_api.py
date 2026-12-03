@@ -162,11 +162,11 @@ def _warn_vertex_scheduling_unsupported() -> None:
 
 
 # Above MINIMAL thinking, the Gemini API closes these models' sessions with 1007 on any tool
-# response that sets `scheduling`, whatever its value (#8911).
+# response that sets `scheduling`, whatever its value (#8911), and rejects BLOCKING tools.
 MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
 
 
-def _rejects_response_scheduling(
+def _thinks_above_minimal(
     model: str, use_vertexai: bool, thinking_config: NotGivenOr[types.ThinkingConfig]
 ) -> bool:
     if use_vertexai or not any(tag in model for tag in MODELS_WITH_BACKGROUND_REASONING):
@@ -176,6 +176,13 @@ def _rejects_response_scheduling(
     return thinking_config.thinking_level not in (
         types.ThinkingLevel.MINIMAL,
         types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+    )
+
+
+def _warn_blocking_rejected_by_thinking(model: str) -> None:
+    logger.warning(
+        f"tool_behavior=BLOCKING will be ignored: '{model}' rejects BLOCKING tools when "
+        "thinking_level is above MINIMAL."
     )
 
 
@@ -367,7 +374,7 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere. gemini-4-live rejects BLOCKING when thinking_level is above MINIMAL.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
             use_parameters_json_schema (bool, optional): Whether to declare function tools with `parameters_json_schema` instead of the simplified Gemini schema in `parameters`. The JSON schema keeps keywords the simplified one drops, such as `additionalProperties` on free-form object arguments. Defaults to True on Gemini 3.1 Flash Live and Gemini 3.8 Live, and to False elsewhere.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
@@ -467,10 +474,14 @@ class RealtimeModel(llm.RealtimeModel):
                 "Omit thinking_level or use 'gemini-3.8-live-extended-thinking'."
             )
 
-        if is_given(tool_response_scheduling) and _rejects_response_scheduling(
-            model, use_vertexai, thinking_config
-        ):
-            _warn_scheduling_rejected_by_thinking(model)
+        if _thinks_above_minimal(model, use_vertexai, thinking_config):
+            if tool_behavior == types.Behavior.BLOCKING:
+                raise ValueError(
+                    f"Model '{model}' does not support tool_behavior=BLOCKING when thinking_level "
+                    "is above MINIMAL. Use NON_BLOCKING or lower thinking_level to MINIMAL."
+                )
+            if is_given(tool_response_scheduling):
+                _warn_scheduling_rejected_by_thinking(model)
 
         self._opts = _RealtimeOptions(
             model=model,
@@ -556,7 +567,12 @@ class RealtimeModel(llm.RealtimeModel):
             self._opts.temperature = temperature
 
         if is_given(tool_behavior):
-            self._opts.tool_behavior = tool_behavior
+            if tool_behavior == types.Behavior.BLOCKING and _thinks_above_minimal(
+                self._opts.model, self._opts.vertexai, self._opts.thinking_config
+            ):
+                _warn_blocking_rejected_by_thinking(self._opts.model)
+            else:
+                self._opts.tool_behavior = tool_behavior
 
         if is_given(tool_response_scheduling):
             self._opts.tool_response_scheduling = tool_response_scheduling
@@ -720,8 +736,11 @@ class RealtimeSession(llm.RealtimeSession):
             should_restart = True
 
         if is_given(tool_behavior) and self._opts.tool_behavior != tool_behavior:
-            self._opts.tool_behavior = tool_behavior
-            should_restart = True
+            if tool_behavior == types.Behavior.BLOCKING and self._above_minimal_thinking():
+                _warn_blocking_rejected_by_thinking(self._opts.model)
+            else:
+                self._opts.tool_behavior = tool_behavior
+                should_restart = True
 
         if (
             is_given(tool_response_scheduling)
@@ -730,7 +749,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._opts.tool_response_scheduling = tool_response_scheduling
             if self._opts.vertexai:
                 _warn_vertex_scheduling_unsupported()
-            elif _rejects_response_scheduling(
+            elif _thinks_above_minimal(
                 self._opts.model, self._opts.vertexai, self._opts.thinking_config
             ):
                 _warn_scheduling_rejected_by_thinking(self._opts.model)
@@ -823,8 +842,8 @@ class RealtimeSession(llm.RealtimeSession):
 
         self._sync_chat_ctx(chat_ctx)
 
-    def _scheduling_rejected(self) -> bool:
-        return _rejects_response_scheduling(
+    def _above_minimal_thinking(self) -> bool:
+        return _thinks_above_minimal(
             self._opts.model, self._opts.vertexai, self._opts.thinking_config
         )
 
@@ -833,11 +852,11 @@ class RealtimeSession(llm.RealtimeSession):
         return (
             not self._opts.vertexai
             and self._opts.tool_behavior == types.Behavior.NON_BLOCKING
-            and not self._scheduling_rejected()
+            and not self._above_minimal_thinking()
         )
 
     def _tool_response_scheduling(self) -> NotGivenOr[types.FunctionResponseScheduling]:
-        if self._scheduling_rejected():
+        if self._above_minimal_thinking():
             return NOT_GIVEN
         return self._opts.tool_response_scheduling
 
@@ -869,7 +888,7 @@ class RealtimeSession(llm.RealtimeSession):
             ):
                 fix = (
                     "lower thinking_level to MINIMAL"
-                    if self._scheduling_rejected()
+                    if self._above_minimal_thinking()
                     else "pass tool_behavior=NON_BLOCKING"
                 )
                 logger.warning(
