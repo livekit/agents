@@ -44,7 +44,6 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import AudioBuffer, is_given
-from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.io import TimedString
 
@@ -799,17 +798,7 @@ class SpeechStream(stt.SpeechStream):
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
             while True:
-                try:
-                    msg = await monitor.receive()
-                except WebSocketCloseError as e:
-                    # the monitor raises for standard close codes; log them like the others
-                    logger.warning(
-                        "AssemblyAI WebSocket closed unexpectedly session=%s code=%s reason=%s",
-                        self._session_id,
-                        e.close_code,
-                        e.body,
-                    )
-                    raise
+                msg = await monitor.receive()
 
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
