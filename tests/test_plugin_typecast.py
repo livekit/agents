@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+from aiohttp import ClientSession
 from aiohttp.http import SERVER_SOFTWARE
 
 from livekit.agents import APIConnectionError, APIConnectOptions, APIError, tts
@@ -216,6 +217,13 @@ async def test_synthesize_posts_to_timestamp_endpoint_and_emits_audio_and_word_a
         item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
     ]
     assert [(str(item), item.start_time, item.end_time) for item in timed] == [("Hello", 0.0, 0.25)]
+
+
+@pytest.mark.parametrize("header", ["User-Agent", "user-agent", "uSeR-aGeNt"])
+async def test_user_agent_respects_case_insensitive_aiohttp_opt_out(header: str) -> None:
+    async with ClientSession(skip_auto_headers=[header]) as session:
+        headers = typecast_tts._request_headers(session, "test-key")
+    assert headers["User-Agent"] == f"livekit-plugins-typecast/{__version__}"
 
 
 async def test_synthesize_includes_configured_request_options_and_normalizes_base_url() -> None:

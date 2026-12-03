@@ -65,7 +65,7 @@ _USER_AGENT = f"livekit-plugins-typecast/{__version__}"
 
 def _request_headers(session: aiohttp.ClientSession, api_key: str) -> dict[str, str]:
     base = session.headers.get(aiohttp.hdrs.USER_AGENT)
-    if base is None and aiohttp.hdrs.USER_AGENT not in session.skip_auto_headers:
+    if base is None and not any(name.lower() == "user-agent" for name in session.skip_auto_headers):
         base = SERVER_SOFTWARE
     return {
         AUTHORIZATION_HEADER: api_key,
