@@ -97,8 +97,10 @@ logger.warning(
 )
 ```
 
-Keys in `extra` must not be `LogRecord` attribute names, such as `name`, `message`, `args`,
-`module`, or `filename`. If they are, `logging` raises `KeyError`.
+Do not use a built-in `LogRecord` attribute, such as `name`, `message`, `args`, `module`, or
+`filename`, as a key in `extra`. The log call raises `KeyError` ("Attempt to overwrite 'name' in
+LogRecord"), so the line is not logged and the caller gets an exception. Use a more specific key,
+such as `model_name`.
 
 ### Must fix
 
