@@ -14,6 +14,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 
 from .log import logger
 
@@ -143,7 +144,7 @@ class AvatarioAPI:
                         "status_code": e.status_code,
                         "retryable": e.retryable,
                         "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
+                        ATTR_ERROR_TYPE: type(e).__name__,
                     },
                 )
             except Exception as e:

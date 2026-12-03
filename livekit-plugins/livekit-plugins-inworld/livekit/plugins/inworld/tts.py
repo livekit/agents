@@ -36,7 +36,7 @@ from livekit.agents._exceptions import (
     APIStatusError,
     APITimeoutError,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -558,7 +558,7 @@ class _InworldConnection:
             except Exception as e:
                 logger.debug(
                     "failed to close Inworld TTS WebSocket",
-                    extra={ATTR_LK_ERROR: str(e), "error_type": type(e).__name__},
+                    extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                 )
 
     async def aclose(self) -> None:
@@ -1102,7 +1102,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 extra={
                     "context_id": context_id,
                     ATTR_LK_ERROR: str(e),
-                    "error_type": type(e).__name__,
+                    ATTR_ERROR_TYPE: type(e).__name__,
                 },
             )
             connection.close_context(context_id, cancel=True)

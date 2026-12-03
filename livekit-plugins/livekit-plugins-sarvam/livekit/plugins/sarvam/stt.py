@@ -46,7 +46,7 @@ from livekit.agents import (
     stt,
     utils,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -1708,7 +1708,7 @@ class SpeechStream(stt.SpeechStream):
                                 **self._build_log_context(),
                                 "lk.pii.raw_data": msg.data,
                                 ATTR_LK_ERROR: str(e),
-                                "error_type": type(e).__name__,
+                                ATTR_ERROR_TYPE: type(e).__name__,
                             },
                         )
                         continue  # Skip malformed message

@@ -36,6 +36,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.stt import SpeechData
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -898,7 +899,7 @@ class SpeechStream(stt.RecognizeStream):
             except (AttributeError, OverflowError, TypeError, ValueError) as e:
                 logger.warning(
                     "ignoring malformed Reson8 turn payload",
-                    extra={"error_type": type(e).__name__, "lk.pii.message": msg},
+                    extra={ATTR_ERROR_TYPE: type(e).__name__, "lk.pii.message": msg},
                 )
                 return
 

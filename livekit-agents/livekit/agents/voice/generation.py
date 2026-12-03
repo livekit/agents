@@ -907,7 +907,7 @@ async def _execute_tools_task(
 
             if (function_tool := tool_ctx.function_tools.get(fnc_call.name)) is None:
                 logger.warning(
-                    "ignoring call to an unknown AI function",
+                    "ignoring call to an unknown tool",
                     extra={"function": fnc_call.name, "speech_id": speech_handle.id},
                 )
                 _tool_completed(
@@ -925,7 +925,7 @@ async def _execute_tools_task(
 
             if not isinstance(function_tool, llm.FunctionTool | llm.RawFunctionTool):
                 logger.error(
-                    "received an unsupported AI tool type",
+                    "received an unsupported tool type",
                     extra={
                         "function": fnc_call.name,
                         "speech_id": speech_handle.id,
@@ -950,7 +950,7 @@ async def _execute_tools_task(
                 raw_args = llm_utils.parse_function_arguments(json_args)
             except ValueError as e:
                 logger.warning(
-                    "invalid arguments for AI function",
+                    "invalid tool arguments",
                     extra={
                         "function": fnc_call.name,
                         "lk.pii.arguments": fnc_call.arguments,
@@ -1206,7 +1206,7 @@ def make_tool_output(
         other_outputs = [item for item in output if not isinstance(item, Agent)]
         if len(agent_tasks) > 1:
             logger.error(
-                "AI function returned multiple AgentTask instances; ignoring its output",
+                "tool returned more than one agent; ignoring its output",
                 extra={
                     "call_id": fnc_call.call_id,
                     "lk.pii.output": output,

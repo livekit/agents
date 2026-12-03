@@ -857,7 +857,7 @@ class AudioRecognition:
                 if isinstance(result, Exception):
                     logger.warning(
                         "failed to commit the final user turn while closing",
-                        extra={"error_type": type(result).__name__},
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._stt_pipeline is not None:
@@ -880,7 +880,7 @@ class AudioRecognition:
                 if isinstance(result, Exception):
                     logger.warning(
                         "failed to complete the final user turn while closing",
-                        extra={"error_type": type(result).__name__},
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._turn_detector_stream is not None:

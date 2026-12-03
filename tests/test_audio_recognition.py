@@ -16,6 +16,7 @@ from livekit.agents.inference.eot.base import (
     TurnDetectorOptions,
     _BaseStreamingTurnDetectorStream,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.utils import aio
 from livekit.agents.vad import VADEvent, VADEventType
 from livekit.agents.voice.agent import ModelSettings
@@ -130,7 +131,7 @@ async def test_aclose_logs_failed_turn_task(
 
     [record] = [r for r in caplog.records if r.getMessage() == warning]
     assert record.exc_info is None
-    assert record.error_type == "RuntimeError"
+    assert record.__dict__[ATTR_ERROR_TYPE] == "RuntimeError"
 
 
 @pytest.mark.parametrize(("is_recording", "expected_end_count"), [(True, 1), (False, 0)])

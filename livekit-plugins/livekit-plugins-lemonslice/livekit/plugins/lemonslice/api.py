@@ -18,7 +18,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .meeting.room import JoinMeetingResult
@@ -287,7 +287,7 @@ class LemonSliceAPI:
                     elif isinstance(e, APIConnectionError):
                         logger.warning(
                             "failed to call LemonSlice api",
-                            extra={ATTR_LK_ERROR: str(e), "error_type": type(e).__name__},
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
                     else:
                         logger.exception("failed to call lemonslice api")

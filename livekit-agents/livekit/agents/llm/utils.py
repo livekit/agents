@@ -698,7 +698,7 @@ def prepare_function_arguments(
             args_dict = parse_function_arguments(json_arguments)
         except ValueError as e:
             logger.error(
-                "failed to parse AI function arguments",
+                "failed to parse tool arguments",
                 extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
             )
             raise ToolError(f"Error parsing arguments for `{fnc.info.name}`: {e}") from e
@@ -717,13 +717,13 @@ def prepare_function_arguments(
         raise
     except (pydantic.ValidationError, ValueError, TypeError) as e:
         logger.error(
-            "failed to parse AI function arguments",
+            "failed to parse tool arguments",
             extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
         )
         raise ToolError(f"Error parsing arguments for `{fnc.info.name}`: {e}") from e
     except Exception:
         logger.exception(
-            "failed to parse AI function arguments",
+            "failed to parse tool arguments",
             extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
         )
         raise
@@ -999,7 +999,7 @@ def make_function_call_output(
 
     if not _is_valid_function_output(output):
         logger.error(
-            "AI function returned an invalid output",
+            "tool returned an invalid output",
             extra={"call_id": fnc_call.call_id, "lk.pii.output": output, "function": fnc_call.name},
         )
         return FunctionCallResult(
@@ -1047,9 +1047,7 @@ async def execute_function_call(
 
     function_tool = tool_ctx.function_tools.get(tool_call.name)
     if function_tool is None:
-        logger.warning(
-            "ignoring call to an unknown AI function", extra={"function": tool_call.name}
-        )
+        logger.warning("ignoring call to an unknown tool", extra={"function": tool_call.name})
         # Name the available tools so the model can self-correct
         msg = (
             f"Unknown function: {tool_call.name} - available tools: "
@@ -1084,7 +1082,7 @@ async def execute_function_call(
     except Exception as e:
         if not isinstance(e, ToolError):
             logger.exception(
-                "AI function execution failed",
+                "tool execution failed",
                 extra={
                     "call_id": tool_call.call_id,
                     "lk.pii.arguments": tool_call.arguments,

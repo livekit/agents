@@ -4693,7 +4693,7 @@ class AgentActivity(RecognitionHooks):
                     "failed to update the chat context before generating the reply",
                     exc_info=e,
                     extra={
-                        "error_type": type(e).__name__,
+                        trace_types.ATTR_ERROR_TYPE: type(e).__name__,
                         "error_code": e.code,
                     },
                 )
@@ -5375,7 +5375,7 @@ class AgentActivity(RecognitionHooks):
                         "failed to sync the tool results of an interrupted generation",
                         exc_info=e,
                         extra={
-                            "error_type": type(e).__name__,
+                            trace_types.ATTR_ERROR_TYPE: type(e).__name__,
                             "error_code": e.code,
                         },
                     )
@@ -5495,7 +5495,7 @@ class AgentActivity(RecognitionHooks):
                         "failed to update chat context before generating the function calls results",
                         exc_info=e,
                         extra={
-                            "error_type": type(e).__name__,
+                            trace_types.ATTR_ERROR_TYPE: type(e).__name__,
                             "error_code": e.code,
                         },
                     )

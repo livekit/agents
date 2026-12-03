@@ -28,9 +28,9 @@ logging.setLoggerClass(_logger_class)
 
 def _exception_log_fields(error: BaseException) -> dict[str, str]:
     """Keep the exception type visible and the exception text redactable."""
-    from .telemetry.trace_types import ATTR_LK_ERROR
+    from .telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
-    return {ATTR_LK_ERROR: str(error), "error_type": type(error).__name__}
+    return {ATTR_LK_ERROR: str(error), ATTR_ERROR_TYPE: type(error).__name__}
 
 
 # LiveKit Cloud injects LIVEKIT_REGION_NAME into deployed agents (e.g. "ca-central").

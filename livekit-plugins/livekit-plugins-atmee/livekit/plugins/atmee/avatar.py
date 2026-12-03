@@ -30,6 +30,7 @@ from livekit.agents import (
     NotGivenOr,
     get_job_context,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -442,7 +443,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
                     extra={
                         "session_id": self.session_id,
                         "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
+                        ATTR_ERROR_TYPE: type(e).__name__,
                     },
                 )
                 return
@@ -452,7 +453,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
                     extra={
                         "session_id": self.session_id,
                         "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
+                        ATTR_ERROR_TYPE: type(e).__name__,
                     },
                 )
                 return

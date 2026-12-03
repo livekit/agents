@@ -957,7 +957,7 @@ def test_exception_text_in_pii_extra_is_redacted(
     translated = _TraceLevelLoggingHandler()._translate(record)
     assert secret not in str(translated.body)
     attributes = dict(translated.attributes or {})
-    assert attributes["error_type"] == "ValueError"
+    assert attributes[trace_types.ATTR_ERROR_TYPE] == "ValueError"
     if redaction_enabled:
         assert "lk.pii.error" not in attributes
     else:

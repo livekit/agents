@@ -11,7 +11,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 
@@ -109,7 +109,7 @@ class KeyframeAPI:
                     if isinstance(e, APIConnectionError):
                         logger.warning(
                             "failed to call Keyframe API",
-                            extra={ATTR_LK_ERROR: str(e), "error_type": type(e).__name__},
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
                     else:
                         logger.exception("failed to call Keyframe API")

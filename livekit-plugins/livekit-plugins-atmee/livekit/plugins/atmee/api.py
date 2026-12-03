@@ -40,6 +40,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.utils import is_given
 
 from .log import logger
@@ -341,7 +342,7 @@ class AtmeeAPI:
                 extra={
                     "avatar_id": avatar_id,
                     "lk.pii.error": str(e),
-                    "error_type": type(e).__name__,
+                    ATTR_ERROR_TYPE: type(e).__name__,
                 },
             )
             return _START_TOTAL_TIMEOUT["v2"][wait_for]

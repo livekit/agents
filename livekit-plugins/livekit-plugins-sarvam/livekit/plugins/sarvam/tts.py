@@ -46,7 +46,7 @@ from livekit.agents import (
     tts,
     utils,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .models import (
@@ -663,7 +663,7 @@ class TTS(tts.TTS):
                     except Exception as e:
                         logger.debug(
                             "Sarvam TTS keepalive ping failed; evicting connection from pool",
-                            extra={ATTR_LK_ERROR: str(e), "error_type": type(e).__name__},
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
                         with contextlib.suppress(Exception):
                             self._pool.remove(ws)

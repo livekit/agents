@@ -13,6 +13,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 
 from .errors import DIDException
 from .log import logger
@@ -85,7 +86,7 @@ class DIDAPI:
                     "D-ID API request failed",
                     extra={
                         "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
+                        ATTR_ERROR_TYPE: type(e).__name__,
                         "attempt": attempt + 1,
                         "max_attempts": num_attempts,
                     },

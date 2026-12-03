@@ -11,6 +11,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 
 from .log import logger
 from .types import PersonaConfig, SessionOptions
@@ -176,7 +177,7 @@ class AnamAPI:
                         "Anam API request failed",
                         extra={
                             "lk.pii.error": str(e),
-                            "error_type": type(e).__name__,
+                            ATTR_ERROR_TYPE: type(e).__name__,
                             "attempt": attempt + 1,
                         },
                     )
@@ -188,7 +189,7 @@ class AnamAPI:
                         "Anam API request failed",
                         extra={
                             "lk.pii.error": str(e),
-                            "error_type": type(e).__name__,
+                            ATTR_ERROR_TYPE: type(e).__name__,
                             "attempt": attempt + 1,
                         },
                     )

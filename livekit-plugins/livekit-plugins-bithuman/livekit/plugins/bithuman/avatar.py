@@ -26,7 +26,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
@@ -689,7 +689,7 @@ class AvatarSession(BaseAvatarSession):
                     extra={
                         "attempt": attempt + 1,
                         ATTR_LK_ERROR: str(e),
-                        "error_type": type(e).__name__,
+                        ATTR_ERROR_TYPE: type(e).__name__,
                     },
                 )
                 if attempt >= self._conn_options.max_retry:

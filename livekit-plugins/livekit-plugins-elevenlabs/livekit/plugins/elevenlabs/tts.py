@@ -39,7 +39,7 @@ from livekit.agents import (
     tts,
     utils,
 )
-from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.tokenize.basic import split_words
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
@@ -432,7 +432,7 @@ class TTS(tts.TTS):
                             extra={
                                 "status_code": exc.status_code,
                                 ATTR_LK_ERROR: str(exc),
-                                "error_type": type(exc).__name__,
+                                ATTR_ERROR_TYPE: type(exc).__name__,
                             },
                         )
                         return
@@ -1290,7 +1290,7 @@ class _DialogueConnection(_Connection):
                 extra={
                     "exception_type": type(e).__name__,
                     ATTR_LK_ERROR: str(e),
-                    "error_type": type(e).__name__,
+                    ATTR_ERROR_TYPE: type(e).__name__,
                 },
             )
         finally:
@@ -1410,7 +1410,7 @@ class _DialogueConnection(_Connection):
                 extra={
                     "exception_type": type(e).__name__,
                     ATTR_LK_ERROR: str(e),
-                    "error_type": type(e).__name__,
+                    ATTR_ERROR_TYPE: type(e).__name__,
                 },
             )
             for ctx in self._context_data.values():
