@@ -405,6 +405,42 @@ async def test_service_error_obeys_retry_policy(monkeypatch, error, status_code,
         await provider.aclose()
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "status_code", "retryable"),
+    [
+        ({"fault": "client"}, 400, False),
+        ({"fault": "server"}, 500, True),
+        ({"fault": "client", "is_throttling_error": True}, 429, True),
+        ({"fault": "client", "is_timeout_error": True}, 408, True),
+    ],
+)
+async def test_unmodeled_call_error_obeys_retry_policy(monkeypatch, kwargs, status_code, retryable):
+    from smithy_core.exceptions import CallError
+
+    provider, stream, transport = _make_stream(
+        monkeypatch, output_error=CallError("detail", **kwargs), max_retry=2
+    )
+    errors = []
+    provider.on("error", errors.append)
+    try:
+        if retryable:
+            # the fake error is one-shot, so the retry recovers
+            await asyncio.wait_for(transport.restarted.wait(), 1)
+            assert errors[0].recoverable
+        else:
+            with pytest.raises(APIStatusError):
+                async for _ in stream:
+                    pass
+            assert len(transport.configs) == 1
+            assert not errors[0].recoverable
+        assert errors[0].error.status_code == status_code
+        assert errors[0].error.body == "detail"
+        assert errors[0].error.retryable is retryable
+    finally:
+        await stream.aclose()
+        await provider.aclose()
+
+
 async def test_input_stream_closed_when_await_output_fails(monkeypatch):
     provider, stream, transport = _make_stream(monkeypatch, max_retry=0)
 

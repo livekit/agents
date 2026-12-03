@@ -64,6 +64,7 @@ try:
     )
     from smithy_core.aio.identity import ChainedIdentityResolver
     from smithy_core.aio.interfaces.eventstream import EventPublisher, EventReceiver
+    from smithy_core.exceptions import CallError
     from smithy_http.aio.crt import AWSCRTHTTPClient
 
     _AWS_SDK_AVAILABLE = True
@@ -412,6 +413,22 @@ class SpeechStream(stt.SpeechStream):
                 f"AWS Transcribe failed ({type(e).__name__})",
                 status_code=status_code,
                 body=e.message,
+            ) from None
+        except CallError as e:
+            # Errors the service model doesn't name, such as a 403 for rejected credentials.
+            # The SDK sets fault from the HTTP status: client below 500, server otherwise.
+            if e.is_throttling_error:
+                status_code = 429
+            elif e.is_timeout_error:
+                status_code = 408
+            elif e.fault == "server":
+                status_code = 500
+            elif e.fault == "client":
+                status_code = 400
+            else:
+                raise APIConnectionError(f"AWS Transcribe failed: {e.message}") from e
+            raise APIStatusError(
+                "AWS Transcribe failed", status_code=status_code, body=e.message
             ) from None
         finally:
             # Close the input stream even if await_output() failed before the tasks started.
