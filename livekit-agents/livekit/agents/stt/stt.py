@@ -520,17 +520,12 @@ class RecognizeStream(ABC):
     def _translate_event_timestamps(self, event: SpeechEvent) -> SpeechEvent:
         return self._connection_clock.translate_event_timestamps(event)
 
-    def _restart_connection_clock(self, *, replayed_duration: float = 0.0) -> None:
+    def _restart_connection_clock(self) -> None:
         """Start the next connection's clock when its first frame is read.
 
-        Keep the previous connection's mapping until then. ``replayed_duration`` is
-        audio already read from the input that the next connection is sent first; its
-        clock then starts now, that many seconds before the next frame.
+        Keep the previous connection's mapping until then. A connection is never sent
+        audio read before the restart: audio a connection read is lost with it.
         """
-        if replayed_duration > 0:
-            self._connection_clock_restart_pending = False
-            self._connection_clock = self._input_clock.start_connection(replayed_duration)
-            return
         self._connection_clock_restart_pending = True
 
     @property

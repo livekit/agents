@@ -41,11 +41,7 @@ def _bare_stream(**conn: Any) -> sarvam_stt.SpeechStream:
     stream._build_log_context = lambda: {}  # type: ignore[method-assign]
     stream._maybe_set_server_request_id = lambda data: None  # type: ignore[method-assign]
     stream._opts = SimpleNamespace(sample_rate=16000)  # type: ignore[assignment]
-    stream._recent_audio = bytearray()
     stream._audio_buffer = []
-    stream._sent_samples = 0
-    stream._end_speech_sample = None
-    stream._release_at_end_speech = False
     return stream
 
 
@@ -1005,7 +1001,7 @@ async def test_end_input_after_an_unanswered_reconnect_closes_cleanly(
 
 
 @pytest.mark.virtual_time
-async def test_reconnect_carries_buffered_audio_over(
+async def test_reconnect_sends_buffered_audio_to_the_old_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session, stt = _reconnect_stt(monkeypatch)
@@ -1017,31 +1013,30 @@ async def test_reconnect_carries_buffered_audio_over(
     await _wait_until(lambda: len(stream._audio_buffer) > 0)
     stream.update_options(language="hi-IN", model="saaras:v4")
     await _wait_until(lambda: len(session.sockets) == 2)
-    assert session.sockets[0].audio() == b""  # speech starting here isn't cut off
+    assert session.sockets[0].audio() == first.data.tobytes()
 
-    second = _pcm_frame(30, 2)
+    second = _pcm_frame(50, 2)
     stream.push_frame(second)
     new = session.sockets[1]
     await _wait_until(lambda: len(new.audio()) > 0)
-    # one 50 ms chunk: all of the first frame, then the start of the second
-    assert new.audio() == (first.data.tobytes() + second.data.tobytes())[: 800 * 2]
+    assert new.audio() == second.data.tobytes()
 
-    # the carried frame was the stream's first audio, so the new clock starts at 0
+    # the new connection's clock starts at its first frame, 30 ms into the input
     await stream._handle_transcript_data(
-        {"data": {"transcript": "नमस्ते", "language_code": "hi-IN", "speech_end": 1.0}}
+        {"data": {"transcript": "नमस्ते", "language_code": "hi-IN", "speech_end": 0.05}}
     )
     _, final = await _next_events(stream, 2)
-    assert final.alternatives[0].end_time == pytest.approx(1.0)
+    assert final.alternatives[0].end_time == pytest.approx(0.08)
 
     await stream.aclose()
     await stt.aclose()
 
 
 @pytest.mark.virtual_time
-async def test_reconnect_replays_audio_sent_since_the_last_utterance(
+async def test_reconnect_does_not_send_audio_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Speech Sarvam's VAD hadn't reported yet reaches the new connection, on time."""
+    """Audio sent before a reconnect stays with the old connection."""
     session, stt = _reconnect_stt(monkeypatch)
     stream = stt.stream()
     await _wait_until(lambda: len(session.sockets) == 1)
@@ -1053,206 +1048,12 @@ async def test_reconnect_replays_audio_sent_since_the_last_utterance(
 
     stream.update_options(language="hi-IN", model="saaras:v4")
     await _wait_until(lambda: len(session.sockets) == 2)
-    new = session.sockets[1]
-    await _wait_until(lambda: len(new.audio()) == len(onset.data.tobytes()))
-    assert new.audio() == onset.data.tobytes()
-
-    # a transcript of the replay, before any new frame is read, lands where the audio was
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": 0.08}}
-    )
-    _, final = await _next_events(stream, 2)
-    assert final.alternatives[0].end_time == pytest.approx(0.08)
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_reconnect_replays_at_most_half_a_second(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    audio = _pcm_frame(1000, 1)
-    stream.push_frame(audio)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(audio.data.tobytes()))
-
-    stream.update_options(language="hi-IN", model="saaras:v4")
-    await _wait_until(lambda: len(session.sockets) == 2)
+    after = _pcm_frame(50, 2)
+    stream.push_frame(after)
     new = session.sockets[1]
     await _wait_until(lambda: len(new.audio()) > 0)
-    assert new.audio() == audio.data.tobytes()[-8000 * 2 :]
-    # the replay starts 0.5 s into the input
-    assert stream._connection_clock._start_position == pytest.approx(0.5)
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-def test_each_connection_recomputes_where_it_starts() -> None:
-    """A connection starts as far back as the audio carried into it."""
-    stream = _bare_stream()
-    assert stream._carry_audio_into_next_connection() == 0.0
-
-    stream._sent_samples = 1600
-    stream._recent_audio += np.full(800, 1, dtype=np.int16).tobytes()
-    stream._audio_buffer.extend([2] * 160)
-    # 800 replayed samples and 160 never sent
-    assert stream._carry_audio_into_next_connection() == pytest.approx(0.06)
-    assert stream._audio_buffer == [1] * 800 + [2] * 160  # replay goes out first
-    assert stream._sent_samples == 0
-
-
-@pytest.mark.virtual_time
-async def test_reconnect_does_not_replay_a_finished_utterance(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    speech = _pcm_frame(100, 1)
-    stream.push_frame(speech)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(speech.data.tobytes()))
-    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
-    await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": 0.1}}
-    )
-
-    stream.update_options(language="hi-IN", model="saaras:v4")
-    await _wait_until(lambda: len(session.sockets) == 2)
-    await asyncio.sleep(0.05)
-    assert session.sockets[1].audio() == b""  # already transcribed on the old connection
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_reconnect_keeps_the_next_utterance_onset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Audio after the finished utterance's end is replayed, even if sent before its events."""
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    audio = _pcm_frame(100, 1)  # utterance A ends at 60 ms, B starts in the last 40 ms
-    stream.push_frame(audio)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(audio.data.tobytes()))
-    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
-    await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": 0.06}}
-    )
-
-    stream.update_options(language="hi-IN", model="saaras:v4")
-    await _wait_until(lambda: len(session.sockets) == 2)
-    more = _pcm_frame(10, 2)
-    stream.push_frame(more)
-    new = session.sockets[1]
-    await _wait_until(lambda: len(new.audio()) > 0)
-    assert new.audio() == audio.data.tobytes()[-640 * 2 :] + more.data.tobytes()
-    assert stream._connection_clock._start_position == pytest.approx(0.06)
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-@pytest.mark.parametrize("speech_end", [None, 0.0])
-@pytest.mark.virtual_time
-async def test_reconnect_keeps_the_onset_when_the_transcript_has_no_speech_end(
-    monkeypatch: pytest.MonkeyPatch, speech_end: float | None
-) -> None:
-    """Without a speech_end, only audio sent by the time of END_SPEECH counts as covered."""
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    first = _pcm_frame(100, 1)
-    stream.push_frame(first)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(first.data.tobytes()))
-    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
-    await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
-
-    onset = _pcm_frame(50, 2)  # the next turn starts before the transcript arrives
-    stream.push_frame(onset)
-    sent = len(first.data.tobytes()) + len(onset.data.tobytes())
-    await _wait_until(lambda: len(session.sockets[0].audio()) == sent)
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": speech_end}}
-    )
-
-    stream.update_options(language="hi-IN", model="saaras:v4")
-    await _wait_until(lambda: len(session.sockets) == 2)
-    new = session.sockets[1]
-    await _wait_until(lambda: len(new.audio()) > 0)
-    # the finished utterance isn't replayed, only the next turn's onset
-    assert new.audio() == onset.data.tobytes()
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_reconnect_keeps_the_onset_when_the_transcript_comes_before_end_speech(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A transcript with no speech_end and no END_SPEECH yet doesn't claim later audio."""
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    first = _pcm_frame(100, 1)
-    stream.push_frame(first)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(first.data.tobytes()))
-    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
-    onset = _pcm_frame(50, 2)
-    stream.push_frame(onset)
-    sent = len(first.data.tobytes()) + len(onset.data.tobytes())
-    await _wait_until(lambda: len(session.sockets[0].audio()) == sent)
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": 0.0}}
-    )
-    assert len(stream._recent_audio) == sent  # nothing proves any of it was covered
-
-    # once END_SPEECH arrives, what was sent by then counts as covered
-    await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
-    assert len(stream._recent_audio) == 0
-
-    await stream.aclose()
-    await stt.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_a_later_speech_end_cancels_the_wait_for_end_speech(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session, stt = _reconnect_stt(monkeypatch)
-    stream = stt.stream()
-    await _wait_until(lambda: len(session.sockets) == 1)
-
-    first = _pcm_frame(100, 1)
-    stream.push_frame(first)
-    await _wait_until(lambda: len(session.sockets[0].audio()) == len(first.data.tobytes()))
-    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "हाँ", "language_code": "hi-IN", "speech_end": 0.0}}
-    )
-    await stream._handle_transcript_data(
-        {"data": {"transcript": "जी", "language_code": "hi-IN", "speech_end": 0.1}}
-    )
-    onset = _pcm_frame(50, 2)  # the next turn starts before END_SPEECH arrives
-    stream.push_frame(onset)
-    sent = len(first.data.tobytes()) + len(onset.data.tobytes())
-    await _wait_until(lambda: len(session.sockets[0].audio()) == sent)
-    await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
-
-    assert bytes(stream._recent_audio) == onset.data.tobytes()
+    assert new.audio() == after.data.tobytes()
+    assert stream._connection_clock._start_position == pytest.approx(0.1)
 
     await stream.aclose()
     await stt.aclose()

@@ -1849,9 +1849,10 @@ async def test_live_session_error_leaves_unread_input_for_the_retry(http) -> Non
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize("interruption", ["connect_fails", "options_change"])
-async def test_live_frame_that_wakes_an_idle_stream_starts_the_next_session(
+async def test_live_frame_that_wakes_an_idle_stream_is_not_carried_past_its_session(
     http, interruption: str
 ) -> None:
+    """The next session starts with the next frame read: no audio is sent twice or late."""
     stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
 
     def marked(value: int) -> rtc.AudioFrame:
@@ -1878,12 +1879,12 @@ async def test_live_frame_that_wakes_an_idle_stream_starts_the_next_session(
     wake, *rest = [marked(value) for value in (2, 3, 4)]
     for f in (wake, *rest):
         stream.push_frame(f)
-    expected = b"".join(f.data.tobytes() for f in (wake, *rest))
+    expected = b"".join(f.data.tobytes() for f in rest)
     await wait_until(lambda: bool(scribe.sessions[-1].audio == expected), "audio after idle")
 
     assert all(not session.audio for session in scribe.sessions[1:-1])
-    # the session's clock starts at the wake frame, after the 20 ms frame before it
-    assert stream._connection_clock._start_position == pytest.approx(0.02)
+    # the session's clock starts after the first frame and the dropped wake frame
+    assert stream._connection_clock._start_position == pytest.approx(0.04)
     await stream.aclose()
 
 

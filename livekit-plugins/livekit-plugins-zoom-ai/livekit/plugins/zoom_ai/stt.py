@@ -691,8 +691,6 @@ class SpeechStream(stt.SpeechStream):
         self._tracking_id: str | None = None  # the current session's x-zm-trackingid
         self._session_updated = False  # Scribe accepted the current session's settings
         self._closing = False  # the current session's end is ours: Scribe closing it is expected
-        # read while no session was open, and not yet sent to one
-        self._wake_frame: rtc.AudioFrame | None = None
 
     def update_options(
         self,
@@ -848,16 +846,15 @@ class SpeechStream(stt.SpeechStream):
         return None
 
     async def _run(self) -> None:
+        # Read while no session was open, for the next session. Audio is never carried
+        # into a later session: a failed connect or an options change drops this frame.
+        first: rtc.AudioFrame | None = None
         try:
             while True:
                 self._reconnect_event.clear()  # this connect reads the current options
                 ws = await self._connect_ws()
-                if self._wake_frame is not None:
-                    # A failed connect or an options change restarted the clock after the
-                    # frame was read: the session still starts with it.
-                    self._restart_connection_clock(replayed_duration=self._wake_frame.duration)
                 try:
-                    outcome = await self._run_session(ws)
+                    outcome = await self._run_session(ws, first)
                 finally:
                     # The session's tasks have stopped: nothing of it is emitted after this.
                     self._end_open_utterance()
@@ -865,21 +862,22 @@ class SpeechStream(stt.SpeechStream):
                 if outcome == "ended":
                     return
                 # The next frame read is the next session's first.
+                first = None
                 self._restart_connection_clock()
                 if outcome == "idle":
                     # The next session waits for audio: Scribe would close an idle session
                     # again, and each of those closes would count as a failed attempt.
-                    self._wake_frame = await self._next_audio()
-                    if self._wake_frame is None:
+                    first = await self._next_audio()
+                    if first is None:
                         return
         except APIError as e:
-            if self._input_ch.closed and self._input_ch.empty() and self._wake_frame is None:
+            if self._input_ch.closed and self._input_ch.empty():
                 # A retry would open a session with no input that ends without the failure.
                 e.retryable = False
             raise
 
     async def _run_session(
-        self, ws: aiohttp.ClientWebSocketResponse
+        self, ws: aiohttp.ClientWebSocketResponse, first: rtc.AudioFrame | None
     ) -> Literal["ended", "reconnect", "idle"]:
         """Run one session until the input ends, the options change or the input goes idle.
 
@@ -909,10 +907,8 @@ class SpeechStream(stt.SpeechStream):
         async def send_input() -> None:
             """Send input as it arrives. Return when the input ends."""
             try:
-                if self._wake_frame is not None:
-                    # cleared first: a frame whose write started may have reached Scribe
-                    wake_frame, self._wake_frame = self._wake_frame, None
-                    await send_audio(wake_frame)
+                if first is not None:
+                    await send_audio(first)
                 async for frame in self._input_ch:
                     if isinstance(frame, self._FlushSentinel):
                         # LiveKit ended the user's speech. With Scribe's VAD off, commit the
