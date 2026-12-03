@@ -893,7 +893,7 @@ class SpeechStream(stt.SpeechStream):
                 ):
                     raise APIConnectionError(
                         "openai STT closed before its final response completed "
-                        f"(code={ws.close_code}): {msg.extra}"
+                        f"(code={ws.close_code})" + (f": {msg.extra}" if msg.extra else "")
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:

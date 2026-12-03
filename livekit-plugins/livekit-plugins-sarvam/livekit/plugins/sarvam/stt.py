@@ -1499,8 +1499,9 @@ class SpeechStream(stt.SpeechStream):
     async def _wait_for_input_settled(self) -> None:
         await self._drain_started.wait()
         # The grace is fixed discovery time before an open utterance is waited on; only
-        # the utterance the final flush closes is waited for after it.
-        await asyncio.sleep(END_OF_INPUT_GRACE)
+        # the utterance the final flush closes is waited for after it. The grace counts
+        # against final_response_timeout, so it is capped to leave time for the final.
+        await asyncio.sleep(min(END_OF_INPUT_GRACE, self._conn_options.final_response_timeout / 2))
         await self._utterance_settled.wait()
 
     async def _settle_utterance_for_reconnect(self, ws: aiohttp.ClientWebSocketResponse) -> None:

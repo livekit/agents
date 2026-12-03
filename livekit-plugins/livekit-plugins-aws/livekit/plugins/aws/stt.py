@@ -426,7 +426,7 @@ class SpeechStream(stt.SpeechStream):
             elif e.fault == "client":
                 status_code = 400
             else:
-                raise APIConnectionError(f"AWS Transcribe failed: {e.message}") from e
+                raise APIConnectionError("AWS Transcribe failed") from e
             raise APIStatusError(
                 "AWS Transcribe failed", status_code=status_code, body=e.message
             ) from None

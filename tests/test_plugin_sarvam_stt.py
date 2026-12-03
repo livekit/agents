@@ -549,13 +549,15 @@ async def test_end_input_times_out_when_the_utterance_never_finishes(session: _S
 
 
 @pytest.mark.virtual_time
-async def test_end_input_grace_does_not_count_against_timeout(
+async def test_end_input_grace_fits_a_short_final_response_timeout(
     session: _Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A timeout shorter than the grace still lets a clean stream end."""
+    """A final_response_timeout shorter than the grace still lets an idle stream end cleanly."""
     monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.1)
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
-        stream = model.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.02))
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.05)
+        )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
         await _expect_audio(session.ws, frame)
