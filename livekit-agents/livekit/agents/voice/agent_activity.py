@@ -27,7 +27,7 @@ from ..llm.tool_context import (
     ToolFlag,
     get_fnc_tool_names,
 )
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..metrics import (
     EOUMetrics,
     LLMMetrics,
@@ -3909,11 +3909,7 @@ class AgentActivity(RecognitionHooks):
             except llm.RealtimeError as e:
                 logger.warning(
                     "failed to add the spoken message to the realtime chat context",
-                    extra={
-                        "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
-                        "error_code": e.code,
-                    },
+                    extra={**_exception_log_fields(e), "error_code": e.code},
                 )
 
     def _on_enter_ignored_tools(self, tool_ctx: llm.ToolContext) -> list[llm.Tool]:
@@ -5184,11 +5180,7 @@ class AgentActivity(RecognitionHooks):
             except llm.RealtimeError as e:
                 logger.warning(
                     "failed to send the tool result",
-                    extra={
-                        "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
-                        "error_code": e.code,
-                    },
+                    extra={**_exception_log_fields(e), "error_code": e.code},
                 )
 
         def _tool_execution_completed_cb(out: ToolExecutionOutput) -> None:
@@ -5326,11 +5318,7 @@ class AgentActivity(RecognitionHooks):
             except llm.RealtimeError as e:
                 logger.warning(
                     "failed to sync chat context to remove never-played messages",
-                    extra={
-                        "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
-                        "error_code": e.code,
-                    },
+                    extra={**_exception_log_fields(e), "error_code": e.code},
                 )
 
         for entry in message_outputs:
@@ -5813,7 +5801,7 @@ class AgentActivity(RecognitionHooks):
             "adaptive interruption disabled due to unrecoverable error, "
             "falling back to VAD-based interruption",
             extra={
-                "lk.pii.error": str(error.error) if error is not None else None,
+                trace_types.ATTR_LK_ERROR: str(error.error) if error is not None else None,
                 "label": error.label if error is not None else None,
             },
         )

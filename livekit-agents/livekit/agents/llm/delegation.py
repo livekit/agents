@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from livekit import rtc
 
 from ..log import logger
+from ..telemetry import trace_types
 from ..types import APIConnectOptions
 from .chat_context import ChatContext, ChatMessage
 from .decisions import DecisionModel, Probability, ProbabilityResult, _format_transcript
@@ -200,7 +201,8 @@ class DelegationDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             result = response.results.get("delegate")
             if not isinstance(result, ProbabilityResult):
                 logger.warning(
-                    "delegation decision failed", extra={"lk.pii.errors": response.errors}
+                    "delegation decision failed",
+                    extra={trace_types.ATTR_LK_ERRORS: response.errors},
                 )
                 return False
             delegate = result.value >= 0.5

@@ -53,6 +53,7 @@ from .job import (
 from .log import DEV_LEVEL, logger
 from .plugin import Plugin
 from .simulation import SimulationContext
+from .telemetry import trace_types
 from .types import ATTRIBUTE_AGENT_NAME, NOT_GIVEN, NotGivenOr
 from .utils import http_context, http_server, is_given
 from .utils.hw import get_cpu_monitor
@@ -1306,7 +1307,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     extra={
                         "retry_count": retry_count,
                         "max_retry": self._max_retry,
-                        "lk.pii.error": e,
+                        trace_types.ATTR_LK_ERROR: e,
                         "error_type": type(e).__name__,
                         "retry_delay_s": retry_delay,
                     },

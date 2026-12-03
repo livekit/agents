@@ -11,6 +11,7 @@ from livekit import rtc
 from ...job import get_job_context
 from ...llm import AudioGate, FixedGate
 from ...log import logger
+from ...telemetry import trace_types
 from ...types import NOT_GIVEN, NotGivenOr
 from ...utils import aio, is_given, log_exceptions
 from ...voice import io
@@ -536,7 +537,7 @@ class TranslationSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if not ev.recoverable:
             logger.error(
                 "translation model error, closing the session",
-                extra={"label": ev.label, "lk.pii.error": str(ev.error)},
+                extra={"label": ev.label, trace_types.ATTR_LK_ERROR: str(ev.error)},
             )
             self._close_soon(reason=CloseReason.ERROR)
 

@@ -23,7 +23,7 @@ from ..llm import (
     utils as llm_utils,
 )
 from ..llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..telemetry import gen_ai as gen_ai_telemetry, input_delta, otel_metrics, trace_types, tracer
 from ..types import (
     USERDATA_TIMED_TRANSCRIPT,
@@ -956,8 +956,7 @@ async def _execute_tools_task(
                         "function": fnc_call.name,
                         "lk.pii.arguments": fnc_call.arguments,
                         "speech_id": speech_handle.id,
-                        "lk.pii.error": str(e),
-                        "error_type": type(e).__name__,
+                        **_exception_log_fields(e),
                     },
                 )
                 _tool_completed(

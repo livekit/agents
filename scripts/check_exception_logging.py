@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
+PII_ERROR_KEYS = {"trace_types.ATTR_LK_ERROR", "trace_types.ATTR_LK_ERRORS"}
 
 
 class ExceptionLogVisitor(ast.NodeVisitor):
@@ -125,6 +126,8 @@ class ExceptionLogVisitor(ast.NodeVisitor):
                     continue
                 for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
                     if isinstance(key, ast.Constant) and "pii" in str(key.value).split("."):
+                        continue
+                    if key is not None and ast.unparse(key) in PII_ERROR_KEYS:
                         continue
                     if exception := self.whole_exception_in(value):
                         self.calls.append((node, exception))

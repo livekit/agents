@@ -1437,7 +1437,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     self._session_span = None
                 self._root_span_context = None
 
-        logger.debug("session closed", extra={"reason": reason.value, "lk.pii.error": error})
+        logger.debug(
+            "session closed",
+            extra={"reason": reason.value, trace_types.ATTR_LK_ERROR: error},
+        )
 
     async def _teardown_activity(self, *, reason: CloseReason, drain: bool) -> None:
         """Stop the activity and the models; the first step of closing."""

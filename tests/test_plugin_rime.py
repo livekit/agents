@@ -2148,8 +2148,14 @@ async def test_rime_errors_do_not_expose_provider_or_transport_details(
     )
     assert error.__cause__ is None
     assert _SECRET not in caplog.text
-    retry_logs = [record for record in caplog.records if "retrying in" in record.getMessage()]
+    retry_logs = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "failed to synthesize speech; retrying"
+    ]
     assert len(retry_logs) == (1 if expected_retryable else 0)
+    if retry_logs:
+        assert retry_logs[0].retry_interval_s == 0.1
     spans = exporter.get_finished_spans()
     attempts = [span for span in spans if span.name == "tts_request_run"]
     assert len(attempts) == requests

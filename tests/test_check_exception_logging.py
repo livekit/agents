@@ -40,6 +40,8 @@ try:
 except ValueError as failure:
     logger.warning("operation failed, retrying in %ss", interval, exc_info=failure)
     logger.exception("operation failed", extra={"lk.pii.error": str(failure)})
+    logger.warning("operation failed", extra={trace_types.ATTR_LK_ERROR: str(failure)})
+    logger.warning("batch failed", extra={trace_types.ATTR_LK_ERRORS: [str(failure)]})
 """)
 
 

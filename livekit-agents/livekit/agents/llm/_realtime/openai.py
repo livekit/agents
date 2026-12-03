@@ -84,6 +84,7 @@ from livekit.agents import APIConnectionError, APIError, io, llm, utils
 from livekit.agents.log import logger
 from livekit.agents.metrics import RealtimeModelMetrics, STTMetrics
 from livekit.agents.metrics.base import Metadata
+from livekit.agents.telemetry import trace_types
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -1594,7 +1595,7 @@ class RealtimeSession(
                 logger.warning(
                     "realtime provider rejected part of a chat context update",
                     extra={
-                        "lk.pii.errors": rejected,
+                        trace_types.ATTR_LK_ERRORS: rejected,
                         "provider": self._realtime_model._provider_label,
                     },
                 )
@@ -2172,7 +2173,10 @@ class RealtimeSession(
     ) -> None:
         logger.error(
             "realtime provider failed to transcribe input audio",
-            extra={"lk.pii.error": event.error, "provider": self._realtime_model._provider_label},
+            extra={
+                trace_types.ATTR_LK_ERROR: event.error,
+                "provider": self._realtime_model._provider_label,
+            },
         )
 
         # close any open partial stream so consumers waiting for is_final don't hang
@@ -2515,7 +2519,7 @@ class RealtimeSession(
         provider_label = self._realtime_model._provider_label
         logger.error(
             "realtime provider returned an error",
-            extra={"lk.pii.error": event.error, "provider": provider_label},
+            extra={trace_types.ATTR_LK_ERROR: event.error, "provider": provider_label},
         )
         recoverable = not self._is_fatal_error(event.error)
         error = APIError(

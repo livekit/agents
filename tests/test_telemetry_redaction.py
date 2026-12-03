@@ -35,6 +35,7 @@ from livekit.agents import (
     llm,
     utils,
 )
+from livekit.agents.log import _exception_log_fields
 from livekit.agents.telemetry import pii, trace_types, utils as telemetry_utils
 from livekit.agents.telemetry.traces import (
     _DynamicTracer,
@@ -949,12 +950,17 @@ def test_exception_text_in_pii_extra_is_redacted(
         "provider failed",
         (),
         None,
-        extra={"lk.pii.error": str(failure)},
+        extra=_exception_log_fields(failure),
     )
     monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
     translated = _TraceLevelLoggingHandler()._translate(record)
     assert secret not in str(translated.body)
-    assert (secret in str(dict(translated.attributes or {}))) is not redaction_enabled
+    attributes = dict(translated.attributes or {})
+    assert attributes["error_type"] == "ValueError"
+    if redaction_enabled:
+        assert "lk.pii.error" not in attributes
+    else:
+        assert attributes["lk.pii.error"] == secret
 
 
 @pytest.mark.parametrize("redaction_enabled", [False, True])

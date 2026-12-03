@@ -17,7 +17,7 @@ from .._exceptions import (
 )
 from .._token_mode import token_mode_token
 from ..job import get_job_context
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -460,11 +460,7 @@ class AvatarSession(BaseAvatarSession):
                     last_exc = APIConnectionError(str(e))
                     logger.warning(
                         "failed to call avatar gateway",
-                        extra={
-                            "provider": self._provider,
-                            "lk.pii.error": str(e),
-                            "error_type": type(e).__name__,
-                        },
+                        extra={"provider": self._provider, **_exception_log_fields(e)},
                     )
                 except APIError as e:
                     last_exc = e
@@ -472,11 +468,7 @@ class AvatarSession(BaseAvatarSession):
                         raise
                     logger.warning(
                         "avatar gateway returned a retryable error",
-                        extra={
-                            "provider": self._provider,
-                            "lk.pii.error": str(e),
-                            "error_type": type(e).__name__,
-                        },
+                        extra={"provider": self._provider, **_exception_log_fields(e)},
                     )
 
                 if i < self._conn_options.max_retry:

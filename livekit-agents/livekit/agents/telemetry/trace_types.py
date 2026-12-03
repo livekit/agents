@@ -252,6 +252,8 @@ ATTR_GEN_AI_PROMPT_VARIABLE = "gen_ai.prompt.variable"  # template: gen_ai.promp
 ATTR_GEN_AI_WORKFLOW_NAME = "gen_ai.workflow.name"
 
 ATTR_ERROR_TYPE = "error.type"
+ATTR_LK_ERROR = "lk.pii.error"
+ATTR_LK_ERRORS = "lk.pii.errors"
 
 
 class GenAIOperationName:
