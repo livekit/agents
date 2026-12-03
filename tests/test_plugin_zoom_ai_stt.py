@@ -1015,8 +1015,19 @@ async def test_live_update_options_without_changes_keeps_the_session(scribe, htt
     assert [s.updates[0]["language"] for s in fake.sessions] == ["de-DE"]
 
 
-async def test_live_timestamps_survive_a_reconnect_then_a_retry(scribe, http) -> None:
+async def test_live_timestamps_survive_a_reconnect_then_a_retry(
+    scribe, http, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake, live_url, fast_url = scribe
+    # The input clock reads each push as the end of that frame's capture: push as live
+    # audio, with a 0.8 s capture gap before the retry's audio.
+    captured = time.perf_counter()
+    monkeypatch.setattr(time, "perf_counter", lambda: captured)
+
+    def push(frame: rtc.AudioFrame) -> None:
+        nonlocal captured
+        captured += frame.duration
+        stream.push_frame(frame)
 
     async def on_start(ws: web.WebSocketResponse, session: LiveSession) -> None:
         if fake.sessions.index(session) == 1:  # the session opened by update_options
@@ -1039,7 +1050,6 @@ async def test_live_timestamps_survive_a_reconnect_then_a_retry(scribe, http) ->
 
     fake.on_start, fake.on_audio = on_start, on_audio
     stt = make_stt(http, (live_url, fast_url))
-    started = time.time()
     stream = stt.stream(conn_options=FAST_RETRY)
     finals: list[SpeechEvent] = []
 
@@ -1050,24 +1060,22 @@ async def test_live_timestamps_survive_a_reconnect_then_a_retry(scribe, http) ->
 
     collector = asyncio.create_task(collect())
     for f in frames(0.2):
-        stream.push_frame(f)
+        push(f)
     await wait_until(lambda: bool(fake.sessions and fake.sessions[0].audio), "audio")
     await asyncio.sleep(0.05)
     stt.update_options(language="ja-JP")
     await wait_until(lambda: len(fake.sessions) == 3 and bool(fake.sessions[2].updates), "retry")
+    captured += 0.8
     for f in frames(0.2):
-        stream.push_frame(f)
+        push(f)
     await wait_until(lambda: bool(finals), "final")
-    elapsed = time.time() - started
     stream.end_input()
     await asyncio.wait_for(collector, 5)
     await stream.aclose()
 
-    # The final starts at 0 on the third session, or stream position 0.2 s.
-    # Frames arrive faster than real time. Place them by push time, at or after
-    # the end of the preceding audio.
-    start = finals[0].alternatives[0].start_time
-    assert 0.2 - 1e-3 <= start <= max(elapsed, 0.2) + 1e-3
+    # The final starts at 0 on the third session, the stream position 0.2 s, which was
+    # captured after the 0.2 s before it and the 0.8 s gap.
+    assert finals[0].alternatives[0].start_time == pytest.approx(1.0, abs=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -1534,13 +1542,15 @@ async def test_live_dropped_session_audio_is_not_sent_again(scribe, http) -> Non
         return ws
 
     stream._connect_ws = connect_failing_first  # type: ignore[method-assign]
-    events = await run_stream(stream, speech(0.4))  # 20 frames, 0.4 s
+    # 20 frames, 0.4 s, each with its own samples
+    marked = [rtc.AudioFrame(bytes([i, 1]) * 320, 16000, 1, 320) for i in range(1, 21)]
+    events = await run_stream(stream, marked)
 
     assert len(fake.sessions) == 2
-    # 5 frames reached the first session and the 6th was lost with it; the 14 it had
-    # not read reached the retry
-    assert len(fake.sessions[0].audio) == 5 * 640
-    assert len(fake.sessions[1].audio) == 14 * 640
+    # frames 1-5 reached the first session and frame 6 was lost with it; frames 7-20,
+    # which it had not read, reached the retry
+    assert fake.sessions[0].audio == b"".join(f.data.tobytes() for f in marked[:5])
+    assert fake.sessions[1].audio == b"".join(f.data.tobytes() for f in marked[6:])
     usage = [e.recognition_usage.audio_duration for e in events if e.recognition_usage]
     assert sum(usage) == pytest.approx(19 * 0.02, abs=0.001)
 
@@ -1811,6 +1821,77 @@ async def test_live_usage_of_an_unconfirmed_session_is_reported(http) -> None:
     assert sum(usage) == pytest.approx(0.2)
 
 
+def _reply_to_commits(scribe: MemoryScribe) -> None:
+    """Answer each commit with a final spanning the session's audio after the last one."""
+    committed_ms = 0
+
+    async def reply(session: MemorySession, event: dict[str, Any]) -> None:
+        nonlocal committed_ms
+        if event == COMMIT:
+            end_ms = len(session.audio) * 1000 // SAMPLE_RATE_BYTES
+            session.reply(completed(committed_ms, end_ms))
+            committed_ms = end_ms
+
+    scribe.on_control = reply
+
+
+@pytest.mark.virtual_time
+async def test_live_turn_detection_none_keeps_uncommitted_speech_through_a_long_pause(
+    http,
+) -> None:
+    """The session waits for the flush with keepalive silence, which no time includes."""
+    stream, scribe = memory_stream(http, turn_detection="none")
+    _reply_to_commits(scribe)
+    events, collector = collect_events(stream)
+    for f in speech(0.2):
+        stream.push_frame(f)
+    await wait_until(lambda: len(scribe.sessions) == 1 and bool(scribe.sessions[0].audio), "audio")
+    await asyncio.sleep(25)  # past IDLE_CLOSE_S and Scribe's 30 s from the speech
+    stream.flush()
+    await wait_until(lambda: bool(final_texts(events)), "final")
+
+    [session] = scribe.sessions
+    assert session.controls == [COMMIT]  # the same session commits the speech
+    assert len(session.audio) > 0.2 * SAMPLE_RATE_BYTES  # silence kept the session
+    [final] = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert final.alternatives[0].text == "Hello."
+    assert final.alternatives[0].end_time - final.alternatives[0].start_time == pytest.approx(
+        0.2, abs=1e-6
+    )
+    await stream.aclose()
+    collector.cancel()
+
+
+@pytest.mark.virtual_time
+async def test_live_turn_detection_none_times_after_keepalive_silence_are_not_shifted(
+    http,
+) -> None:
+    stream, scribe = memory_stream(http, turn_detection="none")
+    _reply_to_commits(scribe)
+    events, collector = collect_events(stream)
+    loop = asyncio.get_running_loop()
+    for f in speech(0.2):
+        stream.push_frame(f)
+    first_at = loop.time()
+    await wait_until(lambda: len(scribe.sessions) == 1 and bool(scribe.sessions[0].audio), "audio")
+    await asyncio.sleep(5)  # keepalive silence while the speech waits for its flush
+    for f in speech(0.2):
+        stream.push_frame(f)
+    second_at = loop.time()
+    stream.flush()
+    await wait_until(lambda: bool(final_texts(events)), "final")
+
+    [session] = scribe.sessions
+    assert len(session.audio) > 0.4 * SAMPLE_RATE_BYTES
+    [final] = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    # one commit covers both pushes: from the first speech to the end of the second, with
+    # the pause between them where the input had it, not where Scribe's silence put it
+    assert final.alternatives[0].start_time == pytest.approx(0.0, abs=1e-6)
+    assert final.alternatives[0].end_time == pytest.approx(second_at - first_at + 0.2, abs=1e-4)
+    await stream.aclose()
+    collector.cancel()
+
+
 async def test_live_turn_detection_none_silence_duration_change_keeps_the_session(
     scribe, http, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1957,7 +2038,12 @@ async def test_live_frame_that_wakes_an_idle_stream_is_not_carried_past_its_sess
     expected = b"".join(f.data.tobytes() for f in rest)
     await wait_until(lambda: bool(scribe.sessions[-1].audio == expected), "audio after idle")
 
-    assert all(not session.audio for session in scribe.sessions[1:-1])
+    if interruption == "options_change":
+        # the session opened before the change was superseded without audio
+        assert len(scribe.sessions) == 3
+        assert not scribe.sessions[1].audio
+    else:
+        assert len(scribe.sessions) == 2  # the failed connect opened no session
     # the session's clock starts after the first frame and the dropped wake frame
     assert stream._connection_clock._start_position == pytest.approx(0.04)
     await stream.aclose()

@@ -693,6 +693,11 @@ class SpeechStream(stt.SpeechStream):
         self._session_updated = False  # Scribe accepted the current session's settings
         self._closing = False  # the current session's end is ours: Scribe closing it is expected
         self._close_confirmed = False  # Scribe sent session.closed after our session.close
+        # Seconds sent to the current session, keepalive silence included: Scribe's clock.
+        self._sent_s = 0.0
+        # (Scribe time where keepalive silence starts, its seconds). The input has none of
+        # it, so it is taken out of Scribe's times.
+        self._padding: list[tuple[float, float]] = []
 
     def update_options(
         self,
@@ -904,6 +909,8 @@ class SpeechStream(stt.SpeechStream):
         loop = asyncio.get_running_loop()
         self._closing = False
         self._close_confirmed = False
+        self._sent_s = 0.0
+        self._padding = []
         last_input_at = loop.time()  # last input audio sent
         outcome: Literal["ended", "reconnect", "idle"] = "ended"
         drain_started = asyncio.Event()  # the input is no longer read; session.close follows
@@ -915,6 +922,9 @@ class SpeechStream(stt.SpeechStream):
             # Each frame is sent as it arrives (10-20 ms in an agent). The docs suggest
             # about 100 ms per message, but smaller messages end turns slightly sooner.
             data = frame.data.tobytes()
+            # counted before the write, which goes out before it yields: Scribe's clock follows
+            # the order of writes, keepalive silence included
+            self._sent_s += frame.duration
             await ws.send_bytes(data)
             self._audio_duration += frame.duration
             if self._manual_commit and not self._uncommitted and data.strip(b"\0"):
@@ -952,14 +962,29 @@ class SpeechStream(stt.SpeechStream):
         async def idle_wait() -> None:
             """Return once the input has been quiet for too long to keep the session."""
             # Scribe Live ends a session after 30 s without audio (e.g. the user muted) and
-            # has no keepalive message. Audio that was not captured can't be sent in its
-            # place: Scribe counts it in its timestamps. So a quiet session is closed, and
-            # the next one starts with the next input. While Scribe's VAD has a turn open
-            # it hears no silence to end it, so the session is closed after a short gap:
-            # the close returns the turn's final.
+            # has no keepalive message. A quiet session is closed, and the next one starts
+            # with the next input. While Scribe's VAD has a turn open it hears no silence to
+            # end it, so the session is closed after a short gap: the close returns the
+            # turn's final.
+            keepalive = bytes(SAMPLE_RATE * 2 // 10)  # 100 ms
             while True:
                 await asyncio.sleep(INPUT_GAP_S / 2)
                 quiet = loop.time() - last_input_at
+                if self._manual_commit and self._uncommitted:
+                    # Speech awaits the caller's flush, which only this session can commit:
+                    # keep the session with silence instead of closing it. Scribe counts the
+                    # silence in its times, so it is recorded and taken out of them.
+                    if quiet >= INPUT_GAP_S:
+                        if self._padding and abs(sum(self._padding[-1]) - self._sent_s) < 1e-9:
+                            # no audio since the last keepalive: one longer stretch
+                            start, padded = self._padding[-1]
+                            self._padding[-1] = (start, padded + 0.1)
+                        else:
+                            self._padding.append((self._sent_s, 0.1))
+                        self._sent_s += 0.1
+                        await ws.send_bytes(keepalive)
+                        self._audio_duration += 0.1
+                    continue
                 if quiet >= IDLE_CLOSE_S:
                     return
                 if not self._manual_commit and self._speech_started and quiet >= INPUT_GAP_S:
@@ -994,6 +1019,8 @@ class SpeechStream(stt.SpeechStream):
                     outcome = "ended"
                     input_ended.set()
                 else:
+                    if idle.done():
+                        idle.result()  # a failed keepalive write
                     outcome = "reconnect" if self._reconnect_event.is_set() else "idle"
                 await utils.aio.gracefully_cancel(send, idle, wait_reconnect)
                 self._closing = True
@@ -1094,8 +1121,19 @@ class SpeechStream(stt.SpeechStream):
 
     def _process_event(self, ev: dict[str, Any]) -> bool:
         # Scribe's audio_*_ms count the audio sent to this session, which is the audio
-        # read since the stream's connection clock restarted.
+        # read since the stream's connection clock restarted, plus keepalive silence.
         kind = ev.get("type")
+
+        def input_time(scribe_ms: float) -> float:
+            # Scribe also timed the keepalive silence; the input has none
+            scribe_time = scribe_ms / 1000
+            shift = 0.0
+            for start, duration in self._padding:
+                if scribe_time <= start:
+                    break
+                shift += min(duration, scribe_time - start)
+            return scribe_time - shift
+
         if kind in (
             "input_audio_buffer.speech_started",
             "input_audio_buffer.speech_stopped",
@@ -1112,7 +1150,7 @@ class SpeechStream(stt.SpeechStream):
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.START_OF_SPEECH,
-                        speech_start_time=None if start_ms is None else start_ms / 1000,
+                        speech_start_time=None if start_ms is None else input_time(start_ms),
                     )
                 )
         elif kind == "transcription.completed":
@@ -1140,16 +1178,19 @@ class SpeechStream(stt.SpeechStream):
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.START_OF_SPEECH,
-                        speech_start_time=start_ms / 1000 if "audio_start_ms" in ev else None,
+                        speech_start_time=input_time(start_ms) if "audio_start_ms" in ev else None,
                     )
                 )
+            speech_end_time = self._speech_end_time(end_ms)
+            if speech_end_time is not None:
+                speech_end_time = input_time(speech_end_time * 1000)
             data = stt.SpeechData(
                 language=_reported_language(
                     ev.get("language"), self._view.language_detection, self._opts.language
                 ),
                 text=text,
-                start_time=start_ms / 1000,
-                end_time=max(start_ms, end_ms) / 1000,
+                start_time=input_time(start_ms),
+                end_time=input_time(max(start_ms, end_ms)),
                 speaker_id=speaker_id,
                 metadata=metadata,
             )
@@ -1169,7 +1210,7 @@ class SpeechStream(stt.SpeechStream):
                         type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                         request_id=ev.get("item_id", ""),
                         alternatives=[data],
-                        speech_end_time=self._speech_end_time(end_ms),
+                        speech_end_time=speech_end_time,
                     )
                 )
             # Scribe's final closes the utterance: end of speech comes after the transcript,
@@ -1181,7 +1222,7 @@ class SpeechStream(stt.SpeechStream):
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.END_OF_SPEECH,
-                        speech_end_time=self._speech_end_time(end_ms),
+                        speech_end_time=speech_end_time,
                     )
                 )
             self._report_usage()
