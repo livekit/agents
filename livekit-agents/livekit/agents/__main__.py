@@ -30,7 +30,11 @@ def _discover_and_import_plugins() -> list[str]:
         try:
             importlib.import_module(name)
         except Exception as e:
-            logger.warning("failed to import %s", name, exc_info=e)
+            logger.warning(
+                "failed to import plugin",
+                exc_info=e,
+                extra={"plugin_name": name},
+            )
     return attempted
 
 
@@ -48,7 +52,11 @@ def _download_files() -> int:
         try:
             plugin.download_files()
         except Exception as e:
-            logger.error("failed downloading files for %s", plugin.package, exc_info=e)
+            logger.error(
+                "failed to download plugin files",
+                exc_info=e,
+                extra={"package": plugin.package},
+            )
             exit_code = 1
         else:
             logger.info("finished downloading files for %s", plugin.package)

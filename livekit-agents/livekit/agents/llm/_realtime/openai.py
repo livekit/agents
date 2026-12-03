@@ -1592,8 +1592,11 @@ class RealtimeSession(
             # a rejected item is not worth failing the turn over
             if rejected := [str(r) for r in results if isinstance(r, BaseException)]:
                 logger.warning(
-                    f"{self._realtime_model._provider_label} rejected part of a chat context update",  # noqa: E501
-                    extra={"lk.pii.errors": rejected},
+                    "realtime provider rejected part of a chat context update",
+                    extra={
+                        "lk.pii.errors": rejected,
+                        "provider": self._realtime_model._provider_label,
+                    },
                 )
 
     def _create_update_chat_ctx_events(
@@ -2079,7 +2082,11 @@ class RealtimeSession(
                 llm.RemoteItemAddedEvent(previous_item_id=event.previous_item_id, item=lk_item),
             )
         except ValueError as e:
-            logger.warning(f"failed to insert item `{event.item.id}`", exc_info=e)
+            logger.warning(
+                "failed to insert realtime item",
+                exc_info=e,
+                extra={"item_id": event.item.id},
+            )
 
         if fut := self._item_create_future.pop(event.item.id, None):
             if fut.done():
@@ -2096,7 +2103,11 @@ class RealtimeSession(
         try:
             self._remote_chat_ctx.delete(event.item_id)
         except ValueError as e:
-            logger.warning(f"failed to delete item `{event.item_id}`", exc_info=e)
+            logger.warning(
+                "failed to delete realtime item",
+                exc_info=e,
+                extra={"item_id": event.item_id},
+            )
 
         if fut := self._item_delete_future.pop(event.item_id, None):
             if fut.done():
@@ -2160,8 +2171,8 @@ class RealtimeSession(
         self, event: ConversationItemInputAudioTranscriptionFailedEvent
     ) -> None:
         logger.error(
-            f"{self._realtime_model._provider_label} failed to transcribe input audio",
-            extra={"lk.pii.error": event.error},
+            "realtime provider failed to transcribe input audio",
+            extra={"lk.pii.error": event.error, "provider": self._realtime_model._provider_label},
         )
 
         # close any open partial stream so consumers waiting for is_final don't hang
@@ -2503,8 +2514,8 @@ class RealtimeSession(
 
         provider_label = self._realtime_model._provider_label
         logger.error(
-            f"{provider_label} returned an error",
-            extra={"lk.pii.error": event.error},
+            "realtime provider returned an error",
+            extra={"lk.pii.error": event.error, "provider": provider_label},
         )
         recoverable = not self._is_fatal_error(event.error)
         error = APIError(

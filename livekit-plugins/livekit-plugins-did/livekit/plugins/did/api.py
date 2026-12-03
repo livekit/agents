@@ -82,8 +82,13 @@ class DIDAPI:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
-                    f"D-ID API request failed (attempt {attempt + 1}/{num_attempts})",
-                    extra={"lk.pii.error": str(e), "error_type": type(e).__name__},
+                    "D-ID API request failed",
+                    extra={
+                        "lk.pii.error": str(e),
+                        "error_type": type(e).__name__,
+                        "attempt": attempt + 1,
+                        "max_attempts": num_attempts,
+                    },
                 )
                 if attempt == num_attempts - 1:
                     raise APIConnectionError(f"Failed to connect to D-ID API at {url}") from e

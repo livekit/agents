@@ -1270,7 +1270,9 @@ class RealtimeSession(llm.RealtimeSession):
                     for task in done:
                         if task is not restart_wait_task and task.exception():
                             logger.error(
-                                "error in task %s", task.get_name(), exc_info=task.exception()
+                                "Gemini realtime task failed",
+                                exc_info=task.exception(),
+                                extra={"task_name": task.get_name()},
                             )
                             raise task.exception() or Exception(f"{task.get_name()} failed")
 

@@ -1656,7 +1656,10 @@ class RealtimeSession(  # noqa: F811
                     # failures. Recover by restarting the Sonic session instead of tearing
                     # down the LiveKit session.
                     if _is_recoverable_validation_error(ve):
-                        logger.warning("Validation error\nAttempting to recover...", exc_info=ve)
+                        logger.warning(
+                            "Amazon Nova Sonic response validation failed; attempting recovery",
+                            exc_info=ve,
+                        )
                         await self._restart_session(ve)
                     elif "Tool Response parsing error" in ve.message:
                         # Tool parsing errors are recoverable - log and continue
@@ -1713,11 +1716,17 @@ class RealtimeSession(  # noqa: F811
                     ModelStreamErrorException,
                     InvalidEventBytes,
                 ) as re:
-                    logger.warning("Retryable error\nAttempting to recover...", exc_info=True)
+                    logger.warning(
+                        "Amazon Nova Sonic response failed; attempting recovery",
+                        exc_info=True,
+                    )
                     await self._restart_session(re)
                     break
                 except ModelTimeoutException as mte:
-                    logger.warning("Model timeout error\nAttempting to recover...", exc_info=True)
+                    logger.warning(
+                        "Amazon Nova Sonic response timed out; attempting recovery",
+                        exc_info=True,
+                    )
                     await self._restart_session(mte)
                     break
                 except ValueError as val_err:

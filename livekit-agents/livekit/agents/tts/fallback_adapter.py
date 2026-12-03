@@ -275,7 +275,9 @@ class FallbackChunkedStream(ChunkedStream):
         except Exception as e:
             if recovering:
                 logger.warning(
-                    "%s recovery failed", tts.label, extra={"streamed": False}, exc_info=e
+                    "TTS recovery failed",
+                    extra={"streamed": False, "tts": tts.label},
+                    exc_info=e,
                 )
                 raise
 
@@ -456,7 +458,9 @@ class FallbackSynthesizeStream(SynthesizeStream):
         except Exception as e:
             if recovering:
                 logger.warning(
-                    "%s recovery failed", tts.label, extra={"streamed": True}, exc_info=e
+                    "TTS recovery failed",
+                    extra={"streamed": True, "tts": tts.label},
+                    exc_info=e,
                 )
                 raise
 

@@ -480,9 +480,12 @@ class InterruptionStreamBase(ABC):
 
                     retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        "failed to detect interruption, retrying in %ss",
-                        retry_interval,
-                        extra={"model": self._model._label, "attempt": self._num_retries},
+                        "failed to detect interruption; retrying",
+                        extra={
+                            "model": self._model._label,
+                            "attempt": self._num_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                         exc_info=e,
                     )
                     await asyncio.sleep(retry_interval)

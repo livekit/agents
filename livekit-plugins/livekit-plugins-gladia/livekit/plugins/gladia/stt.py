@@ -947,7 +947,7 @@ class SpeechStream(stt.SpeechStream):
                     ):
                         return
                 except Exception:
-                    logger.exception("Error processing Gladia message")
+                    logger.debug("failed to process Gladia STT message", exc_info=True)
             else:
                 logger.warning(f"Unexpected message type from Gladia: {msg.type}")
 

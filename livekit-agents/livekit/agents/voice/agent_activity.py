@@ -4756,10 +4756,9 @@ class AgentActivity(RecognitionHooks):
                 generation_ev = await generate_reply_fut
             except llm.RealtimeError as e:
                 logger.error(
-                    "failed to generate a reply%s",
-                    " after tool execution" if tool_reply else "",
+                    "failed to generate a reply",
                     exc_info=e,
-                    extra={"error_code": e.code},
+                    extra={"error_code": e.code, "after_tool_execution": tool_reply},
                 )
                 speech_handle._mark_done(error=e)
                 self._session._update_agent_state("listening")

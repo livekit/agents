@@ -406,8 +406,12 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                 self._emit_error(e, recoverable=True)
                 retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                 logger.warning(
-                    f"failed to recognize speech, replaying in {retry_interval}s",
-                    extra={"attempt": self._num_retries, "streamed": True},
+                    "failed to recognize speech; retrying with buffered audio",
+                    extra={
+                        "attempt": self._num_retries,
+                        "streamed": True,
+                        "retry_interval_s": retry_interval,
+                    },
                     exc_info=e,
                 )
                 await asyncio.sleep(retry_interval)

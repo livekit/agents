@@ -368,8 +368,12 @@ class LLMStream(ABC):
                 else:
                     self._emit_error(e, recoverable=True)
                     logger.warning(
-                        f"failed to generate LLM completion, retrying in {retry_interval}s",
-                        extra={"llm": self._llm._label, "attempt": i + 1},
+                        "failed to generate LLM completion; retrying",
+                        extra={
+                            "llm": self._llm._label,
+                            "attempt": i + 1,
+                            "retry_interval_s": retry_interval,
+                        },
                         exc_info=e,
                     )
 

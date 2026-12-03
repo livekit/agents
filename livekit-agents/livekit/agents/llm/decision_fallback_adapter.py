@@ -218,7 +218,9 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                     )
                 except APIError as e:
                     logger.warning(
-                        "%s failed, switching to next decision model", _name(model), exc_info=e
+                        "decision model failed; switching to next model",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
                     )
                 except Exception:
                     logger.exception(
@@ -288,7 +290,11 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                         extra_headers=extra_headers,
                     )
                 except Exception as e:
-                    logger.debug("%s recovery attempt failed", _name(model), exc_info=e)
+                    logger.debug(
+                        "decision model recovery attempt failed",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
+                    )
                     return
             logger.info(f"{_name(model)} recovered")
             self._set_available(model, status, True)

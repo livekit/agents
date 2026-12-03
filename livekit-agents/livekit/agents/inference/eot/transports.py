@@ -331,9 +331,8 @@ class _CloudTransport:
 
                 retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                 logger.warning(
-                    "livekit turn detector connection failed, retrying in %ss",
-                    retry_interval,
-                    extra={"attempt": self._num_retries},
+                    "LiveKit turn detector connection failed; retrying",
+                    extra={"attempt": self._num_retries, "retry_interval_s": retry_interval},
                     exc_info=e,
                 )
                 await asyncio.sleep(retry_interval)

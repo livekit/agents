@@ -446,9 +446,13 @@ class ChunkedStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech, retrying in %ss",
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": False},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": False,
+                        "retry_interval_s": retry_interval,
+                    },
                     exc_info=e,
                 )
 
@@ -662,9 +666,13 @@ class SynthesizeStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech, retrying in %ss",
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": True},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": True,
+                        "retry_interval_s": retry_interval,
+                    },
                     exc_info=e,
                 )
 

@@ -173,16 +173,24 @@ class AnamAPI:
                     if not e.retryable:
                         raise
                     logger.warning(
-                        f"API request to {url} failed on attempt {attempt + 1}",
-                        extra={"lk.pii.error": str(e), "error_type": type(e).__name__},
+                        "Anam API request failed",
+                        extra={
+                            "lk.pii.error": str(e),
+                            "error_type": type(e).__name__,
+                            "attempt": attempt + 1,
+                        },
                     )
                     if attempt >= self._conn_options.max_retry:
                         raise
                     await asyncio.sleep(self._conn_options.retry_interval)
                 except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                     logger.warning(
-                        f"API request to {url} failed on attempt {attempt + 1}",
-                        extra={"lk.pii.error": str(e), "error_type": type(e).__name__},
+                        "Anam API request failed",
+                        extra={
+                            "lk.pii.error": str(e),
+                            "error_type": type(e).__name__,
+                            "attempt": attempt + 1,
+                        },
                     )
                     if attempt >= self._conn_options.max_retry:
                         raise APIConnectionError(f"Failed to connect to Anam API at {url}") from e

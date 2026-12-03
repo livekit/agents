@@ -545,9 +545,12 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         retry_interval = self._conn_options._interval_for_retry(active.attempt)
         logger.warning(
-            "Soniox TTS stream failed, retrying in %ss",
-            retry_interval,
-            extra={"stream_id": active.stream_id, "attempt": active.attempt + 1},
+            "Soniox TTS stream failed; retrying",
+            extra={
+                "stream_id": active.stream_id,
+                "attempt": active.attempt + 1,
+                "retry_interval_s": retry_interval,
+            },
             exc_info=exc,
         )
         await asyncio.sleep(retry_interval)

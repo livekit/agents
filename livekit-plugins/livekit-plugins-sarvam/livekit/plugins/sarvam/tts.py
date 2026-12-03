@@ -1320,7 +1320,11 @@ class SynthesizeStream(tts.SynthesizeStream):
             return True
 
         except Exception as e:  # base64 decode error
-            logger.error("Invalid base64 audio data", extra=self._build_log_context(), exc_info=e)
+            logger.debug(
+                "failed to decode Sarvam audio chunk; skipping it",
+                extra=self._build_log_context(),
+                exc_info=e,
+            )
             # Don't stop processing for audio decode errors
             return True
 

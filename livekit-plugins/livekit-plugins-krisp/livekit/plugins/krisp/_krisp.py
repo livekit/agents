@@ -287,7 +287,9 @@ class _KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
                 try:
                     chunk_out = self._session.process(chunk_in, self._noise_suppression_level)
                 except Exception as e:
-                    logger.error("Error processing frame", exc_info=e)
+                    logger.debug(
+                        "Krisp failed to process audio frame; using original audio", exc_info=e
+                    )
                     chunk_out = chunk_in
                 if chunk_out is None or len(chunk_out) != chunk:
                     logger.warning("Krisp returned unexpected output, using original audio")

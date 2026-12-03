@@ -1302,12 +1302,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 retry_count += 1
 
                 logger.warning(
-                    f"failed to connect to livekit, retrying in {retry_delay}s",
+                    "failed to connect to LiveKit; retrying",
                     extra={
                         "retry_count": retry_count,
                         "max_retry": self._max_retry,
                         "lk.pii.error": e,
                         "error_type": type(e).__name__,
+                        "retry_delay_s": retry_delay,
                     },
                 )
                 await asyncio.sleep(retry_delay)

@@ -200,12 +200,16 @@ class FallbackAdapter(
         except APIError as e:
             if recovering:
                 logger.warning(
-                    "%s recovery failed", stt.label, extra={"streamed": False}, exc_info=e
+                    "STT recovery failed",
+                    extra={"streamed": False, "stt": stt.label},
+                    exc_info=e,
                 )
                 raise
 
             logger.warning(
-                "%s failed, switching to next STT", stt.label, extra={"streamed": False}, exc_info=e
+                "STT failed; switching to next model",
+                extra={"streamed": False, "stt": stt.label},
+                exc_info=e,
             )
             raise
         except Exception:
@@ -252,7 +256,11 @@ class FallbackAdapter(
                         AvailabilityChangedEvent(stt=stt, available=True),
                     )
                 except Exception as e:
-                    logger.debug("%s recovery attempt failed", stt.label, exc_info=e)
+                    logger.debug(
+                        "STT recovery attempt failed",
+                        exc_info=e,
+                        extra={"stt": stt.label},
+                    )
                     return
 
             stt_status.recovering_recognize_task = asyncio.create_task(_recover_stt_task(stt))
@@ -446,9 +454,8 @@ class FallbackRecognizeStream(RecognizeStream):
                         raise
                     except APIError as e:
                         logger.warning(
-                            "%s failed, switching to next STT",
-                            stt.label,
-                            extra={"streamed": True},
+                            "STT failed; switching to next model",
+                            extra={"streamed": True, "stt": stt.label},
                             exc_info=e,
                         )
                         raise
@@ -523,9 +530,8 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
                 except APIError as e:
                     logger.warning(
-                        "%s recovery failed",
-                        stream._stt.label,
-                        extra={"streamed": True},
+                        "STT recovery failed",
+                        extra={"streamed": True, "stt": stream._stt.label},
                         exc_info=e,
                     )
                 except Exception:

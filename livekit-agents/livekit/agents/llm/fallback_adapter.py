@@ -301,10 +301,18 @@ class FallbackLLMStream(LLMStream):
             raise
         except APIError as e:
             if check_recovery:
-                logger.warning("%s recovery failed", llm.label, exc_info=e)
+                logger.warning(
+                    "LLM recovery failed",
+                    exc_info=e,
+                    extra={"llm": llm.label},
+                )
                 raise
 
-            logger.warning("%s failed, switching to next LLM", llm.label, exc_info=e)
+            logger.warning(
+                "LLM failed; switching to next model",
+                exc_info=e,
+                extra={"llm": llm.label},
+            )
             raise
         except Exception:
             if check_recovery:
