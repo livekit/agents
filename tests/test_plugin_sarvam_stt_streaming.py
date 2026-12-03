@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from livekit.agents import APIStatusError
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.plugins import sarvam
 from livekit.plugins.sarvam import stt_streaming, tts
 
@@ -36,6 +37,7 @@ def _make_stream(
     stream._request_id = ""
     stream._session_id = ""
     stream._session_ended = False
+    stream._drain_started = asyncio.Event()
     stream._utterance_idx = None
     stream._utterance_in_progress = False
     stream._active_endpointing = endpointing
@@ -1152,12 +1154,13 @@ async def test_new_speech_start_emits_pending_end_of_speech_for_previous_utteran
 
 
 @pytest.mark.asyncio
-async def test_streaming_safe_send_str_ignores_closed_transport() -> None:
+async def test_streaming_safe_send_str_reports_a_failed_write() -> None:
     stream = _make_stream()
     calls = []
 
     closed_ws = SimpleNamespace(closed=True, send_str=lambda payload: calls.append(payload))
-    await stream._safe_send_str(closed_ws, {"event": "end"})
+    with pytest.raises(stt_streaming.APIConnectionError):
+        await stream._safe_send_str(closed_ws, {"event": "end"})
 
     assert calls == []
 
@@ -1165,7 +1168,8 @@ async def test_streaming_safe_send_str_ignores_closed_transport() -> None:
         raise stt_streaming.aiohttp.ClientConnectionResetError("Cannot write to closing transport")
 
     closing_ws = SimpleNamespace(closed=False, send_str=_raise_reset)
-    await stream._safe_send_str(closing_ws, {"event": "end"})
+    with pytest.raises(stt_streaming.APIConnectionError):
+        await stream._safe_send_str(closing_ws, {"event": "end"})
 
 
 @pytest.mark.asyncio
@@ -1383,11 +1387,34 @@ async def test_streaming_process_messages_raises_on_realtime_rejection_close() -
         close_code=4000,
     )
 
-    with pytest.raises(APIStatusError) as excinfo:
+    with pytest.raises(WebSocketCloseError) as excinfo:
         await stream._process_messages(ws)
 
-    assert excinfo.value.status_code == 4000
-    assert "beta access denied" in excinfo.value.message
+    assert excinfo.value.close_code == 4000
+    assert str(excinfo.value) == "Sarvam realtime STT rejected the session: beta access denied"
+
+
+@pytest.mark.asyncio
+async def test_streaming_process_messages_explains_a_standard_close_code() -> None:
+    stream = _make_stream()
+
+    ws = SimpleNamespace(
+        receive=lambda: asyncio.sleep(
+            0,
+            result=SimpleNamespace(
+                type=stt_streaming.aiohttp.WSMsgType.CLOSE,
+                data=1003,
+                extra="invalid key",
+            ),
+        ),
+        close_code=1003,
+    )
+
+    with pytest.raises(WebSocketCloseError) as excinfo:
+        await stream._process_messages(ws)
+
+    assert excinfo.value.close_code == 1003
+    assert excinfo.value.message == "Sarvam realtime STT authentication, quota, or rate limit error"
 
 
 @pytest.mark.asyncio
@@ -1446,7 +1473,7 @@ async def test_streaming_process_messages_logs_realtime_rejection_close(
     )
 
     with caplog.at_level(logging.ERROR, logger=stt_streaming.logger.name):
-        with pytest.raises(APIStatusError):
+        with pytest.raises(WebSocketCloseError):
             await stream._process_messages(ws)
 
     close_records = [
@@ -1533,6 +1560,7 @@ async def test_session_end_commits_final_buffered_without_speech_end() -> None:
 @pytest.mark.asyncio
 async def test_clean_close_commits_final_buffered_without_speech_end() -> None:
     stream = _make_stream()
+    stream._input_ch = SimpleNamespace(closed=True, start_time_offset=0.0)
     stream._audio_position = 2.0
     ws = SimpleNamespace(
         receive=lambda: asyncio.sleep(
@@ -1884,12 +1912,13 @@ async def test_final_transcript_timing_includes_session_offset(endpointing, end_
 
 
 @pytest.mark.asyncio
-async def test_streaming_safe_send_bytes_ignores_closed_transport() -> None:
+async def test_streaming_safe_send_bytes_reports_a_failed_write() -> None:
     stream = _make_stream()
     calls = []
 
     closed_ws = SimpleNamespace(closed=True, send_bytes=lambda payload: calls.append(payload))
-    await stream._safe_send_bytes(closed_ws, b"\x00\x01")
+    with pytest.raises(stt_streaming.APIConnectionError):
+        await stream._safe_send_bytes(closed_ws, b"\x00\x01")
 
     assert calls == []
 
@@ -1897,7 +1926,8 @@ async def test_streaming_safe_send_bytes_ignores_closed_transport() -> None:
         raise stt_streaming.aiohttp.ClientConnectionResetError("Cannot write to closing transport")
 
     closing_ws = SimpleNamespace(closed=False, send_bytes=_raise_reset)
-    await stream._safe_send_bytes(closing_ws, b"\x00\x01")
+    with pytest.raises(stt_streaming.APIConnectionError):
+        await stream._safe_send_bytes(closing_ws, b"\x00\x01")
 
 
 @pytest.mark.asyncio
@@ -1941,12 +1971,8 @@ async def test_process_audio_stops_pumping_after_session_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_process_audio_survives_reset_race_on_peer_close() -> None:
-    """A reset raised mid-send must not fail the stream.
-
-    The peer can close between the loop's closed check and the write, so the audio
-    send has to tolerate a reset the same way the JSON control sends do.
-    """
+async def test_process_audio_reports_a_reset_before_completion() -> None:
+    """A reset is a failure until the server confirms session completion."""
     stream = _make_stream()
     sent: list[str] = []
 
@@ -1972,9 +1998,10 @@ async def test_process_audio_survives_reset_race_on_peer_close() -> None:
     stream._input_ch = _input()
     stream._FlushSentinel = stt_streaming.stt.RecognizeStream._FlushSentinel
 
-    await stream._process_audio(ws)
+    with pytest.raises(stt_streaming.APIConnectionError):
+        await stream._process_audio(ws)
 
-    assert [json.loads(payload)["event"] for payload in sent] == ["end"]
+    assert sent == []
 
 
 @pytest.mark.asyncio
@@ -2088,6 +2115,79 @@ def test_realtime_merges_session_keyterms_into_new_streams(
     assert captured[0].keyterms == ["Sarvam", "Vistaar"]
     assert captured[1].keyterms == ["Bulbul", "Vistaar", "Sarvam"]
     assert stt._opts.keyterms == ["Bulbul"]  # session terms never leak into user terms
+
+
+def _v4_stream(keyterms: list[str] | None = None) -> stt_streaming.RealtimeSpeechStream:
+    stream = _make_stream()
+    stream._opts = stt_streaming.RealtimeSTTOptions(
+        language="hi-IN", api_key="sk_test", model="saaras:v4", keyterms=keyterms
+    )
+    return stream
+
+
+async def test_realtime_sends_session_keyterms_to_open_streams_in_band() -> None:
+    stt = stt_streaming.STTRealtime(
+        api_key="sk_test",
+        model="saaras:v4",
+        keyterms=["Sarvam"],
+        http_session=object(),  # type: ignore[arg-type]
+    )
+    stream = _v4_stream(["Sarvam"])
+    stt._streams.add(stream)
+
+    stt._update_session_keyterms(["Vistaar", "Sarvam"])
+
+    assert stream._opts.keyterms == ["Sarvam", "Vistaar"]
+    assert await _flush_pending_config_update(stream) == [
+        {"event": "config.update", "keyterms": ["Sarvam", "Vistaar"]}
+    ]
+
+    stt._update_session_keyterms(["Vistaar", "Sarvam"])  # unchanged: nothing sent
+    assert stream._pending_config_update is None
+
+
+def test_realtime_user_keyterm_update_reaches_open_streams() -> None:
+    stt = stt_streaming.STTRealtime(
+        api_key="sk_test",
+        model="saaras:v4",
+        http_session=object(),  # type: ignore[arg-type]
+    )
+    stream = _v4_stream()
+    stt._streams.add(stream)
+    stt._update_session_keyterms(["Vistaar"])
+
+    stt.update_options(keyterms=["Bulbul"])
+    assert stream._pending_config_update == {
+        "event": "config.update",
+        "keyterms": ["Bulbul", "Vistaar"],
+    }
+
+    stream._pending_config_update = None
+    stt._update_session_keyterms([])
+    stt.update_options(keyterms=None)
+    assert stream._opts.keyterms is None
+    assert stream._pending_config_update == {"event": "config.update", "keyterms": ""}
+
+
+async def test_config_updated_log_keeps_applied_values_under_a_pii_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = _v4_stream()
+    with caplog.at_level(logging.INFO, logger=stt_streaming.logger.name):
+        await stream._handle_message(
+            {"event": "config.updated", "applied": ["keyterms=['Vistaar']", "mode=translate"]}
+        )
+    record = next(r for r in caplog.records if "config.updated" in r.getMessage())
+    assert not hasattr(record, "applied")
+    assert getattr(record, "lk.pii.applied") == ["keyterms=['Vistaar']", "mode=translate"]
+    assert record.applied_keys == ["keyterms", "mode"]
+
+
+def test_realtime_skips_keyterm_updates_on_a_v3_connection() -> None:
+    stream = _make_stream()
+    stream._update_keyterms(["Sarvam"], ["Vistaar"])
+    assert stream._opts.keyterms is None
+    assert stream._pending_config_update is None
 
 
 def test_realtime_on_v3_warns_that_session_keyterms_are_unsupported(
