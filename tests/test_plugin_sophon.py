@@ -44,3 +44,18 @@ async def test_live_model_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     async with aiohttp.ClientSession() as http:
         m = sophon.LiveModel(http_session=http)
         assert m._opts.delegation == "client"
+
+
+async def test_live_model_accepts_explicit_client_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SOPHON_BASE_URL", "http://example:8780/v1")
+    async with aiohttp.ClientSession() as http:
+        m = sophon.LiveModel(http_session=http, delegation="client")
+        assert m._opts.delegation == "client"
+
+
+def test_live_model_rejects_other_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SOPHON_BASE_URL", "http://example:8780/v1")
+    with pytest.raises(ValueError):
+        sophon.LiveModel(delegation="responses")

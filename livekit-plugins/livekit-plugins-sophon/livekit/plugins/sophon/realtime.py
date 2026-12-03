@@ -97,5 +97,9 @@ class LiveModel(openai.realtime.GPTLiveModel):
                 "Sophon-Realtime is self-hosted: pass base_url='http://YOUR_SERVER:8780/v1' "
                 "or set SOPHON_BASE_URL (the Live gateway, not the engine port)."
             )
+        # Only client delegation is available; accept it explicitly so code written for
+        # GPT-Live with delegation="client" keeps working.
+        if kwargs.pop("delegation", "client") != "client":
+            raise ValueError("Sophon's Live gateway supports delegation='client' only")
         key = api_key or os.environ.get("SOPHON_API_KEY") or "sophon"
         super().__init__(voice=voice, delegation="client", base_url=url, api_key=key, **kwargs)
