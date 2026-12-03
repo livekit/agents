@@ -1034,6 +1034,8 @@ class SpeechStream(stt.SpeechStream):
         # set while no utterance is open, so end of input knows when it may close
         self._utterance_settled = asyncio.Event()
         self._utterance_settled.set()
+        # its inverse: a drain deadline is a failure only while an utterance is open
+        self._utterance_open = asyncio.Event()
         # the user's own keyterms, kept apart so session updates can be re-merged
         self._user_keyterms = user_keyterms
         # merged keyterms waiting for the open utterance to end before reconnecting
@@ -1413,8 +1415,8 @@ class SpeechStream(stt.SpeechStream):
             # The sender settles an open utterance on this connection before a reconnect,
             # so the helper sees the reconnect only once that is done. Sarvam ignores
             # end-of-input and never closes the socket itself, so the receiver ends the
-            # drain once the utterance open at end of input settles; final_response_timeout
-            # fails an utterance that never does.
+            # drain once the utterance open at end of input settles. final_response_timeout
+            # fails an utterance still open then, and ends an idle stream cleanly.
             error: APIError | None = None
             try:
                 if await self._run_connection_tasks(
@@ -1422,6 +1424,7 @@ class SpeechStream(stt.SpeechStream):
                     receiver,
                     reconnect=reconnect_ready,
                     drain_started=self._drain_started,
+                    require_completion=self._utterance_open,
                 ):
                     return True
             except APIError as e:
@@ -1499,9 +1502,8 @@ class SpeechStream(stt.SpeechStream):
     async def _wait_for_input_settled(self) -> None:
         await self._drain_started.wait()
         # The grace is fixed discovery time before an open utterance is waited on; only
-        # the utterance the final flush closes is waited for after it. The grace counts
-        # against final_response_timeout, so it is capped to leave time for the final.
-        await asyncio.sleep(min(END_OF_INPUT_GRACE, self._conn_options.final_response_timeout / 2))
+        # the utterance the final flush closes is waited for after it.
+        await asyncio.sleep(END_OF_INPUT_GRACE)
         await self._utterance_settled.wait()
 
     async def _settle_utterance_for_reconnect(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -1528,6 +1530,7 @@ class SpeechStream(stt.SpeechStream):
         # connection waits for this utterance again
         self._utterance_resolved.set()
         self._utterance_settled.set()
+        self._utterance_open.clear()
         self._speaking = False
         # the flush closed the utterance on the old connection, so nothing needs replaying
         self._recent_audio.clear()
@@ -1683,6 +1686,7 @@ class SpeechStream(stt.SpeechStream):
                 # a final from earlier in the utterance doesn't cover the audio sent since,
                 # so only one answering this flush settles it
                 self._utterance_settled.clear()
+                self._utterance_open.set()
             self._drain_started.set()
             if not flushed or utterance_open:
                 # Sarvam has no end-of-stream message; a flush finalizes the open utterance
@@ -1886,6 +1890,7 @@ class SpeechStream(stt.SpeechStream):
         # the utterance is settled once Sarvam has transcribed it, even to nothing; the
         # END_OF_SPEECH fallback can fire before that, so it doesn't count
         self._utterance_settled.set()
+        self._utterance_open.clear()
 
         if not transcript_text:
             self._logger.debug("Received empty transcript", extra=self._build_log_context())
@@ -1966,6 +1971,7 @@ class SpeechStream(stt.SpeechStream):
                     self._reset_utterance_state()
                     self._speaking = True
                     self._utterance_settled.clear()
+                    self._utterance_open.set()
                     start_event = stt.SpeechEvent(
                         type=stt.SpeechEventType.START_OF_SPEECH,
                         request_id=self._server_request_id or "",

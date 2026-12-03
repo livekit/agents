@@ -567,6 +567,36 @@ async def test_end_input_grace_fits_a_short_final_response_timeout(
         assert session.ws.closed
 
 
+@pytest.mark.virtual_time
+async def test_end_input_delivers_speech_that_starts_late_in_a_short_deadline(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Speech found after half the deadline still gets its final within the deadline."""
+    monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.5)
+    async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.4)
+        )
+        frame = _frame(50, 1, 16000)
+        stream.push_frame(frame)
+        await _expect_audio(session.ws, frame)
+        stream.end_input()
+        assert await session.ws.next_message() == {"type": "flush"}
+
+        await asyncio.sleep(0.25)
+        await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+        await asyncio.sleep(0.07)
+        await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
+        await stream._handle_transcript_data(
+            {"data": {"transcript": "check my balance", "language_code": "en-IN"}}
+        )
+        events = [event async for event in stream]
+
+        finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+        assert [e.alternatives[0].text for e in finals] == ["check my balance"]
+        assert session.ws.closed
+
+
 async def test_aclose_does_not_flush(session: _Session) -> None:
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
         stream = model.stream()
