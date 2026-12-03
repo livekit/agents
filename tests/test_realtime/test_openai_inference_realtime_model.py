@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytest
 from openai.types.realtime import (
+    AudioTranscription,
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
@@ -499,6 +500,44 @@ async def test_translation_target_survives_reconnect(
         assert (
             session._create_session_update_event()["session"]["audio"]["output"]["language"] == "ja"
         )
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retargeting_preserves_session_input_audio_settings(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        input_audio_transcription=AudioTranscription(model="whisper-1"),
+        input_audio_noise_reduction="near_field",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        session.update_options(input_audio_transcription=None, input_audio_noise_reduction=None)
+        session._msg_ch.recv_nowait()
+
+        model.update_options(target_language="ja")
+
+        assert session._msg_ch.recv_nowait()["session"]["audio"] == {"output": {"language": "ja"}}
+        assert session._msg_ch.empty()
+        audio_input = session._create_session_update_event()["session"]["audio"]["input"]
+        assert audio_input["transcription"] is None
+        assert audio_input["noise_reduction"] is None
+
+        model.update_options(
+            input_audio_transcription=AudioTranscription(model="whisper-1"),
+            input_audio_noise_reduction="far_field",
+        )
+        update = session._msg_ch.recv_nowait()["session"]["audio"]["input"]
+        assert update == {
+            "transcription": {"model": "whisper-1"},
+            "noise_reduction": {"type": "far_field"},
+        }
     finally:
         await session.aclose()
 
