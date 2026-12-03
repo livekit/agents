@@ -1,0 +1,33 @@
+tests/test_plugin_openai_stt.py
+  s_65faefd826dbff::t_35ea7e7cf4e108 627
+tests/test_plugin_nvidia.py
+  s_64f4ed07eec395::t_420aec1b3ede17 499-551
+livekit-plugins/livekit-plugins-nvidia/livekit/plugins/nvidia/stt.py
+  s_65faefd826dbff::t_9322ad8f50defc 489-490
+tests/test_multi_speaker_adapter.py
+  s_65faefd826dbff::t_9452c06cb34dec 487-504,508,511,524-525,531,533,559,572,635,641,649,655,668
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "57e7a91b096da17062e1a73138afa9aa31ec9647",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_65faefd826dbff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8fafccb7-fa66-462f-9973-336ef79064c1",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
