@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -855,6 +856,19 @@ async def test_dynamic_tracer_decorator_preserves_logging_and_cancellation(
         provider.shutdown()
 
 
+def test_log_exceptions_accepts_a_partial_without_a_name(caplog: pytest.LogCaptureFixture) -> None:
+    decorate = utils.log_exceptions(logger=logging.getLogger("test.exception-decorator"))
+    assert decorate(partial(int, "42"))() == 42
+
+    with pytest.raises(ValueError):
+        decorate(partial(int, "invalid"))()
+
+    (record,) = caplog.records
+    assert record.function_name == "partial"
+    assert record.exc_info is not None
+    assert record.exc_info[0] is ValueError
+
+
 @pytest.mark.parametrize("redaction_enabled", [False, True])
 def test_logging_handler_omits_automatic_exception_details_when_redacted(
     monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
@@ -965,8 +979,9 @@ def test_exception_text_in_pii_extra_is_redacted(
 
 
 @pytest.mark.parametrize("redaction_enabled", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_selected_framework_diagnostics_survive_a_sensitive_exception(
-    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool, wrapped: bool
 ) -> None:
     secret = "provider body contains canary@example.com"
     # The SDK owns this message; __str__ also includes an untrusted response body.
@@ -974,8 +989,10 @@ def test_selected_framework_diagnostics_survive_a_sensitive_exception(
         "Server returned an error", status_code=503, request_id="request-123", body=secret
     )
     try:
+        if wrapped:
+            raise APIConnectionError("request failed") from failure
         raise failure
-    except APIStatusError:
+    except (APIStatusError, APIConnectionError):
         exc_info = sys.exc_info()
     logger = logging.getLogger("livekit.agents.test")
     record = logger.makeRecord(

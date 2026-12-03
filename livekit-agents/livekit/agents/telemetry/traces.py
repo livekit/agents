@@ -65,11 +65,11 @@ from opentelemetry.util.types import AttributeValue
 from livekit import api
 from livekit.protocol import metrics as proto_metrics
 
-from .._exceptions import APIError, APIStatusError
+from .._exceptions import APIError
 from .._hosted_logs import logs_handed_off
 from .._proto import encode_chat_item
 from .._token_mode import token_mode_token
-from ..log import TRACE_LEVEL, logger
+from ..log import TRACE_LEVEL, _api_error_log_fields, logger
 from ..types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
@@ -594,11 +594,8 @@ class _TraceLevelLoggingHandler(LoggingHandler):
         if record.exc_info and (exception := record.exc_info[1]) is not None:
             attributes = dict(log_record.attributes or {})
             if isinstance(exception, APIError):
-                attributes.setdefault("retryable", exception.retryable)
-            if isinstance(exception, APIStatusError):
-                attributes.setdefault("status_code", exception.status_code)
-                if exception.request_id is not None:
-                    attributes.setdefault("request_id", exception.request_id)
+                for key, value in _api_error_log_fields(exception).items():
+                    attributes.setdefault(key, value)
             elif isinstance(exception, aiohttp.ClientResponseError):
                 attributes.setdefault("status_code", exception.status)
             elif isinstance(exception, OSError) and exception.errno is not None:

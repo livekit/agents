@@ -510,7 +510,10 @@ def _parse_tool_call(
     try:
         data = parse_function_arguments(fnc.arguments)
     except ValueError as exc:
-        logger.debug("failed to parse keyterm detection tool arguments", exc_info=exc)
+        logger.debug(
+            "failed to parse keyterm detection tool arguments",
+            extra={trace_types.ATTR_ERROR_TYPE: type(exc).__name__},
+        )
         return [], [], []
 
     def _terms(key: str) -> list[str]:

@@ -17,7 +17,7 @@ from livekit import rtc
 from livekit.agents.metrics.base import Metadata
 
 from .._exceptions import APIError, APIStatusError
-from ..log import logger
+from ..log import _api_error_log_fields, logger
 from ..metrics import TTSMetrics
 from ..telemetry import gen_ai as gen_ai_telemetry, trace_types, tracer
 from ..types import (
@@ -452,6 +452,7 @@ class ChunkedStream(ABC):
                         "attempt": i + 1,
                         "streamed": False,
                         "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
                     },
                     exc_info=e,
                 )
@@ -672,6 +673,7 @@ class SynthesizeStream(ABC):
                         "attempt": i + 1,
                         "streamed": True,
                         "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
                     },
                     exc_info=e,
                 )

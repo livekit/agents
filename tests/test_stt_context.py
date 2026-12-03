@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from livekit import rtc
+from livekit.agents.cli.log import JsonFormatter
 from livekit.agents.llm import LLM, ChatContext, ChatMessage, CollectedResponse, FunctionToolCall
 from livekit.agents.stt import STT, RecognizeStream, SpeechEvent, STTCapabilities
 from livekit.agents.telemetry import trace_types
@@ -548,6 +549,24 @@ def test_parse_tool_call_missing() -> None:
     assert _parse_tool_call([]) == ([], [], [])
     bad = FunctionToolCall(call_id="1", name="record_keyterms", arguments="not json")
     assert _parse_tool_call([bad]) == ([], [], [])
+
+
+def test_invalid_keyterm_arguments_do_not_appear_in_cli_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    call = FunctionToolCall(
+        call_id="1",
+        name="record_keyterms",
+        arguments='["private keyterm"]',
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        assert _parse_tool_call([call]) == ([], [], [])
+
+    (record,) = caplog.records
+    fields = json.loads(JsonFormatter().format(record))
+    assert fields[trace_types.ATTR_ERROR_TYPE] == "ValueError"
+    assert "private keyterm" not in json.dumps(fields)
 
 
 def test_parse_tool_call_non_list_term_group() -> None:

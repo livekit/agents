@@ -9,7 +9,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 def log_exceptions(msg: str = "", logger: logging.Logger = logging.getLogger()) -> Callable[[F], F]:  # noqa: B008
     def deco(fn: F) -> F:
-        extra = {"function_name": fn.__name__}
+        extra = {"function_name": getattr(fn, "__name__", type(fn).__name__)}
         if msg:
             extra["operation"] = msg
 

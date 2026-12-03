@@ -18,7 +18,7 @@ from livekit.agents.metrics.base import Metadata
 
 from .._exceptions import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from ..language import LanguageCode
-from ..log import logger
+from ..log import _api_error_log_fields, logger
 from ..metrics import STTMetrics
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -276,6 +276,7 @@ class STT(
                             "attempt": i + 1,
                             "streamed": False,
                             "retry_interval_s": retry_interval,
+                            **_api_error_log_fields(e),
                         },
                         exc_info=e,
                     )
@@ -718,6 +719,7 @@ class RecognizeStream(ABC):
                             "attempt": self._num_retries,
                             "streamed": True,
                             "retry_interval_s": retry_interval,
+                            **_api_error_log_fields(e),
                         },
                         exc_info=e,
                     )
