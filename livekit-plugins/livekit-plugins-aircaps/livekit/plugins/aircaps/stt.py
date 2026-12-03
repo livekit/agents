@@ -314,6 +314,7 @@ class SpeechStream(stt.SpeechStream):
         ws, monitor = await self._connect()
         self._text, self._final_length, self._last_interim = "", 0, ""
         closing = False  # `finish` sent: the session ends with `finished`
+        drain_started = asyncio.Event()
 
         async def send_task() -> None:
             nonlocal closing
@@ -348,6 +349,7 @@ class SpeechStream(stt.SpeechStream):
                         await ws.send_str(json.dumps({"type": "finalize"}))
 
                 closing = True
+                drain_started.set()
                 await ws.send_str(json.dumps({"type": "finish"}))
             except (aiohttp.ClientError, ConnectionError) as e:
                 raise APIConnectionError("AirCaps AI connection closed unexpectedly") from e
@@ -401,23 +403,18 @@ class SpeechStream(stt.SpeechStream):
                     # the server ends the session next; the stream then opens a new one
                     logger.warning("AirCaps AI session limit: %s", data.get("message"))
 
-        tasks = [
-            asyncio.create_task(send_task(), name="AirCaps.send"),
-            asyncio.create_task(recv_task(), name="AirCaps.recv"),
-            asyncio.create_task(control_task(), name="AirCaps.control"),
-            asyncio.create_task(keepalive_task(), name="AirCaps.keepalive"),
-        ]
         try:
-            # the session is over when the receive side sees `finished`, or either side fails
-            done, _ = await asyncio.wait(tasks[:2], return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-            if tasks[1] not in done:
-                await tasks[1]
-            elif not closing:
-                raise APIConnectionError("AirCaps AI ended the session")
+            # the session is over when the receive side sees `finished` after `finish`
+            await self._run_connection_tasks(
+                asyncio.create_task(send_task(), name="AirCaps.send"),
+                asyncio.create_task(recv_task(), name="AirCaps.recv"),
+                background=(
+                    asyncio.create_task(control_task(), name="AirCaps.control"),
+                    asyncio.create_task(keepalive_task(), name="AirCaps.keepalive"),
+                ),
+                drain_started=drain_started,
+            )
         finally:
-            await utils.aio.gracefully_cancel(*tasks)
             await ws.close()
             # a turn lives in one session: one cut short ends with its text so far
             self._end_turn(self._turn_text())
