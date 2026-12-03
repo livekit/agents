@@ -1507,6 +1507,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
             await self._connection.__aexit__(None, None, None)
         for generation in self._generations.values():
             self._end(generation)
+            # Reply channels are unbounded, and the model keeps the closed session.
+            for message in generation.outputs.values():
+                _discard(message.text)
+                _discard(message.audio)
 
 
 def _tool(tool: llm.Tool, fillers: Mapping[str, r.PrismFiller] | None = None) -> r.ToolDefinition:

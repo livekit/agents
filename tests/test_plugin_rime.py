@@ -4452,6 +4452,26 @@ class TestRealtime:
             assert session._failure is None
             await session.aclose()
 
+    @pytest.mark.parametrize("ended", [True, False])
+    async def test_closing_session_drops_unread_long_reply(self, ended):
+        async with peer_model() as (peer, model, _):
+            session = model.session()
+            response_id, generation, message = await _stream_long_reply(peer, session)
+            if ended:
+                await peer.emit("response.audio.done", **_message_fields(response_id))
+                await peer.end(response_id)
+                await asyncio.wait_for(anext(generation.message_stream), 3)
+
+                async def finished():
+                    while not session._generations[response_id].ended:
+                        await asyncio.sleep(0)
+
+                await asyncio.wait_for(finished(), 3)
+            await session.aclose()
+            assert model._session is session
+            assert message.text.qsize() == 0
+            assert message.audio.qsize() == 0
+
     async def test_audio_overflow_during_handshake_closes_the_late_connection(self):
         async with peer_model() as (peer, model, _):
             peer.update_release.clear()
