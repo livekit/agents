@@ -114,6 +114,8 @@ PROVIDERS = (
         create_legacy_stt,
         ("https://docs.sarvam.ai/api/stt/stt-ws",),
         completion_unknown_reason="Legacy Sarvam EOF completion needs a verified wire specification",
+        # end of input waits a fixed END_OF_INPUT_GRACE (0.5 s) for a late START_SPEECH
+        final_response_timeout=1.0,
         expected_attempts_after_audio=1,
         transport_fixture=TransportFixture(
             "sarvam",

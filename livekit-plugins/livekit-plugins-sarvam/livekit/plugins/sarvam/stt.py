@@ -38,6 +38,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -1411,22 +1412,28 @@ class SpeechStream(stt.SpeechStream):
         try:
             # The sender settles an open utterance on this connection before a reconnect,
             # so the helper sees the reconnect only once that is done. Sarvam ignores
-            # end-of-input and never closes the socket itself, so the end of input is a
-            # best-effort drain that final_response_timeout bounds.
-            if await self._run_connection_tasks(
-                sender,
-                receiver,
-                reconnect=reconnect_ready,
-                drain_started=self._drain_started,
-                require_completion=False,
-            ):
-                return True
+            # end-of-input and never closes the socket itself, so the receiver ends the
+            # drain once the utterance open at end of input settles; final_response_timeout
+            # fails an utterance that never does.
+            error: APIError | None = None
+            try:
+                if await self._run_connection_tasks(
+                    sender,
+                    receiver,
+                    reconnect=reconnect_ready,
+                    drain_started=self._drain_started,
+                ):
+                    return True
+            except APIError as e:
+                error = e
 
             if (self._speaking or self._pending_eos) and not self._eos_emitted_for_utterance:
                 # the socket is closing, so close the turn rather than leave it to the
                 # fallback timer that the cleanup below cancels
                 self._try_commit_utterance()
                 self._emit_end_of_speech()
+            if error is not None:
+                raise error
         finally:
             # Clean up tasks
             all_tasks = tasks

@@ -19,6 +19,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     stt,
 )
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -526,11 +527,11 @@ async def test_end_input_settles_on_an_empty_transcript(session: _Session) -> No
 
 
 @pytest.mark.virtual_time
-async def test_end_input_stops_waiting_when_the_utterance_never_finishes(session: _Session) -> None:
-    """The drain is best effort: final_response_timeout ends it cleanly and closes the turn."""
+async def test_end_input_times_out_when_the_utterance_never_finishes(session: _Session) -> None:
+    """The turn still closes before the timeout fails the stream."""
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
         stream = model.stream(
-            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.2)
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=1.0)
         )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
@@ -538,7 +539,10 @@ async def test_end_input_stops_waiting_when_the_utterance_never_finishes(session
         await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
         stream.end_input()
 
-        events = [event.type async for event in stream]
+        events = []
+        with pytest.raises(APITimeoutError):
+            async for event in stream:
+                events.append(event.type)
 
         assert events == [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.END_OF_SPEECH]
         assert session.ws.closed
