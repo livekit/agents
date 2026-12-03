@@ -1,0 +1,33 @@
+livekit-plugins/livekit-plugins-rime/README.md
+  s_64f4ed07eec395::t_f4368a00a6e52e 102-103
+livekit-plugins/livekit-plugins-rime/livekit/plugins/rime/_stt_stream.py
+  s_aa79848cb275ae::t_bf4ec25c51cf1e 38-40,47-50,81-88,91,99-106,118,194-201
+tests/test_plugin_baseten_stt.py
+  s_aa79848cb275ae::t_4f47a47fcc9963 6,635-653,655,667,669-676,686-689,691-692,695-696
+tests/test_plugin_rime_stt.py
+  s_aa79848cb275ae::t_403f5a4c93a374 645-693,981-986,988-995,997-1031,1038,1061,1065,1067,1080,1083,1085-1086,1094,1102,1104,1106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d0224c26d851bbb36a5a329a0ea81569e34cdb20",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_aa79848cb275ae": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_aa79848cb275ae",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
