@@ -5,14 +5,17 @@ import base64
 import json
 import wave
 from collections.abc import AsyncIterator, Callable
+from types import MappingProxyType
 from typing import Any
 
 import pytest
+from aiohttp.http import SERVER_SOFTWARE
 
 from livekit.agents import APIConnectionError, APIConnectOptions, APIError, tts
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 from livekit.plugins.typecast import tts as typecast_tts
 from livekit.plugins.typecast.models import OutputOptions, PromptOptions
+from livekit.plugins.typecast.version import __version__
 
 pytestmark = pytest.mark.unit
 
@@ -60,7 +63,12 @@ class _FakeResponse:
         return None
 
 
-class _FakeSession:
+class _FakeHTTPClient:
+    headers = MappingProxyType[str, str]({})
+    skip_auto_headers: frozenset[str] = frozenset()
+
+
+class _FakeSession(_FakeHTTPClient):
     def __init__(self, chunks: list[bytes], error: Exception | None = None) -> None:
         self.chunks = chunks
         self.error = error
@@ -197,6 +205,10 @@ async def test_synthesize_posts_to_timestamp_endpoint_and_emits_audio_and_word_a
     (request,) = session.calls
     assert request["url"] == "https://typecast.test/v1/text-to-speech/stream/with-timestamps"
     assert request["headers"]["X-API-KEY"] == "test-key"
+    assert (
+        request["headers"]["User-Agent"]
+        == f"livekit-plugins-typecast/{__version__} {SERVER_SOFTWARE}"
+    )
     assert request["params"] == {"granularity": "word"}
     assert request["json"]["text"] == "Hello world"
     assert sum(frame.frame.duration for frame in frames) > 0
@@ -260,7 +272,7 @@ async def test_timestamps_only_record_emits_transcript_without_audio() -> None:
     assert sum(frame.frame.duration for frame in frames) > 0
 
 
-class _SequencedFakeSession:
+class _SequencedFakeSession(_FakeHTTPClient):
     def __init__(self, responses: list[list[bytes]]) -> None:
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
@@ -270,7 +282,7 @@ class _SequencedFakeSession:
         return _FakeResponse(self.responses.pop(0))
 
 
-class _RetryingFakeSession:
+class _RetryingFakeSession(_FakeHTTPClient):
     def __init__(self, responses: list[tuple[list[bytes], Exception | None]]) -> None:
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
@@ -281,7 +293,7 @@ class _RetryingFakeSession:
         return _FakeResponse(chunks, error)
 
 
-class _RequestAwareFakeSession:
+class _RequestAwareFakeSession(_FakeHTTPClient):
     def __init__(self, respond: Callable[[str, int], _FakeResponse]) -> None:
         self.respond = respond
         self.calls: list[dict[str, Any]] = []
@@ -485,7 +497,7 @@ class _FakeVoiceResponse:
         return self._voices
 
 
-class _FakeVoiceSession:
+class _FakeVoiceSession(_FakeHTTPClient):
     def __init__(self, voices: list[dict[str, Any]]) -> None:
         self.voices = voices
         self.get_calls: list[dict[str, Any]] = []
@@ -508,6 +520,8 @@ async def test_list_voices_uses_v3_path_and_maps_mock_voice_schema() -> None:
             }
         ]
     )
+    caller_agent = "example-client/1 typecast-integration/1 (source=api-docs; generated_by=codex)"
+    session.headers = MappingProxyType({"User-Agent": caller_agent})
     tts_instance = typecast_tts.TTS(
         api_key="test-key",
         base_url="https://typecast.test/prefix/v1/text-to-speech/",
@@ -520,6 +534,10 @@ async def test_list_voices_uses_v3_path_and_maps_mock_voice_schema() -> None:
     assert request["url"] == "https://typecast.test/prefix/v3/voices"
     assert request["params"] == {"model": "ssfm-v30"}
     assert request["headers"]["X-API-KEY"] == "test-key"
+    assert (
+        request["headers"]["User-Agent"] == f"livekit-plugins-typecast/{__version__} {caller_agent}"
+    )
+    assert session.headers["User-Agent"] == caller_agent
     assert len(voices) == 1
     assert voices[0].id == "voice-1"
     assert voices[0].name == {"en": "Sample Voice"}

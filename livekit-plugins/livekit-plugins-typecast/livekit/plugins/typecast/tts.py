@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
+from aiohttp.http import SERVER_SOFTWARE
 
 from livekit.agents import (
     APIConnectionError,
@@ -53,11 +54,23 @@ from .models import (
     TTSModels,
     Voice,
 )
+from .version import __version__
 
 API_BASE_URL = "https://api.typecast.ai/v1/text-to-speech"
 AUTHORIZATION_HEADER = "X-API-KEY"
 NUM_CHANNELS = 1
 _MAX_TEXT_LENGTH = 2000
+_USER_AGENT = f"livekit-plugins-typecast/{__version__}"
+
+
+def _request_headers(session: aiohttp.ClientSession, api_key: str) -> dict[str, str]:
+    base = session.headers.get(aiohttp.hdrs.USER_AGENT)
+    if base is None and aiohttp.hdrs.USER_AGENT not in session.skip_auto_headers:
+        base = SERVER_SOFTWARE
+    return {
+        AUTHORIZATION_HEADER: api_key,
+        aiohttp.hdrs.USER_AGENT: f"{_USER_AGENT} {base}" if base else _USER_AGENT,
+    }
 
 
 def _split_text(text: str) -> Iterator[str]:
@@ -208,9 +221,10 @@ class TTS(tts.TTS):
             params["model"] = model
 
         try:
-            async with self._ensure_session().get(
+            session = self._ensure_session()
+            async with session.get(
                 url,
-                headers={AUTHORIZATION_HEADER: self._opts.api_key},
+                headers=_request_headers(session, self._opts.api_key),
                 params=params,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
@@ -492,11 +506,6 @@ class ChunkedStream(tts.ChunkedStream):
         if self._opts.language is not None:
             payload["language"] = self._opts.language
 
-        headers = {
-            "Content-Type": "application/json",
-            AUTHORIZATION_HEADER: self._opts.api_key,
-        }
-
         logger.debug(
             "Typecast TTS request",
             extra={
@@ -509,7 +518,10 @@ class ChunkedStream(tts.ChunkedStream):
 
         sent_audio = False
         try:
-            async with self._tts._ensure_session().post(
+            session = self._tts._ensure_session()
+            headers = _request_headers(session, self._opts.api_key)
+            headers["Content-Type"] = "application/json"
+            async with session.post(
                 f"{self._opts.base_url.rstrip('/')}/stream/with-timestamps",
                 headers=headers,
                 json=payload,
