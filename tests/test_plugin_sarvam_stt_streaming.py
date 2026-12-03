@@ -1391,7 +1391,7 @@ async def test_streaming_process_messages_raises_on_realtime_rejection_close() -
         await stream._process_messages(ws)
 
     assert excinfo.value.close_code == 4000
-    assert "beta access denied" in excinfo.value.message
+    assert str(excinfo.value) == "Sarvam realtime STT rejected the session: beta access denied"
 
 
 @pytest.mark.asyncio

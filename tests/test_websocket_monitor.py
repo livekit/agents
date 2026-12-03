@@ -291,6 +291,7 @@ async def test_transport_close_codes_are_classified_before_provider_dispatch(cod
         assert info.value.close_code == code
         assert not hasattr(info.value, "status_code")
         assert info.value.body == "provider details"
+        assert str(info.value) == f"WebSocket closed unexpectedly (code={code}): provider details"
         assert info.value.retryable is (code not in {1002, 1003, 1007, 1008, 1009, 1010})
         ws.close.assert_awaited_once()
     else:

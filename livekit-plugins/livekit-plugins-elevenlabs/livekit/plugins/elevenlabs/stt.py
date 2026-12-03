@@ -761,7 +761,8 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSING,
                 ):
                     raise APIConnectionError(
-                        "elevenlabs STT closed before its final response completed"
+                        "elevenlabs STT closed before its final response completed "
+                        f"(code={ws.close_code}): {msg.extra}"
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:

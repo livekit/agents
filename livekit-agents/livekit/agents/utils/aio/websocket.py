@@ -22,6 +22,10 @@ class WebSocketCloseError(APIConnectionError):
         self.close_code = close_code
         self.body = reason
 
+    def __str__(self) -> str:
+        # The reason stays out of the message, so clearing body also removes it here.
+        return f"{self.message}: {self.body}" if self.body else self.message
+
 
 class WebSocketMonitor:
     """Receive WebSocket messages with an idle probe and a bounded silence timeout.

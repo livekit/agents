@@ -1162,7 +1162,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
     def _error_from_close(self, close_code: object, close_reason: object) -> WebSocketCloseError:
         code = int(close_code) if isinstance(close_code, int) else None
         retryable = close_code == 1013
-        message = f"Sarvam realtime STT WebSocket closed unexpectedly: {close_reason}"
+        message = "Sarvam realtime STT WebSocket closed unexpectedly"
         if close_code == 1003:
             message = "Sarvam realtime STT authentication, quota, or rate limit error"
         elif close_code == 1008:
@@ -1170,7 +1170,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif close_code == 1013:
             message = "Sarvam realtime STT backend temporarily unavailable"
         elif close_code == 4000:
-            message = f"Sarvam realtime STT rejected the session: {close_reason}"
+            message = "Sarvam realtime STT rejected the session"
 
         error = WebSocketCloseError(code, close_reason if isinstance(close_reason, str) else None)
         error.message = message
