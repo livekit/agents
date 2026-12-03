@@ -246,14 +246,16 @@ async def test_speech_timestamps_follow_the_audio_across_input_gaps(
         # the provider receives 4s of audio in 12s: 1010-1011, 1016-1017 and 1020-1022
         await push_audio(1010.0, 1.0)
         await push_audio(1016.0, 1.0)
-        await push_audio(1020.0, 2.0)
-
-        now = 1020.9
+        await push_audio(1020.0, 0.9)
+        # speech starts while the last run is captured
         await recognition._on_stt_event(
             stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH, created_at=now)
         )
-        # the last word ends 3.4s into the provider's audio, at 1021.4
-        now = 1021.7
+        await push_audio(1020.9, 1.1)
+
+        # the last word ends 3.4s into the provider's audio, at 1021.4; the final arrives
+        # after the last frame was read
+        now = 1022.2
         stream._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.FINAL_TRANSCRIPT,
@@ -267,15 +269,23 @@ async def test_speech_timestamps_follow_the_audio_across_input_gaps(
             speech_start_time=recognition._speech_start_time,
             last_speaking_time=recognition._last_speaking_time,
             last_final_transcript_time=recognition._last_final_transcript_time,
-            now=1022.0,
+            now=1022.3,
         )
         assert recognition._last_speaking_time == pytest.approx(1021.4)
         assert metrics.stopped_speaking_at == pytest.approx(1021.4)
-        assert metrics.transcription_delay == pytest.approx(0.3)
+        assert metrics.transcription_delay == pytest.approx(0.8)
 
-        # results for speech before each pause, arriving after it
+        # results for speech before each pause, arriving after it, as recognition gets them
         input_started_at = recognition._input_started_at
         assert input_started_at is not None
+        received: list[stt.SpeechEvent] = []
+        on_stt_event = recognition._on_stt_event
+
+        async def record(ev: stt.SpeechEvent) -> None:
+            received.append(ev)
+            await on_stt_event(ev)
+
+        monkeypatch.setattr(recognition, "_on_stt_event", record)
         for provider_end, spoken_until in ((0.6, 1010.6), (1.6, 1016.6)):
             stream._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -283,7 +293,13 @@ async def test_speech_timestamps_follow_the_audio_across_input_gaps(
                     alternatives=[stt.SpeechData(language="en", text="hi", end_time=provider_end)],
                 )
             )
-            late = stream._event_ch._queue[-1].alternatives[0]
+            await _wait_for(
+                lambda: (
+                    bool(received) and received[-1].type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+                ),
+                "recognition to receive the interim",
+            )
+            late = received.pop().alternatives[0]
             assert input_started_at + late.end_time == pytest.approx(spoken_until)
     finally:
         await session.aclose()

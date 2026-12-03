@@ -472,10 +472,16 @@ class _ConnectionClock:
         self, start: float | None, end: float | None
     ) -> tuple[float | None, float | None]:
         start_position = self._start_position
-        return (
-            None if start is None else start_position + start,
-            None if end is None else start_position + end,
-        )
+
+        def position(connection_time: float | None) -> float | None:
+            if connection_time is None:
+                return None
+            # Connection time 0 belongs to the connection's first frame, after any input
+            # gap. At the gap's stream position an end would take the preceding side, so
+            # the position moves just past it, where the session clock keeps that frame.
+            return start_position + max(connection_time, 2 * _INPUT_RUN_BOUNDARY_TOLERANCE)
+
+        return position(start), position(end)
 
     def connection_to_stream_timestamps(self, speech_data: SpeechData) -> SpeechData:
         """Copy segment and word bounds from the connection timeline to stream positions."""

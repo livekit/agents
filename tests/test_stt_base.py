@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import time
 from collections.abc import AsyncIterator
@@ -473,8 +474,14 @@ async def _push_live_audio(
 
 
 async def _wait_until_read(stream: RecognizeStream) -> None:
-    while not stream._input_ch.empty():
-        await asyncio.sleep(0)
+    async def drained() -> None:
+        while not stream._input_ch.empty():
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(drained(), 1.0)
+    except asyncio.TimeoutError:
+        pytest.fail(f"the stream left {stream._input_ch.qsize()} frames unread")
 
 
 def _transcript(start: float = 0.0, end: float = 0.0, **fields: Any) -> SpeechEvent:
@@ -662,6 +669,7 @@ async def test_event_channel_keeps_unknown_times_and_every_other_field() -> None
     sent_before = dataclasses.replace(
         sent, alternatives=[dataclasses.replace(alt) for alt in sent.alternatives]
     )
+    metadata_before = copy.deepcopy(primary.metadata)
 
     stream._event_ch.send_nowait(sent)
     received = await stream.__anext__()
@@ -691,6 +699,7 @@ async def test_event_channel_keeps_unknown_times_and_every_other_field() -> None
 
     # what the plugin holds is as it was
     assert sent == sent_before
+    assert primary.metadata == metadata_before and placed.metadata == metadata_before
     assert sent.alternatives[0] is primary and primary.words is words
     assert (words[0].start_time, words[0].end_time) == (0.5, 0.9)
     assert placed is not primary and hello is not words[0]
@@ -726,6 +735,44 @@ async def test_stream_positions_map_to_the_same_session_times_across_input_gaps(
         placed = session_clock.stream_to_session_timestamps(positions)
         assert (placed.start_time, placed.end_time) == pytest.approx(expected)
         assert (placed.start_time, placed.end_time) == (direct.start_time, direct.end_time)
+    await stream.aclose()
+
+
+async def test_connection_start_after_a_gap_stays_after_it_through_stream_positions() -> None:
+    """A bound at connection time 0 belongs to the first frame after an input gap, through
+    stream positions as it does directly."""
+    stream = _ProviderAudioStream(stt=_DummySTT())
+    stream.start_time_offset = 30.0
+    await _push_live_audio(stream, 1.0)
+    await asyncio.sleep(5.0)
+    stream._restart_connection_clock()
+    await _push_live_audio(stream, 1.0)
+    connection_clock, session_clock = stream._connection_clock, stream._session_clock
+
+    event = SpeechEvent(
+        type=SpeechEventType.FINAL_TRANSCRIPT,
+        alternatives=[
+            SpeechData(
+                language="en",
+                text="hi",
+                start_time=0.0,
+                end_time=0.4,
+                words=[TimedString("hi", start_time=0.0, end_time=0.0)],
+            )
+        ],
+        speech_start_time=0.0,
+        speech_end_time=0.0,
+    )
+    direct = connection_clock.translate_event_timestamps(event)
+    through_positions = session_clock.translate_event_timestamps(
+        connection_clock.translate_event_to_stream_positions(event)
+    )
+    for placed in (direct, through_positions):
+        assert placed.speech_end_time == pytest.approx(
+            session_clock.session_start.wall_timestamp + 36.0, abs=1e-5
+        )
+        word = placed.alternatives[0].words[0]
+        assert (word.start_time, word.end_time) == pytest.approx((36.0, 36.0), abs=1e-5)
     await stream.aclose()
 
 
