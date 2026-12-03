@@ -58,7 +58,7 @@ def get_app_name(*, mod_data: ModuleData) -> str:
         mod = importlib.import_module(mod_data.module_import_str)
     except (ImportError, ValueError) as e:
         logger.error("failed to import agent module", exc_info=e)
-        logger.warning("Ensure all the package directories have an [blue]__init__.py[/blue] file")
+        logger.warning("ensure all the package directories have an [blue]__init__.py[/blue] file")
         raise
 
     object_names = dir(mod)
