@@ -17,8 +17,6 @@ from .task_group import TaskGroup
 if TYPE_CHECKING:
     from ...voice.audio_recognition import TurnDetectionMode
 
-CARD_ISSUERS_LOOKUP = {"3": "American Express", "4": "Visa", "5": "Mastercard", "6": "Discover"}
-
 # (first, last, issuer) over the leading digits of the number, most specific first. The
 # first digit alone isn't enough: 3 also starts JCB and Diners Club, and Mastercard has
 # issued 2221-2720 since 2017.
