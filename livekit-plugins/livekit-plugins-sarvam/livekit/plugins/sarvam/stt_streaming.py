@@ -583,6 +583,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._eos_emitted_for_utterance = False
         self._stream_started_at = time.time()
         self._audio_position = 0.0
+        # (start, duration) of each keepalive silence on Sarvam's audio clock
+        self._keepalive_silence: list[tuple[float, float]] = []
         self._local_audio_duration = 0.0
         self._total_reported_audio_duration = 0.0
         self._server_audio_duration_reported = False
@@ -1025,8 +1027,23 @@ class RealtimeSpeechStream(stt.SpeechStream):
         chunk = np.zeros(samples_per_channel, dtype=np.int16).tobytes()
         duration = samples_per_channel / self._opts.sample_rate
         self._audio_duration_collector.push(duration)
+        self._keepalive_silence.append((self._audio_position, duration))
         self._audio_position += duration
         await self._safe_send_bytes(ws, _encode_pcm_for_wire(self._opts.encoding, chunk))
+
+    def _input_audio_time(self, audio_time: float) -> float:
+        """Remove keepalive silence from a position on Sarvam's audio clock.
+
+        Sarvam counts keepalive silence as audio, but the caller never sent it, so a
+        position after it is later than in the input by the silence sent before it. A
+        position inside the silence maps to where the silence was sent.
+        """
+        removed = 0.0
+        for start, duration in self._keepalive_silence:
+            if audio_time <= start:
+                break
+            removed += min(audio_time - start, duration)
+        return audio_time - removed
 
     @utils.log_exceptions(logger=logger)
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -1409,6 +1426,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
             and end_time == 0.0
         ):
             end_time = self._audio_position
+        if end_time > 0:
+            start_time = self._input_audio_time(start_time)
+            end_time = self._input_audio_time(end_time)
 
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
