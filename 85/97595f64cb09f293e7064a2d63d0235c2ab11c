@@ -1,0 +1,21 @@
+tests/test_plugin_zoom_ai_stt.py
+  s_64f4ed07eec395::t_59aa3c9421add9 1482,1572-1574,1741-1813
+livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/stt.py
+  s_64f4ed07eec395::t_7ce7a2792043a5 651-652,695,713-716,865-866,873-874,877,880-882,885-891,906,1027-1028,1030-1034,1060
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8597595f64cb09f293e7064a2d63d0235c2ab11c",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
