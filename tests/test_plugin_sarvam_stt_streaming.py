@@ -2229,19 +2229,58 @@ def test_realtime_manual_flush_capability_follows_endpointing() -> None:
     assert stt.capabilities.manual_flush
 
 
-async def test_realtime_stream_reports_manual_flush_to_the_session() -> None:
-    stt = stt_streaming.STTRealtime(
-        api_key="sk_test",
-        endpointing="manual",
-        http_session=object(),  # type: ignore[arg-type]
-    )
-    stream = stt.stream()
-    try:
-        assert stream.manual_flush
-        stt.update_options(endpointing="vad")
-        assert not stream.manual_flush
-    finally:
-        await stream.aclose()
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"language": "en-IN"}, {"prompt": "EMI reminder"}, {"stream_type": "balanced"}],
+)
+def test_realtime_unrelated_updates_preserve_manual_flush_opt_out(options: dict[str, Any]) -> None:
+    # A buffering stt_node turns manual_flush off; only an endpointing change may move it.
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="manual")
+    stt.capabilities.manual_flush = False
+    stt.update_options(**options)
+    assert stt.capabilities.manual_flush is False
+
+
+def _manual_stream(stt: stt_streaming.STTRealtime) -> stt_streaming.RealtimeSpeechStream:
+    stream = _make_stream(endpointing="manual")
+    stream._stt = stt
+    stream._realtime_stt = stt
+    return stream
+
+
+def test_realtime_stream_honours_manual_flush_opt_out() -> None:
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="manual")
+    stream = _manual_stream(stt)
+    assert stream.manual_flush
+    stt.capabilities.manual_flush = False
+    assert not stream.manual_flush
+
+
+async def test_realtime_stream_keeps_manual_flush_until_it_leaves_manual() -> None:
+    # Switching the STT to vad mid-turn reaches the open stream only at the next utterance
+    # boundary. Until then the session must keep flushing, or the open manual utterance never
+    # gets speech_end and neither the turn nor the switch completes.
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="manual")
+    stream = _manual_stream(stt)
+    stream._utterance_in_progress = True  # the caller is mid-turn
+
+    stt.update_options(endpointing="vad")
+    stream.update_options(endpointing="vad")  # what the STT forwards to its open streams
+    assert not stt.capabilities.manual_flush  # new streams start in vad
+    assert stream._active_endpointing == "manual"
+    assert stream.manual_flush
+
+    assert await _flush_pending_config_update(stream) == [
+        {"event": "config.update", "endpointing": "vad"}
+    ]
+    stream._handle_config_updated({"applied": ["endpointing=vad"]})
+    assert stream._active_endpointing == "manual"  # acknowledged, still waiting for the boundary
+    assert stream.manual_flush
+
+    stream._utterance_in_progress = False  # the session's flush closed the utterance
+    stream._apply_pending_endpointing()
+    assert stream._active_endpointing == "vad"
+    assert not stream.manual_flush
 
 
 def _keepalive_ws() -> tuple[SimpleNamespace, list[bytes], list[str]]:

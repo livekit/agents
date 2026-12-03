@@ -450,11 +450,13 @@ class STTRealtime(stt.STT):
         )
         self._opts = opts
         # framework keyterms (session config + detection) only reach saaras:v4
-        self._capabilities = replace(
-            self._capabilities,
-            keyterms=opts.model in KEYTERMS_MODELS,
-            manual_flush=opts.endpointing == "manual",
-        )
+        self._capabilities = replace(self._capabilities, keyterms=opts.model in KEYTERMS_MODELS)
+        if is_given(endpointing):
+            # Only an endpointing change moves manual_flush, so a buffering stt_node that
+            # turned it off keeps it off through unrelated updates.
+            self._capabilities = replace(
+                self._capabilities, manual_flush=opts.endpointing == "manual"
+            )
         # Forward the given fields only, so a stream created with a per-stream
         # override (e.g. `stream(language=...)`) keeps it through unrelated updates.
         for stream in self._streams:
@@ -567,6 +569,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             http_session: aiohttp session used to open the WebSocket.
         """
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        self._realtime_stt = stt
         self._opts = opts
         self._session = http_session
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -607,6 +610,20 @@ class RealtimeSpeechStream(stt.SpeechStream):
     def resolved_config(self) -> dict[str, Any] | None:
         """Return the configuration resolved by Sarvam for this connection."""
         return dict(self._resolved_config) if self._resolved_config is not None else None
+
+    @property
+    def manual_flush(self) -> bool:
+        """Whether the session should flush this stream at the end of each turn.
+
+        An endpointing change reaches an open stream only at the next utterance boundary,
+        and until then an open manual utterance ends only on a flush. So while this stream is
+        still in manual mode it keeps asking for flushes, even after the STT has switched to
+        ``vad``. While the STT itself is in manual mode its capability decides, so a buffering
+        ``stt_node`` that turns ``manual_flush`` off keeps it off.
+        """
+        if self._realtime_stt._opts.endpointing == "manual":
+            return super().manual_flush
+        return self._active_endpointing == "manual"
 
     def update_options(
         self,
