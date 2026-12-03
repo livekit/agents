@@ -307,8 +307,8 @@ class TTS(tts.TTS):
                     await session.ping()
                 except Exception as exc:
                     logger.debug(
-                        "Vakyam TTS keepalive failed (%s); evicting session",
-                        type(exc).__name__,
+                        "Vakyam TTS keepalive failed; evicting the session",
+                        extra={"error_type": type(exc).__name__},
                     )
                     pool.remove(session)
                     return

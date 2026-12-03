@@ -384,8 +384,8 @@ class RealtimeModel(llm.RealtimeModel):
             and not is_given(additional_languages)
         ):
             logger.warning(
-                "The `languages` parameter is deprecated; use `default_language` and `additional_languages` instead. When both are omitted, "
-                "`languages[0]` is the default language and `languages[1:]` are additional languages."
+                "the `languages` parameter is deprecated; use `default_language` and `additional_languages` instead. When both are omitted, "
+                "`languages[0]` is the default language and `languages[1:]` are additional languages"
             )
             if languages:
                 default_language = languages[0]
@@ -453,7 +453,7 @@ class RealtimeModel(llm.RealtimeModel):
             logger.warning(
                 "`forbid_speech_after_tool_call` is deprecated and will be removed in a future "
                 "release; set `forbid_speech_after_tool_call` per tool via `configs_for_tools` "
-                "instead."
+                "instead"
             )
 
         self._sessions = weakref.WeakSet[RealtimeSession]()
@@ -631,7 +631,7 @@ class RealtimeSession(llm.RealtimeSession):
         if self._config_sent:
             logger.warning(
                 "update_instructions called after config was already sent. "
-                "Phonic does not support updating instructions mid-session."
+                "Phonic does not support updating instructions mid-session"
             )
             return
         self._opts.instructions = instructions
@@ -651,7 +651,7 @@ class RealtimeSession(llm.RealtimeSession):
                 if turn_history:
                     logger.debug(
                         "update_chat_ctx called with messages prior to config being sent to "
-                        "Phonic. Including conversation state in system instructions."
+                        "Phonic. Including conversation state in system instructions"
                     )
                     self._system_prompt_postfix = CONVERSATION_HISTORY_PREFIX + turn_history
                 self._chat_ctx = chat_ctx.copy()
@@ -675,7 +675,10 @@ class RealtimeSession(llm.RealtimeSession):
                 and item.call_id in self._pending_tool_call_ids
             ):
                 self._pending_tool_call_ids.remove(item.call_id)
-                logger.info(f"Sending tool call output for {item.name} (call_id: {item.call_id})")
+                logger.info(
+                    "sending tool call output",
+                    extra={"tool_name": item.name, "call_id": item.call_id},
+                )
                 if self._socket:
                     await self._socket.send_tool_call_output(
                         ToolCallOutputPayload(
@@ -698,7 +701,7 @@ class RealtimeSession(llm.RealtimeSession):
                 text = item.raw_text_content
                 if text:
                     logger.debug(
-                        "Sending add system message", extra={"lk.pii.system_message": text}
+                        "sending add system message", extra={"lk.pii.system_message": text}
                     )
                     if self._socket:
                         await self._socket.send_add_system_message(
@@ -714,7 +717,7 @@ class RealtimeSession(llm.RealtimeSession):
             ):
                 text = item.raw_text_content
                 if text:
-                    logger.info("Received user text input", extra={"lk.pii.text": text})
+                    logger.info("received user text input", extra={"lk.pii.text": text})
                     self._pending_user_text = text
                     buffered_user_text = True
 
@@ -723,7 +726,7 @@ class RealtimeSession(llm.RealtimeSession):
         if not sent_tool_call_output and not sent_system_message and not buffered_user_text:
             logger.warning(
                 "update_chat_ctx called but no new tool call outputs to send. "
-                "Phonic does not support general chat context updates."
+                "Phonic does not support general chat context updates"
             )
         # Skip opening a new assistant turn when the tool forbids speech after its call:
         # Phonic will not speak, so the generation would otherwise dangle open (never
@@ -793,7 +796,7 @@ class RealtimeSession(llm.RealtimeSession):
         if self._config_sent:
             logger.warning(
                 "update_tools called after config was already sent. "
-                "Phonic does not support updating tools mid-session."
+                "Phonic does not support updating tools mid-session"
             )
             return
 
@@ -847,7 +850,7 @@ class RealtimeSession(llm.RealtimeSession):
             system_prompt += CONVERSATION_HISTORY_PREFIX + turn_history
 
         if self._socket:
-            logger.info("Sending mid-session reset to Phonic")
+            logger.info("sending mid-session reset to Phonic")
             config_options = self._build_config_options(
                 system_prompt=system_prompt,
                 tools_payload=self._build_tools_payload(),
@@ -1104,7 +1107,7 @@ class RealtimeSession(llm.RealtimeSession):
                 self._send_ch.send_nowait(AudioChunkPayload(audio=b64_audio))
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
-        logger.warning("push_video is not supported by the Phonic realtime model.")
+        logger.warning("push_video is not supported by the Phonic realtime model")
 
     def say(
         self,
@@ -1237,16 +1240,16 @@ class RealtimeSession(llm.RealtimeSession):
             )
 
     def commit_audio(self) -> None:
-        logger.warning("commit_audio is not supported by the Phonic realtime model.")
+        logger.warning("commit_audio is not supported by the Phonic realtime model")
 
     def clear_audio(self) -> None:
-        logger.warning("clear_audio is not supported by the Phonic realtime model.")
+        logger.warning("clear_audio is not supported by the Phonic realtime model")
 
     def interrupt(self) -> None:
         if self._current_generation:
             logger.warning(
                 "interrupt() is not supported by Phonic realtime model. "
-                "User interruptions are automatically handled by Phonic."
+                "User interruptions are automatically handled by Phonic"
             )
 
     def truncate(
@@ -1259,7 +1262,7 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> None:
         logger.warning(
             "truncate is not supported by the Phonic realtime model. "
-            "User interruptions are automatically handled by Phonic."
+            "User interruptions are automatically handled by Phonic"
         )
 
     async def aclose(self) -> None:
@@ -1289,7 +1292,7 @@ class RealtimeSession(llm.RealtimeSession):
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
         try:
-            logger.debug("Connecting to Phonic Realtime API...")
+            logger.debug("connecting to Phonic Realtime API")
             # The Phonic Python SDK uses an async context manager for connect()
             t0 = time.perf_counter()
             self._socket_ctx = self._client.conversations.connect(
@@ -1310,7 +1313,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._config_sent = True
 
             if not is_given(self._opts.instructions):
-                logger.warning("Instructions are not set. Phonic will not start a conversation.")
+                logger.warning("instructions are not set. Phonic will not start a conversation")
                 return
 
             config_options = self._build_config_options(
@@ -1392,7 +1395,10 @@ class RealtimeSession(llm.RealtimeSession):
                     )
                 elif msg_type == "conversation_created":
                     self._conversation_id = message.conversation_id
-                    logger.info(f"Phonic Conversation began with ID: {self._conversation_id}")
+                    logger.info(
+                        "started a Phonic conversation",
+                        extra={"conversation_id": self._conversation_id},
+                    )
                 elif msg_type == "tool_call_interrupted":
                     self._handle_tool_call_interrupted(message)
                 elif msg_type == "ready_to_start_conversation":
@@ -1479,7 +1485,7 @@ class RealtimeSession(llm.RealtimeSession):
         # In Phonic, audio chunks can come in when assistant isn't explicitly active.
         # We start a generation if text is present to align with the framework pattern.
         if self._current_generation is None and message.text:
-            logger.debug("Starting new generation due to text in audio chunk")
+            logger.debug("starting new generation due to text in audio chunk")
             self._start_new_assistant_turn()
 
         gen = self._current_generation
@@ -1548,7 +1554,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._pending_tool_call_ids.add(tool_call_id)
 
         if self._current_generation is None:
-            logger.warning("Encountered tool call but no active generation. Starting new turn.")
+            logger.warning("encountered tool call but no active generation. Starting new turn")
             self._start_new_assistant_turn()
 
         assert self._current_generation is not None, (
@@ -1575,8 +1581,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._pending_tool_call_ids.remove(tool_call_id)
 
         logger.warning(
-            f"Tool call for {tool_name} (call_id: {tool_call_id}) "
-            "was cancelled due to user interruption."
+            "cancelled tool call after user interruption",
+            extra={"tool_name": tool_name, "call_id": tool_call_id},
         )
 
     def _handle_input_speech_started(self) -> None:

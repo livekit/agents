@@ -236,8 +236,8 @@ class _CloudTransport:
             - msg.client_created_at.ToMilliseconds()
         ) > 500 and msg.client_created_at.ToMilliseconds() > 0:
             logger.warning(
-                "turn detection transport latency is too high: %sms",
-                transport_latency,
+                "turn detection transport latency is too high",
+                extra={"latency_ms": transport_latency},
             )
 
     def _process_message(self, msg: ServerMessage) -> None:
@@ -313,7 +313,10 @@ class _CloudTransport:
                     retryable=False,
                 )
             case _:
-                logger.warning("unexpected turn detector message: %s", msg.WhichOneof("message"))
+                logger.debug(
+                    "ignored an unexpected turn detector message",
+                    extra={"message_type": msg.WhichOneof("message")},
+                )
 
     async def run(self) -> None:
         max_retries = self._conn_options.max_retry
@@ -386,7 +389,10 @@ class _CloudTransport:
                     )
 
                 if ws_msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.warning("unexpected turn detector message type %s", ws_msg.type)
+                    logger.debug(
+                        "ignored an unexpected turn detector message",
+                        extra={"message_type": ws_msg.type},
+                    )
                     continue
 
                 server_msg = ServerMessage()

@@ -379,14 +379,15 @@ class STT(stt.STT):
                             aiohttp.WSMsgType.CLOSING,
                         ):
                             logger.warning(
-                                "Gladia WebSocket closed unexpectedly during result receiving: "
-                                f"type={msg.type}"
+                                "Gladia WebSocket closed before the final result",
+                                extra={"message_type": msg.type},
                             )
                             break
 
                 except asyncio.TimeoutError:
                     logger.warning(
-                        f"Timeout waiting for Gladia final transcript ({receive_timeout}s)"
+                        "timed out waiting for the Gladia final transcript",
+                        extra={"timeout_s": receive_timeout},
                     )
                     if not utterances:
                         raise APITimeoutError(
@@ -400,11 +401,9 @@ class STT(stt.STT):
 
         except asyncio.TimeoutError as e:
             # Catch timeout during connection or initial phase
-            logger.error("timed out connecting to or initializing Gladia", exc_info=e)
             raise APITimeoutError("Timeout connecting to or initializing Gladia session") from e
         except aiohttp.ClientResponseError as e:
             # Error during session initialization POST request
-            logger.error("Gladia API status error during session init", exc_info=e)
             raise APIStatusError(
                 message=e.message,
                 status_code=e.status,
@@ -413,13 +412,9 @@ class STT(stt.STT):
             ) from e
         except aiohttp.ClientError as e:
             # General client errors (connection refused, DNS resolution etc.)
-            logger.error("Gladia connection error", exc_info=e)
             raise APIConnectionError(f"Gladia connection error: {e}") from e
         except Exception as e:
             # Catch-all for other unexpected errors
-            logger.exception(
-                "Gladia batch recognition failed"
-            )  # Use logger.exception to include stack trace
             raise APIConnectionError(f"An unexpected error occurred: {e}") from e
 
     async def _init_live_session(self, config: dict, conn_options: APIConnectOptions) -> dict:
@@ -446,7 +441,6 @@ class STT(stt.STT):
                     )
                 return await res.json()  # type: ignore
         except Exception as e:
-            logger.exception("failed to initialize Gladia session")
             raise APIConnectionError(f"Failed to initialize Gladia session: {str(e)}") from e
 
     def _create_speech_event(
@@ -836,7 +830,7 @@ class SpeechStream(stt.SpeechStream):
             async with self._session.ws_connect(session_url, autoping=False) as ws:
                 self._ws = ws
                 self._drain_started.clear()
-                logger.info(f"Connected to Gladia session {self._request_id}")
+                logger.info("connected to Gladia", extra={"request_id": self._request_id})
                 self._input_ch.restart_provider_clock()
 
                 try:
@@ -852,7 +846,7 @@ class SpeechStream(stt.SpeechStream):
                         # A segment stop ends the provider connection, not the public stream.
                         continue
                     self._reconnect_event.clear()
-                    logger.info("Reconnecting Gladia session due to options change")
+                    logger.info("reconnecting Gladia session due to options change")
                 finally:
                     self._ws = None
 
@@ -949,7 +943,9 @@ class SpeechStream(stt.SpeechStream):
                 except Exception:
                     logger.debug("failed to process Gladia STT message", exc_info=True)
             else:
-                logger.warning(f"Unexpected message type from Gladia: {msg.type}")
+                logger.debug(
+                    "ignored an unexpected Gladia message", extra={"message_type": msg.type}
+                )
 
     def _process_gladia_message(self, data: dict) -> None:
         """Process messages from Gladia WebSocket."""
@@ -1038,7 +1034,7 @@ class SpeechStream(stt.SpeechStream):
                 translated_utterance = translation_data.get("translated_utterance", {})
                 if not translated_utterance:
                     logger.warning(
-                        "No translated_utterance in translation message",
+                        "no translated_utterance in translation message",
                         extra={"lk.pii.data": translation_data},
                     )
                     return

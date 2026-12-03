@@ -191,7 +191,7 @@ class LLM(
             try:
                 await self._prewarm_impl()
             except Exception:
-                pass
+                logger.debug("LLM prewarm failed", extra={"llm": self.label}, exc_info=True)
 
         self._prewarm_task = loop.create_task(_prewarm())
 

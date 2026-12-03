@@ -345,13 +345,9 @@ class AvatarSession(BaseAvatarSession):
             if not isinstance(interrupted, bool) or not math.isfinite(playback_position):
                 raise ValueError("invalid playback-finished payload")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
-            logger.warning(
-                "invalid Spatius playback-finished RPC payload",
-                extra={
-                    "payload": data.payload,
-                    "lk.pii.error": str(e),
-                    "error_type": type(e).__name__,
-                },
+            logger.debug(
+                "ignored an invalid Spatius playback-finished RPC payload",
+                exc_info=e,
             )
             return "reject"
 
@@ -373,10 +369,11 @@ class AvatarSession(BaseAvatarSession):
         if data.caller_identity == self._avatar_identity:
             return True
         logger.warning(
-            f"Spatius {event} RPC received from unexpected participant",
+            "ignored a Spatius RPC from an unexpected participant",
             extra={
                 "caller_identity": data.caller_identity,
                 "expected_identity": self._avatar_identity,
+                "event": event,
             },
         )
         return False

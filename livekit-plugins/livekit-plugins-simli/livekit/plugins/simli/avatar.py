@@ -20,6 +20,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -216,7 +217,9 @@ class AvatarSession(BaseAvatarSession):
             session_token = token_response["session_token"]
             # e.g. a background_id that isn't the account's, which Simli drops
             if warnings := token_response.get("warnings"):
-                logger.warning("simli session token has warnings", extra={"warnings": warnings})
+                logger.warning(
+                    "simli session token has warnings", extra={"lk.pii.warnings": warnings}
+                )
         except APIStatusError as e:
             logger.error(
                 "failed to create simli session token",
@@ -231,7 +234,7 @@ class AvatarSession(BaseAvatarSession):
         except (APIConnectionError, ValueError, KeyError, TypeError) as e:
             logger.error(
                 "failed to create simli session token",
-                extra={"lk.pii.error": repr(e), "error_type": type(e).__name__},
+                extra={ATTR_LK_ERROR: repr(e), "error_type": type(e).__name__},
             )
             return
 
@@ -258,7 +261,7 @@ class AvatarSession(BaseAvatarSession):
         except APIConnectionError as e:
             logger.error(
                 "failed to connect to simli avatar session",
-                extra={"lk.pii.error": repr(e), "error_type": type(e).__name__},
+                extra={ATTR_LK_ERROR: repr(e), "error_type": type(e).__name__},
             )
             return
 
@@ -320,7 +323,7 @@ class AvatarSession(BaseAvatarSession):
                     "failed to call simli api",
                     extra={
                         "attempt": attempt + 1,
-                        "lk.pii.error": str(e),
+                        ATTR_LK_ERROR: str(e),
                         "error_type": type(e).__name__,
                     },
                 )

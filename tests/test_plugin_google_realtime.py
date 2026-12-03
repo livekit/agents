@@ -56,11 +56,13 @@ def test_model_api_mismatch_warns(
             location="eu",
         )
     assert realtime_model.provider == ("Vertex AI" if vertexai else "Gemini")
-    messages = [r.message for r in caplog.records if r.name == "livekit.plugins.google"]
+    records = [r for r in caplog.records if r.name == "livekit.plugins.google"]
     if warns:
-        assert len(messages) == 1
-        assert f"Model '{model}' may not be available" in messages[0]
-        assert f"vertexai={vertexai}" in messages[0]
+        [record] = records
+        assert record.model == model
+        assert (
+            "Vertex AI" in record.getMessage() if vertexai else "Gemini API" in record.getMessage()
+        )
     else:
         assert not caplog.records
 

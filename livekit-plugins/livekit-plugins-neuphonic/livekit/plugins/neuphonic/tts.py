@@ -451,7 +451,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                     try:
                         resp = json.loads(msg.data)
                     except json.JSONDecodeError:
-                        logger.warning("Invalid JSON from NeuPhonic")
+                        logger.warning("invalid JSON from NeuPhonic")
                         continue
 
                     if resp.get("type") == "error":
@@ -478,7 +478,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                 elif msg.type == aiohttp.WSMsgType.BINARY:
                     pass
                 else:
-                    logger.warning("Unexpected NeuPhonic message type: %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected NeuPhonic message", extra={"message_type": msg.type}
+                    )
 
         async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
             self._acquire_time = self._tts._pool.last_acquire_time

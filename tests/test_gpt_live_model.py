@@ -602,7 +602,10 @@ async def test_transport_errors_do_not_expose_provider_payloads(
         assert all(private not in repr(event.error) for event in errors)
         assert private not in caplog.text
         if max_retry:
-            assert any("retrying in" in record.getMessage() for record in caplog.records)
+            assert any(
+                "realtime provider connection failed; retrying" == record.getMessage()
+                for record in caplog.records
+            )
     finally:
         with contextlib.suppress(APIError):
             await session.aclose()
@@ -2480,8 +2483,12 @@ def test_inference_provider_pinning_warns_only_when_explicitly_passed(
 
     if kwargs:
         assert len(caplog.messages) == 1
-        assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-        assert "Omit this argument" in caplog.text
+        assert any(
+            getattr(record, "options", None) == "provider"
+            and "March 1, 2027" in record.removal
+            and "Omit this argument" in record.hint
+            for record in caplog.records
+        )
     else:
         assert not caplog.messages
 

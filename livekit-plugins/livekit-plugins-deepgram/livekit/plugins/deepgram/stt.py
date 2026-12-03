@@ -191,7 +191,7 @@ class STT(stt.STT):
         model = _validate_model(model, language)
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         _validate_keyterm(model, language, keyterm, keywords)
@@ -391,7 +391,7 @@ class STT(stt.STT):
             self._opts.keywords = keywords
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -580,7 +580,7 @@ class SpeechStream(stt.SpeechStream):
             self._opts.keywords = keywords
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -695,7 +695,9 @@ class SpeechStream(stt.SpeechStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected deepgram message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Deepgram message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
@@ -816,12 +818,9 @@ class SpeechStream(stt.SpeechStream):
             ) from None
 
         self._report_connection_acquired(time.perf_counter() - t0, False)
-        ws_headers = {
-            k: v for k, v in ws._response.headers.items() if k.startswith("dg-") or k == "Date"
-        }
         logger.debug(
-            "Established new Deepgram STT WebSocket connection:",
-            extra={"headers": ws_headers},
+            "connected to the Deepgram STT WebSocket",
+            extra={"request_id": ws._response.headers.get("dg-request-id")},
         )
         return ws
 
@@ -1056,7 +1055,8 @@ def _validate_model(
     }
     if is_given(language) and language not in ("en-US", "en") and model in en_only_models:
         logger.warning(
-            f"{model} does not support language {language}, falling back to nova-2-general"
+            "Deepgram model does not support the configured language; falling back to nova-2-general",
+            extra={"model": model, "language": language},
         )
         return "nova-2-general"
     return model
@@ -1091,12 +1091,8 @@ def _warn_language_hint_not_sent(
     model: DeepgramModels | str, language: LanguageCode | None
 ) -> None:
     logger.warning(
-        "not sending `language_hint` for model '%s': Deepgram applies a hint only to "
-        "Nova-3 (nova-3, nova-3-general) in 'multi' language mode, and this "
-        "session's language is '%s'. The hint stays set, and is sent again if "
-        "model and language allow it",
-        model,
-        language if language else "unset",
+        "Deepgram language_hint requires Nova-3 with the multi language setting; omitting it",
+        extra={"model": model, "language": language if language else "unset"},
     )
 
 

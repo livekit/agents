@@ -497,12 +497,12 @@ class RealtimeModel(llm.RealtimeModel):
         api_version: str | None = kwargs.get("api_version") or os.getenv("OPENAI_API_VERSION")
         if kwargs.get("api_version"):
             logger.warning(
-                "The `api_version` parameter is deprecated and will be removed on April 30, 2026."
+                "the `api_version` parameter is deprecated and will be removed on April 30, 2026"
             )
         elif os.getenv("OPENAI_API_VERSION"):
             logger.warning(
-                "The OPENAI_API_VERSION environment variable is deprecated and will be removed "
-                "on April 30, 2026."
+                "the OPENAI_API_VERSION environment variable is deprecated and will be removed "
+                "on April 30, 2026"
             )
 
         modalities = modalities if is_given(modalities) else ["text", "audio"]
@@ -697,13 +697,13 @@ class RealtimeModel(llm.RealtimeModel):
         """
         if kwargs.get("api_version"):
             logger.warning(
-                "The `api_version` parameter in `with_azure` is deprecated and will be removed "
-                "on April 30, 2026."
+                "the `api_version` parameter in `with_azure` is deprecated and will be removed "
+                "on April 30, 2026"
             )
         elif os.getenv("OPENAI_API_VERSION"):
             logger.warning(
-                "The OPENAI_API_VERSION environment variable is deprecated and will be removed "
-                "on April 30, 2026."
+                "the OPENAI_API_VERSION environment variable is deprecated and will be removed "
+                "on April 30, 2026"
             )
 
         api_key = api_key or os.getenv("AZURE_OPENAI_API_KEY")
@@ -997,8 +997,11 @@ class RealtimeSession(
 
         async def _reconnect() -> None:
             logger.debug(
-                f"reconnecting to {self._realtime_model._provider_label}",
-                extra={"max_session_duration": self._opts.max_session_duration},
+                "reconnecting to realtime provider",
+                extra={
+                    "provider": self._realtime_model._provider_label,
+                    "max_session_duration_s": self._opts.max_session_duration,
+                },
             )
 
             events: list[RealtimeClientEvent | dict[str, Any]] = []
@@ -1062,7 +1065,10 @@ class RealtimeSession(
             self._discarded_event_ids.clear()
             self._close_current_generation("session reconnection")
 
-            logger.debug(f"reconnected to {self._realtime_model._provider_label}")
+            logger.debug(
+                "reconnected to realtime provider",
+                extra={"provider": self._realtime_model._provider_label},
+            )
             self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
 
         reconnecting = False
@@ -1091,9 +1097,14 @@ class RealtimeSession(
 
                         retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
                         logger.warning(
-                            f"{self._realtime_model._provider_label} connection failed, retrying in {retry_interval}s",
+                            "realtime provider connection failed; retrying",
                             exc_info=e,
-                            extra={"attempt": num_retries, "max_retries": max_retries},
+                            extra={
+                                "attempt": num_retries,
+                                "max_retries": max_retries,
+                                "provider": self._realtime_model._provider_label,
+                                "retry_interval_s": retry_interval,
+                            },
                         )
                         await asyncio.sleep(retry_interval)
                     num_retries += 1
@@ -1116,7 +1127,7 @@ class RealtimeSession(
         url, headers = self._create_ws_url_and_headers()
 
         if lk_oai_debug:
-            logger.debug(f"connecting to Realtime API: {url}")
+            logger.debug("connecting to realtime API", extra={"url": url})
 
         t0 = time.perf_counter()
         try:
@@ -1293,7 +1304,8 @@ class RealtimeSession(
                         self._handle_error(RealtimeErrorEvent.construct(**event))
                     elif lk_oai_debug:
                         logger.debug(
-                            f"unhandled event: {event['type']}", extra={"lk.pii.event": event}
+                            "ignored an unhandled realtime event",
+                            extra={"lk.pii.event": event, "event_type": event["type"]},
                         )
                 except Exception as e:
                     # terminal server errors (e.g. insufficient_quota) must break the recv
@@ -1702,8 +1714,11 @@ class RealtimeSession(
                 continue  # currently only xAI supports ProviderTools
             else:
                 logger.error(
-                    f"{self._realtime_model._provider_label} doesn't support this tool type",
-                    extra={"tool": tool},
+                    "realtime provider does not support this tool type; skipping it",
+                    extra={
+                        "provider": self._realtime_model._provider_label,
+                        "tool_type": type(tool).__name__,
+                    },
                 )
                 continue
 
@@ -1712,8 +1727,8 @@ class RealtimeSession(
                 oai_tools.append(session_tool)
             except ValidationError:
                 logger.error(
-                    f"{self._realtime_model._provider_label} doesn't support this tool",
-                    extra={"tool": tool_desc},
+                    "realtime provider does not support this tool; skipping it",
+                    extra={"provider": self._realtime_model._provider_label},
                 )
                 continue
 
@@ -1932,7 +1947,7 @@ class RealtimeSession(
         self._current_generation = None
 
         if reason:
-            logger.warning(f"in-progress generation discarded due to {reason}")
+            logger.warning("discarded in-progress generation", extra={"reason": reason})
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         if self._input_resampler:
@@ -2012,7 +2027,7 @@ class RealtimeSession(
                 generation_ev.user_initiated = True
                 fut.set_result(generation_ev)
             else:
-                logger.warning("response of generate_reply received after it's timed out.")
+                logger.warning("response of generate_reply received after it's timed out")
 
         self.emit("generation_created", generation_ev)
 
@@ -2055,7 +2070,8 @@ class RealtimeSession(
 
         if item_type == "text" and self._realtime_model.capabilities.audio_output:
             logger.warning(
-                f"Text response received from {self._realtime_model._provider_label} in audio modality."
+                "realtime provider returned text in audio mode",
+                extra={"provider": self._realtime_model._provider_label},
             )
 
         with contextlib.suppress(asyncio.InvalidStateError):
@@ -2069,9 +2085,12 @@ class RealtimeSession(
         if event.previous_item_id and not self._remote_chat_ctx.get(event.previous_item_id):
             # the server can anchor to an item it just deleted; the item belongs at the tail
             logger.warning(
-                f"{self._realtime_model._provider_label} placed a chat history item after an "
-                "unknown item; appended it instead",
-                extra={"item_id": event.item.id, "previous_item_id": event.previous_item_id},
+                "realtime provider placed an item after an unknown item; appended it instead",
+                extra={
+                    "item_id": event.item.id,
+                    "previous_item_id": event.previous_item_id,
+                    "provider": self._realtime_model._provider_label,
+                },
             )
             event.previous_item_id = self._remote_chat_ctx.tail_id
 
@@ -2091,7 +2110,10 @@ class RealtimeSession(
 
         if fut := self._item_create_future.pop(event.item.id, None):
             if fut.done():
-                logger.error(f"item create future for `{event.item.id}` was already settled")
+                logger.error(
+                    "realtime conversation item creation was already settled",
+                    extra={"item_id": event.item.id},
+                )
             else:
                 fut.set_result(None)
 
@@ -2112,7 +2134,10 @@ class RealtimeSession(
 
         if fut := self._item_delete_future.pop(event.item_id, None):
             if fut.done():
-                logger.error(f"item delete future for `{event.item_id}` was already settled")
+                logger.error(
+                    "realtime conversation item deletion was already settled",
+                    extra={"item_id": event.item_id},
+                )
             else:
                 fut.set_result(None)
 
@@ -2469,11 +2494,7 @@ class RealtimeSession(
                 status_type = status_details.type if status_details else None
                 status_reason = status_details.reason if status_details else None
             logger.debug(
-                "%s response done but not complete with status: %s (type=%s, reason=%s)",
-                provider_label,
-                event.response.status,
-                status_type,
-                status_reason,
+                "realtime provider response ended before completion",
                 extra={
                     "event_id": event.response.id,
                     "event_response_status": event.response.status,
@@ -2482,7 +2503,9 @@ class RealtimeSession(
                 },
             )
         else:
-            logger.debug("Unknown response status: %s", event.response.status)
+            logger.debug(
+                "unknown realtime response status", extra={"response_status": event.response.status}
+            )
 
     def _is_fatal_error(self, error: object | None) -> bool:
         return _is_fatal_error(error)

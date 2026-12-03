@@ -7,7 +7,12 @@ import sys
 from pathlib import Path
 
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
-PII_ERROR_KEYS = {"trace_types.ATTR_LK_ERROR", "trace_types.ATTR_LK_ERRORS"}
+PII_ERROR_KEYS = {
+    "ATTR_LK_ERROR",
+    "ATTR_LK_ERRORS",
+    "trace_types.ATTR_LK_ERROR",
+    "trace_types.ATTR_LK_ERRORS",
+}
 
 
 class ExceptionLogVisitor(ast.NodeVisitor):

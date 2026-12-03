@@ -312,7 +312,7 @@ class SpeechStream(stt.SpeechStream):
         )
         # Set initial configuration message.
         await ws.send_str(json.dumps(config))
-        logger.debug("Soniox Speech-to-Text API connection established!")
+        logger.debug("Soniox Speech-to-Text API connection established")
 
         self._reported_duration_ms = 0
         self._num_output_tokens = 0
@@ -369,25 +369,19 @@ class SpeechStream(stt.SpeechStream):
             except APIError:
                 raise
             except asyncio.TimeoutError as e:
-                logger.error("timed out connecting to or initializing Soniox STT", exc_info=e)
                 raise APITimeoutError(
                     "Timeout connecting to or initializing Soniox Speech-to-Text API session"
                 ) from e
 
             except aiohttp.ClientResponseError as e:
-                logger.error(
-                    "Soniox Speech-to-Text API status error during session init", exc_info=e
-                )
                 raise APIStatusError(
                     message=e.message, status_code=e.status, request_id=None, body=None
                 ) from e
 
             except aiohttp.ClientError as e:
-                logger.error("Soniox Speech-to-Text API connection error", exc_info=e)
                 raise APIConnectionError(f"Soniox Speech-to-Text API connection error: {e}") from e
 
             except Exception as e:
-                logger.exception("Soniox STT failed")
                 raise APIConnectionError(f"An unexpected error occurred: {e}") from e
             # Close the WebSocket connection on finish.
             finally:
@@ -538,8 +532,8 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning(
-                        f"Unexpected message type from Soniox Speech-to-Text API: {msg.type}"
+                    logger.debug(
+                        "ignored an unexpected Soniox STT message", extra={"message_type": msg.type}
                     )
                     continue
 
@@ -656,7 +650,7 @@ class SpeechStream(stt.SpeechStream):
                         )
 
                     if content.get("finished"):
-                        logger.debug("Transcription finished")
+                        logger.debug("transcription finished")
                         return
 
                 except APIError:

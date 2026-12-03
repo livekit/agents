@@ -423,7 +423,10 @@ class SpeechStream(stt.SpeechStream):
             if voice_profile:
                 metadata = {"voice_profile": voice_profile}
                 if is_final:
-                    logger.info(f"Inworld voice profile: {voice_profile}")
+                    logger.debug(
+                        "received an Inworld voice profile",
+                        extra={"lk.pii.voice_profile": voice_profile},
+                    )
 
             self._event_ch.send_nowait(
                 stt.SpeechEvent(

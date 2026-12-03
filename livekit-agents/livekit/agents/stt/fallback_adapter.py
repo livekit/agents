@@ -188,12 +188,14 @@ class FallbackAdapter(
             )
         except asyncio.TimeoutError:
             if recovering:
-                logger.warning(f"{stt.label} recovery timed out", extra={"streamed": False})
+                logger.warning(
+                    "STT recovery timed out", extra={"streamed": False, "stt": stt.label}
+                )
                 raise
 
             logger.warning(
-                f"{stt.label} timed out, switching to next STT",
-                extra={"streamed": False},
+                "STT timed out; switching to the next model",
+                extra={"streamed": False, "stt": stt.label},
             )
 
             raise
@@ -214,14 +216,12 @@ class FallbackAdapter(
             raise
         except Exception:
             if recovering:
-                logger.exception(
-                    f"{stt.label} recovery unexpected error", extra={"streamed": False}
-                )
+                logger.exception("STT recovery failed", extra={"streamed": False, "stt": stt.label})
                 raise
 
             logger.exception(
-                f"{stt.label} unexpected error, switching to next STT",
-                extra={"streamed": False},
+                "STT failed; switching to the next model",
+                extra={"streamed": False, "stt": stt.label},
             )
             raise
 
@@ -250,7 +250,7 @@ class FallbackAdapter(
                     )
 
                     stt_status.available = True
-                    logger.info(f"{stt.label} recovered")
+                    logger.info("STT recovered", extra={"stt": stt.label})
                     self.emit(
                         "stt_availability_changed",
                         AvailabilityChangedEvent(stt=stt, available=True),
@@ -276,7 +276,7 @@ class FallbackAdapter(
 
         all_failed = all(not stt_status.available for stt_status in self._status)
         if all_failed:
-            logger.error("all STTs are unavailable, retrying..")
+            logger.error("all STTs are unavailable, retrying")
 
         for i, stt in enumerate(self._stt_instances):
             stt_status = self._status[i]
@@ -375,7 +375,7 @@ class FallbackRecognizeStream(RecognizeStream):
 
         all_failed = all(not stt_status.available for stt_status in self._fallback_adapter._status)
         if all_failed:
-            logger.error("all STTs are unavailable, retrying..")
+            logger.error("all STTs are unavailable, retrying")
 
         main_stream: RecognizeStream | None = None
         # the leg that continues this stream's timeline; a leg created before the timeline
@@ -448,8 +448,8 @@ class FallbackRecognizeStream(RecognizeStream):
 
                     except asyncio.TimeoutError:
                         logger.warning(
-                            f"{stt.label} timed out, switching to next STT",
-                            extra={"streamed": True},
+                            "STT timed out; switching to the next model",
+                            extra={"streamed": True, "stt": stt.label},
                         )
                         raise
                     except APIError as e:
@@ -461,8 +461,8 @@ class FallbackRecognizeStream(RecognizeStream):
                         raise
                     except Exception:
                         logger.exception(
-                            f"{stt.label} unexpected error, switching to next STT",
-                            extra={"streamed": True},
+                            "STT failed; switching to the next model",
+                            extra={"streamed": True, "stt": stt.label},
                         )
                         raise
 
@@ -517,7 +517,7 @@ class FallbackRecognizeStream(RecognizeStream):
                         return
 
                     stt_status.available = True
-                    logger.info(f"stt.FallbackAdapter, {stt.label} recovered")
+                    logger.info("STT recovered", extra={"stt": stt.label})
                     self._fallback_adapter.emit(
                         "stt_availability_changed",
                         AvailabilityChangedEvent(stt=stt, available=True),
@@ -525,8 +525,7 @@ class FallbackRecognizeStream(RecognizeStream):
 
                 except asyncio.TimeoutError:
                     logger.warning(
-                        f"{stream._stt.label} recovery timed out",
-                        extra={"streamed": True},
+                        "STT recovery timed out", extra={"streamed": True, "stt": stream._stt.label}
                     )
                 except APIError as e:
                     logger.warning(
@@ -536,8 +535,7 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
                 except Exception:
                     logger.exception(
-                        f"{stream._stt.label} recovery unexpected error",
-                        extra={"streamed": True},
+                        "STT recovery failed", extra={"streamed": True, "stt": stream._stt.label}
                     )
                     raise
 

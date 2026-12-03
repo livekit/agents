@@ -264,7 +264,7 @@ class AvatarSession(BaseAvatarSession):
                         extra={
                             "session_id": session_id,
                             "status": response.status,
-                            "body": await response.text(),
+                            "lk.pii.body": await response.text(),
                         },
                     )
         except Exception as exc:

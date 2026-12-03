@@ -26,6 +26,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
@@ -305,9 +306,14 @@ class AvatarSession(BaseAvatarSession):
 
         if self._runtime:
             runtime = self._runtime
-            logger.debug("previous transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "recorded previous bitHuman transaction",
+                extra={"transaction_id": runtime.transaction_id},
+            )
             runtime._regenerate_transaction_id()
-            logger.debug("new transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "started new bitHuman transaction", extra={"transaction_id": runtime.transaction_id}
+            )
             await runtime._initialize_token()
         else:
             runtime = await AsyncBithuman.create(
@@ -682,7 +688,7 @@ class AvatarSession(BaseAvatarSession):
                     "failed to call bithuman avatar api",
                     extra={
                         "attempt": attempt + 1,
-                        "lk.pii.error": str(e),
+                        ATTR_LK_ERROR: str(e),
                         "error_type": type(e).__name__,
                     },
                 )

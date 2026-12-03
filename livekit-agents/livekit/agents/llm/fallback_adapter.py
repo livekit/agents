@@ -291,12 +291,10 @@ class FallbackLLMStream(LLMStream):
 
         except asyncio.TimeoutError:
             if check_recovery:
-                logger.warning(f"{llm.label} recovery timed out")
+                logger.warning("LLM recovery timed out", extra={"llm": llm.label})
                 raise
 
-            logger.warning(
-                f"{llm.label} timed out, switching to next LLM",
-            )
+            logger.warning("LLM timed out; switching to the next model", extra={"llm": llm.label})
 
             raise
         except APIError as e:
@@ -316,14 +314,10 @@ class FallbackLLMStream(LLMStream):
             raise
         except Exception:
             if check_recovery:
-                logger.exception(
-                    f"{llm.label} recovery unexpected error",
-                )
+                logger.exception("LLM recovery failed", extra={"llm": llm.label})
                 raise
 
-            logger.exception(
-                f"{llm.label} unexpected error, switching to next LLM",
-            )
+            logger.exception("LLM failed; switching to the next model", extra={"llm": llm.label})
             raise
 
     def _try_recovery(self, llm: LLM) -> None:
@@ -341,7 +335,7 @@ class FallbackLLMStream(LLMStream):
                         pass
 
                     llm_status.available = True
-                    logger.info(f"llm.FallbackAdapter, {llm.label} recovered")
+                    logger.info("LLM recovered", extra={"llm": llm.label})
                     self._fallback_adapter.emit(
                         "llm_availability_changed",
                         AvailabilityChangedEvent(llm=llm, available=True),
@@ -356,7 +350,7 @@ class FallbackLLMStream(LLMStream):
 
         all_failed = all(not llm_status.available for llm_status in self._fallback_adapter._status)
         if all_failed:
-            logger.error("all LLMs are unavailable, retrying..")
+            logger.error("all LLMs are unavailable, retrying")
 
         for i in self._fallback_adapter._llm_order():
             llm = self._fallback_adapter._llm_instances[i]
@@ -417,15 +411,18 @@ class FallbackLLMStream(LLMStream):
                         extra = {"text_sent": text_sent, "tool_calls_sent": tool_calls_sent}
                         if not self._fallback_adapter._retry_on_chunk_sent:
                             logger.error(
-                                f"{llm.label} failed after sending chunk, skip retrying. "
-                                "Set `retry_on_chunk_sent` to `True` to enable retrying after chunks are sent.",
-                                extra=extra,
+                                "LLM failed after producing output; skipping retries",
+                                extra={
+                                    **extra,
+                                    "llm": llm.label,
+                                    "hint": "enable retry_on_chunk_sent to allow retries after partial output",
+                                },
                             )
                             raise
 
                         logger.warning(
-                            f"{llm.label} failed after sending chunk, retrying..",
-                            extra=extra,
+                            "LLM failed after producing output; retrying",
+                            extra={**extra, "llm": llm.label},
                         )
 
             self._try_recovery(llm)

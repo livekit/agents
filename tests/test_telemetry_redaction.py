@@ -848,7 +848,8 @@ async def test_dynamic_tracer_decorator_preserves_logging_and_cancellation(
             trace.StatusCode.UNSET if cancelled else trace.StatusCode.ERROR
         )
         if not cancelled:
-            assert logs[0].getMessage() == "Error in failing_task"
+            assert logs[0].getMessage() == "task failed"
+            assert logs[0].function_name == "failing_task"
             assert logs[0].exc_info[1] is failure
     finally:
         provider.shutdown()

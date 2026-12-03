@@ -297,7 +297,8 @@ class ServerOptions:
         load_threshold = ServerEnvOption.getvalue(self.load_threshold, devmode)
         if load_threshold > 1 and not devmode:
             logger.warning(
-                f"load_threshold in prod env must be less than 1, current value: {load_threshold}"
+                "load_threshold is invalid for production",
+                extra={"actual_threshold": load_threshold, "hint": "set load_threshold below 1"},
             )
 
 
@@ -780,7 +781,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         if os.path.isfile(file_path):
                             os.unlink(file_path)
                     except Exception as e:
-                        logger.warning(f"failed to remove {file_path}", exc_info=e)
+                        logger.debug(
+                            "failed to remove worker file",
+                            exc_info=e,
+                            extra={"path": str(file_path)},
+                        )
 
             if self._ws_url:
                 os.environ["LIVEKIT_URL"] = self._ws_url
@@ -851,15 +856,18 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if self._http_server is not None:
                 await self._http_server.start()
                 logger.info(
-                    f"HTTP server listening on {self._http_server.host}:{self._http_server.port}"
+                    "HTTP server listening",
+                    extra={"host": self._http_server.host, "port": self._http_server.port},
                 )
 
             if self._prometheus_server:
                 await self._prometheus_server.start()
                 logger.info(
-                    "Prometheus metrics exposed at http://%s:%s/metrics",
-                    self._prometheus_server.host,
-                    self._prometheus_server.port,
+                    "Prometheus metrics server listening",
+                    extra={
+                        "host": self._prometheus_server.host,
+                        "port": self._prometheus_server.port,
+                    },
                 )
 
             self._proc_pool.on("process_started", _update_job_status)
@@ -1382,13 +1390,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     ws_data = str(msg.data)
                     if len(ws_data) > 128:
                         ws_data = ws_data[:128] + f"...(+{len(ws_data) - 128} more)"
-                    logger.warning(
-                        "unexpected message type: %s",
-                        msg.type,
-                        extra={
-                            "type": msg.type.name,
-                            "ws_data": ws_data,
-                        },
+                    logger.debug(
+                        "ignored an unexpected worker message",
+                        extra={"message_type": msg.type.name},
                     )
                     continue
 
@@ -1565,7 +1569,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "agent_name": self._agent_name,
                 "deployment": self._deployment,
                 "id": reg.worker_id,
-                "url": self._ws_url,
                 "region": reg.server_info.region,
                 "protocol": reg.server_info.protocol,
             },
@@ -1695,8 +1698,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 job_assign = await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
             except asyncio.TimeoutError:
                 logger.warning(
-                    f"assignment for job {job_req.id} timed out",
-                    extra={"job_request": job_req, "agent_name": self._agent_name},
+                    "job assignment timed out; skipping the job",
+                    extra={"agent_name": self._agent_name, "job_id": job_req.id},
                 )
                 raise AssignmentTimeoutError() from None
             finally:

@@ -540,9 +540,8 @@ class _ParticipantLegacyTranscriptionOutput:
         if needed != self._legacy_status_logged:
             self._legacy_status_logged = needed
             logger.debug(
-                "legacy transcription publishing %s",
-                "enabled" if needed else "disabled",
-                extra={"participant": self._participant_identity},
+                "updated legacy transcription publishing",
+                extra={"participant": self._participant_identity, "enabled": needed},
             )
 
         return needed

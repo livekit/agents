@@ -653,7 +653,7 @@ class SynthesizeStream(ABC):
                 if not should_retry:
                     if pushed_duration > 0.0:
                         logger.error(
-                            "TTS failed after partial audio was already sent to the user, skip retrying.",
+                            "TTS failed after partial audio was already sent to the user, skip retrying",
                             extra={
                                 "tts": self._tts._label,
                                 "streamed": True,
@@ -785,7 +785,7 @@ class SynthesizeStream(ABC):
                 logger.warning(
                     "SynthesizeStream: handling multiple segments in a single instance is "
                     "deprecated. Please create a new SynthesizeStream instance for each segment. "
-                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool."
+                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool"
                 )
                 return
 
@@ -921,7 +921,7 @@ class AudioEmitter:
         self._mime_type = mime_type
 
         if not request_id:
-            logger.warning("no request_id provided for TTS %s", self._label)
+            logger.warning("TTS did not provide a request ID", extra={"tts": self._label})
             request_id = "unknown"
 
         self._started = True
@@ -1345,7 +1345,10 @@ class AudioEmitter:
                         dump_segment()
                         segment_ctx = audio_byte_stream = last_frame = None
                     else:
-                        logger.warning("unknown data type: %s", type(data))
+                        logger.debug(
+                            "ignored an unsupported TTS data type",
+                            extra={"data_type": type(data).__name__},
+                        )
                 else:
                     if isinstance(data, bytes):
                         if not audio_decoder:
@@ -1378,7 +1381,10 @@ class AudioEmitter:
                             dump_segment()
                             audio_decoder = segment_ctx = audio_byte_stream = last_frame = None
                         else:
-                            logger.warning("unknown data type: %s", type(data))
+                            logger.debug(
+                                "ignored an unsupported TTS data type",
+                                extra={"data_type": type(data).__name__},
+                            )
 
         finally:
             if flush_timer is not None:

@@ -46,6 +46,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
@@ -619,7 +620,10 @@ class _StreamRun:
                 break
             if isinstance(item, APIError):
                 # the audio is all delivered; only the timings are lost
-                logger.warning("AssemblyAI TTS failed while waiting for word boundaries: %s", item)
+                logger.warning(
+                    "AssemblyAI TTS failed while waiting for word boundaries",
+                    extra={ATTR_LK_ERROR: item},
+                )
                 break
             if item.get("type") == "WordBoundaries" and (request := self._request_for(item)):
                 self._push_word_boundaries(request, item)

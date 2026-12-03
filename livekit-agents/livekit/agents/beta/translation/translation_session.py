@@ -253,13 +253,13 @@ class TranslationSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self.input.audio is not None and options.audio_input:
                     logger.warning(
-                        "room audio input is enabled but input.audio is already set, ignoring.."
+                        "room audio input is enabled but input.audio is already set, ignoring"
                     )
                     options.audio_input = False
 
                 if self.output.audio is not None and options.audio_output:
                     logger.warning(
-                        "room audio output is enabled but output.audio is already set, ignoring.."
+                        "room audio output is enabled but output.audio is already set, ignoring"
                     )
                     options.audio_output = False
 
@@ -753,7 +753,7 @@ class TranslationSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _on_video_input_changed(self) -> None:
         if self.input.video is not None:
-            logger.warning("a translation model takes no video input, ignoring..")
+            logger.warning("a translation model takes no video input, ignoring")
 
     def _on_audio_output_changed(self) -> None: ...
 

@@ -278,7 +278,7 @@ async def test_keepalive_failure_does_not_log_websocket_exception_details(
 
     assert pool.removed is session
     debug.assert_called_once_with(
-        "Vakyam TTS keepalive failed (%s); evicting session", "RuntimeError"
+        "Vakyam TTS keepalive failed; evicting the session", extra={"error_type": "RuntimeError"}
     )
 
 

@@ -841,7 +841,7 @@ async def test_flux_keeps_the_language_hint_its_model_cannot_send(caplog):
         assert "language_hint" not in session.last_params()
         assert stt._opts.language_hint == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
         assert "will be ignored" not in caplog.text
     finally:
         await stream.aclose()
@@ -862,7 +862,7 @@ async def test_flux_unsent_language_hint_never_reaches_a_configure_frame(caplog)
         assert session.sockets[-1].frames == []
         assert stt._opts.language_hint == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -882,7 +882,7 @@ async def test_flux_multilingual_model_still_sends_the_language_hint(caplog):
             "type": "Configure",
             "language_hints": ["en", "es"],
         }
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -908,7 +908,7 @@ async def test_flux_clears_the_language_hint_with_an_explicit_empty_list(caplog)
             "language_hints": [],
         }
         # the caller asked for exactly this, so there is nothing to warn about
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
         assert stt._opts.language_hint == []
         assert stream._opts.language_hint == []
     finally:
@@ -931,7 +931,7 @@ async def test_flux_clear_stays_off_a_model_that_takes_no_hint(caplog):
         assert stt._opts.language_hint == []
         assert stream._opts.language_hint == []
         # only the connect-time warning, none from the clear
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -978,7 +978,7 @@ async def test_flux_warns_once_per_stream_across_reconnects(caplog):
         stt.update_options(model="flux-general-en")
         await _wait_until(lambda: len(session.urls) == 3)
 
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
         assert stt._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -995,7 +995,7 @@ async def test_v1_multi_language_sends_the_hint_as_repeated_params(caplog):
     try:
         assert session.last_params()["language_hint"] == ["en", "es"]
         assert stream._opts.language_hint == ["en", "es"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1011,7 +1011,7 @@ async def test_v1_nova3_general_multi_language_sends_the_hint(caplog):
     try:
         assert session.last_params()["language_hint"] == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1025,7 +1025,7 @@ async def test_v1_hint_model_match_ignores_case_and_whitespace(caplog, model):
     await _wait_until(lambda: len(session.urls) == 1)
     try:
         assert session.last_params()["language_hint"] == ["en"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1042,8 +1042,8 @@ async def test_v1_nova2_multi_language_leaves_the_hint_off_the_wire(caplog):
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-2-general'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-2-general" for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1061,8 +1061,8 @@ async def test_v1_nova3_medical_multi_language_leaves_the_hint_off_the_wire(capl
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-3-medical'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-3-medical" for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1078,8 +1078,8 @@ async def test_v1_multi_language_leaves_the_hint_off_the_wire_outside_the_nova3_
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert f"model '{model}'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == model for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -1094,9 +1094,9 @@ async def test_v1_language_hint_is_not_sent_outside_multi_mode(caplog):
             await _wait_until(lambda: len(session.urls) == 1)
 
         assert "language_hint" not in session.last_params()
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-3'" in caplog.text
-        assert "language is 'en-US'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-3" for r in caplog.records)
+        assert any(getattr(r, "language", None) == "en-US" for r in caplog.records)
         # the suppressed send leaves the caller's hint on both copies
         assert stream._opts.language_hint == ["en"]
         assert stt._opts.language_hint == ["en"]
@@ -1118,7 +1118,7 @@ async def test_v1_language_change_out_of_multi_stops_sending_the_hint(caplog):
             await _wait_until(lambda: len(session.urls) == 2)
 
         assert "language_hint" not in session.last_params()
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
         assert stream._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -1161,7 +1161,7 @@ async def test_v1_warns_once_per_stream_across_reconnects(caplog):
         stt.update_options(language="en-AU")
         await _wait_until(lambda: len(session.urls) == 3)
 
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
         assert stream._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -1180,7 +1180,7 @@ async def test_v1_batch_request_carries_the_hint_the_gate_allows(caplog, model):
     assert session.last_params()["language_hint"] == ["en", "es"]
     assert session.last_params()["language"] == ["multi"]
     assert stt._opts.language_hint == ["en", "es"]
-    assert "not sending `language_hint`" not in caplog.text
+    assert "Deepgram language_hint requires" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1202,8 +1202,8 @@ async def test_v1_batch_request_drops_a_hint_the_gate_excludes_and_warns_once(
         assert "language_hint" not in parse_qs(urlsplit(url).query)
 
     # the warning belongs to the instance: the second request does not repeat it
-    assert caplog.text.count("not sending `language_hint`") == 1
-    assert f"model '{model}'" in caplog.text
+    assert caplog.text.count("Deepgram language_hint requires") == 1
+    assert any(getattr(r, "model", None) == model for r in caplog.records)
     # the suppressed send leaves the caller's hint on the options
     assert stt._opts.language_hint == ["en", "es"]
 

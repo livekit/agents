@@ -456,7 +456,7 @@ class AgentActivity(RecognitionHooks):
         ):
             logger.info(
                 "client-side turn-taking is configured, disabling realtime server-side "
-                "turn detection."
+                "turn detection"
             )
 
         if (
@@ -467,7 +467,7 @@ class AgentActivity(RecognitionHooks):
         ):
             logger.warning(
                 "RealtimeModel user turns lack complete speech timestamps, so audio redaction "
-                "may be inaccurate; disable audio recording to prevent redaction leak."
+                "may be inaccurate; disable audio recording to prevent redaction leak"
             )
             self._session._warned_realtime_audio_redaction = True
 
@@ -631,9 +631,8 @@ class AgentActivity(RecognitionHooks):
 
             elif mode and mode != "realtime_llm" and self._rt_turn_detection_enabled:
                 logger.warning(
-                    f"turn_detection is set to '{mode}', but the LLM "
-                    "is a RealtimeModel and server-side turn detection enabled, "
-                    "ignoring the turn_detection setting"
+                    "ignoring turn_detection because the realtime model uses server-side turn detection",
+                    extra={"turn_detection": mode},
                 )
                 mode = None
 
@@ -662,7 +661,7 @@ class AgentActivity(RecognitionHooks):
         ):
             logger.warning(
                 "VAD is not set. Enabling VAD is recommended when using LLM and non-streaming STT "
-                "for more responsive interruption handling."
+                "for more responsive interruption handling"
             )
 
         return mode
@@ -891,10 +890,8 @@ class AgentActivity(RecognitionHooks):
                 and self._resolve_rt_turn_detection_enabled() != self._rt_turn_detection_enabled
             ):
                 logger.warning(
-                    "changing turn_detection at runtime does not update a realtime model's "
-                    "server-side turn detection (resolved at session start); it stays %s "
-                    "for this session.",
-                    "enabled" if self._rt_turn_detection_enabled else "disabled",
+                    "changing session turn detection does not change server-side realtime turn detection",
+                    extra={"server_turn_detection_enabled": self._rt_turn_detection_enabled},
                 )
 
             turn_detection = self._validate_turn_detection(turn_detection)
@@ -1330,7 +1327,7 @@ class AgentActivity(RecognitionHooks):
                     and self.llm.capabilities.can_disable_turn_detection
                 )
                 self._rt_session = self.llm.session(turn_detection_disabled=turn_detection_disabled)
-                logger.debug("created new realtime session for activity, id=%s", self._rt_session)
+                logger.debug("created realtime session")
 
             self._rt_session.on("generation_created", self._on_generation_created)
             self._rt_session.on("input_speech_started", self._on_input_speech_started)
@@ -1375,7 +1372,7 @@ class AgentActivity(RecognitionHooks):
                 logger.error(
                     "audio output is enabled but RealtimeModel has no audio modality "
                     "and no TTS is set. Either enable audio modality in the RealtimeModel "
-                    "or set a TTS model."
+                    "or set a TTS model"
                 )
 
         elif isinstance(self.llm, llm.LLM):
@@ -2261,7 +2258,7 @@ class AgentActivity(RecognitionHooks):
             for task in self._drain_blocked_tasks:
                 info = _get_activity_task_info(task)
                 if not info:
-                    logger.error("blocked task without activity info; skipping.")
+                    logger.error("blocked task without activity info; skipping")
                     continue
 
                 if not info.speech_handle:
@@ -2451,7 +2448,7 @@ class AgentActivity(RecognitionHooks):
             # taking an uninterruptible speech is expected
             if self._rt_turn_detection_enabled:
                 logger.exception(
-                    "RealtimeAPI input_speech_started, but current speech is not interruptable, this should never happen!"  # noqa: E501
+                    "RealtimeAPI input_speech_started, but current speech is not interruptable, this should never happen"
                 )
 
     def _on_input_speech_stopped(self, ev: llm.InputSpeechStoppedEvent) -> None:
@@ -4535,7 +4532,7 @@ class AgentActivity(RecognitionHooks):
             new_calls: list[llm.FunctionCall] = []
             new_fnc_outputs: list[llm.FunctionCallOutput] = []
             new_agent_task: Agent | None = None
-            ignore_task_switch = False
+            agent_task_count = 0
             fnc_executed_ev = FunctionToolsExecutedEvent(
                 function_calls=[], function_call_outputs=[]
             )
@@ -4546,13 +4543,16 @@ class AgentActivity(RecognitionHooks):
                 fnc_executed_ev.function_calls.append(sanitized_out.fnc_call)
                 fnc_executed_ev.function_call_outputs.append(sanitized_out.fnc_call_out)
 
-                if new_agent_task is not None and sanitized_out.agent_task is not None:
-                    logger.error("expected to receive only one AgentTask from the tool executions")
-                    ignore_task_switch = True
-                    # TODO(long): should we mark the function call as failed to notify the LLM?
-
                 if sanitized_out.agent_task is not None:
                     new_agent_task = sanitized_out.agent_task
+                    agent_task_count += 1
+
+            ignore_task_switch = agent_task_count > 1
+            if ignore_task_switch:
+                logger.error(
+                    "multiple tools requested handoffs; skipping the task switch",
+                    extra={"expected_count": 1, "actual_count": agent_task_count},
+                )
 
             if new_agent_task and not ignore_task_switch:
                 fnc_executed_ev._handoff_required = True
@@ -4814,7 +4814,10 @@ class AgentActivity(RecognitionHooks):
                     await asyncio.wait([after])
                 await asyncio.wait_for(asyncio.shield(fut), 5.0)
             except asyncio.TimeoutError:
-                logger.warning("timed out waiting for realtime auto tool reply from %s", llm_label)
+                logger.warning(
+                    "timed out waiting for realtime model to reply after a tool call",
+                    extra={"llm": llm_label},
+                )
             finally:
                 if self._pending_auto_tool_reply_fut is fut:
                     self._pending_auto_tool_reply_fut = None
@@ -5035,7 +5038,7 @@ class AgentActivity(RecognitionHooks):
             if "audio" not in msg_modalities and self.tts:
                 if self.llm.capabilities.audio_output:
                     logger.warning(
-                        "text response received from realtime API, falling back to use a TTS model."  # noqa: E501
+                        "text response received from realtime API, falling back to use a TTS model"
                     )
                 tee = utils.aio.itertools.tee(msg.text_stream, 2)
                 tts_text_input, tr_text_input = tee
@@ -5081,9 +5084,9 @@ class AgentActivity(RecognitionHooks):
                     )
                 elif self.llm.capabilities.audio_output:
                     logger.error(
-                        "Text message received from Realtime API with audio modality. "
+                        "text message received from Realtime API with audio modality. "
                         "This usually happens when text chat context is synced to the API. "
-                        "Try to add a TTS model as fallback or use text modality with TTS instead."  # noqa: E501
+                        "Try to add a TTS model as fallback or use text modality with TTS instead"
                     )
                 else:
                     logger.warning(
@@ -5407,7 +5410,7 @@ class AgentActivity(RecognitionHooks):
                 function_calls=[], function_call_outputs=[]
             )
             new_agent_task: Agent | None = None
-            ignore_task_switch = False
+            agent_task_count = 0
 
             for sanitized_out in tool_output.output:
                 if sanitized_out.fnc_call.call_id in sent_call_ids:
@@ -5425,14 +5428,16 @@ class AgentActivity(RecognitionHooks):
                     [sanitized_out.fnc_call, sanitized_out.fnc_call_out]
                 )
 
-                if new_agent_task is not None and sanitized_out.agent_task is not None:
-                    logger.error(
-                        "expected to receive only one Agent from the tool executions",
-                    )
-                    ignore_task_switch = True
-
                 if sanitized_out.agent_task is not None:
                     new_agent_task = sanitized_out.agent_task
+                    agent_task_count += 1
+
+            ignore_task_switch = agent_task_count > 1
+            if ignore_task_switch:
+                logger.error(
+                    "multiple tools requested handoffs; skipping the task switch",
+                    extra={"expected_count": 1, "actual_count": agent_task_count},
+                )
 
             if new_agent_task and not ignore_task_switch:
                 fnc_executed_ev._handoff_required = True

@@ -57,6 +57,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.language import LanguageCode
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
@@ -196,7 +197,8 @@ class _StreamingV2Backend:
         ):
             if value is not None:
                 logger.warning(
-                    "%s does not apply to segmentation_mode='client_flush' and was ignored", name
+                    "option does not apply to client_flush segmentation; ignoring it",
+                    extra={"option": name},
                 )
 
     def _ensure_session(self) -> aiohttp.ClientSession:
@@ -547,11 +549,13 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     # changed from the request and why. The session goes on.
                     for refusal in event.get("refusals") or []:
                         logger.warning(
-                            "Baseten STT did not grant %s=%r (got %r): %s",
-                            refusal.get("parameter"),
-                            refusal.get("requested"),
-                            refusal.get("granted"),
-                            refusal.get("reason"),
+                            "Baseten STT did not grant a requested setting",
+                            extra={
+                                "option": refusal.get("parameter"),
+                                "lk.pii.requested": refusal.get("requested"),
+                                "lk.pii.granted": refusal.get("granted"),
+                                "lk.pii.reason": refusal.get("reason"),
+                            },
                         )
                     continue
 
@@ -570,9 +574,11 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     ):
                         self._finalized_through_flush()
                     logger.warning(
-                        "Baseten STT could not transcribe turn %s: %s",
-                        event.get("turn_id"),
-                        event.get("message"),
+                        "Baseten could not transcribe the turn",
+                        extra={
+                            "turn_id": event.get("turn_id"),
+                            ATTR_LK_ERROR: event.get("message"),
+                        },
                     )
                     self._event_ch.send_nowait(
                         stt_module.SpeechEvent(

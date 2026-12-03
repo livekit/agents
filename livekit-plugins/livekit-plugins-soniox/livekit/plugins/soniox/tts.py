@@ -351,7 +351,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         if self._connection is not None and not self._connection.closed and self._stream_id:
             self._connection.cancel_stream(self._stream_id)
             logger.debug(
-                "Sent cancellation for Soniox TTS stream",
+                "sent cancellation for Soniox TTS stream",
                 extra={"stream_id": self._stream_id},
             )
 
@@ -681,7 +681,7 @@ class _Connection:
             self._is_current = False
             raise
 
-        logger.debug("Soniox TTS WebSocket connection established!")
+        logger.debug("Soniox TTS WebSocket connection established")
         self._send_task = asyncio.create_task(self._send_loop(), name="soniox-tts-send")
         self._recv_task = asyncio.create_task(self._recv_loop(), name="soniox-tts-recv")
         self._keepalive_task = asyncio.create_task(
@@ -835,7 +835,9 @@ class _Connection:
 
                 stream = self._streams.get(stream_id)
                 if stream is None:
-                    logger.debug(f"Ignoring message for unknown stream {stream_id}")
+                    logger.debug(
+                        "ignored a message for an unknown stream", extra={"stream_id": stream_id}
+                    )
                     continue
 
                 # Per-stream error.

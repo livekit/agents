@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing_extensions import TypedDict
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import utils
 from ..llm.chat_context import ChatContext, ChatItem
 from ..llm.tool_context import (
@@ -411,7 +413,7 @@ class _ToolExecutor:
                         extra={
                             "function": fnc_name,
                             "call_id": call_id,
-                            "lk.pii.error": output.message,
+                            ATTR_LK_ERROR: output.message,
                         },
                     )
                 else:
@@ -427,9 +429,12 @@ class _ToolExecutor:
             if final.agent_task is not None:
                 # the first update already answered dispatch, so a returned handoff cannot apply
                 logger.error(
-                    f"tool `{fnc_name}` returned an Agent after ctx.update(); "
-                    "agent handoff after a progress update is not supported",
-                    extra={"call_id": call_id, "function": fnc_name},
+                    "tool returned an agent after sending a progress update; ignoring the handoff",
+                    extra={
+                        "call_id": call_id,
+                        "function": fnc_name,
+                        "hint": "return an Agent without calling ctx.update() first",
+                    },
                 )
                 output = ToolError("the agent handoff did not happen")
                 final = run_ctx._make_update_output(output, call_id_suffix="_final")

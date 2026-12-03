@@ -41,14 +41,12 @@ def _discover_and_import_plugins() -> list[str]:
 def _download_files() -> int:
     attempted = _discover_and_import_plugins()
     logger.info(
-        "discovered %d plugin package(s): %s",
-        len(attempted),
-        ", ".join(attempted) if attempted else "(none)",
+        "discovered plugin packages", extra={"package_count": len(attempted), "packages": attempted}
     )
 
     exit_code = 0
     for plugin in Plugin.registered_plugins:
-        logger.info("downloading files for %s", plugin.package)
+        logger.info("downloading plugin files", extra={"plugin_package": plugin.package})
         try:
             plugin.download_files()
         except Exception as e:
@@ -59,7 +57,7 @@ def _download_files() -> int:
             )
             exit_code = 1
         else:
-            logger.info("finished downloading files for %s", plugin.package)
+            logger.info("downloaded plugin files", extra={"plugin_package": plugin.package})
     return exit_code
 
 
