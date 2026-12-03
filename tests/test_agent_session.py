@@ -59,6 +59,7 @@ from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_llm import FakeLLM
+from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -3017,3 +3018,13 @@ async def test_pipeline_multi_segment_interrupted() -> None:
     assert len(assistant_msgs) == 1
     assert assistant_msgs[0].interrupted is True
     assert "How are you?" not in (assistant_msgs[0].text_content or "")
+
+
+async def test_a_failed_start_closes_the_realtime_session() -> None:
+    """aclose skips a session that never started, so start closes what it opened."""
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"))
+    assert model.active_session.closed

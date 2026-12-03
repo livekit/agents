@@ -1206,6 +1206,19 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await self._session_host.start()
             except Exception as e:
                 trace_utils.record_exception(session_start_span, e)
+                # aclose skips a session that never started, so a failed start closes what it opened
+                if self._activity is not None:
+                    await self._activity.aclose()
+                    self._activity = None
+                if self._session_host is not None:
+                    if self._session_host.session is self:
+                        self._session_host.unregister_session()
+                    if self._owns_session_host:
+                        await self._session_host.aclose()
+                    self._session_host = None
+                if self._room_io is not None:
+                    await self._room_io.aclose()
+                    self._room_io = None
                 raise
             finally:
                 session_start_span.end()
