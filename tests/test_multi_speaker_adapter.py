@@ -484,12 +484,31 @@ class _DiarizedSTT(_RecordingSTT):
         return self.streams[-1]
 
 
+class _CaptureClock:
+    """Drive the wall and monotonic clocks by hand, so capture times don't depend on how
+    accurately the event loop sleeps (with ``--real-time`` it sleeps on the real clock)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, wall_step: float = 0.0) -> None:
+        self.now = 1000.0
+        self.wall_step = wall_step  # added to the wall clock only
+        monkeypatch.setattr(time, "time", lambda: self.now + self.wall_step)
+        monkeypatch.setattr(time, "perf_counter", lambda: self.now)
+
+    async def push(self, stream: RecognizeStream, frame: rtc.AudioFrame) -> None:
+        """Push a frame when its capture ends."""
+        self.now += frame.duration
+        stream.push_frame(frame)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.no_concurrent
 @pytest.mark.parametrize("gap", [0.0, 5.0])
 @pytest.mark.parametrize("start_time_offset", [None, 5.0])
 async def test_primary_speaker_follows_the_audio_across_input_gaps(
-    gap: float, start_time_offset: float | None
+    gap: float, start_time_offset: float | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Detect speakers across input gaps while preserving forwarded timestamps."""
+    clock = _CaptureClock(monkeypatch)
     provider = _DiarizedSTT()
     adapter = MultiSpeakerAdapter(stt=provider, suppress_background_speaker=True)
     stream = adapter.stream(conn_options=_CONN)
@@ -502,16 +521,16 @@ async def test_primary_speaker_follows_the_audio_across_input_gaps(
     async def push_second(amplitude: int) -> None:
         captured_at.append(time.time() - timeline_started_at)
         for _ in range(10):
-            await asyncio.sleep(0.1)  # a frame is pushed when its capture ends
-            stream.push_frame(
+            await clock.push(
+                stream,
                 rtc.AudioFrame(
                     data=amplitude.to_bytes(2, "little", signed=True) * 1600,
                     sample_rate=16000,
                     num_channels=1,
                     samples_per_channel=1600,
-                )
+                ),
             )
-        await asyncio.sleep(gap)
+        clock.now += gap
 
     async def recognize(speaker_id: str, second: int) -> SpeechData:
         """The provider's final for speech in ``second`` of the audio it received."""
@@ -537,6 +556,7 @@ async def test_primary_speaker_follows_the_audio_across_input_gaps(
         # the provider receives 4s of audio: speaker A twice, a louder B, a quiet C
         for amplitude in (1000, 1000, 3000, 100):
             await push_second(amplitude)
+        await asyncio.wait_for(_wait_until_read(provider, 4.0), timeout=1.0)
 
         for second in (0, 1):
             first = await recognize("A", second)
@@ -549,7 +569,7 @@ async def test_primary_speaker_follows_the_audio_across_input_gaps(
         assert louder.text == "hello"
         assert louder.start_time == pytest.approx(captured_at[2] + 0.1, abs=1e-3)
         assert louder.end_time == pytest.approx(captured_at[2] + 0.8, abs=1e-3)
-        assert captured_at[2] == pytest.approx((start_time_offset or 0.0) + 2 * (1 + gap), abs=1e-3)
+        assert captured_at[2] == pytest.approx((start_time_offset or 0.0) + 2 * (1 + gap), abs=1e-6)
 
         # a speaker that is not louder stays in the background, and is suppressed
         quiet = await recognize("C", 3)
@@ -612,11 +632,13 @@ async def _wait_until_read(provider: _DiarizedSTT, duration: float) -> None:
         await asyncio.sleep(0)
 
 
+@pytest.mark.no_concurrent
 @pytest.mark.parametrize("step", [3600.0, -3600.0])
 async def test_adapter_places_results_on_its_timeline_across_a_wall_clock_step(
     step: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The wrapped stream reports stream positions; the adapter places them on its timeline."""
+    clock = _CaptureClock(monkeypatch)
     provider = _DiarizedSTT()
     adapter = MultiSpeakerAdapter(stt=provider)
     stream = adapter.stream(conn_options=_CONN)
@@ -624,15 +646,13 @@ async def test_adapter_places_results_on_its_timeline_across_a_wall_clock_step(
     session_start = stream._session_clock.session_start
     assert session_start is not None
 
-    wall_clock = time.time
-    monkeypatch.setattr(time, "time", lambda: wall_clock() + step)
+    clock.wall_step = step
     try:
         frame = rtc.AudioFrame(
             data=b"\x00\x00" * 1600, sample_rate=16000, num_channels=1, samples_per_channel=1600
         )
         for _ in range(10):
-            await asyncio.sleep(frame.duration)  # a frame is pushed when its capture ends
-            stream.push_frame(frame)
+            await clock.push(stream, frame)
         wrapped = provider.streams[0]
         await asyncio.wait_for(_wait_until_read(provider, 1.0), timeout=1.0)
 
@@ -645,6 +665,6 @@ async def test_adapter_places_results_on_its_timeline_across_a_wall_clock_step(
             )
         )
         placed = (await asyncio.wait_for(stream.__anext__(), timeout=1.0)).alternatives[0]
-        assert (placed.start_time, placed.end_time) == pytest.approx((30.2, 30.8))
+        assert (placed.start_time, placed.end_time) == pytest.approx((30.2, 30.8), rel=0, abs=1e-6)
     finally:
         await stream.aclose()

@@ -624,6 +624,7 @@ async def test_server_endpoint_without_acoustic_time_stays_untimed(turn_detectio
         await instance.aclose()
 
 
+@pytest.mark.no_concurrent
 @pytest.mark.parametrize("reconnect_reason", ["model_change", "session_rotation"])
 async def test_server_endpoint_reanchors_after_internal_reconnect(
     monkeypatch: pytest.MonkeyPatch, reconnect_reason: str

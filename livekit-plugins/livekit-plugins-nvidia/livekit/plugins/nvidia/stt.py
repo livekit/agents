@@ -486,6 +486,8 @@ class SpeechStream(stt.SpeechStream):
                         continue
                     if attempt is None:
                         attempt = start_attempt()
+                    # A frame read before the stream saw this RPC end is lost with it, even
+                    # after a clean end: the next RPC's clock starts at the next frame read.
                     attempt.audio_queue.put(audio_bytes)
                 elif isinstance(data, self._FlushSentinel) and attempt is not None:
                     if self._input_ch.closed and self._input_ch.empty():

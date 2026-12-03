@@ -496,6 +496,59 @@ async def test_stt_input_read_after_the_rpc_ended_waits_for_the_retry(monkeypatc
         await stream.aclose()
 
 
+@pytest.mark.no_concurrent
+async def test_stt_frame_read_before_a_clean_rpc_end_is_lost_with_the_rpc(monkeypatch):
+    """The next RPC's clock starts at the next frame read, so a frame read before the stream
+    saw the RPC end is not sent to the next RPC: its times would land a frame late."""
+    clock = _Clock(monkeypatch)
+    calls = []
+    answered, end = threading.Event(), threading.Event()
+
+    def responses(audio, config):
+        chunks = [next(audio)]
+        calls.append(chunks)
+        yield _response(words=[_word(0, 10)])
+        if len(calls) == 1:
+            answered.set()
+            assert end.wait(2)
+            return
+        chunks.extend(audio)
+
+    threads = []
+    start_attempt = nvidia_stt.SpeechStream._start_recognition_attempt
+
+    def record(self, *args):
+        attempt = start_attempt(self, *args)
+        threads.append(attempt.thread)
+        return attempt
+
+    monkeypatch.setattr(nvidia_stt.SpeechStream, "_start_recognition_attempt", record)
+    stream = _mock_stt(monkeypatch, responses).stream()
+    try:
+        stream.start_time_offset = 7.0
+        clock.push(stream, 1)  # session [7.00, 7.01]
+        assert await asyncio.to_thread(answered.wait, 1)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the final is handled and the sender waits for input
+        clock.push(stream, 2)  # read before the stream sees the RPC end
+        end.set()
+        threads[0].join(1)
+        await asyncio.sleep(0)
+        clock.now += 5.0
+        clock.push(stream, 3)  # session [12.02, 12.03]
+        stream.end_input()
+        await asyncio.wait_for(stream._task, 2)
+        transcripts = [e async for e in stream if e.alternatives]
+        assert calls == [_pcm(1), _pcm(3)]
+        assert [_word_times(e) for e in transcripts] == [
+            pytest.approx((7.0, 7.01), rel=0, abs=1e-6),
+            pytest.approx((12.02, 12.03), rel=0, abs=1e-6),
+        ]
+    finally:
+        end.set()
+        await stream.aclose()
+
+
 async def test_stt_cancellation_stops_worker(monkeypatch):
     started, finished = threading.Event(), threading.Event()
 
