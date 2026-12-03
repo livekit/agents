@@ -648,7 +648,8 @@ class STT(stt.STT):
 
         Each stream stops reading input at once and closes its session. Scribe returns the
         final transcript of the audio it already has before the session closes; input not
-        yet read goes to the new session.
+        yet read goes to the new session. With ``turn_detection="none"``, audio sent since
+        the last flush was never committed, so it is lost with the old session.
         """
         if not is_given(language) and not is_given(silence_duration_ms):
             return
@@ -691,6 +692,7 @@ class SpeechStream(stt.SpeechStream):
         self._tracking_id: str | None = None  # the current session's x-zm-trackingid
         self._session_updated = False  # Scribe accepted the current session's settings
         self._closing = False  # the current session's end is ours: Scribe closing it is expected
+        self._close_confirmed = False  # Scribe sent session.closed after our session.close
 
     def update_options(
         self,
@@ -708,8 +710,10 @@ class SpeechStream(stt.SpeechStream):
         The stream stops reading input at once and closes its session. Scribe returns the
         final transcript of the audio it already has before the session closes; a flush
         (``turn_detection="none"``) the session leaves unanswered gets an empty one. Input
-        not yet read goes to the new session. ``silence_duration_ms`` isn't used with
-        ``turn_detection="none"``, so changing only it doesn't reconnect.
+        not yet read goes to the new session. With ``turn_detection="none"``, audio sent
+        since the last flush was never committed, so it is lost with the old session.
+        ``silence_duration_ms`` isn't used with ``turn_detection="none"``, so changing only
+        it doesn't reconnect.
         """
         if not is_given(language) and not is_given(silence_duration_ms):
             return
@@ -858,21 +862,33 @@ class SpeechStream(stt.SpeechStream):
                 finally:
                     # The session's tasks have stopped: nothing of it is emitted after this.
                     self._end_open_utterance()
+                    # usage a final or session.closed didn't report, e.g. after a timeout
+                    self._report_usage()
                     await ws.close()
                 if outcome == "ended":
                     return
                 # The next frame read is the next session's first.
                 first = None
                 self._restart_connection_clock()
-                if outcome == "idle":
+                input_closed = self._input_ch.closed
+                if outcome == "idle" or input_closed:
                     # The next session waits for audio: Scribe would close an idle session
                     # again, and each of those closes would count as a failed attempt.
+                    # Once the input ended, a session with no audio would only end cleanly.
                     first = await self._next_audio()
                     if first is None:
+                        if input_closed and not self._close_confirmed:
+                            # No later session can return what this one still owed.
+                            raise APITimeoutError("Zoom Scribe Live did not confirm session.close")
                         return
         except APIError as e:
-            if self._input_ch.closed and self._input_ch.empty():
-                # A retry would open a session with no input that ends without the failure.
+            session_clock = self._session_clock
+            if (
+                self._input_ch.closed
+                and session_clock._enqueued_duration - session_clock.dequeued_duration <= 1e-6
+            ):
+                # Every audio frame was read: a retry would open a session with no audio,
+                # which ends cleanly and hides the failure. Queued flushes need no session.
                 e.retryable = False
             raise
 
@@ -887,6 +903,7 @@ class SpeechStream(stt.SpeechStream):
         """
         loop = asyncio.get_running_loop()
         self._closing = False
+        self._close_confirmed = False
         last_input_at = loop.time()  # last input audio sent
         outcome: Literal["ended", "reconnect", "idle"] = "ended"
         drain_started = asyncio.Event()  # the input is no longer read; session.close follows
@@ -1007,8 +1024,14 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    if self._closing:
+                    if self._closing and not input_ended.is_set():
+                        # Best effort: _run reports it if no later session follows.
                         return
+                    if self._closing:
+                        # Closed before session.closed: the finals Scribe owed are lost.
+                        raise APIConnectionError(
+                            "Zoom Scribe Live closed before confirming session.close"
+                        )
                     raise APIStatusError(
                         "Zoom Scribe Live connection closed unexpectedly",
                         status_code=ws.close_code or -1,
@@ -1034,6 +1057,7 @@ class SpeechStream(stt.SpeechStream):
                     )
                 try:
                     if self._process_event(ev):
+                        self._close_confirmed = True
                         return  # session.closed after our session.close
                 except APIStatusError:
                     raise

@@ -1479,7 +1479,7 @@ async def test_live_turn_detection_none_options_change_mid_utterance_is_not_repl
 ) -> None:
     """Audio the old session got without a commit is lost with it; the rest goes to the new."""
     fake, live_url, fast_url = scribe
-    fake.on_control = gated_commit_replies(fake, {})
+    fake.on_control = commit_replies(["part 2.1", "part 2.2"])  # the old session commits none
     stt = make_stt(http, (live_url, fast_url), turn_detection="none")
     stream = stt.stream()
     events, collector = collect_events(stream)
@@ -1569,7 +1569,9 @@ async def test_live_turn_detection_none_options_change_answers_every_flush(scrib
     await asyncio.wait_for(collector, 5)
 
     assert fake.sessions[0].controls == [COMMIT, COMMIT, CLOSE]
-    assert final_texts(events)[:2] == ["part 1.1", ""]
+    # the closing session's final, an empty one for its unanswered commit, and an empty
+    # one for the end_input() flush, which has no audio to commit
+    assert final_texts(events) == ["part 1.1", "", ""]
 
 
 async def test_live_turn_detection_none_digital_silence_is_not_committed_before_a_reconnect(
@@ -1734,6 +1736,79 @@ async def test_live_failed_close_write_is_raised(http, ending: str, error: type)
     # the input is used up: a retry would end a new session cleanly and hide the error
     assert exc.value.retryable is False
     assert len(scribe.sessions) == 1
+
+
+@pytest.mark.virtual_time
+async def test_live_transport_close_before_session_closed_is_an_error(http) -> None:
+    """Once the input ended, a socket closed before session.closed loses the last finals."""
+    stream, scribe = memory_stream(http)
+    scribe.confirm_close = False
+
+    async def close_without_confirming(session: MemorySession, event: dict[str, Any]) -> None:
+        if event == CLOSE:
+            session._incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None))
+
+    scribe.on_control = close_without_confirming
+    events, collector = collect_events(stream)
+    for f in speech(0.2):
+        stream.push_frame(f)
+    stream.end_input()
+    with pytest.raises(APIConnectionError, match="before confirming session.close"):
+        await asyncio.wait_for(collector, 5)
+
+
+@pytest.mark.virtual_time
+async def test_live_input_ending_during_an_unconfirmed_idle_close_is_an_error(http) -> None:
+    """No later session can return what the idle session owed, so its timeout surfaces."""
+    stream, scribe = memory_stream(http)
+    scribe.confirm_close = False
+    events, collector = collect_events(stream)
+    stream.push_frame(speech(0.02)[0])
+    await asyncio.sleep(zoom_stt.IDLE_CLOSE_S + 1)
+    assert scribe.sessions[0].controls == [CLOSE]  # the idle close is waiting for Scribe
+    stream.end_input()
+    with pytest.raises(APITimeoutError, match="did not confirm session.close"):
+        await asyncio.wait_for(collector, DEFAULT_API_CONNECT_OPTIONS.final_response_timeout + 1)
+    assert len(scribe.sessions) == 1
+
+
+@pytest.mark.virtual_time
+async def test_live_failed_close_with_only_the_last_flush_queued_is_not_retried(http) -> None:
+    """A retry would read the end-of-input flush alone, end cleanly and hide the failure."""
+    stream, scribe = memory_stream(http, conn_options=FAST_RETRY)
+    scribe.confirm_close = False
+
+    async def fail_on_close(session: MemorySession, event: dict[str, Any]) -> None:
+        if event == CLOSE:
+            raise ConnectionResetError("Cannot write to closing transport")
+
+    scribe.on_control = fail_on_close
+    events, collector = collect_events(stream)
+    for f in speech(0.2):
+        stream.push_frame(f)
+    await wait_until(lambda: len(scribe.sessions) == 1 and bool(scribe.sessions[0].audio), "audio")
+    stream.update_options(language="fr-FR")  # stops the reader; session.close follows
+    stream.end_input()  # queues a flush behind it
+    with pytest.raises(APIConnectionError) as exc:
+        await asyncio.wait_for(collector, 5)
+    assert exc.value.retryable is False
+    assert len(scribe.sessions) == 1
+
+
+@pytest.mark.virtual_time
+async def test_live_usage_of_an_unconfirmed_session_is_reported(http) -> None:
+    stream, scribe = memory_stream(http)
+    scribe.confirm_close = False
+    events, collector = collect_events(stream)
+    for f in frames(0.2):
+        stream.push_frame(f)
+    await asyncio.sleep(zoom_stt.IDLE_CLOSE_S + 1)
+    # the idle close gets no session.closed and times out
+    await asyncio.sleep(DEFAULT_API_CONNECT_OPTIONS.final_response_timeout + 1)
+    stream.end_input()
+    await asyncio.wait_for(collector, 5)
+    usage = [e.recognition_usage.audio_duration for e in events if e.recognition_usage]
+    assert sum(usage) == pytest.approx(0.2)
 
 
 async def test_live_turn_detection_none_silence_duration_change_keeps_the_session(
