@@ -50,7 +50,11 @@ const face = await attachToRoom(room, canvas, { audioContext })
 ```
 
 `attachToRoom` draws the face the agent named and moves its lips with the agent's voice.
-The avatar plays that voice itself, slightly delayed so lips and sound line up. Do not also
+The avatar plays that voice itself, held back by 0.2 to 0.3 seconds so lips and sound line up (0.22 s for
+the lip model's look-ahead, plus up to 0.06 s in browsers whose audio callback gives less lead). Budget for
+that in your turn latency: the agent session does not see it. When the user interrupts, call
+`face.live.stop()` to cut the sound at once, including what was still held back. The voice is played at
+the device's own sample rate; only the lip model gets a 16 kHz copy (stork-live 0.1.7 and later). Do not also
 attach the agent's audio track to an `<audio>` element (in React, leave
 `<RoomAudioRenderer />` out), or the voice is heard twice.
 
