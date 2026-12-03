@@ -35,19 +35,19 @@ from livekit.agents.types import NotGivenOr
 if TYPE_CHECKING:
     from .stt import STT
 
-# Audio the detector has been given but recognition has not read, in seconds.
-_MAX_UNREAD_S = 10.0
+# Utterance audio queued for the SDK but not yet taken by it: 10 s of 16 kHz PCM16.
+_MAX_PENDING_BYTES = 320000
 
 
 class SpeechStream(stt.RecognizeStream):
     """Recognize one utterance at a time, sending its audio as the VAD reports it.
 
-    The SDK reads each utterance's audio from the VAD's events, so no audio is
-    queued here. An utterance detected before the previous final transcript
-    arrives waits in the VAD's event stream, and its request takes the options in
-    effect when that request starts, not when the VAD detected it. Audio the VAD
-    has been given but recognition has not read is bounded: past
-    ``_MAX_UNREAD_S`` the stream fails.
+    The current utterance's audio is queued for the SDK as the VAD reports it; more
+    than ``_MAX_PENDING_BYTES`` the SDK has not taken fails the stream. An utterance
+    detected before the previous final transcript arrives waits in the VAD's event
+    stream, and its request takes the options in effect when that request starts,
+    not when the VAD detected it. Each request has ``final_response_timeout`` for its
+    final once all of its audio is queued.
 
     Speech bounds are the VAD's own timestamps. A VAD stream counts from its first
     frame, and a flush resets that count without saying when it took effect. Each
@@ -78,17 +78,10 @@ class SpeechStream(stt.RecognizeStream):
         detector = self._vad.stream()
         input_ended = False
         recognize_ended = False
-        pushed = 0.0  # seconds of audio given to the detector
-        read = 0.0  # seconds of it that the detector events read so far cover
+        drained = asyncio.Event()  # every request of the segment has its final
 
-        async def detector_events() -> AsyncIterator[vad.VADEvent]:
-            nonlocal read
-            async for event in detector:
-                read = max(read, event.timestamp)
-                yield event
-
-        async def forward() -> None:
-            nonlocal input_ended, pushed
+        async def send() -> None:
+            nonlocal input_ended
             try:
                 async for frame in self._input_ch:
                     if isinstance(frame, self._FlushSentinel):
@@ -96,40 +89,35 @@ class SpeechStream(stt.RecognizeStream):
                     if frame.num_channels != 1:
                         raise APIError("Rime streaming requires mono audio", retryable=False)
                     detector.push_frame(frame)
-                    pushed += frame.duration
-                    # The detector keeps the events recognition has not read, and
-                    # recognition reads them only as fast as Rime takes the audio.
-                    if pushed - read > _MAX_UNREAD_S:
-                        raise APIError(
-                            f"Rime streaming audio backlog exceeded {_MAX_UNREAD_S:g} seconds",
-                            retryable=False,
-                        )
                 else:
                     input_ended = True
+                detector.end_input()
+                # Each request bounds its own final (see _recognize_utterance). Ending
+                # here would start one drain deadline for all the requests still queued.
+                await drained.wait()
             except asyncio.CancelledError:
                 if not recognize_ended:
                     raise
-                return  # recognition failed; the input left unread stays queued
-            detector.end_input()
+                # recognition failed; the input left unread stays queued
 
         async def recognize() -> None:
             nonlocal recognize_ended
             try:
-                events = detector_events()
+                events = aiter(detector)
                 async for event in events:
                     if event.type == vad.VADEventType.START_OF_SPEECH:
                         await self._recognize_utterance(event, events)
+                drained.set()
             finally:
                 # Stop the blocked reader before queued input can wake it.
                 recognize_ended = True
-                forward_task.cancel()
+                sender.cancel()
 
-        forward_task = asyncio.create_task(forward())
-        # Reading input is the sender; recognition is the receiver. Rime sends a final
-        # transcript after each utterance's source ends, or fails the request, so the
-        # segment's finals are required within final_response_timeout once its input ended.
+        sender = asyncio.create_task(send())
         try:
-            await self._run_connection_tasks(forward_task, asyncio.create_task(recognize()))
+            await self._run_connection_tasks(
+                sender, asyncio.create_task(recognize()), drain_started=drained
+            )
             return input_ended
         finally:
             await detector.aclose()
@@ -146,7 +134,7 @@ class SpeechStream(stt.RecognizeStream):
                 dict.fromkeys((*owner._context_terms, *owner._session_keyterms))
             ),
             # No overall deadline: active speech is unbounded, and the final is bounded
-            # once the utterance's source ends (see below).
+            # once all of the utterance's audio is queued (see below).
         }
         contract_type = getattr(owner._sdk, "TranscriptionOutputContract", None)
         if contract_type is not None:
@@ -154,17 +142,19 @@ class SpeechStream(stt.RecognizeStream):
 
         speech_end_time: float | None = None
         audio_duration = 0.0
-        audio_error: APIError | None = None
         loop = asyncio.get_running_loop()
         recognizing = asyncio.current_task()
         assert recognizing is not None
+        failure: APIError | None = None
         final_deadline: asyncio.TimerHandle | None = None
-        final_overdue = False
+        queued: asyncio.Queue[bytes | None] = asyncio.Queue()
+        pending_bytes = 0
 
-        def final_timed_out() -> None:
-            nonlocal final_overdue
-            final_overdue = True
-            recognizing.cancel()
+        def fail(error: APIError) -> None:
+            nonlocal failure
+            if failure is None:
+                failure = error
+                recognizing.cancel()
 
         def pcm(event: vad.VADEvent) -> bytes:
             nonlocal audio_duration
@@ -176,12 +166,18 @@ class SpeechStream(stt.RecognizeStream):
                 audio_duration += frame.duration
             return b"".join(bytes(frame.data) for frame in event.frames)
 
-        async def audio() -> AsyncIterator[bytes]:
-            nonlocal speech_end_time, audio_error, final_deadline
+        def queue(data: bytes) -> None:
+            nonlocal pending_bytes
+            # SDK request limits don't cover audio it has not taken.
+            if pending_bytes + len(data) > _MAX_PENDING_BYTES:
+                raise APIError("Rime streaming audio backlog exceeded 10 seconds", retryable=False)
+            pending_bytes += len(data)
+            queued.put_nowait(data)
+
+        async def read_utterance() -> None:
+            nonlocal speech_end_time, final_deadline
+            last = start
             try:
-                last = start
-                if data := pcm(start):
-                    yield data
                 async for event in events:
                     last = event
                     if event.type == vad.VADEventType.END_OF_SPEECH:
@@ -189,7 +185,7 @@ class SpeechStream(stt.RecognizeStream):
                         speech_end_time = event.timestamp - event.silence_duration
                         break
                     if event.type == vad.VADEventType.INFERENCE_DONE and (data := pcm(event)):
-                        yield data
+                        queue(data)
                 else:
                     # A flush ended the detector mid-speech. The last event's speech
                     # duration leaves out the quiet windows after the speech; a VAD that
@@ -200,13 +196,26 @@ class SpeechStream(stt.RecognizeStream):
                         else last.timestamp
                     )
             except APIError as error:
-                audio_error = error  # the SDK reports a failed source as its own error
-                raise
-            # Ending the source ends the utterance; Rime now owes its final transcript.
+                fail(error)
+                return
+            queued.put_nowait(None)
+            # All of the utterance's audio is queued: Rime now owes its final. An SDK
+            # that stopped taking audio is bounded by the same deadline.
             final_deadline = loop.call_later(
-                self._conn_options.final_response_timeout, final_timed_out
+                self._conn_options.final_response_timeout,
+                fail,
+                APITimeoutError("Rime final transcript timed out", retryable=False),
             )
 
+        async def audio() -> AsyncIterator[bytes]:
+            nonlocal pending_bytes
+            while (chunk := await queued.get()) is not None:
+                pending_bytes -= len(chunk)
+                yield chunk
+
+        if data := pcm(start):
+            queue(data)
+        reader = asyncio.create_task(read_utterance())
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 stt.SpeechEventType.START_OF_SPEECH,
@@ -249,22 +258,22 @@ class SpeechStream(stt.RecognizeStream):
                     )
                 )
         except owner._sdk.RimeError as exc:
-            if audio_error is not None:
-                raise audio_error from None
             raise APIStatusError(
                 "Rime streaming STT failed",
                 request_id=exc.request_id,
                 retryable=False,
             ) from None
         except asyncio.CancelledError:
-            if not final_overdue:
+            if failure is None:
                 raise
             if sys.version_info >= (3, 11):
                 recognizing.uncancel()
-            raise APITimeoutError("Rime final transcript timed out", retryable=False) from None
+            raise failure from None
         finally:
             if final_deadline is not None:
                 final_deadline.cancel()
+            # not awaited: a wait here would let queued input wake the segment's reader
+            reader.cancel()
 
         # Closing the audio source is not a transcript completion signal.
         # Publish the end only after the final.

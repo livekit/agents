@@ -645,7 +645,7 @@ async def test_final_deadline_starts_when_the_utterance_source_ends(
 async def test_audio_rime_does_not_take_is_bounded_and_does_not_finalize(
     setup, monkeypatch, collect_events
 ):
-    owner, detector, _, _, _, _ = setup
+    owner, detector, streams, _, _, _ = setup
 
     async def stalled(self):
         await asyncio.Event().wait()
@@ -654,16 +654,64 @@ async def test_audio_rime_does_not_take_is_bounded_and_does_not_finalize(
     monkeypatch.setattr(SDKStream, "updates", stalled)
     stream = owner.stream()
     observed, reader = collect_events(stream)
-    detector.send(VADEventType.START_OF_SPEECH, b"aa")
-    for _ in range(100):
-        stream.push_frame(_frame())
+    detector.send(VADEventType.START_OF_SPEECH, bytes(3200))
+    for _ in range(99):  # 10 s with the start's 100 ms, none of it taken
+        detector.send(VADEventType.INFERENCE_DONE, bytes(3200))
     await asyncio.sleep(1)
-    assert not reader.done()  # 10 s the detector holds for recognition is the limit
-    stream.push_frame(_frame())
+    assert not reader.done()
+    detector.send(VADEventType.INFERENCE_DONE, b"aa")
     with pytest.raises(APIError, match="backlog"):
         await asyncio.wait_for(reader, 2)
+    assert len(streams) == 1
     assert [e.type for e in observed] == [SpeechEventType.START_OF_SPEECH]
     assert detector.closed
+
+
+async def test_backlog_is_bounded_in_bytes_and_does_not_finalize(setup):
+    owner, detector, streams, _, _, _ = setup
+    stream = owner.stream()
+    detector.send(VADEventType.START_OF_SPEECH, bytes(320002))
+    with pytest.raises(APIError, match="backlog"):
+        await receive(stream, SpeechEventType.FINAL_TRANSCRIPT)
+    assert not streams
+    assert detector.closed
+
+
+async def test_catch_up_burst_of_queued_input_is_recognized(setup):
+    # e.g. 11 s queued while a long recognition ran, all read at once
+    owner, detector, streams, _, _, _ = setup
+    stream = owner.stream()
+    for _ in range(110):
+        stream.push_frame(_frame())
+    detector.utterance()
+    final = await receive(stream, SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].text == "Ice"
+    await asyncio.sleep(1)
+    assert not stream._task.done()
+    assert len(streams) == 1
+
+
+async def test_each_queued_request_has_its_own_final_deadline(setup, monkeypatch, collect_events):
+    # A flush leaves two utterances to recognize, one after the other. Each final
+    # comes 6 s after its audio: the second 12 s after the flush, within its own 10 s.
+    owner, detector, streams, _, _, _ = setup
+
+    async def slow(self):
+        await self.read_audio()
+        await asyncio.sleep(6)
+        yield self.sdk.TranscriptionFinal(text="hello", language="en")
+
+    monkeypatch.setattr(SDKStream, "updates", slow)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    detector.utterance()
+    detector.utterance()
+    stream.flush()
+    stream.end_input()
+    await asyncio.wait_for(reader, 20)
+    finals = [e for e in observed if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert [f.alternatives[0].text for f in finals] == ["hello", "hello"]
+    assert len(streams) == 2
 
 
 async def test_waiting_utterance_takes_the_options_its_request_starts_with(setup, monkeypatch):

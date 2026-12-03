@@ -101,9 +101,11 @@ finishes an active utterance. `aclose()` cancels it without creating a final.
 
 Options and merged session keyterms are read when an utterance's request starts.
 An utterance waiting for an earlier request uses the options in effect then.
-Speech in progress has no overall deadline. After the audio of an utterance ends,
-`stt_conn_options.final_response_timeout` (10 seconds by default) limits the wait
-for its final transcript. Live audio is never
+Speech in progress has no overall deadline. Once all of an utterance's audio is
+queued for its request, `stt_conn_options.final_response_timeout` (10 seconds by
+default) limits the wait for its final transcript; each request has its own. More
+than 10 seconds of utterance audio the SDK has not taken fails the stream. Live
+audio is never
 replayed automatically, regardless of `max_retry`. SDK errors retain the request
 ID without including provider messages. Utterances are transcribed one at a time;
 later utterances wait in the VAD event stream until the previous request finishes.
