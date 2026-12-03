@@ -565,7 +565,7 @@ async def test_a_realtime_speech_the_caller_cut_off_is_noted_as_one_reply() -> N
         model, text="The cancellation", then="didn't go through.", cut="caller"
     )
     (_, note) = update.call_args.args
-    assert '"FAILED"' in note and 'They heard: "The cancellation didn\'t go through."' in note
+    assert '"FAILED"' in note and 'They heard up to: "The cancellation didn\'t go through."' in note
 
 
 async def test_a_realtime_speech_cut_off_before_a_word_is_noted() -> None:

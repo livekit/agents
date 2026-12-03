@@ -742,6 +742,14 @@ def _failed(at: float = 1.0, **kwargs: Any) -> FunctionCallOutput:
     )
 
 
+def test_a_note_quotes_the_tail_of_a_long_heard_reply() -> None:
+    results = _UnheardResults()
+    results.add([_failed()])
+    heard = "a" * 100 + "b" * 200
+    results.on_reply_ended(generated_at=2, text=heard, interrupted=True, duplex=False)
+    assert f'They heard up to: "...{"b" * 200}"' in (results.note() or "")
+
+
 def test_results_stay_unheard_after_a_cut_off_reply_until_one_plays_out() -> None:
     results = _UnheardResults()
     results.add([_failed()])
@@ -749,7 +757,7 @@ def test_results_stay_unheard_after_a_cut_off_reply_until_one_plays_out() -> Non
         generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
     )
     assert note == results.note()
-    assert note is not None and '"FAILED"' in note and 'They heard: "Unfortunately,"' in note
+    assert note is not None and '"FAILED"' in note and 'They heard up to: "Unfortunately,"' in note
 
     # a reply cut off before a word adds nothing to what the user heard, so no new note
     assert results.on_reply_ended(generated_at=3, text="", interrupted=True, duplex=False) is None
@@ -865,11 +873,11 @@ async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not(
     (request,) = requests
     note = request.items[-1].text_content or ""  # type: ignore[union-attr]
     assert (
-        note.startswith("Your last reply may not have told")
-        and 'They heard: "Unfortunately,"' in note
+        note.startswith("Your reply before this note was cut off")
+        and 'They heard up to: "Unfortunately,"' in note
     )
     assert all(
-        "may not have told" not in (i.text_content or "")
+        "may not have heard" not in (i.text_content or "")
         for i in session.history.items
         if i.type == "message"
     )
@@ -925,6 +933,9 @@ async def test_a_tool_continuation_gets_no_note_once_the_reply_told_the_results(
     try:
         assert session._activity is not None
         _cut_off(session._activity._unheard_results)
+        session._activity._agent._chat_ctx.insert(
+            [FunctionCall(call_id="c1", name="cancel", arguments="{}", created_at=0.5), _failed()]
+        )
         await session.run(user_input="Reschedule.")
     finally:
         await session.aclose()

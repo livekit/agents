@@ -1385,10 +1385,12 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
 
 # follows a reply that left results unheard, so the next reply tells the user what they missed
 _UNHEARD_RESULTS_NOTE = (
-    "Your last reply may not have told the user these results:\n{results}\n{heard}\n"
-    "If that already told them a result, don't repeat it. In your next reply, tell them the "
-    "rest in your own words. The calls behind these results are done, so don't make them again."
+    "Your reply before this note was cut off, so the user may not have heard these results:\n"
+    "{results}\n{heard}\nUnless a reply after this note told them, tell them only what they did "
+    "not hear, in your own words. The calls behind these results are done, so don't make them again."
 )
+# the note quotes at most this tail of the heard reply
+_UNHEARD_RESULTS_HEARD_MAX_CHARS = 200
 # id of the pipeline's per-request note, so it is stripped before the request is forwarded
 _UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
 # user turns results are kept for at most, so the user can move on from them
@@ -1480,7 +1482,7 @@ class _UnheardResults:
         """
         self._in_user_turn = False
         # the results the model had when it generated this reply
-        results_in_context = {id(r) for r in self._results if _arrived_at(r) < generated_at}
+        results_in_context = {id(r) for r in self._results if _arrived_at(r) <= generated_at}
         if not results_in_context:
             return None
         heard = self._heard
@@ -1514,14 +1516,15 @@ class _UnheardResults:
         """The note for the next reply, while a reply left the results unheard."""
         if self._heard is None:
             return None
+        tail = self._heard
+        if len(tail) > _UNHEARD_RESULTS_HEARD_MAX_CHARS:
+            tail = f"...{tail[-_UNHEARD_RESULTS_HEARD_MAX_CHARS:]}"
         return _UNHEARD_RESULTS_NOTE.format(
             results="\n".join(
                 f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
                 for i, r in enumerate(self._results, 1)
             ),
-            heard=f'They heard: "{self._heard}"'
-            if self._heard
-            else "They heard none of that reply.",
+            heard=f'They heard up to: "{tail}"' if tail else "They heard none of that reply.",
         )
 
 

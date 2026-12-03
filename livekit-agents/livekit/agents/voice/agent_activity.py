@@ -2528,7 +2528,8 @@ class AgentActivity(RecognitionHooks):
         try:
             async with self._rt_chat_ctx_lock:
                 await self._rt_session._send_unheard_results_note(self._agent._chat_ctx, note)
-        except llm.RealtimeError as e:
+        except Exception as e:
+            # the note is best effort, so a model that rejects it must not stop the reply ending
             logger.warning("failed to note unheard results", extra={"error": str(e)})
 
     def _on_delegated_response(self, ev: _DelegatedResponse) -> None:
@@ -4005,8 +4006,6 @@ class AgentActivity(RecognitionHooks):
     ) -> None:
         from .agent import ModelSettings
 
-        # the reply is about the results its request holds
-        generated_at = time.time()
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
         if instructions is not None:
@@ -4035,6 +4034,12 @@ class AgentActivity(RecognitionHooks):
         tool_ctx = llm.ToolContext(tools)
         tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
 
+        # the reply is about the results its request holds, up to its newest output; read before
+        # items are added, since results can land in the agent's context after this copy was made
+        newest_output_at = max(
+            (i.created_at for i in chat_ctx.items if i.type == "function_call_output"),
+            default=0.0,
+        )
         if new_message is not None:
             chat_ctx.insert(new_message)
 
@@ -4231,7 +4236,7 @@ class AgentActivity(RecognitionHooks):
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
             self._unheard_results.on_reply_ended(
-                generated_at=generated_at, text="", interrupted=True, duplex=False
+                generated_at=newest_output_at, text="", interrupted=True, duplex=False
             )
             await utils.aio.cancel_and_wait(*tasks, wait_for_scheduled)
             return
@@ -4259,7 +4264,7 @@ class AgentActivity(RecognitionHooks):
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
             _record_interruption(speech_handle)
             self._unheard_results.on_reply_ended(
-                generated_at=generated_at, text="", interrupted=True, duplex=False
+                generated_at=newest_output_at, text="", interrupted=True, duplex=False
             )
             await utils.aio.cancel_and_wait(*tasks, *authorization_tasks)
             return
@@ -4471,7 +4476,7 @@ class AgentActivity(RecognitionHooks):
             out.tts_failed for out in segment_outputs
         )
         self._unheard_results.on_reply_ended(
-            generated_at=generated_at,
+            generated_at=newest_output_at,
             text=forwarded_text,
             interrupted=reply_interrupted,
             duplex=False,
@@ -5074,6 +5079,8 @@ class AgentActivity(RecognitionHooks):
             out: _ForwardOutput
 
         message_outputs: list[_MsgOutput] = []
+        # a message the interruption left out never played
+        messages_left_out = False
 
         async def _process_one_message(msg: MessageGeneration) -> _MsgOutput:
             """Resolve a message's audio/text sources, then forward and wait for playout."""
@@ -5165,10 +5172,12 @@ class AgentActivity(RecognitionHooks):
 
         @utils.log_exceptions(logger=logger)
         async def _process_messages() -> None:
+            nonlocal messages_left_out
             async for msg in msg_stream:
                 if speech_handle.interrupted:
                     # remaining messages are left out of message_outputs so
                     # update_chat_ctx below removes them server-side.
+                    messages_left_out = True
                     break
                 entry = await _process_one_message(msg)
                 message_outputs.append(entry)
@@ -5327,7 +5336,7 @@ class AgentActivity(RecognitionHooks):
 
         # create assistant message per generated message
         trace_text_parts: list[str] = []
-        any_skipped = False
+        any_skipped = messages_left_out
         any_cut = False
         for entry in message_outputs:
             if entry.out.played == "skipped":
