@@ -1,0 +1,51 @@
+tests/test_stt_fallback.py
+  s_64f4ed07eec395::t_51515ad9cc73f6 228,230-234,244,253,259-275,303
+livekit-agents/livekit/agents/stt/clock.py
+  s_64f4ed07eec395::t_587c29d89d1616 6,24-61,99-100,103-105,118-119,124-125,260-266,268-271,273-275,277-281,283-302,304-305,307-311,313-328,370,373-374,390-391,398,400-401,403,405,408,441,443,445,459,466-469,471-477,479-483,488-489,497-508
+livekit-agents/livekit/agents/stt/fallback_adapter.py
+  s_64f4ed07eec395::t_aa90fddf9851e5 143-146,427-432,444-445
+livekit-agents/livekit/agents/stt/multi_speaker_adapter.py
+  s_64f4ed07eec395::t_b0b6774674666f 5,74-77,142-146,172-173,186-191,249,369,376,383
+livekit-agents/livekit/agents/stt/stt.py
+  s_64f4ed07eec395::t_9b89a4f4ab420a 39,249-257,502-503,505,517,527-528,531-532,535-547,584
+tests/test_stt_base.py
+  s_64f4ed07eec395::t_c7091599282405 24,494,599,705-706,714-728,732,735,737,739,741-742,745-746,752,754,756-758,760-762,764,766-768,770,772,776-778,780,782-788,791,795,798-800,1009,1014,1046,1123,1215,1260,1311,1329-1331,1339-1340,1342,1346-1348,1372,1385,1394
+livekit-agents/livekit/agents/voice/agent.py
+  s_5de63ca309545e::t_ebacd90d2811bf 563
+tests/fake_stt.py
+  s_5de63ca309545e::t_4510c9a5cc3ee5 291,294,298
+tests/test_audio_recognition.py
+  s_5de63ca309545e::t_f6c040b6b2e557 20,416-419
+tests/test_interruption/test_transcript_gate.py
+  s_5de63ca309545e::t_0cbf14f37b836f 16,311-312,321-323,338
+tests/test_multi_speaker_adapter.py
+  s_5de63ca309545e::t_e5f10df6b73865 563-614,616,619,624,637,639-640
+tests/test_plugin_fishaudio_stt.py
+  s_5de63ca309545e::t_3aa6155c4ae7ab 38,142
+tests/test_stt_timestamps.py
+  s_5de63ca309545e::t_248fa64f45b3b1 16,145-146,241-244,372,383,392-395,408-420
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "025bd8602212e5b3ca8d4d9ba613abe7076255c6",
+  "prompts": {},
+  "sessions": {
+    "s_5de63ca309545e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_5de63ca309545e",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
