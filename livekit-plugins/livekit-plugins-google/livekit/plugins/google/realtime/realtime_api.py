@@ -161,8 +161,8 @@ def _warn_vertex_scheduling_unsupported() -> None:
     )
 
 
-# Above MINIMAL thinking these models reason in the background, and the Gemini API closes the
-# session with 1007 on any tool response that sets `scheduling`, whatever its value.
+# Above MINIMAL thinking, the Gemini API closes these models' sessions with 1007 on any tool
+# response that sets `scheduling`, whatever its value (#8911).
 MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
 
 
@@ -373,7 +373,8 @@ class RealtimeModel(llm.RealtimeModel):
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
             thinking_config (ThinkingConfig, optional): Native audio thinking configuration.
                 thinking_level is not supported by gemini-3.8-live on the Gemini API.
-                On gemini-4-live, a thinking_level above MINIMAL means tool responses are sent without scheduling, so results that want no reply are still answered.
+                On gemini-4-live above MINIMAL, tool responses carry no scheduling, so a
+                result that wants no reply still gets a spoken answer.
             labels (dict[str, str], optional): Custom labels to attach to the Vertex AI request. Defaults to None.
             conn_options (APIConnectOptions, optional): The configuration for the API connection. Defaults to DEFAULT_API_CONNECT_OPTIONS.
 
