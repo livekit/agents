@@ -28,10 +28,11 @@ from livekit.agents import (
     InterruptionOptions,
     TurnHandlingOptions,
 )
-from livekit.agents.inference._utils import HEADER_SESSION_ID
+from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSION_ID
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    MetaOptions,
     OpenAIOptions,
     SpeechStream,
     _keyterms_extra_for_model,
@@ -42,6 +43,7 @@ from livekit.agents.llm import AgentHandoff, ChatMessage
 from livekit.agents.stt import FallbackAdapter, RecognizeStream, SpeechEvent, SpeechEventType
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 from livekit.agents.utils.aio.channel import Chan, ChanEmpty
+from livekit.agents.vad import VADEvent, VADEventType, VADStream
 from livekit.agents.voice import audio_recognition
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import ConversationItemAddedEvent
@@ -227,6 +229,7 @@ def test_inference_and_plugin_agree_about_ink2(monkeypatch: pytest.MonkeyPatch) 
 def test_gateway_ink2_payload_carries_no_word_alignment() -> None:
     stream = SpeechStream.__new__(SpeechStream)
     stream._input_ch = SimpleNamespace(start_time_offset=0.0)
+    stream._connection = None
     stream._opts = SimpleNamespace(language="en")
 
     data = stream._build_speech_data(GATEWAY_INK2_FINAL)
@@ -351,14 +354,48 @@ def test_openai_keeps_a_passed_vad() -> None:
     assert _make_stt("openai/gpt-live-transcribe", vad=vad)._vad is vad
 
 
+@pytest.mark.parametrize("model", ["deepgram/nova-3", "assemblyai/universal-3-6-pro"])
 def test_vad_is_dropped_for_models_that_end_turns_server_side(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, model: str
 ) -> None:
     with caplog.at_level(logging.WARNING):
-        stt = _make_stt(vad=FakeVAD())
+        stt = _make_stt(model, vad=FakeVAD())
 
     assert stt._vad is None
+    assert not stt.capabilities.manual_flush
     assert "`vad` will be ignored" in caplog.text
+
+
+def test_opted_in_assemblyai_can_use_session_turn_detection() -> None:
+    stt = _make_stt("assemblyai/universal-3-6-pro", external_endpointing=True)
+    assert stt.capabilities.manual_flush
+
+
+async def test_live_assemblyai_stream_keeps_manual_flush_after_model_switch() -> None:
+    stt = _make_stt("assemblyai/universal-3-6-pro", external_endpointing=True)
+    live = stt.stream(conn_options=_no_retry())
+    try:
+        stt.update_options(model="deepgram/nova-3")
+
+        assert not stt.capabilities.manual_flush
+        assert live.manual_flush
+        new = stt.stream(conn_options=_no_retry())
+        try:
+            assert not new.manual_flush
+        finally:
+            await new.aclose()
+    finally:
+        await live.aclose()
+
+
+async def test_assemblyai_stream_keeps_a_manual_flush_opt_out() -> None:
+    stt = _make_stt("assemblyai/universal-3-6-pro", external_endpointing=True)
+    stt.capabilities.manual_flush = False
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        assert not stream.manual_flush
+    finally:
+        await stream.aclose()
 
 
 def test_switching_model_re_resolves_vad_and_default_rate() -> None:
@@ -398,6 +435,62 @@ def test_openai_keyterms_map_to_keywords() -> None:
     ) == {"keywords": ["LiveKit", "Aura"]}
 
 
+def test_meta_keyterms_map_to_keywords() -> None:
+    opts: MetaOptions = {"keywords": ["LiveKit"]}
+    stt = _make_stt("meta/muse-voice-transcribe-1.0", extra_kwargs=opts)
+    assert stt.capabilities.keyterms is True
+    assert _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    merged = _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": configured},
+        session_keyterms=["product-0", "x" * 201, "Acme Support", "Overflow"],
+    )
+    # configured first and untouched; a duplicate and an over-long term are skipped;
+    # only one session term fits under the 1,000 cap
+    assert merged == {"keywords": [*configured, "Acme Support"]}
+
+
+def test_meta_dropped_session_keyterms_warn_with_counts_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+        )
+    assert caplog.text == ""  # silent unless asked
+
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+            warn=True,
+        )
+    assert "dropped 1 of 2 session keyterms" in caplog.text
+    assert "Overflow" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": ["Acme"]},
+            session_keyterms=["Acme", "Support"],
+            warn=True,
+        )
+    assert caplog.text == ""  # a duplicate of a configured keyword is not dropped
+
+
 # -- transcript events --
 
 
@@ -408,6 +501,7 @@ def _bare_stream() -> SpeechStream:
     stream._request_id = "req-1"
     stream._speech_duration = 0.0
     stream._input_ch = SimpleNamespace(start_time_offset=0.0)
+    stream._connection = None
     stream._pending_extra = None
     stream._opts = SimpleNamespace(language="en", model="auto")
     return stream
@@ -704,10 +798,12 @@ class _Gateway:
         self.answers_pings = answers_pings
         self.sockets: list[_GatewaySocket] = []
         self.urls: list[str] = []
+        self.headers: list[dict[str, str]] = []
         self.seen: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
 
     async def ws_connect(self, url: str, **kwargs: Any) -> _GatewaySocket:
         self.urls.append(url)
+        self.headers.append(dict(kwargs.get("headers") or {}))
         socket = _GatewaySocket(self, len(self.sockets))
         self.sockets.append(socket)
         return socket
@@ -825,6 +921,29 @@ async def test_connection_session_id_becomes_the_request_id(
         assert stream._request_id == "inference_connection"
     finally:
         await stream.aclose()
+
+
+async def test_extra_headers_go_out_below_the_sdk_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = _Gateway()
+    monkeypatch.setattr(
+        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_sdk"}
+    )
+    monkeypatch.setattr(inference_stt, "create_access_token", lambda *_args: "token")
+    stream = _gateway_stt(gateway).stream(
+        conn_options=_no_retry(),
+        extra_headers={HEADER_CLIENT_FEATURE: "AMD", HEADER_SESSION_ID: "caller_value"},
+    )
+    try:
+        await _live(stream)
+    finally:
+        await stream.aclose()
+
+    headers = gateway.headers[0]
+    assert headers[HEADER_CLIENT_FEATURE] == "AMD"
+    assert headers[HEADER_SESSION_ID] == "inference_sdk"
+    assert headers["Authorization"] == "Bearer token"
 
 
 @pytest.mark.parametrize(
@@ -960,6 +1079,29 @@ async def test_socket_close_after_input_end_is_accepted(close_code: int) -> None
     assert not errors
 
 
+async def test_failure_close_before_the_finalize_answer_is_an_error() -> None:
+    """A failure close code after input end but before any final loses the transcript."""
+
+    async def handler(ws: _GatewaySocket, event: dict[str, Any]) -> None:
+        if event["type"] == "session.finalize":
+            ws.hang_up(1011)
+
+    gateway = _Gateway(handler)
+    stt = _gateway_stt(gateway)
+    errors: list[Exception] = []
+    stt.on("error", lambda event: errors.append(event.error))
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        stream.end_input()
+        with pytest.raises(APIError):
+            await _finals(stream)
+    finally:
+        await stream.aclose()
+
+    assert len(gateway.sockets) == 1
+    assert len(errors) == 1
+
+
 async def test_session_closed_after_input_end_finishes_without_another_close() -> None:
     async def handler(ws: _GatewaySocket, event: dict[str, Any]) -> None:
         if event["type"] == "session.finalize":
@@ -1070,16 +1212,18 @@ async def test_provider_failure_events_do_not_reset_retries(message: str) -> Non
 @pytest.mark.parametrize(
     ("events", "expected_duration"),
     [
-        ([], 30.0),
-        ([(5.0, "interim_transcript")], 35.0),
-        ([(5.0, "preflight_transcript")], 35.0),
-        ([(5.0, "session.finalized")], 30.0),
+        # without a final, the drain lasts final_response_timeout
+        ([], None),
+        ([(5.0, "interim_transcript")], None),
+        ([(5.0, "preflight_transcript")], None),
+        ([(5.0, "session.finalized")], None),
         ([(5.0, "final_transcript")], 8.0),
         # an acknowledgment may precede a trailing final
         ([(0.0, "session.finalized"), (0.025, "final_transcript")], 3.025),
         ([(5.0, "final_transcript"), (2.0, "interim_transcript")], 10.0),
         ([(5.0, "final_transcript"), (2.0, "preflight_transcript")], 10.0),
         ([(5.0, "final_transcript"), (2.0, "final_transcript")], 10.0),
+        ([(35.0, "final_transcript")], 38.0),
     ],
     ids=[
         "silent",
@@ -1091,13 +1235,20 @@ async def test_provider_failure_events_do_not_reset_retries(message: str) -> Non
         "final-interim",
         "final-preflight",
         "final-final",
+        "late-final",
     ],
 )
+@pytest.mark.parametrize("final_response_timeout", [10.0, 45.0])
 async def test_input_end_waits_for_transcript_inactivity(
-    events: list[tuple[float, str]], expected_duration: float
+    events: list[tuple[float, str]],
+    expected_duration: float | None,
+    final_response_timeout: float,
 ) -> None:
     gateway = _Gateway()
-    stream = _gateway_stt(gateway).stream(conn_options=_no_retry())
+    # the connect timeout does not bound the drain; final_response_timeout does
+    stream = _gateway_stt(gateway).stream(
+        conn_options=_no_retry(timeout=0.01, final_response_timeout=final_response_timeout)
+    )
 
     async def send_events() -> None:
         await gateway.seen["session.finalize"].wait()
@@ -1117,8 +1268,18 @@ async def test_input_end_waits_for_transcript_inactivity(
             await sender
         await stream.aclose()
 
-    assert elapsed == pytest.approx(expected_duration, abs=0.01)
-    assert len(finals) == sum(msg_type == "final_transcript" for _, msg_type in events)
+    assert elapsed == pytest.approx(
+        final_response_timeout
+        if expected_duration is None
+        else min(expected_duration, final_response_timeout),
+        abs=0.01,
+    )
+    arrival = 0.0
+    expected_finals = 0
+    for delay, msg_type in events:
+        arrival += delay
+        expected_finals += msg_type == "final_transcript" and arrival < final_response_timeout
+    assert len(finals) == expected_finals
     assert gateway.types() == ["session.create", "session.finalize", "session.close"]
     assert gateway.sockets[0].closed
 
@@ -1210,6 +1371,28 @@ async def test_half_open_socket_raises_retryable_error() -> None:
     assert isinstance(exc_info.value.__cause__, aiohttp.ServerTimeoutError)
 
 
+@pytest.mark.parametrize("phase", ["active", "input_ended", "session_closed"])
+async def test_websocket_error_is_not_hidden_by_shared_session_close(phase: str) -> None:
+    cause = aiohttp.ClientConnectionError("connection reset")
+    gateway = _Gateway()
+    stream = _gateway_stt(gateway).stream(conn_options=APIConnectOptions(max_retry=0))
+    try:
+        await _live(stream)
+        ws = gateway.sockets[0]
+        ws.exception = lambda: cause  # type: ignore[method-assign]
+        if phase == "input_ended":
+            stream.end_input()
+            await gateway.seen["session.finalize"].wait()
+        elif phase == "session_closed":
+            gateway.closed = True
+        ws._inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.ERROR, cause, None))
+        with pytest.raises(APIConnectionError) as exc_info:
+            await _finals(stream)
+        assert exc_info.value.__cause__ is cause
+    finally:
+        await stream.aclose()
+
+
 async def test_end_of_speech_finalizes_the_turn_while_input_is_open() -> None:
     """Gpt-live-transcribe detects no turns, so only a VAD-driven finalize yields a final."""
     gateway = _Gateway(_final_then_finalized)
@@ -1234,6 +1417,159 @@ async def test_end_of_speech_finalizes_the_turn_while_input_is_open() -> None:
     assert gateway.messages("session.create")[0]["settings"]["sample_rate"] == "24000"
     audio_bytes = sum(len(base64.b64decode(m["audio"])) for m in gateway.messages("input_audio"))
     assert 0 < audio_bytes <= 24000 * 2 // 10, "more than 100 ms of 24 kHz PCM was sent"
+
+
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        ("assemblyai/universal-3-6-pro", {"min_turn_silence": 10000, "max_turn_silence": 10000}),
+        ("assemblyai/assemblyai-stt-3-7-realtime-agent", {"mode": "manual"}),
+    ],
+)
+async def test_assemblyai_can_finalize_turns_in_order_while_input_is_open(
+    model: str, extra: dict[str, Any]
+) -> None:
+    samples_seen: list[int] = []
+    sending_audio = asyncio.Event()
+    release_audio = asyncio.Event()
+
+    class EndOnChunkStream(VADStream):
+        def push_frame(self, frame: rtc.AudioFrame) -> None:
+            samples_seen.append(frame.samples_per_channel)
+            super().push_frame(frame)
+
+        async def _main_task(self) -> None:
+            async for frame in self._input_ch:
+                if isinstance(frame, rtc.AudioFrame):
+                    self._event_ch.send_nowait(
+                        VADEvent(
+                            type=VADEventType.END_OF_SPEECH,
+                            samples_index=frame.samples_per_channel,
+                            timestamp=0.0,
+                            speech_duration=frame.duration,
+                            silence_duration=0.0,
+                        )
+                    )
+
+    class EndOnChunkVAD(FakeVAD):
+        def stream(self) -> VADStream:
+            return EndOnChunkStream(self)
+
+    async def on_send(ws: _GatewaySocket, event: dict[str, Any]) -> None:
+        if event["type"] == "input_audio":
+            sending_audio.set()
+            await release_audio.wait()
+        await _final_then_finalized(ws, event)
+
+    gateway = _Gateway(on_send)
+    stt = _gateway_stt(
+        gateway, model, vad=EndOnChunkVAD(), external_endpointing=True, extra_kwargs=extra
+    )
+    assert not stt.capabilities.manual_flush
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        for turn in range(2):
+            stream.push_frame(_silence(16000, 0.02))
+            stream.push_frame(_silence(16000, 0.03))
+            await asyncio.wait_for(sending_audio.wait(), timeout=1)
+            assert samples_seen == [800] * turn
+            assert gateway.types()[-1] == "input_audio"
+            release_audio.set()
+            event = await asyncio.wait_for(_first_final(stream), timeout=1)
+            assert event.alternatives[0].text == "hello"
+            sending_audio.clear()
+            release_audio.clear()
+        assert gateway.types() == [
+            "session.create",
+            "input_audio",
+            "session.finalize",
+            "input_audio",
+            "session.finalize",
+        ]
+    finally:
+        await stream.aclose()
+
+    assert len(gateway.sockets) == 1
+    assert samples_seen == [800, 800]
+    forwarded_extra = gateway.messages("session.create")[0]["settings"]["extra"]
+    assert {key: forwarded_extra[key] for key in extra} == extra
+    assert "external_endpointing" not in forwarded_extra
+
+
+async def test_assemblyai_external_flush_sends_short_audio_before_each_finalize() -> None:
+    gateway = _Gateway(_final_then_finalized)
+    stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", external_endpointing=True)
+    stream = stt.stream(conn_options=_no_retry())
+    audio = b"\x01\x00" * 320
+    frame = rtc.AudioFrame(audio, sample_rate=16000, num_channels=1, samples_per_channel=320)
+    try:
+        # Queue both boundaries before the writer runs, including the one at end of input.
+        stream.push_frame(frame)
+        stream.flush()
+        stream.push_frame(frame)
+        stream.end_input()
+        for _ in range(2):
+            assert (await asyncio.wait_for(_first_final(stream), timeout=1)).alternatives[
+                0
+            ].text == ("hello")
+        assert gateway.types() == [
+            "session.create",
+            "input_audio",
+            "session.finalize",
+            "input_audio",
+            "session.finalize",
+        ]
+        assert [base64.b64decode(m["audio"]) for m in gateway.messages("input_audio")] == [
+            audio.ljust(1600, b"\0"),
+        ] * 2
+    finally:
+        await stream.aclose()
+
+
+async def test_assemblyai_external_padding_is_removed_from_timestamps() -> None:
+    finalizes = 0
+
+    async def on_send(ws: _GatewaySocket, event: dict[str, Any]) -> None:
+        nonlocal finalizes
+        if event["type"] != "session.finalize":
+            return
+        finalizes += 1
+        # each 20 ms turn reaches AssemblyAI padded to 50 ms, so turn 2 starts at 0.05 there
+        start = 0.05 * (finalizes - 1)
+        ws.reply(
+            "final_transcript",
+            transcript="hello",
+            language="en",
+            start=start,
+            duration=0.02,
+            words=[{"word": "hello", "start": start, "end": start + 0.03}],
+        )
+        ws.reply("session.finalized")
+
+    gateway = _Gateway(on_send)
+    stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", external_endpointing=True)
+    stream = stt.stream(conn_options=_no_retry())
+    frame = rtc.AudioFrame(
+        b"\x01\x00" * 320, sample_rate=16000, num_channels=1, samples_per_channel=320
+    )
+    try:
+        timings = []
+        for _ in range(2):
+            stream.push_frame(frame)
+            stream.flush()
+            speech = (await asyncio.wait_for(_first_final(stream), timeout=1)).alternatives[0]
+            offset = stream.start_time_offset
+            word = speech.words[0]
+            timings.append(
+                [
+                    round(t - offset, 6)
+                    for t in (speech.start_time, speech.end_time, word.start_time, word.end_time)
+                ]
+            )
+        # turn 1's word end falls inside its own padding and clamps to where the audio ended
+        assert timings == [[0.0, 0.02, 0.0, 0.02], [0.02, 0.04, 0.02, 0.04]]
+    finally:
+        await stream.aclose()
 
 
 async def test_a_closed_vad_still_lets_input_end_finalize() -> None:

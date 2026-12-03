@@ -19,9 +19,8 @@ import json
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Any, cast
-
-import httpx
 
 import google.auth.credentials
 from google.auth._default_async import default_async
@@ -364,7 +363,15 @@ class LLM(llm.LLM):
                     ssl_ctx = mtls.get_default_ssl_context()
                 except Exception:
                     logger.warning("failed to load the default client certificate", exc_info=True)
-            client_async_args["transport"] = httpx.AsyncHTTPTransport(verify=ssl_ctx or True)
+            # ask genai for its backend first, since the transport type would decide it
+            try:
+                from google.genai._api_client import _get_http_client_backend
+
+                backend = _get_http_client_backend(client_http_options)
+            except ImportError:
+                backend = "httpx2"
+            http = import_module(backend)
+            client_async_args["transport"] = http.AsyncHTTPTransport(verify=ssl_ctx or True)
             client_http_options.async_client_args = client_async_args
         self._client = Client(
             api_key=gemini_api_key,
@@ -663,7 +670,16 @@ class LLMStream(llm.LLMStream):
                 self._llm._opts.http_options.timeout is None
             )
             if is_given(self._llm._opts.http_options):
-                http_options = self._llm._opts.http_options.model_copy()
+                # Gen AI deep-copies each request config. Keep live HTTP clients and
+                # transports on the SDK client where they were configured.
+                http_options = self._llm._opts.http_options.model_copy(
+                    update={
+                        "httpx_client": None,
+                        "httpx_async_client": None,
+                        "client_args": None,
+                        "async_client_args": None,
+                    }
+                )
                 if http_options.timeout is None:
                     http_options.timeout = timeout_ms
             else:

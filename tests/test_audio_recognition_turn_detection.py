@@ -42,6 +42,7 @@ def _make_full_recognition_for_eou() -> AudioRecognition:
     ar._audio_preflight_transcript = ""
     ar._turn_backchannel_over_agent = False
     ar._transcription_timeout_handle = None
+    ar._active_vad_speech_started_at = None
     ar._audio_transcript = ""
     ar._turn_detection_mode = "vad"
 
