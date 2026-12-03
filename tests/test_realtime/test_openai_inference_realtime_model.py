@@ -27,6 +27,7 @@ from livekit.agents.inference import RealtimeModel
 from livekit.agents.inference.realtime import openai as inference_realtime
 from livekit.agents.inference.realtime.openai import RealtimeSession
 from livekit.agents.llm._realtime.openai import _DiscardedGeneration, _MessageGeneration
+from livekit.agents.types import NOT_GIVEN
 
 pytestmark = pytest.mark.unit
 
@@ -483,7 +484,7 @@ async def test_translation_target_survives_reconnect(
         "google/gemini-4-live-translate",
         api_key="key",
         api_secret="secret",
-        target_language=initial,
+        target_language=initial if initial is not None else NOT_GIVEN,
     )
     session = model.session()
     try:
@@ -492,7 +493,7 @@ async def test_translation_target_survives_reconnect(
             assert "language" not in output
         else:
             assert output["language"] == initial
-        session.update_target_language("ja")
+        model.update_options(target_language="ja")
         update = session._msg_ch.recv_nowait()
         assert update["session"]["audio"] == {"output": {"language": "ja"}}
         assert (
@@ -516,7 +517,7 @@ async def test_translation_target_skips_tools_only_updates(paused_realtime_main:
         update = session._create_tools_update_event([])
         assert "model" not in update["session"]
         assert "audio" not in update["session"]
-        session.update_target_language("ja")
+        session.update_options(target_language="ja")
         session._msg_ch.recv_nowait()
         assert "audio" not in session._create_tools_update_event([])["session"]
     finally:
@@ -528,6 +529,9 @@ def test_translation_target_requires_a_translation_model() -> None:
         RealtimeModel(
             "openai/gpt-realtime", api_key="key", api_secret="secret", target_language="es"
         )
+    model = RealtimeModel("openai/gpt-realtime", api_key="key", api_secret="secret")
+    with pytest.raises(ValueError, match="target_language requires"):
+        model.update_options(target_language="es")
 
 
 def test_google_models_keep_server_turn_detection() -> None:

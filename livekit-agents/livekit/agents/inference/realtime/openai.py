@@ -81,6 +81,11 @@ class _InferenceOptions:
     is_xai: bool = False
 
 
+def _check_translation_model(model: str) -> None:
+    if model != "google/gemini-4-live-translate":
+        raise ValueError("target_language requires google/gemini-4-live-translate")
+
+
 class RealtimeModel(_RealtimeModel):
     """OpenAI-compatible realtime model authenticated through LiveKit Inference."""
 
@@ -94,7 +99,7 @@ class RealtimeModel(_RealtimeModel):
         api_secret: str | None = None,
         inference_class: NotGivenOr[InferenceClass | None] = NOT_GIVEN,
         voice: NotGivenOr[str] = NOT_GIVEN,
-        target_language: str | None = None,
+        target_language: NotGivenOr[str] = NOT_GIVEN,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         input_audio_transcription: NotGivenOr[AudioTranscription | None] = NOT_GIVEN,
         input_audio_noise_reduction: NotGivenOr[
@@ -120,8 +125,8 @@ class RealtimeModel(_RealtimeModel):
         """
         if "/" not in model:
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-realtime'")
-        if target_language is not None and model != "google/gemini-4-live-translate":
-            raise ValueError("target_language requires google/gemini-4-live-translate")
+        if is_given(target_language):
+            _check_translation_model(model)
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
@@ -180,7 +185,7 @@ class RealtimeModel(_RealtimeModel):
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
             is_xai=is_xai,
-            target_language=target_language,
+            target_language=target_language if is_given(target_language) else None,
         )
         self._provider_label = "LiveKit Inference Realtime"
 
@@ -197,6 +202,24 @@ class RealtimeModel(_RealtimeModel):
         sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
         self._sessions.add(sess)
         return sess
+
+    def update_options(
+        self, *, target_language: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
+    ) -> None:
+        """Update the model's options and its sessions'.
+
+        Args:
+            target_language: BCP-47 output language for Gemini Live Translate. Running
+                sessions switch to it; the other keyword arguments are the base model's.
+        """
+        if is_given(target_language):
+            _check_translation_model(self._opts.model)
+            self._inference_opts.target_language = target_language
+        super().update_options(**kwargs)
+        if is_given(target_language):
+            for sess in self._sessions:
+                if isinstance(sess, RealtimeSession):
+                    sess.update_options(target_language=target_language)
 
 
 class RealtimeSession(_RealtimeSession):
@@ -341,10 +364,13 @@ class RealtimeSession(_RealtimeSession):
                 audio["output"]["language"] = self._target_language
         return event
 
-    def update_target_language(self, target_language: str) -> None:
-        """Change the output language for this Gemini Live Translate session."""
-        if self._opts.model != "google/gemini-4-live-translate":
-            raise ValueError("target_language requires google/gemini-4-live-translate")
+    def update_options(
+        self, *, target_language: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
+    ) -> None:
+        super().update_options(**kwargs)
+        if not is_given(target_language):
+            return
+        _check_translation_model(self._opts.model)
         if self._target_language != target_language:
             self._target_language = target_language
             self.send_event(
