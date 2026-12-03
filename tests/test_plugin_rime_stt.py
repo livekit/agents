@@ -642,6 +642,55 @@ async def test_final_deadline_starts_when_the_utterance_source_ends(
     assert streams[0].closed
 
 
+async def test_audio_rime_does_not_take_is_bounded_and_does_not_finalize(
+    setup, monkeypatch, collect_events
+):
+    owner, detector, _, _, _, _ = setup
+
+    async def stalled(self):
+        await asyncio.Event().wait()
+        yield  # keep this an async generator
+
+    monkeypatch.setattr(SDKStream, "updates", stalled)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    detector.send(VADEventType.START_OF_SPEECH, b"aa")
+    for _ in range(100):
+        stream.push_frame(_frame())
+    await asyncio.sleep(1)
+    assert not reader.done()  # 10 s the detector holds for recognition is the limit
+    stream.push_frame(_frame())
+    with pytest.raises(APIError, match="backlog"):
+        await asyncio.wait_for(reader, 2)
+    assert [e.type for e in observed] == [SpeechEventType.START_OF_SPEECH]
+    assert detector.closed
+
+
+async def test_waiting_utterance_takes_the_options_its_request_starts_with(setup, monkeypatch):
+    owner, detector, streams, _, _, _ = setup
+    release = asyncio.Event()
+    answer = SDKStream.updates
+
+    async def held(self):
+        if self is streams[0]:
+            await release.wait()
+        async for update in answer(self):
+            yield update
+
+    monkeypatch.setattr(SDKStream, "updates", held)
+    stream = owner.stream()
+    detector.utterance()
+    detector.utterance()  # detected while the first request waits
+    await wait_until(lambda: len(streams) == 1)
+    owner.update_options(language="es")
+    release.set()
+    await receive(stream, SpeechEventType.FINAL_TRANSCRIPT)
+    await receive(stream, SpeechEventType.FINAL_TRANSCRIPT)
+    assert streams[0].options["language"] != "es"
+    # read when the VAD's event reaches recognition, after the first final
+    assert streams[1].options["language"] == "es"
+
+
 async def test_language_override_and_silence_final(setup, monkeypatch):
     owner, detector, streams, _, _, _ = setup
 
@@ -929,18 +978,64 @@ async def test_results_reach_audio_recognition(
 
 
 async def _push_live_audio(stream, seconds):
-    """Push 100 ms frames, each when its capture ends."""
+    """Push 100 ms frames, each when its capture ends; return when the audio starts.
+
+    The first two frames go in together, so the input clock starts their run exactly
+    0.2 s before they are pushed. The rest follow a fixed schedule, so a late wakeup
+    (with ``--real-time``) neither moves the run nor adds up to an input gap.
+    """
     frame = _frame(data=bytes(3200))
-    for _ in range(round(seconds / frame.duration)):
-        await asyncio.sleep(frame.duration)
+    loop = asyncio.get_running_loop()
+    await asyncio.sleep(2 * frame.duration)
+    stream.push_frame(frame)
+    stream.push_frame(frame)
+    started_at = time.time() - 2 * frame.duration
+    opened_at = loop.time()
+    for i in range(1, round(seconds / frame.duration) - 1):
+        await asyncio.sleep(max(0.0, opened_at + i * frame.duration - loop.time()))
         stream.push_frame(frame)
+    return started_at
+
+
+@pytest.mark.parametrize(
+    ("speech_duration", "speech_end"),
+    [(0.8, 1.0), (0.5, 0.7)],
+    ids=["speech-to-the-flush", "quiet-windows-before-the-flush"],
+)
+async def test_flush_mid_speech_ends_speech_at_the_last_speech_reported(
+    setup, collect_events, speech_duration, speech_end
+):
+    owner, _, _, _, _, _ = setup
+    detectors = []
+
+    class SegmentDetector(DetectorStream):
+        def __init__(self):
+            super().__init__()
+            detectors.append(self)
+
+    owner._vad = SimpleNamespace(stream=SegmentDetector)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    started_at = await _push_live_audio(stream, 1.0)
+    # speech from 0.2 s; the last window, at 1.0 s, reports how much of it was speech
+    detectors[0].send(VADEventType.START_OF_SPEECH, b"aa", timestamp=0.6, speech_duration=0.4)
+    detectors[0].send(
+        VADEventType.INFERENCE_DONE, b"aa", timestamp=1.0, speech_duration=speech_duration
+    )
+    stream.flush()
+    await wait_until(lambda: len(detectors) == 2)
+    stream.end_input()
+    await asyncio.wait_for(reader, 2)
+
+    [end] = [e for e in observed if e.type == SpeechEventType.END_OF_SPEECH]
+    assert end.speech_end_time == pytest.approx(started_at + speech_end, rel=0, abs=1e-4)
 
 
 async def test_speech_bounds_follow_each_segment_across_a_flush_and_an_input_gap(
     setup, monkeypatch, collect_events
 ):
     # Each segment has its own detector, whose timestamps count from the segment's
-    # first frame. A 5 s input gap separates the segments, and the first final is
+    # first frame. A 2 s input gap separates the segments, and the first final is
     # late. The second segment's audio is not read until then, and the first
     # segment's late events keep the first segment's times.
     owner, _, streams, _, _, _ = setup
@@ -963,15 +1058,13 @@ async def test_speech_bounds_follow_each_segment_across_a_flush_and_an_input_gap
         yield self.sdk.TranscriptionFinal(text="hello", language="en")
 
     monkeypatch.setattr(SDKStream, "updates", delayed)
-    # the first final arrives within the deadline its source's end starts
-    stream = owner.stream(conn_options=APIConnectOptions(final_response_timeout=200))
+    stream = owner.stream()
     observed, reader = collect_events(stream)
 
     def bounds(kind, field):
-        return [getattr(e, field) - t0 for e in observed if e.type == kind]
+        return [getattr(e, field) for e in observed if e.type == kind]
 
-    t0 = time.time()
-    await _push_live_audio(stream, 1.0)
+    first = await _push_live_audio(stream, 1.0)
     # detected 0.4 s into the segment, after 0.3 s of speech and a slow inference
     detectors[0].send(
         VADEventType.START_OF_SPEECH,
@@ -984,13 +1077,13 @@ async def test_speech_bounds_follow_each_segment_across_a_flush_and_an_input_gap
     await asyncio.wait_for(first_eof.wait(), 2)
     await wait_until(lambda: observed)
     assert bounds(SpeechEventType.START_OF_SPEECH, "speech_start_time") == pytest.approx(
-        [0.1], rel=0, abs=1e-4
+        [first + 0.1], rel=0, abs=1e-4
     )
 
-    await asyncio.sleep(5.0)
+    await asyncio.sleep(2.0)
     stream.flush()
-    await _push_live_audio(stream, 1.0)
-    await asyncio.sleep(100.0)
+    second = await _push_live_audio(stream, 1.0)
+    await asyncio.sleep(0.5)
     # the second segment's audio waits unread for the first segment's final
     assert stream._input_ch.qsize() == 10
     assert len(detectors) == 1
@@ -998,7 +1091,7 @@ async def test_speech_bounds_follow_each_segment_across_a_flush_and_an_input_gap
     await wait_until(lambda: len(detectors) == 2 and stream._input_ch.empty())
     await wait_until(lambda: observed[-1].type == SpeechEventType.END_OF_SPEECH)
     assert bounds(SpeechEventType.END_OF_SPEECH, "speech_end_time") == pytest.approx(
-        [0.5], rel=0, abs=1e-4
+        [first + 0.5], rel=0, abs=1e-4
     )
 
     detectors[1].send(VADEventType.START_OF_SPEECH, b"bb", timestamp=0.6, speech_duration=0.4)
@@ -1006,8 +1099,9 @@ async def test_speech_bounds_follow_each_segment_across_a_flush_and_an_input_gap
     stream.end_input()  # the second utterance ends with the input, without a VAD end
     await asyncio.wait_for(reader, 2)
     assert bounds(SpeechEventType.START_OF_SPEECH, "speech_start_time") == pytest.approx(
-        [0.1, 6.2], rel=0, abs=1e-4
+        [first + 0.1, second + 0.2], rel=0, abs=1e-4
     )
+    # no speech duration after the second start: its end is the last audio reported
     ends = bounds(SpeechEventType.END_OF_SPEECH, "speech_end_time")
-    assert ends == pytest.approx([0.5, 7.0], rel=0, abs=1e-4)
+    assert ends == pytest.approx([first + 0.5, second + 1.0], rel=0, abs=1e-4)
     assert bounds(SpeechEventType.FINAL_TRANSCRIPT, "speech_end_time") == ends

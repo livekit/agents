@@ -35,13 +35,19 @@ from livekit.agents.types import NotGivenOr
 if TYPE_CHECKING:
     from .stt import STT
 
+# Audio the detector has been given but recognition has not read, in seconds.
+_MAX_UNREAD_S = 10.0
+
 
 class SpeechStream(stt.RecognizeStream):
     """Recognize one utterance at a time, sending its audio as the VAD reports it.
 
     The SDK reads each utterance's audio from the VAD's events, so no audio is
     queued here. An utterance detected before the previous final transcript
-    arrives waits in the VAD's event stream.
+    arrives waits in the VAD's event stream, and its request takes the options in
+    effect when that request starts, not when the VAD detected it. Audio the VAD
+    has been given but recognition has not read is bounded: past
+    ``_MAX_UNREAD_S`` the stream fails.
 
     Speech bounds are the VAD's own timestamps. A VAD stream counts from its first
     frame, and a flush resets that count without saying when it took effect. Each
@@ -72,9 +78,17 @@ class SpeechStream(stt.RecognizeStream):
         detector = self._vad.stream()
         input_ended = False
         recognize_ended = False
+        pushed = 0.0  # seconds of audio given to the detector
+        read = 0.0  # seconds of it that the detector events read so far cover
+
+        async def detector_events() -> AsyncIterator[vad.VADEvent]:
+            nonlocal read
+            async for event in detector:
+                read = max(read, event.timestamp)
+                yield event
 
         async def forward() -> None:
-            nonlocal input_ended
+            nonlocal input_ended, pushed
             try:
                 async for frame in self._input_ch:
                     if isinstance(frame, self._FlushSentinel):
@@ -82,6 +96,14 @@ class SpeechStream(stt.RecognizeStream):
                     if frame.num_channels != 1:
                         raise APIError("Rime streaming requires mono audio", retryable=False)
                     detector.push_frame(frame)
+                    pushed += frame.duration
+                    # The detector keeps the events recognition has not read, and
+                    # recognition reads them only as fast as Rime takes the audio.
+                    if pushed - read > _MAX_UNREAD_S:
+                        raise APIError(
+                            f"Rime streaming audio backlog exceeded {_MAX_UNREAD_S:g} seconds",
+                            retryable=False,
+                        )
                 else:
                     input_ended = True
             except asyncio.CancelledError:
@@ -93,7 +115,7 @@ class SpeechStream(stt.RecognizeStream):
         async def recognize() -> None:
             nonlocal recognize_ended
             try:
-                events = aiter(detector)
+                events = detector_events()
                 async for event in events:
                     if event.type == vad.VADEventType.START_OF_SPEECH:
                         await self._recognize_utterance(event, events)
@@ -169,8 +191,14 @@ class SpeechStream(stt.RecognizeStream):
                     if event.type == vad.VADEventType.INFERENCE_DONE and (data := pcm(event)):
                         yield data
                 else:
-                    # A flush ended the detector mid-speech, at the last audio it reported.
-                    speech_end_time = last.timestamp
+                    # A flush ended the detector mid-speech. The last event's speech
+                    # duration leaves out the quiet windows after the speech; a VAD that
+                    # reports none ends it at the last audio it reported.
+                    speech_end_time = (
+                        start.timestamp - start.speech_duration + last.speech_duration
+                        if last.speech_duration > 0
+                        else last.timestamp
+                    )
             except APIError as error:
                 audio_error = error  # the SDK reports a failed source as its own error
                 raise

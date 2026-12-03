@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -631,11 +632,27 @@ async def test_drop_after_the_last_flush_is_raised_without_a_reconnect() -> None
     assert server.audio_per_connection == [2400 * 2]
 
 
-async def _push_live(stream: stt.RecognizeStream, samples: int) -> None:
-    """Push `samples` as 100 ms frames, each as its capture ends, as a room does."""
-    for _ in range(samples // 1600):
-        await asyncio.sleep(0.1)
+async def _push_live(stream: stt.RecognizeStream, turns: list[int]) -> float:
+    """Push one run of 100 ms frames as a room does, flushing between `turns` samples each.
+
+    Return the run's start on the perf_counter clock. The first two frames go in together,
+    so the input clock starts the run exactly 0.2 s before they are pushed. The rest
+    follow a fixed schedule, so a late wakeup (with --real-time) neither moves the run
+    nor adds up to an input gap.
+    """
+    loop = asyncio.get_running_loop()
+    ends = {sum(turns[: i + 1]) // 1600 for i in range(len(turns) - 1)}
+    await asyncio.sleep(0.2)
+    stream.push_frame(_silence(1600))
+    stream.push_frame(_silence(1600))
+    started_at = time.perf_counter() - 0.2
+    opened_at = loop.time()
+    for i in range(2, sum(turns) // 1600):
+        if i in ends:
+            stream.flush()
+        await asyncio.sleep(max(0.0, opened_at + (i - 1) * 0.1 - loop.time()))
         stream.push_frame(_silence(1600))
+    return started_at
 
 
 @pytest.mark.parametrize("pause_s", [0.0, 5.0], ids=["continuous", "input-pause"])
@@ -647,13 +664,16 @@ async def test_reconnect_starts_at_unread_audio_and_keeps_session_times(pause_s:
     server = _FakeStreamingV2Server("drop_second_turn")
     stream = _v2_stream(server, max_retry=1, segmentation_mode="client_flush")
     stream.start_time_offset = 40.0
+    session_start = time.perf_counter() - 40.0
     await asyncio.sleep(1.0)
-    await _push_live(stream, 48000)
-    stream.flush()
-    await asyncio.sleep(pause_s)
-    await _push_live(stream, 16000)
-    stream.flush()
-    await _push_live(stream, 16000)
+    if pause_s:
+        first = await _push_live(stream, [48000])
+        stream.flush()
+        await asyncio.sleep(pause_s)
+        turn_3 = await _push_live(stream, [16000, 16000]) + 1.0
+    else:
+        first = await _push_live(stream, [48000, 16000, 16000])
+        turn_3 = first + 4.0
     stream.end_input()
     events = await _collect(stream)
 
@@ -663,14 +683,17 @@ async def test_reconnect_starts_at_unread_audio_and_keeps_session_times(pause_s:
         ev.alternatives[0] for ev in events if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
     ]
     assert [f.text for f in finals] == ["hello world", "hello world"]
-    # words start 0.5 s into each turn: turn 1 at 41 s, turn 3 at 45 s plus the pause
+    # turn 1 starts at 41 s and turn 3 at 45 s plus the pause, give or take the
+    # wakeups with real time; words start 0.5 s into each turn
+    turn_starts = [first - session_start, turn_3 - session_start]
+    assert turn_starts == pytest.approx([41.0, 45.0 + pause_s], abs=0.05)
     assert [f.start_time for f in finals] == [
-        pytest.approx(41.5, abs=1e-3),
-        pytest.approx(45.5 + pause_s, abs=1e-3),
+        pytest.approx(turn_starts[0] + 0.5, abs=1e-3),
+        pytest.approx(turn_starts[1] + 0.5, abs=1e-3),
     ]
     assert [f.end_time for f in finals] == [
-        pytest.approx(43.5, abs=1e-3),
-        pytest.approx(47.5 + pause_s, abs=1e-3),
+        pytest.approx(turn_starts[0] + 2.5, abs=1e-3),
+        pytest.approx(turn_starts[1] + 2.5, abs=1e-3),
     ]
 
 
