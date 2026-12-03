@@ -850,6 +850,31 @@ def test_the_note_goes_again_when_a_reply_that_had_it_is_cut_off() -> None:
     assert again == note
 
 
+async def test_the_pipeline_note_stops_on_the_fourth_user_turn() -> None:
+    requests: list[ChatContext] = []
+
+    class _RecordingLLM(FakeLLM):
+        def chat(self, *, chat_ctx: ChatContext, **kwargs):  # type: ignore[no-untyped-def]
+            requests.append(chat_ctx.copy())
+            return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+    session = AgentSession(vad=None, turn_handling={"turn_detection": None})
+    await session.start(Agent(instructions="test", llm=_RecordingLLM()))
+    try:
+        assert session._activity is not None
+        session._activity._unheard_results.add([_failed()])
+        session._activity._unheard_results.on_reply_ended(
+            generated_at=2, text="Unfortunately,", interrupted=True, duplex=False
+        )
+        for said in ["Reschedule.", "Tuesday.", "At ten.", "Bye."]:
+            await session.run(user_input=said)
+    finally:
+        await session.aclose()
+
+    noted = [any(i.id == _UNHEARD_RESULTS_NOTE_ID for i in r.items) for r in requests]
+    assert noted == [True, True, True, False]
+
+
 async def test_the_next_reply_hears_of_a_cut_off_reply_and_the_history_does_not() -> None:
     requests: list[ChatContext] = []
 

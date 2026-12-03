@@ -4094,7 +4094,10 @@ class AgentActivity(RecognitionHooks):
             chat_ctx,
             [task.ctx.function_call for task in _RunningTasks.get(self._session, {}).values()],
         )
-        # a note on results the user did not hear is per request too, and stripped with them
+        # a note on results the user did not hear is per request too, and stripped with them;
+        # the user's turn counts first, since it can expire the results
+        if new_message is not None:
+            self._unheard_results.on_user_message(new_message)
         if (note := self._unheard_results.note()) is not None:
             chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
 
