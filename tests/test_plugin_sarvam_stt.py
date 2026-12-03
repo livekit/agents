@@ -1001,6 +1001,37 @@ async def test_end_input_after_an_unanswered_reconnect_closes_cleanly(
 
 
 @pytest.mark.virtual_time
+async def test_reconnect_does_not_resend_a_chunk_whose_write_was_cut_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk handed to the socket may have gone out: a reconnect must not send it again."""
+    session, stt = _reconnect_stt(monkeypatch)
+    stream = stt.stream()
+    await _wait_until(lambda: len(session.sockets) == 1)
+    old = session.sockets[0]
+    send_str = old.send_str
+    backpressure = asyncio.Event()
+
+    async def blocked_audio_write(data: str) -> None:
+        first_audio = "audio" in json.loads(data) and not old.audio()
+        await send_str(data)  # the transport has the bytes, then the write waits to drain
+        if first_audio:
+            await backpressure.wait()
+
+    old.send_str = blocked_audio_write  # type: ignore[method-assign]
+    chunk = _pcm_frame(50, 1)  # one full chunk
+    stream.push_frame(chunk)
+    await _wait_until(lambda: len(old.audio()) > 0)
+    stream.update_options(language="hi-IN", model="saaras:v4")
+    await _wait_until(lambda: len(session.sockets) == 2)
+    assert old.audio() == chunk.data.tobytes()
+
+    backpressure.set()
+    await stream.aclose()
+    await stt.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_reconnect_sends_buffered_audio_to_the_old_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

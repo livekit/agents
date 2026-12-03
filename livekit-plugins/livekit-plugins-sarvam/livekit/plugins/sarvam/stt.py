@@ -1585,8 +1585,11 @@ class SpeechStream(stt.SpeechStream):
             nonlocal flushed
             if not audio_buffer:
                 return
-            await self._send_pcm(ws, np.array(audio_buffer, dtype=np.int16).tobytes())
+            tail = np.array(audio_buffer, dtype=np.int16).tobytes()
+            # Taken out before the write: a write cut off by a reconnect may have reached
+            # Sarvam, so the reconnect must not send these samples again.
             audio_buffer.clear()
+            await self._send_pcm(ws, tail)
             flushed = False
 
         self._logger.debug(
@@ -1598,12 +1601,11 @@ class SpeechStream(stt.SpeechStream):
             nonlocal chunks_sent, flushed
             while len(audio_buffer) >= chunk_size:
                 chunk_bytes = np.array(audio_buffer[:chunk_size], dtype=np.int16).tobytes()
+                # taken out before the write, as in send_tail
+                del audio_buffer[:chunk_size]
                 await self._send_pcm(ws, chunk_bytes)
                 chunks_sent += 1
                 flushed = False
-
-                # Remove sent data from buffer
-                del audio_buffer[:chunk_size]
 
                 # Log progress periodically
                 if chunks_sent % 100 == 0:
