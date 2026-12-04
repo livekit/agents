@@ -47,6 +47,28 @@ async def test_a_live_desk_result_is_heard_after_its_tool_works_without_reportin
         assert await flight.received() == ["Book a flight to Lisbon"]
 
 
+async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(world: World) -> None:
+    travel = world.desk("travel", inbox="live")
+    async with world.call() as call:
+        await call.say("Book a flight to Lisbon", starts=travel)
+        flight = await travel.task()
+        # progress first: a live turn held without it fails worker-lost on its own
+        await flight.update("Searching flights to Lisbon.")
+        assert await call.hear() == "Searching flights to Lisbon."
+
+        await call.say("Book a hotel in Lisbon", starts=travel)
+        hotel = await travel.task()
+        await hotel.update("Searching hotels in Lisbon.")
+        assert await call.hear() == "Searching hotels in Lisbon."
+
+        await flight.finish("Your flight to Lisbon is booked.")
+        assert await call.hear() == "Your flight to Lisbon is booked."
+        await hotel.finish("Your hotel in Lisbon is booked.")
+        assert await call.hear() == "Your hotel in Lisbon is booked."
+        assert await flight.received() == ["Book a flight to Lisbon"]
+        assert await hotel.received() == ["Book a hotel in Lisbon"]
+
+
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_a_slow_desk_result_is_heard(world: World, inbox: str) -> None:
     flights = world.desk("flights", inbox=inbox)
