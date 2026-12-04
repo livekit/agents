@@ -1,0 +1,54 @@
+livekit-agents/livekit/agents/inference/realtime/gpt_live.py
+  s_64f4ed07eec395::t_9f019c22bcca30 86-87,180
+livekit-agents/livekit/agents/llm/_realtime/gpt_live.py
+  s_64f4ed07eec395::t_9f019c22bcca30 178,201,230-233,334,362,382,421,1646-1652
+  s_64f4ed07eec395::t_74873ed24aa3d9 1653
+livekit-agents/livekit/agents/llm/_realtime/openai.py
+  s_64f4ed07eec395::t_9f019c22bcca30 231-234,1684-1693
+  s_64f4ed07eec395::t_b9bdcbced28a11 1694
+tests/test_tool_replies.py
+  s_64f4ed07eec395::t_9f019c22bcca30 7-8,17,22,25,730-1013
+tests/test_realtime_turn_taking.py
+  s_64f4ed07eec395::t_9f019c22bcca30 11,333-337,339,362-375,378-379,499-651
+  s_64f4ed07eec395::t_26f78cbf3a3401 652-653
+livekit-agents/livekit/agents/llm/duplex_adapter.py
+  s_64f4ed07eec395::t_9f019c22bcca30 606-609
+livekit-agents/livekit/agents/llm/realtime.py
+  s_64f4ed07eec395::t_9f019c22bcca30 282-295
+livekit-agents/livekit/agents/llm/duplex.py
+  s_64f4ed07eec395::t_9f019c22bcca30 225-230
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_64f4ed07eec395::t_e31f4fdf59e174 2535
+  s_64f4ed07eec395::t_9f019c22bcca30 85,92,98,379-381,2440,2516-2534,2536,2538,4043-4048,4103-4110,4249-4253,4279-4281,4487-4496,4508,4644-4645,4647,4801,4815-4817,4938-4940,4947,5030-5032,5106-5107,5199,5204,5358-5363,5366-5367,5373-5374,5402-5407
+  s_64f4ed07eec395::t_b2eee0475ce5fe 5408
+livekit-agents/livekit/agents/voice/generation.py
+  s_64f4ed07eec395::t_9f019c22bcca30 26,1390-1550
+  s_64f4ed07eec395::t_3667d7e279f513 1551-1552
+tests/test_gpt_live_model.py
+  s_64f4ed07eec395::t_9f019c22bcca30 908-927
+  s_64f4ed07eec395::t_1a0059fc13e07b 905-907
+tests/test_plugin_openai.py
+  s_64f4ed07eec395::t_9f019c22bcca30 521-554
+livekit-agents/livekit/agents/llm/realtime_fallback_adapter.py
+  s_64f4ed07eec395::t_9f019c22bcca30 435-437
+livekit-agents/livekit/agents/voice/agent_session.py
+  s_64f4ed07eec395::t_9f019c22bcca30 2523-2524,2536-2537
+livekit-agents/livekit/agents/voice/tool_executor.py
+  s_64f4ed07eec395::t_9f019c22bcca30 583-584
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "297f741cf57655224504047b3993708fea243f1f",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
