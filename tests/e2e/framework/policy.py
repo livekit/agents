@@ -139,7 +139,9 @@ def _by_id(
     started, by the ID the request shows: the person's words as its request, or `cancel_` the
     task with no request. Words for a task whose ID was never shown go without one, which
     leaves the framework's routing to pick the task."""
-    task = _addressed(meant, tools)
+    task = next((task for task in meant.lineage if task.desk.name in tools), None)
+    if task is None:
+        raise PolicyFailure(f"no desk of {meant} or the tasks above it is offered; offered {tools}")
     tool = task.desk.name if text is not None else f"cancel_{task.desk.name}"
     _offered(tool, tools)
     calls = {
@@ -162,14 +164,6 @@ def _by_id(
         )
     request = {} if text is None else {"request": text}
     return {"call": tool, "arguments": {**request, "task_id": task.id}}
-
-
-def _addressed(meant: Task, tools: list[str]) -> Task:
-    """The task in `meant`'s lineage whose desk this model calls."""
-    for task in meant.lineage:
-        if task.desk.name in tools:
-            return task
-    raise PolicyFailure(f"no desk of {meant} or the tasks above it is offered; offered {tools}")
 
 
 def _offered(tool: str, tools: list[str]) -> None:
