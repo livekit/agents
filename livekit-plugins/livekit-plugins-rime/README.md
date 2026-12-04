@@ -564,9 +564,12 @@ ignored. Disabling server turn detection, opening a second concurrent session,
 and invalid tool choices raise `llm.RealtimeError` without closing an active
 session. Use a separate TTS model for `session.say()`.
 Reply text and audio queue until playback reads them, since Prism sends reply
-audio faster than real time. Without an audio output, use `playback="discard"`;
-otherwise unread reply audio stays queued until its reply is evicted or the
-session closes. Other queues are bounded; overflow fails the session. The adapter
+audio faster than real time. When a reply ends, the session drops its references
+to the reply's queues, so unread audio of a reply that LiveKit skips is freed with
+LiveKit's own reference. A requested reply whose request was cancelled before Prism
+acknowledged it stays queued until it is evicted or the session closes. Without an
+audio output, `playback="discard"` avoids buffering reply
+audio at all. Other queues are bounded; overflow fails the session. The adapter
 retains up to 128 generations, evicting completed generations as new ones arrive.
 Truncation is available only for retained output references.
 

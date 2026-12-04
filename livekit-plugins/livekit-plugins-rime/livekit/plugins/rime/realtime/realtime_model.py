@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
@@ -353,14 +354,33 @@ def _discard(chan: utils.aio.Chan[Any]) -> None:
         chan.recv_nowait()
 
 
+def _release(message: _Message, *, discard: bool) -> None:
+    """Close a message's reply channels and drop the session's references to them.
+
+    A closed channel stays weakly referenced, so a later truncation or shutdown can
+    still drop output that LiveKit holds but will not play.
+    """
+    chans: list[utils.aio.Chan[Any]] = [c for c in (message.text, message.audio) if c is not None]
+    chans += [c for ref in message.released if (c := ref()) is not None]
+    message.text = message.audio = None
+    for chan in chans:
+        if discard:
+            _discard(chan)
+        else:
+            chan.close()
+    message.released = () if discard else tuple(weakref.ref(c) for c in chans)
+
+
 @dataclass
 class _Message:
     output: r.OutputRef
     # Prism sends reply audio faster than real time, and playback reads it at real
-    # time. Like other realtime plugins, keep unread output until it is read or the
-    # reply is discarded.
-    text: utils.aio.Chan[str] = field(default_factory=utils.aio.Chan)
-    audio: utils.aio.Chan[rtc.AudioFrame] = field(default_factory=utils.aio.Chan)
+    # time, so unread output can be most of a reply. The session holds the channels
+    # only until the reply ends. Like other realtime plugins, LiveKit's reference
+    # then keeps what it still plays, and a reply it skips is freed with it.
+    text: utils.aio.Chan[str] | None
+    audio: utils.aio.Chan[rtc.AudioFrame] | None
+    released: tuple[weakref.ref[utils.aio.Chan[Any]], ...] = ()
     transcript: str = ""
     played_transcript: str | None = None
     retained_text: str | None = None
@@ -371,9 +391,11 @@ class _Message:
 @dataclass
 class _Generation:
     ref: r.ResponseRef
-    event: llm.GenerationCreatedEvent
-    messages: utils.aio.Chan[llm.MessageGeneration]
-    functions: utils.aio.Chan[llm.FunctionCall]
+    # Held until _request_reply hands it to the caller.
+    event: llm.GenerationCreatedEvent | None
+    # Dropped when the reply ends, like the message channels.
+    messages: utils.aio.Chan[llm.MessageGeneration] | None
+    functions: utils.aio.Chan[llm.FunctionCall] | None
     created_timestamp: float
     created_monotonic: float
     first_audio_monotonic: float | None = None
@@ -1080,7 +1102,11 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
                     lambda: ref.response_id in self._generations or self._failure is not None
                 )
             self._require()
-            return self._generations[ref.response_id].event
+            generation = self._generations[ref.response_id]
+            created = generation.event
+            assert created is not None, "a requested reply is handed off once"
+            generation.event = None
+            return created
         except r.RimeRealtimeError as error:
             raise PrismError(error.fault) from error
         except r.RealtimeAdmissionTimeout as error:
@@ -1119,8 +1145,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
             return
         message = generation.outputs[message_id]
         message.discarded = True
-        _discard(message.text)
-        _discard(message.audio)
+        _release(message, discard=True)
         if is_given(audio_transcript) or audio_end_ms == 0:
             message.played_transcript = audio_transcript if is_given(audio_transcript) else ""
             assert self._history is not None
@@ -1252,7 +1277,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
             )
             self._generations[payload.response.response_id] = _Generation(
                 payload.response,
-                created,
+                created if event.request_id is not None else None,
                 messages,
                 functions,
                 created_timestamp=time.time(),
@@ -1282,22 +1307,27 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
             self._spawn(self._abandon_reply(payload.response))
         elif isinstance(payload, r.MessageStarted):
             generation = self._generations[payload.output.response.response_id]
-            if generation.abandoned:
+            message_ch = generation.messages
+            if generation.abandoned or message_ch is None:
                 return
             assert self._playback is not None
-            message = _Message(payload.output, token=self._playback.output(payload.output))
+            text_ch = utils.aio.Chan[str]()
+            audio_ch = utils.aio.Chan[rtc.AudioFrame]()
             if self._model._playback_mode == "discard":
-                message.audio.close()
+                audio_ch.close()
+            message = _Message(
+                payload.output, text_ch, audio_ch, token=self._playback.output(payload.output)
+            )
             generation.outputs[payload.output.item_id] = message
             modalities: asyncio.Future[list[Literal["text", "audio"]]] = (
                 asyncio.get_running_loop().create_future()
             )
             modalities.set_result(["text", "audio"])
-            generation.messages.send_nowait(
+            message_ch.send_nowait(
                 llm.MessageGeneration(
                     message_id=payload.output.item_id,
-                    text_stream=message.text,
-                    audio_stream=message.audio,
+                    text_stream=text_ch,
+                    audio_stream=audio_ch,
                     modalities=modalities,
                 )
             )
@@ -1312,16 +1342,17 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
             if generation.abandoned:
                 return
             message = generation.outputs[payload.output.item_id]
-            if message.discarded:
+            reply_text, reply_audio = message.text, message.audio
+            if message.discarded or reply_text is None or reply_audio is None:
                 return
             if isinstance(payload, r.TextDelta):
                 message.transcript += payload.delta
                 if len(message.transcript) > 65536:
                     raise RuntimeError("Prism response text exceeds the adapter limit")
-                message.text.send_nowait(payload.delta)
+                reply_text.send_nowait(payload.delta)
             elif isinstance(payload, r.TextDone):
                 message.transcript = payload.text
-                message.text.close()
+                reply_text.close()
             elif isinstance(payload, r.AudioDelta):
                 if self._model._playback_mode == "discard":
                     return
@@ -1335,17 +1366,18 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
                     )
                     assert self._playback is not None
                     self._playback.tag(message.token, frame)
-                    message.audio.send_nowait(frame)
+                    reply_audio.send_nowait(frame)
             else:
-                message.audio.close()
+                reply_audio.close()
         elif isinstance(payload, r.ToolCall):
             generation = self._generations[payload.call.response_id]
             if generation.tools_disabled:
                 raise llm.RealtimeError("Prism emitted a tool call during a tool-disabled reply")
-            if generation.abandoned:
+            function_ch = generation.functions
+            if generation.abandoned or function_ch is None:
                 return
             call = self._history.record_tool_call(payload)
-            self._generations[payload.call.response_id].functions.send_nowait(call)
+            function_ch.send_nowait(call)
         elif isinstance(payload, r.ResponseEnded):
             assert self._playback is not None
             self._playback.end(
@@ -1432,14 +1464,11 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
                 if message.retained_text is not None:
                     self._history.record_assistant(item_id, message.retained_text)
             message.retained_text = None
-            if generation.abandoned:
-                _discard(message.text)
-                _discard(message.audio)
-            else:
-                message.text.close()
-                message.audio.close()
-        generation.messages.close()
-        generation.functions.close()
+            _release(message, discard=generation.abandoned)
+        for stream in (generation.messages, generation.functions):
+            if stream is not None:
+                stream.close()
+        generation.messages = generation.functions = None
 
     def _emit_error(self, error: Exception, *, recoverable: bool) -> None:
         self.emit(
@@ -1518,11 +1547,11 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
         if self._connection is not None and self._sdk is not None:
             await self._connection.__aexit__(None, None, None)
         for generation in self._generations.values():
-            self._end(generation)
-            # Reply channels are unbounded, and the model keeps the closed session.
+            # The model keeps the closed session, so nothing it holds may keep output.
+            generation.event = None
             for message in generation.outputs.values():
-                _discard(message.text)
-                _discard(message.audio)
+                _release(message, discard=True)
+            self._end(generation)
 
 
 def _tool(tool: llm.Tool, fillers: Mapping[str, r.PrismFiller] | None = None) -> r.ToolDefinition:

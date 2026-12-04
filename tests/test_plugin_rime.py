@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import io
 import json
 import logging
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 import traceback
+import weakref
 from contextlib import asynccontextmanager
 from fractions import Fraction
 from importlib.util import find_spec
@@ -875,6 +877,14 @@ async def _stream_long_reply(peer, session):
 
         message = await asyncio.wait_for(taken(), 3)
     return response_id, generation, message
+
+
+async def _wait_ended(session, response_id: str) -> None:
+    async def ended():
+        while not session._generations[response_id].ended:
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(ended(), 3)
 
 
 async def _speak(tts: TTS, text: str = "hello", conn_options: APIConnectOptions = _NO_RETRY):
@@ -4476,9 +4486,27 @@ class TestRealtime:
                 )
             else:
                 session.interrupt()
-            assert message.text.qsize() == 0
-            assert message.audio.qsize() == 0
+            assert message.text is None and message.audio is None
+            assert stream.text_stream.qsize() == 0
             assert await _collect(stream.audio_stream) == []
+            assert session._failure is None
+            await session.aclose()
+
+    async def test_truncating_ended_long_reply_drops_unread_output(self):
+        async with peer_model() as (peer, model, _):
+            session = model.session()
+            response_id, generation, message = await _stream_long_reply(peer, session)
+            await peer.emit("response.audio.done", **_message_fields(response_id))
+            await peer.end(response_id)
+            stream = await asyncio.wait_for(anext(generation.message_stream), 3)
+            await _wait_ended(session, response_id)
+            assert message.audio is None
+            # LiveKit plays the first 500 ms, then the caller interrupts.
+            for _ in range(5):
+                await stream.audio_stream.recv()
+            session.truncate(message_id=stream.message_id, modalities=["audio"], audio_end_ms=500)
+            assert stream.text_stream.qsize() == 0
+            assert stream.audio_stream.qsize() == 0
             assert session._failure is None
             await session.aclose()
 
@@ -4490,17 +4518,38 @@ class TestRealtime:
             if ended:
                 await peer.emit("response.audio.done", **_message_fields(response_id))
                 await peer.end(response_id)
-                await asyncio.wait_for(anext(generation.message_stream), 3)
-
-                async def finished():
-                    while not session._generations[response_id].ended:
-                        await asyncio.sleep(0)
-
-                await asyncio.wait_for(finished(), 3)
+            stream = await asyncio.wait_for(anext(generation.message_stream), 3)
+            if ended:
+                await _wait_ended(session, response_id)
             await session.aclose()
             assert model._session is session
-            assert message.text.qsize() == 0
-            assert message.audio.qsize() == 0
+            assert message.text is None and message.audio is None
+            assert stream.text_stream.qsize() == 0
+            assert stream.audio_stream.qsize() == 0
+
+    @pytest.mark.parametrize("received", [True, False])
+    async def test_ended_long_reply_livekit_never_plays_is_freed(self, received):
+        """A finished reply that LiveKit skips is freed while the session stays open."""
+        async with peer_model() as (peer, model, _):
+            session = model.session()
+            response_id, generation, message = await _stream_long_reply(peer, session)
+            audio = weakref.ref(message.audio)
+            await peer.emit("response.audio.done", **_message_fields(response_id))
+            await peer.end(response_id)
+            await _wait_ended(session, response_id)
+            state = session._generations[response_id]
+            assert state.event is None and state.messages is None
+            assert message.text is None and message.audio is None
+            if received:
+                # LiveKit took the message but skipped its playback.
+                stream = await asyncio.wait_for(anext(generation.message_stream), 3)
+                assert stream.audio_stream.qsize() == 600
+                del stream
+            del generation
+            gc.collect()
+            assert audio() is None
+            assert session._failure is None
+            await session.aclose()
 
     async def test_audio_overflow_during_handshake_closes_the_late_connection(self):
         async with peer_model() as (peer, model, _):
