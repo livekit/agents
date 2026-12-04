@@ -1,4 +1,5 @@
 use super::*;
+use crate::delegation::remote::facts::ALREADY_TRACKED;
 use serde_json::json;
 use std::time::SystemTime;
 
@@ -168,4 +169,79 @@ fn requested_cancellation_does_not_authorize_a_sibling_with_a_reused_model_id() 
     calls.request_cancellation(CallId(1));
     assert!(!calls.body_settled(CallId(1), ToolOutcome::Cancelled.into(), &mut fx));
     assert!(calls.body_settled(CallId(2), ToolOutcome::Cancelled.into(), &mut fx));
+}
+
+fn remote_tool() -> FunctionToolInfo {
+    let mut tool = tool(DuplicateMode::Allow, DuplicateScope::Name);
+    tool.remote = Some("booking-service".into());
+    tool
+}
+
+/// Makes the calls as one model step and prepares each the host is asked to: the calls executed.
+fn one_step(tool: FunctionToolInfo, arguments: &[&str]) -> (ToolCalls, Vec<CallId>) {
+    let tools = [tool];
+    let mut calls = ToolCalls::new(BTreeSet::new());
+    let mut fx = Vec::new();
+    for (n, raw) in (0..).zip(arguments) {
+        let mut call = item(&format!("c{n}"), json!({}));
+        call.arguments = (*raw).into();
+        calls.add(CallId(n), call, &tools, &mut fx);
+    }
+    let prepares: Vec<(CallId, Map<String, Value>)> = fx
+        .iter()
+        .filter_map(|e| match e {
+            ToolCallEffect::Prepare { call, arguments, .. } => Some((*call, arguments.clone())),
+            _ => None,
+        })
+        .collect();
+    for (call, arguments) in prepares {
+        let identity = ArgumentIdentity::Json(Value::Object(arguments));
+        calls.prepared(
+            call,
+            (ResourceId(call.0), identity),
+            &tools,
+            std::iter::empty(),
+            &[],
+            &mut fx,
+        );
+    }
+    let executed = fx
+        .iter()
+        .filter_map(|e| match e {
+            ToolCallEffect::Execute { call, .. } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    (calls, executed)
+}
+
+#[test]
+fn a_repeated_remote_call_in_one_step_settles_with_the_tracked_fact() {
+    let (calls, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"a"}"#]);
+    assert_eq!(executed, [CallId(0)]);
+    let outcome = calls.settled(CallId(1)).map(|settled| &settled.outcome);
+    assert!(
+        matches!(outcome, Some(ToolOutcome::Value { text, .. }) if text == ALREADY_TRACKED),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn remote_arguments_are_compared_as_json_values() {
+    let (_, executed) =
+        one_step(remote_tool(), &[r#"{"id":"a","n":1}"#, r#"{ "n": 1, "id": "a" }"#]);
+    assert_eq!(executed, [CallId(0)]);
+}
+
+#[test]
+fn a_remote_call_with_other_arguments_executes() {
+    let (_, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"b"}"#]);
+    assert_eq!(executed, [CallId(0), CallId(1)]);
+}
+
+#[test]
+fn repeated_local_calls_in_one_step_both_execute() {
+    let tool = tool(DuplicateMode::Allow, DuplicateScope::Name);
+    let (_, executed) = one_step(tool, &[r#"{"id":"a"}"#, r#"{"id":"a"}"#]);
+    assert_eq!(executed, [CallId(0), CallId(1)]);
 }

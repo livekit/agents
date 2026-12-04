@@ -380,7 +380,7 @@ fn cancelled() -> RemoteEvent {
 fn forwarded() -> RemoteEvent {
     RemoteEvent::Outcome {
         outcome: ToolOutcome::Value {
-            text: "This request is already tracked by the existing remote task; progress, questions and result arrive through its original call.".into(),
+            text: lk_agents_core::delegation::remote::facts::ALREADY_TRACKED.into(),
             reply_required: true,
             verbatim: false,
             more: None,

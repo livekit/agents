@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use crate::agent::{self, FINAL_RESULT_TOOL, WRAPPED_RESULT_KEY};
 use crate::agent_run::CallId;
 use crate::approval;
+use crate::delegation::remote::facts::ALREADY_TRACKED;
 use crate::tool_outcome;
 use lk_agents_abi::agent::run::{StreamEvent, ToolResultStatus};
 use lk_agents_abi::agent::{AgentDefinition, FunctionToolInfo, OutputSpec, ReadBack};
@@ -234,9 +235,40 @@ impl ToolCalls {
         offered: Option<&[lk_agents_abi::session::InputCandidate]>,
         fx: &mut Vec<E>,
     ) {
-        let remote = find(tools, &item.name)
-            .is_some_and(|tool| tool.remote.is_some() && tool.local_agent.is_none());
-        let phase = start(id, &mut item, tools, offered, fx);
+        use crate::delegation::remote::routing;
+        item.extra.remove(routing::INPUT_OFFERS_KEY);
+        item.extra.remove(lk_agents_abi::llm::tool_executor::LIVE_LOCAL_PENDING_KEY);
+        item.extra.remove(lk_agents_abi::llm::tool_executor::REMOTE_REPORT_KEY);
+        let tool = find(tools, &item.name);
+        let remote = tool.is_some_and(|tool| tool.remote.is_some() && tool.local_agent.is_none());
+        let arguments = serde_json::from_str::<Value>(&item.arguments).ok();
+        // repetition within one step is not another request: the earlier call carries the work
+        let repeated = remote
+            && arguments.is_some()
+            && self.calls.iter().any(|earlier| {
+                earlier.item.name == item.name
+                    && serde_json::from_str::<Value>(&earlier.item.arguments).ok() == arguments
+            });
+        let phase = if repeated {
+            let outcome = ToolOutcome::Value {
+                text: ALREADY_TRACKED.into(),
+                reply_required: true,
+                verbatim: false,
+                more: None,
+            };
+            fx.push(result_event(&item, &outcome).into());
+            Phase::Settled(Settled { outcome, input_request: None, retry: false })
+        } else {
+            if tool.is_some_and(|tool| tool.remote.is_some()) {
+                match offered {
+                    Some(offered) => routing::capture_offers(&mut item, offered),
+                    None => {
+                        item.extra.insert(routing::INPUT_OFFERS_KEY.into(), Value::Null);
+                    }
+                }
+            }
+            prepare(id, &item, tools, fx)
+        };
         self.calls.push(Call {
             id,
             item,
@@ -846,31 +878,6 @@ pub enum PrepareFailure {
     Internal,
     /// The host failed preparing it: logged here, and the model is told nothing about it.
     Host(lk_agents_abi::errors::HostError),
-}
-
-/// Parses a call's arguments and asks the host to prepare them; an unknown tool or arguments
-/// that are not a JSON object settle at once as feedback.
-fn start<E: From<ToolCallEffect>>(
-    id: CallId,
-    item: &mut FunctionCall,
-    tools: &[FunctionToolInfo],
-    offered: Option<&[lk_agents_abi::session::InputCandidate]>,
-    fx: &mut Vec<E>,
-) -> Phase {
-    use crate::delegation::remote::routing;
-    item.extra.remove(routing::INPUT_OFFERS_KEY);
-    item.extra.remove(lk_agents_abi::llm::tool_executor::LIVE_LOCAL_PENDING_KEY);
-    item.extra.remove(lk_agents_abi::llm::tool_executor::REMOTE_REPORT_KEY);
-    let tool = find(tools, &item.name);
-    if tool.is_some_and(|tool| tool.remote.is_some()) {
-        match offered {
-            Some(offered) => routing::capture_offers(item, offered),
-            None => {
-                item.extra.insert(routing::INPUT_OFFERS_KEY.into(), Value::Null);
-            }
-        }
-    }
-    prepare(id, item, tools, fx)
 }
 
 // Host binding is shared by fresh calls and journal-authorized original-call recovery.

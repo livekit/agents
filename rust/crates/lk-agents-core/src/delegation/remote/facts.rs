@@ -14,6 +14,10 @@ pub const IDS_ARE_NOT_SPOKEN: &str =
 pub const LOCAL_RUNNING: &str =
     "The request is running. Its progress, questions and result arrive separately.";
 
+/// The fact that answers a repeated request: the earlier call carries its work.
+pub const ALREADY_TRACKED: &str = "This request is already tracked by the existing remote task; \
+     progress, questions and result arrive through its original call.";
+
 /// A one-line description of the work: its request text, else its business arguments.
 pub fn request_summary(arguments: &Value) -> String {
     let text = match arguments.get("request") {
