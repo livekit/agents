@@ -152,7 +152,7 @@ async def test_a12_a_front_desk_restart_leaves_the_running_task_continuable(worl
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_a7_an_answer_admitted_before_the_front_desk_died_is_not_sent_again(
+async def test_a7_an_answer_the_desk_admitted_before_the_front_desk_died_is_not_sent_again(
     world: World,
 ) -> None:
     flights = world.desk("flights")
@@ -195,7 +195,7 @@ async def test_a14_a_stalled_desk_does_not_hold_another_desks_question(world: Wo
         assert await call.hear() == FLIGHT_BOOKED
 
 
-async def test_a14_a_request_queued_behind_a_stalled_task_fails_after_its_wait(
+async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
     world: World,
 ) -> None:
     flights = world.desk("flights")
