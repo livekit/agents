@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -1592,9 +1592,15 @@ class _QueuedLiveSession(_FakeLiveSession):
 
 
 async def _speech_starts_for(
-    monkeypatch: pytest.MonkeyPatch, messages: list[types.LiveServerMessage]
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[types.LiveServerMessage | Callable[[RealtimeSession], None]],
+    *,
+    realtime_input_config: types.RealtimeInputConfig | None = None,
 ) -> int:
-    """Feed server messages to a gemini-4-live session and count input_speech_started."""
+    """Feed server messages to a gemini-4-live session and count input_speech_started.
+
+    A callable in `messages` runs against the session once the messages before it are handled.
+    """
     from google.genai.live import AsyncLive
 
     socket = _QueuedLiveSession()
@@ -1608,6 +1614,7 @@ async def _speech_starts_for(
     session = RealtimeModel(
         model="gemini-4-live",
         thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        **({"realtime_input_config": realtime_input_config} if realtime_input_config else {}),
     ).session()
     speech_starts = 0
 
@@ -1620,7 +1627,13 @@ async def _speech_starts_for(
         while session._active_session is None:
             await asyncio.sleep(0.01)
         for msg in messages:
-            await socket.incoming.put(msg)
+            if callable(msg):
+                while not socket.incoming.empty():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                msg(session)
+            else:
+                await socket.incoming.put(msg)
         while not socket.incoming.empty():
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
@@ -1729,12 +1742,49 @@ async def test_status_in_the_same_message_applies_to_the_next_turn(
     assert speech_starts == 1
 
 
-async def test_interrupt_ends_the_background_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A local barge-in sends activity_start and gets no `interrupted` back."""
+@pytest.mark.parametrize("manual", [True, False])
+async def test_the_next_turn_after_an_interrupt_is_a_barge_in_only_with_manual_detection(
+    monkeypatch: pytest.MonkeyPatch, manual: bool
+) -> None:
+    """The app interrupts playout while the caller stays silent. With automatic detection
+    the server isn't told, so the answer that follows is still the same reply."""
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [
+            _model_audio(),  # the filler
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            lambda session: session.interrupt(),
+            _model_audio(),
+            _turn_complete(types.InteractionStatus.IDLE),
+        ],
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+        )
+        if manual
+        else None,
+    )
+    assert speech_starts == (2 if manual else 1)
+
+
+@pytest.mark.parametrize("manual", [True, False])
+async def test_interrupt_ends_the_background_reply_only_with_manual_detection(
+    monkeypatch: pytest.MonkeyPatch, manual: bool
+) -> None:
+    """Manual detection sends activity_start, which ends the reply on the server. Automatic
+    detection sends nothing, so the server's reply goes on and its next turn isn't a barge-in."""
     async with _make_connected_session(monkeypatch) as session:
+        if manual:
+            session._opts.realtime_input_config = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+            )
         session._interaction_in_progress = True
         session.interrupt()
-        assert session._interaction_in_progress is False
+        sent = await _drain_sent(session)
+        assert session._interaction_in_progress is (not manual)
+        assert (
+            any(isinstance(e, types.LiveClientRealtimeInput) and e.activity_start for e in sent)
+            is manual
+        )
 
 
 @pytest.mark.parametrize("resumed", [False, True])

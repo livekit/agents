@@ -1051,8 +1051,12 @@ class RealtimeSession(llm.RealtimeSession):
             == types.ActivityHandling.NO_INTERRUPTION
         ):
             return
-        # a local barge-in gets no `interrupted` back, so end the reply here
-        self._interaction_in_progress = False
+        if self._manual_activity_detection:
+            # start_user_activity() sends activity_start, which ends the reply on the server
+            self._interaction_in_progress = False
+        # with automatic detection nothing is sent, so the server keeps the reply going and
+        # its later turns must still not interrupt. if the user did speak, the server's
+        # `interrupted` or input transcription ends the reply instead
         self.start_user_activity()
 
     def truncate(
