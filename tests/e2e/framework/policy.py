@@ -1,7 +1,7 @@
 """What a sensible model does with each request of a delegation world, deciding only from what
-the request shows: its chat context and its tools. The person's intent comes from the test
-(`Utterance`); a task ID, a question or a result must come out of the request, or the policy
-fails with the reason."""
+the request shows: its chat context and its tools. The test's intent (`Utterance`) supplies only
+the meaning of the person's words; every task ID, question and tool the model uses must be in
+its request, or the policy fails with the reason."""
 
 from __future__ import annotations
 
@@ -258,10 +258,10 @@ def _call_route(action: str, candidate: int | None, response: int | None) -> dic
 
 def _desk(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
     """A desk hands each message to its tool and reports what the tool returned. The person's
-    words for a task it started on a lower desk go to that task, and a tool output asking to
-    hand a request over is a call to that desk. On a live desk the tool's final output
-    replaces its progress in place, so the output to report is any since the latest message
-    that the desk has not said yet."""
+    words for a task it started on a lower desk go to that task, an answer only once one of that
+    task's questions is in the request, and a tool output asking to hand a request over is a
+    call to that desk. On a live desk the tool's final output replaces its progress in place, so
+    the output to report is any since the latest message that the desk has not said yet."""
     last = chat_ctx.items[-1]
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
@@ -272,6 +272,17 @@ def _desk(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[A
                 for task in utterance.answers + utterance.changes
                 if any(reached.desk.name in tools for reached in task.lineage)
             ]
+            seen = "\n".join(
+                (item.text_content or "") if isinstance(item, ChatMessage) else item.output
+                for item in chat_ctx.items
+                if isinstance(item, ChatMessage) or item.type == "function_call_output"
+            )
+            for task in below:
+                if task in utterance.answers and not any(q in seen for q in task.asked):
+                    raise PolicyFailure(
+                        f"the person answers {task}, but none of its questions {task.asked} "
+                        "is in this desk's request"
+                    )
             if below:
                 return [_by_id(task, text, chat_ctx, tools) for task in below]
         return [{"call": "work", "arguments": {"request": text}}]
