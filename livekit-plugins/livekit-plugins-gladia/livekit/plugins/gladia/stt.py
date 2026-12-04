@@ -21,12 +21,10 @@ import json
 import os
 import weakref
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, Literal
 from urllib.parse import urlencode
 
 import aiohttp
-import numpy as np
 
 from livekit import rtc
 from livekit.agents import (
@@ -50,45 +48,6 @@ from .models import GladiaModels
 from .version import __version__
 
 BASE_URL = "https://api.gladia.io/v2/live"
-
-MAGIC_NUMBER_THRESHOLD = 0.004**2
-
-
-class AudioEnergyFilter:
-    class State(Enum):
-        START = 0
-        SPEAKING = 1
-        SILENCE = 2
-        END = 3
-
-    def __init__(self, *, min_silence: float = 1.5, rms_threshold: float = MAGIC_NUMBER_THRESHOLD):
-        self._cooldown_seconds = min_silence
-        self._cooldown = min_silence
-        self._state = self.State.SILENCE
-        self._rms_threshold = rms_threshold
-
-    def update(self, frame: rtc.AudioFrame) -> State:
-        arr = np.frombuffer(frame.data, dtype=np.int16)
-        float_arr = arr.astype(np.float32) / 32768.0
-        rms = np.mean(np.square(float_arr))
-
-        if rms > self._rms_threshold:
-            self._cooldown = self._cooldown_seconds
-            if self._state in (self.State.SILENCE, self.State.END):
-                self._state = self.State.START
-            else:
-                self._state = self.State.SPEAKING
-        else:
-            if self._cooldown <= 0:
-                if self._state in (self.State.SPEAKING, self.State.START):
-                    self._state = self.State.END
-                elif self._state == self.State.END:
-                    self._state = self.State.SILENCE
-            else:
-                self._cooldown -= frame.duration
-                self._state = self.State.SPEAKING
-
-        return self._state
 
 
 @dataclass
@@ -130,7 +89,6 @@ class STTOptions:
     translation_config: TranslationConfiguration = dataclasses.field(
         default_factory=TranslationConfiguration
     )
-    energy_filter: AudioEnergyFilter | bool = False
     custom_vocabulary: list[str | dict] | None = None
     custom_spelling: dict[str, list[str]] | None = None
     pre_processing: PreProcessingConfiguration = dataclasses.field(
@@ -219,7 +177,6 @@ class STT(stt.STT):
         api_key: str | None = None,
         http_session: aiohttp.ClientSession | None = None,
         base_url: str = BASE_URL,
-        energy_filter: AudioEnergyFilter | bool = False,
         translation_enabled: bool = False,
         translation_target_languages: list[str] | None = None,
         translation_model: str = "base",
@@ -254,8 +211,6 @@ class STT(stt.STT):
                         environment variable.
             http_session: Optional aiohttp ClientSession to use for requests.
             base_url: The base URL for Gladia API. Defaults to "https://api.gladia.io/v2/live".
-            energy_filter: Audio energy filter configuration for voice activity detection.
-                         Can be a boolean or AudioEnergyFilter instance. Defaults to False.
             translation_enabled: Whether to enable translation. Defaults to False.
             translation_target_languages: List of target languages for translation.
                                         Required if translation_enabled is True.
@@ -323,7 +278,6 @@ class STT(stt.STT):
             maximum_duration_without_endpointing=maximum_duration_without_endpointing,
             translation_config=translation_config,
             pre_processing=pre_processing_config,
-            energy_filter=energy_filter,
             custom_vocabulary=custom_vocabulary,
             custom_spelling=custom_spelling,
         )
@@ -750,17 +704,10 @@ class SpeechStream(stt.SpeechStream):
             duration=5.0,
         )
 
-        self._audio_energy_filter: AudioEnergyFilter | None = None
-        if opts.energy_filter:
-            if isinstance(opts.energy_filter, AudioEnergyFilter):
-                self._audio_energy_filter = opts.energy_filter
-            else:
-                self._audio_energy_filter = AudioEnergyFilter()
-
-        self._pushed_audio_duration = 0.0
         self._request_id = ""
         self._reconnect_event = asyncio.Event()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._drain_started = asyncio.Event()
 
     def update_options(
         self,
@@ -877,57 +824,35 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event.set()
 
     async def _run(self) -> None:
-        backoff_time = 1.0
-        max_backoff = 30.0
-
         while True:
-            try:
-                # Initialize the Gladia session
-                session_info = await self._init_live_session()
-                session_url = session_info["url"]
-                self._request_id = session_info["id"]
+            # Initialize the Gladia session
+            session_info = await self._init_live_session()
+            session_url = session_info["url"]
+            self._request_id = session_info["id"]
 
-                # Reset backoff on success
-                backoff_time = 1.0
+            # Connect to the WebSocket
+            async with self._session.ws_connect(session_url, autoping=False) as ws:
+                self._ws = ws
+                self._drain_started.clear()
+                logger.info(f"Connected to Gladia session {self._request_id}")
+                self._input_ch.restart_provider_clock()
 
-                # Connect to the WebSocket
-                async with self._session.ws_connect(session_url, autoping=False) as ws:
-                    self._input_ch.restart_provider_clock()
-                    self._ws = ws
-                    logger.info(f"Connected to Gladia session {self._request_id}")
-
-                    send_task = asyncio.create_task(self._send_audio_task())
-                    recv_task = asyncio.create_task(self._recv_messages_task())
-
-                    wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-
-                    try:
-                        done, _ = await asyncio.wait(
-                            [send_task, recv_task, wait_reconnect_task],
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-
-                        for task in done:
-                            if task != wait_reconnect_task:
-                                task.result()
-
-                        if wait_reconnect_task not in done:
-                            break
-
-                        self._reconnect_event.clear()
-                        logger.info("Reconnecting Gladia session due to options change")
-                    finally:
-                        await utils.aio.gracefully_cancel(send_task, recv_task, wait_reconnect_task)
-                        self._ws = None
-            except APIStatusError as e:
-                if e.status_code == 429:
-                    logger.warning(
-                        f"Rate limited by Gladia API. Backing off for {backoff_time} seconds."
+                try:
+                    reconnect = await self._run_connection_tasks(
+                        asyncio.create_task(self._send_audio_task()),
+                        asyncio.create_task(self._recv_messages_task()),
+                        reconnect=self._reconnect_event,
+                        drain_started=self._drain_started,
                     )
-                    await asyncio.sleep(backoff_time)
-                    backoff_time = min(backoff_time * 2, max_backoff)
-                else:
-                    raise APIStatusError(f"Error in speech stream: {e}", retryable=True) from e
+                    if not reconnect:
+                        if self._input_ch.closed and self._input_ch.empty():
+                            break
+                        # A segment stop ends the provider connection, not the public stream.
+                        continue
+                    self._reconnect_event.clear()
+                    logger.info("Reconnecting Gladia session due to options change")
+                finally:
+                    self._ws = None
 
     async def _init_live_session(self) -> dict:
         """Initialize a live session with Gladia."""
@@ -949,6 +874,8 @@ class SpeechStream(stt.SpeechStream):
                 res.raise_for_status()
                 return await res.json()  # type: ignore
 
+        except aiohttp.ClientResponseError:
+            raise
         except Exception as e:
             raise APIConnectionError(f"Failed to initialize Gladia session: {str(e)}") from e
 
@@ -966,8 +893,6 @@ class SpeechStream(stt.SpeechStream):
         )
 
         has_ended = False
-        last_frame: rtc.AudioFrame | None = None
-        closing_ws = False
 
         try:
             async for data in self._input_ch:
@@ -976,20 +901,7 @@ class SpeechStream(stt.SpeechStream):
 
                 frames: list[rtc.AudioFrame] = []
                 if isinstance(data, rtc.AudioFrame):
-                    state = self._check_energy_state(data)
-                    if state in (
-                        AudioEnergyFilter.State.START,
-                        AudioEnergyFilter.State.SPEAKING,
-                    ):
-                        if last_frame:
-                            frames.extend(audio_bstream.write(last_frame.data.tobytes()))
-                            last_frame = None
-                        frames.extend(audio_bstream.write(data.data.tobytes()))
-                    elif state == AudioEnergyFilter.State.END:
-                        frames = audio_bstream.flush()
-                        has_ended = True
-                    elif state == AudioEnergyFilter.State.SILENCE:
-                        last_frame = data
+                    frames = audio_bstream.write(data.data.tobytes())
                 elif isinstance(data, self._FlushSentinel):
                     frames = audio_bstream.flush()
                     has_ended = True
@@ -1001,18 +913,16 @@ class SpeechStream(stt.SpeechStream):
                     message = json.dumps({"type": "audio_chunk", "data": {"chunk": chunk_b64}})
                     await self._ws.send_str(message)
 
-                    if has_ended:
-                        self._audio_duration_collector.flush()
-                        await self._ws.send_str(json.dumps({"type": "stop_recording"}))
-                        has_ended = False
+                if has_ended:
+                    break
 
-            # Tell Gladia we're done sending audio when the stream ends
-            closing_ws = True
+            # stop_recording terminates this provider session. _run drains its final
+            # messages and opens another connection when input remains.
+            self._audio_duration_collector.flush()
+            self._drain_started.set()
             if self._ws:
                 await self._ws.send_str(json.dumps({"type": "stop_recording"}))
         except (aiohttp.ClientError, ConnectionError) as e:
-            if closing_ws or self._session.closed:
-                return
             raise APIConnectionError("Gladia connection closed unexpectedly") from e
 
     async def _recv_messages_task(self) -> None:
@@ -1029,14 +939,13 @@ class SpeechStream(stt.SpeechStream):
                     self._process_gladia_message(data)
                     if data.get("type") in ("transcript", "translation"):
                         self._mark_provider_progress()
+                    if data.get("type") in (
+                        "post_final_transcript",
+                        "end_session",
+                    ):
+                        return
                 except Exception as e:
                     logger.exception(f"Error processing Gladia message: {e}")
-            elif msg.type in (
-                aiohttp.WSMsgType.CLOSED,
-                aiohttp.WSMsgType.CLOSE,
-                aiohttp.WSMsgType.CLOSING,
-            ):
-                break
             else:
                 logger.warning(f"Unexpected message type from Gladia: {msg.type}")
 
@@ -1204,12 +1113,6 @@ class SpeechStream(stt.SpeechStream):
             # but ensure speaking state is reset if somehow missed.
             if self._speaking:
                 self._speaking = False
-
-    def _check_energy_state(self, frame: rtc.AudioFrame) -> AudioEnergyFilter.State:
-        """Check the energy state of an audio frame."""
-        if self._audio_energy_filter:
-            return self._audio_energy_filter.update(frame)
-        return AudioEnergyFilter.State.SPEAKING
 
     def _on_audio_duration_report(self, duration: float) -> None:
         """Report the audio duration for usage tracking."""
