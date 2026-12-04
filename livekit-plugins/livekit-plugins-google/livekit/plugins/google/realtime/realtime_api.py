@@ -1051,6 +1051,8 @@ class RealtimeSession(llm.RealtimeSession):
             == types.ActivityHandling.NO_INTERRUPTION
         ):
             return
+        # a local barge-in gets no `interrupted` back, so end the reply here
+        self._interaction_in_progress = False
         self.start_user_activity()
 
     def truncate(
@@ -1118,7 +1120,8 @@ class RealtimeSession(llm.RealtimeSession):
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
-                    self._interaction_in_progress = False
+                    if self._session_resumption_handle is None:
+                        self._interaction_in_progress = False
                     logger.info(
                         "connected to Gemini Realtime API",
                         extra={"session_id": self._session_id},

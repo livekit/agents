@@ -1727,3 +1727,50 @@ async def test_status_in_the_same_message_applies_to_the_next_turn(
     )
 
     assert speech_starts == 1
+
+
+async def test_interrupt_ends_the_background_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A local barge-in sends activity_start and gets no `interrupted` back."""
+    async with _make_connected_session(monkeypatch) as session:
+        session._interaction_in_progress = True
+        session.interrupt()
+        assert session._interaction_in_progress is False
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_reconnect_keeps_the_background_reply_only_when_resuming(
+    monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    """A resumed session is still finishing the same reply; a fresh one is not."""
+    from google.genai.live import AsyncLive
+
+    sockets = [_QueuedLiveSession(), _QueuedLiveSession()]
+    opened: list[_QueuedLiveSession] = []
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_QueuedLiveSession]:
+        socket = sockets[len(opened)]
+        opened.append(socket)
+        yield socket
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = RealtimeModel(
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ).session()
+    try:
+        while session._active_session is None:
+            await asyncio.sleep(0.01)
+        await opened[0].incoming.put(_turn_complete(types.InteractionStatus.IN_PROGRESS))
+        while not session._interaction_in_progress:
+            await asyncio.sleep(0.01)
+
+        session._session_resumption_handle = "handle" if resumed else None
+        session._mark_restart_needed(on_error=True)
+        while len(opened) < 2 or session._active_session is None:
+            await asyncio.sleep(0.01)
+
+        assert session._interaction_in_progress is resumed
+    finally:
+        await session.aclose()
