@@ -354,7 +354,16 @@ class World:
         }
         # the front desk's text door registers over WebTransport, self-signed on the local SFU
         env = {"E2E_WORLD": json.dumps(world), "LIVEKIT_WORKER_INSECURE": "1"}
-        app = await self.e2e.start_app(WORLD_APP, env=env, voice=role == "front")
+        voice = role == "front"
+        try:
+            app = await self.e2e.start_app(WORLD_APP, env=env, voice=voice)
+        except RuntimeError as error:
+            if not voice:
+                raise
+            # a worker that exited before it registered starts once more, before anything happened
+            reason = str(error).strip().splitlines()[-1][:300]
+            self.director.timeline.add(name, f"never registered, starting again: {reason}")
+            app = await self.e2e.start_app(WORLD_APP, env=env, voice=voice)
         self.apps[name] = app
         if desk is not None:
             desk.threads = Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default"
