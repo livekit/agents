@@ -1686,7 +1686,8 @@ class AgentActivity(RecognitionHooks):
                 self._rt_session._agent_session = None
 
         if isinstance(self.stt, stt.STT):
-            self.stt.off("metrics_collected", self._on_metrics_collected)
+            # metrics_collected is removed after the STT stream closes (below), so the
+            # final usage a provider reports while closing is still counted
             self.stt.off("error", self._on_error)
             self._session.off("conversation_item_added", self.stt._push_conversation_item)
 
@@ -1733,8 +1734,12 @@ class AgentActivity(RecognitionHooks):
                 self._session._rt_closing.add(closed)
                 closed.add_done_callback(_on_rt_closed)
 
-        if self._audio_recognition is not None:
-            await self._audio_recognition._aclose()
+        try:
+            if self._audio_recognition is not None:
+                await self._audio_recognition._aclose()
+        finally:
+            if isinstance(self.stt, stt.STT):
+                self.stt.off("metrics_collected", self._on_metrics_collected)
 
         await self._cancel_speech_pause(
             old_task=self._cancel_speech_pause_task,

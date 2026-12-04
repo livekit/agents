@@ -489,8 +489,8 @@ class SpeechStreamv2(stt.SpeechStream):
                         has_ended = True
 
                     for frame in frames:
-                        self._audio_duration_collector.push(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
+                        self._audio_duration_collector.push(frame.duration)
 
                     if has_ended:
                         self._audio_duration_collector.flush()
@@ -559,6 +559,9 @@ class SpeechStreamv2(stt.SpeechStream):
                 if self._reconfigure_atask is not None:
                     await utils.aio.gracefully_cancel(self._reconfigure_atask)
                     self._reconfigure_atask = None
+                # report audio sent since the last periodic report: a close without
+                # end_input (e.g. the caller hanging up) skips the send loop's flush
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
 
