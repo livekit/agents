@@ -24,6 +24,7 @@ from .._exceptions import (
 from .._token_mode import token_mode_token
 from ..language import LanguageCode
 from ..log import logger
+from ..tokenize._basic_word import split_words
 from ..tts._provider_format import drop_bracket_cues, split_expr_markup
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -223,6 +224,18 @@ class DeepgramOptions(TypedDict, total=False):
     mip_opt_out: bool  # always True for LiveKit Inference; the passed value is ignored
 
 
+class RimeCustomLexiconEntry(TypedDict):
+    """A Rime Coda pronunciation override, matched as a whole word or phrase, ignoring case.
+
+    See https://docs.rime.ai/platform/phoneme-control for the format.
+    """
+
+    spelling: str
+    """The word or phrase as Coda reads it, e.g. ``Doctor`` rather than ``Dr.``."""
+    pronunciation: str
+    """X-SAMPA phonemes separated by spaces, e.g. ``h E . " l oU``."""
+
+
 class RimeOptions(TypedDict, total=False):
     """Rime-specific WebSocket JSON query parameters.
     See: https://docs.rime.ai/api-reference/endpoint/websockets-json
@@ -233,6 +246,7 @@ class RimeOptions(TypedDict, total=False):
     phonemize_between_brackets: bool  # default False
     inline_speed_alpha: str  # comma-separated speed factors for [bracketed] words
     no_text_normalization: bool  # default False
+    custom_lexicon: list[RimeCustomLexiconEntry]  # coda only, up to 500 entries
 
 
 class InworldOptions(TypedDict, total=False):
@@ -843,6 +857,21 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         await self._pool.aclose()
 
 
+# a no-break space between two non-space characters joins them into one word, as in the
+# amount "1\u202f234,56\u00a0€"
+_INNER_NO_BREAK_SPACES = re.compile(r"(?<=\S)[\u00a0\u2007\u202f]+(?=\S)")
+
+
+def _split_plain_words(text: str) -> list[tuple[str, int, int]]:
+    """Split text like the basic word tokenizer, keeping no-break spaces inside a word."""
+    # mask them with a same-length placeholder so offsets still index the original text
+    masked = _INNER_NO_BREAK_SPACES.sub(lambda m: "_" * len(m.group()), text)
+    return [
+        (text[start:end], start, end)
+        for _, start, end in split_words(masked, ignore_punctuation=False, split_cjk_clauses=True)
+    ]
+
+
 def _gemini_packets(text: str, extra: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """Split a sentence at each ``expression`` marker into (transcript, extra) pairs.
 
@@ -895,7 +924,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         provider = self._opts.model.split("/")[0]
         text_stream: tokenize.WordStream | tokenize.SentenceStream
         if provider == "gradium" and not self._expressive:
-            text_stream = tokenize.basic.WordTokenizer(ignore_punctuation=False).stream()
+            text_stream = tokenize.BufferedWordStream(
+                tokenizer=_split_plain_words, min_token_len=1, min_ctx_len=1
+            )
         else:
             text_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
         input_sent_event = asyncio.Event()

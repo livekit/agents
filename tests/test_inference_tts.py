@@ -324,6 +324,20 @@ def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
     assert payload["extra"] == {"style": "calm and warm"}
 
 
+def test_session_create_sends_rime_custom_lexicon_as_extra() -> None:
+    extra = {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]}
+    tts = _make_tts(
+        "rime/coda",
+        extra_kwargs=extra,
+        fallback=FallbackModel(model="rime/coda", voice="", extra_kwargs=extra),
+    )
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["extra"] == extra
+    assert payload["fallback"]["models"][0]["extra"] == extra
+
+
 @pytest.mark.parametrize(
     ("model", "key"),
     [
@@ -556,6 +570,41 @@ async def test_inference_tts_streams_words_for_plain_gradium_speech(
         expected = (
             ["Hello, ", "how ", "are ", "you? "] if stream_words else ["Hello, how are you? "]
         )
+        assert packets == expected
+    finally:
+        await tts.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # "1 234,56 €" groups the digits with U+202F and keeps the currency attached with
+        # U+00A0; the first chunk ends right after a no-break space
+        (
+            ["Votre solde est de 1\u202f", "234,56\u00a0€."],
+            ["Votre ", "solde ", "est ", "de ", "1\u202f234,56\u00a0€. "],
+        ),
+        # a CJK reply has no spaces between words, so it streams by clause
+        (["你好，", "世界。"], ["你好， ", "世界。 "]),
+    ],
+)
+async def test_inference_tts_streams_gradium_words_as_written(
+    chunks: list[str], expected: list[str]
+) -> None:
+    gateway = _Gateway()
+    tts = _make_tts("gradium/default", http_session=gateway)
+    try:
+        async with tts.stream() as stream:
+            for chunk in chunks:
+                stream.push_text(chunk)
+            stream.end_input()
+            _ = [event async for event in stream]
+        packets = [
+            event["transcript"]
+            for event in gateway.sockets[0].sent
+            if event["type"] == "input_transcript"
+        ]
         assert packets == expected
     finally:
         await tts.aclose()
