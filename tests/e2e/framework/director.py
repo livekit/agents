@@ -1,0 +1,312 @@
+"""The director of a delegation world: an HTTP service in the test process that every app
+process asks for each model reply and each desk tool step. It applies the latency profile,
+keeps one timeline clock and gives the test its desk and task handles."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
+
+from aiohttp import web
+
+from livekit.agents.llm import ChatContext
+
+from ..resources import CLOSE_SECONDS, finish_cleanup
+
+T = TypeVar("T")
+WAIT_SECONDS = 20.0
+AGENT_TONE = 1000
+
+
+@dataclass(frozen=True)
+class Latency:
+    """Real model timing, sized to cross the framework timers a scenario needs and no more."""
+
+    front_first_token: float = 0.4
+    router_first_token: float = 0.3
+    desk_first_token: float = 0.3
+    seconds_per_token: float = 0.02
+
+    def first_token(self, role: str) -> float:
+        return {
+            "front": self.front_first_token,
+            "router": self.router_first_token,
+            "desk": self.desk_first_token,
+        }[role]
+
+
+class PolicyFailure(AssertionError):
+    """A scripted model could not act on what the framework showed it."""
+
+
+@dataclass
+class Step:
+    kind: str
+    value: object
+    done: asyncio.Future[None] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future()
+    )
+
+
+class Task:
+    """One task a desk received: what reached it, what its tool asked, and the steps the test
+    gives its tool."""
+
+    def __init__(self, director: Director, desk: Desk, number: int, task_id: str) -> None:
+        self.director, self.desk, self.number, self.id = director, desk, number, task_id
+        self.messages: list[str] = []
+        self.asked: list[str] = []
+        self.expected = 1  # its opening request, then each utterance the test aims at it
+        self._steps: asyncio.Queue[Step] = asyncio.Queue()
+        self._handed: Step | None = None
+        self._arrived = asyncio.Event()
+
+    def __repr__(self) -> str:
+        return f"{self.desk.name}#{self.number}"
+
+    async def work(self, seconds: float) -> None:
+        """The tool keeps working for `seconds` without reporting anything."""
+        await self._give(Step("wait", seconds), f"{self} worked {seconds} s")
+
+    async def update(self, text: str) -> None:
+        await self._give(Step("update", text), f"{self} reported {text!r}")
+
+    async def ask(self, question: str) -> None:
+        self.asked.append(question)
+        await self._give(Step("ask", question), f"{self} asked {question!r}")
+
+    async def finish(self, result: str) -> None:
+        await self._give(Step("result", result), f"{self} returned {result!r}")
+
+    async def fail(self, reason: str) -> None:
+        await self._give(Step("fail", reason), f"{self} failed {reason!r}")
+
+    async def received(self) -> list[str]:
+        """Every message that reached this task, once each utterance aimed at it arrived or the
+        wait ran out."""
+
+        async def every_one() -> None:
+            while len(self.messages) < self.expected:
+                self._arrived.clear()
+                await self._arrived.wait()
+
+        try:
+            await self.director.bounded(every_one(), f"{self} received")
+        except PolicyFailure:
+            raise
+        except AssertionError:
+            pass
+        return list(self.messages)
+
+    async def _give(self, step: Step, what: str) -> None:
+        self._steps.put_nowait(step)
+        await self.director.bounded(asyncio.shield(step.done), what)
+
+    async def next_step(self) -> Step:
+        # the tool asking again means the step it was handed is done
+        if self._handed is not None and not self._handed.done.done():
+            self._handed.done.set_result(None)
+        step = await self._steps.get()
+        self._handed = step
+        if step.kind in ("ask", "result", "fail"):
+            step.done.set_result(None)
+        return step
+
+    def arrived(self, text: str) -> None:
+        self.messages.append(text)
+        self._arrived.set()
+
+
+class Desk:
+    """A desk of the world: a real agent process the test drives through its tasks."""
+
+    def __init__(self, director: Director, name: str, inbox: str, calls: tuple[Desk, ...]) -> None:
+        self.director, self.name, self.inbox, self.calls = director, name, inbox, calls
+        self.tasks: dict[str, Task] = {}
+        self._new: asyncio.Queue[Task] = asyncio.Queue()
+
+    async def task(self) -> Task:
+        """The next task this desk received, in arrival order."""
+        return await self.director.bounded(self._new.get(), f"{self.name} never received a task")
+
+    def arrived(self, task_id: str, text: str) -> Task:
+        task = self.tasks.get(task_id)
+        if task is None:
+            task = self.tasks[task_id] = Task(self.director, self, len(self.tasks) + 1, task_id)
+            self._new.put_nowait(task)
+        task.arrived(text)
+        return task
+
+
+@dataclass
+class Utterance:
+    """What the person means by their words, which the scripted models act on."""
+
+    text: str
+    starts: Desk | None = None
+    answers: Task | None = None
+    reply: str | None = None
+
+    def __str__(self) -> str:
+        meant = (
+            f" (starts {self.starts.name})"
+            if self.starts
+            else f" (answers {self.answers})"
+            if self.answers
+            else ""
+        )
+        return f"{self.text!r}{meant}"
+
+
+class Timeline:
+    """Every actor's events on the test process's clock."""
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.entries: list[tuple[float, str, str]] = []
+
+    def add(self, actor: str, text: str) -> None:
+        self.entries.append((time.monotonic() - self.start, actor, text))
+
+    def render(self) -> str:
+        width = max((len(actor) for _, actor, _ in self.entries), default=0)
+        return "\n".join(f"{at:7.2f}  {actor:<{width}}  {text}" for at, actor, text in self.entries)
+
+
+Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Any]]
+
+
+class Director:
+    """Answers every model request and tool step of a world; a scripted model that cannot act
+    on its request fails the test with the reason."""
+
+    def __init__(self, policy: Policy, latency: Latency) -> None:
+        self.policy, self.latency = policy, latency
+        self.url = ""
+        self.timeline = Timeline()
+        self.desks: dict[str, Desk] = {}
+        self.utterances: dict[str, Utterance] = {}
+        self.phrases: dict[int, str] = {}
+        self.overrides: dict[str, list[Any]] = {}
+        self.failure: str | None = None
+        self._failed = asyncio.Event()
+
+    def fail(self, reason: str) -> None:
+        self.timeline.add("director", "FAILED: " + reason)
+        if self.failure is None:
+            self.failure = reason
+            self._failed.set()
+
+    async def bounded(self, work: Awaitable[T], what: str, timeout: float = WAIT_SECONDS) -> T:
+        """`work`'s result, unless a scripted model failed first or `timeout` passed."""
+        waiting = asyncio.ensure_future(work)
+        failed = asyncio.ensure_future(self._failed.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (waiting, failed), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            failed.cancel()
+        if waiting in done:
+            try:
+                return waiting.result()
+            except TimeoutError:
+                raise AssertionError(what) from None
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if self.failure is not None:
+            raise PolicyFailure(f"{what}: {self.failure}")
+        raise AssertionError(f"{what} within {timeout} s")
+
+    def say(self, utterance: Utterance) -> None:
+        """Give the words a tone of their own; the person's microphone and the front desk's
+        recognizer share this table."""
+        self.utterances[utterance.text] = utterance
+        if utterance.text not in self.phrases.values():
+            used = set(self.phrases)
+            pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
+            self.phrases[pitch] = utterance.text
+        if utterance.answers is not None:
+            utterance.answers.expected += 1
+        self.timeline.add("person", f"says {utterance}")
+
+    async def _model(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        received = time.monotonic()
+        agent, role = body["agent"], body["role"]
+        actor = f"{agent} {'router' if role == 'router' else 'model'}"
+        chat_ctx = ChatContext.from_dict(body["chat_ctx"])
+        self.timeline.add(actor, "asked: " + _summary(chat_ctx))
+        try:
+            overridden = self.overrides.get(agent)
+            parts = overridden.pop(0) if overridden else None
+            if parts is None:
+                parts = self.policy(self, agent, role, chat_ctx, body["tools"])
+        except PolicyFailure as failure:
+            self.fail(f"{actor}: {failure}")
+            return web.json_response({"error": str(failure)})
+        self.timeline.add(actor, "replies " + json.dumps(parts))
+        await asyncio.sleep(max(0.0, received + self.latency.first_token(role) - time.monotonic()))
+        return web.json_response(
+            {"parts": parts, "seconds_per_token": self.latency.seconds_per_token}
+        )
+
+    async def _received(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        task = self.desks[body["desk"]].arrived(body["task_id"], body["text"])
+        self.timeline.add(task.desk.name, f"{task} ({task.id}) received {body['text']!r}")
+        return web.json_response({})
+
+    async def _step(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        desk = self.desks[body["desk"]]
+        task = desk.tasks[body["task_id"]]
+        step = await task.next_step()
+        self.timeline.add(f"{desk.name} tool", f"{task} {step.kind} {step.value!r}")
+        return web.json_response({step.kind: step.value})
+
+    async def _phrase(self, request: web.Request) -> web.Response:
+        text = self.phrases.get(int(request.match_info["pitch"]))
+        if text is not None:
+            self.timeline.add("front stt", f"hears the tone of {text!r}")
+        return web.json_response({"text": text})
+
+
+def _summary(chat_ctx: ChatContext) -> str:
+    """The request's last item, which is what a reply answers."""
+    if not chat_ctx.items:
+        return "(empty)"
+    item = chat_ctx.items[-1]
+    if item.type == "message":
+        return f"{item.role}: {(item.text_content or '')[:160]!r}"
+    if item.type == "function_call_output":
+        return f"output of {item.call_id}: {item.output[:160]!r}"
+    if item.type == "function_call":
+        return f"call {item.name} {item.arguments}"
+    return item.type
+
+
+@asynccontextmanager
+async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]:
+    director = Director(policy, latency)
+    app = web.Application()
+    app.router.add_post("/model", director._model)
+    app.router.add_post("/received", director._received)
+    app.router.add_post("/step", director._step)
+    app.router.add_get("/phrase/{pitch}", director._phrase)
+    # a tool's step request ends with its process
+    runner = web.AppRunner(app, shutdown_timeout=CLOSE_SECONDS, handler_cancellation=True)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        host, port = runner.addresses[0]
+        director.url = f"http://{host}:{port}"
+        yield director
+    finally:
+        await finish_cleanup(runner.cleanup())

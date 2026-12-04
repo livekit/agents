@@ -9,7 +9,7 @@ import os
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -22,6 +22,9 @@ from livekit.agents.storage import SQLiteStorage, Storage
 
 from .drivers import A2ACaller, Workers
 from .framework.app import E2E
+from .framework.director import Latency, PolicyFailure, directing
+from .framework.policy import default
+from .framework.world import World
 from .processes import close_owned_executor
 from .resources import (
     REQUEST_SECONDS,
@@ -51,6 +54,36 @@ async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E
         yield framework
     finally:
         await framework.aclose()
+
+
+CALL_FAILED = pytest.StashKey[bool]()
+
+
+@pytest.fixture
+async def world(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[World]:
+    """A fresh delegation world: its own SFU, director and agent processes. A scripted model
+    that could not act fails the test even when the test body did not wait on it."""
+    async with directing(default, Latency()) as director:
+        try:
+            yield World(e2e, director)
+        finally:
+            # the apps stop before the director whose replies they wait on
+            await e2e.aclose()
+        if director.failure is not None and not request.node.stash.get(CALL_FAILED, False):
+            raise PolicyFailure(director.failure)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if report.when == "call":
+        item.stash[CALL_FAILED] = report.failed
+    world = getattr(item, "funcargs", {}).get("world")
+    if report.when != "setup" and report.failed and isinstance(world, World):
+        report.sections.append(("timeline", world.report()))
+    return report
 
 
 @pytest.fixture

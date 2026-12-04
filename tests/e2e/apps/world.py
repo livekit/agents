@@ -1,0 +1,189 @@
+"""One agent of a delegation world, built from `E2E_WORLD`: the front desk, with a voice and a
+text entry point, or a desk, whose one tool takes its steps from the director. Every model in
+it is a `DirectedLLM`: the director answers each request with real latency."""
+
+import asyncio
+import json
+import os
+import urllib.request
+from typing import Any
+
+import aiohttp
+
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    DelegationOptions,
+    InputRequired,
+    RunContext,
+    TextSession,
+    ToolError,
+    VoiceSession,
+    llm,
+)
+from livekit.agents.a2a import A2ASessionContext, RemoteAgent
+from livekit.agents.job import JobContext
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+
+from ..framework.media import ToneSTT, ToneTTS
+
+WORLD: dict[str, Any] = json.loads(os.environ["E2E_WORLD"])
+NAME: str = WORLD["name"]
+DIRECTOR: str = WORLD["director"]
+
+server = AgentServer()
+
+
+async def ask(path: str, body: dict[str, Any]) -> Any:
+    async with aiohttp.ClientSession() as http:
+        async with http.post(DIRECTOR + path, json=body, timeout=aiohttp.ClientTimeout()) as r:
+            r.raise_for_status()
+            return await r.json()
+
+
+class DirectedLLM(llm.LLM):
+    """A model the director answers; its reply starts after the first-token latency and
+    streams a word at a time."""
+
+    def __init__(self, role: str) -> None:
+        super().__init__()
+        self.role = role
+
+    @property
+    def model(self) -> str:
+        return f"directed:{NAME}:{self.role}"
+
+    def chat(
+        self,
+        *,
+        chat_ctx: llm.ChatContext,
+        tools: list[llm.Tool] | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        **kwargs: object,
+    ) -> llm.LLMStream:
+        return _DirectedStream(
+            self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options
+        )
+
+
+class _DirectedStream(llm.LLMStream):
+    async def _run(self) -> None:
+        assert isinstance(self._llm, DirectedLLM)
+        tools = [
+            str(getattr(tool, "name", None) or getattr(getattr(tool, "info", None), "name", None))
+            for tool in self._tools
+        ]
+        reply = await ask(
+            "/model",
+            {
+                "agent": NAME,
+                "role": self._llm.role,
+                "tools": tools,
+                "chat_ctx": self._chat_ctx.to_dict(),
+            },
+        )
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        for part in reply["parts"]:
+            if isinstance(part, dict):
+                call = llm.FunctionToolCall(
+                    name=part["call"],
+                    arguments=json.dumps(part["arguments"]),
+                    call_id=f"call_{os.urandom(4).hex()}",
+                )
+                self.send(
+                    llm.ChatChunk(
+                        id="reply", delta=llm.ChoiceDelta(role="assistant", tool_calls=[call])
+                    )
+                )
+                continue
+            for index, word in enumerate(part.split(" ")):
+                if index:
+                    await asyncio.sleep(reply["seconds_per_token"])
+                text = word if index == 0 else " " + word
+                self.send(
+                    llm.ChatChunk(id="reply", delta=llm.ChoiceDelta(role="assistant", content=text))
+                )
+
+
+class DirectedPhrases(dict[int, str]):
+    """The person's tones, learned from the director the first time each is heard."""
+
+    def __contains__(self, pitch: object) -> bool:
+        if not super().__contains__(pitch):
+            with urllib.request.urlopen(f"{DIRECTOR}/phrase/{pitch}") as response:
+                text = json.load(response)["text"]
+            if text is None:
+                return False
+            self[pitch] = text  # type: ignore[index]
+        return True
+
+
+def remote_tools(desks: dict[str, str]) -> list[Any]:
+    return [
+        RemoteAgent(url, id=name, name=name, description=f"The {name} desk.").as_tool()
+        for name, url in desks.items()
+    ]
+
+
+if WORLD["role"] == "front":
+    front_desk = Agent(
+        name=NAME,
+        instructions="Help the person; delegate their requests to the desks.",
+        llm=DirectedLLM("front"),
+        tools=remote_tools(WORLD["calls"]),
+    )
+
+    @server.rtc_session()
+    async def call(ctx: JobContext) -> None:
+        stt = ToneSTT()
+        stt.phrases = DirectedPhrases()
+        session = VoiceSession(
+            stt=stt,
+            tts=ToneTTS(),
+            vad=None,
+            turn_handling={"turn_detection": "stt"},
+            aec_warmup_duration=0,
+            delegation=DelegationOptions(routing_model=DirectedLLM("router")),
+            context=ctx.store.bind(),
+        )
+        await session.start(agent=front_desk, room=ctx.room)
+
+    @server.a2a_session(endpoint=NAME, description="The front desk.")
+    async def text(ctx: A2ASessionContext) -> object:
+        return await TextSession(
+            agent=front_desk, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
+        ).run(ctx.message, context=ctx.store.bind())
+
+else:
+
+    @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=WORLD["inbox"])
+    async def desk(ctx: A2ASessionContext) -> object:
+        task_id = ctx.task_id
+        await ask("/received", {"desk": NAME, "task_id": task_id, "text": ctx.message.text_content})
+        agent = Agent(
+            name=NAME,
+            instructions="Hand each request to work and report what it returns.",
+            llm=DirectedLLM("desk"),
+            tools=remote_tools(WORLD["calls"]),
+        )
+
+        @agent.tool
+        async def work(run: RunContext, request: str) -> str | InputRequired:
+            """Work on the person's request, or on their answer to this desk's question."""
+            while True:
+                step = await ask("/step", {"desk": NAME, "task_id": task_id})
+                if "wait" in step:
+                    await asyncio.sleep(step["wait"])
+                elif "update" in step:
+                    await run.update(step["update"])
+                elif "ask" in step:
+                    return InputRequired(step["ask"])
+                elif "result" in step:
+                    return str(step["result"])
+                else:
+                    raise ToolError(step["fail"])
+
+        return await TextSession(
+            agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
+        ).run(ctx.message, context=ctx.store.bind())

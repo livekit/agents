@@ -49,6 +49,11 @@ class VoiceClient:
                 await asyncio.sleep(0.01)
         return self.heard.tone_at[self._audio_position]
 
+    async def hearing(self) -> Hearing:
+        """The next utterance while it plays, so the person can cut in partway."""
+        _, reader = await next_transcription(self._transcriptions, self.agent.identity)
+        return Hearing(self, reader)
+
     async def hear(self) -> ReceivedSpeech:
         attributes, reader = await next_transcription(self._transcriptions, self.agent.identity)
         text = await reader.read_all()
@@ -62,6 +67,25 @@ class VoiceClient:
         return ReceivedSpeech(
             text, seconds, time.monotonic(), attributes.get(ATTRIBUTE_TRANSCRIPTION_SEGMENT_ID, "")
         )
+
+
+class Hearing:
+    """An utterance as it plays: its transcript is paced to the audio the person receives."""
+
+    def __init__(self, client: VoiceClient, reader: rtc.TextStreamReader) -> None:
+        self.client, self.reader = client, reader
+        self.text = ""
+
+    async def heard(self, words: str) -> None:
+        """Returns once the person has heard `words` of it; the next utterance comes after."""
+        async with asyncio.timeout(15):
+            async for chunk in self.reader:
+                self.text += chunk
+                if words in self.text:
+                    break
+            else:
+                raise AssertionError(f"the utterance ended at {self.text!r} before {words!r}")
+        self.client._audio_position = len(self.client.heard.tone_at)
 
 
 @asynccontextmanager
