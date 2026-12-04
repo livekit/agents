@@ -39,6 +39,10 @@ fn pending(request_id: &str) -> PendingRequest {
     PendingRequest { output_id: "call_1".into(), request_id: request_id.into() }
 }
 
+fn whole(questions: usize) -> Vec<Heard> {
+    vec![Heard::Whole; questions]
+}
+
 #[test]
 fn an_answered_queued_question_is_withdrawn_without_losing_another_question() {
     let tools = [refunds()];
@@ -88,11 +92,15 @@ fn a_late_speech_receipt_keeps_the_occurrence_it_actually_presented() {
     experts.presenting(SpeechId(1), vec![pending("r1")]);
 
     experts.ask("call_1", "r2", "Which address?".into(), false, Some(reference("input_2")));
-    assert_eq!(experts.delivered(SpeechId(1)), [reference("input_1")]);
+    assert_eq!(experts.delivered(SpeechId(1), whole), [reference("input_1")]);
     experts.next(floor(&tools));
     experts.presenting(SpeechId(2), vec![pending("r2")]);
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("input_2")]);
-    assert_eq!(experts.delivered(SpeechId(2)), [], "one receipt presents an occurrence once");
+    assert_eq!(experts.delivered(SpeechId(2), whole), [reference("input_2")]);
+    assert_eq!(
+        experts.delivered(SpeechId(2), whole),
+        [],
+        "one receipt presents an occurrence once"
+    );
 }
 
 #[test]
@@ -514,7 +522,7 @@ fn an_unheard_group_is_offered_again_together_and_its_receipt_presents_each_sour
     assert_eq!(experts.collect(floor(&tools)), [], "unheard questions take no reply");
     assert_eq!(experts.next(floor(&tools)), group);
     experts.presenting(SpeechId(2), both);
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("s"), reference("k")]);
+    assert_eq!(experts.delivered(SpeechId(2), whole), [reference("s"), reference("k")]);
 }
 
 #[test]
@@ -954,4 +962,10 @@ fn a_remote_question_names_the_task_that_asked_it() {
     experts.ask("call_2", "r2", "Which seat?".into(), false, None);
     assert_eq!(experts.asking_task("call_1", "r1"), Some("AT_refund-9"));
     assert_eq!(experts.asking_task("call_2", "r2"), None, "a local question has no remote task");
+}
+
+#[test]
+fn a_cut_speech_delivers_each_question_up_to_its_question_mark_in_any_script() {
+    let heard = heard(2, "金曜日は何名様ですか？ 土曜日は", true, false);
+    assert_eq!(heard, [Heard::Whole, Heard::Part]);
 }

@@ -95,6 +95,41 @@ pub enum Presentation {
     Outcomes(Vec<Resolution>),
 }
 
+/// How much of one question a speech delivered to the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    Whole,
+    /// Cut inside its words: routing judges whether they were clear, and it is asked again
+    /// unless answered.
+    Part,
+    Unheard,
+}
+
+/// Each of a speech's `questions`, in the order asked, from the words the person received. A
+/// model-worded question ends at its question mark; exact text counts only when it was not cut.
+pub fn heard(questions: usize, text: &str, cut: bool, exact: bool) -> Vec<Heard> {
+    if !cut {
+        return vec![Heard::Whole; questions];
+    }
+    let mut heard = vec![Heard::Unheard; questions];
+    if exact {
+        return heard;
+    }
+    let mut rest = text;
+    for question in &mut heard {
+        if rest.trim().is_empty() {
+            break;
+        }
+        let Some((_, after)) = rest.split_once(['?', '\u{ff1f}']) else {
+            *question = Heard::Part;
+            break;
+        };
+        *question = Heard::Whole;
+        rest = after;
+    }
+    heard
+}
+
 /// The pending input request a person's reply is collected for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRequest {
@@ -785,8 +820,9 @@ impl Experts {
         self.delegations.get(&request.output_id)?.requests.get(&request.request_id)?.as_ref()
     }
 
+    /// A recognized response ends the person's part: its question is not asked again.
     pub fn reserve(&mut self, reference: InputRequestRef, message: lk_agents_abi::ChatMessage) {
-        if self.delegations.values().any(|delegation| {
+        let waiting = self.delegations.iter().find(|(_, delegation)| {
             !delegation.settled
                 && delegation
                     .waiting
@@ -794,7 +830,9 @@ impl Experts {
                     .and_then(|id| delegation.requests.get(id))
                     .and_then(Option::as_ref)
                     == Some(&reference)
-        }) {
+        });
+        if let Some((output_id, _)) = waiting {
+            self.asked.remove(output_id);
             self.prompted_responses.remove(&reference);
             self.responses.insert(reference, message);
         }
@@ -878,16 +916,30 @@ impl Experts {
         self.presentations.insert(speech, requests);
     }
 
-    pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {
+    /// The speech's words reached the person: the questions they received, whole or in part.
+    /// One not received whole is offered again unless it is answered.
+    pub fn delivered(
+        &mut self,
+        speech: SpeechId,
+        heard: impl FnOnce(usize) -> Vec<Heard>,
+    ) -> Vec<InputRequestRef> {
         let requests = self.presentations.remove(&speech).unwrap_or_default();
-        // A late receipt belongs to the words actually delivered, even if a newer input has
-        // superseded that occurrence. Shared input state decides response eligibility.
-        requests
-            .iter()
-            .filter_map(|request| {
-                self.delegations.get(&request.output_id)?.requests.get(&request.request_id)?.clone()
-            })
-            .collect()
+        let mut references = Vec::new();
+        for (request, heard) in requests.iter().zip(heard(requests.len())) {
+            if heard != Heard::Whole {
+                self.defer_question(request);
+            }
+            if heard == Heard::Unheard {
+                continue;
+            }
+            // A late receipt belongs to the words actually delivered, even if a newer input has
+            // superseded that occurrence. Shared input state decides response eligibility.
+            let delegation = self.delegations.get(&request.output_id);
+            references.extend(
+                delegation.and_then(|d| d.requests.get(&request.request_id)).cloned().flatten(),
+            );
+        }
+        references
     }
 
     /// Unspoken scheduled questions are offered again when the floor permits.

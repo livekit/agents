@@ -561,7 +561,8 @@ fn scoped_approval_proposal(realtime: bool, revoke: bool) {
     }
 }
 
-fn body_question_driver() -> VoiceDriver {
+/// A driver whose agent offers the local `booking` expert tool.
+fn booking_driver() -> VoiceDriver {
     use crate::tool_executor::{AgentFrame, Toolset};
     use lk_agents_abi::agent::{
         AgentCallbacks, AgentDefinition, FunctionToolInfo, OutputSpec, Retries,
@@ -608,11 +609,16 @@ fn body_question_driver() -> VoiceDriver {
     });
     driver.activity.toolset =
         Arc::new(Toolset { agent: Some(Arc::new(frame)), ..Default::default() });
+    driver
+}
+
+fn body_question_driver() -> VoiceDriver {
+    let mut driver = booking_driver();
     driver.retain_body_question("body-output", "body-question", "body-call", "Which date?");
     driver
         .session
         .experts
-        .open("body-output", crate::experts::ExpertTool::local(endpoint, "booking"));
+        .open("body-output", crate::experts::ExpertTool::local("local://booking", "booking"));
     driver.session.experts.ask("body-output", "body-question", "Which date?".into(), true, None);
     driver
 }
@@ -734,4 +740,90 @@ fn an_interrupted_readback_stays_open_until_a_complete_prompt_is_delivered() {
     assert_eq!(presentations.len(), 1);
     input::apply(&mut state, presentations).unwrap();
     assert_eq!(input::candidates(&state).len(), 1, "the same request can receive a full retry");
+}
+
+fn remote(request: &str) -> InputRequestRef {
+    InputRequestRef::RemoteTask {
+        remote_id: "restaurant".into(),
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef {
+            context_id: "conversation".into(),
+            task_id: request.into(),
+        },
+        request_id: request.into(),
+    }
+}
+
+/// Model-worded questions of the `booking` expert, one per delegation, asked in one prompt cut
+/// after `heard`; returns the presentations the cut step reported.
+fn cut_prompt(
+    questions: &[(&str, &str)],
+    heard: &str,
+) -> (VoiceDriver, Vec<(Vec<InputRequestRef>, String)>) {
+    let mut driver = booking_driver();
+    for (output_id, question) in questions {
+        let tool = crate::experts::ExpertTool::local("local://booking", "booking");
+        driver.session.experts.open(output_id, tool);
+        let reference = Some(remote(output_id));
+        driver.session.experts.ask(output_id, output_id, (*question).into(), false, reference);
+    }
+    driver.try_present_experts(Ts::ZERO);
+    let speech = driver.activity.speech_scheduler.speech_ids().next().expect("one prompt");
+    driver.activity.speech_scheduler.speech_mut(speech).unwrap().authorize_generation();
+    let mut cut = message("cut", Role::Assistant, heard);
+    cut.interrupted = true;
+    driver.step_spoken(Ts::ZERO, speech, 1, true, false, false, Some(Box::new(cut)));
+    let presented = driver
+        .take_outbox()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            VoiceEffect::InputPresented { requests, message_id } => Some((requests, message_id)),
+            _ => None,
+        })
+        .collect();
+    (driver, presented)
+}
+
+fn asked_next(driver: &mut VoiceDriver) -> Vec<String> {
+    let tools = driver.activity.expert_tools();
+    let floor = crate::experts::Floor { tools: &tools, free: true, task: false };
+    match driver.session.experts.next(floor) {
+        Some(crate::experts::Presentation::Questions(asked)) => {
+            asked.into_iter().map(|q| q.output_id).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_question_cut_before_its_last_words_is_presented_and_asked_again_unless_answered() {
+    let (mut driver, presented) = cut_prompt(
+        &[("flight", "Which day would you like to fly out to Lisbon?")],
+        "Which day would you like to fly out",
+    );
+    assert_eq!(presented, [(vec![remote("flight")], "cut".to_owned())]);
+    assert_eq!(asked_next(&mut driver), ["flight"]);
+}
+
+#[test]
+fn a_cut_pair_presents_the_question_heard_whole_and_asks_only_the_other_again() {
+    let questions =
+        [("friday", "How many people for Friday?"), ("saturday", "How many for Saturday?")];
+    let (mut driver, presented) = cut_prompt(&questions, "How many people for Friday?");
+    assert_eq!(presented, [(vec![remote("friday")], "cut".to_owned())]);
+    driver.session.experts.person_turn();
+    assert_eq!(asked_next(&mut driver), ["saturday"]);
+}
+
+#[test]
+fn a_cut_question_whose_answer_was_routed_is_not_asked_again() {
+    let (mut driver, _) =
+        cut_prompt(&[("flight", "Which day would you like to fly out to Lisbon?")], "Which day");
+    let answer = message("tuesday", Role::User, "Tuesday");
+    let admission = lk_agents_abi::session::InputAdmission {
+        requests: vec![remote("flight")],
+        ..Default::default()
+    };
+    driver.input_reserved(answer, admission);
+    driver.session.experts.person_turn();
+    assert_eq!(asked_next(&mut driver), Vec::<String>::new());
 }

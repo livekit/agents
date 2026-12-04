@@ -924,8 +924,9 @@ impl VoiceDriver {
         // A realtime generation moves the agent's state before it adds the messages; the pipeline
         // adds its message first.
         let realtime = kind == Some(SpeechKind::Realtime);
+        let exact = kind == Some(SpeechKind::Say);
         if !realtime {
-            self.commit_spoken(speech, item.take(), !interrupted);
+            self.commit_spoken(speech, item.take(), !interrupted, exact);
         }
         self.activity.speech_scheduler.spoken(speech, now);
         // A blocked current speech's step ending is what a pause from inside its tool waits on.
@@ -948,37 +949,35 @@ impl VoiceDriver {
                 .detection_enabled(),
         };
         self.apply_end_of_speech(now, eos);
-        self.commit_spoken(speech, item, !interrupted);
+        self.commit_spoken(speech, item, !interrupted, exact);
         self.session.experts.presentation_ended(speech);
         self.local_input_presentation_ended(speech);
     }
 
     /// A step's words: into the record, or only told to the handle under `add_to_chat_ctx=False`.
+    /// Any words heard are a receipt for each question they delivered; `exact` text is all or
+    /// nothing.
     fn commit_spoken(
         &mut self,
         speech: SpeechId,
         item: Option<(ChatItem, Source)>,
         complete: bool,
+        exact: bool,
     ) {
         let Some((item, source)) = item else { return };
         if self.activity.speech_scheduler.add_to_chat_ctx(speech) {
-            let message_id = item
+            let receipt = item
                 .as_message()
-                .filter(|message| {
-                    complete
-                        && !message.interrupted
-                        && message.role == Role::Assistant
-                        && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-                })
-                .map(|message| message.id.clone());
-            let expert = match message_id {
-                Some(_) => self.session.experts.delivered(speech),
-                None => Vec::new(),
-            };
+                .filter(|message| message.role == Role::Assistant)
+                .and_then(|message| {
+                    let text = message.raw_text_content().filter(|text| !text.trim().is_empty())?;
+                    Some((message.id.clone(), text, !complete || message.interrupted))
+                });
             self.commit_item(item, source, Visibility::Both);
-            if let Some(message_id) = message_id {
-                let mut requests = self.local_input_presented(speech, &message_id);
-                requests.extend(expert);
+            if let Some((message_id, text, cut)) = receipt {
+                let heard = |questions| crate::experts::heard(questions, &text, cut, exact);
+                let mut requests = self.local_input_presented(speech, &message_id, heard);
+                requests.extend(self.session.experts.delivered(speech, heard));
                 requests.sort();
                 requests.dedup();
                 if !requests.is_empty() {

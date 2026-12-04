@@ -8,7 +8,7 @@ use super::voice_task::VoiceTaskId;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::VoiceDriver;
 use crate::agent_session::effects::VoiceEffect;
-use crate::experts::Floor;
+use crate::experts::{Floor, Heard};
 use crate::trace::ToolStep;
 use lk_agents_abi::agent::run::RunInputRequirement;
 use lk_agents_abi::session::{
@@ -182,17 +182,23 @@ impl VoiceDriver {
         self.session.local_inputs.presentations.entry(speech).or_default().push(request_id);
     }
 
+    /// The questions the person received, whole or in part, keep `message_id` as their delivery.
     pub(crate) fn local_input_presented(
         &mut self,
         speech: SpeechId,
         message_id: &str,
+        heard: impl FnOnce(usize) -> Vec<Heard>,
     ) -> Vec<InputRequestRef> {
         let requests = self.session.local_inputs.presentations.remove(&speech).unwrap_or_default();
+        let heard = heard(requests.len());
         let mut references = Vec::new();
-        for request_id in requests {
+        for (request_id, heard) in requests.into_iter().zip(heard) {
             let Some(request) = self.session.local_inputs.requests.get_mut(&request_id) else {
                 continue;
             };
+            if heard == Heard::Unheard {
+                continue;
+            }
             match &request.registration {
                 Registration::Ready(reference) | Registration::PresentedReference(reference) => {
                     references.push(reference.clone());
