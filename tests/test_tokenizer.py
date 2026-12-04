@@ -253,6 +253,17 @@ async def test_streamed_blingfire_sent_tokenizer_keeps_turkish_address():
     ]
 
 
+async def test_streamed_blingfire_sent_tokenizer_waits_after_abbreviation_and_space():
+    # the separating space ends the first chunk: it must not commit "... Cad." early
+    stream = blingfire.SentenceTokenizer(retain_format=True).stream()
+    stream.push_text("Kartınız Bağdat Cad. ")
+    stream.push_text("No: 12 Kadıköy adresine bugün kargoya verildi.")
+    stream.end_input()
+
+    tokens = [ev.token async for ev in stream]
+    assert tokens == ["Kartınız Bağdat Cad. No: 12 Kadıköy adresine bugün kargoya verildi."]
+
+
 def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
     # with the default min_sentence_len the pieces were merged back with spaces
     text = "That is amazing!!! I cannot believe it happened today."
