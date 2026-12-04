@@ -1,0 +1,45 @@
+tests/test_plugin_google_realtime.py
+  s_64f4ed07eec395::t_c6b562c634f5bd 560,577,603-609
+  s_64f4ed07eec395::t_f3de5bc3558203 479,482,561-576,578-602,610-701
+livekit-agents/livekit/agents/inference/_realtime_models.py
+  s_64f4ed07eec395::t_f3de5bc3558203 15
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt_streaming.py
+  s_64f4ed07eec395::t_f3de5bc3558203 587-588,1011,1015-1028,1410-1412
+tests/test_inference_model_string.py
+  s_64f4ed07eec395::t_f3de5bc3558203 33
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_64f4ed07eec395::t_f3de5bc3558203 1686-1687,1734-1739
+examples/homepage/livekit-expert/knowledge_base/products/livekit-inference.md
+  s_64f4ed07eec395::t_f3de5bc3558203 25
+tests/test_stt_usage_on_close.py
+  s_64f4ed07eec395::t_f3de5bc3558203 1-75
+livekit-plugins/livekit-plugins-deepgram/livekit/plugins/deepgram/stt_v2.py
+  s_64f4ed07eec395::t_f3de5bc3558203 493,564-566
+tests/test_plugin_deepgram_stt.py
+  s_64f4ed07eec395::t_f3de5bc3558203 566-657
+livekit-agents/livekit/agents/inference/tts.py
+  s_64f4ed07eec395::t_f3de5bc3558203 229-240,251
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/realtime/realtime_api.py
+  s_64f4ed07eec395::t_f3de5bc3558203 162-193,375,381-382,475-483,568-573,737-741,750-753,841-858,877,886-889,899,1308-1309,1887
+  s_64f4ed07eec395::t_c6b562c634f5bd 885,891-893
+tests/test_inference_tts.py
+  s_64f4ed07eec395::t_f3de5bc3558203 327-340
+tests/test_plugin_sarvam_stt_streaming.py
+  s_64f4ed07eec395::t_f3de5bc3558203 4,7,73,2295-2485
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bf3e3b0458bc78bdf71613a3713b73d6412a2c64",
+  "prompts": {},
+  "sessions": {
+    "s_64f4ed07eec395": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e9f7-b2d8-7663-a1e4-d6ecad76c415",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
