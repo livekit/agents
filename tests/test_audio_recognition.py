@@ -16,6 +16,7 @@ from livekit.agents.inference.eot.base import (
     TurnDetectorOptions,
     _BaseStreamingTurnDetectorStream,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.utils import aio
 from livekit.agents.vad import VADEvent, VADEventType
 from livekit.agents.voice.agent import ModelSettings
@@ -111,8 +112,8 @@ async def test_aclose_propagates_cancellation_while_waiting_for_turn_task(task_a
 @pytest.mark.parametrize(
     ("task_attr", "warning"),
     [
-        ("_commit_user_turn_atask", "error while committing the final user turn on close"),
-        ("_end_of_turn_task", "error while completing the final user turn on close"),
+        ("_commit_user_turn_atask", "failed to commit the final user turn while closing"),
+        ("_end_of_turn_task", "failed to complete the final user turn while closing"),
     ],
 )
 async def test_aclose_logs_failed_turn_task(
@@ -128,8 +129,9 @@ async def test_aclose_logs_failed_turn_task(
     with caplog.at_level(logging.WARNING, logger="livekit.agents"):
         await ar._aclose()
 
-    [record] = [r for r in caplog.records if r.getMessage() == f"{warning}: RuntimeError"]
+    [record] = [r for r in caplog.records if r.getMessage() == warning]
     assert record.exc_info is None
+    assert record.__dict__[ATTR_ERROR_TYPE] == "RuntimeError"
 
 
 @pytest.mark.parametrize(("is_recording", "expected_end_count"), [(True, 1), (False, 0)])

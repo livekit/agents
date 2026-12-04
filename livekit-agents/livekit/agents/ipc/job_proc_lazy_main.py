@@ -143,12 +143,15 @@ def proc_main(args: ProcStartArgs) -> None:
         frame = frames.get(t.ident)  # type: ignore
 
         logger.warning(
-            f"non-daemon thread `{t.name}` may prevent the process from exiting",
+            "non-daemon thread may prevent the process from exiting",
             extra={"thread_id": t.native_id, "thread_name": t.name},
         )
 
         if frame is not None:
-            logger.warning("stack for `%s`:\n%s", t.name, "".join(traceback.format_stack(frame)))
+            logger.debug(
+                "non-daemon thread stack",
+                extra={"thread_name": t.name, "stack": "".join(traceback.format_stack(frame))},
+            )
 
     log_handler.close()
     if job_proc.failed:
@@ -190,7 +193,10 @@ class _InfClient(InferenceExecutor):
     def _on_inference_response(self, resp: InferenceResponse) -> None:
         fut = self._active_requests.pop(resp.request_id, None)
         if fut is None:
-            logger.warning("received unexpected inference response", extra={"resp": resp})
+            logger.warning(
+                "discarded inference response for an unknown request",
+                extra={"request_id": resp.request_id},
+            )
             return
 
         with contextlib.suppress(asyncio.InvalidStateError):
@@ -261,7 +267,11 @@ class _JobTokenClient:
             if isinstance(res, asyncio.CancelledError):
                 raise res
             if isinstance(res, BaseException):
-                logger.warning("failed to get a job token, retrying", extra={"error": str(res)})
+                logger.warning(
+                    "failed to get a job token, retrying",
+                    extra={"retry_delay_s": _JOB_TOKEN_RETRY_DELAY},
+                    exc_info=res,
+                )
                 return _JOB_TOKEN_RETRY_DELAY
 
         # the floor keeps a bad expiry from the server from making this a busy loop
@@ -546,8 +556,8 @@ class _JobProc:
             await asyncio.sleep(10)
             if not self._ctx_connect_called and not self._ctx_shutdown_called:
                 logger.warning(
-                    "The room connection was not established within 10 seconds after calling job_entry. "  # noqa: E501
-                    "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started."
+                    "the room connection was not established within 10 seconds after calling job_entry. "
+                    "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"
                 )
 
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
@@ -574,8 +584,8 @@ class _JobProc:
                     return
 
                 logger.warning(
-                    "The job task completed without establishing a connection or performing a proper shutdown. "  # noqa: E501
-                    "Ensure that job_ctx.connect()/job_ctx.shutdown() is called and the job is correctly finalized."  # noqa: E501
+                    "the job task completed without establishing a connection or performing a proper shutdown. "
+                    "Ensure that job_ctx.connect()/job_ctx.shutdown() is called and the job is correctly finalized"
                 )
 
         job_entry_task.add_done_callback(_on_entry_done)
@@ -638,9 +648,8 @@ class _JobProc:
                 )
             except asyncio.TimeoutError:
                 logger.error(
-                    "AgentSession.aclose() timed out after %.1fs; "
-                    "proceeding with shutdown so registered callbacks still run.",
-                    _SESSION_ACLOSE_TIMEOUT,
+                    "AgentSession shutdown timed out; running registered shutdown callbacks",
+                    extra={"timeout_s": _SESSION_ACLOSE_TIMEOUT},
                 )
 
         if self._session_end_fnc:
@@ -655,7 +664,10 @@ class _JobProc:
                     )
                 except asyncio.TimeoutError as e:
                     trace_utils.record_exception(span, e)
-                    logger.error("on_session_end timed out after %ds", self._session_end_timeout)
+                    logger.error(
+                        "session-end callback timed out",
+                        extra={"timeout_s": self._session_end_timeout},
+                    )
                 except Exception as e:
                     trace_utils.record_exception(span, e)
                     logger.exception("error while executing the on_session_end callback")
@@ -722,9 +734,7 @@ class _JobProc:
             for name, result in zip(callback_names, results, strict=True):
                 if isinstance(result, BaseException):
                     logger.error(
-                        "error while running the shutdown callback %s",
-                        name,
-                        exc_info=result,
+                        "shutdown callback failed", exc_info=result, extra={"callback_name": name}
                     )
         except Exception:
             logger.exception("error while shutting down the job")
@@ -755,7 +765,10 @@ class _JobProc:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
-                logger.warning("simulator did not finalize within %.1fs", self._session_end_timeout)
+                logger.warning(
+                    "simulator did not finalize in time",
+                    extra={"timeout_s": self._session_end_timeout},
+                )
         finally:
             room.off("participant_disconnected", _check_simulator_left)
             room.off("disconnected", _check_simulator_left)
