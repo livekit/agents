@@ -42,15 +42,23 @@ _NON_SPACE_RE = re.compile(r"\S")
 
 
 def _ends_in_non_final_abbreviation(text: str, end: int) -> bool:
-    # keep the boundary when nothing follows it: there is nothing to join, and the
-    # last sentence must still go through the newline normalization in _split_sentences
-    if not _NON_SPACE_RE.search(text, end):
-        return False
     # the entries are short, so look at the last few characters before `end`; the
     # lookbehind still sees the character before the window, so a word cut by the
     # window does not match
     m = _ABBREVIATION_AT_END_RE.search(text, max(0, end - 16), end)
     return m is not None and m.group(1) in _NON_FINAL_ABBREVIATIONS
+
+
+def _joins_next_sentence(text: str, end: int, retain_format: bool) -> bool:
+    if not _ends_in_non_final_abbreviation(text, end):
+        return False
+    if _NON_SPACE_RE.search(text, end):
+        return True
+    # only whitespace follows. With retain_format it would come out as a token of its
+    # own, and a stream commits the sentence before it as soon as a second token exists,
+    # so keep the whitespace in the sentence. Without retain_format it is dropped, and
+    # keeping the boundary sends the sentence through the newline normalization below
+    return retain_format
 
 
 def _split_sentences(
@@ -64,7 +72,7 @@ def _split_sentences(
     # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. as a
     # sentence terminator, so also end a sentence after a danda followed by whitespace
     ends = sorted(
-        {end for _, end in offsets if not _ends_in_non_final_abbreviation(text, end)}
+        {end for _, end in offsets if not _joins_next_sentence(text, end, retain_format)}
         | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
     )
 
