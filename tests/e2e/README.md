@@ -177,7 +177,7 @@ The models tell intents apart by the exact words and how many times the person s
 
 - **A desk**: `flights = world.desk("flights")`. Every desk is its own process. The front desk can call every desk that no other desk calls.
 - **A chain**: `payments = world.desk("payments")`, then `flights = world.desk("flights", calls=[payments])`. Desks start callees first. In the scenario, `await flight.delegate(payments, "Charge 240 euros for the Lisbon flight")` makes the flights desk's model call the payments desk; `charge = await payments.task()` is the lower task. The person can answer the lower task directly (`answers=charge`); the answer travels through the middle desk by the IDs each model was shown.
-- **Inbox modes**: `world.desk("flights", inbox="live")`, or `"queue"` (the default) or `"batch"`. Use `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` to run one scenario on each.
+- **Inbox modes**: `world.desk("flights", inbox="live")`, or `"queue"` (the default) or `"batch"`. Use `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` to run one scenario on each. A `queue` or `batch` desk takes one turn at a time: a message for one of its tasks arrives only once the tool of the task before it returned (`ask`, `finish` or `fail`), also when that task was canceled.
 - **The front desk's text inbox**: `world.front_inbox = "live"`, set before the world starts. The default is `"queue"`.
 - **A desk tool that cannot stop**: `world.desk("flights", finishes_when_cancelled=True)` keeps taking its steps after a cancel, as a business step that is already under way.
 

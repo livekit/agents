@@ -2,6 +2,8 @@
 own processes. Models and desk tools take real time and act only on what the framework shows
 them (`framework/world.py`, `framework/policy.py`). Case IDs are those of `docs/delegation.md`."""
 
+import asyncio
+
 import pytest
 
 from .framework.director import Desk, Task
@@ -9,6 +11,8 @@ from .framework.world import Call, World
 
 FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
+FRIDAY_BOOKED = "Your table on Friday is booked."
+SATURDAY_BOOKED = "Your table on Saturday is booked."
 CANCELLED = "The task is cancelled; it has stopped."
 GROUPED = pytest.mark.choice(
     "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
@@ -17,8 +21,8 @@ GROUPED = pytest.mark.choice(
 
 
 async def dinners(call: Call, restaurant: Desk) -> Task:
-    """Friday's and Saturday's dinners on one queue desk: Saturday's request waits behind
-    Friday's turn, so it reaches the desk once Friday's tool returns."""
+    """Friday's and Saturday's dinners on one queue desk. The desk takes one turn at a time: a
+    message for one task reaches it once the other task's tool returned (asked or finished)."""
     await call.say("Book dinner on Friday", starts=restaurant)
     friday = await restaurant.task()
     await call.say("Book dinner on Saturday", starts=restaurant)
@@ -137,6 +141,8 @@ async def test_q1_two_tasks_questions_are_asked_together(world: World) -> None:
         assert await call.hear() == "Yes, there is parking."
         assert await call.hear() == f"{FRIDAY} {SATURDAY}"
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
+        # the two answers reach the desk in either order, each once the other's turn ended
+        await asyncio.gather(friday.finish(FRIDAY_BOOKED), saturday.finish(SATURDAY_BOOKED))
         assert await friday.received() == ["Book dinner on Friday", "Six Friday, four Saturday"]
         assert await saturday.received() == [
             "Book dinner on Saturday",
@@ -160,6 +166,8 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
 
         await call.say("Six for Friday", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six for Friday"]
+        await friday.finish(FRIDAY_BOOKED)
+        assert await call.hear() == FRIDAY_BOOKED
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]
         await call.say("Four for Saturday", answers=saturday)
         assert await saturday.received() == ["Book dinner on Saturday", "Four for Saturday"]
@@ -199,6 +207,8 @@ async def test_six_for_both_answers_both_questions(world: World) -> None:
         assert await call.hear() == f"{FRIDAY} {SATURDAY}"
 
         await call.say("Six for both", answers=(friday, saturday))
+        # the two answers reach the desk in either order, each once the other's turn ended
+        await asyncio.gather(friday.finish(FRIDAY_BOOKED), saturday.finish(SATURDAY_BOOKED))
         assert await friday.received() == ["Book dinner on Friday", "Six for both"]
         assert await saturday.received() == ["Book dinner on Saturday", "Six for both"]
 
@@ -251,8 +261,10 @@ async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(world: World) -> 
         assert await friday.received() == ["Book dinner on Friday", "Yes"]
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]
         assert await call.hear() == "A table for four on Saturday at eight, is that right?"
-        await call.say("Yes", answers=saturday)
-        assert await saturday.received() == ["Book dinner on Saturday", "Yes"]
+        await friday.finish(FRIDAY_BOOKED)
+        assert await call.hear() == FRIDAY_BOOKED
+        await call.say("Yes, that's right", answers=saturday)
+        assert await saturday.received() == ["Book dinner on Saturday", "Yes, that's right"]
 
 
 async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_follow_up(
@@ -585,6 +597,8 @@ async def test_s2_canceling_one_task_leaves_the_other_running(world: World) -> N
         await call.say("Forget Saturday", cancels=saturday)
         assert await call.hear() == CANCELLED
         await saturday.reached("canceled")
+        # the canceled task's business step returns; its turn then ends and frees the desk
+        await saturday.finish("Saturday's table is booked.")
         await call.say("Six", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six"]
         assert await friday.state() != "canceled"
