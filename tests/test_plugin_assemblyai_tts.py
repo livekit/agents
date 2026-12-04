@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import struct
 import time
 from dataclasses import dataclass, field
@@ -37,6 +38,56 @@ def _pcm(num_bytes: int, seed: int) -> bytes:
     return struct.pack(f"<{samples}h", *(((i * 97 + seed) % 2000) - 1000 for i in range(samples)))
 
 
+# the languages assemblyai-tts-1 speaks, and is the default model of; the others default
+# to assemblyai-tts-1-1
+TTS_1_LANGUAGES = ("english", "spanish", "german", "french", "italian", "portuguese")
+
+
+def _session_model(params: dict[str, str]) -> str:
+    """Begin.configuration.model: the model `model_id` names, else the language's default."""
+    language = params.get("language", "english")
+    default = "assemblyai-tts-1" if language in TTS_1_LANGUAGES else "assemblyai-tts-1-1"
+    model = params.get("model_id")
+    return default if model in (None, "latest") else model
+
+
+_HAN_KANA = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+# a Han, hiragana or katakana character, a run of other letters or digits, or a mark
+_UNIT_PIECE = re.compile(rf"[{_HAN_KANA}]|(?:(?![{_HAN_KANA}])\w)+|\W")
+_OPENING_MARKS = '「『（([{"“‘'
+
+
+def _word_units(text: str, language: str) -> list[str]:
+    """The units of a WordBoundaries frame, as the API reference defines them.
+
+    Whitespace-delimited tokens; in Japanese, Chinese and Cantonese each Han or kana
+    character is a unit, a run of other letters or digits stays whole, and a mark joins a
+    neighbour (an opening bracket or quote the unit after it, any other the unit before).
+    """
+    tokens = text.split()
+    if language not in ("japanese", "chinese", "cantonese"):
+        return tokens
+    units: list[str] = []
+    for token in tokens:
+        token_units: list[str] = []
+        prefix = ""
+        for piece in _UNIT_PIECE.findall(token):
+            if piece.isalnum():
+                token_units.append(prefix + piece)
+                prefix = ""
+            elif piece in _OPENING_MARKS or not token_units:
+                prefix += piece
+            else:
+                token_units[-1] += piece
+        if prefix:
+            if token_units:
+                token_units[-1] += prefix
+            else:
+                token_units.append(prefix)
+        units.extend(token_units)
+    return units
+
+
 @dataclass
 class _Session:
     params: dict[str, str]
@@ -49,7 +100,7 @@ class _FakeServer:
     """A local stand-in for wss://tts.us.assemblyai.com/v1/ws.
 
     Each Flush is answered with `frames_per_request` Audio frames, a FlushDone and
-    (unless disabled) a WordBoundaries frame with one entry per whitespace token. The
+    (unless disabled) a WordBoundaries frame with one entry per unit (_word_units()). The
     remaining knobs reproduce the orderings the protocol allows and the plugin must survive.
 
     `flush_id_model` picks how request ids continue after a Cancel:
@@ -153,6 +204,7 @@ class _FakeServer:
                 "configuration": {
                     "voice": session.params.get("voice_id", "jane"),
                     "language": session.params.get("language", "english"),
+                    "model": _session_model(session.params),
                     "sample_rate": int(session.params.get("sample_rate", SAMPLE_RATE)),
                     "encoding": session.params.get("encoding"),
                     "inactivity_timeout": None,
@@ -176,7 +228,8 @@ class _FakeServer:
         state = {"flush_id": 0, "timeline_ms": 0, "in_flight": 0}
         buffer: list[str] = []
         queue: asyncio.Queue[tuple[int | None, str] | None] = asyncio.Queue()
-        worker = asyncio.create_task(self._synthesize(ws, queue, state))
+        language = session.params.get("language", "english")
+        worker = asyncio.create_task(self._synthesize(ws, queue, state, language))
 
         try:
             async for msg in ws:
@@ -217,7 +270,7 @@ class _FakeServer:
                         self.word_boundaries_after_cancelled = False
                         for held in self._held_word_boundaries:
                             await ws.send_json(held)
-                    worker = asyncio.create_task(self._synthesize(ws, queue, state))
+                    worker = asyncio.create_task(self._synthesize(ws, queue, state, language))
                 elif kind == "Terminate":
                     break
         finally:
@@ -230,6 +283,7 @@ class _FakeServer:
         ws: web.WebSocketResponse,
         queue: asyncio.Queue[tuple[int | None, str] | None],
         state: dict[str, int],
+        language: str,
     ) -> None:
         late: dict[str, Any] | None = None
         while True:
@@ -277,7 +331,7 @@ class _FakeServer:
             if self.word_boundaries and not (
                 dropped is True or (isinstance(dropped, set) and flush_id in dropped)
             ):
-                tokens = text.split()
+                tokens = _word_units(text, language)
                 step = duration_ms // max(len(tokens), 1)
                 word_boundaries = {
                     "type": "WordBoundaries",
@@ -333,10 +387,13 @@ def _strip_padding(audio: bytes, expected_len: int) -> bytes:
 
 def test_voice_and_language() -> None:
     from livekit.plugins.assemblyai import TTS
+    from livekit.plugins.assemblyai.tts import _voice_id
 
-    # nothing given: Audrey, and the server's default language (English)
+    # nothing given: Audrey, the server's default language (English) and its default model
     tts = TTS(api_key="k")
-    assert (tts._opts.voice, tts._opts.language, tts.model) == (AUDREY, None, "assemblyai-tts-1")
+    assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (None, None, None)
+    assert _voice_id(tts._opts) == AUDREY
+    assert tts.model == "unknown"  # until the server names it in Begin
 
     # voices pass through; the language is never inferred from one
     tts = TTS(api_key="k", voice=" aai-vera ")
@@ -346,8 +403,8 @@ def test_voice_and_language() -> None:
     for language in ("spanish", "Spanish", "es", "es-MX", "spa"):
         assert TTS(api_key="k", language=language)._opts.language == "spanish"
     assert TTS(api_key="k", language="pt-BR")._opts.language == "portuguese"
-    # a language the service may add later passes through
     assert TTS(api_key="k", language="ja")._opts.language == "japanese"
+    # a language the service may add later passes through
     assert TTS(api_key="k", language="Klingon")._opts.language == "klingon"
 
     with pytest.raises(ValueError, match="voice"):
@@ -356,13 +413,64 @@ def test_voice_and_language() -> None:
         TTS(api_key="k", language="")
 
 
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        # Cantonese has its own language name; Hong Kong and Macau Chinese are read as it
+        ("yue", "cantonese"),
+        ("yue-HK", "cantonese"),
+        ("zh-HK", "cantonese"),
+        ("zh_hk", "cantonese"),
+        ("zh-Hant-HK", "cantonese"),
+        ("zh-MO", "cantonese"),
+        ("Cantonese", "cantonese"),
+        # every other Chinese code is Mandarin
+        ("zh", "chinese"),
+        ("zh-CN", "chinese"),
+        ("zh-TW", "chinese"),
+        ("zh-Hant", "chinese"),
+        ("cmn", "chinese"),
+        # Bokmål, Nynorsk and the macrolanguage are all the API's Norwegian
+        ("no", "norwegian"),
+        ("nb", "norwegian"),
+        ("nb-NO", "norwegian"),
+        ("nn", "norwegian"),
+        ("norwegian", "norwegian"),
+        # the current and the former code for Hebrew
+        ("he", "hebrew"),
+        ("he-IL", "hebrew"),
+        ("iw", "hebrew"),
+        ("iw-IL", "hebrew"),
+        # the other new languages go through LanguageCode
+        ("vi", "vietnamese"),
+        ("sv", "swedish"),
+        ("nl", "dutch"),
+        ("ru", "russian"),
+        ("da", "danish"),
+        ("hi", "hindi"),
+        ("ar", "arabic"),
+        ("ro", "romanian"),
+        ("fi", "finnish"),
+        ("ko", "korean"),
+        ("ur", "urdu"),
+        ("ca", "catalan"),
+        ("tr", "turkish"),
+        ("af", "afrikaans"),
+    ],
+)
+def test_language_codes_map_to_the_api_names(language: str, expected: str) -> None:
+    from livekit.plugins.assemblyai.tts import _language_name
+
+    assert _language_name(language) == expected
+
+
 def test_custom_voice_and_model() -> None:
     from livekit.plugins.assemblyai import TTS
 
     # a custom voice is a voice like any other; it speaks its clip's language by default
     clone = "01a142a4-66f3-7315-b15f-668b6edfb595"
     tts = TTS(api_key="k", voice=f" {clone} ")
-    assert (tts._opts.voice, tts._opts.language, tts.model) == (clone, None, "assemblyai-tts-1")
+    assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (clone, None, None)
 
     tts = TTS(api_key="k", voice="my-voice", language="es", model="latest")
     assert (tts._opts.voice, tts._opts.language, tts.model) == ("my-voice", "spanish", "latest")
@@ -379,8 +487,12 @@ def test_update_options() -> None:
     assert (tts._opts.voice, tts._opts.language, tts.model) == ("clone", "french", "latest")
     tts.update_options(language=None)  # back to the server's default
     assert (tts._opts.voice, tts._opts.language) == ("clone", None)
+    tts.update_options(voice=None, model=None)  # back to the defaults
+    assert (tts._opts.voice, tts._opts.model, tts.model) == (None, None, "unknown")
     with pytest.raises(ValueError, match="voice"):
         tts.update_options(voice=" ")
+    with pytest.raises(ValueError, match="model"):
+        tts.update_options(model="")
 
 
 def test_invalid_sample_rate() -> None:
@@ -421,23 +533,60 @@ def test_split_request_text() -> None:
     assert all(len(p) <= _MAX_REQUEST_CHARS for p in pieces)
     assert " ".join(pieces) == words
 
-    # a run the server can't speak in one piece is broken up, in code points
-    from livekit.plugins.assemblyai.tts import _MAX_UNBROKEN_CHARS
+    # a long run without spaces is sent whole: the server speaks it
+    blob = "é" * 85
+    assert _split_request_text(f"The digest is {blob}.") == [f"The digest is {blob}."]
 
-    blob = "é" * (2 * _MAX_UNBROKEN_CHARS + 5)
-    pieces = _split_request_text(blob)
-    assert all(len(p) <= _MAX_REQUEST_CHARS for p in pieces)
-    assert [len(run) for p in pieces for run in p.split()] == [
-        _MAX_UNBROKEN_CHARS,
-        _MAX_UNBROKEN_CHARS,
-        5,
-    ]
+    # text written without spaces is cut at the limit, in code points
+    chinese = "我用拍照。" * 900  # 4500 chars
+    pieces = _split_request_text(chinese)
+    assert [len(p) for p in pieces] == [_MAX_REQUEST_CHARS, _MAX_REQUEST_CHARS, 500]
+    assert "".join(pieces) == chinese
+
     # any whitespace is a place to cut, not just a space
-    lines = "\n".join(["w" * (_MAX_UNBROKEN_CHARS - 1)] * 100)
+    lines = "\n".join(["w" * 39] * 100)
     pieces = _split_request_text(lines)
     assert len(pieces) > 1
     assert all(len(p) <= _MAX_REQUEST_CHARS for p in pieces)
-    assert [len(run) for p in pieces for run in p.split()] == [_MAX_UNBROKEN_CHARS - 1] * 100
+    assert [len(run) for p in pieces for run in p.split()] == [39] * 100
+
+
+@pytest.mark.parametrize(
+    ("text", "units", "expected"),
+    [
+        # space-separated text: each word with the space after it, as before
+        (
+            "Hi, thanks for calling.",
+            ["Hi,", "thanks", "for", "calling."],
+            ["Hi, ", "thanks ", "for ", "calling. "],
+        ),
+        # Chinese and Japanese: units cut inside a run without spaces, which stays unspaced
+        (
+            "我用iPhone15拍照。",
+            ["我", "用", "iPhone15", "拍", "照。"],
+            ["我", "用", "iPhone15", "拍", "照。"],
+        ),
+        (
+            "今日は 晴れ",
+            ["今", "日", "は", "晴", "れ"],
+            ["今", "日", "は ", "晴", "れ"],
+        ),
+        # the spacing of the text sent is kept
+        ("one  two\nthree", ["one", "two", "three"], ["one  ", "two\n", "three "]),
+        # text the units leave out at the end stays with the last one
+        ("one two three", ["one", "two"], ["one ", "two three "]),
+        # a unit that is not in the text: it and the rest each get a space, as the server sent
+        ("one two three", ["one", "too", "three"], ["one ", "too ", "three "]),
+        ("anything", [], []),
+    ],
+    ids=["english", "chinese", "japanese", "spacing", "remainder", "mismatch", "no-units"],
+)
+def test_word_texts_are_sliced_from_the_request(
+    text: str, units: list[str], expected: list[str]
+) -> None:
+    from livekit.plugins.assemblyai.tts import _word_texts
+
+    assert _word_texts(text, units) == expected
 
 
 # --- streaming -------------------------------------------------------------------------
@@ -453,8 +602,8 @@ async def test_stream_sends_one_request_per_sentence() -> None:
 
     session = srv.sessions[0]
     assert session.authorization == "test-key"  # raw key, no "Bearer"
+    # no model_id: the server runs the default model of the session's language
     assert session.params == {
-        "model_id": "assemblyai-tts-1",
         "voice_id": "aai-anna",
         "language": "english",
         "sample_rate": "24000",
@@ -471,7 +620,10 @@ async def test_stream_sends_one_request_per_sentence() -> None:
     assert len(segments) == 1
 
     # word timings are moved from the session timeline onto the segment's own audio
-    assert "".join(timed) == "Hi, thanks for calling. How can I help you today? "
+    assert [str(t) for t in timed] == [
+        *("Hi, ", "thanks ", "for ", "calling. "),
+        *("How ", "can ", "I ", "help ", "you ", "today? "),
+    ]
     starts = [w.start_time for w in timed]
     assert starts == sorted(starts)
     assert starts[0] == pytest.approx(0.0)
@@ -630,13 +782,120 @@ async def test_voice_and_model_are_sent_at_connect() -> None:
         await _speak(tts, ["Hello."])
         tts.update_options(voice="aai-jane", model="assemblyai-tts-1")
         await _speak(tts, ["Hello again."])
+        tts.update_options(model=None)
+        await _speak(tts, ["And again."])
         await tts.aclose()
 
     keys = ("voice", "voice_id", "language", "model_id")
     assert [tuple(s.params.get(k) for k in keys) for s in srv.sessions] == [
         (None, "clone", None, "some-model"),
         (None, "aai-jane", None, "assemblyai-tts-1"),
+        (None, "aai-jane", None, None),
     ]
+
+
+async def test_model_is_left_to_the_server_unless_set() -> None:
+    async with _FakeServer() as srv:
+        tts = _make_tts(srv, language="ja")
+        assert tts.model == "unknown"
+        await _speak(tts, ["こんにちは。"])
+        # the server ran the language's default model and named it in Begin
+        assert tts.model == "assemblyai-tts-1-1"
+
+        tts.update_options(language="es")
+        assert tts.model == "unknown"  # not known for the new options until Begin
+        await _speak(tts, ["Hola."])
+        assert tts.model == "assemblyai-tts-1"
+
+        tts.update_options(model="latest")
+        assert tts.model == "latest"
+        await _speak(tts, ["Hola otra vez."])
+        assert tts.model == "assemblyai-tts-1"  # the alias, as the server resolved it
+        await tts.aclose()
+
+    assert [s.params.get("model_id") for s in srv.sessions] == [None, None, "latest"]
+
+
+async def test_language_without_voice_gets_the_languages_default_voice() -> None:
+    async with _FakeServer() as srv:
+        tts = _make_tts(srv)  # neither set: Audrey
+        await _speak(tts, ["Hello."])
+        tts.update_options(language="ja")  # the server picks the language's voice
+        await _speak(tts, ["こんにちは。"])
+        tts.update_options(voice="aai-anna")  # a voice that is set is always sent
+        await _speak(tts, ["こんにちは。"])
+        tts.update_options(voice=None, language=None)
+        await _speak(tts, ["Hello again."])
+        await tts.aclose()
+
+    assert [(s.params.get("voice_id"), s.params.get("language")) for s in srv.sessions] == [
+        (AUDREY, None),
+        (None, "japanese"),
+        ("aai-anna", "japanese"),
+        (AUDREY, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("language", "sentences"),
+    [
+        (
+            "ja",
+            [
+                "今日はいい天気ですね。",
+                "東京タワーに行きました！",
+            ],
+        ),
+        (
+            "zh",
+            [
+                "我用iPhone15拍照。",
+                "「你好」，他说。",
+            ],
+        ),
+        (
+            "yue",
+            [
+                "我哋今日去飲茶。",
+                "「你好」，佢話。",
+            ],
+        ),
+    ],
+)
+async def test_cjk_aligned_transcript_is_not_spaced(language: str, sentences: list[str]) -> None:
+    from livekit.agents import tokenize
+
+    async with _FakeServer() as srv:
+        tts = _make_tts(
+            srv,
+            language=language,
+            # splits at every sentence end, so each sentence is a request of its own
+            tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1),
+        )
+        _, timed, _ = await _speak(tts, ["".join(sentences)])
+        await tts.aclose()
+
+    assert [f["text"] for f in srv.frames("Generate")] == sentences
+    # one entry per unit, sliced from the text: no space after a character or a sentence
+    api_language = srv.sessions[0].params["language"]
+    assert [str(t) for t in timed] == [u for s in sentences for u in _word_units(s, api_language)]
+    assert "".join(timed) == "".join(sentences)
+    starts = [t.start_time for t in timed]
+    assert starts == sorted(starts)
+
+
+async def test_cjk_transcript_without_word_timings_is_not_spaced() -> None:
+    from livekit.agents import tokenize
+
+    sentences = ["我用iPhone15拍照。", "你好，世界！"]
+    async with _FakeServer(drop_word_boundaries=True) as srv:
+        tts = _make_tts(
+            srv, language="zh", tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1)
+        )
+        _, timed, _ = await _speak(tts, ["".join(sentences)])
+        await tts.aclose()
+
+    assert [str(t) for t in timed] == sentences
 
 
 async def test_socket_closed_while_idle_is_replaced() -> None:
@@ -1030,17 +1289,14 @@ async def test_short_session_is_still_used() -> None:
     assert audio
 
 
-async def test_unbroken_run_is_sent_in_speakable_pieces() -> None:
-    from livekit.plugins.assemblyai.tts import _MAX_UNBROKEN_CHARS
-
-    digest = "f" * 1900  # the service closes the session on a run this long
+async def test_long_unbroken_run_is_sent_whole() -> None:
+    digest = "f" * 1900  # the server speaks a run this long, so it is not broken up
     async with _FakeServer(frames_per_request=1) as srv:
         tts = _make_tts(srv)
         await _speak(tts, [f"The digest is {digest}."])
         await tts.aclose()
 
-    runs = [run for f in srv.frames("Generate") for run in f["text"].split()]
-    assert max(len(r) for r in runs) <= _MAX_UNBROKEN_CHARS
+    assert [f["text"] for f in srv.frames("Generate")] == [f"The digest is {digest}."]
 
 
 async def test_error_mid_stream_is_raised_after_partial_audio() -> None:

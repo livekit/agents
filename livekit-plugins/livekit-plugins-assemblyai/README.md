@@ -23,7 +23,6 @@ from livekit.plugins import assemblyai
 session = AgentSession(
     stt=assemblyai.STT(model="assemblyai-stt-3-7-realtime-agent", mode="balanced"),
     tts=assemblyai.TTS(
-        model="assemblyai-tts-1",
         voice="49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",  # Audrey
     ),
     # let AssemblyAI decide when the user has finished speaking
@@ -74,13 +73,37 @@ when LiveKit never does. See
 interrupts. Useful options:
 
 - `voice`: a voice's id, from the [voice library](https://www.assemblyai.com/docs/tts/voices)
-  or a custom (cloned) voice; defaults to Audrey. Slugs such as `"aai-linda-3"` also work, but
-  can change, while ids don't.
-- `language`: a code such as `"es"`, set independently of the voice.
-- `model`: defaults to `assemblyai-tts-1`.
+  or a custom (cloned) voice. Slugs such as `"aai-linda-3"` also work, but can change, while ids
+  don't. Without `voice`, the plugin uses Audrey, unless `language` is set: then AssemblyAI picks
+  that language's default voice.
+- `language`: a code such as `"es"` or `"ja"`, or an English name such as `"cantonese"`, set
+  independently of the voice. Set it to the language of the text: AssemblyAI doesn't detect it.
+  Without it, a voice speaks its own language.
+- `model`: leave it out unless you need a particular model. AssemblyAI then runs the default model
+  of the session's language, and `tts.model` reports which one it used.
 - `base_url`: the US data zone by default; `wss://tts.eu.assemblyai.com` keeps data in the EU.
 - `word_timestamps`: per-word timings (default `True`). With
   `AgentSession(use_tts_aligned_transcript=True)`, LiveKit uses them to sync the transcript and to
   record an interrupted reply up to the word the user heard.
 
 Call `tts.prewarm()` to open the session before the first reply.
+
+#### Models and languages
+
+| Model | Languages |
+|---|---|
+| `assemblyai-tts-1` | English, Spanish, German, French, Italian, Portuguese (the default model for these six) |
+| `assemblyai-tts-1-1` | The six above, plus Japanese, Vietnamese, Chinese (Mandarin), Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian, Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans (the default model for these 19) |
+
+Each model speaks its voices in any of its languages, though a voice sounds best in its own
+language. Voices recorded in the first six languages work on both models, and voices recorded in
+the 19 newer ones on `assemblyai-tts-1-1` only: to have one of those speak one of the first six
+languages, pass `model="assemblyai-tts-1-1"`.
+
+Language codes are mapped to AssemblyAI's language names: `"yue"`, `"zh-HK"` and `"zh-MO"` select
+Cantonese, and the other Chinese codes Mandarin; `"nb"` and `"nn"` select Norwegian, and `"iw"`
+Hebrew.
+
+In Japanese, Chinese and Cantonese, word timings come per Han or kana character, and the aligned
+transcript keeps the text's own spacing, so it reads `我用iPhone15拍照。` rather than with a space
+after every character.
