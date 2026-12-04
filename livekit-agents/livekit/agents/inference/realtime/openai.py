@@ -77,7 +77,13 @@ class _InferenceOptions:
     provider: str | None
     api_key: str
     api_secret: str
+    target_language: str | None = None
     is_xai: bool = False
+
+
+def _check_translation_model(model: str) -> None:
+    if model != "google/gemini-4-live-translate":
+        raise ValueError("target_language requires google/gemini-4-live-translate")
 
 
 class RealtimeModel(_RealtimeModel):
@@ -93,6 +99,7 @@ class RealtimeModel(_RealtimeModel):
         api_secret: str | None = None,
         inference_class: NotGivenOr[InferenceClass | None] = NOT_GIVEN,
         voice: NotGivenOr[str] = NOT_GIVEN,
+        target_language: NotGivenOr[str] = NOT_GIVEN,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         input_audio_transcription: NotGivenOr[AudioTranscription | None] = NOT_GIVEN,
         input_audio_noise_reduction: NotGivenOr[
@@ -110,12 +117,16 @@ class RealtimeModel(_RealtimeModel):
     ) -> None:
         """
         Args:
+            target_language: BCP-47 output language for Gemini Live Translate, such as
+                ``"es"``. When omitted, the gateway defaults to English.
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
         """
         if "/" not in model:
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-realtime'")
+        if is_given(target_language):
+            _check_translation_model(model)
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
@@ -174,6 +185,7 @@ class RealtimeModel(_RealtimeModel):
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
             is_xai=is_xai,
+            target_language=target_language if is_given(target_language) else None,
         )
         self._provider_label = "LiveKit Inference Realtime"
 
@@ -191,6 +203,24 @@ class RealtimeModel(_RealtimeModel):
         self._sessions.add(sess)
         return sess
 
+    def update_options(
+        self, *, target_language: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
+    ) -> None:
+        """Update the model's options and its sessions'.
+
+        Args:
+            target_language: BCP-47 output language for Gemini Live Translate. Running
+                sessions switch to it; the other keyword arguments are the base model's.
+        """
+        if is_given(target_language):
+            _check_translation_model(self._opts.model)
+            self._inference_opts.target_language = target_language
+        super().update_options(**kwargs)
+        if is_given(target_language):
+            for sess in self._sessions:
+                if isinstance(sess, RealtimeSession):
+                    sess.update_options(target_language=target_language)
+
 
 class RealtimeSession(_RealtimeSession):
     # the base __init__ resets the input turn state before the subclass body runs
@@ -207,6 +237,7 @@ class RealtimeSession(_RealtimeSession):
         turn_detection_disabled: bool = False,
     ) -> None:
         self._inference_model = realtime_model
+        self._target_language = realtime_model._inference_opts.target_language
         self._is_xai = realtime_model._inference_opts.is_xai
         self._handoff_id: str | None = None
         self._handoff_task: asyncio.Task[None] | None = None
@@ -324,8 +355,34 @@ class RealtimeSession(_RealtimeSession):
 
         session_payload = event.get("session")
         if isinstance(session_payload, dict):
-            session_payload.pop("model", None)
+            has_model = session_payload.pop("model", None) is not None
+            audio = session_payload.get("audio")
+            # tools-only updates carry model but no audio
+            if has_model and self._target_language is not None and isinstance(audio, dict):
+                if not isinstance(audio.get("output"), dict):
+                    audio["output"] = {}
+                audio["output"]["language"] = self._target_language
         return event
+
+    def update_options(
+        self, *, target_language: NotGivenOr[str] = NOT_GIVEN, **kwargs: Any
+    ) -> None:
+        if is_given(target_language):
+            _check_translation_model(self._opts.model)
+        super().update_options(**kwargs)
+        if not is_given(target_language):
+            return
+        if self._target_language != target_language:
+            self._target_language = target_language
+            self.send_event(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "audio": {"output": {"language": target_language}},
+                    },
+                }
+            )
 
     def _create_update_chat_ctx_events(
         self, chat_ctx: llm.ChatContext

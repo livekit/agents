@@ -824,8 +824,16 @@ class RealtimeModel(llm.RealtimeModel):
                 # server-side turn detection isn't force-synced back on by an unrelated update
                 turn_detection=self._opts.turn_detection if is_given(turn_detection) else NOT_GIVEN,
                 tool_choice=tool_choice,
-                input_audio_transcription=self._opts.input_audio_transcription,
-                input_audio_noise_reduction=self._opts.input_audio_noise_reduction,
+                input_audio_transcription=(
+                    self._opts.input_audio_transcription
+                    if is_given(input_audio_transcription)
+                    else NOT_GIVEN
+                ),
+                input_audio_noise_reduction=(
+                    self._opts.input_audio_noise_reduction
+                    if is_given(input_audio_noise_reduction)
+                    else NOT_GIVEN
+                ),
                 max_response_output_tokens=max_response_output_tokens,
                 speed=speed,
                 tracing=tracing,
