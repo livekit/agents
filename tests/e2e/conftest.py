@@ -67,15 +67,24 @@ CASE = re.compile(r"test_([a-z]\d+)_")
 @pytest.fixture
 async def world(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[World]:
     """A fresh delegation world: its own director and agent processes, on the module's SFU. A
-    scripted model that could not act fails the test even when the test body did not wait on it."""
+    scripted model that could not act, or an override no request used, fails the test."""
     async with directing(default, Latency()) as director:
         try:
             yield World(e2e, director)
         finally:
             # the apps stop before the director whose replies they wait on
             await e2e.aclose()
-        if director.failure is not None and not request.node.stash.get(CALL_FAILED, False):
+        if request.node.stash.get(CALL_FAILED, False):
+            return
+        if director.failure is not None:
             raise PolicyFailure(director.failure)
+        unused = [
+            f"{agent} {'router' if router else 'model'}"
+            for (agent, router), replies in director.overrides.items()
+            for _ in replies
+        ]
+        if unused:
+            raise AssertionError(f"an override was never asked for: {', '.join(unused)}")
 
 
 @pytest.hookimpl(wrapper=True)

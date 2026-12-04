@@ -190,7 +190,7 @@ request = {"call": "flights", "arguments": {"request": "Book a flight to Lisbon"
 world.override(FRONT, request, request)  # the front desk calls the tool twice in one turn
 ```
 
-A part is either text or `{"call": tool, "arguments": {...}}`. `world.override(FRONT, ..., router=True)` overrides the front desk's router instead, and a desk's name overrides that desk's model. Each override is used once, by the next request of that agent and role; the policy answers every other request.
+A part is either text or `{"call": tool, "arguments": {...}}`. `world.override(FRONT, ..., router=True)` overrides the front desk's router instead, and a desk's name overrides that desk's model. Each override is used once, by the next request of that agent and role, and one no request used fails the test at teardown; the policy answers every other request.
 
 ### Cross a long timer and inject a failure
 
