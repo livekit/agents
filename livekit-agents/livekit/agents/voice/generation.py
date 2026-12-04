@@ -1389,7 +1389,7 @@ _UNHEARD_RESULTS_NOTE = (
     "If that already told them a result, don't repeat it. In your next reply, tell them the "
     "rest in your own words. The calls behind these results are done, so don't make them again."
 )
-# the note quotes at most this tail of the heard reply
+# the note quotes at most this tail of each heard reply
 _UNHEARD_RESULTS_HEARD_MAX_CHARS = 200
 # id of the pipeline's per-request note, so it is stripped before the request is forwarded
 _UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
@@ -1410,8 +1410,10 @@ class _UnheardResults:
         self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
         # calls each running delegation made, whose outputs only its final response tells
         self._delegated_tool_calls: dict[str | None, set[str]] = {}
-        # what the user heard of the reply that left the results, None until a reply does
-        self._heard: str | None = None
+        # what the user heard of the replies that left the results, None until a reply does
+        self._heard: tuple[str, ...] | None = None
+        # duplex replies that were playing when a result arrived, which may have told it
+        self._said_as_results_arrived: list[str] = []
         # when the note last went out; a reply generated after it had the note
         self._noted_at: float | None = None
         self._user_spoke_at: float | None = None
@@ -1471,6 +1473,7 @@ class _UnheardResults:
                     None,
                     None,
                 )
+                self._said_as_results_arrived = []
 
     def on_reply_ended(
         self, *, generated_at: float, text: str, interrupted: bool, duplex: bool
@@ -1481,6 +1484,11 @@ class _UnheardResults:
         when a reply generated after it, which had it, is cut off too.
         """
         self._in_user_turn = False
+        # a duplex model speaks a result as soon as it arrives, even in a reply already playing
+        if duplex and text and any(_arrived_at(r) > generated_at for r in self._results):
+            self._said_as_results_arrived.append(text.strip())
+        # the note quotes those replies too, so the model can tell whether they told the results
+        said = tuple(dict.fromkeys([*self._said_as_results_arrived, text.strip()]))
         # the results the model had when it generated this reply
         results_in_context = {id(r) for r in self._results if _arrived_at(r) <= generated_at}
         if not results_in_context:
@@ -1489,7 +1497,7 @@ class _UnheardResults:
         if interrupted:
             # a reply cut off before a word adds nothing to what the user heard
             if text or heard is None:
-                self._heard = text.strip()
+                self._heard = said
         elif not text:
             return None
         elif (
@@ -1498,11 +1506,13 @@ class _UnheardResults:
             and self._user_spoke_at is not None
             and self._user_spoke_at < generated_at
         ):
-            # a duplex model answered the user first, so the results are still to tell
-            self._heard = text.strip()
+            # a duplex model may answer the user first, so the results are still to tell
+            self._heard = said
         else:
             self._results = [r for r in self._results if id(r) not in results_in_context]
             self._heard = self._noted_at = self._user_spoke_at = None
+            # the results left arrived while this reply played, so only it may have told them
+            self._said_as_results_arrived = [text.strip()] if duplex and self._results else []
             return None
         # a note goes out when what the user heard changed, or when this reply had the last note
         # and still left the results unheard
@@ -1516,9 +1526,13 @@ class _UnheardResults:
         """The note for the next reply, while a reply left the results unheard."""
         if self._heard is None:
             return None
-        tail = self._heard
-        if len(tail) > _UNHEARD_RESULTS_HEARD_MAX_CHARS:
-            tail = f"...{tail[-_UNHEARD_RESULTS_HEARD_MAX_CHARS:]}"
+        tail = " ... ".join(
+            t
+            if len(t) <= _UNHEARD_RESULTS_HEARD_MAX_CHARS
+            else f"...{t[-_UNHEARD_RESULTS_HEARD_MAX_CHARS:]}"
+            for t in self._heard
+            if t
+        )
         return _UNHEARD_RESULTS_NOTE.format(
             results="\n".join(
                 f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'

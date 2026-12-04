@@ -789,6 +789,30 @@ def test_a_duplex_reply_after_the_user_spoke_leaves_results_unheard() -> None:
     assert results.note() is None and not results
 
 
+def test_a_duplex_note_quotes_every_reply_playing_when_a_result_arrived() -> None:
+    """A duplex model can tell a result in a reply that started before it, so the note quotes it too."""
+    results = _UnheardResults()
+    results.add([_failed(at=2)])
+    results.on_reply_ended(
+        generated_at=1, text="Checking. It failed.", interrupted=True, duplex=True
+    )
+    results.on_user_message(_said("user", "Reschedule.", at=3))
+    results.add([_failed(at=5)])
+    # each reply keeps its own tail, so a long reply after it cannot push it out of the note
+    answer = "b" * 300
+    results.on_reply_ended(generated_at=4, text=answer, interrupted=False, duplex=True)
+    heard = f'They heard up to: "Checking. It failed. ... ...{answer[-200:]}"'
+    assert heard in (results.note() or "")
+
+
+def test_a_cut_off_duplex_note_quotes_the_reply_playing_when_a_result_arrived() -> None:
+    results = _UnheardResults()
+    results.add([_failed(at=2)])
+    results.on_reply_ended(generated_at=1, text="It failed.", interrupted=True, duplex=True)
+    results.on_reply_ended(generated_at=3, text="Okay.", interrupted=True, duplex=True)
+    assert 'They heard up to: "It failed. ... Okay."' in (results.note() or "")
+
+
 def test_results_are_kept_for_three_user_turns_at_most() -> None:
     results = _UnheardResults()
     results.add([_failed()])
