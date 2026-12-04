@@ -499,7 +499,7 @@ class LLM(llm.LLM):
             )
 
         if is_given(self._opts.max_output_tokens):
-            extra["max_output_tokens"] = self._opts.max_output_tokens
+            extra.setdefault("max_output_tokens", self._opts.max_output_tokens)
         # a ceiling can also arrive through extra_kwargs, so read it back rather than the options
         caller_max_output_tokens = extra.get("max_output_tokens")
         if _is_gemini_4_model(self._opts.model):
