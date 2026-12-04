@@ -318,7 +318,8 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(world: Wor
         assert await call.hear() == CANCELLED
 
         await call.say("Tuesday", answers=flight)
-        assert "cancel" in (await call.hear()).lower()
+        explanation = await call.hear()
+        assert explanation != CANCELLED and "cancel" in explanation.lower()
         assert await flight.received(now=True) == ["Book a flight to Lisbon"]
 
 
@@ -455,6 +456,8 @@ async def test_c4_a_change_for_one_task_reaches_only_that_task(world: World) -> 
 
         await call.say("Seven people for Friday", changes=friday)
         assert await friday.received() == ["Book dinner on Friday", "Seven people for Friday"]
+        await friday.finish("Your table for seven on Friday is booked.")
+        assert await call.hear() == "Your table for seven on Friday is booked."
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]
 
 
