@@ -4178,6 +4178,36 @@ class TestRealtime:
             finally:
                 await model.aclose()
 
+    @pytest.mark.parametrize("update", [r.TurnDetection(), {"interrupt_min_words": 2}])
+    async def test_prism_wrong_turn_update_type_changes_nothing_before_connect(self, update):
+        async with Rime(api_key="test") as client:
+            model = rime.realtime.RealtimeModel(client=client, voice="astra", speed=1.1)
+            try:
+                with pytest.raises(RimeInputError, match="TurnDetectionUpdate"):
+                    model.update_options(voice="celeste", speed=0.9, turn_detection=update)
+                assert model._voice == "astra"
+                assert model._speed == 1.1
+                assert model._turn_detection is None
+            finally:
+                await model.aclose()
+
+    @pytest.mark.parametrize("via_session", [False, True])
+    async def test_prism_live_wrong_turn_update_type_rejected_without_sending(self, via_session):
+        async with peer_model(speed=1.1) as (peer, model, _):
+            session = model.session()
+            await session._update_session(instructions="Help")
+            errors: list[llm.RealtimeModelError] = []
+            session.on("error", errors.append)
+            target = session if via_session else model
+            with pytest.raises(RimeInputError, match="TurnDetectionUpdate"):
+                target.update_options(speed=0.9, turn_detection=r.TurnDetection())
+            assert model._speed == 1.1
+            updates = len(peer.updates)
+            target.update_options(speed=0.9)
+            await wait_until(lambda: model._speed == 0.9)
+            assert errors == []
+            assert peer.updates[updates:] == [{"speed": 0.9}]
+
     @pytest.mark.parametrize("via_session", [False, True])
     async def test_prism_live_speed_rejected_without_sending_update(self, via_session):
         async with peer_model(speed=1.1) as (peer, model, _):

@@ -76,6 +76,13 @@ def _validate_speed(value: float) -> float:
     return value
 
 
+def _validate_turn_update(update: r.TurnDetectionUpdate) -> r.TurnDetectionUpdate:
+    """Reject anything but a TurnDetectionUpdate, before other settings change."""
+    if not isinstance(update, r.TurnDetectionUpdate) or isinstance(update, r.TurnDetection):
+        raise RimeInputError("Use TurnDetectionUpdate for mutable interruption settings")
+    return update
+
+
 def _startup_retryable(error: Exception) -> bool:
     # Older SDKs have no structured status. Unknown failures must not be replayed.
     return isinstance(error, (RimeUnavailableError, RimeResourceLimitError)) and getattr(
@@ -260,10 +267,13 @@ class RealtimeModel(llm.RealtimeModel):
 
         Live updates return immediately. Refusals are reported through error events;
         stored settings change only after the provider acknowledges the update.
-        An out-of-range speed raises RimeInputError immediately and changes nothing.
+        An out-of-range speed or a turn_detection that is not a TurnDetectionUpdate
+        raises RimeInputError immediately and changes nothing.
         """
         if is_given(speed):
             _validate_speed(speed)
+        if is_given(turn_detection):
+            _validate_turn_update(turn_detection)
         if self._session is None:
             if is_given(voice):
                 self._voice = voice
@@ -289,8 +299,7 @@ class RealtimeModel(llm.RealtimeModel):
 
     def _merge_turn_update(self, update: r.TurnDetectionUpdate) -> None:
         """Merge mutable interruption settings into the next session's configuration."""
-        if not isinstance(update, r.TurnDetectionUpdate) or isinstance(update, r.TurnDetection):
-            raise RimeInputError("Use TurnDetectionUpdate for mutable interruption settings")
+        _validate_turn_update(update)
         values = {
             name: getattr(update, name)
             for name in ("interrupt_min_words", "interrupt_phrases", "acknowledgment_phrases")
@@ -695,12 +704,15 @@ class RealtimeSession(llm.RealtimeSession[Literal["rime_server_event_received"]]
     ) -> None:
         """Set tool choice and queue provider options without waiting for acknowledgment.
 
-        An out-of-range speed raises RimeInputError immediately and queues nothing.
+        An out-of-range speed or a turn_detection that is not a TurnDetectionUpdate
+        raises RimeInputError immediately and queues nothing.
         """
         if self._failure is not None or self._closed:
             self._require()
         if is_given(speed):
             _validate_speed(speed)
+        if is_given(turn_detection):
+            _validate_turn_update(turn_detection)
         if is_given(tool_choice):
             if tool_choice not in (None, "auto", "none"):
                 raise llm.RealtimeError("Prism supports only tool_choice='auto' or 'none'")
