@@ -51,7 +51,7 @@ def default(
     if role == "router":
         return [_route(director, chat_ctx, tools)]
     if role == "desk":
-        return _desk(director, chat_ctx, tools)
+        return _desk(director, agent, chat_ctx, tools)
     return _front(director, chat_ctx, tools)
 
 
@@ -256,7 +256,7 @@ def _call_route(action: str, candidate: int | None, response: int | None) -> dic
     }
 
 
-def _desk(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
+def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
     """A desk hands each message to its tool and reports what the tool returned. The person's
     words for a task it started on a lower desk go to that task, an answer only once one of that
     task's questions is in the request, and a tool output asking to hand a request over is a
@@ -266,7 +266,18 @@ def _desk(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[A
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
         if text in director.utterances:
-            utterance = _latest_utterance(director, chat_ctx)
+            # words for several of this desk's tasks reach it once per task
+            copies = sum(
+                isinstance(item, ChatMessage) and item.role == "user" and item.text_content == text
+                for item in chat_ctx.items
+            )
+            for utterance in director.utterances[text]:
+                aimed = utterance.answers + utterance.changes
+                copies -= max(1, sum(any(r.desk.name == agent for r in t.lineage) for t in aimed))
+                if copies <= 0:
+                    break
+            else:
+                raise PolicyFailure(f"this desk got {text!r} more often than the person meant it")
             below = [
                 task
                 for task in utterance.answers + utterance.changes
