@@ -236,7 +236,8 @@ Python Rime SDK. Use Python 3.11 or later. TTS still supports Python 3.10.
 uv pip install 'livekit-plugins-rime[realtime]'
 ```
 
-The realtime extra requires `rimelabs-sdk>=0.1.0a30`. For source development:
+The realtime extra requires `rimelabs-sdk>=0.1.0a30`. The plugin package declares its
+minimum `livekit-agents` version in `pyproject.toml`. For source development:
 
 ```sh
 uv sync --package livekit-plugins-rime --extra realtime --inexact
@@ -274,35 +275,6 @@ model = RealtimeModelFallbackAdapter([
 ])
 session = AgentSession(llm=model)
 ```
-
-### LiveKit compatibility
-
-The plugin package declares its minimum `livekit-agents` version in
-`pyproject.toml`. Prism requires Python 3.11
-or later and the `realtime` extra. Earlier installation checks covered LiveKit
-1.7.1 and 1.8.0 through 1.8.10 with `rimelabs-sdk==0.1.0a28`.
-These checks apply to the PR build. Future package releases can raise the minimum
-LiveKit version; check their declared requirements before upgrading.
-
-Keep the application's LiveKit version pinned when adding the plugin.
-Install the plugin from the PR commit into a Python 3.11+ virtual
-environment. Replace `<version>` with your pinned LiveKit version and `<commit>`
-with the full commit ID:
-
-```sh
-uv pip install --no-sources 'livekit-agents==<version>' \
-  'livekit-plugins-rime[realtime] @ git+https://github.com/naszzz/agents.git@<commit>#subdirectory=livekit-plugins/livekit-plugins-rime'
-```
-
-For Git installs, [`--no-sources`](https://docs.astral.sh/uv/concepts/dependencies/#disabling-sources)
-ignores the monorepo's development source overrides. Dependency resolution still
-checks the package requirements and uses the published core version you select.
-Without this flag, uv selects the core from the same Git workspace instead.
-
-LiveKit 1.7.1 fixes active-response cancellation through `SpeechHandle.interrupt()`.
-Versions 1.7.1 through 1.8.5 still ignore realtime `max_tool_steps`, including for
-OpenAI. Use [1.8.6 or later](https://github.com/livekit/agents/pull/7555) if you need
-that limit. Explicit `tool_choice="none"` works on 1.7.1.
 
 ### Turns and interruption
 
