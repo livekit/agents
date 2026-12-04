@@ -60,6 +60,10 @@ def _utterance(text: str, meaning: Meaning) -> Utterance:
     )
 
 
+def _named(agent: Desk | str) -> str:
+    return agent if isinstance(agent, str) else agent.name
+
+
 class Call:
     """The person on a call with the front desk. Hearing passes over the front desk's
     acknowledgement of new work, whole or cut off, when it is said alone; the timeline still
@@ -233,9 +237,51 @@ class World:
         self.director.desks[name] = desk
         return desk
 
-    def override(self, agent: str, *parts: object) -> None:
-        """`agent`'s next model reply is `parts` instead of the policy's."""
-        self.director.overrides.setdefault(agent, []).append(list(parts))
+    def override(self, agent: str, *parts: object, router: bool = False) -> None:
+        """`agent`'s next model reply, or with `router` its router's, is `parts` instead of the
+        policy's: a model that misbehaves for one turn."""
+        self.director.overrides.setdefault((agent, router), []).append(list(parts))
+
+    async def skip(self, seconds: float) -> None:
+        """Move the host clock of every agent process forward, for a framework timer of several
+        seconds; leases and their expiry follow, since storage reads the same clock."""
+        await self.director.skip(seconds)
+
+    async def kill(self, agent: Desk | str) -> None:
+        """Crash `agent`'s process: no cleanup runs."""
+        await self.apps[_named(agent)].kill()
+        self.director.timeline.add(_named(agent), "killed")
+
+    async def restart(self, agent: Desk | str) -> None:
+        """Start `agent` again with its data, where its callers reach it; a running one stops
+        first."""
+        await self.apps[_named(agent)].restart()
+        self.director.timeline.add(_named(agent), "restarted")
+
+    def shut_down(self, agent: Desk | str) -> None:
+        """Begin a clean shutdown of `agent`, as a deployment's stop does."""
+        self.apps[_named(agent)].shut_down()
+        self.director.timeline.add(_named(agent), "shutting down")
+
+    async def exited(self, agent: Desk | str) -> None:
+        """Returns once `agent`'s process ended by itself."""
+        try:
+            await self.apps[_named(agent)].exited(WAIT_SECONDS)
+        except TimeoutError:
+            raise AssertionError(f"{_named(agent)} never exited") from None
+        self.director.timeline.add(_named(agent), "exited")
+
+    def pause(self, agent: Desk | str) -> None:
+        """Freeze `agent`'s processes, as a hung host: its connections stay open, unanswered,
+        and its clock stops until it resumes."""
+        self.apps[_named(agent)].pause()
+        self.director.paused.add(_named(agent))
+        self.director.timeline.add(_named(agent), "paused")
+
+    def resume(self, agent: Desk | str) -> None:
+        self.apps[_named(agent)].resume()
+        self.director.paused.discard(_named(agent))
+        self.director.timeline.add(_named(agent), "resumed")
 
     async def thread(self) -> str:
         """A new conversation in the front desk's store, for a call and a chat to share."""

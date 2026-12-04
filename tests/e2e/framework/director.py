@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from typing import Any, TypeVar
 
 from aiohttp import web
 
+from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import SQLiteStorage
 
@@ -23,6 +25,8 @@ from ..resources import CLOSE_SECONDS, finish_cleanup
 T = TypeVar("T")
 WAIT_SECONDS = 20.0
 AGENT_TONE = 1000
+SKIP_STEP = 2.0  # under a lease's 3 s renewal interval
+SKIP_PAUSE = 0.2  # real time between steps for lease renewals to land
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,7 @@ class Task:
         self.asked: list[str] = []
         self.expected = 1  # its opening request, then each utterance the test aims at it
         self.cancel_requested = False  # the person asked to cancel it
+        self._cancelled = asyncio.Event()  # its desk tool saw its run cancelled
         self._steps: asyncio.Queue[Step] = asyncio.Queue()
         self._handed: Step | None = None
         self._arrived = asyncio.Event()
@@ -108,6 +113,10 @@ class Task:
         """A business step fails: the tool returns `Failed` and the desk's task fails."""
         await self._give(Step("fail", reason), f"{self} failed {reason!r}")
 
+    async def cancelled(self) -> None:
+        """Returns once its desk tool saw its run cancelled."""
+        await self.director.bounded(self._cancelled.wait(), f"{self}'s tool was never cancelled")
+
     async def received(self, *, now: bool = False) -> list[str]:
         """Every message that reached this task, once each utterance aimed at it arrived or the
         wait ran out; with `now`, what reached it by this moment, which a scenario reads after
@@ -145,14 +154,26 @@ class Task:
         await self.director.bounded(polled(), f"{self} was never {state} on its desk")
         self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
 
+    async def failure(self) -> str:
+        """The text its desk failed it with, from its desk's own store."""
+        record = await self._stored()
+        message = record.data.status_message if record is not None else None
+        parts = message.get("parts", []) if isinstance(message, dict) else []
+        text = "".join(str(part.get("text", "")) for part in parts)
+        self.director.timeline.add("test", f"{self} failed with {text!r} on {self.desk.name}")
+        return text
+
     async def _stored_state(self) -> str:
+        record = await self._stored()
+        return "unknown" if record is None else record.status
+
+    async def _stored(self) -> TaskRecord | None:
         storage = SQLiteStorage(directory=self.desk.threads)
         try:
             thread = await storage.threads.open(self.thread_id)
-            record = await thread.task(self.id)
+            return await thread.task(self.id)
         finally:
             await storage.aclose()
-        return "unknown" if record is None else record.status
 
     async def _give(self, step: Step, what: str) -> None:
         self._steps.put_nowait(step)
@@ -266,11 +287,17 @@ class Director:
         # the person's words, each time they said them
         self.utterances: dict[str, list[Utterance]] = {}
         self.phrases: dict[int, str] = {}
-        self.overrides: dict[str, list[Any]] = {}
+        # an agent's next model or router replies, by agent and whether it is the router
+        self.overrides: dict[tuple[str, bool], list[Any]] = {}
         # a lower desk and the request a task's tool handed it, until that desk receives it
         self.delegated: dict[tuple[str, str], Task] = {}
         self.failure: str | None = None
         self._failed = asyncio.Event()
+        # host time skipped in every app process, and each process's last applied skip
+        self.skipped = 0.0
+        self.clocks: dict[int, tuple[str, float]] = {}
+        self.paused: set[str] = set()  # agents whose processes are frozen
+        self._clock_moved = asyncio.Condition()
 
     def fail(self, reason: str) -> None:
         self.timeline.add("director", "FAILED: " + reason)
@@ -340,7 +367,7 @@ class Director:
             if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
                 self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
         try:
-            overridden = self.overrides.get(agent)
+            overridden = self.overrides.get((agent, role == "router"))
             parts = overridden.pop(0) if overridden else None
             if parts is None:
                 parts = self.policy(self, agent, role, chat_ctx, body["tools"])
@@ -362,6 +389,7 @@ class Director:
     async def _cancelled(self, request: web.Request) -> web.Response:
         body = await request.json()
         task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task._cancelled.set()
         self.timeline.add(f"{task.desk.name} tool", f"{task} was cancelled")
         return web.json_response({})
 
@@ -372,6 +400,59 @@ class Director:
         step = await task.next_step()
         self.timeline.add(f"{desk.name} tool", f"{task} {step.kind} {step.value!r}")
         return web.json_response({step.kind: step.value})
+
+    async def skip(self, seconds: float) -> None:
+        """Move every app process's host clock forward `seconds`, in steps shorter than a
+        lease's renewal interval, so only a paused holder loses its lease."""
+        steps = math.ceil(seconds / SKIP_STEP)
+        spread = 0.0
+        for _ in range(steps):
+            started = time.monotonic()
+            async with self._clock_moved:
+                self.skipped += seconds / steps
+                self._clock_moved.notify_all()
+                live = {pid for pid, (agent, _) in self.clocks.items() if agent not in self.paused}
+
+            async def applied(live: set[int] = live) -> None:
+                async with self._clock_moved:
+                    await self._clock_moved.wait_for(
+                        lambda: all(
+                            pid not in self.clocks or self.clocks[pid][1] >= self.skipped
+                            for pid in live
+                        )
+                    )
+
+            await self.bounded(applied(), "an app process never skipped its clock")
+            spread = max(spread, time.monotonic() - started)
+            await asyncio.sleep(SKIP_PAUSE)
+        self.timeline.add(
+            "world",
+            f"skipped {seconds} s in {steps} steps; each step reached every process within "
+            f"{spread * 1000:.0f} ms",
+        )
+
+    async def _clock(self, request: web.Request) -> web.Response:
+        """A process's long poll, answered once more than the `at` seconds it applied were
+        skipped."""
+        pid, agent, at = (
+            int(request.query["pid"]),
+            request.query["agent"],
+            float(request.query["at"]),
+        )
+        async with self._clock_moved:
+            self.clocks[pid] = (agent, at)
+            self._clock_moved.notify_all()
+            try:
+                await self._clock_moved.wait_for(lambda: self.skipped > at)
+            except asyncio.CancelledError:
+                # the process ended
+                self.clocks.pop(pid, None)
+                self._clock_moved.notify_all()
+                raise
+        return web.json_response({})
+
+    async def _skipped(self, request: web.Request) -> web.Response:
+        return web.json_response({"skipped": self.skipped})
 
     async def _phrase(self, request: web.Request) -> web.Response:
         text = self.phrases.get(int(request.match_info["pitch"]))
@@ -403,6 +484,8 @@ async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]
     app.router.add_post("/step", director._step)
     app.router.add_post("/cancelled", director._cancelled)
     app.router.add_get("/phrase/{pitch}", director._phrase)
+    app.router.add_get("/clock", director._clock)
+    app.router.add_get("/clock/skipped", director._skipped)
     # a tool's step request ends with its process
     runner = web.AppRunner(app, shutdown_timeout=CLOSE_SECONDS, handler_cancellation=True)
     await runner.setup()

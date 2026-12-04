@@ -179,11 +179,11 @@ async def recording_service() -> AsyncIterator[RecordingService]:
 
 
 @asynccontextmanager
-async def serving(server: AgentServer) -> AsyncIterator[str]:
+async def serving(server: AgentServer, *, port: int = 0) -> AsyncIterator[str]:
     """``server`` served in process as ``lk agent console`` serves it: unregistered, its routes
-    and text doors on its own loopback listener, which vouches for every caller. Yields the
-    base URL ``http://127.0.0.1:<port>/agents/<agent>/<deployment>``."""
-    server._update_options(listeners={"health": {"port": 0}})
+    and text doors on its own loopback listener (on ``port``, else a free one), which vouches
+    for every caller. Yields the base URL ``http://127.0.0.1:<port>/agents/<agent>/<deployment>``."""
+    server._update_options(listeners={"health": {"port": 0}, "public": {"port": port}})
     run = asyncio.create_task(server._run(devmode=True, unregistered=True))
     try:
         url = None

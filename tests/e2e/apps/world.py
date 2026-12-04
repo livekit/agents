@@ -5,6 +5,7 @@ it is a `DirectedLLM`: the director answers each request with real latency."""
 import asyncio
 import json
 import os
+import threading
 import urllib.request
 from typing import Any
 
@@ -19,6 +20,7 @@ from livekit.agents import (
     RunContext,
     TextSession,
     VoiceSession,
+    _core,
     llm,
 )
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
@@ -33,6 +35,23 @@ NAME: str = WORLD["name"]
 DIRECTOR: str = WORLD["director"]
 
 server = AgentServer()
+
+
+def follow_clock() -> None:
+    """Apply each host-time skip the director makes to this process, the worker or a job; a
+    process that was paused catches up in one skip, as one long pause."""
+    applied = 0.0
+    while True:
+        query = f"pid={os.getpid()}&agent={NAME}&at={applied}"
+        with urllib.request.urlopen(f"{DIRECTOR}/clock?{query}"):
+            pass
+        with urllib.request.urlopen(f"{DIRECTOR}/clock/skipped") as response:
+            skipped = json.load(response)["skipped"]
+        _core.skip_host_time(skipped - applied)
+        applied = skipped
+
+
+threading.Thread(target=follow_clock, name="e2e-clock", daemon=True).start()
 
 
 async def ask(path: str, body: dict[str, Any]) -> Any:

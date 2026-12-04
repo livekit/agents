@@ -95,18 +95,16 @@ def _front(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[
     if isinstance(last, ChatMessage) and last.role == "assistant" and _answered(chat_ctx):
         return []  # asked again after its own reply, with nothing new to answer
     utterance = _latest_utterance(director, chat_ctx)
-    tasks = utterance.answers + utterance.changes
-    if tasks:
-        return [_by_id(task, utterance.text, chat_ctx, tools) for task in tasks]
-    if utterance.cancels:
-        return [_by_id(task, None, chat_ctx, tools) for task in utterance.cancels]
-    if utterance.starts:
-        for desk in utterance.starts:
-            _offered(desk.name, tools)
-        return [
-            {"call": desk.name, "arguments": {"request": utterance.text}}
-            for desk in utterance.starts
-        ]
+    calls = [
+        _by_id(task, utterance.text, chat_ctx, tools)
+        for task in utterance.answers + utterance.changes
+    ]
+    calls += [_by_id(task, None, chat_ctx, tools) for task in utterance.cancels]
+    for desk in utterance.starts:
+        _offered(desk.name, tools)
+        calls.append({"call": desk.name, "arguments": {"request": utterance.text}})
+    if calls:
+        return calls
     if utterance.reply is not None:
         return [utterance.reply]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
@@ -230,8 +228,9 @@ def _route_input(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _route_call(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
-    """New work for a request; for an answer or a change, the task the call selects, by the ID
-    its candidate shows: the held answer if it holds these words, else a continuation."""
+    """New work for a request, or for words that start work at a desk none of whose answered
+    tasks is offered; for an answer or a change, the task the call selects by the ID its
+    candidate shows: the held answer if it holds these words, else a continuation."""
     proposed = prompt["proposed_call"].get("request", "")
     utterance = _routed_utterance(director, proposed, prompt["history"])
     tasks = utterance.answers + utterance.changes
@@ -247,6 +246,8 @@ def _route_call(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
             if response["held_response"] == proposed:
                 return _call_route("respond", candidate["index"], response["index"])
         return _call_route("continue", candidate["index"], None)
+    if utterance.starts and not any(c["task_id"] in ids for c in candidates):
+        return _call_route("new", None, None)
     offered = [candidate["task_id"] for candidate in candidates]
     raise PolicyFailure(
         f"{proposed!r} is meant for {list(map(str, tasks))} ({sorted(ids)}); routing offered "
