@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
+from livekit.agents.inference.llm import min_reasoning_effort
 from livekit.agents.llm._realtime.openai_types import RealtimeModels as RealtimeModels
 from openai.types import AudioModel
+from openai.types.shared.reasoning_effort import ReasoningEffort
 
 # AudioModel covers the transcriptions endpoint; these two are served only over realtime
 STTModels = AudioModel | Literal["gpt-live-transcribe", "gpt-realtime-whisper"]
@@ -21,6 +23,9 @@ TTSVoices = Literal[
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[
+    "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-6-luna",
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -277,22 +282,6 @@ SambaNovaChatModels = Literal[
 ]
 
 
-def _supports_reasoning_effort(model: ChatModels | str) -> bool:
-    return model in [
-        "gpt-5.6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "gpt-5.2",
-        "gpt-5.1",
-        "gpt-5",
-        "gpt-5-mini",
-        "gpt-5-nano",
-    ]
-
-
 @dataclass
 class OpenRouterWebPlugin:
     """OpenRouter web search plugin configuration"""
@@ -314,3 +303,14 @@ class OpenRouterProviderPreferences(TypedDict, total=False):
     quantizations: list[str]
     sort: Literal["price", "throughput", "latency"]
     max_price: dict[str, float]
+
+
+def _default_reasoning_effort(model: ChatModels | str) -> ReasoningEffort | None:
+    """Lowest reasoning effort for a bare OpenAI model name, sent when the caller sets none.
+
+    A prefixed name such as ``openai/gpt-5`` targets another host (e.g. OpenRouter), which
+    may not take OpenAI's effort values, so it gets no default.
+    """
+    if "/" in model:
+        return None
+    return min_reasoning_effort(model)
