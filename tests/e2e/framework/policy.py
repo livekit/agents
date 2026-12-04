@@ -272,12 +272,7 @@ def _desk(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[A
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
         if text in director.utterances:
-            messages = [
-                item.text_content
-                for item in chat_ctx.items
-                if isinstance(item, ChatMessage) and item.role == "user"
-            ]
-            utterance = director.meant(text, messages.count(text))
+            utterance = _latest_utterance(director, chat_ctx)
             below = [
                 task
                 for task in utterance.answers + utterance.changes
