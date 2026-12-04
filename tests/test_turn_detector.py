@@ -16,6 +16,7 @@ from livekit import rtc
 from livekit.agents._exceptions import APIConnectionError, APIError
 from livekit.agents.inference.eot import TurnDetector
 from livekit.agents.inference.eot.base import (
+    PREFIX_PADDING,
     TurnDetectorOptions,
     _BaseStreamingTurnDetectorStream,
     _StreamingTurnDetectionTransport,
@@ -173,6 +174,131 @@ async def stream() -> Any:
     await s.aclose()
 
 
+_NOW = 1000.0
+
+
+async def _turn_starts(
+    s: _BaseStreamingTurnDetectorStream, transport: _ScriptedTransport
+) -> list[float]:
+    """Close the stream and return each turn start the transport heard, in seconds before now."""
+    s.end_input()
+    await s._task
+    return [round(v, 6) for name, v in transport.events if name == "on_start_of_turn"]
+
+
+class TestTurnStart:
+    """Where the turn starts: PREFIX_PADDING (0.5 s) before the first onset, and again before
+    a later onset when agent speech came between. The transport never counts from before the
+    last flush."""
+
+    @pytest.fixture(autouse=True)
+    def _clock(self) -> Any:
+        with patch("livekit.agents.inference.eot.base.time.time", return_value=_NOW):
+            yield
+
+    async def test_new_turn_pads_the_onset(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
+        assert await _turn_starts(s, transport) == [1.0]
+
+    async def test_reply_after_the_agent_pads_the_onset(self, stream: _Stream) -> None:
+        """The pause after the agent's end stays out of the turn."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 15.0)
+        s.on_end_of_agent_speech(_NOW - 8.0)
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
+        assert await _turn_starts(s, transport) == [1.0]
+
+    async def test_fast_reply_pads_into_the_agent_speech(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 3.0)
+        s.on_end_of_agent_speech(_NOW - 0.7)
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=True)
+        assert await _turn_starts(s, transport) == [1.0]
+
+    async def test_later_burst_without_agent_speech_keeps_the_start(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_user_speech(_NOW - 3.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 2.5)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [3.5]
+
+    async def test_reply_after_a_backchannel_starts_again(self, stream: _Stream) -> None:
+        """The agent finished after the backchannel, so the reply is a new turn."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)  # "mm-hm" over the agent
+        s.on_end_of_user_speech(_NOW - 5.6)
+        s.on_end_of_agent_speech(_NOW - 3.0)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 1.5]
+
+    async def test_burst_while_the_agent_still_speaks_starts_again(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.6)
+        s.on_start_of_user_speech(_NOW - 2.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 2.5]
+
+    async def test_interrupted_agent_between_bursts_starts_again(self, stream: _Stream) -> None:
+        """The agent spoke on after the user's "wait", until a transcript interrupted it."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 4.6)
+        s.on_end_of_agent_speech(_NOW - 4.0)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [5.5, 1.5]
+
+    async def test_reply_started_over_the_agent_keeps_its_start(self, stream: _Stream) -> None:
+        """The agent finished inside the user's speech, not between two bursts."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 5.0, new_turn=True)
+        s.on_end_of_agent_speech(_NOW - 4.7)
+        s.on_end_of_user_speech(_NOW - 4.5)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [5.5]
+
+    async def test_agent_end_at_the_user_end_keeps_the_start(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 3.0)
+        s.on_end_of_agent_speech(_NOW - 3.0)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5]
+
+    async def test_late_backchannel_start_still_splits(self, stream: _Stream) -> None:
+        """The backchannel's start of speech came after the agent end, but the user's end of
+        speech is before it."""
+        s, transport = stream
+        s.on_start_of_agent_speech(_NOW - 10.0)
+        s.on_end_of_agent_speech(_NOW - 3.0)
+        s.on_start_of_user_speech(_NOW - 3.2, new_turn=True)  # "mm-hm", reported late
+        s.on_end_of_user_speech(_NOW - 3.05)
+        s.on_start_of_user_speech(_NOW - 1.0, new_turn=False)
+        assert await _turn_starts(s, transport) == [3.7, 1.5]
+
+    async def test_agent_start_before_the_onset_splits(self, stream: _Stream) -> None:
+        s, transport = stream
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.0)
+        s.on_start_of_agent_speech(_NOW - 0.6)
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5, 1.0]
+
+    async def test_agent_start_after_the_onset_does_not_split(self, stream: _Stream) -> None:
+        """An agent start after the onset (a late VAD event) is not between the bursts."""
+        s, transport = stream
+        s.on_start_of_user_speech(_NOW - 6.0, new_turn=True)
+        s.on_end_of_user_speech(_NOW - 5.0)
+        s.on_start_of_agent_speech(_NOW - 0.2)
+        s.on_start_of_user_speech(_NOW - 0.5, new_turn=False)
+        assert await _turn_starts(s, transport) == [6.5]
+
+
 class TestStreamRequests:
     async def test_start_of_turn_reaches_transport_in_audio_order(self, stream: _Stream) -> None:
         """The turn length is measured when the start is queued, and it lands between the
@@ -180,13 +306,13 @@ class TestStreamRequests:
         s, transport = stream
         s.push_audio(_frame())
         with patch("livekit.agents.inference.eot.base.time.time", return_value=1000.25):
-            s.on_start_of_turn(1000.0)
+            s.on_start_of_user_speech(1000.0, new_turn=True)
         s.push_audio(_frame())
         s.end_input()
         await s._task
         assert _audio_events(transport) == [
             ("push_frame", 160),
-            ("on_start_of_turn", 0.25),
+            ("on_start_of_turn", 0.25 + PREFIX_PADDING),
             ("push_frame", 160),
             ("flush", None),
         ]

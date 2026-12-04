@@ -19,7 +19,9 @@ from livekit.agents import (
     AgentStateChangedEvent,
     AgentTask,
     APIConnectionError,
+    CloseEvent,
     ConversationItemAddedEvent,
+    ErrorEvent,
     FlushSentinel,
     LanguageCode,
     MetricsCollectedEvent,
@@ -41,6 +43,7 @@ from livekit.agents.llm import (
     RawFunctionTool,
     ToolFlag,
     Toolset,
+    ToolsetError,
 )
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType, STTError
@@ -1061,6 +1064,39 @@ async def test_on_enter_hides_ignore_on_enter_tools(with_task: bool) -> None:
     assert captured[1] == {"keep", "end_call", "_bare_ignored"}
 
 
+class _UnreachableToolset(Toolset):
+    def __init__(self) -> None:
+        super().__init__(id="unreachable")
+
+    async def setup(self) -> _UnreachableToolset:
+        raise ConnectionError("server unreachable")
+
+
+async def test_toolset_setup_failure_emits_a_recoverable_error() -> None:
+    """A toolset that fails to set up is reported as an error event and does not close the session."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "hello")
+    actions.add_llm("Hi, how can I help?")
+    actions.add_tts(1.0)
+    session = create_session(actions)
+    errors: list[ErrorEvent] = []
+    closes: list[CloseEvent] = []
+    session.on("error", errors.append)
+    session.on("close", closes.append)
+    toolset = _UnreachableToolset()
+
+    agent = Agent(instructions="you are helpful", tools=[toolset])
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    [event] = errors
+    assert isinstance(event.error, ToolsetError)
+    assert event.error.label == "unreachable"
+    assert event.error.recoverable
+    assert isinstance(event.error.error, ConnectionError)
+    assert event.source is toolset
+    assert [close.error for close in closes] == [None]
+
+
 async def test_on_enter_marker_does_not_follow_a_handoff_back() -> None:
     """Handing back to an agent that handed off from on_enter must not keep its tools hidden."""
 
@@ -1307,6 +1343,157 @@ async def test_stt_eos_resets_vad(has_vad_stream: bool) -> None:
     finally:
         if recognition._end_of_turn_task is not None:
             await aio.cancel_and_wait(recognition._end_of_turn_task)
+        await _close_test_session(recognition._session)
+
+
+async def _start_vad_speech(recognition: AudioRecognition, speech_duration: float) -> None:
+    await recognition._on_vad_event(
+        vad.VADEvent(
+            type=vad.VADEventType.START_OF_SPEECH,
+            samples_index=0,
+            timestamp=time.time(),
+            speech_duration=speech_duration,
+            silence_duration=0.0,
+        )
+    )
+
+
+async def test_stt_eos_before_vad_eos_arms_transcription_timeout() -> None:
+    """An empty STT turn still times out when the STT EOS flushes VAD before its own EOS."""
+    hooks = _TimeoutRecordingHooks()
+    recognition = _recognition(
+        create_session(FakeActions(), extra_kwargs={"transcription_timeout": 2.0}),
+        turn_detection="stt",
+        hooks=hooks,
+        stt=MagicMock(),
+    )
+    recognition._stt_pipeline = MagicMock()
+    recognition._vad = MagicMock()
+    vad_stream = MagicMock()
+    recognition._vad_stream = vad_stream
+
+    try:
+        await _start_vad_speech(recognition, speech_duration=0.5)
+        await asyncio.sleep(1.0)
+        # the provider commits an empty transcript, then ends the turn
+        await recognition._on_stt_event(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[SpeechData(text="", language=LanguageCode(""))],
+            )
+        )
+        await _send_stt_event(recognition, SpeechEventType.END_OF_SPEECH)
+
+        vad_stream.flush.assert_called_once_with()
+        assert recognition._active_vad_speech_started_at is None
+        assert hooks.transcription_timeouts == []
+
+        await asyncio.sleep(2.0)
+
+        # 0.5s of speech before VAD SOS + 1.0s until the STT EOS cut the VAD segment
+        assert hooks.transcription_timeouts == [pytest.approx(1.5, abs=0.05)]
+    finally:
+        recognition._stt_pipeline = None
+        await recognition._aclose()
+        await _close_test_session(recognition._session)
+
+
+async def test_late_stt_eos_times_flushed_vad_segment_from_flush() -> None:
+    """An STT EOS stamped before the cut VAD segment began still counts that segment."""
+    hooks = _TimeoutRecordingHooks()
+    recognition = _recognition(
+        create_session(FakeActions(), extra_kwargs={"transcription_timeout": 2.0}),
+        turn_detection="stt",
+        hooks=hooks,
+        stt=MagicMock(),
+    )
+    recognition._stt_pipeline = MagicMock()
+    recognition._vad = MagicMock()
+    recognition._vad_stream = MagicMock()
+
+    try:
+        await _start_vad_speech(recognition, speech_duration=0.5)
+        await asyncio.sleep(1.0)
+        await recognition._on_stt_event(
+            SpeechEvent(type=SpeechEventType.END_OF_SPEECH, speech_end_time=time.time() - 3.0)
+        )
+
+        # the STT end time is past the timeout, but VAD heard speech until the flush
+        await asyncio.sleep(1.9)
+        assert hooks.transcription_timeouts == []
+
+        await asyncio.sleep(0.2)
+        assert hooks.transcription_timeouts == [pytest.approx(1.5, abs=0.05)]
+    finally:
+        recognition._stt_pipeline = None
+        await recognition._aclose()
+        await _close_test_session(recognition._session)
+
+
+async def test_vad_eos_queued_before_stt_flush_does_not_recount_speech() -> None:
+    """A VAD EOS delivered after the STT EOS flush adds no speech the flush already counted."""
+    hooks = _TimeoutRecordingHooks()
+    recognition = _recognition(
+        create_session(FakeActions(), extra_kwargs={"transcription_timeout": 2.0}),
+        turn_detection="stt",
+        hooks=hooks,
+        stt=MagicMock(),
+    )
+    recognition._stt_pipeline = MagicMock()
+    recognition._vad = MagicMock()
+    recognition._vad_stream = MagicMock()
+
+    try:
+        await _start_vad_speech(recognition, speech_duration=0.5)
+        await asyncio.sleep(1.0)
+        await recognition._on_stt_event(SpeechEvent(type=SpeechEventType.END_OF_SPEECH))
+        await recognition._on_vad_event(
+            vad.VADEvent(
+                type=vad.VADEventType.END_OF_SPEECH,
+                samples_index=0,
+                timestamp=time.time(),
+                speech_duration=1.5,
+                silence_duration=0.0,
+            )
+        )
+
+        await asyncio.sleep(2.1)
+        assert hooks.transcription_timeouts == [pytest.approx(1.5, abs=0.05)]
+    finally:
+        recognition._stt_pipeline = None
+        await recognition._aclose()
+        await _close_test_session(recognition._session)
+
+
+async def test_repeated_stt_eos_does_not_recount_flushed_speech() -> None:
+    """A second empty STT EOS in the same turn restarts the countdown without adding speech."""
+    hooks = _TimeoutRecordingHooks()
+    recognition = _recognition(
+        create_session(FakeActions(), extra_kwargs={"transcription_timeout": 2.0}),
+        turn_detection="stt",
+        hooks=hooks,
+        stt=MagicMock(),
+    )
+    recognition._stt_pipeline = MagicMock()
+    recognition._vad = MagicMock()
+    recognition._vad_stream = MagicMock()
+
+    try:
+        await _start_vad_speech(recognition, speech_duration=0.5)
+        await asyncio.sleep(1.0)
+        await _send_stt_event(recognition, SpeechEventType.END_OF_SPEECH)
+        await asyncio.sleep(1.0)
+        await _send_stt_event(recognition, SpeechEventType.END_OF_SPEECH)
+
+        # past the first deadline (2s after the first EOS), short of the second
+        await asyncio.sleep(1.5)
+        assert hooks.transcription_timeouts == []
+
+        await asyncio.sleep(1.0)
+        assert hooks.transcription_timeouts == [pytest.approx(1.5, abs=0.1)]
+    finally:
+        recognition._stt_pipeline = None
+        await recognition._aclose()
         await _close_test_session(recognition._session)
 
 
@@ -2160,8 +2347,10 @@ async def test_preemptive_generation(
         "speaking",
         "listening",
     ]
+    t_user_stop_speaking = user_state_events[1].speech_timestamp
+    assert t_user_stop_speaking is not None
     check_timestamp(
-        agent_state_events[2].created_at - user_state_events[1].created_at,
+        agent_state_events[2].created_at - t_user_stop_speaking,
         expected_latency,
         max_abs_diff=0.2,
     )
@@ -2407,7 +2596,7 @@ class _TestRecognitionHooks:
     def on_vad_inference_done(self, ev: object) -> None:
         pass
 
-    def on_end_of_speech(self, ev: object) -> None:
+    def on_end_of_speech(self, ev: object, *, speech_end_time: float) -> None:
         pass
 
     def on_interim_transcript(self, ev: SpeechEvent, *, speaking: bool | None) -> None:
@@ -2427,6 +2616,15 @@ class _TestRecognitionHooks:
 
     def retrieve_chat_ctx(self) -> ChatContext:
         return ChatContext.empty()
+
+
+class _TimeoutRecordingHooks(_TestRecognitionHooks):
+    def __init__(self) -> None:
+        super().__init__()
+        self.transcription_timeouts: list[float] = []
+
+    def on_transcription_timeout(self, *, speech_duration: float, turn_start: float) -> None:
+        self.transcription_timeouts.append(speech_duration)
 
 
 def _recognition(
