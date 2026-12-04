@@ -141,7 +141,7 @@ fn batch_preserves_the_callers_continuation_target() {
         Operation::ReadWorking
     ));
     let pending = step(&mut m, Completion::Tasks(Vec::new()));
-    assert_eq!(pending, Operation::ReadPending(Some("waiting".into())));
+    assert_eq!(pending, Operation::ReadPending("waiting".into()));
 }
 
 /// A2A_SEED=310 (worker_lost_only_when_it_died, Task): a turn that lost the database abandoned
@@ -152,7 +152,7 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(4);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
     let pickup = operation(at(
         &mut m,
         Duration::ZERO,
@@ -244,7 +244,7 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
             if failed.iter().map(|f| f.0.as_str()).eq(["dead"])),
         "{fail:?}"
     );
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
     // the lease ran out: the receipt fails lease-timeout, unless a client already ended it
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
@@ -579,25 +579,64 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     );
 }
 
-/// A2A_SEED=68 88 130 (one_question_pending, Partition): a reply naming a question that a turn ahead
-/// already merged found no pending question and asked its own beside the newer one still waiting.
-/// Task correlation uses the waiting row, while the owner still classifies the human input.
+/// An unaddressed message reads no waiting question: it runs under its own task and leaves the
+/// waiting one as it is.
 #[test]
-fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
-    let mut m = continuing(Policy::Queue, Some("merged"));
+fn an_unaddressed_message_opens_its_own_task_on_every_lane() {
+    for policy in [Policy::Queue, Policy::Batch, Policy::Live, Policy::Concurrent] {
+        let mut m = machine(policy);
+        let first = m.start_turn(
+            vec![m.message.clone()],
+            vec!["receipt".into()],
+            Path::Main,
+            Duration::ZERO,
+        );
+        let Operation::Handle(handle) = first else {
+            panic!("{policy:?}: the message opens its own handler, got {first:?}")
+        };
+        assert_eq!(handle.task_id, "receipt", "{policy:?}");
+    }
+}
+
+/// A message naming the waiting task continues it: the task works again and the receipt points
+/// at it.
+#[test]
+fn a_message_naming_the_waiting_task_continues_it() {
+    let mut m = continuing(Policy::Queue, Some("waiting"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("merged".into())));
-    assert_eq!(step(&mut m, Completion::Task(None)), Operation::ReadPending(None));
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("waiting".into()));
     let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
-        panic!("the waiting question is settled before the handler")
+        panic!("the continuation is staged before the handler")
     };
-    let waiting = staged.transitions.iter().find(|t| t.task_id == "waiting").expect("settled");
-    assert_eq!(waiting.status, TaskState::Completed);
-    assert!(staged.edits.is_empty(), "transport admission cannot rewrite a tool result");
-    let Operation::Handle(_) = step(&mut m, Completion::Done) else {
-        panic!("the handler receives the whole message")
+    let status = |id: &str| staged.transitions.iter().find(|t| t.task_id == id).map(|t| t.status);
+    assert_eq!(status("waiting"), Some(TaskState::Working));
+    assert_eq!(status("receipt"), Some(TaskState::Completed));
+    let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+        panic!("the handler runs the continued task")
     };
+    assert_eq!(handle.task_id, "waiting");
+}
+
+/// A2A_SEED=68 88 130 (one_question_pending, Partition): a message naming a task that no longer
+/// waits runs under its own task and touches no other waiting row.
+#[test]
+fn a_message_naming_a_task_that_stopped_waiting_opens_its_own_task() {
+    for policy in [Policy::Queue, Policy::Batch, Policy::Live] {
+        let mut m = continuing(policy, Some("ended"));
+        let first = m.start_turn(
+            vec![m.message.clone()],
+            vec!["receipt".into()],
+            Path::Main,
+            Duration::ZERO,
+        );
+        assert_eq!(first, Operation::ReadPending("ended".into()), "{policy:?}");
+        let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
+        let Some(Operation::Handle(handle)) = next else {
+            panic!("{policy:?}: the message opens its own handler, got {next:?}")
+        };
+        assert_eq!(handle.task_id, "receipt", "{policy:?}");
+    }
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns

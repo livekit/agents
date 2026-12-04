@@ -415,7 +415,7 @@ impl Turn {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
             Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
+                Completion::Task(call.run()?.tasks().pending_ask(&named).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,

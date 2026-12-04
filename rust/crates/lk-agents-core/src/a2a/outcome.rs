@@ -76,9 +76,9 @@ pub struct PendingAnswer {
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Continuing the waiting task (`taskId`) makes it the answer, working again with the message
-/// appended to its history, and merges the row the message came in under into it; otherwise the
-/// waiting task completes merged into this one.
+/// Only a message naming the waiting task (`taskId`) continues it: the task becomes the answer,
+/// working again with the message appended to its history, and the row the message came in under
+/// merges into it. Any other message leaves the waiting task as it is.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -113,12 +113,6 @@ pub fn answer_pending(
             task_id: pending.task_id.clone(),
             status: TaskState::Working,
             patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
-        });
-    } else {
-        out.transitions.push(TaskTransition {
-            task_id: pending.task_id.clone(),
-            status: TaskState::Completed,
-            patch: TaskPatch { metadata: Some(merged_into(received_task)), ..TaskPatch::default() },
         });
     }
     out
@@ -646,8 +640,8 @@ mod tests {
         let unseen = settled(text("late"), Some(Stop::ClientCanceled), false);
         assert_eq!(unseen.transitions.last().map(|t| t.status), Some(TaskState::Canceled));
     }
-    #[test]
-    fn a_plain_question_can_continue_its_existing_task() {
+    /// `AST_waiting`, asking "Your name?", and the reply "Ada" naming `task_id`.
+    fn asked_name(task_id: Option<&str>) -> (TaskRow, Message) {
         let mut waiting = unpersisted_failed(
             "AST_waiting",
             "desk",
@@ -666,11 +660,28 @@ mod tests {
         });
         let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("Ada")]);
         wire.message_id = "answer".into();
-        wire.task_id = Some("AST_waiting".into());
-        let message = Message::from_a2a(&wire, 0.0, None).unwrap();
+        wire.task_id = task_id.map(str::to_owned);
+        (waiting, Message::from_a2a(&wire, 0.0, None).unwrap())
+    }
+
+    #[test]
+    fn a_plain_question_can_continue_its_existing_task() {
+        let (waiting, message) = asked_name(Some("AST_waiting"));
         let answer = answer_pending(Some(&waiting), &message, "AST_receipt");
         assert_eq!(answer.answer_task, "AST_waiting");
         assert_eq!(answer.transitions[0].task_id, "AST_receipt");
+    }
+
+    /// Only a message naming the waiting task binds to it; any other leaves it waiting.
+    #[test]
+    fn a_message_that_does_not_name_the_waiting_task_leaves_it_waiting() {
+        for named in [None, Some("AST_other")] {
+            let (waiting, message) = asked_name(named);
+            let answer = answer_pending(Some(&waiting), &message, "AST_receipt");
+            assert_eq!(answer.answer_task, "AST_receipt", "{named:?}");
+            assert_eq!(answer.transitions, Vec::new(), "{named:?}");
+            assert_eq!(answer.continued, None, "{named:?}");
+        }
     }
 
     /// A reply "two" continuing the pending question "For how many?" of `AST_waiting` by its

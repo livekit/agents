@@ -18,10 +18,8 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `named` while it is the one the message continues.
-    Pending {
-        named: bool,
-    },
+    /// Reading the question of the task the message names.
+    Pending,
     Prepare,
     Handle,
     Next,
@@ -52,10 +50,10 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live` only an explicit
-    /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
-    /// waiting question stays pending.
+    /// Starts the turn over `batch`. Only an explicit `taskId` continues a waiting task: any
+    /// other message is new work with its own task, and a waiting question stays pending. A
+    /// `concurrent` run answers no question: it holds no lease to claim one and may only append
+    /// to the history.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -82,11 +80,13 @@ impl TaskMachine {
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
-            return self.prepare(None);
+        match named {
+            Some(named) if self.policy != Policy::Concurrent => {
+                self.phase = Phase::Turn(Step::Pending);
+                Operation::ReadPending(named)
+            }
+            _ => self.prepare(None),
         }
-        self.phase = Phase::Turn(Step::Pending { named: named.is_some() });
-        Operation::ReadPending(named)
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -105,18 +105,7 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
-            {
-                self.prepare(None)
-            }
-            // the named question was answered meanwhile: the message answers the one waiting now
-            (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
-                Operation::ReadPending(None)
-            }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending, Completion::Task(pending)) => self.prepare(pending.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);

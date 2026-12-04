@@ -217,8 +217,6 @@ impl RunSummary {
 
 /// How many rows a lookup by id or `messageId` scans.
 pub const LOOKUP_LIMIT: i64 = 500;
-/// How many `input-required` rows `pending_ask` scans.
-pub const PENDING_ASK_LIMIT: i64 = 50;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -699,36 +697,14 @@ impl Tasks {
         }
     }
 
-    /// The requested pending question, or the newest one when no task was named.
-    pub async fn pending_ask(
-        &self,
-        task_id: Option<&str>,
-    ) -> Result<Option<TaskRow>, StorageError> {
-        if let Some(task_id) = task_id {
-            return Ok(self
-                .find(|row| row.task_id == task_id, self.partition_key.task(task_id))
-                .await?
-                .filter(|row| {
-                    row.status == TaskState::InputRequired
-                        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
-                }));
-        }
-
-        if let Some(rows) = self.snapshot() {
-            return Ok(rows
-                .iter()
-                .find(|r| {
-                    r.status == TaskState::InputRequired
-                        && r.internal.as_ref().is_some_and(|i| i.ask.is_some())
-                })
-                .cloned());
-        }
-        Ok(self
-            .partition_key
-            .tasks(Some(TaskState::InputRequired), PENDING_ASK_LIMIT)
-            .await?
-            .into_iter()
-            .find(|r| r.internal.as_ref().is_some_and(|i| i.ask.is_some())))
+    /// The task `task_id` while it waits on a question.
+    pub async fn pending_ask(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        Ok(self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?.filter(
+            |row| {
+                row.status == TaskState::InputRequired
+                    && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
+            },
+        ))
     }
 
     /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A
