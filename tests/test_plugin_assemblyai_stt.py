@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from unittest.mock import MagicMock, patch
 
@@ -218,25 +220,25 @@ async def test_continuous_partials_requires_u3_rt_pro():
 
 async def test_continuous_partials_with_u3_pro_alias():
     """continuous_partials works with the deprecated 'u3-pro' alias (rewritten to
-    universal-3-6-pro)."""
+    assemblyai-stt-3-7-realtime-agent)."""
     from livekit.plugins.assemblyai import STT
 
     stt = STT(api_key="test-key", model="u3-pro", continuous_partials=True)
     assert stt._opts.continuous_partials is True
-    assert stt._opts.speech_model == "universal-3-6-pro"
+    assert stt._opts.speech_model == "assemblyai-stt-3-7-realtime-agent"
 
 
-async def test_u3_pro_deprecated_rewrites_to_universal_3_6_pro():
+async def test_u3_pro_deprecated_rewrites_to_stt_3_7_realtime_agent():
     """The deprecated 'u3-pro' alias warns and is rewritten to the recommended
-    default model 'universal-3-6-pro'."""
+    default model 'assemblyai-stt-3-7-realtime-agent'."""
     from livekit.plugins.assemblyai import STT
 
     with patch("livekit.plugins.assemblyai.stt.logger") as mock_logger:
         stt = STT(api_key="test-key", model="u3-pro")
 
-    assert stt._opts.speech_model == "universal-3-6-pro"
+    assert stt._opts.speech_model == "assemblyai-stt-3-7-realtime-agent"
     mock_logger.warning.assert_called_once()
-    assert "universal-3-6-pro" in mock_logger.warning.call_args.args[0]
+    assert "assemblyai-stt-3-7-realtime-agent" in mock_logger.warning.call_args.args[0]
 
 
 async def test_continuous_partials_update():
@@ -553,23 +555,13 @@ async def test_universal_3_5_pro_leaves_continuous_partials_unset():
 
 
 # ---------------------------------------------------------------------------
-# universal-3-6-pro: default model + u3-rt-pro parameter family
+# universal-3-6-pro: u3-rt-pro parameter family
 #
-# universal-3-6-pro is the plugin's default model and the next U3 Pro release
-# after universal-3-5-pro: server-side it has the same parameter support as
-# universal-3-5-pro and differs only in which ASR deployment serves the
-# session. So it accepts the u3-pro-gated params and inherits the family's
+# universal-3-6-pro is the U3 Pro release after universal-3-5-pro:
+# server-side it has the same parameter support as universal-3-5-pro and
+# differs only in which ASR deployment serves the session. So it accepts the u3-pro-gated params and inherits the family's
 # connect-time defaults.
 # ---------------------------------------------------------------------------
-
-
-async def test_default_model_is_universal_3_6_pro():
-    """The plugin defaults to universal-3-6-pro."""
-    from livekit.plugins.assemblyai import STT
-
-    stt = STT(api_key="test-key")
-    assert stt.model == "universal-3-6-pro"
-    assert stt._opts.speech_model == "universal-3-6-pro"
 
 
 async def test_universal_3_6_pro_is_accepted():
@@ -632,13 +624,23 @@ async def test_universal_3_6_pro_connect_config_uses_u3_pro_defaults():
 
 
 # ---------------------------------------------------------------------------
-# assemblyai-stt-3-7-realtime-agent: u3-rt-pro parameter family
+# assemblyai-stt-3-7-realtime-agent: default model + u3-rt-pro parameter family
 #
-# assemblyai-stt-3-7-realtime-agent is the 3.7 voice-agent streaming model.
+# assemblyai-stt-3-7-realtime-agent is the 3.7 voice-agent streaming model and
+# the plugin's default model.
 # Server-side it is in the U3 Pro family (`SpeechModel.is_u3_pro`) with the
 # same parameter support as universal-3-6-pro, so it accepts the u3-pro-gated
 # params and inherits the family's connect-time defaults.
 # ---------------------------------------------------------------------------
+
+
+async def test_default_model_is_stt_3_7_realtime_agent():
+    """The plugin defaults to assemblyai-stt-3-7-realtime-agent."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key")
+    assert stt.model == "assemblyai-stt-3-7-realtime-agent"
+    assert stt._opts.speech_model == "assemblyai-stt-3-7-realtime-agent"
 
 
 async def test_stt_3_7_realtime_agent_is_accepted():
@@ -1144,16 +1146,17 @@ async def test_language_codes_max_10():
         STT(api_key="test-key", model="u3-rt-pro", language_codes=codes)
 
 
-async def test_language_codes_uncapped_on_universal_3_6_pro():
-    """Universal-3.6 Pro has no documented cap, so more than 10 codes are accepted."""
+async def test_language_codes_max_10_on_universal_3_6_pro():
+    """Universal-3.6 Pro is capped at 10 codes like other U3 Pro models."""
     from livekit.plugins.assemblyai import STT
 
     codes = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "ko"]
-    stt = STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
-    assert stt._opts.language_codes == codes
+    with pytest.raises(ValueError, match="at most 10"):
+        STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
 
-    stt.update_options(language_codes=codes + ["zu"])
-    assert stt._opts.language_codes == codes + ["zu"]
+    stt = STT(api_key="test-key", model="universal-3-6-pro")
+    with pytest.raises(ValueError, match="at most 10"):
+        stt.update_options(language_codes=codes)
 
 
 async def test_language_codes_max_10_on_stt_3_7_realtime_agent():
@@ -1893,3 +1896,317 @@ async def test_language_confidence_coexists_with_end_of_turn_confidence():
         "end_of_turn_confidence": 1.0,
         "language_confidence": 0.92,
     }
+
+
+# ---------------------------------------------------------------------------
+# mode="manual"
+#
+# Manual mode turns off AssemblyAI's turn detection so LiveKit ends every turn.
+# The STT advertises manual_flush, and a flush sends the buffered audio and
+# then a ForceEndpoint, which AssemblyAI answers with exactly one final (empty
+# if nothing was said). Only assemblyai-stt-3-7-realtime-agent supports it; the
+# server closes any other model's connection with code 3006.
+# ---------------------------------------------------------------------------
+
+_MANUAL_MODEL = "assemblyai-stt-3-7-realtime-agent"
+_FORCE_ENDPOINT = {"type": "ForceEndpoint"}
+
+
+async def test_mode_manual_accepted_on_stt_3_7_realtime_agent():
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", model=_MANUAL_MODEL, mode="manual")
+    assert stt._opts.mode == "manual"
+    assert stt.capabilities.manual_flush is True
+
+
+async def test_mode_manual_accepted_with_deprecated_u3_pro_alias():
+    """'u3-pro' is rewritten to the 3.7 agent model, which supports manual mode."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", model="u3-pro", mode="manual")
+    assert stt._opts.speech_model == _MANUAL_MODEL
+    assert stt.capabilities.manual_flush is True
+
+
+@pytest.mark.parametrize(
+    "model", ["u3-rt-pro", "u3-rt-pro-beta-1", "universal-3-5-pro", "universal-3-6-pro"]
+)
+async def test_mode_manual_rejected_on_other_u3_pro_models(model):
+    from livekit.plugins.assemblyai import STT
+
+    with pytest.raises(ValueError, match="manual"):
+        STT(api_key="test-key", model=model, mode="manual")
+
+
+async def test_mode_manual_rejected_on_universal_streaming():
+    from livekit.plugins.assemblyai import STT
+
+    with pytest.raises(ValueError, match="mode"):
+        STT(api_key="test-key", model="universal-streaming-english", mode="manual")
+
+
+async def test_mode_manual_rejects_speaker_labels():
+    """With speaker labels on, the server uses its speaker-label turn defaults
+    instead of manual mode and would end turns LiveKit hasn't ended."""
+    from livekit.plugins.assemblyai import STT
+
+    with pytest.raises(ValueError, match="speaker_labels"):
+        STT(api_key="test-key", mode="manual", speaker_labels=True)
+
+
+async def test_speaker_labels_still_allowed_outside_manual_mode():
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", mode="balanced", speaker_labels=True)
+    assert stt._opts.speaker_labels is True
+
+
+@pytest.mark.parametrize("mode", [NOT_GIVEN, "min_latency", "balanced", "max_accuracy"])
+async def test_manual_flush_off_outside_manual_mode(mode):
+    """The framework only flushes when the flush ends the turn on AssemblyAI's side."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", mode=mode)
+    assert stt.capabilities.manual_flush is False
+
+
+async def _manual_connect_query(**kwargs):
+    from urllib.parse import parse_qs, urlparse
+
+    from livekit.plugins.assemblyai import STT
+
+    captured: dict = {}
+
+    async def _fake_ws_connect(url, **_):
+        captured["url"] = url
+        return MagicMock()
+
+    stt = STT(api_key="test-key", model=_MANUAL_MODEL, mode="manual", **kwargs)
+    stream = _make_stream_for_unit_test(stt)
+    stream._session.ws_connect = _fake_ws_connect
+    await stream._connect_ws()
+    return parse_qs(urlparse(captured["url"]).query)
+
+
+async def test_mode_manual_leaves_turn_silence_to_the_server():
+    """No 100 ms defaults: max_turn_silence is manual mode's fallback turn end
+    (10000 ms by default), and 100 ms would end turns on every short pause."""
+    query = await _manual_connect_query()
+    assert query["mode"] == ["manual"]
+    assert "min_turn_silence" not in query
+    assert "max_turn_silence" not in query
+
+
+async def test_mode_manual_does_not_copy_min_turn_silence_into_max():
+    query = await _manual_connect_query(min_turn_silence=400)
+    assert query["min_turn_silence"] == ["400"]
+    assert "max_turn_silence" not in query
+
+
+async def test_mode_manual_sends_explicit_max_turn_silence():
+    query = await _manual_connect_query(max_turn_silence=5000)
+    assert query["max_turn_silence"] == ["5000"]
+
+
+async def test_empty_final_still_emits_final_transcript():
+    """A ForceEndpoint with nothing to end gets an empty final. It must still reach
+    the framework as a FINAL_TRANSCRIPT, which releases a commit waiting on it."""
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(_turn_message(end_of_turn=True, transcript="", words=[]))
+
+    finals = [e for e in _drain_events(stream) if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert len(finals) == 1
+    assert finals[0].alternatives[0].text == ""
+
+
+class _FakeWS:
+    """Records what the stream sends. receive() parks so recv_task stays alive."""
+
+    def __init__(self) -> None:
+        self.sent: list[bytes | dict] = []
+        self._never = asyncio.Event()
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(json.loads(data))
+
+    async def receive(self):
+        await self._never.wait()
+
+    async def close(self) -> None:
+        pass
+
+
+def _live_stream(ws: _FakeWS, **kwargs):
+    """A real SpeechStream running its real _run loop against a fake socket."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", http_session=MagicMock(), **kwargs)
+    stream = stt.stream()
+
+    async def _fake_connect():
+        return ws
+
+    # patched before the _run task gets its first tick, so no real socket is opened
+    stream._connect_ws = _fake_connect
+    return stream
+
+
+def _frame(ms: int, sample: bytes = b"\x01\x00"):
+    from livekit import rtc
+
+    samples = 16000 * ms // 1000
+    return rtc.AudioFrame(
+        data=sample * samples, sample_rate=16000, num_channels=1, samples_per_channel=samples
+    )
+
+
+def _ms(chunk: bytes) -> int:
+    return len(chunk) // 32  # 16-bit samples at 16 kHz
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out waiting for the stream to send"
+        await asyncio.sleep(0.01)
+
+
+async def test_manual_flush_sends_force_endpoint_after_the_buffered_audio():
+    """The tail of the turn reaches AssemblyAI before the ForceEndpoint, so the
+    final covers all of it."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream.push_frame(_frame(130))  # two full 50 ms chunks and a 30 ms tail
+        stream.flush()
+        await _wait_until(lambda: len(ws.sent) == 4)
+
+        assert [_ms(msg) for msg in ws.sent[:3]] == [50, 50, 30]
+        assert ws.sent[3] == _FORCE_ENDPOINT
+    finally:
+        await stream.aclose()
+
+
+async def test_manual_flush_sends_force_endpoint_when_no_audio_is_left():
+    """A flush on a whole number of chunks has no tail to send, and must still end
+    the turn: the caller is waiting on its final."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream.push_frame(_frame(100))
+        await _wait_until(lambda: len(ws.sent) == 2)
+
+        stream.flush()
+        await _wait_until(lambda: len(ws.sent) == 3)
+        assert ws.sent[2] == _FORCE_ENDPOINT
+    finally:
+        await stream.aclose()
+
+
+async def test_flush_holds_a_tail_under_20ms_for_the_next_chunk():
+    """AssemblyAI rejects audio chunks under 20 ms (close code 3007), and a turn
+    flush can leave a shorter tail. It goes out at the start of the next chunk:
+    padding it would insert audio and shift every later word timestamp."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream.push_frame(_frame(10, b"\x01\x00"))
+        stream.flush()
+        await _wait_until(lambda: ws.sent == [_FORCE_ENDPOINT])
+
+        stream.push_frame(_frame(40, b"\x02\x00"))
+        await _wait_until(lambda: len(ws.sent) == 2)
+
+        # one full chunk: the held 10 ms, then the next 40 ms, with nothing inserted
+        assert ws.sent[1] == b"\x01\x00" * 160 + b"\x02\x00" * 640
+    finally:
+        await stream.aclose()
+
+
+async def test_end_input_pads_a_tail_under_20ms():
+    """No audio follows the last tail, so it's padded with silence instead."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream.push_frame(_frame(10))
+        stream.end_input()
+        await _wait_until(lambda: {"type": "Terminate"} in ws.sent)
+
+        (audio,) = [msg for msg in ws.sent if isinstance(msg, bytes)]
+        assert audio == b"\x01\x00" * 160 + b"\x00" * 320  # 10 ms, padded to 20 ms
+    finally:
+        await stream.aclose()
+
+
+async def test_flush_outside_manual_mode_does_not_end_the_turn():
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="balanced")
+    try:
+        stream.push_frame(_frame(130))
+        stream.flush()
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: len(ws.sent) == 4)
+
+        assert all(isinstance(msg, bytes) for msg in ws.sent)
+    finally:
+        await stream.aclose()
+
+
+async def test_manual_end_input_terminates_without_force_endpoint():
+    """Terminate finalizes the open turn, so ending input sends no ForceEndpoint."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream.push_frame(_frame(130))
+        stream.end_input()
+        await _wait_until(lambda: {"type": "Terminate"} in ws.sent)
+
+        assert _FORCE_ENDPOINT not in ws.sent
+        assert [_ms(msg) for msg in ws.sent if isinstance(msg, bytes)] == [50, 50, 30]
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_unexpected_close_reports_session_and_close_code(monkeypatch, caplog):
+    from livekit.agents import APIStatusError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        with caplog.at_level("WARNING", logger="livekit.plugins.assemblyai"):
+            # an application close code, such as an expired session
+            await server.connections[0].ws.close(code=4008, message=b"session expired")
+            with pytest.raises(APIStatusError) as exc_info:
+                await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.status_code == 4008
+    assert "session expired" in str(exc_info.value.body)
+    assert "session=test-session code=4008" in caplog.text
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_standard_close_code_keeps_retry_policy(monkeypatch):
+    from livekit.agents.utils.aio.websocket import WebSocketCloseError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        # the WebSocket monitor raises for standard close codes
+        await server.connections[0].ws.close(code=1011, message=b"internal error")
+        with pytest.raises(WebSocketCloseError) as exc_info:
+            await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.close_code == 1011
+    assert exc_info.value.body == "internal error"
+    assert exc_info.value.retryable

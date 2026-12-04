@@ -128,7 +128,30 @@ Set the `PHONIC_API_KEY` environment variable, or pass `api_key` directly to `Re
 | `configuration_endpoint` | `ConfigurationEndpoint` \| `None` | Endpoint the agent calls to fetch per-conversation configuration |
 | `additional_params` | `dict[str, Any]` | Additional runtime parameters forwarded to Phonic |
 | `external_id` | `str` | Your own identifier for the conversation, stored on the Phonic conversation |
+| `data_retention_policy` | `dict` | Zero data retention, or when transcripts and audio are deleted (see [Data retention and external storage](#data-retention-and-external-storage)) |
+| `external_storage_policy` | `str` \| `None` | Name of an external storage policy that receives the transcript and audio. Requires zero data retention (see [Data retention and external storage](#data-retention-and-external-storage)) |
 | `configs_for_tools` | `list[PhonicToolConfig]` | Per-tool behavior overrides (see [Per-tool configuration](#per-tool-configuration)) |
+| `modalities` | `list["text" \| "audio"]` | `["text", "audio"]` (default) for voice, or `["text"]` for a text conversation: typed user turns in, text replies out, no audio. Start the session with room audio off: `room_options=room_io.RoomOptions(audio_input=False, audio_output=False)` |
+
+### Data retention and external storage
+
+`data_retention_policy` takes one of two shapes:
+
+| Value | Behavior |
+| --- | --- |
+| `{"zero_data_retention": True}` | Phonic retains no transcripts or audio for the conversation |
+| `{"zero_data_retention": False, "transcripts": {"delete_after_hours": 24}, "audio_recordings": {"delete_after_hours": None}}` | Phonic deletes each after the given number of hours (a positive whole number). `None` keeps it indefinitely |
+
+`external_storage_policy` is the snake_case name of an [external storage policy](https://docs.phonic.ai/api-reference/external-storage-policies/create) in the same project. Phonic delivers the conversation's transcript and audio to that policy's bucket. It requires `{"zero_data_retention": True}`. `None` turns delivery off.
+
+Both default to the Phonic agent's settings (`phonic_agent`), or to no retention limit and no external storage without one. Both are fixed for the conversation, so they can't be changed through `update_options`. Custom and zero data retention require Phonic's Enterprise plan; on other plans only the default never-delete policy is accepted. See [Data Retention](https://docs.phonic.ai/docs/platform/retention).
+
+```python
+RealtimeModel(
+    data_retention_policy={"zero_data_retention": True},
+    external_storage_policy="my_storage_policy",
+)
+```
 
 ### Per-tool configuration
 
@@ -147,13 +170,35 @@ RealtimeModel(
 | --- | --- | --- | --- |
 | `name` | `str` | — | Tool this config applies to (required) |
 | `require_speech_before_tool_call` | `bool` | `False` | Require the agent to speak before the tool can be called |
-| `forbid_speech_after_tool_call` | `bool` | `False` | Suppress the auto-generated spoken reply after the tool. Use for tools that always hand off to another agent (a non-handoff tool set here would leave the agent silent) |
+| `forbid_speech_after_tool_call` | `bool` | `False` | Suppress the auto-generated spoken reply after the tool. Use for tools that always hand off to another agent (a non-handoff tool set here would leave the agent silent). An async tool with `wait_for_response` still speaks its result. |
 | `forbid_tool_call_after_speech` | `bool` | `False` | Drop the tool call if the agent already spoke this turn |
 | `allow_tool_chaining` | `bool` | `False` | Allow another tool call immediately after this tool's output |
+| `execution_mode` | `str` | `"sync"` | `"sync"` or `"async"`. The agent waits for a sync tool's output before it continues, and a caller interruption marks the call interrupted. With an async tool it keeps talking while the tool runs and replies when the output arrives. |
+| `wait_for_response` | `bool` | `False` | **Async tools only.** Keep the caller engaged and make no other tool calls until this tool's output arrives. Can't be combined with `allow_tool_chaining`. |
+| `uninterruptible` | `bool` | `False` | **Sync tools only.** Caller speech can't interrupt the agent while this tool call is running. |
+| `can_run_during_user_speech` | `bool` | `False` | Let the agent call this tool while the caller is still speaking. |
+| `tool_call_output_timeout_ms` | `int` | `60000` | How long Phonic waits for this tool's output. |
 | `respond_after_sec` | `float` | — | **`choose_not_to_respond` only.** Seconds to wait after the tool fires; if the user stays silent, the agent speaks a follow-up. Omit to keep the default (stay silent). |
 | `speech_before_tool_call` | `str` | — | **`keypad_input` / `natural_conversation_ending` only.** `required` \| `optional` \| `suppressed`. |
 
 The plugin always sends tool calls with `wait_for_speech_before_tool_call` on; this is not configurable per tool.
+
+Combinations Phonic rejects (`wait_for_response` on a sync tool or with `allow_tool_chaining`, `uninterruptible` on an async tool) raise a `ValueError` when the model is created or updated, rather than ending the session.
+
+For a slow lookup the agent should wait on, use an async tool with `wait_for_response` and `forbid_speech_after_tool_call`, and leave `allow_tool_chaining` off. The agent acknowledges the request, keeps the caller engaged without calling other tools, and speaks the result when it arrives. Without `forbid_speech_after_tool_call`, the agent may keep talking after the acknowledgement and guess at the result.
+
+```python
+RealtimeModel(
+    configs_for_tools=[
+        {
+            "name": "check_order_status",
+            "execution_mode": "async",
+            "wait_for_response": True,
+            "forbid_speech_after_tool_call": True,
+        },
+    ],
+)
+```
 
 > **Deprecated:** the top-level `forbid_speech_after_tool_call: list[str]` option still works but is deprecated — it now folds each listed tool into `configs_for_tools` as `forbid_speech_after_tool_call=True` (an explicit `configs_for_tools` entry wins) and logs a warning. Prefer `configs_for_tools`.
 
