@@ -1449,7 +1449,7 @@ class AudioRecognition:
         elif ev.type == stt.SpeechEventType.END_OF_SPEECH and self._turn_detection_mode == "stt":
             if ev.speech_end_time is not None:
                 speech_end_time = min(ev.speech_end_time, now)
-            elif self._vad is not None and self._last_speaking_time > 0:
+            elif self._vad is not None and self._last_speaking_time is not None and self._last_speaking_time > 0:
                 speech_end_time = self._last_speaking_time
             else:
                 speech_end_time = stt_last_speaking_time
