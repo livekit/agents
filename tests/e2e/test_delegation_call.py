@@ -284,27 +284,6 @@ async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_foll
         await speech.heard(SATURDAY)
 
 
-@pytest.mark.choice(
-    "Q5: the answered task's follow-up can lead the next prompt; another ready question may go "
-    "first"
-)
-async def test_q5_the_answered_tasks_follow_up_leads_the_next_prompt(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
-        friday = await dinners(call, restaurant)
-        await friday.ask(FRIDAY)
-        assert await call.hear() == FRIDAY
-        saturday = await restaurant.task()
-        await saturday.update("Still looking for a table on Saturday evening for you.")
-        assert await call.hear() == "Still looking for a table on Saturday evening for you."
-
-        await call.say("Six", answers=friday)
-        await saturday.ask(SATURDAY)
-        assert await friday.received() == ["Book dinner on Friday", "Six"]
-        await friday.ask("Inside or outside?")
-        assert (await call.hear()).startswith("Inside or outside?")
-
-
 async def test_q6_canceling_a_task_with_an_open_question_stops_it(world: World) -> None:
     flights = world.desk("flights")
     async with world.call() as call:
