@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import sys
 import time
 from collections.abc import AsyncIterable
 from dataclasses import dataclass
@@ -11,11 +12,16 @@ from opentelemetry import trace
 
 from .._exceptions import APIConnectionError, APIError
 from ..log import logger
-from ..telemetry import trace_types
+from ..telemetry import gen_ai as gen_ai_telemetry, trace_types
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
 from .chat_context import ChatContext, MetricsMetadata
 from .llm import LLM, ChatChunk, LLMStream
 from .tool_context import Tool, ToolChoice
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout_at
+else:
+    from async_timeout import timeout_at
 
 DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
     max_retry=0, timeout=DEFAULT_API_CONNECT_OPTIONS.timeout
@@ -47,6 +53,7 @@ class FallbackAdapter(
         llm: list[LLM],
         *,
         attempt_timeout: float = 5.0,
+        first_token_timeout: float | None = None,
         # use fallback instead of retrying
         max_retry_per_llm: int = 0,
         retry_interval: float = 0.5,
@@ -58,6 +65,10 @@ class FallbackAdapter(
         Args:
             llm (list[LLM]): List of LLM instances to fallback to.
             attempt_timeout (float, optional): Timeout for each LLM attempt. Defaults to 5.0.
+            first_token_timeout (float, optional): Fail over when an attempt yields no text or
+                tool call within this many seconds, even if the provider keeps the connection
+                alive. Time the model spends reasoning counts against it. Defaults to None
+                (disabled).
             max_retry_per_llm (int, optional): Internal retries per LLM. Defaults to 0, which means no
                 internal retries, the failed LLM will be skipped and the next LLM will be used.
             retry_interval (float, optional): Interval between retries. Defaults to 0.5.
@@ -77,6 +88,7 @@ class FallbackAdapter(
 
         self._llm_instances = llm
         self._attempt_timeout = attempt_timeout
+        self._first_token_timeout = first_token_timeout
         self._max_retry_per_llm = max_retry_per_llm
         self._retry_interval = retry_interval
         self._retry_on_chunk_sent = retry_on_chunk_sent
@@ -174,18 +186,10 @@ def _provider_attr(llm: LLM) -> dict[str, str]:
     return {trace_types.ATTR_GEN_AI_PROVIDER_NAME: normalized} if normalized else {}
 
 
-def _fallback_attrs(llm: LLM, index: int) -> dict[str, Any]:
-    """The instance that served: its label, position, model and provider."""
-    return {
-        trace_types.ATTR_FALLBACK_LABEL: llm.label,
-        trace_types.ATTR_FALLBACK_INDEX: index,
-        trace_types.ATTR_GEN_AI_REQUEST_MODEL: llm.model,
-        **_provider_attr(llm),
-    }
-
-
 class FallbackLLMStream(LLMStream):
     _llm_request_span_name: ClassVar[str] = "llm_fallback_adapter"
+    # each instance's request span nests directly under the adapter's
+    _llm_attempt_span_name: ClassVar[str | None] = None
     # Provider request spans own the inference operation.
     _genai_operation_name: ClassVar[str | None] = None
 
@@ -252,12 +256,38 @@ class FallbackLLMStream(LLMStream):
                 if not check_recovery:
                     stream._retry_on_chunk_sent = self._fallback_adapter._retry_on_chunk_sent
                 should_set_current = not check_recovery
-                async for chunk in stream:
-                    if should_set_current:
-                        should_set_current = False
-                        self._current_stream = stream
-                        self._fallback_adapter._active_instance = llm
-                    yield chunk
+                first_token_timeout = self._fallback_adapter._first_token_timeout
+                deadline = (
+                    asyncio.get_running_loop().time() + first_token_timeout
+                    if first_token_timeout is not None
+                    else None
+                )
+                try:
+                    while True:
+                        try:
+                            if deadline is None:
+                                chunk = await stream.__anext__()
+                            else:
+                                # keep-alives reset the provider's read timeout, so bound the
+                                # wait for the first output here; wait_for can drop a cancel
+                                # before 3.12 (cpython#86296), a timeout scope does not
+                                async with timeout_at(deadline):
+                                    chunk = await stream.__anext__()
+                                if chunk.has_response():
+                                    deadline = None
+                        except StopAsyncIteration:
+                            break
+                        if should_set_current:
+                            should_set_current = False
+                            self._current_stream = stream
+                            self._fallback_adapter._active_instance = llm
+                        yield chunk
+                finally:
+                    # the probe nests beside the request's real attempts; tell them apart
+                    if check_recovery and stream._llm_request_span is not None:
+                        stream._llm_request_span.set_attribute(
+                            trace_types.ATTR_FALLBACK_RECOVERY, True
+                        )
 
         except asyncio.TimeoutError:
             if check_recovery:
@@ -303,6 +333,9 @@ class FallbackLLMStream(LLMStream):
         if llm_status.recovering_task is None or llm_status.recovering_task.done():
 
             async def _recover_llm_task(llm: LLM) -> None:
+                # the probe is never served, so it must not carry the turn's llm_node
+                # attributes; this task runs in its own context copy, so the turn keeps them
+                gen_ai_telemetry._llm_request_attributes.set(None)
                 try:
                     async for _ in self._try_generate(llm=llm, check_recovery=True):
                         pass
@@ -354,8 +387,6 @@ class FallbackLLMStream(LLMStream):
                             AvailabilityChangedEvent(llm=llm, available=True),
                         )
 
-                    served = _fallback_attrs(llm, i)
-                    trace.get_current_span().set_attributes(served)
                     # request-side attributes named the instance expected to serve; the
                     # response side names the one that did (from `llm`, not the adapter:
                     # concurrent requests may be served by different instances)
@@ -364,7 +395,13 @@ class FallbackLLMStream(LLMStream):
                         **_provider_attr(llm),
                     }
                     if self._llm_request_span is not None:
-                        self._llm_request_span.set_attributes(response_attrs)
+                        self._llm_request_span.set_attributes(
+                            {
+                                trace_types.ATTR_FALLBACK_LABEL: llm.label,
+                                trace_types.ATTR_FALLBACK_INDEX: i,
+                                **response_attrs,
+                            }
+                        )
                     self._caller_span.set_attributes(response_attrs)
                     return
                 except Exception:  # exceptions already logged inside _try_generate

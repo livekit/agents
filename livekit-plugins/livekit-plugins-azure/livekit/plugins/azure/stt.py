@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import time
 import weakref
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import azure.cognitiveservices.speech as speechsdk  # type: ignore
@@ -27,10 +30,12 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APITimeoutError,
     LanguageCode,
     stt,
     utils,
 )
+from livekit.agents.stt import SpeechData
 from livekit.agents.types import (
     NOT_GIVEN,
     NotGivenOr,
@@ -61,6 +66,8 @@ class STTOptions:
     phrase_list: NotGivenOr[list[str] | None] = NOT_GIVEN
     explicit_punctuation: bool = False
     true_text_post_processing: bool = False
+    # stored as JSON: the SDK config wraps a native handle, which can't be deep-copied per stream
+    pronunciation_assessment: str | None = None
 
 
 class STT(stt.STT):
@@ -83,6 +90,7 @@ class STT(stt.STT):
         phrase_list: NotGivenOr[list[str] | None] = NOT_GIVEN,
         explicit_punctuation: bool = False,
         true_text_post_processing: bool = False,
+        pronunciation_assessment: speechsdk.PronunciationAssessmentConfig | None = None,
     ):
         """
         Create a new instance of Azure STT.
@@ -102,6 +110,11 @@ class STT(stt.STT):
                         where punctuation marks are added explicitly. If False (default), uses Azure's
                         default punctuation behavior.
             true_text_post_processing: Enables Azure "TrueText" post-processing in the recognition result.
+            pronunciation_assessment: Assess pronunciation on the streaming recognition itself,
+                        so the same audio isn't sent (and billed) twice. Each final transcript then
+                        carries Azure's assessment in ``SpeechData.metadata["pronunciation_assessment"]``
+                        (scores and per-word breakdown, as returned by Azure). Leave
+                        ``reference_text`` empty for unscripted assessment.
         """
 
         super().__init__(
@@ -159,6 +172,9 @@ class STT(stt.STT):
             phrase_list=phrase_list,
             explicit_punctuation=explicit_punctuation,
             true_text_post_processing=true_text_post_processing,
+            pronunciation_assessment=(
+                pronunciation_assessment.to_json() if pronunciation_assessment else None
+            ),
         )
         self._streams = weakref.WeakSet[SpeechStream]()
 
@@ -227,6 +243,7 @@ class SpeechStream(stt.SpeechStream):
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
         self._opts = opts
         self._speaking = False
+        self._final_alternatives: list[SpeechData] = []
 
         self._session_stopped_event = asyncio.Event()
         self._session_started_event = asyncio.Event()
@@ -256,9 +273,37 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event.set()
 
     async def _run(self) -> None:
+        drain_started = asyncio.Event()
+
+        async def process_input() -> None:
+            async for input in self._input_ch:
+                if isinstance(input, rtc.AudioFrame):
+                    self._audio_duration += input.duration
+                    self._maybe_emit_recognition_usage()
+                    self._stream.write(input.data.tobytes())
+                elif isinstance(input, self._FlushSentinel):
+                    self._emit_recognition_usage()
+            self._emit_recognition_usage()
+
+        async def send() -> None:
+            await process_input()
+            drain_started.set()
+            self._stream.close()
+
+        async def receive() -> None:
+            await self._session_stopped_event.wait()
+            if self._cancellation_error is not None:
+                details = self._cancellation_error
+                raise APIConnectionError(
+                    f"Azure STT canceled: "
+                    f"{details.error_details or details.reason} ({details.code})"
+                )
+
         while True:
-            self._session_stopped_event.clear()
+            self._session_started_event = asyncio.Event()
+            self._session_stopped_event = asyncio.Event()
             self._cancellation_error = None
+            self._final_alternatives = []
 
             self._stream = speechsdk.audio.PushAudioInputStream(
                 stream_format=speechsdk.audio.AudioStreamFormat(
@@ -268,13 +313,16 @@ class SpeechStream(stt.SpeechStream):
                 )
             )
             self._recognizer = _create_speech_recognizer(config=self._opts, stream=self._stream)
-            self._recognizer.recognizing.connect(self._on_recognizing)
-            self._recognizer.recognized.connect(self._on_recognized)
-            self._recognizer.speech_start_detected.connect(self._on_speech_start)
-            self._recognizer.speech_end_detected.connect(self._on_speech_end)
-            self._recognizer.session_started.connect(self._on_session_started)
-            self._recognizer.session_stopped.connect(self._on_session_stopped)
-            self._recognizer.canceled.connect(self._on_canceled)
+            for signal, callback in (
+                (self._recognizer.recognizing, self._on_recognizing),
+                (self._recognizer.recognized, self._on_recognized),
+                (self._recognizer.speech_start_detected, self._on_speech_start),
+                (self._recognizer.speech_end_detected, self._on_speech_end),
+                (self._recognizer.session_started, self._on_session_started),
+                (self._recognizer.session_stopped, self._on_session_stopped),
+                (self._recognizer.canceled, self._on_canceled),
+            ):
+                signal.connect(partial(self._dispatch_event, self._recognizer, callback))
             self._recognizer.start_continuous_recognition()
 
             try:
@@ -282,54 +330,24 @@ class SpeechStream(stt.SpeechStream):
                     self._session_started_event.wait(), self._conn_options.timeout
                 )
 
-                async def process_input() -> None:
-                    async for input in self._input_ch:
-                        if isinstance(input, rtc.AudioFrame):
-                            self._audio_duration += input.duration
-                            self._maybe_emit_recognition_usage()
-                            self._stream.write(input.data.tobytes())
-                        elif isinstance(input, self._FlushSentinel):
-                            self._emit_recognition_usage()
-                    self._emit_recognition_usage()
+                drain_started.clear()
+                self._input_ch.restart_provider_clock()
 
-                process_input_task = asyncio.create_task(process_input())
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-                wait_stopped_task = asyncio.create_task(self._session_stopped_event.wait())
+                reconnect = await self._run_connection_tasks(
+                    asyncio.create_task(send()),
+                    asyncio.create_task(receive()),
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
+                )
+                if reconnect:
+                    self._reconnect_event.clear()
+                    self._stream.close()
+                    try:
+                        await asyncio.wait_for(receive(), self._conn_options.final_response_timeout)
+                    except asyncio.TimeoutError as e:
+                        raise APITimeoutError("Azure STT final response timed out") from e
 
-                input_ended = False
-                try:
-                    done, _ = await asyncio.wait(
-                        [process_input_task, wait_reconnect_task, wait_stopped_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in done:
-                        if task not in [wait_reconnect_task, wait_stopped_task]:
-                            task.result()
-
-                    if wait_stopped_task in done:
-                        if self._cancellation_error is not None:
-                            details = self._cancellation_error
-                            raise APIConnectionError(
-                                f"Azure STT canceled: "
-                                f"{details.error_details or details.reason} ({details.code})"
-                            )
-                        raise APIConnectionError("SpeechRecognition session stopped")
-
-                    # session-stopped is handled above, so the wait unblocked
-                    # either because input ended (process_input drained) or a
-                    # reconnect was requested; reset the event in the latter case
-                    input_ended = wait_reconnect_task not in done
-                    if not input_ended:
-                        self._reconnect_event.clear()
-                finally:
-                    await utils.aio.gracefully_cancel(process_input_task, wait_reconnect_task)
-
-                # close the push stream to flush finals for buffered audio before
-                # teardown, otherwise ending input truncates the transcript
-                self._stream.close()
-                await self._session_stopped_event.wait()
-
-                if input_ended:
+                if not reconnect:
                     break
             finally:
 
@@ -339,7 +357,19 @@ class SpeechStream(stt.SpeechStream):
 
                 await asyncio.to_thread(_cleanup)
 
+    def _dispatch_event(
+        self, recognizer: speechsdk.SpeechRecognizer, callback: Callable[[Any], None], evt: Any
+    ) -> None:
+        def dispatch() -> None:
+            if getattr(self, "_recognizer", None) is recognizer:
+                callback(evt)
+
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(dispatch)
+
     def _on_recognized(self, evt: speechsdk.SpeechRecognitionEventArgs) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._mark_provider_progress)
         res = speechsdk.AutoDetectSourceLanguageResult(evt.result)
         detected_lg = LanguageCode(res.language or "")
         text = evt.result.text.strip()
@@ -349,6 +379,12 @@ class SpeechStream(stt.SpeechStream):
         if not detected_lg and self._opts.language:
             detected_lg = LanguageCode(self._opts.language[0])
 
+        metadata = None
+        if self._opts.pronunciation_assessment:
+            assessment = _pronunciation_assessment(evt.result)
+            if assessment is not None:
+                metadata = {"pronunciation_assessment": assessment}
+
         # TODO: @chenghao-mou get confidence from NBest with `detailed` output format
         final_data = stt.SpeechData(
             language=detected_lg,
@@ -356,7 +392,9 @@ class SpeechStream(stt.SpeechStream):
             text=evt.result.text,
             start_time=evt.result.offset / 10**7 + self.start_time_offset,
             end_time=(evt.result.offset + evt.result.duration) / 10**7 + self.start_time_offset,
+            metadata=metadata,
         )
+        self._final_alternatives = [final_data] if evt.result.duration > 0 else []
 
         with contextlib.suppress(RuntimeError):
             self._loop.call_soon_threadsafe(
@@ -386,6 +424,8 @@ class SpeechStream(stt.SpeechStream):
             )
 
     def _on_recognizing(self, evt: speechsdk.SpeechRecognitionEventArgs) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._mark_provider_progress)
         res = speechsdk.AutoDetectSourceLanguageResult(evt.result)
         detected_lg = LanguageCode(res.language or "")
         text = evt.result.text.strip()
@@ -402,6 +442,7 @@ class SpeechStream(stt.SpeechStream):
             start_time=evt.result.offset / 10**7 + self.start_time_offset,
             end_time=(evt.result.offset + evt.result.duration) / 10**7 + self.start_time_offset,
         )
+        self._final_alternatives = []
 
         with contextlib.suppress(RuntimeError):
             self._loop.call_soon_threadsafe(
@@ -413,6 +454,9 @@ class SpeechStream(stt.SpeechStream):
             )
 
     def _on_speech_start(self, evt: speechsdk.SpeechRecognitionEventArgs) -> None:
+        self._final_alternatives = []
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._mark_provider_progress)
         if self._speaking:
             return
 
@@ -424,16 +468,33 @@ class SpeechStream(stt.SpeechStream):
                 stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH),
             )
 
-    def _on_speech_end(self, evt: speechsdk.SpeechRecognitionEventArgs) -> None:
+    def _on_speech_end(self, evt: speechsdk.RecognitionEventArgs) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._mark_provider_progress)
         if not self._speaking:
             return
 
         self._speaking = False
+        # At stream close, the SDK's event offset can include trailing silence.
+        # A completed transcript reports the duration of recognized speech.
+        alternatives = self._final_alternatives
+        if not alternatives and evt.offset > 0:
+            alternatives = [
+                stt.SpeechData(
+                    language=LanguageCode(""),
+                    text="",
+                    end_time=evt.offset / 10**7 + self.start_time_offset,
+                )
+            ]
+        self._final_alternatives = []
 
         with contextlib.suppress(RuntimeError):
             self._loop.call_soon_threadsafe(
                 self._event_ch.send_nowait,
-                stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH),
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.END_OF_SPEECH,
+                    alternatives=alternatives,
+                ),
             )
 
     def _on_session_started(self, evt: speechsdk.SpeechRecognitionEventArgs) -> None:
@@ -527,4 +588,22 @@ def _create_speech_recognizer(
         for phrase in config.phrase_list:
             phrase_list_grammar.addPhrase(phrase)
 
+    if config.pronunciation_assessment:
+        speechsdk.PronunciationAssessmentConfig(
+            json_string=config.pronunciation_assessment
+        ).apply_to(speech_recognizer)
+
     return speech_recognizer
+
+
+def _pronunciation_assessment(result: speechsdk.SpeechRecognitionResult) -> dict[str, Any] | None:
+    """Best hypothesis of Azure's detailed result: assessment scores and per-word breakdown."""
+    if not result.json:
+        return None
+    try:
+        best = json.loads(result.json)["NBest"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        # the payload holds the transcript, so keep it out of the log
+        logger.warning("could not read the Azure pronunciation assessment result")
+        return None
+    return best if isinstance(best, dict) and "PronunciationAssessment" in best else None

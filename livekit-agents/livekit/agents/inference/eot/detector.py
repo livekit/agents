@@ -8,6 +8,7 @@ from typing import Any
 import aiohttp
 
 from ... import utils
+from ..._token_mode import token_mode_token
 from ...language import LanguageCode
 from ...log import logger
 from ...types import (
@@ -49,9 +50,10 @@ class TurnDetector(_BaseStreamingTurnDetector):
         """
         Args:
             local_fallback: Whether a ``v1`` detector may degrade to the local
-                ``v1-mini`` model when the gateway fails. False keeps it cloud-only,
-                so the mini weights (~108MB, resident for the process' life) are never
-                loaded and turns commit on the endpointing delay instead.
+                ``v1-mini`` model when the gateway fails. False keeps it cloud-only, and
+                turns commit on the endpointing delay instead. The worker still preloads
+                the mini weights (~450MB RSS) under ``forkserver`` unless
+                ``LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0`` is set.
         """
         auto = not is_given(version)
         resolved_version: TurnDetectorVersions = (
@@ -83,9 +85,9 @@ class TurnDetector(_BaseStreamingTurnDetector):
             missing: list[str] = []
             if not lk_base_url:
                 missing.append("LIVEKIT_INFERENCE_URL")
-            if not lk_api_key:
+            if not lk_api_key and token_mode_token() is None:
                 missing.append("LIVEKIT_API_KEY")
-            if not lk_api_secret:
+            if not lk_api_secret and token_mode_token() is None:
                 missing.append("LIVEKIT_API_SECRET")
             if missing:
                 if auto:

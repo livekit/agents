@@ -65,7 +65,9 @@ from opentelemetry.util.types import AttributeValue
 from livekit import api
 from livekit.protocol import metrics as proto_metrics
 
+from .._hosted_logs import logs_handed_off
 from .._proto import encode_chat_item
+from .._token_mode import token_mode_token
 from ..log import TRACE_LEVEL, logger
 from ..types import (
     ATTRIBUTE_REDACTION_ENABLED,
@@ -319,7 +321,11 @@ class _AuthRefreshingSession(requests.Session):
         if _upload_gate.disabled:
             return self._make_ok_response()
 
-        self.headers.update(self._header_provider())
+        # OTel passes OTEL_EXPORTER_OTLP_*HEADERS per request, and per-request headers beat
+        # session headers, so an app's Authorization (e.g. Langfuse) would replace the token
+        headers = requests.structures.CaseInsensitiveDict(kwargs.get("headers") or {})
+        headers.update(self._header_provider())
+        kwargs["headers"] = headers
         resp = super().request(*args, **kwargs)
         if _upload_gate.is_disabled_response(resp.status_code, resp.content):
             _upload_gate.disable()
@@ -699,6 +705,42 @@ def set_tracer_provider(
 _TOKEN_TTL = timedelta(hours=6)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 
+# token mode: job id -> its observability token, None when it has none (not fetched yet,
+# or expired). The pipeline is one per process, and so is the job, but for jobs that run
+# in threads: those share it.
+_job_token_sources: dict[str, Callable[[], str | None]] = {}
+_ended_token_jobs: set[str] = set()
+
+
+def _set_job_token_source(job_id: str, source: Callable[[], str | None]) -> None:
+    # a job that ended is not removed at once: its token serves the last exports. Drop it
+    # here, once the token has expired. A job that still runs is kept: it can be without
+    # a token for a moment, while it waits to ask again
+    # jobs in threads call this at the same time: iterate a copy
+    for ended in list(_ended_token_jobs):
+        ended_source = _job_token_sources.get(ended)
+        if ended_source is None or ended_source() is None:
+            _job_token_sources.pop(ended, None)
+            _ended_token_jobs.discard(ended)
+    _job_token_sources[job_id] = source
+
+
+def _end_job_token_source(job_id: str) -> None:
+    """The job ``job_id`` ended: its token is used until it expires, and no longer renewed."""
+    if job_id in _job_token_sources:
+        _ended_token_jobs.add(job_id)
+
+
+def _job_observability_token(job_id: str | None = None) -> str:
+    """The token of the job ``job_id`` if it has one, else of the newest job that does."""
+    sources = list(_job_token_sources.values())
+    if job_id in _job_token_sources:
+        sources.append(_job_token_sources[job_id])
+    for source in reversed(sources):
+        if (token := source()) is not None:
+            return token
+    raise RuntimeError("no observability token: in token mode the job gets it from the server")
+
 
 class _AuthHeaderProvider:
     def __init__(self) -> None:
@@ -708,6 +750,9 @@ class _AuthHeaderProvider:
         self._refresh()
 
     def _refresh(self) -> None:
+        if token_mode_token() is not None:
+            return  # no secret to sign with: __call__ sends the job's token
+
         access_token = (
             api.AccessToken()
             .with_observability_grants(api.ObservabilityGrants(write=True))
@@ -717,6 +762,10 @@ class _AuthHeaderProvider:
         self._expires_at = datetime.now(timezone.utc) + _TOKEN_TTL
 
     def __call__(self) -> dict[str, str]:
+        if token_mode_token() is not None:
+            # the job renews its token in the background: send the current one
+            return {"Authorization": f"Bearer {_job_observability_token()}"}
+
         now = datetime.now(timezone.utc)
         if now >= self._expires_at - _TOKEN_REFRESH_MARGIN:
             with self._lock:
@@ -782,6 +831,24 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
 
     if any(t.is_alive() for t in threads):
         logger.warning("telemetry %s exceeded %.1fs; continuing", action, timeout)
+
+
+# (pid, detected resource): service.instance.id is per process, so a fork detects again
+_detected_resource: tuple[int, Resource] | None = None
+
+
+def _resource(attributes: Mapping[str, AttributeValue]) -> Resource:
+    """``Resource.create(attributes)``, with the resource detectors run once per process.
+
+    ``Resource.create`` starts and joins a thread per detector on every call. On the event
+    loop, under GIL contention, each thread handoff waits for the GIL: a call took 85 ms with
+    two busy Python threads (0.1 ms idle). The job process warms this up before its first job.
+    """
+    global _detected_resource
+    pid = os.getpid()
+    if _detected_resource is None or _detected_resource[0] != pid:
+        _detected_resource = (pid, Resource.create())
+    return _detected_resource[1].merge(Resource(dict(attributes)))
 
 
 class _CloudTelemetry:
@@ -882,7 +949,7 @@ class _CloudTelemetry:
                 self._observability_url = observability_url
             if self._session is None:
                 self._session = _AuthRefreshingSession(_AuthHeaderProvider())
-            resource = Resource.create({SERVICE_NAME: "livekit-agents", **base_metadata})
+            resource = _resource({SERVICE_NAME: "livekit-agents", **base_metadata})
             self._ensure_trace_pipeline(resource, self._observability_url)
             if self._span_gate is not None:
                 self._span_gate.open_job(job_id)
@@ -940,7 +1007,7 @@ class _CloudTelemetry:
             if self._session is None:
                 self._session = _AuthRefreshingSession(_AuthHeaderProvider())
 
-            resource = Resource.create({SERVICE_NAME: "livekit-agents", **base_metadata})
+            resource = _resource({SERVICE_NAME: "livekit-agents", **base_metadata})
 
             if enable_traces:
                 self._ensure_trace_pipeline(resource, url)
@@ -955,7 +1022,7 @@ class _CloudTelemetry:
                 self._ensure_log_pipeline(url)
                 if self._log_metadata_processor is not None:
                     self._log_metadata_processor.set_metadata(session_metadata)
-                if self._log_handler is not None:
+                if self._log_handler is not None and not logs_handed_off():
                     root = logging.getLogger()
                     if self._log_handler not in root.handlers:
                         root.addHandler(self._log_handler)
@@ -967,7 +1034,7 @@ class _CloudTelemetry:
             process_metadata = {
                 k: v for k, v in base_metadata.items() if k not in ("room_id", "job_id")
             }
-            meter_resource = Resource.create({SERVICE_NAME: "livekit-agents", **process_metadata})
+            meter_resource = _resource({SERVICE_NAME: "livekit-agents", **process_metadata})
             self._ensure_meter_provider(meter_resource, url)
 
             if not self._atexit_registered:
@@ -1052,7 +1119,7 @@ class _CloudTelemetry:
             # an SDK provider the integrator set up — adopt it
             self._logger_provider = current
         else:
-            owned = LoggerProvider(shutdown_on_exit=False)
+            owned = LoggerProvider(resource=_resource({}), shutdown_on_exit=False)
             self._exit_targets.append(("LoggerProvider", owned.shutdown))
             set_logger_provider(owned)
             self._logger_provider = owned
@@ -1394,18 +1461,29 @@ async def _upload_session_report(
         return
 
     # emit recording
-    access_token = (
-        api.AccessToken()
-        .with_observability_grants(api.ObservabilityGrants(write=True))
-        .with_ttl(timedelta(hours=6))
-    )
-    jwt = access_token.to_jwt()
+    if token_mode_token() is not None:
+        # token mode: no secret to sign with, the job keeps a token from the server current
+        jwt = _job_observability_token(report.job_id)
+    else:
+        jwt = (
+            api.AccessToken()
+            .with_observability_grants(api.ObservabilityGrants(write=True))
+            .with_ttl(timedelta(hours=6))
+            .to_jwt()
+        )
 
     header_msg = proto_metrics.MetricsRecordingHeader(
         room_id=report.room_id,
         job_id=report.job_id,
         simulated=bool(metadata.get(ATTRIBUTE_SIMULATION_ENABLED, False)),
         redaction_enabled=bool(metadata.get(ATTRIBUTE_REDACTION_ENABLED, False)),
+        duration=int((report.duration or 0) * 1000),
+        # Agent evals read this to pick sessions. Schema: evalschema/session-summary.schema.json
+        # in livekit/cloud-protocol.
+        session_summary=json.dumps(
+            report.to_dict(include_chat_history=False, include_events=False),
+            separators=(",", ":"),
+        ),
     )
     header_msg.start_time.FromMilliseconds(int((report.audio_recording_started_at or 0) * 1000))
     header_bytes = header_msg.SerializeToString()

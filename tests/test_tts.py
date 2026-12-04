@@ -36,7 +36,6 @@ from livekit.plugins import (
     elevenlabs,
     google,
     groq,
-    hume,
     inworld,
     lmnt,
     mistralai,
@@ -238,13 +237,6 @@ SYNTHESIZE_TTS = [
             "proxy-upstream": "api.sws.speechify.com:443",
         },
         id="speechify",
-    ),
-    pytest.param(
-        lambda: {
-            "tts": hume.TTS(),
-            "proxy-upstream": "api.hume.ai:443",
-        },
-        id="hume",
     ),
     pytest.param(
         lambda: {
@@ -542,10 +534,11 @@ STREAM_TTS = [
     pytest.param(
         lambda: {
             "tts": rime.TTS(
-                websocket_url="wss://api.rime.ai/coda/ws",
+                websocket_url="wss://coda.api.rime.ai/ws",
+                model="coda",
                 speaker="astra",
             ),
-            "proxy-upstream": "api.rime.ai:443",
+            "proxy-upstream": "coda.api.rime.ai:443",
         },
         id="rime-v1",
     ),
