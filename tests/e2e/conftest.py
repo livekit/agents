@@ -66,8 +66,8 @@ CASE = re.compile(r"test_([a-z]\d+)_")
 
 @pytest.fixture
 async def world(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[World]:
-    """A fresh delegation world: its own SFU, director and agent processes. A scripted model
-    that could not act fails the test even when the test body did not wait on it."""
+    """A fresh delegation world: its own director and agent processes, on the module's SFU. A
+    scripted model that could not act fails the test even when the test body did not wait on it."""
     async with directing(default, Latency()) as director:
         try:
             yield World(e2e, director)
