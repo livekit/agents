@@ -839,8 +839,7 @@ fn an_answered_tasks_follow_up_goes_first_once_without_starving_the_others() {
     assert_eq!(experts.next(open), asks("flight", "f1", "What date?"));
     experts.person_turn();
     experts.answer(&exports_pending("flight", "f1")).unwrap();
-    assert_eq!(experts.next(open), None, "the hotel waits until flights responds to the answer");
-    // Flights asks a follow-up right after the answer: it goes ahead of the waiting hotel.
+    // Flights asks a follow-up before the next prompt: it goes ahead of the waiting hotel.
     experts.ask("flight", "f2", "Morning or evening?".into(), false, None);
     assert_eq!(experts.next(open), asks("flight", "f2", "Morning or evening?"));
     experts.person_turn();
@@ -848,11 +847,6 @@ fn an_answered_tasks_follow_up_goes_first_once_without_starving_the_others() {
     // A second follow-up in a row does not jump the line again.
     experts.ask("flight", "f3", "Window or aisle?".into(), false, None);
     assert_eq!(experts.next(open), asks("hotel", "h1", "What budget?"));
-    experts.person_turn();
-    experts.answer(&exports_pending("hotel", "h1")).unwrap();
-    // The hotel task never responds; the person's next turn ends the wait.
-    experts.person_turn();
-    assert_eq!(experts.next(open), asks("flight", "f3", "Window or aisle?"));
 }
 
 #[test]
@@ -900,7 +894,7 @@ fn a_passed_question_stays_open_is_not_repeated_at_once_and_newer_tasks_do_not_s
 }
 
 #[test]
-fn a_silent_answered_task_holds_other_questions_only_until_its_window_passes() {
+fn an_answered_tasks_silence_does_not_hold_another_tasks_question() {
     let tools = [expert("flights"), expert("hotels")];
     let open = floor(&tools);
     let mut experts = Experts::default();
@@ -911,22 +905,37 @@ fn a_silent_answered_task_holds_other_questions_only_until_its_window_passes() {
     experts.next(open);
     experts.person_turn();
     experts.answer(&exports_pending("flight", "f1")).unwrap();
-    assert_eq!(experts.next(open), None, "the hotel waits for the flight's follow-up");
-    // The flight task stays silent past the window: the hotel question goes ahead.
-    experts.follow_up_window_closed();
     assert_eq!(
         experts.next(open),
-        Some(Presentation::Questions(vec![export_question("hotel", "h1", "What budget?")]))
+        Some(Presentation::Questions(vec![export_question("hotel", "h1", "What budget?")])),
+        "the hotel is asked at once, not after the flight's follow-up window"
     );
-    // A late follow-up takes its place in line instead of jumping ahead.
-    experts.person_turn();
-    experts.open("car", expert("hotels"));
+}
+
+#[test]
+fn a_follow_up_after_another_prompt_was_selected_joins_the_line() {
+    let tools = [expert("flights"), expert("hotels"), expert("cars")];
+    let open = floor(&tools);
+    let mut experts = Experts::default();
+    experts.open("flight", expert("flights"));
+    experts.open("hotel", expert("hotels"));
+    experts.open("car", expert("cars"));
+    experts.ask("flight", "f1", "What date?".into(), false, None);
+    experts.ask("hotel", "h1", "What budget?".into(), false, None);
     experts.ask("car", "c1", "Which car?".into(), false, None);
+    experts.next(open);
+    experts.person_turn();
+    experts.answer(&exports_pending("flight", "f1")).unwrap();
+    experts.next(open);
+    // The follow-up arrives after the hotel's prompt was selected: that prompt stands.
     experts.ask("flight", "f2", "Morning or evening?".into(), false, None);
+    assert_eq!(experts.next(open), None);
+    assert_eq!(experts.collect(open), [exports_pending("hotel", "h1")]);
+    experts.person_turn();
     let Some(Presentation::Questions(next)) = experts.next(open) else {
         panic!("a question is asked");
     };
-    assert_eq!(next[0].output_id, "car", "the late follow-up did not keep its head start");
+    assert_eq!(next[0].output_id, "car", "the late follow-up waits behind the older question");
 }
 
 #[test]

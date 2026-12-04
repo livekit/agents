@@ -703,7 +703,7 @@ impl VoiceDriver {
                 Timer::RealtimeRequest(key) => self.realtime_request_timed_out(key),
                 Timer::Filler(id) => self.on_filler_timer(now, id),
                 Timer::PartitionRelease(speech) => self.partition_release_due(speech),
-                Timer::ExpertFollowUp => self.expert_follow_up_window_closed(now),
+                Timer::ExpertFollowUp => self.expert_follow_up_window_closed(),
                 Timer::EotPredictionTimeout
                 | Timer::EndpointingDelay
                 | Timer::TranscriptionTimeout

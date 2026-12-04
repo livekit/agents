@@ -20,7 +20,6 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
-    _core,
     a2a as agents_a2a,
     persisted,
 )
@@ -1524,103 +1523,6 @@ async def test_the_person_hears_at_most_two_questions_before_their_turn(peer: Pe
         await until(lambda: len(heard()) == 3, "the third question was not asked")
 
 
-async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting_question(
-    peer: Peer,
-) -> None:
-    peer.response_gate = asyncio.Event()
-
-    def question(message: dict[str, Any], task: str, number: int, text: str) -> dict[str, Any]:
-        [event] = travel_task(message, task, text)
-        event["task"]["status"]["message"]["messageId"] = f"{task}-question-{number}"
-        return event
-
-    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
-        text = message["parts"][0]["text"]
-        if text == "Book a flight":
-            return [question(message, "flight", 1, "What date would you like to fly?")]
-        if text == "Book a hotel":
-            # Held after its first event until the flight question was asked.
-            submitted = {
-                "task": {
-                    "id": "hotel",
-                    "contextId": message.get("contextId", "trip"),
-                    "status": {"state": "TASK_STATE_SUBMITTED"},
-                }
-            }
-            return [submitted, question(message, "hotel", 1, "What is your nightly budget?")]
-        if text == "Friday":
-            return [question(message, "flight", 2, "Morning or evening?")]
-        return travel_task(message, "flight", "Flight booked", completed=True)
-
-    peer.events = events
-
-    def route(history: ChatContext) -> FunctionToolCall:
-        proposal = routing_input(history)
-        if "proposed_call" in proposal:
-            request = proposal["proposed_call"]["request"]
-            if request.startswith("Book"):
-                return call_route(proposal, "new")
-            return call_route(proposal, "respond", "flight")
-        flight = ("What date would you like to fly?", "Morning or evening?")
-        selected = [c["index"] for c in proposal["candidates"] if c["question"] in flight]
-        return tool_call("route_input_response", candidates=selected, unclear=False)
-
-    def desk(history: ChatContext) -> str | list[FunctionToolCall]:
-        head, data = instruction(history)
-        if (asked := asked_question(head, data)) is not None:
-            return asked
-        if head.startswith("Present "):
-            return "Your flight is booked."
-        if not any(item.type == "function_call" for item in history.items):
-            return [
-                tool_call("flights", request="Book a flight"),
-                tool_call("hotels", request="Book a hotel"),
-            ]
-        human = latest_human(history)
-        answered = any(
-            item.type == "function_call" and json.loads(item.arguments).get("request") == human
-            for item in history.items
-        )
-        if human in ("Friday", "Morning") and not answered:
-            return tool_call("flights", request=human, task_id="flight")
-        return "Noted."
-
-    order = [
-        "What date would you like to fly?",
-        "Morning or evening?",
-        "What is your nightly budget?",
-    ]
-
-    def prompts() -> list[str]:
-        return [reply for reply in assistant_replies(session) if reply in order]
-
-    async with VoiceSession(
-        vad=None, delegation=DelegationOptions(routing_model=FakeLLM(route))
-    ) as session:
-        await session.start(
-            Agent(
-                name="desk",
-                instructions="Plan the trip.",
-                tools=[
-                    RemoteAgent(peer.url, id=name, name=name).as_tool()
-                    for name in ("flights", "hotels")
-                ],
-                llm=FakeLLM(desk),
-            )
-        )
-        session.generate_reply(user_input="Book a flight and a hotel")
-        await until(lambda: prompts() == order[:1], "the flight question was not asked")
-        peer.response_gate.set()
-        await session.wait_for_idle()
-        await session.generate_reply(user_input="Friday")
-        await until(lambda: len(prompts()) == 2, "no question followed the answer")
-        await session.wait_for_idle()
-        assert prompts() == order[:2], "the follow-up waited behind another task's question"
-        await session.generate_reply(user_input="Morning")
-        await until(lambda: len(prompts()) == 3, "the hotel question was not asked")
-        assert prompts() == order
-
-
 CANCELLED = "The task is cancelled; it has stopped."
 REFUSED = "That task could not be cancelled."
 UNCONFIRMED = "Cancelling the task was requested, but it is not confirmed yet whether it stopped."
@@ -1778,11 +1680,11 @@ async def test_the_model_cannot_cancel_unknown_or_finished_work(
     assert "CancelTask" not in peer.methods, "invalid targets fail before any control is sent"
 
 
-async def test_a_silent_answered_task_holds_other_questions_only_for_its_follow_up_window(
+async def test_an_answered_tasks_silence_does_not_hold_another_tasks_question(
     peer: Peer,
 ) -> None:
-    """Flights acknowledges the answer silently and keeps working: the hotel question waits a
-    moment for a possible follow-up, then goes ahead instead of leaving dead air."""
+    """Flights acknowledges the answer silently and keeps working: the hotel question is asked at
+    once, not after the flight's follow-up window."""
     peer.response_gate = asyncio.Event()
 
     def events(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1862,14 +1764,9 @@ async def test_a_silent_answered_task_holds_other_questions_only_for_its_follow_
         peer.response_gate = asyncio.Event()
         await session.generate_reply(user_input="Friday")
         await until(lambda: len(peer.messages) == 3, "the answer was not forwarded")
-        await session.wait_for_idle()
-        assert not said(session, "What is your nightly budget?"), (
-            "the hotel question did not wait for the flight's possible follow-up"
-        )
-        _core.skip_host_time(3)
         await until(
             lambda: said(session, "What is your nightly budget?"),
-            "a silent answered task held the other question past its window",
+            "a silent answered task held the other question",
         )
         peer.response_gate.set()
 

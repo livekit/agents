@@ -186,8 +186,8 @@ pub struct Experts {
     /// Progress announcements scheduled and not ended, by speech.
     #[serde(skip)]
     announcing: BTreeMap<SpeechId, Vec<Update>>,
-    /// Delegations answered and not heard from since: other tasks' questions wait for their
-    /// next event, and a follow-up question of theirs goes ahead, once per answer.
+    /// Delegations answered and not heard from since, within their follow-up window: a
+    /// follow-up question of theirs goes ahead of the line, once per answer.
     #[serde(skip)]
     answered: BTreeSet<String>,
     /// The follow-up queued ahead, and the delegation whose follow-up led the last prompt: it
@@ -389,8 +389,8 @@ impl Experts {
         }
     }
 
-    /// The answered tasks' follow-up window passed: their silence no longer holds other
-    /// questions, and a later question of theirs takes its place in line.
+    /// The answered tasks' follow-up window passed: a later question of theirs takes its place
+    /// in line.
     pub fn follow_up_window_closed(&mut self) {
         self.answered.clear();
     }
@@ -413,12 +413,12 @@ impl Experts {
     /// A prompt only asks: progress and results are always presentations of their own.
     ///
     /// Fairness: waiting questions are asked in arrival order, so a newer task never overtakes
-    /// an older one, except a bounded follow-up: until a task the person just answered is heard
-    /// from again, the person speaks again or the follow-up window passes, other questions
-    /// wait, and if it asks a follow-up that goes first, once per answer and never twice in a
-    /// row. A question the person passed (a turn without answering it) stays open and
-    /// goes back in line behind the questions already waiting; it is asked once more only after
-    /// another prompt, never in the prompt right after it was passed.
+    /// an older one, except a bounded follow-up: a question from a task the person just answered
+    /// goes first if it arrives before the next prompt, before the person speaks again and
+    /// within the follow-up window, once per answer and never twice in a row. Other questions
+    /// never wait for it. A question the person passed (a turn without answering it) stays
+    /// open and goes back in line behind the questions already waiting; it is asked once more
+    /// only after another prompt, never in the prompt right after it was passed.
     ///
     /// Otherwise the next event in arrival order: progress takes every reachable delegation's
     /// latest update with it, and a result takes every other result ready before the next
@@ -438,15 +438,12 @@ impl Experts {
                         self.delegations[&q.output_id].recorded
                     }
                     ExpertInboxEvent::Question { passed, .. } => {
-                        self.due(*passed)
-                            && Self::room(&awaiting, self.expert(&q.output_id)) > 0
-                            && self.follows_up(&q.output_id)
+                        self.due(*passed) && Self::room(&awaiting, self.expert(&q.output_id)) > 0
                     }
                     ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
                 }
         };
         let reoffer = awaiting.is_empty()
-            && self.answered.is_empty()
             && self.asked.iter().any(|(id, asked)| asked.suspended && reaches(id));
         let at = self.queue.iter().position(eligible);
         let leads =
@@ -499,12 +496,6 @@ impl Experts {
             return 0;
         }
         MAX_ASKED_TOGETHER.saturating_sub(awaiting.values().sum())
-    }
-
-    /// Until each task the person just answered was heard from again, only its own follow-up
-    /// can be asked: the follow-up is not overtaken by a question that merely arrived first.
-    fn follows_up(&self, output_id: &str) -> bool {
-        self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id)
     }
 
     /// A passed question is due again once another prompt was asked after its pass.
@@ -572,7 +563,6 @@ impl Experts {
         let mut sources = BTreeSet::new();
         let candidates: Vec<_> = suspended
             .chain(queued)
-            .filter(|(q, _)| self.follows_up(&q.output_id))
             .filter(|(q, _)| awaiting.is_empty() || !q.verbatim)
             .filter(|(q, _)| Self::room(awaiting, self.expert(&q.output_id)) > 0)
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
