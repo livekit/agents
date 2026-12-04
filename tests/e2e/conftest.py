@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 import uuid
@@ -57,6 +58,10 @@ async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E
 
 
 CALL_FAILED = pytest.StashKey[bool]()
+# marks the reports of a test that runs a delegation world, for the result table
+SCENARIO = "delegation scenario"
+# a doc case ID such as q1, c3 or a12 leads a scenario's name
+CASE = re.compile(r"test_([a-z]\d+)_")
 
 
 @pytest.fixture
@@ -80,10 +85,46 @@ def pytest_runtest_makereport(
     report = yield
     if report.when == "call":
         item.stash[CALL_FAILED] = report.failed
+    if "world" in getattr(item, "fixturenames", ()):
+        report.user_properties.append((SCENARIO, True))
     world = getattr(item, "funcargs", {}).get("world")
     if report.when != "setup" and report.failed and isinstance(world, World):
         report.sections.append(("timeline", world.report()))
     return report
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """One markdown row per delegation scenario the run included: file, case ID, name, result."""
+    phases: dict[str, dict[str, str]] = {}
+    located: dict[str, tuple[str, int]] = {}
+    for reports in terminalreporter.stats.values():
+        for report in reports:
+            if isinstance(report, pytest.TestReport) and any(
+                name == SCENARIO for name, _ in report.user_properties
+            ):
+                phases.setdefault(report.nodeid, {})[report.when] = report.outcome
+                located[report.nodeid] = (report.location[0], report.location[1] or 0)
+    if not phases:
+        return
+    terminalreporter.write_sep("=", "delegation scenarios")
+    terminalreporter.write_line("| File | Case | Scenario | Result |")
+    terminalreporter.write_line("| --- | --- | --- | --- |")
+    for nodeid in sorted(phases, key=lambda nodeid: (located[nodeid], nodeid)):
+        outcomes = phases[nodeid]
+        if outcomes.get("call") == "failed":
+            result = "failed"
+        elif "failed" in outcomes.values():
+            result = "error"  # setup or teardown, such as a scripted model that could not act
+        elif "skipped" in outcomes.values():
+            result = "skipped"
+        else:
+            result = "passed"
+        function, _, parameters = nodeid.split("::")[-1].partition("[")
+        case = match[1] if (match := CASE.match(function)) else ""
+        name = function.removeprefix(f"test_{case}_" if case else "test_").replace("_", " ")
+        scenario = f"{name} [{parameters}" if parameters else name
+        file = Path(located[nodeid][0]).name
+        terminalreporter.write_line(f"| {file} | {case} | {scenario} | {result} |")
 
 
 @pytest.fixture
