@@ -14,10 +14,10 @@ from livekit.agents import (
     Agent,
     AgentServer,
     DelegationOptions,
+    Failed,
     InputRequired,
     RunContext,
     TextSession,
-    ToolError,
     VoiceSession,
     llm,
 )
@@ -26,6 +26,7 @@ from livekit.agents.job import JobContext
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
 from ..framework.media import ToneSTT, ToneTTS
+from ..framework.policy import HAND_OVER
 
 WORLD: dict[str, Any] = json.loads(os.environ["E2E_WORLD"])
 NAME: str = WORLD["name"]
@@ -176,9 +177,12 @@ else:
             tools=remote_tools(WORLD["calls"]),
         )
 
+        failed: list[str] = []
+
         @agent.tool
-        async def work(run: RunContext, request: str) -> str | InputRequired:
-            """Work on the person's request, or on their answer to this desk's question."""
+        async def work(run: RunContext, request: str) -> str | InputRequired | Failed:
+            """Work on the person's request, or on their answer to this desk's question; the
+            output may hand a request to a lower desk."""
             while True:
                 try:
                     step = await ask("/step", {"desk": NAME, "task_id": task_id})
@@ -190,13 +194,19 @@ else:
                         return InputRequired(step["ask"])
                     elif "result" in step:
                         return str(step["result"])
+                    elif "delegate" in step:
+                        delegated = step["delegate"]
+                        return HAND_OVER.format(delegated["desk"]) + str(delegated["request"])
                     else:
-                        raise ToolError(step["fail"])
+                        failed.append(step["fail"])
+                        return Failed(step["fail"])
                 except asyncio.CancelledError:
                     await ask("/cancelled", {"desk": NAME, "task_id": task_id})
                     if not WORLD["finishes_when_cancelled"]:
                         raise
 
-        return await TextSession(
+        result = await TextSession(
             agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
         ).run(ctx.message, context=ctx.store.bind())
+        # a failed business step fails the desk's task, whatever its model replied
+        return Failed(failed[0]) if failed else result

@@ -64,6 +64,7 @@ class Task:
     ) -> None:
         self.director, self.desk, self.number, self.id = director, desk, number, task_id
         self.thread_id = thread_id
+        self.parent: Task | None = None  # the task whose desk delegated this one
         self.messages: list[str] = []
         self.asked: list[str] = []
         self.expected = 1  # its opening request, then each utterance the test aims at it
@@ -74,6 +75,11 @@ class Task:
 
     def __repr__(self) -> str:
         return f"{self.desk.name}#{self.number}"
+
+    @property
+    def lineage(self) -> list[Task]:
+        """This task, then each task above it up to the one the front desk started."""
+        return [self] + (self.parent.lineage if self.parent is not None else [])
 
     async def work(self, seconds: float) -> None:
         """The tool keeps working for `seconds` without reporting anything."""
@@ -86,10 +92,20 @@ class Task:
         self.asked.append(question)
         await self._give(Step("ask", question), f"{self} asked {question!r}")
 
+    async def delegate(self, desk: Desk, request: str) -> None:
+        """The tool hands `request` to its desk's model for the lower `desk`; the task that
+        desk receives for it is this one's child."""
+        self.director.delegated[desk.name, request] = self
+        await self._give(
+            Step("delegate", {"desk": desk.name, "request": request}),
+            f"{self} delegated {request!r} to {desk.name}",
+        )
+
     async def finish(self, result: str) -> None:
         await self._give(Step("result", result), f"{self} returned {result!r}")
 
     async def fail(self, reason: str) -> None:
+        """A business step fails: the tool returns `Failed` and the desk's task fails."""
         await self._give(Step("fail", reason), f"{self} failed {reason!r}")
 
     async def received(self, *, now: bool = False) -> list[str]:
@@ -148,7 +164,7 @@ class Task:
             self._handed.done.set_result(None)
         step = await self._steps.get()
         self._handed = step
-        if step.kind in ("ask", "result", "fail"):
+        if step.kind in ("ask", "result", "fail", "delegate"):
             step.done.set_result(None)
         return step
 
@@ -183,6 +199,7 @@ class Desk:
         if task is None:
             number = len(self.tasks) + 1
             task = self.tasks[task_id] = Task(self.director, self, number, task_id, thread_id)
+            task.parent = self.director.delegated.pop((self.name, text), None)
             self._new.put_nowait(task)
         task.arrived(text)
         return task
@@ -190,12 +207,13 @@ class Desk:
 
 @dataclass
 class Utterance:
-    """What the person means by their words, which the scripted models act on: start work on a
-    desk, answer, change or cancel tasks, or a reply the front desk gives; `unclear` words
-    could answer several presented questions."""
+    """What the person means by their words, which the scripted models act on: start work on
+    desks, answer, change or cancel tasks, or a reply the front desk gives; `unclear` words
+    could answer several presented questions. A task below another desk's task is reached
+    through the tasks above it."""
 
     text: str
-    starts: Desk | None = None
+    starts: tuple[Desk, ...] = ()
     answers: tuple[Task, ...] = ()
     changes: tuple[Task, ...] = ()
     cancels: tuple[Task, ...] = ()
@@ -205,7 +223,7 @@ class Utterance:
     taken: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
     def __str__(self) -> str:
-        meant = [f"starts {self.starts.name}"] if self.starts else []
+        meant = [f"starts {', '.join(desk.name for desk in self.starts)}"] if self.starts else []
         for verb, tasks in (
             ("answers", self.answers),
             ("changes", self.changes),
@@ -249,6 +267,8 @@ class Director:
         self.utterances: dict[str, list[Utterance]] = {}
         self.phrases: dict[int, str] = {}
         self.overrides: dict[str, list[Any]] = {}
+        # a lower desk and the request a task's tool handed it, until that desk receives it
+        self.delegated: dict[tuple[str, str], Task] = {}
         self.failure: str | None = None
         self._failed = asyncio.Event()
 
@@ -288,7 +308,8 @@ class Director:
             pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
             self.phrases[pitch] = utterance.text
         for task in utterance.answers + utterance.changes:
-            task.expected += 1
+            for reached in task.lineage:
+                reached.expected += 1
         for task in utterance.cancels:
             task.cancel_requested = True
         self.timeline.add("person", f"says {utterance}")

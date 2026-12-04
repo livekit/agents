@@ -28,7 +28,7 @@ SPEECH_SECONDS = 0.8  # how long the person's tone for any words plays
 class Meaning(TypedDict, total=False):
     """What the person means by their words; see `Utterance`."""
 
-    starts: Desk
+    starts: Desk | Sequence[Desk]
     answers: Task | Sequence[Task]
     changes: Task | Sequence[Task]
     cancels: Task | Sequence[Task]
@@ -52,10 +52,11 @@ class Call:
         def tasks(given: Task | Sequence[Task]) -> tuple[Task, ...]:
             return (given,) if isinstance(given, Task) else tuple(given)
 
+        starts = meaning.get("starts", ())
         utterance = self.director.say(
             Utterance(
                 text,
-                starts=meaning.get("starts"),
+                starts=(starts,) if isinstance(starts, Desk) else tuple(starts),
                 answers=tasks(meaning.get("answers", ())),
                 changes=tasks(meaning.get("changes", ())),
                 cancels=tasks(meaning.get("cancels", ())),
