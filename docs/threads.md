@@ -54,7 +54,10 @@ with `ctx.thread.partition(partition_key).history()`.
 history, tasks and write ownership inside a thread. Both resolve omitted keys to
 the protocol's `DEFAULT_PARTITION_KEY` (`"default"`) before accessing storage,
 independently of agent, handler and endpoint names. Phone and chat
-continue the same history when their thread and partition key match. A remote
+continue the same history when their thread and partition key match. They also
+resume one root agent, so their agents need the same name: give each medium's
+`Agent` the same `name=`, since an unnamed module-level agent takes its variable
+name. A saved conversation refuses a root agent with another name. A remote
 expert selects a separate key when it needs independent conversation state.
 `AgentHandler` only groups entry points; it has no persistence identity.
 A partition is not allocated for every local agent invocation.
