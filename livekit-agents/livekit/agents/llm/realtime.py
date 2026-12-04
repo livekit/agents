@@ -283,12 +283,15 @@ class RealtimeSession(ABC, rtc.EventEmitter[EventTypes | TEvent], Generic[TEvent
         """Tell the model about results the user did not hear in full, to say in its next reply.
 
         By default the note is a system message added to ``chat_ctx``, the agent's copy of the
-        model's context, on a model whose context can change.
+        model's context, and to the model's own context, on a model whose context can change.
         """
         if not self.capabilities.mutable_chat_context:
             return
-        chat_ctx.add_message(role="system", content=[note])
-        await self.update_chat_ctx(chat_ctx)
+        msg = chat_ctx.add_message(role="system", content=[note])
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
 
     @abstractmethod
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None: ...

@@ -1666,11 +1666,15 @@ class RealtimeSession(
         return events
 
     async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
         # the server deletes items, so a note replaces the one before it instead of piling up
-        if (idx := chat_ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
-            chat_ctx.items.pop(idx)
-        chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
-        await self.update_chat_ctx(chat_ctx)
+        for ctx in (chat_ctx, model_ctx):
+            if (idx := ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
+                ctx.items.pop(idx)
+        msg = chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         async with self._update_fnc_ctx_lock:

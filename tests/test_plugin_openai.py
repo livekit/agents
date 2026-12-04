@@ -526,7 +526,7 @@ async def test_realtime_unheard_results_note_replaces_the_one_before() -> None:
     from livekit.agents.llm import ChatMessage
     from livekit.agents.llm._realtime.openai import RealtimeSession
 
-    session: Any = SimpleNamespace(update_chat_ctx=AsyncMock())
+    session: Any = SimpleNamespace(update_chat_ctx=AsyncMock(), chat_ctx=ChatContext.empty())
     chat_ctx = ChatContext(items=[ChatMessage(role="user", content=["Cancel it."])])
     await RealtimeSession._send_unheard_results_note(session, chat_ctx, "first")
     chat_ctx.add_message(role="user", content=["Reschedule."])
@@ -534,3 +534,21 @@ async def test_realtime_unheard_results_note_replaces_the_one_before() -> None:
 
     texts = [i.text_content for i in chat_ctx.items]  # type: ignore[union-attr]
     assert texts == ["Cancel it.", "Reschedule.", "again"]
+
+
+async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() -> None:
+    """A caller turn the agent's copy lacks must not be deleted by the note's sync."""
+    from unittest.mock import AsyncMock
+
+    from livekit.agents.llm import ChatMessage
+    from livekit.agents.llm._realtime.openai import RealtimeSession
+
+    caller_turn = ChatMessage(role="user", content=[])
+    session: Any = SimpleNamespace(
+        update_chat_ctx=AsyncMock(), chat_ctx=ChatContext(items=[caller_turn])
+    )
+    await RealtimeSession._send_unheard_results_note(session, ChatContext.empty(), "note")
+
+    (synced,) = session.update_chat_ctx.call_args.args
+    assert [i.id for i in synced.items][0] == caller_turn.id
+    assert synced.items[-1].text_content == "note"
