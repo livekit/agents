@@ -30,10 +30,6 @@ async def test_wait_until_call_ready_times_out_if_only_ready_emitted() -> None:
     )
 
 
-def test_wait_until_call_ready_times_out_if_only_ready_emitted_sync() -> None:
-    asyncio.run(test_wait_until_call_ready_times_out_if_only_ready_emitted())
-
-
 if __name__ == "__main__":
-    test_wait_until_call_ready_times_out_if_only_ready_emitted_sync()
+    asyncio.run(test_wait_until_call_ready_times_out_if_only_ready_emitted())
     print("ok")

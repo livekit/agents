@@ -191,10 +191,6 @@ class _expect_worker_closed:
         return False
 
 
-def test_worker_transport_close_shuts_down_and_second_playout_does_not_hang_sync() -> None:
-    asyncio.run(test_worker_transport_close_shuts_down_and_second_playout_does_not_hang())
-
-
 if __name__ == "__main__":
-    test_worker_transport_close_shuts_down_and_second_playout_does_not_hang_sync()
+    asyncio.run(test_worker_transport_close_shuts_down_and_second_playout_does_not_hang())
     print("ok")

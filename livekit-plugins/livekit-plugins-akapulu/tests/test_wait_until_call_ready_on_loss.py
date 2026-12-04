@@ -110,10 +110,6 @@ async def test_wait_until_call_ready_raises_when_worker_lost_before_ready() -> N
     await runner.cleanup()
 
 
-def test_wait_until_call_ready_raises_when_worker_lost_before_ready_sync() -> None:
-    asyncio.run(test_wait_until_call_ready_raises_when_worker_lost_before_ready())
-
-
 if __name__ == "__main__":
-    test_wait_until_call_ready_raises_when_worker_lost_before_ready_sync()
+    asyncio.run(test_wait_until_call_ready_raises_when_worker_lost_before_ready())
     print("ok")
