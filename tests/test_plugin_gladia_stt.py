@@ -286,3 +286,66 @@ async def test_send_audio_forwards_silence_and_flushes_partial_chunk():
     assert [len(chunk) for chunk in chunks] == [3200, 3200, 960]
     assert b"".join(chunks) == b"".join(frame.data.tobytes() for frame in pushed)
     assert sum(usage) == pytest.approx(0.23)
+
+
+@pytest.mark.parametrize("sample_rate", [16000, 24000, 48000])
+async def test_recognize_describes_the_buffer_it_sends(sample_rate):
+    import aiohttp
+
+    from livekit.plugins.gladia import STT
+
+    sent: list[dict] = []
+    session_configs: list[dict] = []
+
+    class _FakeWS:
+        async def send_str(self, payload: str) -> None:
+            sent.append(json.loads(payload))
+
+        async def __aenter__(self) -> _FakeWS:
+            return self
+
+        async def __aexit__(self, *exc_info) -> None:
+            return None
+
+        def __aiter__(self):
+            async def _messages():
+                yield SimpleNamespace(
+                    type=aiohttp.WSMsgType.TEXT,
+                    data=json.dumps({"type": "post_final_transcript"}),
+                )
+
+            return _messages()
+
+    async def _init_live_session(config: dict, conn_options) -> dict:
+        session_configs.append(config)
+        return {"id": "test", "url": "wss://test.invalid"}
+
+    num_samples = sample_rate // 10
+    buffer = [
+        rtc.AudioFrame(
+            data=b"\x01\x00" * num_samples,
+            sample_rate=sample_rate,
+            num_channels=1,
+            samples_per_channel=num_samples,
+        )
+    ]
+    provider = STT(
+        api_key="test-key",
+        sample_rate=16000,
+        encoding="wav/ulaw",
+        http_session=SimpleNamespace(ws_connect=lambda *args, **kwargs: _FakeWS()),  # type: ignore[arg-type]
+    )
+    provider._init_live_session = _init_live_session  # type: ignore[method-assign]
+
+    await provider.recognize(buffer)
+
+    # the buffer is resampled to the configured rate, which is what the session announces
+    assert session_configs[0]["sample_rate"] == 16000
+    assert session_configs[0]["encoding"] == "wav/pcm"
+    assert session_configs[0]["channels"] == 1
+    assert session_configs[0]["bit_depth"] == 16
+    audio = b"".join(
+        base64.b64decode(m["data"]["chunk"]) for m in sent if m["type"] == "audio_chunk"
+    )
+    # 100 ms of 16 kHz int16 mono (allowing for resampler edge effects)
+    assert abs(len(audio) - 3200) <= 320
