@@ -84,7 +84,7 @@ export PATH="$PWD/.tools:$PATH"
 
 Each scenario owns its agent processes, ports and directories, and each pytest worker runs its own SFU for each file, so scenarios run in parallel. On a 10-core machine `-n 8` is the ceiling: with more workers, worlds time out while they start. Never run two suite runs at once; together they count as more workers. Add `--basetemp <dir>` to keep every process log in a known place.
 
-The run ends with one markdown table, `delegation scenarios`: the file, the case ID (empty for a scenario that is not a doc case, such as a race on a real call), the scenario name and the result. `error` means the setup or teardown failed, for example a scripted model that could not act after the test body ended.
+The run ends with one markdown table, `delegation scenarios`: the file, the case ID (empty for a scenario that is not a doc case, such as a race on a real call), the scenario name, the result, and in `Contract` the choice a `choice` scenario states (rule 10). `error` means the setup or teardown failed, for example a scripted model that could not act after the test body ended, or an override no request used.
 
 `test_delegation_getaway_live_models.py` runs `examples/getaway` unmodified with real models through LiveKit Inference. It needs `--live-models` and inference credentials (`LIVEKIT_INFERENCE_API_KEY` and `LIVEKIT_INFERENCE_API_SECRET`, or `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`), spends real model requests and takes minutes. Run it on request, not as part of the suite.
 
@@ -210,7 +210,7 @@ A part is either text or `{"call": tool, "arguments": {...}}`. `world.override(F
 7. **One timeline.** Drive everything through `World`, `Call`, `Chat`, `Desk` and `Task`, so each event lands on the timeline a failure prints.
 8. **Write what the contract says.** Assert the behavior `docs/delegation.md` requires, through what the person hears or reads, what a desk received and the task state in a desk's store; never through logs or model wording.
 9. **A red stays red.** When a scenario fails for a framework reason, do not weaken its assertion, add a wait or teach the policy a trick to make it pass. Report the cause.
-10. **Do not pin what the contract leaves open.** Where the contract says Unspecified or leaves an order or a wording to the model, accept every allowed outcome or leave it out of the assertion.
+10. **Do not pin what the contract leaves open.** Where the contract says Unspecified or leaves an order or a wording to the model, accept every allowed outcome or leave it out of the assertion. When a scenario has to state one allowed choice to exercise it, mark it `@pytest.mark.choice("<clause and what it leaves open>")`. A red `choice` row is a question for the contract, not a defect.
 
 Starting a world is the only step that is ever repeated: a front desk whose worker exits before it registers starts once more, and the timeline says so. Nothing after a scenario's first step is retried.
 

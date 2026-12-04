@@ -58,7 +58,8 @@ async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E
 
 
 CALL_FAILED = pytest.StashKey[bool]()
-# marks the reports of a test that runs a delegation world, for the result table
+# marks the reports of a test that runs a delegation world, for the result table; its value is
+# the contract choice the scenario states, if any
 SCENARIO = "delegation scenario"
 # a doc case ID such as q1, c3 or a12 leads a scenario's name
 CASE = re.compile(r"test_([a-z]\d+)_")
@@ -95,7 +96,8 @@ def pytest_runtest_makereport(
     if report.when == "call":
         item.stash[CALL_FAILED] = report.failed
     if "world" in getattr(item, "fixturenames", ()):
-        report.user_properties.append((SCENARIO, True))
+        choice = item.get_closest_marker("choice")
+        report.user_properties.append((SCENARIO, choice.args[0] if choice else ""))
     world = getattr(item, "funcargs", {}).get("world")
     if report.when != "setup" and report.failed and isinstance(world, World):
         report.sections.append(("timeline", world.report()))
@@ -103,21 +105,25 @@ def pytest_runtest_makereport(
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
-    """One markdown row per delegation scenario the run included: file, case ID, name, result."""
+    """One markdown row per delegation scenario the run included: file, case ID, name, result,
+    and the contract choice it states."""
     phases: dict[str, dict[str, str]] = {}
     located: dict[str, tuple[str, int]] = {}
+    choices: dict[str, str] = {}
     for reports in terminalreporter.stats.values():
         for report in reports:
-            if isinstance(report, pytest.TestReport) and any(
-                name == SCENARIO for name, _ in report.user_properties
-            ):
-                phases.setdefault(report.nodeid, {})[report.when] = report.outcome
-                located[report.nodeid] = (report.location[0], report.location[1] or 0)
+            if not isinstance(report, pytest.TestReport):
+                continue
+            for name, value in report.user_properties:
+                if name == SCENARIO:
+                    phases.setdefault(report.nodeid, {})[report.when] = report.outcome
+                    located[report.nodeid] = (report.location[0], report.location[1] or 0)
+                    choices[report.nodeid] = str(value)
     if not phases:
         return
     terminalreporter.write_sep("=", "delegation scenarios")
-    terminalreporter.write_line("| File | Case | Scenario | Result |")
-    terminalreporter.write_line("| --- | --- | --- | --- |")
+    terminalreporter.write_line("| File | Case | Scenario | Result | Contract |")
+    terminalreporter.write_line("| --- | --- | --- | --- | --- |")
     for nodeid in sorted(phases, key=lambda nodeid: (located[nodeid], nodeid)):
         outcomes = phases[nodeid]
         if outcomes.get("call") == "failed":
@@ -133,7 +139,8 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         name = function.removeprefix(f"test_{case}_" if case else "test_").replace("_", " ")
         scenario = f"{name} [{parameters}" if parameters else name
         file = Path(located[nodeid][0]).name
-        terminalreporter.write_line(f"| {file} | {case} | {scenario} | {result} |")
+        choice = f"choice: {choices[nodeid]}" if choices[nodeid] else ""
+        terminalreporter.write_line(f"| {file} | {case} | {scenario} | {result} | {choice} |")
 
 
 @pytest.fixture

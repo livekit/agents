@@ -24,6 +24,10 @@ LEASE_TTL = 10.0
 SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0
 # a queued message waits a minute for its turn (`lk-agents-abi/src/a2a/options.rs`, `LEASE_WAIT_TIMEOUT`)
 QUEUE_WAIT = 60.0
+CRASH_FAILED = pytest.mark.choice(
+    "A12: no terminal state is named for a crashed desk's task; this scenario expects failed, "
+    "where worker-lost reconciliation could retry it instead"
+)
 
 
 async def flight_on_call(call: Call, flights: Desk) -> Task:
@@ -36,6 +40,7 @@ async def flight_in_chat(chat: Chat, flights: Desk) -> Task:
     return await flights.task()
 
 
+@CRASH_FAILED
 async def test_a12_a_desk_that_crashed_mid_task_settles_it_after_its_restart(world: World) -> None:
     flights = world.desk("flights")
     async with world.call() as call:
@@ -50,6 +55,7 @@ async def test_a12_a_desk_that_crashed_mid_task_settles_it_after_its_restart(wor
         assert list(flights.tasks.values()) == [flight]
 
 
+@CRASH_FAILED
 async def test_a12_a_live_desk_that_crashed_after_its_progress_settles_the_task(
     world: World,
 ) -> None:
@@ -67,6 +73,7 @@ async def test_a12_a_live_desk_that_crashed_after_its_progress_settles_the_task(
         assert list(flights.tasks.values()) == [flight]
 
 
+@CRASH_FAILED
 async def test_a12_a_lower_desk_crash_reaches_the_person_through_the_middle_desk(
     world: World,
 ) -> None:
@@ -132,6 +139,10 @@ async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(world: World
         assert list(flights.tasks.values()) == [flight]
 
 
+@pytest.mark.choice(
+    "C1: without a task_id, automatic routing may continue or replace the running task; this "
+    "scenario expects continue"
+)
 async def test_a12_a_front_desk_restart_leaves_the_running_task_continuable(world: World) -> None:
     flights = world.desk("flights")
     thread = await world.thread()

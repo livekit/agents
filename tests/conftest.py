@@ -28,6 +28,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "live_models: explicitly configured paid-model evaluation")
+    config.addinivalue_line(
+        "markers",
+        "choice(clause): a delegation scenario that states one choice its contract clause leaves open",
+    )
     if sys.platform == "darwin":
         import resource
 

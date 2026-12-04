@@ -17,6 +17,10 @@ HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
 CANCELLED = "The task is cancelled; it has stopped."
 TRIP = "Book a flight and a hotel in Lisbon"
+GROUPED = pytest.mark.choice(
+    "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
+    "also allowed"
+)
 
 
 async def trip(call: Call, flights: Desk, hotels: Desk) -> tuple[Task, Task]:
@@ -74,6 +78,7 @@ async def test_requests_for_two_desks_in_two_turns_each_return_their_result(
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
+@GROUPED
 async def test_q1_related_questions_from_two_desks_are_asked_together(world: World) -> None:
     flights, hotels = world.desk("flights"), world.desk("hotels")
     async with world.call() as call:
@@ -90,6 +95,7 @@ async def test_q1_related_questions_from_two_desks_are_asked_together(world: Wor
         assert await hotel.received() == [TRIP, "Tuesday for both"]
 
 
+@GROUPED
 async def test_q1_a_third_desks_question_waits_for_the_persons_next_turn(world: World) -> None:
     flights, hotels, cars = world.desk("flights"), world.desk("hotels"), world.desk("cars")
     async with world.call() as call:

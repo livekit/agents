@@ -17,6 +17,10 @@ SEARCHING = "Searching flights to Lisbon."
 DEPART = "Which day do you fly out?"
 BREAKFAST = "Breakfast is included."
 CANCELLED = "The task is cancelled; it has stopped."
+CONTINUED = pytest.mark.choice(
+    "C1: without a task_id, automatic routing may continue or replace the running task; this "
+    "scenario expects continue"
+)
 
 
 async def flight_request(chat: Chat, flights: Desk) -> Task:
@@ -78,6 +82,7 @@ async def test_a_desks_question_is_answered_in_text(world: World) -> None:
 
 
 @pytest.mark.parametrize("front", ["queue", "batch", "live"])
+@CONTINUED
 async def test_t1_a_burst_of_details_reaches_the_running_task(world: World, front: str) -> None:
     world.front_inbox = front
     restaurant = world.desk("restaurant", inbox="live")
@@ -124,6 +129,7 @@ async def test_a_side_question_is_answered_while_the_desk_works(world: World, fr
         assert await flight.received() == [BOOK_FLIGHT]
 
 
+@CONTINUED
 async def test_c1_a_typed_change_reaches_the_running_task(world: World) -> None:
     restaurant = world.desk("restaurant", inbox="live")
     async with world.chat() as chat:

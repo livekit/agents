@@ -10,6 +10,10 @@ from .framework.world import Call, World
 FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
 CANCELLED = "The task is cancelled; it has stopped."
+GROUPED = pytest.mark.choice(
+    "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
+    "also allowed"
+)
 
 
 async def dinners(call: Call, restaurant: Desk) -> Task:
@@ -120,6 +124,7 @@ async def test_a_task_asking_the_same_words_again_asks_a_new_question(world: Wor
         assert await friday.received() == ["Book dinner on Friday", "Six", "Seven"]
 
 
+@GROUPED
 async def test_q1_two_tasks_questions_are_asked_together(world: World) -> None:
     restaurant = world.desk("restaurant")
     async with world.call() as call:
@@ -139,6 +144,7 @@ async def test_q1_two_tasks_questions_are_asked_together(world: World) -> None:
         ]
 
 
+@GROUPED
 async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
     world: World,
 ) -> None:
@@ -159,6 +165,7 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
         assert await saturday.received() == ["Book dinner on Saturday", "Four for Saturday"]
 
 
+@GROUPED
 async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
     world: World,
 ) -> None:
@@ -179,6 +186,7 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
         assert await call.hear() == "How many people for Sunday?"
 
 
+@GROUPED
 async def test_six_for_both_answers_both_questions(world: World) -> None:
     restaurant = world.desk("restaurant")
     async with world.call() as call:
@@ -210,6 +218,7 @@ async def test_q2_a_side_question_does_not_close_a_pending_question(world: World
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
 
 
+@GROUPED
 async def test_q3_a_bare_six_with_two_open_questions_is_clarified(world: World) -> None:
     restaurant = world.desk("restaurant")
     async with world.call() as call:
@@ -263,6 +272,10 @@ async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_foll
         await speech.heard(SATURDAY)
 
 
+@pytest.mark.choice(
+    "Q5: the answered task's follow-up can lead the next prompt; another ready question may go "
+    "first"
+)
 async def test_q5_the_answered_tasks_follow_up_leads_the_next_prompt(world: World) -> None:
     restaurant = world.desk("restaurant")
     async with world.call() as call:
