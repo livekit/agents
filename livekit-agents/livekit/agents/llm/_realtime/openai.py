@@ -227,6 +227,10 @@ def _normalize_azure_client_event(event: dict[str, Any]) -> None:
             content_part["type"] = "text"
 
 
+# item ids take only letters, digits, "_" and "-"
+_UNHEARD_RESULTS_NOTE_ID = "lk_unheard_results_note"
+
+
 @dataclass
 class _RealtimeOptions:
     model: str
@@ -1304,10 +1308,9 @@ class RealtimeSession(
                         event["delta"] = event["delta"][:10] + "..."
                     logger.exception("failed to handle event", extra={"lk.pii.event": event})
 
-        tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_send_task(), name="_send_task"),
-        ]
+        recv_task = asyncio.create_task(_recv_task(), name="_recv_task")
+        send_task = asyncio.create_task(_send_task(), name="_send_task")
+        tasks: list[asyncio.Task[Any]] = [recv_task, send_task]
         wait_reconnect_task: asyncio.Task | None = None
         if self._opts.max_session_duration is not None:
             wait_reconnect_task = asyncio.create_task(
@@ -1333,12 +1336,20 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        # a response created during the wait replaces the awaited one
+                        # a response created during the wait replaces the awaited one, and a
+                        # connection that ends never finishes it, so watch the socket too
                         while (
                             isinstance(generation := self._current_generation, _ResponseGeneration)
                             and not generation._done_fut.done()
                         ):
-                            await generation._done_fut
+                            await asyncio.wait(
+                                [generation._done_fut, recv_task, send_task],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ended := [task for task in (recv_task, send_task) if task.done()]:
+                                for task in ended:
+                                    task.result()
+                                break
                         closing = True
                     break
 
@@ -1653,6 +1664,17 @@ class RealtimeSession(
             _create_item(previous_msg_id, msg_id)
 
         return events
+
+    async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
+        # the server deletes items, so a note replaces the one before it instead of piling up
+        for ctx in (chat_ctx, model_ctx):
+            if (idx := ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
+                ctx.items.pop(idx)
+        msg = chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         async with self._update_fnc_ctx_lock:

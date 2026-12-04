@@ -709,14 +709,23 @@ class _JobProc:
 
         try:
             shutdown_tasks = []
+            callback_names = []
             for callback in self._job_ctx._shutdown_callbacks:
+                callback_names.append(_callback_name(callback))
                 shutdown_tasks.append(
                     asyncio.create_task(
                         _traced_shutdown_callback(callback), name="job_shutdown_callback"
                     )
                 )
 
-            await asyncio.gather(*shutdown_tasks)
+            results = await asyncio.gather(*shutdown_tasks, return_exceptions=True)
+            for name, result in zip(callback_names, results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.error(
+                        "error while running the shutdown callback %s",
+                        name,
+                        exc_info=result,
+                    )
         except Exception:
             logger.exception("error while shutting down the job")
 

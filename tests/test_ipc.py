@@ -638,6 +638,59 @@ async def test_shutdown_callback_runs(
     assert start_args.shutdown_counter.value == 1
 
 
+async def _job_entrypoint_failing_shutdown_callback(job_ctx: JobContext) -> None:
+    """One shutdown callback raises while another is still running."""
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _failing_shutdown() -> None:
+        raise RuntimeError("simulated shutdown callback failure")
+
+    async def _slow_shutdown() -> None:
+        await asyncio.sleep(0.5)
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_failing_shutdown)
+    job_ctx.add_shutdown_callback(_slow_shutdown)
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("trigger shutdown callbacks with one failing")
+
+
+@pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
+async def test_failing_shutdown_callback_does_not_cut_off_others(
+    executor_type: job.JobExecutorType,
+):
+    """Every shutdown callback runs to completion even when another one raises."""
+    if executor_type == job.JobExecutorType.PROCESS:
+        proc, start_args = _create_proc(
+            close_timeout=10.0,
+            mp_ctx=mp.get_context("spawn"),
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+    else:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(_generate_fake_job())
+        await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+        await asyncio.wait_for(proc.join(), timeout=30.0)
+
+        assert start_args.shutdown_counter.value == 1, (
+            "the healthy callback was cut off by a sibling callback raising"
+        )
+        assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    finally:
+        await proc.aclose()
+
+
 @pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
 async def test_entrypoint_error_reports_failure(executor_type: job.JobExecutorType):
     if executor_type == job.JobExecutorType.PROCESS:
