@@ -150,7 +150,7 @@ if WORLD["role"] == "front":
         )
         await session.start(agent=front_desk, room=ctx.room)
 
-    @server.a2a_session(endpoint=NAME, description="The front desk.")
+    @server.a2a_session(endpoint=NAME, description="The front desk.", inbox=WORLD["inbox"])
     async def text(ctx: A2ASessionContext) -> object:
         return await TextSession(
             agent=front_desk, delegation=DelegationOptions(routing_model=DirectedLLM("router"))

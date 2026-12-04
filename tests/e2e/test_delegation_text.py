@@ -1,0 +1,319 @@
+"""Delegation in text, and a call and text on one conversation: the person writes to the front
+desk's text door, or calls it, on one thread; the front desk delegates to desks in their own
+processes. Models and desk tools take real time and act only on what the framework shows
+them (`framework/world.py`, `framework/policy.py`). Case IDs are those of `docs/delegation.md`.
+The front desk's text door is on its default inbox (`queue`) unless a scenario names one."""
+
+import pytest
+
+from .framework.director import Desk, Task
+from .framework.world import Chat, World
+
+BOOK_FLIGHT = "Book a flight to Lisbon"
+BOOK_HOTEL = "Book a hotel in Lisbon"
+FLIGHT_BOOKED = "Your flight to Lisbon is booked."
+HOTEL_BOOKED = "Your hotel in Lisbon is booked."
+SEARCHING = "Searching flights to Lisbon."
+DEPART = "Which day do you fly out?"
+BREAKFAST = "Breakfast is included."
+CANCELLED = "The task is cancelled; it has stopped."
+
+
+async def flight_request(chat: Chat, flights: Desk) -> Task:
+    await chat.send(BOOK_FLIGHT, starts=flights)
+    return await flights.task()
+
+
+async def test_a_typed_request_reads_its_desks_result(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.work(1.5)
+        await flight.finish(FLIGHT_BOOKED)
+
+        assert await chat.read() == FLIGHT_BOOKED
+        assert await flight.received() == [BOOK_FLIGHT]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_slow_desks_result_is_read(world: World, inbox: str) -> None:
+    flights = world.desk("flights", inbox=inbox)
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.work(3.0)
+        await flight.finish(FLIGHT_BOOKED)
+
+        assert await chat.read() == FLIGHT_BOOKED
+        assert await flight.received() == [BOOK_FLIGHT]
+
+
+async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_task(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+
+        await flight.work(1.0)
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+        assert await flight.received() == [BOOK_FLIGHT]
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a_desks_question_is_answered_in_text(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+        assert list(flights.tasks.values()) == [flight]
+
+
+@pytest.mark.parametrize("front", ["queue", "batch", "live"])
+async def test_t1_a_burst_of_details_reaches_the_running_task(world: World, front: str) -> None:
+    world.front_inbox = front
+    restaurant = world.desk("restaurant", inbox="live")
+    async with world.chat() as chat:
+        await chat.send("Book dinner on Friday", starts=restaurant)
+        table = await restaurant.task()
+        await chat.send("Seven people", changes=table)
+        await chat.send("At eight", changes=table)
+        # progress first: a live turn held without it fails worker-lost on its own
+        await table.update("Looking for a table on Friday.")
+        assert await chat.read() == "Looking for a table on Friday."
+
+        assert await table.received() == ["Book dinner on Friday", "Seven people", "At eight"]
+        assert list(restaurant.tasks.values()) == [table]
+
+
+@pytest.mark.parametrize("front", ["queue", "live"])
+async def test_a_second_request_starts_while_the_first_works(world: World, front: str) -> None:
+    world.front_inbox = front
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await chat.send(BOOK_HOTEL, starts=hotels)
+        hotel = await hotels.task()
+
+        await hotel.finish(HOTEL_BOOKED)
+        assert await chat.read() == HOTEL_BOOKED
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+
+
+@pytest.mark.parametrize("front", ["queue", "live"])
+async def test_a_side_question_is_answered_while_the_desk_works(world: World, front: str) -> None:
+    world.front_inbox = front
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.work(0.5)
+
+        await chat.send("Is breakfast included?", reply=BREAKFAST)
+        assert await chat.read() == BREAKFAST
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+        assert await flight.received() == [BOOK_FLIGHT]
+
+
+async def test_c1_a_typed_change_reaches_the_running_task(world: World) -> None:
+    restaurant = world.desk("restaurant", inbox="live")
+    async with world.chat() as chat:
+        await chat.send("Find a table on Friday for six", starts=restaurant)
+        table = await restaurant.task()
+        # progress first: a live turn held without it fails worker-lost on its own
+        await table.update("Looking for a table on Friday.")
+        assert await chat.read() == "Looking for a table on Friday."
+
+        await chat.send("Make it Saturday", changes=table)
+        assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        assert list(restaurant.tasks.values()) == [table]
+
+
+async def test_c2_a_typed_change_that_answers_the_open_question_continues_its_task(
+    world: World,
+) -> None:
+    restaurant = world.desk("restaurant")
+    async with world.chat() as chat:
+        await chat.send("Find a table on Friday", starts=restaurant)
+        table = await restaurant.task()
+        await table.ask("Friday at seven or at nine?")
+        assert await chat.read() == "Friday at seven or at nine?"
+
+        await chat.send("Actually Saturday", answers=table)
+        assert await table.received() == ["Find a table on Friday", "Actually Saturday"]
+        await table.finish("Your table on Saturday is booked.")
+        assert await chat.read() == "Your table on Saturday is booked."
+        assert list(restaurant.tasks.values()) == [table]
+
+
+async def test_c3_a_correction_typed_after_the_desk_asked_its_next_question_reaches_its_task(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+        await flight.ask("Morning or evening?")
+        assert await chat.read() == "Morning or evening?"
+
+        await chat.send("Sorry, Wednesday", changes=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday", "Sorry, Wednesday"]
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        await chat.send("Forget the flight", cancels=flight)
+        await flight.reached("canceled")
+        assert await chat.read() == CANCELLED
+
+
+async def test_s2_a_typed_cancel_stops_the_running_task(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.work(0.5)
+
+        await chat.send("Forget the flight", cancels=flight)
+        await flight.reached("canceled")
+
+
+async def test_a_typed_request_for_two_desks_reads_both_results(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.chat() as chat:
+        await chat.send("Book a flight and a hotel in Lisbon", starts=(flights, hotels))
+        flight, hotel = await flights.task(), await hotels.task()
+        await hotel.finish(HOTEL_BOOKED)
+        await flight.finish(FLIGHT_BOOKED)
+
+        assert await chat.read() in (
+            f"{FLIGHT_BOOKED} {HOTEL_BOOKED}",
+            f"{HOTEL_BOOKED} {FLIGHT_BOOKED}",
+        )
+
+
+async def test_a14_one_desks_question_is_read_while_the_other_desk_works(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.chat() as chat:
+        await chat.send("Book a flight and a hotel in Lisbon", starts=(flights, hotels))
+        flight, hotel = await flights.task(), await hotels.task()
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == ["Book a flight and a hotel in Lisbon", "Tuesday"]
+        await hotel.finish(HOTEL_BOOKED)
+        await flight.finish(FLIGHT_BOOKED)
+        read = [await chat.read()]
+        if FLIGHT_BOOKED not in read[0] or HOTEL_BOOKED not in read[0]:
+            read.append(await chat.read())
+        assert FLIGHT_BOOKED in " ".join(read) and HOTEL_BOOKED in " ".join(read)
+
+
+async def test_t2_a_question_heard_on_the_call_is_answered_in_text(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+        await call.say(BOOK_FLIGHT, starts=flights)
+        flight = await flights.task()
+        await flight.ask("What email should the confirmation go to?")
+        assert await call.hear() == "What email should the confirmation go to?"
+
+        await chat.send("alex@example.com", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "alex@example.com"]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_t2_a_question_read_in_text_is_answered_on_the_call(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.chat(thread=thread) as chat:
+        flight = await flight_request(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        async with world.call(thread=thread) as call:
+            await call.say("Tuesday", answers=flight)
+            assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+            assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a_typed_requests_result_is_read_while_the_person_is_on_the_call(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.chat(thread=thread) as chat:
+        flight = await flight_request(chat, flights)
+        async with world.call(thread=thread):
+            await flight.work(1.0)
+            await flight.finish(FLIGHT_BOOKED)
+            assert await chat.read() == FLIGHT_BOOKED
+
+
+async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call:
+        await call.say(BOOK_FLIGHT, starts=flights)
+        flight = await flights.task()
+        await flight.work(0.5)
+    await flight.ask(DEPART)
+
+    async with world.chat(thread=thread) as chat:
+        await chat.send("Fly out on Tuesday", changes=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Fly out on Tuesday"]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_t3_speech_and_text_at_once_are_each_answered(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+        await call.say(BOOK_FLIGHT, starts=flights)
+        flight = await flights.task()
+
+        async with call.speaking("Is breakfast included?", reply=BREAKFAST):
+            await chat.send("Is there parking?", reply="Yes, there is parking.")
+        assert await call.hear() == BREAKFAST
+        assert await chat.read() == "Yes, there is parking."
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+
+
+async def test_t4_text_typed_while_the_front_desk_speaks_is_answered(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+        await call.say(BOOK_FLIGHT, starts=flights)
+        flight = await flights.task()
+        await flight.update("I'm searching every flight to Lisbon for the dates you gave me.")
+        speech = await call.hearing()
+        await speech.heard("I'm searching")
+
+        await chat.send("Is breakfast included?", reply=BREAKFAST)
+        assert await chat.read() == BREAKFAST
+        assert await flight.state() != "canceled"
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED

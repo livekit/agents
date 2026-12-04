@@ -299,11 +299,11 @@ class Director:
             raise PolicyFailure(f"{what}: {self.failure}")
         raise AssertionError(f"{what} within {timeout} s")
 
-    def say(self, utterance: Utterance) -> Utterance:
-        """Give the words a tone of their own; the person's microphone and the front desk's
-        recognizer share this table."""
+    def say(self, utterance: Utterance, *, typed: bool = False) -> Utterance:
+        """Record what the person means by their words; spoken words get a tone of their own,
+        which the person's microphone and the front desk's recognizer share."""
         self.utterances.setdefault(utterance.text, []).append(utterance)
-        if utterance.text not in self.phrases.values():
+        if not typed and utterance.text not in self.phrases.values():
             used = set(self.phrases)
             pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
             self.phrases[pitch] = utterance.text
@@ -312,7 +312,7 @@ class Director:
                 reached.expected += 1
         for task in utterance.cancels:
             task.cancel_requested = True
-        self.timeline.add("person", f"says {utterance}")
+        self.timeline.add("person", f"{'types' if typed else 'says'} {utterance}")
         return utterance
 
     def meant(self, text: str, occurrence: int) -> Utterance:

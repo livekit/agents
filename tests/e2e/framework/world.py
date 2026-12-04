@@ -13,8 +13,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypedDict, Unpack
 
+from a2a.types.a2a_pb2 import TaskState
+
+from livekit.agents._generated.public_a2a import AgentClient, Reply
+from livekit.agents.a2a import AgentThreadGrant, Credentials
 from livekit.agents.storage import SQLiteStorage
 
+from ..resources import finish_cleanup
+from ..sfu import KEY, SECRET
 from .app import E2E, RunningApp
 from .director import WAIT_SECONDS, Desk, Director, PolicyFailure, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
@@ -22,6 +28,8 @@ from .voice import Hearing, VoiceClient
 
 FRONT = "front"
 WORLD_APP = "tests.e2e.apps.world"
+SCOPE = "e2e"  # the scope of every conversation the person has with the front desk
+SUBMITTED, WORKING = TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING
 SPEECH_SECONDS = 0.8  # how long the person's tone for any words plays
 
 
@@ -36,6 +44,22 @@ class Meaning(TypedDict, total=False):
     unclear: bool
 
 
+def _utterance(text: str, meaning: Meaning) -> Utterance:
+    def tasks(given: Task | Sequence[Task]) -> tuple[Task, ...]:
+        return (given,) if isinstance(given, Task) else tuple(given)
+
+    starts = meaning.get("starts", ())
+    return Utterance(
+        text,
+        starts=(starts,) if isinstance(starts, Desk) else tuple(starts),
+        answers=tasks(meaning.get("answers", ())),
+        changes=tasks(meaning.get("changes", ())),
+        cancels=tasks(meaning.get("cancels", ())),
+        reply=meaning.get("reply"),
+        unclear=meaning.get("unclear", False),
+    )
+
+
 class Call:
     """The person on a call with the front desk. Hearing passes over the front desk's
     acknowledgement of new work, whole or cut off, when it is said alone; the timeline still
@@ -48,22 +72,7 @@ class Call:
     async def say(self, text: str, **meaning: Unpack[Meaning]) -> None:
         """Speak `text` and return once the front desk took it as the person's latest words;
         `meaning` is what the person means by it, which the front desk's model acts on."""
-
-        def tasks(given: Task | Sequence[Task]) -> tuple[Task, ...]:
-            return (given,) if isinstance(given, Task) else tuple(given)
-
-        starts = meaning.get("starts", ())
-        utterance = self.director.say(
-            Utterance(
-                text,
-                starts=(starts,) if isinstance(starts, Desk) else tuple(starts),
-                answers=tasks(meaning.get("answers", ())),
-                changes=tasks(meaning.get("changes", ())),
-                cancels=tasks(meaning.get("cancels", ())),
-                reply=meaning.get("reply"),
-                unclear=meaning.get("unclear", False),
-            )
-        )
+        utterance = self.director.say(_utterance(text, meaning))
         started = time.monotonic()
         self.spoke.append((started, started + SPEECH_SECONDS))
         await self.client.say(text)
@@ -148,10 +157,64 @@ class Speech:
         self.director.timeline.add("person", f"has heard {self.hearing.text!r}")
 
 
+class Chat:
+    """The person writing to the front desk's text door on a thread. Each message is its own
+    request; the person reads every text its streamed reply carries (a progress note, a
+    question, a result or a failure), across replies in the order the texts arrive."""
+
+    def __init__(self, director: Director, client: AgentClient, thread: str) -> None:
+        self.director, self.client, self.thread = director, client, thread
+        self._texts: asyncio.Queue[str | AssertionError] = asyncio.Queue()
+        self._replies: list[asyncio.Task[None]] = []
+
+    async def send(self, text: str, **meaning: Unpack[Meaning]) -> None:
+        """Send `text` and return once the front desk admitted it, without waiting for its
+        turn; `meaning` is what the person means by it, which the front desk's model acts on."""
+        self.director.say(_utterance(text, meaning), typed=True)
+        reply = await self.director.bounded(
+            self.client.send(text, thread_id=self.thread), f"the front desk never admitted {text!r}"
+        )
+        number = len(self._replies) + 1
+        self.director.timeline.add("person", f"sent {text!r} as reply {number} ({reply.task_id})")
+        self._replies.append(asyncio.ensure_future(self._follow(reply, number)))
+
+    async def _follow(self, reply: Reply, number: int) -> None:
+        try:
+            async for update in reply:
+                state = TaskState.Name(update.state).removeprefix("TASK_STATE_").lower()
+                readable = update.progress or update.state not in (SUBMITTED, WORKING)
+                if update.text and readable:
+                    self.director.timeline.add(
+                        "person", f"reads {update.text!r} ({state}, {number})"
+                    )
+                    self._texts.put_nowait(update.text)
+                else:
+                    self.director.timeline.add("person", f"reply {number} is {state}")
+        except Exception as error:
+            self.director.timeline.add("person", f"reply {number} broke: {error}")
+            self._texts.put_nowait(AssertionError(f"reply {number} broke: {error}"))
+        finally:
+            await reply.aclose()
+
+    async def read(self) -> str:
+        """The next text the person reads."""
+        text = await self.director.bounded(self._texts.get(), "the person read nothing")
+        if isinstance(text, AssertionError):
+            raise text
+        return text
+
+    async def aclose(self) -> None:
+        for following in self._replies:
+            following.cancel()
+        await asyncio.gather(*self._replies, return_exceptions=True)
+        await self.client.aclose()
+
+
 class World:
     def __init__(self, e2e: E2E, director: Director) -> None:
         self.e2e, self.director = e2e, director
         self.apps: dict[str, RunningApp] = {}
+        self.front_inbox = "queue"  # the inbox of the front desk's text door, set before it starts
 
     def desk(
         self,
@@ -174,19 +237,40 @@ class World:
         """`agent`'s next model reply is `parts` instead of the policy's."""
         self.director.overrides.setdefault(agent, []).append(list(parts))
 
-    @asynccontextmanager
-    async def call(self) -> AsyncIterator[Call]:
+    async def thread(self) -> str:
+        """A new conversation in the front desk's store, for a call and a chat to share."""
         front = self.apps.get(FRONT) or await self._start()
         storage = SQLiteStorage(directory=Path(front.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default")
         try:
-            thread_id = (await storage.threads.create_thread(scope="e2e")).thread_id
+            return (await storage.threads.create_thread(scope=SCOPE)).thread_id
         finally:
             await storage.aclose()
+
+    @asynccontextmanager
+    async def call(self, *, thread: str | None = None) -> AsyncIterator[Call]:
+        """The person calls the front desk, on `thread` or a new conversation."""
+        thread = thread or await self.thread()
         async with self.e2e.voice_client(
-            front, phrases=self.director.phrases, thread_id=thread_id
+            self.apps[FRONT], phrases=self.director.phrases, thread_id=thread
         ) as client:
             self.director.timeline.add("person", "is on the call")
             yield Call(self.director, client)
+        self.director.timeline.add("person", "hung up")
+
+    @asynccontextmanager
+    async def chat(self, *, thread: str | None = None) -> AsyncIterator[Chat]:
+        """The person writes to the front desk's text door, on `thread` or a new conversation."""
+        thread = thread or await self.thread()
+        token = Credentials(KEY, SECRET).thread_grant_token(
+            AgentThreadGrant(scope=SCOPE, create=True, write=True, read=True)
+        )
+        chat = Chat(
+            self.director, AgentClient(self.apps[FRONT].endpoint(FRONT), token=token), thread
+        )
+        try:
+            yield chat
+        finally:
+            await finish_cleanup(chat.aclose())
 
     async def _start(self) -> RunningApp:
         """Every desk, callees first, then the front desk with the desks nobody else calls."""
@@ -201,7 +285,7 @@ class World:
             waiting = [d for d in waiting if d not in ready]
         called = {c.name for d in self.director.desks.values() for c in d.calls}
         top = tuple(d for d in self.director.desks.values() if d.name not in called)
-        front = await self._app(None, "front", "queue", top, started)
+        front = await self._app(None, "front", self.front_inbox, top, started)
         self.director.timeline.add("world", "started")
         return front
 

@@ -77,15 +77,23 @@ def _front(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[
     if instruction and not instruction.startswith(NOTES):
         raise PolicyFailure(f"no reply to the instruction {instruction[:200]!r}")
     if last.type == "function_call_output" and _answered(chat_ctx):
-        # new work under way is acknowledged, a continued task is not; a finished call is reported
+        # new work under way is acknowledged, a continued task is not; finished calls are reported
         if not last.output.startswith(RUNNING):
-            return [last.output]
+            finished: list[str] = []
+            for item in reversed(chat_ctx.items):
+                if item.type != "function_call_output":
+                    break
+                if not item.output.startswith(RUNNING):
+                    finished.insert(0, item.output)
+            return [" ".join(finished)]
         call = next(
             item
             for item in chat_ctx.items
             if item.type == "function_call" and item.call_id == last.call_id
         )
         return [] if json.loads(call.arguments).get("task_id") else [ACKNOWLEDGEMENT]
+    if isinstance(last, ChatMessage) and last.role == "assistant" and _answered(chat_ctx):
+        return []  # asked again after its own reply, with nothing new to answer
     utterance = _latest_utterance(director, chat_ctx)
     tasks = utterance.answers + utterance.changes
     if tasks:
@@ -131,7 +139,8 @@ def _by_id(
 ) -> dict[str, Any]:
     """Call the desk tool for the task the person means, or the task above it that this model
     started, by the ID the request shows: the person's words as its request, or `cancel_` the
-    task with no request."""
+    task with no request. Words for a task whose ID was never shown go without one, which
+    leaves the framework's routing to pick the task."""
     task = _addressed(meant, tools)
     tool = task.desk.name if text is not None else f"cancel_{task.desk.name}"
     _offered(tool, tools)
@@ -145,6 +154,8 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
+    if task.id not in shown and text is not None:
+        return {"call": tool, "arguments": {"request": text}}
     if f'task_id "{task.id}"' not in shown:
         ids = sorted(set(re.findall(r'task_id "([^"]+)"', shown)))
         raise PolicyFailure(
