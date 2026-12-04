@@ -163,6 +163,8 @@ enum Behavior {
     },
     /// `InputRequired("Could you send a photo?")` from `request_photo`, call `p1`.
     Ask,
+    /// Checkpoints as before a model request, reports nothing for three seconds, returns the text.
+    Silent(&'static str),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -206,7 +208,7 @@ impl TurnHost for Fake {
         &'a self,
         _cx: &lk_agents_abi::telemetry::Cx,
         ctx: &'a TurnContext,
-        _turn: Arc<dyn HandlerPort>,
+        turn: Arc<dyn HandlerPort>,
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<lk_agents_abi::a2a::turn::HandlerOutput, ProviderError>>
     {
@@ -217,7 +219,7 @@ impl TurnHost for Fake {
                 () = cancel.cancelled() => {
                     Err(HostError { kind: HostErrorKind::Cancelled, ..HostError::new("") }.into())
                 }
-                out = self.run(ctx.clone()) => out.map(host_output),
+                out = self.run(ctx.clone(), turn) => out.map(host_output),
             }
         })
     }
@@ -259,7 +261,11 @@ fn batch_message_text(message: &lk_agents_abi::a2a::turn::Message) -> String {
 }
 
 impl Fake {
-    async fn run(&self, ctx: TurnContext) -> Result<HandlerOutput, ProviderError> {
+    async fn run(
+        &self,
+        ctx: TurnContext,
+        turn: Arc<dyn HandlerPort>,
+    ) -> Result<HandlerOutput, ProviderError> {
         let message_text = ctx.batch.last().map(batch_message_text).unwrap_or_default();
         self.calls.lock().push(Call {
             batch: ctx.batch.iter().map(batch_message_text).collect(),
@@ -304,6 +310,11 @@ impl Fake {
             }
             Behavior::Opener { gate, output } => {
                 gate.set();
+                Ok(text(output))
+            }
+            Behavior::Silent(output) => {
+                turn.checkpoint().await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 Ok(text(output))
             }
             Behavior::Ask => {
@@ -939,6 +950,24 @@ async fn a_refused_commit_fails_the_original_task_storage_unavailable() {
         );
         fx.cleanup(&[&s]).await;
     }
+}
+
+/// A live turn that reports nothing for longer than the owner's inbox poll is still its owner's:
+/// the owner does not pick up its row again and fail it `worker-lost`.
+#[tokio::test(start_paused = true)]
+async fn a_silent_live_turn_completes_with_its_result() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let s = fx.thread().await;
+    let host = Fake::new(Behavior::Silent("Your flight is booked."));
+
+    let r = turn(&s, host, Some(Policy::Live))
+        .run(a2a("Book a flight", "m1", None, None), Some("AST_1".into()))
+        .await
+        .unwrap();
+
+    assert_eq!((r.task.task_id.as_str(), r.task.status), ("AST_1", TaskState::Completed));
+    assert_eq!(r.output, Some(json!("Your flight is booked.")));
+    fx.cleanup(&[&s]).await;
 }
 
 /// An acknowledgment lost with the database unreachable past the commit's deadline answers the

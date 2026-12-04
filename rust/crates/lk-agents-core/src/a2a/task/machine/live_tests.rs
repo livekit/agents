@@ -232,3 +232,161 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
 
     assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
 }
+
+fn step(machine: &mut TaskMachine, completion: Completion) -> Operation {
+    machine.complete(completion, Duration::ZERO).unwrap().expect("a next operation")
+}
+
+fn row(id: i64, task: &str) -> lk_agents_abi::storage::thread::InboxRow {
+    let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(task)]);
+    wire.message_id = format!("wire_{task}");
+    lk_agents_abi::storage::thread::InboxRow {
+        id,
+        partition_key: "desk".into(),
+        task_id: task.into(),
+        message_id: wire.message_id.clone(),
+        message: wire,
+        received_at_ms: 0,
+    }
+}
+
+/// The inbox as the owner reads it: `(row id, task)` in arrival order.
+fn inbox(rows: &[(i64, &str)]) -> Completion {
+    Completion::Inbox(rows.iter().map(|&(id, task)| row(id, task).into()).collect())
+}
+
+fn opened() -> Completion {
+    Completion::Opened { closed: false, picked_up: false, history_end: 0.0 }
+}
+
+/// Picks up a submitted row and opens its turn's handler: the handler's source.
+fn open_turn(machine: &mut TaskMachine, task: &str) -> String {
+    assert_eq!(
+        step(machine, Completion::Picked(Some(TaskState::Submitted))),
+        Operation::ReadWorking
+    );
+    let Operation::Handle(handle) = step(machine, Completion::Tasks(Vec::new())) else {
+        panic!("the row opens its own handler")
+    };
+    assert_eq!(handle.task_id, task);
+    step(machine, Completion::Done);
+    handle.message.id
+}
+
+/// The handler checkpoints before its model request; the owner then waits on its sources.
+fn checkpoint(machine: &mut TaskMachine, source: &str) {
+    let event = HandlerEvent::LiveCheckpoint { request_id: source.into() };
+    assert!(matches!(step(machine, Completion::Event(event)), Operation::Checkpoint(_)));
+    let statuses = vec![Some(TaskState::Working)];
+    assert!(matches!(
+        step(machine, Completion::Checkpoint { statuses }),
+        Operation::NextSource { .. }
+    ));
+}
+
+/// What the owner does with `rows` read while it waits on `sources` open handlers.
+fn poll(machine: &mut TaskMachine, rows: &[(i64, &str)], sources: usize) -> Operation {
+    assert!(matches!(step(machine, inbox(rows)), Operation::Checkpoint(_)));
+    let statuses = vec![Some(TaskState::Working); sources];
+    step(machine, Completion::Checkpoint { statuses })
+}
+
+/// A live owner whose first turn, on its own row 1, checkpointed and has committed nothing.
+fn owner() -> (TaskMachine, String) {
+    let mut machine = machine();
+    machine.leased = true;
+    machine.phase = Phase::Inbox;
+    assert!(matches!(step(&mut machine, inbox(&[(1, "task_A")])), Operation::Open { .. }));
+    assert_eq!(step(&mut machine, opened()), Operation::Pickup("task_A".into()));
+    let source = open_turn(&mut machine, "task_A");
+    checkpoint(&mut machine, &source);
+    (machine, source)
+}
+
+#[test]
+fn a_slow_turn_does_not_pick_up_its_own_row_again() {
+    let (mut machine, _) = owner();
+
+    let next = poll(&mut machine, &[(1, "task_A")], 1);
+
+    assert_eq!(next, Operation::LiveWait { pause: PARTITION_POLL_PAUSE });
+}
+
+#[test]
+fn a_row_arriving_after_a_release_is_picked_up_alone_and_once() {
+    let (mut machine, source) = owner();
+    let release = LiveTurnReport { working: true, ..report(&source) };
+    step(&mut machine, Completion::Event(HandlerEvent::Managed(Box::new(release))));
+    step(&mut machine, Completion::Done);
+    let committed = Completion::Committed { task: None, run_id: "release".into() };
+    assert!(matches!(step(&mut machine, committed), Operation::AcknowledgeLive { .. }));
+    step(&mut machine, Completion::Done);
+    assert_eq!(step(&mut machine, opened()), Operation::ReadInbox);
+
+    assert_eq!(
+        poll(&mut machine, &[(1, "task_A"), (2, "task_B")], 1),
+        Operation::Pickup("task_B".into())
+    );
+    let later = open_turn(&mut machine, "task_B");
+    checkpoint(&mut machine, &later);
+
+    let next = poll(&mut machine, &[(1, "task_A"), (2, "task_B")], 2);
+    assert_eq!(next, Operation::LiveWait { pause: PARTITION_POLL_PAUSE });
+}
+
+/// Its handler opens at once; the native conversation owner holds its model turn until the
+/// first turn releases (`session::live`).
+#[test]
+fn a_row_arriving_before_any_release_gets_its_own_handler_without_failing_the_first() {
+    let (mut machine, _) = owner();
+
+    assert_eq!(
+        poll(&mut machine, &[(1, "task_A"), (2, "task_B")], 1),
+        Operation::Pickup("task_B".into())
+    );
+    open_turn(&mut machine, "task_B");
+    assert_eq!(machine.live.turns.len(), 2);
+}
+
+#[test]
+fn a_commit_drains_the_inbox_only_once_no_handler_is_open() {
+    let mut machine = machine();
+    let mut open = |id: i64, task: &str| {
+        machine.rows = vec![row(id, task)];
+        machine.picked = id;
+        let message = Message::from_a2a(&machine.rows[0].message, 0.0, None).unwrap();
+        let next =
+            machine.start_turn(vec![message], vec![task.into()], Path::Drain, Duration::ZERO);
+        let Operation::Handle(handle) = next else { panic!("the row opens its own handler") };
+        handle.message.id
+    };
+    let first = open(1, "task_A");
+    let second = open(2, "task_B");
+    let drained = |machine: &mut TaskMachine, source: &str| {
+        let output = Box::new(HandlerOutput { output: Some("done".into()), ..Default::default() });
+        machine.live_output(source.into(), output, Duration::ZERO).unwrap();
+        let Some(Operation::Commit { drained_id, .. }) =
+            machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap()
+        else {
+            panic!("a settled live turn commits")
+        };
+        drained_id
+    };
+
+    assert_eq!(drained(&mut machine, &first), None, "the second turn has not committed");
+    assert_eq!(drained(&mut machine, &second), Some(2));
+}
+
+#[test]
+fn a_fresh_owner_fails_a_working_row_worker_lost() {
+    let mut machine = machine();
+    machine.leased = true;
+    machine.phase = Phase::Inbox;
+    step(&mut machine, inbox(&[(1, "task_dead")]));
+    assert_eq!(step(&mut machine, opened()), Operation::Pickup("task_dead".into()));
+
+    let next = step(&mut machine, Completion::Picked(Some(TaskState::Working)));
+
+    assert!(matches!(next, Operation::FailOrphans { reason: TaskReason::WorkerLost, failed }
+        if failed.len() == 1 && failed[0].0 == "task_dead"));
+}

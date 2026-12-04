@@ -10,14 +10,17 @@ use super::{
 use crate::a2a::Message;
 
 impl TaskMachine {
-    /// The rows of the next turn, from the head of the inbox, in arrival order: the drain cursor
-    /// only moves forward. One endpoint's rows share a turn. A live owner serves a live-channel
-    /// row alone, its own task and result source, and a burst of other channels' rows as one
-    /// merged turn, as `batch` would; any other run merges every row.
+    /// The rows of the next turn, from the head of the inbox, in arrival order, past every row
+    /// this machine already picked up: the drain cursor only moves forward. One endpoint's rows
+    /// share a turn. A live owner serves a live-channel row alone, its own task and result source,
+    /// and a burst of other channels' rows as one merged turn, as `batch` would; any other run
+    /// merges every row.
     pub(super) fn next_drain(
         &mut self,
         routed: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
     ) -> Vec<lk_agents_abi::storage::thread::InboxRow> {
+        let routed: Vec<_> =
+            routed.into_iter().filter(|entry| entry.row.id > self.picked).collect();
         self.drain_endpoint = routed.first().and_then(|entry| entry.endpoint.clone());
         let live = |row: &lk_agents_abi::storage::thread::InboxRow| {
             crate::a2a::resolve_policy(&self.policies, &crate::a2a::channel_of(&row.message))
@@ -77,6 +80,7 @@ impl TaskMachine {
     pub(super) fn drain_pickup(&mut self) -> Operation {
         if self.index < self.rows.len() {
             self.phase = Phase::Run { path: Path::Drain, step: RunStep::Pickup };
+            self.picked = self.rows[self.index].id;
             Operation::Pickup(self.rows[self.index].task_id.clone())
         } else if self.batch.is_empty() {
             self.drain_commit()

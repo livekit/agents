@@ -428,6 +428,9 @@ pub struct TaskMachine {
     /// The receive or the drain holds the lease between runs.
     leased: bool,
     rows: Vec<InboxRow>,
+    /// The last inbox row this machine picked up: a live owner reads its inbox while that row's
+    /// turn runs, before a commit drains it, and never takes it twice.
+    picked: i64,
     index: usize,
     batch: Vec<Message>,
     task_ids: Vec<String>,
@@ -477,6 +480,7 @@ impl TaskMachine {
             waiter_gone_at: None,
             leased: false,
             rows: Vec::new(),
+            picked: 0,
             index: 0,
             batch: Vec::new(),
             task_ids: Vec::new(),

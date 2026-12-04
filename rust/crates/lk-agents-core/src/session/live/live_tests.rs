@@ -239,3 +239,16 @@ fn a_closed_owner_joins_its_cancelled_bodies_without_queueing_a_delivery() {
 
     assert!(live.idle(), "a closed owner settles once its last body is joined");
 }
+
+#[test]
+fn a_human_turn_admitted_while_the_foreground_runs_starts_after_its_release() {
+    let root = FrameId { value: "root".into() };
+    let mut live = Live::new(origin("A"));
+    live.enqueue(origin("B"), human("human_B", "Book a taxi.")).unwrap();
+    assert!(live.next(&root, false).is_none(), "one model turn at a time");
+
+    let (first, _, _) = live.commit_started().unwrap();
+    assert!(live.committed(first));
+
+    assert_eq!(live.next(&root, false).unwrap().origin.task_ids, ["AST_B"]);
+}
