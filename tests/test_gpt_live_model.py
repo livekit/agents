@@ -905,6 +905,29 @@ async def test_a_reply_is_asked_for_as_commentary_to_speak_now(
         await model.aclose()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_results_the_caller_missed_go_back_as_commentary_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    ws = _connect_hook(monkeypatch)
+
+    model = GPTLiveModel(api_key="sk-test", resend_unheard_results=enabled)
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.05)
+        sent = len(ws.sent)
+        session._send_unheard_results_note("The cancellation failed.")
+        await asyncio.sleep(0.05)
+        appended = [
+            e["content"] for e in ws.sent[sent:] if e["type"] == "session.commentary.append"
+        ]
+        assert appended == (["The cancellation failed."] if enabled else [])
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
 async def test_only_session_started_releases_the_queued_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
