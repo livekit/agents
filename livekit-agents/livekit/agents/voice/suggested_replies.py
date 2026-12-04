@@ -217,9 +217,8 @@ class SuggestedReplies:
         return f"The conversation so far:\n{recent}\n\nWhat could the user say next?"
 
     def _parse(self, text: str) -> list[Suggestion]:
-        data = _loads_json(text)
-        items = data.get("suggestions") if isinstance(data, dict) else data
-        if not isinstance(items, list):
+        items = _suggestion_items(text)
+        if items is None:
             logger.warning("suggested replies model returned no suggestion list")
             return []
 
@@ -251,17 +250,24 @@ class SuggestedReplies:
         )
 
 
-def _loads_json(text: str) -> Any:
-    """Parse the model's reply as JSON, tolerating markdown fences or text around it."""
-    try:
-        return json.loads(text)
-    except ValueError:
-        pass
+def _suggestion_items(text: str) -> list[Any] | None:
+    """The suggestion list in the model's reply, tolerating markdown fences or text around it.
+
+    Accepts a bare list or a ``{"suggestions": [...]}`` object. A fragment that parses but has
+    neither shape (such as the single item inside a fenced one-item list) is skipped.
+    """
+    candidates = [text]
     for open_char, close_char in (("{", "}"), ("[", "]")):
         start, end = text.find(open_char), text.rfind(close_char)
         if start != -1 and end > start:
-            try:
-                return json.loads(text[start : end + 1])
-            except ValueError:
-                continue
+            candidates.append(text[start : end + 1])
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        items = data.get("suggestions") if isinstance(data, dict) else data
+        if isinstance(items, list):
+            return items
     return None

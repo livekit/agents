@@ -315,6 +315,23 @@ async def test_model_output_is_cleaned_up_before_publishing() -> None:
     await replies.aclose()
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '[{"label": "Yes", "value": "Yes please"}]',
+        '{"suggestions": [{"label": "Yes", "value": "Yes please"}]}',
+    ],
+)
+async def test_a_single_fenced_suggestion_is_published(payload: str) -> None:
+    session, room, replies = _suggestions(ScriptedLLM(f"```json\n{payload}\n```"))
+
+    _add(session, "assistant", "Shall I book it?")
+    await asyncio.sleep(1)
+
+    assert room.published[-1] == [{"label": "Yes", "value": "Yes please"}]
+    await replies.aclose()
+
+
 @pytest.mark.parametrize("raw", ["", "Sure! How about: yes", '{"suggestions": "yes"}', "{[}"])
 async def test_unusable_model_output_publishes_no_suggestions(raw: str) -> None:
     session, room, replies = _suggestions(ScriptedLLM(raw))
