@@ -160,7 +160,15 @@ else:
     @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=WORLD["inbox"])
     async def desk(ctx: A2ASessionContext) -> object:
         task_id = ctx.task_id
-        await ask("/received", {"desk": NAME, "task_id": task_id, "text": ctx.message.text_content})
+        await ask(
+            "/received",
+            {
+                "desk": NAME,
+                "task_id": task_id,
+                "thread_id": ctx.thread.id,
+                "text": ctx.message.text_content,
+            },
+        )
         agent = Agent(
             name=NAME,
             instructions="Hand each request to work and report what it returns.",
@@ -172,17 +180,22 @@ else:
         async def work(run: RunContext, request: str) -> str | InputRequired:
             """Work on the person's request, or on their answer to this desk's question."""
             while True:
-                step = await ask("/step", {"desk": NAME, "task_id": task_id})
-                if "wait" in step:
-                    await asyncio.sleep(step["wait"])
-                elif "update" in step:
-                    await run.update(step["update"])
-                elif "ask" in step:
-                    return InputRequired(step["ask"])
-                elif "result" in step:
-                    return str(step["result"])
-                else:
-                    raise ToolError(step["fail"])
+                try:
+                    step = await ask("/step", {"desk": NAME, "task_id": task_id})
+                    if "wait" in step:
+                        await asyncio.sleep(step["wait"])
+                    elif "update" in step:
+                        await run.update(step["update"])
+                    elif "ask" in step:
+                        return InputRequired(step["ask"])
+                    elif "result" in step:
+                        return str(step["result"])
+                    else:
+                        raise ToolError(step["fail"])
+                except asyncio.CancelledError:
+                    await ask("/cancelled", {"desk": NAME, "task_id": task_id})
+                    if not WORLD["finishes_when_cancelled"]:
+                        raise
 
         return await TextSession(
             agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))

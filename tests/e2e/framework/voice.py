@@ -79,13 +79,24 @@ class Hearing:
     async def heard(self, words: str) -> None:
         """Returns once the person has heard `words` of it; the next utterance comes after."""
         async with asyncio.timeout(15):
-            async for chunk in self.reader:
-                self.text += chunk
-                if words in self.text:
-                    break
-            else:
+            if words not in self.text:
+                async for chunk in self.reader:
+                    self.text += chunk
+                    if words in self.text:
+                        break
+            if words not in self.text:
                 raise AssertionError(f"the utterance ended at {self.text!r} before {words!r}")
         self.client._audio_position = len(self.client.heard.tone_at)
+
+    async def is_part_of(self, text: str) -> bool:
+        """Reads it while it could still be `text`: whether all of it was `text` or its start."""
+        async with asyncio.timeout(15):
+            async for chunk in self.reader:
+                self.text += chunk
+                if not text.startswith(self.text.strip()):
+                    return False
+        self.client._audio_position = len(self.client.heard.tone_at)
+        return bool(self.text.strip())
 
 
 @asynccontextmanager

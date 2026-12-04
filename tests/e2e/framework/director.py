@@ -10,11 +10,13 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, TypeVar
 
 from aiohttp import web
 
-from livekit.agents.llm import ChatContext
+from livekit.agents.llm import ChatContext, ChatMessage
+from livekit.agents.storage import SQLiteStorage
 
 from ..resources import CLOSE_SECONDS, finish_cleanup
 
@@ -57,11 +59,15 @@ class Task:
     """One task a desk received: what reached it, what its tool asked, and the steps the test
     gives its tool."""
 
-    def __init__(self, director: Director, desk: Desk, number: int, task_id: str) -> None:
+    def __init__(
+        self, director: Director, desk: Desk, number: int, task_id: str, thread_id: str
+    ) -> None:
         self.director, self.desk, self.number, self.id = director, desk, number, task_id
+        self.thread_id = thread_id
         self.messages: list[str] = []
         self.asked: list[str] = []
         self.expected = 1  # its opening request, then each utterance the test aims at it
+        self.cancel_requested = False  # the person asked to cancel it
         self._steps: asyncio.Queue[Step] = asyncio.Queue()
         self._handed: Step | None = None
         self._arrived = asyncio.Event()
@@ -86,9 +92,13 @@ class Task:
     async def fail(self, reason: str) -> None:
         await self._give(Step("fail", reason), f"{self} failed {reason!r}")
 
-    async def received(self) -> list[str]:
+    async def received(self, *, now: bool = False) -> list[str]:
         """Every message that reached this task, once each utterance aimed at it arrived or the
-        wait ran out."""
+        wait ran out; with `now`, what reached it by this moment, which a scenario reads after
+        an event that closes the window."""
+        if now:
+            self.director.timeline.add("test", f"{self} has received {self.messages}")
+            return list(self.messages)
 
         async def every_one() -> None:
             while len(self.messages) < self.expected:
@@ -102,6 +112,31 @@ class Task:
         except AssertionError:
             pass
         return list(self.messages)
+
+    async def state(self) -> str:
+        """The task's A2A state in its desk's own store, at this moment."""
+        state = await self._stored_state()
+        self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
+        return state
+
+    async def reached(self, state: str) -> None:
+        """Returns once the desk's store shows this task in `state`, such as "canceled"."""
+
+        async def polled() -> None:
+            while await self._stored_state() != state:
+                await asyncio.sleep(0.2)
+
+        await self.director.bounded(polled(), f"{self} was never {state} on its desk")
+        self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
+
+    async def _stored_state(self) -> str:
+        storage = SQLiteStorage(directory=self.desk.threads)
+        try:
+            thread = await storage.threads.open(self.thread_id)
+            record = await thread.task(self.id)
+        finally:
+            await storage.aclose()
+        return "unknown" if record is None else record.status
 
     async def _give(self, step: Step, what: str) -> None:
         self._steps.put_nowait(step)
@@ -125,8 +160,17 @@ class Task:
 class Desk:
     """A desk of the world: a real agent process the test drives through its tasks."""
 
-    def __init__(self, director: Director, name: str, inbox: str, calls: tuple[Desk, ...]) -> None:
+    def __init__(
+        self,
+        director: Director,
+        name: str,
+        inbox: str,
+        calls: tuple[Desk, ...],
+        finishes_when_cancelled: bool,
+    ) -> None:
         self.director, self.name, self.inbox, self.calls = director, name, inbox, calls
+        self.finishes_when_cancelled = finishes_when_cancelled
+        self.threads = Path()  # its process's thread store, once started
         self.tasks: dict[str, Task] = {}
         self._new: asyncio.Queue[Task] = asyncio.Queue()
 
@@ -134,10 +178,11 @@ class Desk:
         """The next task this desk received, in arrival order."""
         return await self.director.bounded(self._new.get(), f"{self.name} never received a task")
 
-    def arrived(self, task_id: str, text: str) -> Task:
+    def arrived(self, task_id: str, thread_id: str, text: str) -> Task:
         task = self.tasks.get(task_id)
         if task is None:
-            task = self.tasks[task_id] = Task(self.director, self, len(self.tasks) + 1, task_id)
+            number = len(self.tasks) + 1
+            task = self.tasks[task_id] = Task(self.director, self, number, task_id, thread_id)
             self._new.put_nowait(task)
         task.arrived(text)
         return task
@@ -145,22 +190,32 @@ class Desk:
 
 @dataclass
 class Utterance:
-    """What the person means by their words, which the scripted models act on."""
+    """What the person means by their words, which the scripted models act on: start work on a
+    desk, answer, change or cancel tasks, or a reply the front desk gives; `unclear` words
+    could answer several presented questions."""
 
     text: str
     starts: Desk | None = None
-    answers: Task | None = None
+    answers: tuple[Task, ...] = ()
+    changes: tuple[Task, ...] = ()
+    cancels: tuple[Task, ...] = ()
     reply: str | None = None
+    unclear: bool = False
+    # a front desk model request showed these words as the latest human message
+    taken: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
     def __str__(self) -> str:
-        meant = (
-            f" (starts {self.starts.name})"
-            if self.starts
-            else f" (answers {self.answers})"
-            if self.answers
-            else ""
-        )
-        return f"{self.text!r}{meant}"
+        meant = [f"starts {self.starts.name}"] if self.starts else []
+        for verb, tasks in (
+            ("answers", self.answers),
+            ("changes", self.changes),
+            ("cancels", self.cancels),
+        ):
+            if tasks:
+                meant.append(f"{verb} {', '.join(map(str, tasks))}")
+        if self.unclear:
+            meant.append("unclear")
+        return f"{self.text!r}" + (f" ({'; '.join(meant)})" if meant else "")
 
 
 class Timeline:
@@ -190,7 +245,8 @@ class Director:
         self.url = ""
         self.timeline = Timeline()
         self.desks: dict[str, Desk] = {}
-        self.utterances: dict[str, Utterance] = {}
+        # the person's words, each time they said them
+        self.utterances: dict[str, list[Utterance]] = {}
         self.phrases: dict[int, str] = {}
         self.overrides: dict[str, list[Any]] = {}
         self.failure: str | None = None
@@ -223,17 +279,29 @@ class Director:
             raise PolicyFailure(f"{what}: {self.failure}")
         raise AssertionError(f"{what} within {timeout} s")
 
-    def say(self, utterance: Utterance) -> None:
+    def say(self, utterance: Utterance) -> Utterance:
         """Give the words a tone of their own; the person's microphone and the front desk's
         recognizer share this table."""
-        self.utterances[utterance.text] = utterance
+        self.utterances.setdefault(utterance.text, []).append(utterance)
         if utterance.text not in self.phrases.values():
             used = set(self.phrases)
             pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
             self.phrases[pitch] = utterance.text
-        if utterance.answers is not None:
-            utterance.answers.expected += 1
+        for task in utterance.answers + utterance.changes:
+            task.expected += 1
+        for task in utterance.cancels:
+            task.cancel_requested = True
         self.timeline.add("person", f"says {utterance}")
+        return utterance
+
+    def meant(self, text: str, occurrence: int) -> Utterance:
+        """What the person meant the `occurrence`th time (from 1) they said `text`."""
+        said = self.utterances.get(text, [])
+        if not said:
+            raise PolicyFailure(f"the person never said {text!r}")
+        if occurrence > len(said):
+            raise PolicyFailure(f"the person said {text!r} {len(said)} times, not {occurrence}")
+        return said[occurrence - 1]
 
     async def _model(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -242,6 +310,14 @@ class Director:
         actor = f"{agent} {'router' if role == 'router' else 'model'}"
         chat_ctx = ChatContext.from_dict(body["chat_ctx"])
         self.timeline.add(actor, "asked: " + _summary(chat_ctx))
+        if role == "front":
+            said = [
+                item.text_content or ""
+                for item in chat_ctx.items
+                if isinstance(item, ChatMessage) and item.role == "user"
+            ]
+            if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
+                self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
         try:
             overridden = self.overrides.get(agent)
             parts = overridden.pop(0) if overridden else None
@@ -258,8 +334,14 @@ class Director:
 
     async def _received(self, request: web.Request) -> web.Response:
         body = await request.json()
-        task = self.desks[body["desk"]].arrived(body["task_id"], body["text"])
+        task = self.desks[body["desk"]].arrived(body["task_id"], body["thread_id"], body["text"])
         self.timeline.add(task.desk.name, f"{task} ({task.id}) received {body['text']!r}")
+        return web.json_response({})
+
+    async def _cancelled(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        self.timeline.add(f"{task.desk.name} tool", f"{task} was cancelled")
         return web.json_response({})
 
     async def _step(self, request: web.Request) -> web.Response:
@@ -298,6 +380,7 @@ async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]
     app.router.add_post("/model", director._model)
     app.router.add_post("/received", director._received)
     app.router.add_post("/step", director._step)
+    app.router.add_post("/cancelled", director._cancelled)
     app.router.add_get("/phrase/{pitch}", director._phrase)
     # a tool's step request ends with its process
     runner = web.AppRunner(app, shutdown_timeout=CLOSE_SECONDS, handler_cancellation=True)
