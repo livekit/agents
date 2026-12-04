@@ -216,10 +216,26 @@ def test_blingfire_sent_tokenizer_keeps_non_english_abbreviations(text: str):
             "Toplantı yeri İstanbul. Yarın görüşürüz.",
             ["Toplantı yeri İstanbul.", "Yarın görüşürüz."],
         ),
+        # "ir" (Dutch) and "os" (Polish) are left out: words in other languages
+        (
+            "Hoy no puedo ir. Mañana te llamo sin falta.",
+            ["Hoy no puedo ir.", "Mañana te llamo sin falta."],
+        ),
+        (
+            "Il s'est cassé un os. Il ira à l'hôpital demain.",
+            ["Il s'est cassé un os.", "Il ira à l'hôpital demain."],
+        ),
     ],
 )
 def test_blingfire_sent_tokenizer_still_splits_after_other_words(text: str, expected: list[str]):
     assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == expected
+
+
+def test_blingfire_sent_tokenizer_normalizes_last_sentence_ending_in_abbreviation():
+    text = "Kartınız şu adrese gönderildi:\nBağdat Cad."
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == [
+        "Kartınız şu adrese gönderildi: Bağdat Cad."
+    ]
 
 
 async def test_streamed_blingfire_sent_tokenizer_keeps_turkish_address():

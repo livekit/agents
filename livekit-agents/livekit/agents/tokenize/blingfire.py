@@ -29,18 +29,23 @@ _NON_FINAL_ABBREVIATIONS = {
     *("Dra", "Pç"),
     # Italian
     *("Dott", "Avv", "Ing"),
-    # Dutch
-    *("dhr", "mevr", "mw", "ir", "mr"),
-    # Polish
-    *("inż", "ul", "os"),
+    # Dutch ("ir" left out: Spanish and Portuguese "to go")
+    *("dhr", "mevr", "mw", "mr"),
+    # Polish ("os" left out: French "bone", Spanish and Portuguese pronoun/article)
+    *("inż", "ul"),
     # German
     "Hrn",
 }
 _NON_FINAL_ABBREVIATIONS |= {a.capitalize() for a in _NON_FINAL_ABBREVIATIONS}
 _ABBREVIATION_AT_END_RE = re.compile(r"(?<![\w.])(\w+)\.$")
+_NON_SPACE_RE = re.compile(r"\S")
 
 
 def _ends_in_non_final_abbreviation(text: str, end: int) -> bool:
+    # keep the boundary when nothing follows it: there is nothing to join, and the
+    # last sentence must still go through the newline normalization in _split_sentences
+    if not _NON_SPACE_RE.search(text, end):
+        return False
     # the entries are short, so look at the last few characters before `end`; the
     # lookbehind still sees the character before the window, so a word cut by the
     # window does not match
