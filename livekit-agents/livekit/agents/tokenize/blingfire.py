@@ -17,6 +17,38 @@ _DANDA_BOUNDARY_RE = re.compile(r"[।॥][\"'”’»)]*(?=\s)")
 # a line break ends a sentence (e.g. bulleted/numbered lists without trailing punctuation)
 _NEWLINE_BOUNDARY_RE = re.compile(r"\r?\n")
 
+# blingfire knows English abbreviations ("Dr. Smith", "Main St. Suite 200") but ends a
+# sentence after these, which in their languages come before a name, a street or a
+# number and do not end a sentence. Matched case-sensitively, as written, plus the
+# capitalised form of the lowercase ones (at the start of a sentence).
+_NON_FINAL_ABBREVIATIONS = {
+    # Turkish
+    *("Doç", "Uzm", "Yrd", "Öğr", "Arş", "Müh"),  # titles: "Uzm. Ayşe Kaya"
+    *("Cad", "Cd", "Sok", "Sk", "Mah", "Mh", "Blv"),  # addresses: "Atatürk Cad. No: 12"
+    # Spanish
+    *("Dra", "Lic", "Ing", "Dña", "Avda", "Pza", "Ctra"),
+    # Portuguese
+    *("Dra", "Pç"),
+    # Italian
+    *("Dott", "Avv", "Ing"),
+    # Dutch
+    *("dhr", "mevr", "mw", "ir", "mr"),
+    # Polish
+    *("inż", "ul", "os"),
+    # German
+    "Hrn",
+}
+_NON_FINAL_ABBREVIATIONS |= {a.capitalize() for a in _NON_FINAL_ABBREVIATIONS}
+_ABBREVIATION_AT_END_RE = re.compile(r"(?<![\w.])(\w+)\.$")
+
+
+def _ends_in_non_final_abbreviation(text: str, end: int) -> bool:
+    # the entries are short, so look at the last few characters before `end`; the
+    # lookbehind still sees the character before the window, so a word cut by the
+    # window does not match
+    m = _ABBREVIATION_AT_END_RE.search(text, max(0, end - 16), end)
+    return m is not None and m.group(1) in _NON_FINAL_ABBREVIATIONS
+
 
 def _split_sentences(
     text: str, min_sentence_len: int, *, retain_format: bool = False
@@ -29,7 +61,7 @@ def _split_sentences(
     # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. or bare
     # line breaks (e.g. unpunctuated lists) as sentence terminators, so include both
     ends = sorted(
-        {end for _, end in offsets}
+        {end for _, end in offsets if not _ends_in_non_final_abbreviation(text, end)}
         | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
         | {m.end() for m in _NEWLINE_BOUNDARY_RE.finditer(text)}
     )
