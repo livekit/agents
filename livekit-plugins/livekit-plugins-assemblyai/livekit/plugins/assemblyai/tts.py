@@ -53,7 +53,7 @@ from livekit.agents.voice.io import TimedString
 from .log import logger
 
 DEFAULT_BASE_URL = "wss://tts.us.assemblyai.com"
-DEFAULT_MODEL = "assemblyai-tts-1"
+# used when neither `voice` nor `language` is set
 DEFAULT_VOICE = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # Audrey
 SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
@@ -63,12 +63,27 @@ SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 _MAX_REQUEST_CHARS = 2000
 _MAX_IN_FLIGHT_REQUESTS = 3
 
-# The server refuses (3006) a run without a space or punctuation, such as a hash, that is
-# too long to speak in one piece; the limit depends on the model and can be as low as ~60
-# accented letters. Longer runs are broken up with a space.
-_MAX_UNBROKEN_CHARS = 40
-_UNBROKEN_RUN = re.compile(rf"\S{{{_MAX_UNBROKEN_CHARS}}}(?=\S)")
 _LAST_SPACE = re.compile(r"\s(?=\S*$)")
+
+# Han, kana, and the CJK and full-width punctuation around them: Japanese, Chinese and
+# Cantonese are written without spaces between words or sentences.
+_NO_SPACE_SCRIPT = re.compile(
+    r"[\u3000-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+    r"\U00020000-\U0003ffff]"
+)
+
+# Codes that LanguageCode has no English name for, or that the API files under another
+# language. Cantonese has a `language` value of its own, so Hong Kong and Macau Chinese
+# are read as Cantonese (send "zh" or "chinese" for Mandarin). The API's Norwegian is
+# Bokmål, the closest it has to Nynorsk as well; "iw" is the former code for Hebrew.
+_LANGUAGE_ALIASES = {
+    "yue": "cantonese",
+    "zh-HK": "cantonese",
+    "zh-MO": "cantonese",
+    "nb": "norwegian",
+    "nn": "norwegian",
+    "iw": "hebrew",
+}
 
 # don't start a reply on a session about to be closed at its `expires_at` (3008)
 _EXPIRY_MARGIN = 60.0
@@ -87,10 +102,11 @@ _CANCEL_FRAME = json.dumps({"type": "Cancel"})
 
 @dataclass
 class _TTSOptions:
-    # a catalog voice id or slug, sent as `voice_id`
-    voice: str
+    # a catalog voice id or slug, sent as `voice_id`; None when not set, see _voice_id()
+    voice: str | None
     language: str | None
-    model: str
+    # sent as `model_id`; None lets the server run its default model
+    model: str | None
     sample_rate: int
     word_timestamps: bool
     api_key: str
@@ -101,9 +117,9 @@ class TTS(tts.TTS):
     def __init__(
         self,
         *,
-        voice: str = DEFAULT_VOICE,
+        voice: NotGivenOr[str] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
-        model: str = DEFAULT_MODEL,
+        model: NotGivenOr[str] = NOT_GIVEN,
         sample_rate: int = 24000,
         word_timestamps: bool = True,
         api_key: NotGivenOr[str] = NOT_GIVEN,
@@ -121,18 +137,33 @@ class TTS(tts.TTS):
             voice: The voice, by its catalog ``id`` (a UUID): a voice from the library
                 (see https://www.assemblyai.com/docs/tts/voices) or a custom (cloned)
                 voice. A slug such as ``"aai-linda-3"`` also works, but slugs can change
-                and ids do not. Defaults to Audrey. The voice must be paired with
-                ``model``; a custom voice can only be used on a host in the data zone
-                that created it.
-            language: The language to synthesize, as a code (``"es"``, ``"es-MX"``) or an
-                English name (``"spanish"``). Defaults to English; with a custom voice, to
-                the language of the voice's reference clip.
-            model: The model to synthesize with, by name or alias. Defaults to
-                ``"assemblyai-tts-1"``.
+                and ids do not. Without a voice, Audrey speaks when ``language`` is not
+                set either; with ``language`` set, the server picks that language's
+                default voice. A custom voice can only be used on a host in the data
+                zone that created it.
+            language: The language to synthesize, as a code (``"es"``, ``"es-MX"``,
+                ``"ja"``, ``"yue"``) or an English name (``"spanish"``, ``"cantonese"``).
+                ``assemblyai-tts-1-1`` speaks 25 languages: English, Spanish, German,
+                French, Italian, Portuguese, Japanese, Vietnamese, Chinese (Mandarin),
+                Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian,
+                Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans.
+                ``"zh-HK"`` and ``"zh-MO"`` are read as Cantonese and other Chinese codes
+                as Mandarin. Set it to the language of the text you send: the server does
+                not detect it. Defaults to English; with a voice, to the voice's own
+                language (for a custom voice, that of its reference clip).
+            model: The model to synthesize with, by name (``"assemblyai-tts-1"``,
+                ``"assemblyai-tts-1-1"``) or alias (``"latest"``). Leave it out unless
+                you need a particular model: the server then runs its default model,
+                ``assemblyai-tts-1-1`` in every language, and the ``model`` property
+                reports the model it chose. ``assemblyai-tts-1`` speaks only the first
+                six languages above, and voices recorded in the other 19 don't speak on
+                it.
             sample_rate: Output sample rate in Hz, one of 8000, 16000, 22050, 24000,
                 44100 or 48000. Defaults to 24000, the service's native rate.
             word_timestamps: Request per-word timings and publish them as an aligned
-                transcript. Defaults to True.
+                transcript. Defaults to True. In Japanese, Chinese and Cantonese each Han
+                or kana character is timed on its own; the transcript keeps the spacing
+                of the text sent.
             api_key: AssemblyAI API key. Defaults to the ``ASSEMBLYAI_API_KEY``
                 environment variable.
             base_url: The Streaming TTS host. Defaults to the US data zone; use
@@ -167,15 +198,18 @@ class TTS(tts.TTS):
             )
 
         self._opts = _TTSOptions(
-            voice=_require(voice, "voice"),
+            voice=_require(voice, "voice") if is_given(voice) else None,
             language=_language_name(language) if is_given(language) else None,
-            model=_require(model, "model"),
+            model=_require(model, "model") if is_given(model) else None,
             sample_rate=sample_rate,
             word_timestamps=word_timestamps,
             api_key=assemblyai_api_key,
             base_url=base_url.rstrip("/"),
         )
         self._session = http_session
+        # the model the latest session runs on, from its Begin; None until one opens with
+        # the current options
+        self._session_model: str | None = None
         self._streams = weakref.WeakSet[SynthesizeStream]()
         # monotonic time before which no session is opened, see _note_retry_after()
         self._connect_not_before = 0.0
@@ -196,7 +230,12 @@ class TTS(tts.TTS):
 
     @property
     def model(self) -> str:
-        return self._opts.model
+        """The model the latest session runs on, as the server reported it in ``Begin``.
+
+        Until a session opens with the current options: the ``model`` set, or
+        ``"unknown"`` when none is (the server then runs its default model).
+        """
+        return self._session_model or self._opts.model or "unknown"
 
     @property
     def provider(self) -> str:
@@ -205,9 +244,9 @@ class TTS(tts.TTS):
     def update_options(
         self,
         *,
-        voice: NotGivenOr[str] = NOT_GIVEN,
+        voice: NotGivenOr[str | None] = NOT_GIVEN,
         language: NotGivenOr[str | None] = NOT_GIVEN,
-        model: NotGivenOr[str] = NOT_GIVEN,
+        model: NotGivenOr[str | None] = NOT_GIVEN,
     ) -> None:
         """Change the voice, language or model of the sessions opened from now on.
 
@@ -217,22 +256,23 @@ class TTS(tts.TTS):
         it finishes.
 
         Args:
-            voice: A catalog voice id or slug.
+            voice: A catalog voice id or slug, or None for the default (see ``TTS``).
             language: A language code or English name, or None for the server's default.
-            model: A model name or alias.
+            model: A model name or alias, or None for the server's default model.
         """
         opts = self._opts
         new_voice, new_language, new_model = opts.voice, opts.language, opts.model
         if is_given(voice):
-            new_voice = _require(voice, "voice")
+            new_voice = _require(voice, "voice") if voice is not None else None
         if is_given(language):
             new_language = _language_name(language) if language is not None else None
         if is_given(model):
-            new_model = _require(model, "model")
+            new_model = _require(model, "model") if model is not None else None
 
         new = (new_voice, new_language, new_model)
         if new != (opts.voice, opts.language, opts.model):
             opts.voice, opts.language, opts.model = new
+            self._session_model = None
             self._pool.invalidate()
 
     def synthesize(
@@ -283,16 +323,22 @@ class TTS(tts.TTS):
             await asyncio.sleep(wait)
 
         opts = self._opts
+        requested = (opts.voice, opts.language, opts.model)
         params: dict[str, Any] = {
-            "model_id": opts.model,
-            "voice_id": opts.voice,
             "sample_rate": opts.sample_rate,
             "encoding": "pcm_s16le",
             "word_boundaries": "true" if opts.word_timestamps else "false",
         }
+        if (voice_id := _voice_id(opts)) is not None:
+            # left out, the server speaks the language's default voice
+            params["voice_id"] = voice_id
         if opts.language is not None:
             # left out, the server speaks the voice's own language
             params["language"] = opts.language
+        if opts.model is not None:
+            # left out, the server runs its default model; a model that doesn't speak
+            # the session's language is refused (3006 model_not_found)
+            params["model_id"] = opts.model
         url = f"{opts.base_url}/v1/ws?{urlencode(params)}"
 
         try:
@@ -343,6 +389,14 @@ class TTS(tts.TTS):
             "connected to AssemblyAI TTS",
             extra={"session_id": conn.session_id, "configuration": conn.configuration},
         )
+        session_model = conn.configuration.get("model")
+        if (
+            isinstance(session_model, str)
+            and session_model
+            and requested == (opts.voice, opts.language, opts.model)
+        ):
+            # unless update_options() changed the options while this session opened
+            self._session_model = session_model
 
         if opts.word_timestamps and not conn.word_boundaries:
             logger.warning(
@@ -646,19 +700,28 @@ class _StreamRun:
         # `audio_start_ms`; re-anchor them on the request's position in this segment
         audio_start = (item.get("audio_start_ms") or 0) / 1000
         offset = request.segment_offset - audio_start
-        words: list[TimedString] = []
+        timed: list[dict[str, Any]] = []
         for word in item.get("words") or []:
             text, start, end = word.get("word"), word.get("start"), word.get("end")
-            if not text or not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            if (
+                not isinstance(text, str)
+                or not text
+                or not isinstance(start, (int, float))
+                or not isinstance(end, (int, float))
+            ):
                 continue
-            words.append(
-                TimedString(
-                    text=f"{text} ",
-                    start_time=offset + start / 1000,
-                    end_time=offset + end / 1000,
-                    confidence=word.get("confidence", NOT_GIVEN),
-                )
+            timed.append(word)
+
+        texts = _word_texts(request.text, [word["word"] for word in timed])
+        words = [
+            TimedString(
+                text=text,
+                start_time=offset + word["start"] / 1000,
+                end_time=offset + word["end"] / 1000,
+                confidence=word.get("confidence", NOT_GIVEN),
             )
+            for text, word in zip(texts, timed, strict=True)
+        ]
 
         request.transcript_pushed = True
         if words:
@@ -678,7 +741,7 @@ class _StreamRun:
             return
         self._emitter.push_timed_transcript(
             TimedString(
-                text=f"{request.text} ",
+                text=request.text + _request_separator(request.text),
                 start_time=request.segment_offset,
                 end_time=request.segment_offset + request.duration,
             )
@@ -920,19 +983,77 @@ def _require(value: str, name: str) -> str:
 def _language_name(language: str) -> str:
     """The API takes a language's English name (``"spanish"``), not a code."""
     language = _require(language, "language")
-    return LanguageCode(language).to_language_name() or language.lower()
+    code = LanguageCode(language)
+    return (
+        _LANGUAGE_ALIASES.get(code.iso)  # "zh-HK", also from "zh-Hant-HK"
+        or _LANGUAGE_ALIASES.get(code.language)  # "nb", also from "nb-NO"
+        or code.to_language_name()
+        or language.lower()
+    )
+
+
+def _voice_id(opts: _TTSOptions) -> str | None:
+    """The `voice_id` to send, or None to let the server pick the language's default voice.
+
+    Without a voice and a language, the session speaks with Audrey.
+    """
+    if opts.voice is not None:
+        return opts.voice
+    return DEFAULT_VOICE if opts.language is None else None
 
 
 def _split_request_text(text: str) -> list[str]:
     """Split text into requests of at most _MAX_REQUEST_CHARS, breaking at whitespace."""
-    text = _UNBROKEN_RUN.sub(r"\g<0> ", text.strip())
+    text = text.strip()
     pieces: list[str] = []
     while len(text) > _MAX_REQUEST_CHARS:
-        # no run is longer than _MAX_UNBROKEN_CHARS, so the window holds a space
         space = _LAST_SPACE.search(text, 0, _MAX_REQUEST_CHARS + 1)
+        # a window without whitespace, such as Japanese or Chinese text, is cut at the limit
         cut = space.start() if space else _MAX_REQUEST_CHARS
         pieces.append(text[:cut].strip())
         text = text[cut:].strip()
     if text:
         pieces.append(text)
     return pieces
+
+
+def _request_separator(text: str) -> str:
+    """What follows a request's text in the transcript.
+
+    Requests are sentences, and the sentence tokenizer drops the whitespace between them:
+    put back a space, except after text written without spaces (Japanese, Chinese,
+    Cantonese).
+    """
+    return "" if text and _NO_SPACE_SCRIPT.match(text[-1]) else " "
+
+
+def _skip_spaces(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _word_texts(text: str, units: list[str]) -> list[str]:
+    """The transcript text of each WordBoundaries unit of a request whose text is `text`.
+
+    The server lists the units of the request's text verbatim and in order, without the
+    whitespace between them. In Japanese, Chinese and Cantonese a unit is a single Han or
+    kana character, or a run of other letters or digits, so units are not words with a
+    space after each. Each unit's text is sliced from `text` instead, with the whitespace
+    that follows it there; the last one ends with _request_separator(). If a unit is not
+    found where expected, it and the units after it are each followed by a space.
+    """
+    texts: list[str] = []
+    pos = 0
+    last_start = 0
+    for i, unit in enumerate(units):
+        start = _skip_spaces(text, pos)
+        if not text.startswith(unit, start):
+            return texts + [f"{u} " for u in units[i:]]
+        pos = _skip_spaces(text, start + len(unit))
+        texts.append(text[start:pos])
+        last_start = start
+    if texts:
+        # anything the units left out of the end stays in the transcript
+        texts[-1] = text[last_start:].rstrip() + _request_separator(text)
+    return texts
