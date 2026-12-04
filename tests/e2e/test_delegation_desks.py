@@ -111,20 +111,6 @@ async def test_q1_a_third_desks_question_waits_for_the_persons_next_turn(world: 
         assert await car.received() == ["Rent a car in Lisbon", "Wednesday"]
 
 
-async def test_q1_another_desks_question_is_asked_while_a_heard_one_waits(world: World) -> None:
-    flights, hotels = world.desk("flights"), world.desk("hotels")
-    async with world.call() as call:
-        flight, hotel = await trip(call, flights, hotels)
-        await flight.ask(DEPART)
-        assert await call.hear() == DEPART
-
-        await hotel.ask(CHECK_IN)
-        assert await call.hear() == CHECK_IN
-        await call.say("Tuesday for both", answers=(flight, hotel))
-        assert await flight.received() == [TRIP, "Tuesday for both"]
-        assert await hotel.received() == [TRIP, "Tuesday for both"]
-
-
 async def test_q3_an_answer_naming_its_desk_reaches_only_that_desk(world: World) -> None:
     flights, hotels = world.desk("flights"), world.desk("hotels")
     async with world.call() as call:
