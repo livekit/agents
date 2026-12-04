@@ -324,6 +324,20 @@ def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
     assert payload["extra"] == {"style": "calm and warm"}
 
 
+def test_session_create_sends_rime_custom_lexicon_as_extra() -> None:
+    extra = {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]}
+    tts = _make_tts(
+        "rime/coda",
+        extra_kwargs=extra,
+        fallback=FallbackModel(model="rime/coda", voice="", extra_kwargs=extra),
+    )
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["extra"] == extra
+    assert payload["fallback"]["models"][0]["extra"] == extra
+
+
 @pytest.mark.parametrize(
     ("model", "key"),
     [
