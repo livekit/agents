@@ -381,6 +381,8 @@ async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_wai
         assert await friday.received() == ["Book dinner on Friday", "Six"]
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]
         assert await call.hear() == SATURDAY
+        await friday.finish(FRIDAY_BOOKED)
+        assert await call.hear() == FRIDAY_BOOKED
         await call.say("Four", answers=saturday)
         assert await saturday.received() == ["Book dinner on Saturday", "Four"]
 
