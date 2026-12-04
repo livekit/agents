@@ -772,3 +772,68 @@ fn conflicting_terminal_observations_keep_the_first_terminal_state_and_fail_prot
         validate(&state).unwrap();
     }
 }
+
+/// A delegation that carries the caller's conversation beside its turn.
+fn delegation(id: &str) -> RemoteInput {
+    let mut input = send(id, "Book a seat", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(body), .. } = &mut input else {
+        unreachable!()
+    };
+    body.message.parts.push(
+        serde_json::from_value(json!({
+            "data":{"items":[]}, "metadata":{lk_agents_abi::a2a::metadata::KIND_KEY:"chat_ctx"}
+        }))
+        .unwrap(),
+    );
+    input
+}
+
+/// A task read whose history echoes `message_start` with `text` as its only part.
+fn echoed(state: &mut RemoteAgentState, text: &str) -> Result<(), RemoteError> {
+    dispatched(state, "start", delegation("start"));
+    observe(
+        state,
+        "start",
+        json!({"task":{"id":"booking","contextId":"trip","status":{"state":"TASK_STATE_WORKING"}}}),
+    );
+    task_poll(state, "poll");
+    let task = serde_json::from_value(json!({
+        "id":"booking", "contextId":"trip", "status":{"state":"TASK_STATE_COMPLETED"},
+        "history":[{"messageId":"message_start", "role":"ROLE_USER", "parts":[{"text":text}]}]
+    }))
+    .unwrap();
+    apply(
+        state,
+        RemoteInput::Response {
+            request_id: "poll".into(),
+            response: Box::new(A2AResponse::Task(task)),
+        },
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn a_task_read_accepts_the_peer_echo_of_a_delegation_without_the_callers_conversation() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    echoed(&mut state, "Book a seat").unwrap();
+    assert_eq!(state.tasks["booking"].task.status.state, a2a::TaskState::Completed);
+    validate(&state).unwrap();
+}
+
+#[test]
+fn an_echo_of_a_delegation_with_other_text_still_conflicts() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    assert_eq!(echoed(&mut state, "Book two seats"), Err(conflict("message_start")));
+    assert_eq!(state.tasks["booking"].task.status.state, a2a::TaskState::Working);
+}
+
+#[test]
+fn an_undispatched_delegation_recovers_with_the_callers_conversation() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    apply(&mut state, delegation("start")).unwrap();
+    let RemoteInput::Prepare { request: sent, .. } = delegation("start") else { unreachable!() };
+    let RemoteRecovery::Dispatch { request, .. } = recovery(&state, "start").unwrap() else {
+        panic!("a prepared delegation that was never sent is dispatched again")
+    };
+    assert_eq!(*request, sent);
+}

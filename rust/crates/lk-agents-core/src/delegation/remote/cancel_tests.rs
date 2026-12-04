@@ -433,3 +433,54 @@ fn the_model_hears_cancelled_only_from_an_observed_state_and_refused_only_from_a
     .map(outcome_text);
     assert!(texts.iter().all(|text| !text.contains("A2A") && !text.contains("remote")));
 }
+
+#[test]
+fn a_cancel_response_echoing_the_delegation_without_its_conversation_is_confirmed() {
+    use lk_agents_abi::delegation::remote::{A2AResponse, RemoteInput};
+    let send = serde_json::from_value(json!({"message":{"messageId":"initial","role":"ROLE_USER",
+        "parts":[{"text":"Book a seat"}, {"data":{"items":[]},
+            "metadata":{lk_agents_abi::a2a::metadata::KIND_KEY:"chat_ctx"}}]}}))
+    .unwrap();
+    let canceled = serde_json::from_value(json!({"id":"booking", "contextId":"trip",
+        "status":{"state":"TASK_STATE_CANCELED"},
+        "history":[{"messageId":"initial","role":"ROLE_USER","parts":[{"text":"Book a seat"}]}]}))
+    .unwrap();
+    let mut remote = RemoteAgentState::new("https://travel.test".into());
+    for input in [
+        RemoteInput::Prepare {
+            request_id: "start".into(),
+            request: A2ARequest::Send(send),
+            streaming: false,
+            origin: None,
+            input_request: None,
+            control_scope: None,
+        },
+        RemoteInput::DispatchStarted { request_id: "start".into() },
+        RemoteInput::Response {
+            request_id: "start".into(),
+            response: Box::new(A2AResponse::Send(a2a::SendMessageResponse::Task(task(
+                "TASK_STATE_WORKING",
+            )))),
+        },
+        RemoteInput::Prepare {
+            request_id: "cancel".into(),
+            request: A2ARequest::Cancel(a2a::CancelTaskRequest {
+                id: "booking".into(),
+                metadata: None,
+                tenant: None,
+            }),
+            streaming: false,
+            origin: None,
+            input_request: None,
+            control_scope: None,
+        },
+        RemoteInput::DispatchStarted { request_id: "cancel".into() },
+        RemoteInput::Response {
+            request_id: "cancel".into(),
+            response: Box::new(A2AResponse::Task(canceled)),
+        },
+    ] {
+        super::super::journal::apply("travel", &mut remote, input).unwrap();
+    }
+    assert_eq!(model_outcome(&remote, &target()), RemoteCancelOutcome::Cancelled);
+}

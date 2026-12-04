@@ -81,7 +81,10 @@ pub fn apply(
                 }
             }
             if let A2ARequest::Send(send) = &request {
-                projection::message(&mut next.messages, send.message.clone())?;
+                // the peer keeps and echoes a request without the caller's conversation
+                let mut message = send.message.clone();
+                message.parts.retain(|part| !crate::a2a::is_chat_ctx_part(part));
+                projection::message(&mut next.messages, message)?;
             }
             if let Some(reference) = &input_request {
                 let (selected_task, occurrence) = addressed_input(reference, remote_id)?;
