@@ -79,8 +79,8 @@ interrupts. Useful options:
 - `language`: a code such as `"es"` or `"ja"`, or an English name such as `"cantonese"`, set
   independently of the voice. Set it to the language of the text: AssemblyAI doesn't detect it.
   Without it, a voice speaks its own language.
-- `model`: leave it out unless you need a particular model. AssemblyAI then runs the default model
-  of the session's language, and `tts.model` reports which one it used.
+- `model`: leave it out unless you need a particular model. AssemblyAI then runs its default model,
+  `assemblyai-tts-1-1` in every language, and `tts.model` reports which one it used.
 - `base_url`: the US data zone by default; `wss://tts.eu.assemblyai.com` keeps data in the EU.
 - `word_timestamps`: per-word timings (default `True`). With
   `AgentSession(use_tts_aligned_transcript=True)`, LiveKit uses them to sync the transcript and to
@@ -92,13 +92,12 @@ Call `tts.prewarm()` to open the session before the first reply.
 
 | Model | Languages |
 |---|---|
-| `assemblyai-tts-1` | English, Spanish, German, French, Italian, Portuguese (the default model for these six) |
-| `assemblyai-tts-1-1` | The six above, plus Japanese, Vietnamese, Chinese (Mandarin), Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian, Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans (the default model for these 19) |
+| `assemblyai-tts-1-1` (the default) | English, Spanish, German, French, Italian, Portuguese, Japanese, Vietnamese, Chinese (Mandarin), Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian, Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans |
+| `assemblyai-tts-1` | English, Spanish, German, French, Italian, Portuguese |
 
 Each model speaks its voices in any of its languages, though a voice sounds best in its own
-language. Voices recorded in the first six languages work on both models, and voices recorded in
-the 19 newer ones on `assemblyai-tts-1-1` only: to have one of those speak one of the first six
-languages, pass `model="assemblyai-tts-1-1"`.
+language. Voices recorded in English, Spanish, German, French, Italian or Portuguese work on both
+models, and voices recorded in the other 19 languages on `assemblyai-tts-1-1` only.
 
 Language codes are mapped to AssemblyAI's language names: `"yue"`, `"zh-HK"` and `"zh-MO"` select
 Cantonese, and the other Chinese codes Mandarin; `"nb"` and `"nn"` select Norwegian, and `"iw"`

@@ -105,7 +105,7 @@ class _TTSOptions:
     # a catalog voice id or slug, sent as `voice_id`; None when not set, see _voice_id()
     voice: str | None
     language: str | None
-    # sent as `model_id`; None lets the server run the language's default model
+    # sent as `model_id`; None lets the server run its default model
     model: str | None
     sample_rate: int
     word_timestamps: bool
@@ -153,12 +153,11 @@ class TTS(tts.TTS):
                 language (for a custom voice, that of its reference clip).
             model: The model to synthesize with, by name (``"assemblyai-tts-1"``,
                 ``"assemblyai-tts-1-1"``) or alias (``"latest"``). Leave it out unless
-                you need a particular model: the server then runs the default model of
-                the session's language, ``assemblyai-tts-1`` for the first six languages
-                above and ``assemblyai-tts-1-1`` for the others, and the ``model``
-                property reports the model it chose. A voice recorded in one of the
-                other languages speaks only on ``assemblyai-tts-1-1``: set that model to
-                have such a voice speak one of the first six.
+                you need a particular model: the server then runs its default model,
+                ``assemblyai-tts-1-1`` in every language, and the ``model`` property
+                reports the model it chose. ``assemblyai-tts-1`` speaks only the first
+                six languages above, and voices recorded in the other 19 don't speak on
+                it.
             sample_rate: Output sample rate in Hz, one of 8000, 16000, 22050, 24000,
                 44100 or 48000. Defaults to 24000, the service's native rate.
             word_timestamps: Request per-word timings and publish them as an aligned
@@ -234,7 +233,7 @@ class TTS(tts.TTS):
         """The model the latest session runs on, as the server reported it in ``Begin``.
 
         Until a session opens with the current options: the ``model`` set, or
-        ``"unknown"`` when none is (the server then picks the language's default model).
+        ``"unknown"`` when none is (the server then runs its default model).
         """
         return self._session_model or self._opts.model or "unknown"
 
@@ -259,7 +258,7 @@ class TTS(tts.TTS):
         Args:
             voice: A catalog voice id or slug, or None for the default (see ``TTS``).
             language: A language code or English name, or None for the server's default.
-            model: A model name or alias, or None for the language's default model.
+            model: A model name or alias, or None for the server's default model.
         """
         opts = self._opts
         new_voice, new_language, new_model = opts.voice, opts.language, opts.model
@@ -337,8 +336,8 @@ class TTS(tts.TTS):
             # left out, the server speaks the voice's own language
             params["language"] = opts.language
         if opts.model is not None:
-            # left out, the server runs the default model of the session's language; a
-            # model that doesn't speak it is refused (3006 model_not_found)
+            # left out, the server runs its default model; a model that doesn't speak
+            # the session's language is refused (3006 model_not_found)
             params["model_id"] = opts.model
         url = f"{opts.base_url}/v1/ws?{urlencode(params)}"
 

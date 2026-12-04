@@ -38,17 +38,14 @@ def _pcm(num_bytes: int, seed: int) -> bytes:
     return struct.pack(f"<{samples}h", *(((i * 97 + seed) % 2000) - 1000 for i in range(samples)))
 
 
-# the languages assemblyai-tts-1 speaks, and is the default model of; the others default
-# to assemblyai-tts-1-1
-TTS_1_LANGUAGES = ("english", "spanish", "german", "french", "italian", "portuguese")
+# the server's default model in every language, and the model the `latest` alias names
+DEFAULT_MODEL = "assemblyai-tts-1-1"
 
 
 def _session_model(params: dict[str, str]) -> str:
-    """Begin.configuration.model: the model `model_id` names, else the language's default."""
-    language = params.get("language", "english")
-    default = "assemblyai-tts-1" if language in TTS_1_LANGUAGES else "assemblyai-tts-1-1"
+    """Begin.configuration.model: the model `model_id` names, else the server's default."""
     model = params.get("model_id")
-    return default if model in (None, "latest") else model
+    return DEFAULT_MODEL if model in (None, "latest") else model
 
 
 _HAN_KANA = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
@@ -602,7 +599,7 @@ async def test_stream_sends_one_request_per_sentence() -> None:
 
     session = srv.sessions[0]
     assert session.authorization == "test-key"  # raw key, no "Bearer"
-    # no model_id: the server runs the default model of the session's language
+    # no model_id: the server runs its default model
     assert session.params == {
         "voice_id": "aai-anna",
         "language": "english",
@@ -799,21 +796,31 @@ async def test_model_is_left_to_the_server_unless_set() -> None:
         tts = _make_tts(srv, language="ja")
         assert tts.model == "unknown"
         await _speak(tts, ["こんにちは。"])
-        # the server ran the language's default model and named it in Begin
+        # the server ran its default model and named it in Begin
         assert tts.model == "assemblyai-tts-1-1"
 
-        tts.update_options(language="es")
-        assert tts.model == "unknown"  # not known for the new options until Begin
+        tts.update_options(language="es", model="assemblyai-tts-1")
+        assert tts.model == "assemblyai-tts-1"  # the model set, until Begin names one
         await _speak(tts, ["Hola."])
         assert tts.model == "assemblyai-tts-1"
 
         tts.update_options(model="latest")
         assert tts.model == "latest"
         await _speak(tts, ["Hola otra vez."])
-        assert tts.model == "assemblyai-tts-1"  # the alias, as the server resolved it
+        assert tts.model == "assemblyai-tts-1-1"  # the alias, as the server resolved it
+
+        tts.update_options(model=None)
+        assert tts.model == "unknown"  # not known for the new options until Begin
+        await _speak(tts, ["Hola de nuevo."])
+        assert tts.model == "assemblyai-tts-1-1"
         await tts.aclose()
 
-    assert [s.params.get("model_id") for s in srv.sessions] == [None, None, "latest"]
+    assert [s.params.get("model_id") for s in srv.sessions] == [
+        None,
+        "assemblyai-tts-1",
+        "latest",
+        None,
+    ]
 
 
 async def test_language_without_voice_gets_the_languages_default_voice() -> None:
