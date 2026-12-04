@@ -65,6 +65,11 @@ class _ChatCtxToolResponse(types.LiveClientToolResponse):
 # stop rejecting tool calls after this many in a row to avoid a loop (tool_choice="none")
 MAX_TOOL_CALL_REJECTIONS = 3
 
+# On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
+# google-genai uses when no version is given, where the handshake fails with a bare 404.
+# Only a fallback: api_version, http_options or GOOGLE_GENAI_API_VERSION still wins.
+DEFAULT_GEMINI_API_VERSION = "v1beta"
+
 # Known VertexAI models for the Live API
 # See: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api
 KNOWN_VERTEXAI_MODELS: frozenset[str] = frozenset(
@@ -80,6 +85,7 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
     {
         "gemini-3.8-live",
         "gemini-3.8-live-extended-thinking",
+        "gemini-4-live",
         "gemini-3.1-flash-live-preview",
         "gemini-2.5-flash-native-audio-preview-12-2025",
     }
@@ -89,7 +95,7 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
 # generate_reply() appends a "." user turn so Gemini sees a completed turn. These models
 # answer that placeholder with an empty turn instead, so they must not get it, and take
 # reply instructions as a user turn instead.
-MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8")
+MODELS_WITHOUT_REPLY_PLACEHOLDER: tuple[str, ...] = ("3.1", "3.8", "gemini-4-live")
 
 
 def _needs_reply_placeholder(model: str) -> bool:
@@ -98,7 +104,7 @@ def _needs_reply_placeholder(model: str) -> bool:
 
 # These models declare tools NON_BLOCKING unless the client says otherwise. Sending nothing
 # would leave the server async while we still treat the tools as blocking.
-MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8",)
+MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8", "gemini-4-live")
 
 
 def _default_tool_behavior(model: str) -> NotGivenOr[types.Behavior]:
@@ -107,7 +113,22 @@ def _default_tool_behavior(model: str) -> NotGivenOr[types.Behavior]:
     return NOT_GIVEN
 
 
+# These models fill free-form object arguments only from parameters_json_schema. The 2.5
+# native audio models accept it but ignore the schema, so they keep the simplified one.
+MODELS_WITH_PARAMETERS_JSON_SCHEMA: tuple[str, ...] = ("3.1", "3.8")
+
+
+def _default_use_parameters_json_schema(model: str) -> bool:
+    return any(tag in model for tag in MODELS_WITH_PARAMETERS_JSON_SCHEMA)
+
+
+# These models take a context_update (new instructions and tools mid-session) on both APIs.
+MODELS_WITH_CONTEXT_UPDATE: tuple[str, ...] = ("gemini-4-live",)
+
+
 def _supports_context_update(model: str, use_vertexai: bool) -> bool:
+    if any(tag in model for tag in MODELS_WITH_CONTEXT_UPDATE):
+        return True
     return bool(use_vertexai and "3.8" in model)
 
 
@@ -201,6 +222,7 @@ class _RealtimeOptions:
     api_version: NotGivenOr[str] = NOT_GIVEN
     tool_behavior: NotGivenOr[types.Behavior] = NOT_GIVEN
     tool_response_scheduling: NotGivenOr[types.FunctionResponseScheduling] = NOT_GIVEN
+    use_parameters_json_schema: bool = False
     tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN
     thinking_config: NotGivenOr[types.ThinkingConfig] = NOT_GIVEN
     session_resumption: NotGivenOr[types.SessionResumptionConfig] = NOT_GIVEN
@@ -276,6 +298,7 @@ class RealtimeModel(llm.RealtimeModel):
         context_window_compression: NotGivenOr[types.ContextWindowCompressionConfig] = NOT_GIVEN,
         tool_behavior: NotGivenOr[types.Behavior] = NOT_GIVEN,
         tool_response_scheduling: NotGivenOr[types.FunctionResponseScheduling] = NOT_GIVEN,
+        use_parameters_json_schema: NotGivenOr[bool] = NOT_GIVEN,
         session_resumption: NotGivenOr[types.SessionResumptionConfig] = NOT_GIVEN,
         api_version: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
@@ -319,8 +342,9 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live), and to the server default (BLOCKING) elsewhere.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
+            use_parameters_json_schema (bool, optional): Whether to declare function tools with `parameters_json_schema` instead of the simplified Gemini schema in `parameters`. The JSON schema keeps keywords the simplified one drops, such as `additionalProperties` on free-form object arguments. Defaults to True on Gemini 3.1 Flash Live and Gemini 3.8 Live, and to False elsewhere.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
             thinking_config (ThinkingConfig, optional): Native audio thinking configuration.
                 thinking_level is not supported by gemini-3.8-live on the Gemini API.
@@ -445,6 +469,9 @@ class RealtimeModel(llm.RealtimeModel):
             if is_given(tool_behavior)
             else _default_tool_behavior(model),
             tool_response_scheduling=tool_response_scheduling,
+            use_parameters_json_schema=use_parameters_json_schema
+            if is_given(use_parameters_json_schema)
+            else _default_use_parameters_json_schema(model),
             conn_options=conn_options,
             http_options=http_options,
             media_resolution=media_resolution,
@@ -538,11 +565,21 @@ class RealtimeSession(llm.RealtimeSession):
         ):
             api_version = "v1alpha"
 
-        http_options = self._opts.http_options or types.HttpOptions(
-            timeout=int(self._opts.conn_options.timeout * 1000)
+        http_options = (
+            self._opts.http_options.model_copy()
+            if self._opts.http_options
+            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
         if api_version:
             http_options.api_version = api_version
+        elif not self._opts.vertexai and not http_options.api_version:
+            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
+            # version, and lets any value that isn't None override it, a blank one included.
+            # So a blank version counts as none: leave the variable to the SDK when it is set,
+            # and fall back to v1beta when it isn't.
+            http_options.api_version = (
+                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
+            )
         if not http_options.headers:
             http_options.headers = {}
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
@@ -583,6 +620,7 @@ class RealtimeSession(llm.RealtimeSession):
         # and Vertex is unverified
         self._replay_tool_history = not self._opts.vertexai and "2.5" not in self._opts.model
 
+        self._session_id: str | None = None
         self._session_resumption_handle: str | None = (
             self._opts.session_resumption.handle
             if is_given(self._opts.session_resumption)
@@ -878,6 +916,10 @@ class RealtimeSession(llm.RealtimeSession):
         return False
 
     @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
     def session_resumption_handle(self) -> str | None:
         return self._session_resumption_handle
 
@@ -1069,6 +1111,11 @@ class RealtimeSession(llm.RealtimeSession):
                     model=self._opts.model, config=config
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
+                    self._session_id = session.session_id
+                    logger.info(
+                        "connected to Gemini Realtime API",
+                        extra={"session_id": self._session_id},
+                    )
                     async with self._session_lock:
                         self._active_session = session
                         if self._session_should_close.is_set():
@@ -1460,7 +1507,7 @@ class RealtimeSession(llm.RealtimeSession):
         tools_config, _ = create_tools_config(
             self._tools,
             tool_behavior=self._opts.tool_behavior,
-            use_parameters_json_schema=False,
+            use_parameters_json_schema=self._opts.use_parameters_json_schema,
         )
         return tools_config
 

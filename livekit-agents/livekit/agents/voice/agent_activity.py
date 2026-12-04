@@ -6,8 +6,8 @@ import contextvars
 import heapq
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry import context as otel_context, trace
@@ -19,6 +19,7 @@ from livekit.agents.metrics.base import Metadata
 from .. import inference, llm, stt, tts, utils, vad
 from ..llm.async_toolset import AsyncToolset
 from ..llm.chat_context import Instructions
+from ..llm.delegation import _DelegatedResponse
 from ..llm.realtime_fallback_adapter import _FallbackRealtimeSession
 from ..llm.tool_context import (
     StopResponse,
@@ -123,7 +124,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
-    from ..beta.guardrail import Block, Steer, _EagerEvaluation
+    from ..beta.guardrail import Block, DecisionGuardrail, _EagerEvaluation
     from ..llm import mcp
     from ._turn_hooks import TurnHooks
     from .agent_session import AgentSession, ExpressiveOptions
@@ -138,26 +139,36 @@ _DirectToolCallsReply = Literal["optional", "expected", "required"]
 
 
 async def _aligned_transcript_or_text(
-    timed_texts: AsyncIterable[str], text: AsyncIterable[str]
+    timed_texts: AsyncIterable[str],
+    text: AsyncIterable[str],
+    synthesis_failed: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Forward the TTS-aligned transcript, falling back to the spoken text.
 
     ``aligned_transcript`` says the TTS was asked for word timings, not that this
     model/language pair returns any. When none arrive the aligned stream is simply
     empty, and forwarding it alone would leave the turn with no transcript.
+
+    The generated text is only forwarded after a clean synthesis end: when
+    ``synthesis_failed`` reports that the TTS failed, none of the text was spoken
+    with timings and it is not forwarded.
     """
     aligned = False
     async for timed_text in timed_texts:
         aligned = True
         yield timed_text
 
-    if not aligned:
+    if not aligned and not (synthesis_failed is not None and synthesis_failed()):
         logger.warning(
             "no aligned transcript was returned from tts, "
             "forwarding the generated text without word timings"
         )
         async for chunk in text:
             yield chunk
+
+
+def _tts_failed(tts_data: _TTSGenerationData) -> Callable[[], bool]:
+    return lambda: tts_data.error is not None
 
 
 def _transcripts_equivalent(first: str, second: str | None) -> bool:
@@ -194,6 +205,8 @@ _OnEnterContextVar = contextvars.ContextVar["_OnEnterData | None"]("agents_activ
 class _ReusableResources:
     stt_pipeline: _STTPipeline | None = None
     rt_session: llm.RealtimeSession | None = None
+    # the delegations still running on rt_session, whose spans move with it
+    delegation_spans: dict[str | None, trace.Span] = field(default_factory=dict)
     turn_detector_stream: _StreamingTurnDetectorStream | None = None
 
     async def cleanup(self) -> None:
@@ -204,6 +217,10 @@ class _ReusableResources:
         if self.rt_session is not None:
             tasks.append(self.rt_session.aclose())
             self.rt_session = None
+        for span in self.delegation_spans.values():
+            gen_ai_telemetry.set_error_type(span, "session_closed")
+            span.end()
+        self.delegation_spans.clear()
         if self.turn_detector_stream is not None:
             tasks.append(self.turn_detector_stream.aclose())
             self.turn_detector_stream = None
@@ -357,6 +374,9 @@ class AgentActivity(RecognitionHooks):
         self._delegation_check_pending = False
         self._delegation_check_atask: asyncio.Task[None] | None = None
         self._realtime_spans: utils.BoundedDict[str, trace.Span] | None = None
+        # a delegation runs alongside the turns, so its span hangs off the session: opened by its
+        # first response and ended by its final one; one the application runs has none
+        self._delegation_spans: dict[str | None, trace.Span] = {}
         self._realtime_user_input_answered_at: float = 0.0
         self._audio_recognition: AudioRecognition | None = None
         self._lock = asyncio.Lock()
@@ -398,6 +418,8 @@ class AgentActivity(RecognitionHooks):
         self._speech_tasks: list[asyncio.Task[Any]] = []
 
         self._preemptive_generation: _PreemptiveGeneration | None = None
+        # the latest attempt refused while a speech was not done; only it is retried
+        self._refused_preemptive_info: _PreemptiveGenerationInfo | None = None
         self._preemptive_generation_count: int = 0
         # LLM input recorded for the last committed generation (RecordingOptions.input_delta)
         self._input_delta = input_delta.InputDeltaTracker()
@@ -1186,6 +1208,7 @@ class AgentActivity(RecognitionHooks):
                     self._rt_session.off("remote_item_added", self._on_remote_item_added)
                     self._rt_session.off("error", self._on_error)
                     self._rt_session.off("delegation_created", self._on_delegation_created)
+                    self._rt_session.off("_delegated_response", self._on_delegated_response)
                     self._session.off("agent_state_changed", self._on_speaking_for_delegation)
                     self._session.off("user_state_changed", self._on_speaking_for_delegation)
                     self._cancel_delegation_check()
@@ -1198,6 +1221,7 @@ class AgentActivity(RecognitionHooks):
                         self._rt_session._agent_session = None
                     resources.rt_session = self._rt_session
                     self._rt_session = None  # prevent _close_session from closing it
+                    resources.delegation_spans, self._delegation_spans = self._delegation_spans, {}
 
         except Exception:
             # avoid leaking resources
@@ -1297,6 +1321,8 @@ class AgentActivity(RecognitionHooks):
                 logger.debug("reusing realtime session from previous activity")
                 self._rt_session = reuse_resources.rt_session
                 reuse_resources.rt_session = None  # ownership transferred
+                self._delegation_spans = reuse_resources.delegation_spans
+                reuse_resources.delegation_spans = {}
 
                 # clear any stale audio/generation state
                 self._rt_session.interrupt()
@@ -1322,6 +1348,7 @@ class AgentActivity(RecognitionHooks):
             self._rt_session.on("remote_item_added", self._on_remote_item_added)
             self._rt_session.on("error", self._on_error)
             self._rt_session.on("delegation_created", self._on_delegation_created)
+            self._rt_session.on("_delegated_response", self._on_delegated_response)
             self._session.on("agent_state_changed", self._on_speaking_for_delegation)
             self._session.on("user_state_changed", self._on_speaking_for_delegation)
 
@@ -1690,6 +1717,12 @@ class AgentActivity(RecognitionHooks):
             def _on_rt_closed(closed: asyncio.Future[None]) -> None:
                 # after the close, so the final usage reported while closing is still counted
                 rt_session.off("metrics_collected", self._on_metrics_collected)
+                rt_session.off("_delegated_response", self._on_delegated_response)
+                # the session closed under a delegation still in flight
+                for span in self._delegation_spans.values():
+                    gen_ai_telemetry.set_error_type(span, "session_closed")
+                    span.end()
+                self._delegation_spans.clear()
                 if realtime_spans is not None:
                     realtime_spans.clear()
                 self._session._rt_closing.discard(closed)
@@ -1965,6 +1998,7 @@ class AgentActivity(RecognitionHooks):
                     speech_handle=handle,
                     # TODO(theomonnom): support llm.ChatMessage for the realtime model
                     user_input=user_message.raw_text_content if user_message else None,
+                    user_extra=dict(user_message.extra) if user_message else None,
                     instructions=self._render_realtime_instructions(instructions)
                     if instructions
                     else None,
@@ -2005,6 +2039,7 @@ class AgentActivity(RecognitionHooks):
         return handle
 
     def _cancel_preemptive_generation(self) -> None:
+        self._refused_preemptive_info = None
         if self._preemptive_generation is not None:
             self._preemptive_generation.speech_handle._cancel()
             self._preemptive_generation = None
@@ -2129,28 +2164,23 @@ class AgentActivity(RecognitionHooks):
         skip_reply: bool = False,
         return_handle: bool = False,
     ) -> asyncio.Future[str] | asyncio.Future[CommitUserTurnResult]:
-        guardrail = self._session._guardrail
-        if (
-            self._rt_session is not None
-            and not skip_reply
-            and self._session._turn_hooks is None
-            and guardrail is not None
-            and guardrail._checks_for("user_turn")
-        ):
-            return self._commit_guarded_realtime_turn(
-                transcript_timeout=transcript_timeout,
-                stt_flush_duration=stt_flush_duration,
-                return_handle=return_handle,
-            )
-
+        # the commit owns the reply to this turn from here on
+        self._refused_preemptive_info = None
         completion = _TurnCompletion() if return_handle else None
-        # Turn hooks gate realtime replies after EOT.
-        if self._rt_session is not None and (self._session._turn_hooks is None or skip_reply):
+        guardrail = self._session._guardrail
+        # set when the realtime reply has to wait for the transcript and the guardrail's verdict
+        reply_after_check = False
+
+        turn_hooks = self._session._turn_hooks
+        gated = turn_hooks and turn_hooks.gates_replies
+        if self._rt_session is not None and (not gated or skip_reply):
             # commit audio buffer and conditionally trigger response generation
             self._rt_session.commit_audio()
             if skip_reply:
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
+            elif guardrail is not None and guardrail._checks_for("user_turn"):
+                reply_after_check = True
             else:
                 handle = self._session.generate_reply(input_modality="audio")
                 if completion is not None:
@@ -2158,6 +2188,11 @@ class AgentActivity(RecognitionHooks):
             # `skip_reply` prevents duplicate reply from _on_user_turn_completed
             # but keeps flushing STT transcript into the chat context
             skip_reply = True
+
+        if turn_hooks and not gated and self.stt is None:
+            # without an STT this commit ends in no end of turn, so hooks that only
+            # observe get the turn here
+            turn_hooks.on_user_turn_committed("", None)
 
         assert self._audio_recognition is not None
         transcript_fut = self._audio_recognition._commit_user_turn(
@@ -2167,6 +2202,56 @@ class AgentActivity(RecognitionHooks):
             skip_reply=skip_reply,
             completion=completion,
         )
+
+        reply_task: asyncio.Task[None] | None = None
+        if reply_after_check and guardrail is not None:
+
+            async def _reply_after_check(guardrail: DecisionGuardrail) -> None:
+                try:
+                    transcript = await transcript_fut
+                except Exception:
+                    transcript = ""  # checked as a turn without a transcript: on_error applies
+                # imported here: livekit.agents.beta imports the voice package
+                from ..beta.guardrail import Block, Steer
+
+                # the tools the reply below will have: inside on_enter, flagged tools are hidden
+                tool_ctx = llm.ToolContext(self.tools)
+                tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
+                verdict = await guardrail._run_user_turn_checks(
+                    chat_ctx=self._agent.chat_ctx,
+                    user_message=llm.ChatMessage(role="user", content=[transcript]),
+                    eager={},
+                    tool_ctx=tool_ctx,
+                    direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+                )
+                self._realtime_user_input_answered_at = time.time()
+                self._session._unanswered_user_metrics = None
+                if isinstance(verdict, Block):
+                    # the realtime model keeps the committed audio in its own history
+                    if verdict.say:
+                        self._say_guardrail_replacement(verdict.say)
+                    return
+                instructions: NotGivenOr[str] = NOT_GIVEN
+                tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
+                if isinstance(verdict, Steer):
+                    tool_choice = verdict._llm_tool_choice
+                    if verdict.instructions is not None:
+                        instructions = verdict.instructions
+                try:
+                    handle = self._session.generate_reply(
+                        input_modality="audio", instructions=instructions, tool_choice=tool_choice
+                    )
+                except RuntimeError:
+                    # the unguarded branch raises this to the caller, which has returned by now
+                    logger.warning("skipping reply to the committed user turn", exc_info=True)
+                    return
+                if completion is not None:
+                    completion.speech_handle = handle
+
+            reply_task = self._create_speech_task(
+                _reply_after_check(guardrail), name="AgentActivity.commit_user_turn_reply"
+            )
+
         if completion is None:
             return transcript_fut
 
@@ -2182,75 +2267,12 @@ class AgentActivity(RecognitionHooks):
                 await asyncio.shield(
                     asyncio.gather(completion.user_turn_completed_task, return_exceptions=True)
                 )
+            if reply_task is not None:
+                await asyncio.shield(asyncio.gather(reply_task, return_exceptions=True))
             handle = completion.speech_handle
             return CommitUserTurnResult(transcript, handle if handle and handle.scheduled else None)
 
         return asyncio.create_task(_result(completion))
-
-    def _commit_guarded_realtime_turn(
-        self,
-        *,
-        transcript_timeout: float,
-        stt_flush_duration: float,
-        return_handle: bool,
-    ) -> asyncio.Future[str] | asyncio.Future[CommitUserTurnResult]:
-        """``commit_user_turn`` for a realtime model with ``on_user_turn`` checks.
-
-        The audio is committed right away, as without checks, and the reply waits for the
-        turn's transcript and its verdict. Without a transcript, the checks apply on_error.
-        """
-        assert self._rt_session is not None and self._audio_recognition is not None
-        self._rt_session.commit_audio()
-        # the reply is generated below; the turn completion only flushes the transcript
-        transcript_fut = self._audio_recognition._commit_user_turn(
-            audio_detached=not self._session.input.audio_enabled,
-            transcript_timeout=transcript_timeout,
-            stt_flush_duration=stt_flush_duration,
-            skip_reply=True,
-        )
-        reply_task = self._create_speech_task(
-            self._guarded_realtime_reply(transcript_fut),
-            name="AgentActivity._guarded_realtime_reply",
-        )
-        if not return_handle:
-            return transcript_fut
-
-        async def _result() -> CommitUserTurnResult:
-            transcript = await transcript_fut
-            handle = await asyncio.shield(reply_task)
-            return CommitUserTurnResult(transcript, handle if handle and handle.scheduled else None)
-
-        return asyncio.create_task(_result())
-
-    async def _guarded_realtime_reply(
-        self, transcript_fut: asyncio.Future[str]
-    ) -> SpeechHandle | None:
-        try:
-            transcript = await transcript_fut
-        except Exception:
-            transcript = ""  # checked as a turn without a transcript: on_error applies
-        # the tools the reply below will have: inside on_enter, flagged tools are hidden
-        tool_ctx = llm.ToolContext(self.tools)
-        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
-        # the realtime model keeps the turn in its own history, blocked or not
-        blocked, steer = await self._check_user_turn(
-            llm.ChatMessage(role="user", content=[transcript]),
-            chat_ctx=self._agent.chat_ctx,
-            tool_ctx=tool_ctx,
-            record_blocked=False,
-        )
-        self._realtime_user_input_answered_at = time.time()
-        self._session._unanswered_user_metrics = None
-        if blocked:
-            return None
-        instructions: NotGivenOr[str] = NOT_GIVEN
-        if steer is not None and steer.instructions is not None:
-            instructions = steer.instructions
-        return self._session.generate_reply(
-            input_modality="audio",
-            instructions=instructions,
-            tool_choice=steer._llm_tool_choice if steer is not None else NOT_GIVEN,
-        )
 
     def _schedule_speech(self, speech: SpeechHandle, priority: int, force: bool = False) -> None:
         # when force=True, we still allow to schedule a new speech even if
@@ -2567,6 +2589,72 @@ class AgentActivity(RecognitionHooks):
 
     def _on_delegation_created(self, _: llm.DelegationCreatedEvent) -> None:
         self._cancel_delegation_check()
+
+    def _on_delegated_response(self, ev: _DelegatedResponse) -> None:
+        d_id = ev.delegation_id
+        if (delegation := self._delegation_spans.get(d_id)) is None:
+            delegation = self._delegation_spans[d_id] = tracer.start_span(
+                "delegation",
+                context=self._session._root_span_context,
+                start_time=int(ev.started_at * 1e9),
+                attributes={trace_types.ATTR_AGENT_LABEL: self._agent.label},
+            )
+            if d_id:
+                delegation.set_attribute(trace_types.ATTR_DELEGATION_ID, d_id)
+
+        span = tracer.start_span(
+            "llm_request",
+            context=trace.set_span_in_context(delegation),
+            start_time=int(ev.started_at * 1e9),
+        )
+        try:
+            gen_ai_telemetry.set_request_attributes(
+                span,
+                operation=trace_types.GenAIOperationName.CHAT,
+                provider=ev.provider,
+                model=ev.model,
+                stream=True,
+                output_type=trace_types.GenAIOutputType.TEXT,
+            )
+            if ev.delegation_id:
+                span.set_attribute(trace_types.ATTR_DELEGATION_ID, ev.delegation_id)
+            if ev.error is not None:
+                gen_ai_telemetry.set_error_type(span, ev.error)
+            finish = "tool_call" if ev.function_calls else "stop"
+            gen_ai_telemetry.set_response_attributes(
+                span,
+                response_id=ev.response_id,
+                model=ev.response_model,
+                finish_reasons=[finish] if ev.error is None else None,
+            )
+            if ev.metrics is not None:
+                gen_ai_telemetry.set_usage_attributes(span, ev.metrics)
+                span.set_attribute(trace_types.ATTR_LLM_METRICS, ev.metrics.model_dump_json())
+            if span.is_recording() and gen_ai_telemetry.capture_content_enabled():
+                attrs: dict[str, Any] = {
+                    trace_types.ATTR_GEN_AI_TOOL_DEFINITIONS: json.dumps(
+                        gen_ai_telemetry.to_tool_definitions(llm.ToolContext(self.tools).flatten())
+                    )
+                }
+                if ev.instructions:
+                    attrs[trace_types.ATTR_GEN_AI_SYSTEM_INSTRUCTIONS] = json.dumps(
+                        [{"type": "text", "content": ev.instructions}]
+                    )
+                if output := gen_ai_telemetry.to_output_messages(
+                    text=ev.text or None, function_calls=ev.function_calls, finish_reason=finish
+                ):
+                    attrs[trace_types.ATTR_GEN_AI_OUTPUT_MESSAGES] = json.dumps(output)
+                span.set_attributes(attrs)
+        except Exception:
+            logger.exception("failed to record a delegated response")
+        finally:
+            end_ns = int(ev.ended_at * 1e9)
+            span.end(end_time=end_ns)
+            if ev.final:
+                if ev.error is not None:
+                    gen_ai_telemetry.set_error_type(delegation, ev.error)
+                del self._delegation_spans[d_id]
+                delegation.end(end_time=end_ns)
 
     def _on_speaking_for_delegation(
         self, ev: AgentStateChangedEvent | UserStateChangedEvent
@@ -2927,15 +3015,61 @@ class AgentActivity(RecognitionHooks):
         )
 
     def on_preemptive_generation(self, info: _PreemptiveGenerationInfo) -> None:
+        # a newer attempt supersedes a refused one
+        self._refused_preemptive_info = None
         preemptive_opts = self.preemptive_generation_opts
         if (
             not preemptive_opts["enabled"]
             or self._scheduling_paused
             or self._new_turns_blocked
-            or (self._current_speech is not None and not self._current_speech.interrupted)
             or not isinstance(self.llm, llm.LLM)
         ):
             return
+
+        if (current_speech := self._current_speech) is not None:
+            if not current_speech.done():
+                # retry this preemptive generation when the blocking speech is interrupted: a
+                # reply started now would miss the interrupted reply and tool results that the
+                # speech writes to the chat context before it is done.
+                # done callbacks run in the context the handle was created in (e.g. on_enter,
+                # which hides IGNORE_ON_ENTER tools), so the retry keeps this hook's context
+                hook_context = contextvars.copy_context()
+
+                def _retry_after_interrupted_speech(handle: SpeechHandle) -> None:
+                    # a handle keeps its done callbacks; drop this one with its captured context
+                    handle.remove_done_callback(_retry_after_interrupted_speech)
+                    if self._refused_preemptive_info is not info:
+                        return
+                    self._refused_preemptive_info = None
+                    recognition = self._audio_recognition
+                    if (
+                        handle.interrupted
+                        # the interruption timeout marks the handle done before its tasks finish
+                        and all(task.done() for task in handle._tasks)
+                        # an attempt the turn commit can still adopt is left to it
+                        and (
+                            (preemptive := self._preemptive_generation) is None
+                            or not _transcripts_equivalent(
+                                preemptive.info.new_transcript, info.new_transcript
+                            )
+                            or not preemptive.chat_ctx.is_equivalent(self._agent.chat_ctx)
+                            or preemptive.tools != self.tools
+                            or preemptive.tool_choice != self._tool_choice
+                        )
+                        # the turn is not committed or cleared, and the user added no words
+                        and recognition is not None
+                        and _transcripts_equivalent(
+                            info.new_transcript, recognition._current_transcript
+                        )
+                    ):
+                        hook_context.run(self.on_preemptive_generation, info)
+
+                self._refused_preemptive_info = info
+                current_speech.add_done_callback(_retry_after_interrupted_speech)
+                return
+
+            if not current_speech.interrupted:
+                return
 
         # a newer attempt supersedes the current one; if one is created below it continues the
         # discarded attempt's agent_turn (the cancelled speech only ends once the loop runs)
@@ -3011,10 +3145,14 @@ class AgentActivity(RecognitionHooks):
         # IMPORTANT: This method is sync to avoid it being cancelled by the AudioRecognition
         # We explicitly create a new task here
 
+        # the turn is decided: its reply comes from the commit, or not at all
+        self._refused_preemptive_info = None
+
         if self._scheduling_paused or self._new_turns_blocked:
             self._cancel_preemptive_generation()
             if (guardrail := self._session._guardrail) is not None:
-                guardrail._reset_turn()
+                for eager in guardrail._take_turn().values():
+                    eager.task.cancel()
             logger.warning(
                 "skipping user input, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
@@ -3034,11 +3172,12 @@ class AgentActivity(RecognitionHooks):
             # TODO(theomonnom): should we "forward" this new turn to the next agent/activity?
             return True
 
+        turn_hooks = self._session._turn_hooks
         # avoid interruption if the new_transcript is too short
-        # AMD classifies every turn, so short turns are committed while it runs
+        # gated AMD classifies every turn, so short turns are committed while it runs
         if (
             self.stt is not None
-            and self._session._amd is None
+            and not (turn_hooks and turn_hooks.gates_replies)
             and self._turn_detection != "manual"
             and self._current_speech is not None
             and self._current_speech.allow_interruptions
@@ -3068,7 +3207,7 @@ class AgentActivity(RecognitionHooks):
                 self._rt_session.clear_audio()
             return False
 
-        if (turn_hooks := self._session._turn_hooks) is not None:
+        if turn_hooks is not None:
             turn_hooks = turn_hooks.on_user_turn_committed(
                 info.new_transcript, info.metrics.end_of_turn_delay
             )
@@ -3090,11 +3229,11 @@ class AgentActivity(RecognitionHooks):
         # the user turn ends after on_user_turn_completed (see _end_user_turn_span)
         info.user_turn_span_adopted = info.user_turn_span is not None
         # taken now, so the next turn starts empty however this one ends
-        guardrail_eager = (
+        eager_evaluations = (
             guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
         )
         self._user_turn_completed_atask = self._create_speech_task(
-            self._user_turn_completed_task(old_task, info, turn_hooks, guardrail_eager),
+            self._user_turn_completed_task(old_task, info, turn_hooks, eager_evaluations),
             name="AgentActivity._user_turn_completed_task",
         )
         if turn_hooks is not None:
@@ -3111,15 +3250,15 @@ class AgentActivity(RecognitionHooks):
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
-        guardrail_eager: dict[int, _EagerEvaluation] | None = None,
+        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
     ) -> None:
-        if guardrail_eager is None:
-            guardrail_eager = {}
+        if eager_evaluations is None:
+            eager_evaluations = {}
         try:
-            await self._user_turn_completed_impl(old_task, info, turn_hooks, guardrail_eager)
+            await self._user_turn_completed_impl(old_task, info, turn_hooks, eager_evaluations)
         finally:
             # eager evaluations the checks didn't reuse, or the turn returned before them
-            for eager in guardrail_eager.values():
+            for eager in eager_evaluations.values():
                 eager.task.cancel()
             _end_user_turn_span(info)
 
@@ -3134,51 +3273,12 @@ class AgentActivity(RecognitionHooks):
                 exc_info=True,
             )
 
-    async def _check_user_turn(
-        self,
-        user_message: llm.ChatMessage,
-        *,
-        chat_ctx: llm.ChatContext,
-        tool_ctx: llm.ToolContext,
-        record_blocked: bool = True,
-    ) -> tuple[bool, Steer | None]:
-        """Run the guardrail's ``on_user_turn`` checks on a turn the audio path didn't check.
-
-        Returns whether the reply is blocked, and the steer for it, checked against
-        ``tool_ctx``, the tools the reply will have. With ``record_blocked``, a blocked
-        message is kept in the local history only; it isn't sent to a realtime model, since
-        some start a reply on any new user message. Then the replacement is said.
-        """
-        guardrail = self._session._guardrail
-        if guardrail is None:
-            return False, None
-
-        from ..beta.guardrail import Block, Steer
-
-        verdict = await guardrail._run_user_turn_checks(
-            chat_ctx=chat_ctx,
-            user_message=user_message,
-            eager={},
-            tool_ctx=tool_ctx,
-            direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
-        )
-        if isinstance(verdict, Block):
-            if record_blocked:
-                self._agent._chat_ctx.insert(user_message)
-                self._session._conversation_item_added(user_message)
-            if verdict.say:
-                self._say_guardrail_replacement(verdict.say)
-            return True, None
-        if isinstance(verdict, Steer):
-            return False, verdict
-        return False, None
-
     async def _user_turn_completed_impl(
         self,
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
-        guardrail_eager: dict[int, _EagerEvaluation] | None = None,
+        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3299,6 +3399,7 @@ class AgentActivity(RecognitionHooks):
 
         if (
             turn_hooks is not None
+            and turn_hooks.gates_replies
             and info.new_transcript
             and isinstance(self.llm, llm.RealtimeModel)
             and not self.llm.capabilities.user_transcription
@@ -3324,7 +3425,7 @@ class AgentActivity(RecognitionHooks):
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=temp_mutable_chat_ctx,
                 user_message=user_message,
-                eager=guardrail_eager if guardrail_eager is not None else {},
+                eager=eager_evaluations if eager_evaluations is not None else {},
                 tool_ctx=llm.ToolContext(self.tools),
                 # a realtime model produces its own function calls: there is no step to
                 # put these in
@@ -3469,7 +3570,7 @@ class AgentActivity(RecognitionHooks):
         self._session.emit("metrics_collected", MetricsCollectedEvent(metrics=eou_metrics))
 
     def on_user_turn_exceeded(self, ev: UserTurnExceededEvent) -> None:
-        if self._session._amd is not None:
+        if (turn_hooks := self._session._turn_hooks) and turn_hooks.gates_replies:
             return  # AMD owns replies while it runs, and a voicemail greeting runs long
         if self._scheduling_paused or self._new_turns_blocked:
             logger.warning(
@@ -3819,7 +3920,11 @@ class AgentActivity(RecognitionHooks):
                     and (tts.capabilities.aligned_transcript or not tts.capabilities.streaming)
                     and (timed_texts := await tts_gen_data.timed_texts_fut)
                 ):
-                    text_source = _aligned_transcript_or_text(timed_texts, text_source)
+                    text_source = _aligned_transcript_or_text(
+                        timed_texts,
+                        text_source,
+                        synthesis_failed=_tts_failed(tts_gen_data),
+                    )
 
                 forward_audio_task, audio_out = perform_audio_forwarding(
                     audio_output=audio_output,
@@ -4057,24 +4162,42 @@ class AgentActivity(RecognitionHooks):
         tool_ctx = llm.ToolContext(tools)
         tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
 
-        steer: Steer | None = None
-        if check_user_turn and new_message is not None:
-            # checked against the tools this reply has, not the ones it was given
-            blocked, steer = await self._check_user_turn(
-                new_message, chat_ctx=chat_ctx, tool_ctx=tool_ctx
+        steer: str | None = None
+        if (
+            check_user_turn
+            and new_message is not None
+            and (guardrail := self._session._guardrail) is not None
+        ):
+            # imported here: livekit.agents.beta imports the voice package
+            from ..beta.guardrail import Block, Steer
+
+            verdict = await guardrail._run_user_turn_checks(
+                chat_ctx=chat_ctx,
+                user_message=new_message,
+                eager={},
+                # checked against the tools this reply has, not the ones it was given
+                tool_ctx=tool_ctx,
+                direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
             )
-            if blocked:
+            if isinstance(verdict, Block):
+                # nothing is generated for this turn, but the turn stays in the history
+                self._agent._chat_ctx.insert(new_message)
+                self._session._conversation_item_added(new_message)
+                if verdict.say:
+                    self._say_guardrail_replacement(verdict.say)
                 return
-            if steer is not None and steer.tool_choice is not None:
-                model_settings = ModelSettings(tool_choice=steer._llm_tool_choice)
-            if steer is not None and (steer_tool_calls := steer._tool_call_arguments()):
-                direct_tool_calls = steer_tool_calls
-                if steer.tool_choice is not None:
-                    direct_tool_calls_reply = "required"
-                elif steer.instructions is not None:
-                    # the instructions are for a reply, which tools without a result
-                    # don't ask for
-                    direct_tool_calls_reply = "expected"
+            if isinstance(verdict, Steer):
+                steer = verdict.instructions
+                if verdict.tool_choice is not None:
+                    model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
+                if steer_tool_calls := verdict._tool_call_arguments():
+                    direct_tool_calls = steer_tool_calls
+                    if verdict.tool_choice is not None:
+                        direct_tool_calls_reply = "required"
+                    elif verdict.instructions is not None:
+                        # the instructions are for a reply, which tools without a result
+                        # don't ask for
+                        direct_tool_calls_reply = "expected"
 
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -4104,8 +4227,8 @@ class AgentActivity(RecognitionHooks):
 
         if new_message is not None:
             chat_ctx.insert(new_message)
-        if steer is not None and steer.instructions is not None:
-            chat_ctx.add_message(role="system", content=[steer.instructions])
+        if steer is not None:
+            chat_ctx.add_message(role="system", content=[steer])
 
         # resolve modality-specific instructions for this turn
         turn_modality = speech_handle.input_details.modality
@@ -4474,7 +4597,9 @@ class AgentActivity(RecognitionHooks):
                 # the channel exists as soon as the node streams, before any timed
                 # word has arrived, so a TTS that advertises alignment it doesn't
                 # deliver would leave the segment with no transcript at all
-                transcript = _aligned_transcript_or_text(timed_texts, segment.text)
+                transcript = _aligned_transcript_or_text(
+                    timed_texts, segment.text, synthesis_failed=_tts_failed(segment.tts)
+                )
                 read_transcript_from_tts = True
 
             tr_node = self._agent.transcription_node(transcript, model_settings)
@@ -4800,6 +4925,7 @@ class AgentActivity(RecognitionHooks):
         model_settings: ModelSettings,
         tools: list[llm.Tool | llm.Toolset] | None = None,
         user_input: str | None = None,
+        user_extra: dict[str, Any] | None = None,
         instructions: str | None = None,
         tool_reply: bool = False,
         text: str | AsyncIterable[str] | None = None,
@@ -4842,27 +4968,46 @@ class AgentActivity(RecognitionHooks):
             tool_ctx._exclude(on_enter_ignored)
             turn_tools = tool_ctx.flatten()
 
-        if check_user_turn and user_input is not None:
-            blocked, steer = await self._check_user_turn(
-                llm.ChatMessage(role="user", content=[user_input]),
-                chat_ctx=self._agent.chat_ctx,
-                tool_ctx=tool_ctx,
+        if (
+            check_user_turn
+            and user_input is not None
+            and (guardrail := self._session._guardrail) is not None
+        ):
+            # imported here: livekit.agents.beta imports the voice package
+            from ..beta.guardrail import Block, Steer
+
+            user_message = llm.ChatMessage(
+                role="user", content=[user_input], extra=user_extra or {}
             )
-            if blocked:
+            verdict = await guardrail._run_user_turn_checks(
+                chat_ctx=self._agent.chat_ctx,
+                user_message=user_message,
+                eager={},
+                tool_ctx=tool_ctx,
+                direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+            )
+            if isinstance(verdict, Block):
+                # kept in the local history only: some realtime models start a reply on
+                # any new user message
+                self._agent._chat_ctx.insert(user_message)
+                self._session._conversation_item_added(user_message)
+                if verdict.say:
+                    self._say_guardrail_replacement(verdict.say)
                 return
-            if steer is not None and steer.tool_choice is not None:
-                model_settings = ModelSettings(tool_choice=steer._llm_tool_choice)
-            if steer is not None and steer.instructions is not None:
-                # a realtime reply ignores the chat context, like the audio path's steer
-                instructions = (
-                    f"{instructions}\n{steer.instructions}" if instructions else steer.instructions
-                )
+            if isinstance(verdict, Steer):
+                if verdict.tool_choice is not None:
+                    model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
+                if (steer := verdict.instructions) is not None:
+                    # a realtime reply ignores the chat context, like the audio path's steer
+                    instructions = f"{instructions}\n{steer}" if instructions else steer
 
         if user_input is not None:
             try:
                 async with self._rt_chat_ctx_lock:
                     chat_ctx = self._rt_session.chat_ctx.copy()
-                    msg = chat_ctx.add_message(role="user", content=user_input)
+                    msg = chat_ctx.add_message(
+                        role="user", content=user_input, extra=user_extra or NOT_GIVEN
+                    )
                     await self._rt_session.update_chat_ctx(chat_ctx)
             except llm.RealtimeError as e:
                 # the push is best-effort (the items were sent; only the ack timed out),
@@ -4952,6 +5097,40 @@ class AgentActivity(RecognitionHooks):
             self._rt_session.update_options(tool_choice=self._tool_choice)
         except Exception:
             logger.exception("failed to reset tool_choice")
+
+    def _expect_auto_tool_reply(
+        self, *, after: asyncio.Future[Any] | None = None
+    ) -> asyncio.Future[None] | None:
+        """Make the active RunResult wait for the reply the realtime model generates on its own.
+
+        The next generation counts as that reply from now on; the timeout starts once ``after`` is
+        done, for a reply the model gives only then.
+        """
+        if (
+            self._pending_auto_tool_reply_fut is not None
+            or (run_state := self._session._global_run_state) is None
+            or run_state.done()
+        ):
+            return None
+
+        fut: asyncio.Future[None] = asyncio.get_event_loop().create_future()
+        self._pending_auto_tool_reply_fut = fut
+        assert isinstance(self.llm, llm.RealtimeModel)
+        llm_label = self.llm._label
+
+        async def _wait_for_auto_tool_reply() -> None:
+            try:
+                if after is not None:
+                    await asyncio.wait([after])
+                await asyncio.wait_for(asyncio.shield(fut), 5.0)
+            except asyncio.TimeoutError:
+                logger.warning("timed out waiting for realtime auto tool reply from %s", llm_label)
+            finally:
+                if self._pending_auto_tool_reply_fut is fut:
+                    self._pending_auto_tool_reply_fut = None
+
+        run_state._watch_handle(asyncio.create_task(_wait_for_auto_tool_reply()))
+        return fut
 
     @utils.log_exceptions(logger=logger)
     async def _realtime_generation_task(
@@ -5192,7 +5371,11 @@ class AgentActivity(RecognitionHooks):
                         and (tts.capabilities.aligned_transcript or not tts.capabilities.streaming)
                         and (timed_texts := await tts_gen_data.timed_texts_fut)
                     ):
-                        tr_text_input = _aligned_transcript_or_text(timed_texts, tr_text_input)
+                        tr_text_input = _aligned_transcript_or_text(
+                            timed_texts,
+                            tr_text_input,
+                            synthesis_failed=_tts_failed(tts_gen_data),
+                        )
                         read_transcript_from_tts = True
 
                     tasks.append(tts_task)
@@ -5270,8 +5453,53 @@ class AgentActivity(RecognitionHooks):
             self._agent._chat_ctx._upsert_item(fnc_call)
             self._session._tool_items_added([fnc_call])
 
+        # a model that wants tool outputs eagerly and replies on its own gets each as its tool
+        # returns while the speech that carried the calls still plays; a handoff, or a result
+        # after playout, takes the batch path
+        rt_session = self._rt_session
+        eager_outputs = (
+            rt_session.capabilities.eager_tool_outputs
+            and rt_session.capabilities.auto_tool_reply_generation
+        )
+        sent_call_ids: set[str] = set()
+        send_tasks: list[asyncio.Task[None]] = []
+        eager_reply_fut: asyncio.Future[None] | None = None
+
+        async def _send_tool_output(out: ToolExecutionOutput) -> None:
+            nonlocal eager_reply_fut
+            self._agent._chat_ctx._upsert_item(out.fnc_call)
+            self._agent._chat_ctx._upsert_item(out.fnc_call_out)
+            self._session._tool_items_added([out.fnc_call, out.fnc_call_out])
+            self._session.emit(
+                "function_tools_executed",
+                FunctionToolsExecutedEvent(
+                    function_calls=[out.fnc_call], function_call_outputs=[out.fnc_call_out]
+                ),
+            )
+            self._restore_rt_tool_choice()
+            if out.fnc_call_out.reply_required and (
+                eager_reply_fut is None or eager_reply_fut.done()
+            ):
+                # the reply usually opens a new speech, so the run waits from the end of this one
+                eager_reply_fut = self._expect_auto_tool_reply(after=process_msg_task)
+            try:
+                async with self._rt_chat_ctx_lock:
+                    chat_ctx = rt_session.chat_ctx.copy()
+                    chat_ctx.items.append(out.fnc_call_out)
+                    await rt_session.update_chat_ctx(chat_ctx)
+            except llm.RealtimeError as e:
+                logger.warning("failed to send the tool result", extra={"error": str(e)})
+
         def _tool_execution_completed_cb(out: ToolExecutionOutput) -> None:
             speech_handle._item_added([out.fnc_call_out])
+            if (
+                eager_outputs
+                and out.agent_task is None
+                and not speech_handle.interrupted
+                and not process_msg_task.done()
+            ):
+                sent_call_ids.add(out.fnc_call.call_id)
+                send_tasks.append(asyncio.create_task(_send_tool_output(out)))
 
         exe_task, tool_output = perform_tool_executions(
             session=self._session,
@@ -5424,6 +5652,8 @@ class AgentActivity(RecognitionHooks):
             interrupted_calls: list[llm.FunctionCall] = []
             interrupted_fnc_outputs: list[llm.FunctionCallOutput] = []
             for sanitized_out in tool_output.output:
+                if sanitized_out.fnc_call.call_id in sent_call_ids:
+                    continue
                 interrupted_calls.append(sanitized_out.fnc_call)
                 interrupted_fnc_outputs.append(_interrupted_tool_output(sanitized_out))
 
@@ -5449,17 +5679,23 @@ class AgentActivity(RecognitionHooks):
                         "failed to sync the tool results of an interrupted generation",
                         exc_info=e,
                     )
+            await asyncio.gather(*send_tasks)
             if timeout_cancel is not None:
                 raise timeout_cancel
             return
 
-        # wait for the tool execution to complete
-        tool_output.first_tool_started_fut.add_done_callback(
-            lambda _: self._session._update_agent_state("thinking")
-        )
+        # wait for the tool execution to complete. a callback on a done future runs only on the next
+        # loop pass, after the reset below when nothing here awaits, so a started tool sets it now
+        if tool_output.first_tool_started_fut.done():
+            self._session._update_agent_state("thinking")
+        else:
+            tool_output.first_tool_started_fut.add_done_callback(
+                lambda _: self._session._update_agent_state("thinking")
+            )
 
         self._background_speeches.add(speech_handle)
         await exe_task
+        await asyncio.gather(*send_tasks)
         self._background_speeches.discard(speech_handle)
 
         # important: no agent output should be used after this point
@@ -5477,6 +5713,8 @@ class AgentActivity(RecognitionHooks):
             ignore_task_switch = False
 
             for sanitized_out in tool_output.output:
+                if sanitized_out.fnc_call.call_id in sent_call_ids:
+                    continue
                 fnc_executed_ev.function_calls.append(sanitized_out.fnc_call)
                 fnc_executed_ev.function_call_outputs.append(sanitized_out.fnc_call_out)
 
@@ -5502,7 +5740,8 @@ class AgentActivity(RecognitionHooks):
             if new_agent_task and not ignore_task_switch:
                 fnc_executed_ev._handoff_required = True
 
-            self._session.emit("function_tools_executed", fnc_executed_ev)
+            if fnc_executed_ev.function_calls:
+                self._session.emit("function_tools_executed", fnc_executed_ev)
 
             draining = self.scheduling_paused
             if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
@@ -5531,28 +5770,13 @@ class AgentActivity(RecognitionHooks):
                 if (
                     self._rt_session.capabilities.auto_tool_reply_generation
                     and fnc_executed_ev.has_tool_reply
-                    and self._pending_auto_tool_reply_fut is None
-                    and (run_state := self._session._global_run_state) is not None
-                    and not run_state.done()
                 ):
-                    auto_reply_fut = asyncio.get_event_loop().create_future()
-                    self._pending_auto_tool_reply_fut = auto_reply_fut
-                    llm_label = self.llm._label
-
-                    async def _wait_for_auto_tool_reply() -> None:
-                        try:
-                            await asyncio.wait_for(asyncio.shield(auto_reply_fut), 5.0)
-                        except asyncio.TimeoutError:
-                            logger.warning(
-                                "timed out waiting for realtime auto tool reply from %s",
-                                llm_label,
-                            )
-                        finally:
-                            if self._pending_auto_tool_reply_fut is auto_reply_fut:
-                                self._pending_auto_tool_reply_fut = None
-
-                    task = asyncio.create_task(_wait_for_auto_tool_reply())
-                    run_state._watch_handle(task)
+                    # the reply may wait for these results too, so the wait of this speech's
+                    # eager results restarts from here
+                    if eager_reply_fut and self._pending_auto_tool_reply_fut is eager_reply_fut:
+                        self._pending_auto_tool_reply_fut = None
+                        eager_reply_fut.set_result(None)
+                    auto_reply_fut = self._expect_auto_tool_reply()
 
                 # a model that replies to tool output itself does so under the session's
                 # tool_choice, so an ask's forced one must not outlive the call that answered it
@@ -5615,11 +5839,14 @@ class AgentActivity(RecognitionHooks):
                     speech_handle, SpeechHandle.SPEECH_PRIORITY_NORMAL, force=True
                 )
 
-        # no reply follows, so nothing else clears the "thinking" the tool asserted
-        if not tool_reply_expected and self._no_pending_speech:
-            self._session._update_agent_state(
-                "thinking" if self._has_followup_work else "listening"
-            )
+        # this speech is over, though the scheduler releases it only on its next pass
+        current = self._current_speech
+        no_other_speech = all(speech.done() for _, _, speech in self._speech_q) and (
+            current is None or current is speech_handle or current.done()
+        )
+        # no reply or other work follows, so nothing else clears the "thinking" the tool asserted
+        if not tool_reply_expected and not self._has_followup_work and no_other_speech:
+            self._session._update_agent_state("listening")
 
     def _disallow_interruptions(self, speech_handle: SpeechHandle) -> None:
         speech_handle.allow_interruptions = False
