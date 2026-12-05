@@ -31,7 +31,7 @@ pbjson-types.workspace = true
 prost.workspace = true
 a2a.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order", "raw_value"] }
 thiserror.workspace = true
 log.workspace = true
 async-trait.workspace = true
