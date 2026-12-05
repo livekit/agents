@@ -260,8 +260,8 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
     """A desk hands each message to its tool and reports what the tool returned. The person's
     words for a task it started on a lower desk go to that task, an answer only once one of that
     task's questions is in the request, and a tool output asking to hand a request over is a
-    call to that desk. On a live desk the tool's final output replaces its progress in place, so
-    the output to report is any since the latest message that the desk has not said yet."""
+    call to that desk. On a live desk the tool's final output replaces its progress in place, also
+    after later messages, so the output to report is any the desk has not said yet."""
     last = chat_ctx.items[-1]
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
@@ -301,18 +301,18 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
     if handed is not None:
         _offered(handed[1], tools)
         return [{"call": handed[1], "arguments": {"request": handed[2]}}]
-    said: list[str] = []
-    unsaid: list[str] = []
-    for item in reversed(chat_ctx.items):
-        if isinstance(item, ChatMessage) and item.role == "user":
-            break
-        if isinstance(item, ChatMessage) and item.role == "assistant":
-            said.append(item.text_content or "")
-        elif item.type == "function_call_output" and not (
-            item.output.startswith(WAITING) or HANDED_OVER.fullmatch(item.output)
-        ):
-            if item.output not in said:
-                unsaid.insert(0, item.output)
+    said = [
+        item.text_content or ""
+        for item in chat_ctx.items
+        if isinstance(item, ChatMessage) and item.role == "assistant"
+    ]
+    unsaid = [
+        item.output
+        for item in chat_ctx.items
+        if item.type == "function_call_output"
+        and not (item.output.startswith(WAITING) or HANDED_OVER.fullmatch(item.output))
+        and not any(item.output in reply for reply in said)
+    ]
     if not unsaid:
         raise PolicyFailure(f"a desk has no reply to {last!r}")
     return [" ".join(unsaid)]
