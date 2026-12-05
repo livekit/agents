@@ -23,6 +23,8 @@ class _AsyncDuplex:
         self._sock = sock
         self._reader = reader
         self._writer = writer
+        self._recv_lock = asyncio.Lock()
+        self._pending_length: int | None = None
 
     @staticmethod
     async def open(sock: socket.socket) -> _AsyncDuplex:
@@ -31,16 +33,22 @@ class _AsyncDuplex:
         return _AsyncDuplex(sock, reader, writer, loop)
 
     async def recv_bytes(self) -> bytes:
-        try:
-            len_bytes = await self._reader.readexactly(4)
-            len = struct.unpack("!I", len_bytes)[0]
-            return await self._reader.readexactly(len)
-        except (
-            OSError,
-            EOFError,
-            asyncio.IncompleteReadError,
-        ) as e:
-            raise DuplexClosed() from e
+        async with self._recv_lock:
+            try:
+                if self._pending_length is None:
+                    len_bytes = await self._reader.readexactly(4)
+                    self._pending_length = struct.unpack("!I", len_bytes)[0]
+                # StreamReader retains incomplete bytes on cancellation. Keep the
+                # decoded header until the entire payload has been consumed.
+                data = await self._reader.readexactly(self._pending_length)
+                self._pending_length = None
+                return data
+            except (
+                OSError,
+                EOFError,
+                asyncio.IncompleteReadError,
+            ) as e:
+                raise DuplexClosed() from e
 
     async def send_bytes(self, data: bytes) -> None:
         try:
