@@ -832,6 +832,35 @@ async fn a_lost_ack_after_the_partition_moved_on_is_a_rejection_with_nothing_wri
     fx.cleanup(&[&s1, &s2]).await;
 }
 
+/// A scope write staged at a revision the run did not load is refused, typed, before it is sent.
+#[tokio::test]
+async fn a_stale_scope_write_is_refused_as_a_version_conflict() {
+    use lk_agents_abi::storage::context::{ContextScope, ContextScopeWrite};
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let thread = fixture.thread().await;
+    let owner = crate::Holder::new("owner");
+    let write = |value: &str| {
+        let mut scope = ContextScope { scope_id: "root".into(), revision: 1, ..Default::default() };
+        scope.fields.insert("draft".into(), json!(value));
+        vec![ContextScopeWrite { expected_revision: 0, scope }]
+    };
+    let mut first =
+        thread.partition(PARTITION_KEY).open(RunOptions::new("r1", ""), &owner).await.unwrap();
+    first.stage_scopes(write("first"));
+    first.commit(CommitOptions::default()).await.unwrap();
+    let mut stale =
+        thread.partition(PARTITION_KEY).open(RunOptions::new("r2", ""), &owner).await.unwrap();
+    stale.stage_scopes(write("stale"));
+    let err = stale.commit(CommitOptions::default()).await.expect_err("a stale scope write");
+    assert!(matches!(err, StorageError::VersionConflict { .. }), "{err}");
+    assert_eq!(thread.partition(PARTITION_KEY).info().await.unwrap().unwrap().version, 1);
+    assert_eq!(
+        thread.context_scopes(PARTITION_KEY).await.unwrap()[0].fields["draft"],
+        json!("first")
+    );
+    fixture.cleanup(&[&thread]).await;
+}
+
 #[tokio::test]
 async fn session_checkpoints_keep_ownership_and_do_not_commit_application_saves() {
     let fixture = Backend::Sqlite.fixture(None).await;

@@ -593,6 +593,25 @@ impl HostContextActivation for ContextStore {
             &fields,
             session.clone(),
         )?;
+        // a sibling source of the same owner may have committed the scope since this load
+        let managed = self.database.as_ref().filter(|_| self.managed.load(Ordering::Acquire));
+        let values = match managed {
+            Some(database) => {
+                let read = with_thread(&*database.storage, &database.thread_id, async |thread| {
+                    thread.context_scopes(&database.partition_key).await
+                })
+                .await;
+                match read {
+                    Ok(scopes) => {
+                        let stored = scopes.into_iter().find(|scope| scope.scope_id == scope_id);
+                        self.activation.lock().rebase_save(&scope_id, stored)?
+                    }
+                    // the commit's own revision check still guards an unread scope
+                    Err(_) => values,
+                }
+            }
+            None => values,
+        };
         if let Some(database) = direct {
             let writes = self.activation.lock().writes();
             match database.commit(writes, session).await {

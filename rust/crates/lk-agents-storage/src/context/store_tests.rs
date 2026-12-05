@@ -430,6 +430,102 @@ async fn a_lost_application_transaction_applies_once() {
     assert_eq!(notes(&store).await, [[json!("once")]]);
 }
 
+/// Two sources of one live owner, each over the scopes its run loaded and having loaded `App`
+/// with `fields`; nonempty `fields` are first stored as they are.
+async fn sources(
+    fixture: &crate::testing::Fixture,
+    fields: Vec<ContextField>,
+) -> (crate::Thread, ContextStore, ContextStore) {
+    let (storage, thread_id) = (fixture.storage.clone(), fixture.thread_id.clone());
+    if !fields.is_empty() {
+        let direct =
+            ContextStore::bound(storage.clone(), thread_id.clone(), "desk".into(), Cx::NONE)
+                .await
+                .unwrap();
+        direct.load("root:desk".into(), "App".into(), fields.clone()).await.unwrap();
+        direct.save("root:desk".into(), "App".into(), 0, fields.clone(), None).await.unwrap();
+        direct.close();
+    }
+    let thread = fixture.thread().await;
+    let scopes = thread.context_scopes("desk").await.unwrap();
+    let turn = || {
+        ContextStore::turn(
+            storage.clone(),
+            thread_id.clone(),
+            "desk".into(),
+            scopes.clone(),
+            None,
+            false,
+            Cx::NONE,
+        )
+    };
+    let (a, b) = (turn().await.unwrap(), turn().await.unwrap());
+    for store in [&a, &b] {
+        store.load("root:desk".into(), "App".into(), fields.clone()).await.unwrap();
+    }
+    (thread, a, b)
+}
+
+/// Commits what `store` saved, as the owner's next run.
+async fn commit_saves(thread: &crate::Thread, store: &ContextStore) -> Result<(), StorageError> {
+    let mut run = thread
+        .partition("desk")
+        .open(RunOptions::new(crate::shortuuid("live_"), ""), &crate::Holder::new("owner"))
+        .await?;
+    run.stage_scopes(store.writes());
+    run.commit(CommitOptions::default()).await.map(drop)
+}
+
+/// A source's save after a sibling's commit writes its own change onto the stored scope.
+#[tokio::test]
+async fn a_managed_save_after_a_sibling_commit_writes_onto_the_stored_scope() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let empty = vec![field("a", json!("")), field("b", json!(""))];
+    let (thread, a, b) = sources(&fixture, empty).await;
+    let one = vec![field("a", json!("one")), field("b", json!(""))];
+    a.save("root:desk".into(), "App".into(), 1, one, None).await.unwrap();
+    commit_saves(&thread, &a).await.unwrap();
+    let two = vec![field("a", json!("")), field("b", json!("two"))];
+    b.save("root:desk".into(), "App".into(), 1, two, None).await.unwrap();
+    commit_saves(&thread, &b).await.unwrap();
+    let stored = thread.context_scopes("desk").await.unwrap().remove(0);
+    assert_eq!(
+        (stored.fields["a"].clone(), stored.fields["b"].clone()),
+        (json!("one"), json!("two"))
+    );
+    assert_eq!(stored.revision, 3);
+    fixture.cleanup(&[&thread]).await;
+}
+
+/// A field both sources changed since their load refuses the later save.
+#[tokio::test]
+async fn a_managed_save_of_a_field_a_sibling_changed_is_a_version_conflict() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let (thread, a, b) = sources(&fixture, vec![field("a", json!(""))]).await;
+    a.save("root:desk".into(), "App".into(), 1, vec![field("a", json!("one"))], None)
+        .await
+        .unwrap();
+    commit_saves(&thread, &a).await.unwrap();
+    let refused =
+        b.save("root:desk".into(), "App".into(), 1, vec![field("a", json!("two"))], None).await;
+    assert!(matches!(refused, Err(StorageError::VersionConflict { .. })), "{refused:?}");
+    fixture.cleanup(&[&thread]).await;
+}
+
+/// Two sources that save a context with nothing persisted: the later one writes nothing.
+#[tokio::test]
+async fn a_managed_save_that_changes_nothing_a_sibling_stored_writes_nothing() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let (thread, a, b) = sources(&fixture, Vec::new()).await;
+    a.save("root:desk".into(), "App".into(), 0, Vec::new(), None).await.unwrap();
+    commit_saves(&thread, &a).await.unwrap();
+    b.save("root:desk".into(), "App".into(), 0, Vec::new(), None).await.unwrap();
+    assert!(b.writes().is_empty(), "{:?}", b.writes());
+    commit_saves(&thread, &b).await.unwrap();
+    assert_eq!(thread.context_scopes("desk").await.unwrap()[0].revision, 1);
+    fixture.cleanup(&[&thread]).await;
+}
+
 crate::contract!(
     direct_context_saves_survive_reload_and_refuse_stale_activations,
     several_context_declarations_share_one_direct_scope,

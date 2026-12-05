@@ -146,6 +146,72 @@ impl ContextActivation {
         Ok(values)
     }
 
+    /// Moves a staged save onto `stored` when a sibling source of the same owner committed the
+    /// scope after this activation loaded it: only the fields this activation changed since its
+    /// load are written, a field changed on both sides is refused, and a save that leaves the
+    /// stored scope as it is writes nothing.
+    pub fn rebase_save(
+        &mut self,
+        scope_id: &str,
+        stored: Option<ContextScope>,
+    ) -> Result<ContextValues, StorageError> {
+        let working = self.scopes.get(scope_id).cloned().ok_or_else(|| {
+            StorageError::Invalid("load_context must be called before save_context".into())
+        })?;
+        let base = self.committed_scopes.get(scope_id).cloned().unwrap_or_default();
+        let stored = stored.unwrap_or_else(|| ContextScope {
+            scope_id: scope_id.to_owned(),
+            ..Default::default()
+        });
+        if stored.revision == base.revision {
+            return Ok(ContextValues { revision: working.revision, fields: working.fields });
+        }
+        let mut merged = stored.clone();
+        for (name, value) in &working.fields {
+            let loaded = base.fields.get(name);
+            if loaded == Some(value) {
+                continue;
+            }
+            let now = stored.fields.get(name);
+            if now != loaded && now != Some(value) {
+                // the refused values are never committed with the turn
+                self.writes.remove(scope_id);
+                return Err(StorageError::VersionConflict {
+                    partition_key: scope_id.into(),
+                    expected: base.revision,
+                });
+            }
+            merged.fields.insert(name.clone(), value.clone());
+        }
+        for (name, schema) in &working.contracts {
+            if merged.contracts.get(name).is_some_and(|other| other != schema) {
+                return Err(StorageError::Invalid(format!(
+                    "context scope {scope_id} has an incompatible contract for field {name}"
+                )));
+            }
+            merged.contracts.insert(name.clone(), schema.clone());
+        }
+        for manifest in &working.manifests {
+            match merged.manifests.iter_mut().find(|m| m.identity == manifest.identity) {
+                Some(previous) => previous.clone_from(manifest),
+                None => merged.manifests.push(manifest.clone()),
+            }
+        }
+        if merged == stored {
+            self.writes.remove(scope_id);
+        } else {
+            merged.revision = stored.revision.checked_add(1).ok_or_else(|| {
+                StorageError::Invalid(format!("context scope {scope_id} exhausted its revision"))
+            })?;
+            let write =
+                ContextScopeWrite { expected_revision: stored.revision, scope: merged.clone() };
+            self.writes.insert(scope_id.to_owned(), write);
+        }
+        let values = ContextValues { revision: merged.revision, fields: merged.fields.clone() };
+        self.scopes.insert(scope_id.to_owned(), merged);
+        Ok(values)
+    }
+
     pub fn session_state(&self) -> Option<Value> {
         self.routing_state.clone()
     }

@@ -362,8 +362,18 @@ impl Run {
         self.lease.as_ref().map_or(0, |l| l.fence().version)
     }
 
-    /// The run's writes, as the core composes them.
+    /// The run's writes, as the core composes them. Under the lease the run's loaded scopes are
+    /// the stored ones: a scope write staged at another revision is refused before it is sent.
     pub fn writes(&self, opts: CommitOptions) -> Result<Commit, StorageError> {
+        for write in self.scope_writes.iter().filter(|_| self.lease.is_some()) {
+            let loaded = self.context_scopes.iter().find(|s| s.scope_id == write.scope.scope_id);
+            if loaded.map_or(0, |scope| scope.revision) != write.expected_revision {
+                return Err(StorageError::VersionConflict {
+                    partition_key: self.partition_key.name().to_owned(),
+                    expected: write.expected_revision,
+                });
+            }
+        }
         let mut commit = run_commit(RunWrites {
             run_id: &self.run_id,
             task_id: &self.task_id,

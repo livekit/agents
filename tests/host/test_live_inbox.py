@@ -12,7 +12,14 @@ from typing import cast
 
 import httpx
 
-from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
+from livekit.agents import (
+    Agent,
+    APIStatusError,
+    InputRequired,
+    RunContext,
+    SessionState,
+    persisted,
+)
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
 from livekit.agents._generated.tool_context import UPDATE_TEMPLATE
 from livekit.agents.a2a import A2ASessionContext
@@ -214,6 +221,39 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+@dataclass
+class Desk:
+    session: SessionState = persisted(default_factory=SessionState)
+
+
+async def test_live_sources_that_each_save_their_context_all_complete(a2a_door: Door) -> None:
+    """Two sources of one live owner each load and save the context: the side question's save
+    commits first, and the held booking's save still commits once it is released."""
+    service = BookingService()
+    agent = front_desk(service)
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        await ctx.store.save_context(app)
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        thread = booking.task["contextId"]
+        side = (
+            await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
+        ).json()
+        assert side["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        service.gate.set()
+        await until(lambda: booking.reader.done(), "the booking task did not settle on release")
+
+    assert booking.final()["status"]["state"] == "TASK_STATE_COMPLETED", booking.final()
 
 
 async def test_a_released_tool_reads_as_still_running_while_its_caller_reads_the_words(
