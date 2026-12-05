@@ -451,6 +451,8 @@ pub struct TaskMachine {
     history_end: f64,
     turn: Option<Turning>,
     failing: Option<Failing>,
+    /// The row a reader brought: its answer when the take fails.
+    read: Option<Box<TaskRow>>,
 }
 
 impl TaskMachine {
@@ -500,6 +502,7 @@ impl TaskMachine {
             history_end: 0.0,
             turn: None,
             failing: None,
+            read: None,
         }
     }
 
@@ -559,6 +562,7 @@ impl TaskMachine {
             A2aTaskEvent::Read(row) if self.phase == Phase::New => {
                 let unanswered = row.status == TaskState::Working && !answered(&row);
                 if unanswered && row.partition_key == self.partition_key {
+                    self.read = Some(row);
                     Ok(Some(self.recovery_open(Recovery::Read)))
                 } else {
                     Err(Finish::Answer(Box::new(Answer::row(

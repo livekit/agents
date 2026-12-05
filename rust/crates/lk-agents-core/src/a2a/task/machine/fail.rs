@@ -169,6 +169,11 @@ impl TaskMachine {
                 Phase::Run { path: Path::Recovery(Recovery::Read), step: RunStep::Open },
                 StorageError::Rejected { .. },
             ) => self.answer_task(None),
+            (Phase::Run { path: Path::Recovery(Recovery::Read), step: RunStep::Open }, _) => {
+                // the take failed any other way: the reader gets the row it read
+                let row = self.read.take().map(|row| *row);
+                return Err(Finish::Answer(Box::new(Answer::row(self.task_id.clone(), row, None))));
+            }
             (Phase::Run { step: RunStep::Open, .. }, StorageError::Rejected { .. }) => {
                 return Ok(self.poll(now));
             }

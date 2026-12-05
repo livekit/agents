@@ -876,6 +876,26 @@ fn a_read_refused_by_a_live_holder_answers_the_row() {
     );
 }
 
+/// A reader's take that fails any other way answers the row it read, as a read did before.
+#[test]
+fn a_read_whose_take_fails_answers_the_row_it_read() {
+    let lost = lk_agents_abi::storage::Unacknowledged::sent("lost");
+    let failures = [
+        StorageError::Unavailable(lk_agents_abi::storage::Unapplied::local("down")),
+        StorageError::Uncertain(lost),
+    ];
+    for failure in failures {
+        let mut m = machine(Policy::Queue);
+        let working = row(TaskState::Working);
+        m.handle(A2aTaskEvent::Read(Box::new(working.clone())), Duration::ZERO);
+
+        let effects = at(&mut m, Duration::ZERO, Err(failure));
+
+        let answer = matches!(&effects[..], [A2aTaskEffect::Finished(Ok(Answer { task: Some(t), .. }))] if *t == working);
+        assert!(answer, "{effects:?}");
+    }
+}
+
 /// A row no turn owes an answer, or another partition's, is answered without a run.
 #[test]
 fn a_read_of_a_row_nobody_owes_opens_nothing() {
