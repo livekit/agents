@@ -597,18 +597,8 @@ async fn a_change_racing_the_tasks_end(backend: Backend, method: &str) {
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
     let (task, first, change) = change_first(&door, method).await;
+    let receipt = receipt(&store, &task.context_id, "change").await;
     let thread = store.storage.open(&task.context_id).await.unwrap();
-    let partition = thread.partition("desk");
-    let receipt = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(row) = partition.task_for_message("change").await.unwrap() {
-                return row.task_id;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the change is received");
 
     host.open("first");
     while next_event(&first).await.is_some() {}

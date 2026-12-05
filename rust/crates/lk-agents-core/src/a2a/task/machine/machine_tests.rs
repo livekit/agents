@@ -695,7 +695,8 @@ fn a_message_naming_a_running_task_is_refused_at_admission() {
     assert!(matches!(admitted, Err(Finish::Error(StorageError::Invalid(_)))), "{admitted:?}");
 }
 
-/// A merged batch whose last message names an ended task runs without that message.
+/// A merged batch whose last message names an ended task runs without that message; an earlier
+/// row naming a task is open point 2, not covered here.
 #[test]
 fn a_refused_message_leaves_the_rest_of_its_batch_to_run() {
     let mut m = continuing(Policy::Batch, Some("ended"));

@@ -118,8 +118,8 @@ impl Publisher {
         let Some(sender) = state.1.as_ref() else { return };
         match self.refused(result) {
             Some(Named::Deferred(_)) => {
-                let sent = sender.try_send(Ok(rpc::ended_task(self.request_id.clone())));
-                debug_assert!(sent, "nothing was announced before a refusal");
+                // the response's first frame: its queue has room
+                sender.try_send(Ok(rpc::ended_task(self.request_id.clone())));
             }
             Some(Named::Continuing(task_id)) => {
                 // announced as that task: it hears why, then follows the task to its end

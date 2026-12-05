@@ -215,8 +215,8 @@ impl TaskMachine {
         Ok(Some(operation))
     }
 
-    /// Stage transport task correlation. Human response admission belongs to the owner. A
-    /// refused message leaves the turn: alone, the turn ends rejected with no handler.
+    /// Stages the message's correlation, or its refusal, which leaves a merged batch to run on
+    /// and ends a lone message's turn rejected with no handler.
     fn prepare(&mut self, target: Option<&TaskRow>) -> Operation {
         let turn = self.turn.as_mut().expect("a turn is running");
         let last = turn.batch.last().expect("a turn has a message");
