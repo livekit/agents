@@ -406,6 +406,29 @@ async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
         assert list(restaurant.tasks.values()) == [table]
 
 
+@pytest.mark.choice(
+    "C1: a change to a task running on a desk that takes one message at a time may wait, "
+    "replace the task or be refused; this scenario expects refused"
+)
+async def test_c1_a_change_refused_by_a_queue_desk_leaves_the_running_task_heard(
+    world: World,
+) -> None:
+    restaurant = world.desk("restaurant")
+    async with world.call() as call:
+        await call.say("Find a table on Friday for six", starts=restaurant)
+        table = await restaurant.task()
+        await table.update("Looking for a table on Friday.")
+        assert await call.hear() == "Looking for a table on Friday."
+
+        await call.say("Make it Saturday", changes=table)
+        # the wording is the model's; the desk's reason is what it has to work from
+        assert "the task is running" in await call.hear()
+        assert await table.received(now=True) == ["Find a table on Friday for six"]
+        await table.finish("Your table for six on Friday is booked.")
+        assert await call.hear() == "Your table for six on Friday is booked."
+        assert list(restaurant.tasks.values()) == [table]
+
+
 async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
     world: World,
 ) -> None:
