@@ -399,6 +399,8 @@ async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
 
         await call.say("Make it Saturday", changes=table)
         assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        # the desk's reply to the change is progress of the task it joined
+        assert await call.hear() == "Noted: Make it Saturday"
         await table.finish("Your table for six on Saturday is booked.")
         assert await call.hear() == "Your table for six on Saturday is booked."
         assert list(restaurant.tasks.values()) == [table]
@@ -450,6 +452,7 @@ async def test_c4_a_change_for_one_task_reaches_only_that_task(world: World) -> 
 
         await call.say("Seven people for Friday", changes=friday)
         assert await friday.received() == ["Book dinner on Friday", "Seven people for Friday"]
+        assert await call.hear() == "Noted: Seven people for Friday"
         await friday.finish("Your table for seven on Friday is booked.")
         assert await call.hear() == "Your table for seven on Friday is booked."
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]

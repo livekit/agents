@@ -207,6 +207,7 @@ async def test_c4_a_change_for_one_desks_task_leaves_the_other_desk_working(
 
         await call.say("Make the flight Wednesday", changes=flight)
         assert await flight.received() == ["Book a flight to Lisbon", "Make the flight Wednesday"]
+        assert await call.hear() == "Noted: Make the flight Wednesday"
         await flight.finish(FLIGHT_BOOKED)
         assert await call.hear() == FLIGHT_BOOKED
         assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
