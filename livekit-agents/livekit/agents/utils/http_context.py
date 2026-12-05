@@ -5,16 +5,12 @@ import contextvars
 import functools
 import os
 import ssl
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 
 import aiohttp
 import certifi
 
 from ..log import logger
-
-_ClientFactory = Callable[[], aiohttp.ClientSession]
-_ContextVar = contextvars.ContextVar[_ClientFactory | None]("agent_http_session")
-
 
 def _has_system_trust_store() -> bool:
     """Whether OpenSSL's default verify paths resolve to something on disk.
@@ -72,12 +68,18 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
-def _new_session_ctx() -> _ClientFactory:
-    g_session: aiohttp.ClientSession | None = None
+class _ClientFactory:
+    def __init__(self) -> None:
+        self.active = True
+        self._session: aiohttp.ClientSession | None = None
 
-    def _new_session() -> aiohttp.ClientSession:
-        nonlocal g_session
-        if g_session is None or g_session.closed:
+    def __call__(self) -> aiohttp.ClientSession:
+        if not self.active:
+            raise RuntimeError(
+                "The HTTP session context has closed; use http_context.open() "
+                "to establish a new context."
+            )
+        if self._session is None or self._session.closed:
             logger.debug("http_session(): creating a new httpclient ctx")
 
             from ..job import get_job_context
@@ -92,11 +94,24 @@ def _new_session_ctx() -> _ClientFactory:
                 keepalive_timeout=120,  # the default is only 15s
                 ssl=_create_ssl_context(),
             )
-            g_session = aiohttp.ClientSession(proxy=http_proxy, connector=connector)
-        return g_session
+            self._session = aiohttp.ClientSession(proxy=http_proxy, connector=connector)
+        return self._session
 
-    _ContextVar.set(_new_session)
-    return _new_session
+    async def aclose(self) -> None:
+        # ContextVar copies share this factory. Mark it inactive before awaiting
+        # cleanup so inherited contexts cannot recreate an unowned session.
+        self.active = False
+        if self._session is not None:
+            await self._session.close()
+
+
+_ContextVar = contextvars.ContextVar[_ClientFactory | None]("agent_http_session")
+
+
+def _new_session_ctx() -> _ClientFactory:
+    factory = _ClientFactory()
+    _ContextVar.set(factory)
+    return factory
 
 
 def http_session() -> aiohttp.ClientSession:
@@ -119,8 +134,8 @@ async def _close_http_ctx() -> None:
     val = _ContextVar.get(None)
     if val is not None:
         logger.debug("http_session(): closing the httpclient ctx")
-        await val().close()
         _ContextVar.set(None)
+        await val.aclose()
 
 
 @contextlib.asynccontextmanager
@@ -133,7 +148,8 @@ async def open() -> AsyncIterator[aiohttp.ClientSession]:  # noqa: A001
 
     If an http session context is already bound (nested call, or already set up
     by the worker), this is a no-op pass-through — the existing session is
-    yielded and left untouched on exit.
+    yielded and left untouched on exit. If an inherited context's owner has
+    already closed, explicitly opening a new context creates a new session.
 
     Example::
 
@@ -141,8 +157,9 @@ async def open() -> AsyncIterator[aiohttp.ClientSession]:  # noqa: A001
             async with AgentSession() as session:
                 await session.start(MyAgent())
     """
-    if _ContextVar.get(None) is not None:
-        yield _ContextVar.get()()  # type: ignore[misc]
+    existing = _ContextVar.get(None)
+    if existing is not None and existing.active:
+        yield existing()
         return
 
     factory = _new_session_ctx()
