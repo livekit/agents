@@ -68,6 +68,12 @@ FACTS: tuple[tuple[tuple[str, ...], str], ...] = (
             "correct",
             "is that right",
             "go ahead",
+            "sound right",
+            "a yes",
+            "to be sure",
+            "may i charge",
+            "double-check",
+            "still what",
             "like me to book",
             "shall i book",
             "proceed",
@@ -305,9 +311,9 @@ class Person:
                     break
                 if following.asks or not latest.asks:
                     latest = following
-            answer = self.answer(latest.text) if latest.asks else None
+            answer = self.answer(latest.text) if "?" in latest.text else None
             if answer is None and latest.offers:
-                # an offer stated before other news is still picked from
+                # an offer stated without a question, or before other news, is still picked from
                 answer = self.revised.get(CHEAPEST, CHEAPEST)
             if answer is not None:
                 await self.say(answer, latest.channel)

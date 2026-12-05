@@ -57,7 +57,7 @@ def default(
 ) -> list[Any]:
     """A reply as a list of parts: text, or `{"call": name, "arguments": {...}}`."""
     if role == "router":
-        return [_route(director, chat_ctx, tools)]
+        return [_route(director, agent, chat_ctx, tools)]
     if role == "desk":
         return _desk(director, agent, chat_ctx, tools)
     return _front(director, chat_ctx, tools)
@@ -199,22 +199,35 @@ def _routed_utterance(director: Director, text: str, history: list[dict[str, Any
     return director.meant(text, occurrence)
 
 
-def _route(director: Director, chat_ctx: ChatContext, tools: list[str]) -> dict[str, Any]:
+def _route(
+    director: Director, agent: str, chat_ctx: ChatContext, tools: list[str]
+) -> dict[str, Any]:
     prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
     if "route_remote_call" in tools:
         return _route_call(director, prompt)
     if "route_input_response" in tools:
-        return _route_input(director, prompt)
+        return _route_input(director, agent, prompt)
     raise PolicyFailure(f"no routing tool among {tools}")
 
 
-def _route_input(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
+def _route_input(director: Director, agent: str, prompt: dict[str, Any]) -> dict[str, Any]:
     """Pick the presented questions the tasks the person answers asked; a cancelled task's
-    question may be offered or not."""
+    question may be offered or not. A desk's router is not told which task a message came
+    on, so for a message on a task it is offered that task's questions only."""
     text = prompt["latest_message"]
     utterance = _routed_utterance(director, text, prompt["history"])
     if utterance.unclear:
         return {"call": "route_input_response", "arguments": {"candidates": [], "unclear": True}}
+    if agent in director.desks:
+        served = set(director.desks[agent].tasks.values())
+        aimed = utterance.answers + utterance.changes + utterance.cancels
+        on = {reached for task in aimed for reached in task.lineage} & served
+        questions = [c["question"] for c in prompt["candidates"]]
+        if on and len(questions) > len(on):
+            raise PolicyFailure(
+                f"the {agent} desk's router is offered {questions} for {text!r}, which came on "
+                f"{len(on)} task(s): nothing in the request says which task it came on"
+            )
     picked: list[int] = []
     for task in utterance.answers:
         asked = [question for reached in task.lineage for question in reached.asked]
