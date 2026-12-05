@@ -82,12 +82,23 @@ FACTS: tuple[tuple[tuple[str, ...], str], ...] = (
     ),
     (("card", "amex"), "The Visa."),
     (
-        ("which one", "which would", "either", "prefer", "option", "cheapest", "$", "dollar"),
+        (
+            "which one",
+            "which would",
+            "either",
+            "one of th",
+            "prefer",
+            "option",
+            "cheapest",
+            "$",
+            "dollar",
+        ),
         CHEAPEST,
     ),
+    (("anything else",), "No, thank you."),
     (("check in", "check-in", "checking in", "night", "guest", "room", "stay"), STAY),
     (("from", "city", "when", "day", "date", "how many", "travel", "return", "fly", "leav"), TRIP),
-    (("anything else", "also", "as well", "need a hotel"), "No, thank you."),
+    (("also", "as well", "need a hotel"), "No, thank you."),
     (("name",), "Alex Morgan."),
 )
 PHRASES = {
@@ -144,7 +155,8 @@ class Perceived:
         """Fares or rooms to pick from, asked for or only stated."""
         lowered = self.text.lower()
         prices = lowered.count("$") + lowered.count("dollar")
-        return prices > 1 or bool(prices and " or " in lowered) or "cheapest" in lowered
+        several = any(word in lowered for word in (" or ", "option", "another"))
+        return prices > 1 or bool(prices and several) or "cheapest" in lowered
 
     @property
     def asks(self) -> bool:
