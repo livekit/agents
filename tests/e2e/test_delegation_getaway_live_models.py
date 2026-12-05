@@ -61,7 +61,19 @@ CHEAPEST = "The cheapest, please."
 
 # what the person answers, by the words of what was asked; the first row that matches wins
 FACTS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("yes or no", "confirm", "go ahead", "like me to book", "shall i book", "proceed"), "Yes."),
+    (
+        (
+            "yes or no",
+            "confirm",
+            "correct",
+            "is that right",
+            "go ahead",
+            "like me to book",
+            "shall i book",
+            "proceed",
+        ),
+        "Yes.",
+    ),
     (("card", "amex"), "The Visa."),
     (("which one", "which would", "prefer", "option", "cheapest", "$", "dollar"), CHEAPEST),
     (("check in", "check-in", "checking in", "night", "guest", "room", "stay"), STAY),
@@ -119,12 +131,15 @@ class Perceived:
     known: frozenset[str]
 
     @property
-    def asks(self) -> bool:
-        """A question, or an offer of fares or rooms to pick from."""
+    def offers(self) -> bool:
+        """Fares or rooms to pick from, asked for or only stated."""
         lowered = self.text.lower()
         prices = lowered.count("$") + lowered.count("dollar")
-        offer = prices > 1 or (prices and " or " in lowered) or "cheapest" in lowered
-        return "?" in lowered or offer
+        return prices > 1 or bool(prices and " or " in lowered) or "cheapest" in lowered
+
+    @property
+    def asks(self) -> bool:
+        return "?" in self.text or self.offers
 
 
 @dataclass
@@ -288,6 +303,9 @@ class Person:
                 if following.asks or not latest.asks:
                     latest = following
             answer = self.answer(latest.text) if latest.asks else None
+            if answer is None and latest.offers:
+                # an offer stated before other news is still picked from
+                answer = self.revised.get(CHEAPEST, CHEAPEST)
             if answer is not None:
                 await self.say(answer, latest.channel)
         return records
