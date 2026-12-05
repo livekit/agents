@@ -325,6 +325,33 @@ async def test_transcription_output_holds_text_until_it_has_a_participant() -> N
     await output.aclose()
 
 
+async def test_roomio_close_releases_transcription_waiting_for_connection() -> None:
+    room = _FakeRoom()
+    room.connected = False
+    room.local_participant.stream_text = AsyncMock()
+    room_io = RoomIO(
+        AgentSession(vad=None),
+        room,
+        options=RoomOptions(audio_input=False, audio_output=False, text_output=True),
+    )
+    await room_io.start()
+    output = room_io.transcription_output
+    assert output is not None
+
+    capture = asyncio.create_task(output.capture_text("hello"))
+    await asyncio.sleep(0)
+    assert not capture.done()
+
+    await room_io.aclose()
+    done, pending = await asyncio.wait([capture], timeout=0.1)
+    await utils.aio.cancel_and_wait(*pending)
+
+    assert capture in done, "closing RoomIO left transcription capture waiting"
+    await capture
+    await asyncio.wait_for(output.capture_text("late text"), timeout=0.1)
+    room.local_participant.stream_text.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_update_agent_state_speaking_before_room_connects() -> None:
     class _UnconnectedRoom(_FakeRoom):
