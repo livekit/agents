@@ -312,6 +312,7 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(world: Wor
         # the wording is the model's; a replay of the confirmation is not an explanation
         assert await call.hear() != CANCELLED
         assert await flight.received(now=True) == ["Book a flight to Lisbon"]
+        assert list(flights.tasks.values()) == [flight]
 
 
 async def test_q7_a_cut_off_question_is_asked_again(world: World) -> None:
