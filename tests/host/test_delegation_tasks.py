@@ -641,7 +641,7 @@ async def test_parallel_calls_for_one_reserved_answer_succeed_without_sending_it
                 "Which date?",
                 [
                     tool_call("travel", request="Friday, please.", call_id="first-answer"),
-                    tool_call("travel", request="Friday works.", call_id="second-answer"),
+                    tool_call("travel", request="Friday, please.", call_id="second-answer"),
                 ],
                 "Booked for Friday.",
             ]

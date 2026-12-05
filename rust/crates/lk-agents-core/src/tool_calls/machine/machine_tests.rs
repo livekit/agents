@@ -1,5 +1,8 @@
 use super::*;
 use crate::delegation::remote::facts::ALREADY_TRACKED;
+use lk_agents_abi::delegation::remote::RemoteTaskRef;
+use lk_agents_abi::session::{InputCandidate, InputRequestRef};
+use lk_agents_abi::{ChatMessage, Role};
 use serde_json::json;
 use std::time::SystemTime;
 
@@ -177,15 +180,20 @@ fn remote_tool() -> FunctionToolInfo {
     tool
 }
 
-/// Makes the calls as one model step and prepares each the host is asked to: the calls executed.
-fn one_step(tool: FunctionToolInfo, arguments: &[&str]) -> (ToolCalls, Vec<CallId>) {
+/// Makes the calls as one model step with the person's offered responses and prepares each the
+/// host is asked to: the calls executed.
+fn one_step(
+    tool: FunctionToolInfo,
+    arguments: &[&str],
+    offered: &[InputCandidate],
+) -> (ToolCalls, Vec<CallId>) {
     let tools = [tool];
     let mut calls = ToolCalls::new(BTreeSet::new());
     let mut fx = Vec::new();
     for (n, raw) in (0..).zip(arguments) {
         let mut call = item(&format!("c{n}"), json!({}));
         call.arguments = (*raw).into();
-        calls.add(CallId(n), call, &tools, &mut fx);
+        calls.add_with_offers(CallId(n), call, &tools, Some(offered), &mut fx);
     }
     let prepares: Vec<(CallId, Map<String, Value>)> = fx
         .iter()
@@ -217,7 +225,7 @@ fn one_step(tool: FunctionToolInfo, arguments: &[&str]) -> (ToolCalls, Vec<CallI
 
 #[test]
 fn a_repeated_remote_call_in_one_step_settles_with_the_tracked_fact() {
-    let (calls, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"a"}"#]);
+    let (calls, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"a"}"#], &[]);
     assert_eq!(executed, [CallId(0)]);
     let outcome = calls.settled(CallId(1)).map(|settled| &settled.outcome);
     assert!(
@@ -229,19 +237,52 @@ fn a_repeated_remote_call_in_one_step_settles_with_the_tracked_fact() {
 #[test]
 fn remote_arguments_are_compared_as_json_values() {
     let (_, executed) =
-        one_step(remote_tool(), &[r#"{"id":"a","n":1}"#, r#"{ "n": 1, "id": "a" }"#]);
+        one_step(remote_tool(), &[r#"{"id":"a","n":1}"#, r#"{ "n": 1, "id": "a" }"#], &[]);
     assert_eq!(executed, [CallId(0)]);
 }
 
 #[test]
 fn a_remote_call_with_other_arguments_executes() {
-    let (_, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"b"}"#]);
+    let (_, executed) = one_step(remote_tool(), &[r#"{"id":"a"}"#, r#"{"id":"b"}"#], &[]);
     assert_eq!(executed, [CallId(0), CallId(1)]);
 }
 
 #[test]
 fn repeated_local_calls_in_one_step_both_execute() {
     let tool = tool(DuplicateMode::Allow, DuplicateScope::Name);
-    let (_, executed) = one_step(tool, &[r#"{"id":"a"}"#, r#"{"id":"a"}"#]);
+    let (_, executed) = one_step(tool, &[r#"{"id":"a"}"#, r#"{"id":"a"}"#], &[]);
+    assert_eq!(executed, [CallId(0), CallId(1)]);
+}
+
+#[test]
+fn a_repeat_of_a_refused_remote_call_is_not_tracked() {
+    let tools = [remote_tool()];
+    let mut calls = ToolCalls::new(BTreeSet::new());
+    let mut fx = Vec::new();
+    calls.add(CallId(0), item("c0", json!({"id": "a"})), &tools, &mut fx);
+    let refused = PrepareFailure::Refused("unknown task_id".into());
+    calls.prepare_failed(CallId(0), refused, &tools, std::iter::empty(), &[], &mut fx);
+    fx.clear();
+    calls.add(CallId(1), item("c1", json!({"id": "a"})), &tools, &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(e, ToolCallEffect::Prepare { call: CallId(1), .. })),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn identical_remote_calls_with_offered_responses_are_each_routed() {
+    let answer = |request: &str| InputCandidate {
+        reference: InputRequestRef::RemoteTask {
+            remote_id: "booking-service".into(),
+            task: RemoteTaskRef { context_id: "ctx".into(), task_id: "booking".into() },
+            request_id: request.into(),
+        },
+        question: "How many people?".into(),
+        presentation: ChatMessage::text("q", Role::Assistant, "How many?", SystemTime::UNIX_EPOCH),
+        response: Some(ChatMessage::text("h", Role::User, "Six", SystemTime::UNIX_EPOCH)),
+    };
+    let offered = [answer("friday"), answer("saturday")];
+    let (_, executed) = one_step(remote_tool(), &[r#"{"id":"six"}"#, r#"{"id":"six"}"#], &offered);
     assert_eq!(executed, [CallId(0), CallId(1)]);
 }

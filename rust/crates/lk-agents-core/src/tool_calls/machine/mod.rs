@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use crate::llm::tool_arguments;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::llm::provider_format::tools::{DuplicateMode, DuplicateScope};
-use lk_agents_abi::llm::tool_executor::{Approval, ToolOutcome};
+use lk_agents_abi::llm::tool_executor::{Approval, RemoteReport, ToolOutcome};
 use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::{ChatItem, FunctionCall, ToolSpec};
 use serde_json::{Map, Value};
@@ -242,11 +242,34 @@ impl ToolCalls {
         let tool = find(tools, &item.name);
         let remote = tool.is_some_and(|tool| tool.remote.is_some() && tool.local_agent.is_none());
         let arguments = serde_json::from_str::<Value>(&item.arguments).ok();
-        // repetition within one step is not another request: the earlier call carries the work
+        // with a response offered to this remote, routing tells identical calls apart
+        let remote_id = tool.and_then(|tool| tool.remote.as_deref());
+        let answers_offered = offered.is_none_or(|offered| {
+            offered.iter().any(|candidate| {
+                candidate.response.is_some()
+                    && candidate
+                        .reference
+                        .remote()
+                        .is_some_and(|(owner, ..)| Some(owner) == remote_id)
+            })
+        });
+        // repetition within one step is not another request when an earlier call carries the work
         let repeated = remote
+            && !answers_offered
             && arguments.is_some()
             && self.calls.iter().any(|earlier| {
-                earlier.item.name == item.name
+                let carries = match &earlier.phase {
+                    Phase::Preparing { .. }
+                    | Phase::Recovering
+                    | Phase::Admitting { .. }
+                    | Phase::ReadingBack { .. }
+                    | Phase::Running { .. } => true,
+                    Phase::Settled(_) => crate::tool_calls::remote_report(&earlier.item)
+                        .is_some_and(|report| report != RemoteReport::Failed),
+                    Phase::Refusing { .. } | Phase::Validating => false,
+                };
+                carries
+                    && earlier.item.name == item.name
                     && serde_json::from_str::<Value>(&earlier.item.arguments).ok() == arguments
             });
         let phase = if repeated {
