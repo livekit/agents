@@ -107,7 +107,8 @@ async def front_desk(ctx: JobContext) -> None:
         ],
     )
     confirming = clinic.appointments[0]
-    session.on("close", lambda _: ctx.delete_room())
+    if not sim:
+        session.on("close", lambda _: ctx.delete_room())
     if not ctx.is_fake_job():
         # a live line: the console's text turns have no silence to check on
         check_in_when_user_away(session)
