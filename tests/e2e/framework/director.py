@@ -83,10 +83,10 @@ class Task:
         return f"{self.desk.name}#{self.number}"
 
     @property
-    def waits(self) -> bool:
-        """Its tool returned a question and was not called since."""
+    def idle(self) -> bool:
+        """Its tool returned a question or a result and was not called since."""
         handed = self._handed
-        return self._stepping == 0 and handed is not None and handed.kind == "ask"
+        return self._stepping == 0 and handed is not None and handed.kind in ("ask", "result")
 
     @property
     def lineage(self) -> list[Task]:

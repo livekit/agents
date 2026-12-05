@@ -60,7 +60,7 @@ async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(world: World) -
     async with world.call() as call:
         await call.say("Book a flight to Lisbon", starts=travel)
         flight = await travel.task()
-        # progress first: a live turn held without it fails worker-lost on its own
+        # the tool reports and is released: the desk's model is free when the change arrives
         await flight.update("Searching flights to Lisbon.")
         assert await call.hear() == "Searching flights to Lisbon."
 
@@ -393,7 +393,7 @@ async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
     async with world.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
-        # progress first: a live turn held without it fails worker-lost on its own
+        # the tool reports and is released: the desk's model is free when the change arrives
         await table.update("Looking for a table on Friday.")
         assert await call.hear() == "Looking for a table on Friday."
 
@@ -403,6 +403,25 @@ async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
         assert await call.hear() == "Noted: Make it Saturday"
         await table.finish("Your table for six on Saturday is booked.")
         assert await call.hear() == "Your table for six on Saturday is booked."
+        assert list(restaurant.tasks.values()) == [table]
+
+
+async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_task_ends(
+    world: World,
+) -> None:
+    restaurant = world.desk("restaurant", inbox="live")
+    async with world.call() as call:
+        await call.say("Find a table on Friday for six", starts=restaurant)
+        table = await restaurant.task()
+        # the tool reports nothing: the desk's model is still in it when the change arrives
+        await call.say("Make it Saturday", changes=table)
+        assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        await table.finish("Your table for six on Friday is booked.")
+        assert await call.hear() == "Your table for six on Friday is booked."
+        assert await table.state() == "working"
+        await table.finish("Your table for six on Saturday is booked.")
+        assert await call.hear() == "Your table for six on Saturday is booked."
+        await table.reached("completed")
         assert list(restaurant.tasks.values()) == [table]
 
 

@@ -261,10 +261,11 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
     """A desk hands each message to its tool and reports what the tool returned. The person's
     words for a task it started on a lower desk go to that task, an answer only once one of that
     task's questions is in the request, and a tool output asking to hand a request over is a
-    call to that desk. A change to a task of its own is acknowledged unless that task waits on
-    its question: its tool call still holds the task, and a second call would wait for steps the
-    test gives the first. On a live desk the tool's final output replaces its progress in place, also
-    after later messages, so the output to report is any the desk has not said yet."""
+    call to that desk. A change to a task of its own is acknowledged while a call of its tool
+    holds the task, since a second call would wait for steps the test gives the first; once the
+    tool returned, the change is a new call. On a live desk the tool's final output replaces its
+    progress in place, also after later messages, so the output to report is any the desk has
+    not said yet."""
     last = chat_ctx.items[-1]
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
@@ -299,7 +300,7 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
                     )
             if below:
                 return [_by_id(task, text, chat_ctx, tools) for task in below]
-            if any(task.desk.name == agent and not task.waits for task in utterance.changes):
+            if any(task.desk.name == agent and not task.idle for task in utterance.changes):
                 return [f"Noted: {text}"]
         return [{"call": "work", "arguments": {"request": text}}]
     handed = HANDED_OVER.fullmatch(last.output) if last.type == "function_call_output" else None
