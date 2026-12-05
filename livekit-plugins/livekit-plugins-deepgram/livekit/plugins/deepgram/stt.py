@@ -566,8 +566,11 @@ class SpeechStream(stt.SpeechStream):
             self._opts.punctuate = punctuate
         if is_given(smart_format):
             self._opts.smart_format = smart_format
-        if is_given(sample_rate):
-            self._opts.sample_rate = sample_rate
+        if is_given(sample_rate) and sample_rate != self._opts.sample_rate:
+            # the base stream resamples input to the rate it was created with
+            logger.warning(
+                "sample_rate is fixed for an active stream, keeping %d Hz", self._opts.sample_rate
+            )
         if is_given(no_delay):
             self._opts.no_delay = no_delay
         if is_given(endpointing_ms):
