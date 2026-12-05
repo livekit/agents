@@ -1,3 +1,4 @@
+pub(crate) mod hub;
 pub mod serve;
 pub(crate) mod stream;
 
@@ -39,6 +40,8 @@ const RESPONSE_CAPACITY: usize = 64;
 struct TurnCall {
     host_context: Option<lk_agents_abi::HostRef>,
     span: Option<telemetry::SpanContext>,
+    /// Ends the request's response.
+    end: CancellationToken,
 }
 /// The transport's database frame ceiling also bounds one decoded door payload.
 pub const MAX_PAYLOAD_BYTES: usize = 16 << 20;
@@ -64,6 +67,8 @@ struct Inner {
     options: lk_agents_core::a2a::TurnOptions,
     /// The namespace's A2A work, which counts this door's operations too.
     owner: Arc<TaskSet>,
+    /// The responses of this worker's requests, by the task each follows.
+    hub: Arc<hub::Hub>,
     clock: Arc<dyn lk_agents_abi::Clock>,
     spawner: fn() -> Result<Arc<dyn Spawner>, ProcessError>,
     tracer: telemetry::Tracer,
@@ -95,6 +100,7 @@ impl A2ADoor for Door {
             inner: Arc::new(Inner {
                 server: server.as_ref().map(Arc::downgrade),
                 owner: namespace.a2a_tasks(),
+                hub: Arc::default(),
                 namespace,
                 endpoint_name: config.endpoint.name.clone(),
                 partition_key: config.partition_key,
@@ -196,12 +202,13 @@ impl Door {
         };
         let inner = self.inner.clone();
         let ownership = self.inner.owner.track("a2a operation");
+        let end = cancel.clone();
         self.tasks.spawn(&*self.spawner, "a2a operation", async move {
             let _ownership = ownership;
             let _admission = admission;
             let id = request.id.clone();
-            if let Err(error) =
-                inner.execute(request, principal, sender.clone(), host_context, parent).await
+            let call = TurnCall { host_context, span: None, end };
+            if let Err(error) = inner.execute(request, principal, sender.clone(), call, parent).await
                 && !sender.try_send(match error {
                     DoorError::Storage(error) => Ok(rpc::storage_failure(id, &error)),
                     auth => Err(auth),
@@ -224,11 +231,13 @@ impl Response {
     pub fn streaming(&self) -> bool {
         self.streaming
     }
+    /// The next frame; once the response ended, `None` after the frames it already holds.
     pub async fn next(&self) -> Result<Option<DoorFrame>, DoorError> {
         let mut receiver = self.receiver.lock().await;
         tokio::select! {
-            _ = self.cancel.cancelled() => Ok(None),
+            biased;
             item = receiver.recv() => item.transpose(),
+            _ = self.cancel.cancelled() => Ok(None),
         }
     }
     pub async fn aclose(&self) {
@@ -261,7 +270,7 @@ impl Inner {
         request: Request,
         principal: AuthPrincipal,
         sender: Sender,
-        host_context: Option<lk_agents_abi::HostRef>,
+        call: TurnCall,
         parent: Option<telemetry::Cx>,
     ) -> Result<(), DoorError> {
         let id = request.id;
@@ -276,7 +285,7 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
-                let call = TurnCall { host_context, span: span.cx().span() };
+                let call = TurnCall { span: span.cx().span(), ..call };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
                 let sent = sent.await;
@@ -424,12 +433,14 @@ impl Inner {
             context.clone(),
             continuing,
             streaming.then_some(sender.clone()),
+            call.end,
         ));
         let turn = Turn {
             server: self.server.clone(),
             namespace: Some(self.namespace.clone()),
             endpoint: Some(self.endpoint_name.clone()),
             publisher: Some(publisher.clone()),
+            hub: Some(self.hub.clone()),
             host_context: call.host_context,
             span: call.span,
             cancels: self.owner.clone(),

@@ -5,6 +5,7 @@ use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
 use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use lk_agents_net::clock::unix_now_ms;
 use lk_agents_storage::shortuuid;
@@ -12,12 +13,17 @@ use lk_agents_storage::shortuuid;
 /// A response's frames; a client that stopped reading needs none of them.
 pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
 
+/// What a response has said and the observer it still says it to.
+type State = (Publication, Option<Sender>);
+
 pub struct Publisher {
     request_id: JsonRpcId,
     context: String,
     /// The task a continuation names, announced in place of its receipt.
     continuing: Option<String>,
-    state: Mutex<(Publication, Option<Sender>)>,
+    state: Mutex<State>,
+    /// Ends the response once its frames are drained: cancelled when the observer is let go.
+    end: CancellationToken,
 }
 
 impl Publisher {
@@ -26,16 +32,33 @@ impl Publisher {
         context: String,
         continuing: Option<String>,
         sender: Option<Sender>,
+        end: CancellationToken,
     ) -> Self {
         let publication = Publication::new(shortuuid("art_"));
-        Self { request_id, context, continuing, state: Mutex::new((publication, sender)) }
+        Self { request_id, context, continuing, state: Mutex::new((publication, sender)), end }
     }
 
-    async fn emit(&self, events: Vec<StreamResponse>, task_id: &str) {
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// The task this response follows: the one its message continues, else `own`.
+    pub fn follows<'a>(&'a self, own: &'a str) -> &'a str {
+        self.continuing.as_deref().unwrap_or(own)
+    }
+
+    /// Lets go of the observer: the response ends after what it already holds.
+    fn detach(&self, state: &mut State) {
+        if state.1.take().is_some() {
+            self.end.cancel();
+        }
+    }
+
+    /// Hands `events` to the observer without waiting on it: a full one is detached.
+    fn emit(&self, state: &mut State, events: Vec<StreamResponse>, task_id: &str) {
         for event in events {
             let frame = wire::success(self.request_id.clone(), event, None);
-            let mut state = self.state.lock().await;
-            let Some(sender) = state.1.as_ref() else { continue };
+            let Some(sender) = state.1.as_ref() else { return };
             let attached = match wire::deliver(self.request_id.clone(), frame, sender.capacity()) {
                 Delivery::Send(frame) => sender.try_send(Ok(frame)),
                 Delivery::Detach(failure) => {
@@ -46,22 +69,28 @@ impl Publisher {
                 }
             };
             if !attached {
-                state.1 = None;
+                self.detach(state);
             }
         }
     }
 
-    /// The turn's answer and final status.
+    /// The task's answer and final status, once: the response then ends.
     pub async fn finish(&self, result: &TurnResult) {
-        let events = self.state.lock().await.0.finish(result, &self.context, unix_now_ms());
-        self.emit(events, &result.task.task_id).await;
+        let mut state = self.state.lock().await;
+        if state.1.is_none() {
+            return;
+        }
+        let events = state.0.finish(result, &self.context, unix_now_ms());
+        self.emit(&mut state, events, &result.task.task_id);
+        self.detach(&mut state);
     }
 
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
-        let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
-        let announced = self.state.lock().await.0.announce(task_id, &self.context, unix_now_ms());
-        self.emit(announced.into_iter().collect(), task_id).await;
+        let task_id = self.follows(&task.task_id);
+        let mut state = self.state.lock().await;
+        let announced = state.0.announce(task_id, &self.context, unix_now_ms());
+        self.emit(&mut state, announced.into_iter().collect(), task_id);
     }
 
     /// A source-owned exact output. Success means this local A2A observer boundary accepted
@@ -74,6 +103,8 @@ impl Publisher {
         let event =
             TurnEvent::Exact { task_id: task_id.into(), message: Box::new(message.clone()) };
         let mut state = self.state.lock().await;
+        let announced = state.0.announce(task_id, &self.context, unix_now_ms());
+        self.emit(&mut state, announced.into_iter().collect(), task_id);
         let published = state
             .0
             .event(&event, &self.context, shortuuid("msg_"), unix_now_ms())
@@ -99,22 +130,30 @@ impl Publisher {
         if delivered {
             Ok(())
         } else {
-            state.1 = None;
+            self.detach(&mut state);
             Err(lk_agents_abi::errors::HostError::new(
                 "the exact A2A output observer detached before handoff",
             ))
         }
     }
 
-    /// A handler's progress or answer token.
+    /// A handler's progress or answer token; the first event of the task announces it.
     pub async fn event(&self, event: &TurnEvent) {
-        let (TurnEvent::Progress { task_id, .. }
-        | TurnEvent::Exact { task_id, .. }
-        | TurnEvent::Token { task_id, .. }) = event;
-        let published =
-            self.state.lock().await.0.event(event, &self.context, shortuuid("msg_"), unix_now_ms());
-        self.emit(published.into_iter().collect(), task_id).await;
+        let task_id = event_task(event);
+        let mut state = self.state.lock().await;
+        let mut events: Vec<_> =
+            state.0.announce(task_id, &self.context, unix_now_ms()).into_iter().collect();
+        events.extend(state.0.event(event, &self.context, shortuuid("msg_"), unix_now_ms()));
+        self.emit(&mut state, events, task_id);
     }
+}
+
+/// The task an event of a handler belongs to.
+pub fn event_task(event: &TurnEvent) -> &str {
+    let (TurnEvent::Progress { task_id, .. }
+    | TurnEvent::Exact { task_id, .. }
+    | TurnEvent::Token { task_id, .. }) = event;
+    task_id
 }
 
 #[cfg(test)]

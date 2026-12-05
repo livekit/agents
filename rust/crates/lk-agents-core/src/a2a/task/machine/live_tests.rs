@@ -272,6 +272,36 @@ fn a_row_arriving_after_a_release_is_picked_up_alone_and_once() {
     assert_eq!(next, Operation::LiveWait { pause: PARTITION_POLL_PAUSE });
 }
 
+/// Its source still owns the task: a watcher waits for its question or its end.
+#[test]
+fn a_release_leaves_its_task_unanswered() {
+    let (mut machine, source) = owner();
+    let release = LiveTurnReport { working: true, ..report(&source) };
+
+    let Operation::Stage(stage) =
+        step(&mut machine, Completion::Event(HandlerEvent::Managed(Box::new(release))))
+    else {
+        panic!("a release stages its turn")
+    };
+
+    let task = stage.transitions.iter().find(|t| t.task_id == "task_A").expect("its task row");
+    assert_eq!(task.status, TaskState::Working);
+    assert!(!task.patch.answered);
+}
+
+#[test]
+fn a_settled_live_turn_reads_its_task_back_with_its_commit() {
+    let (mut machine, source) = owner();
+    let release = LiveTurnReport { working: true, ..report(&source) };
+    step(&mut machine, Completion::Event(HandlerEvent::Managed(Box::new(release))));
+
+    let Operation::Commit { answer_task, .. } = step(&mut machine, Completion::Done) else {
+        panic!("a settled live turn commits")
+    };
+
+    assert_eq!(answer_task.as_deref(), Some("task_A"));
+}
+
 /// Its handler opens at once; the native conversation owner holds its model turn until the
 /// first turn releases (`session::live`).
 #[test]

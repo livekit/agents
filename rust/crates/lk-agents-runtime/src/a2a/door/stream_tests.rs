@@ -2,6 +2,7 @@ use super::*;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_net::outbox::outbox;
+use tokio_util::sync::CancellationToken;
 
 fn task() -> TaskRow {
     TaskRow {
@@ -29,7 +30,8 @@ fn exact() -> ChatMessage {
 #[tokio::test]
 async fn exact_handoff_keeps_the_source_identity_and_working_state() {
     let (sender, mut receiver) = outbox(8);
-    let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender), Default::default());
     publisher.accepted(&task()).await;
     receiver.recv().await.unwrap().unwrap();
     publisher.exact("task", &exact()).await.unwrap();
@@ -54,7 +56,13 @@ async fn exact_handoff_keeps_the_source_identity_and_working_state() {
 async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
     for slow in [false, true] {
         let (sender, mut receiver) = outbox(2);
-        let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
+        let publisher = Publisher::new(
+            JsonRpcId::Number(1),
+            "trip".into(),
+            None,
+            Some(sender),
+            Default::default(),
+        );
         publisher.accepted(&task()).await;
         if !slow {
             receiver.close();
@@ -73,4 +81,46 @@ async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
         }
         assert!(receiver.recv().await.is_none(), "a refused exact frame was still handed off");
     }
+}
+
+fn event(frame: DoorFrame) -> StreamResponse {
+    let envelope: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+    serde_json::from_value(envelope["result"].clone()).unwrap()
+}
+
+/// The owner can report a task before its request saw the receipt.
+#[tokio::test]
+async fn a_publisher_announces_its_task_on_its_first_event() {
+    let (sender, mut receiver) = outbox(8);
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender), Default::default());
+    let progress = TurnEvent::Progress {
+        task_id: "task".into(),
+        text: "working".into(),
+        reply_required: false,
+    };
+
+    publisher.event(&progress).await;
+
+    let first = receiver.try_recv().expect("the announcement").unwrap();
+    assert!(matches!(event(first), StreamResponse::Task(task) if task.id == "task"));
+    let second = receiver.try_recv().expect("the progress").unwrap();
+    assert!(matches!(event(second), StreamResponse::StatusUpdate(_)));
+}
+
+#[tokio::test]
+async fn a_publisher_ends_once() {
+    let (sender, mut receiver) = outbox(8);
+    let end = CancellationToken::new();
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender), end.clone());
+    let done = TaskRow { status: TaskState::Completed, ..task() };
+    let result = lk_agents_core::a2a::result_for(done, "trip", None);
+
+    publisher.finish(&result).await;
+    while receiver.try_recv().is_ok() {}
+    publisher.finish(&result).await;
+
+    assert!(end.is_cancelled());
+    assert!(receiver.try_recv().is_err(), "a second end sent more frames");
 }

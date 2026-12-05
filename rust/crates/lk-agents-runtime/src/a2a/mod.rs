@@ -8,6 +8,7 @@ use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
+use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
 use lk_agents_core::a2a::task::{
@@ -16,7 +17,7 @@ use lk_agents_core::a2a::task::{
 };
 use lk_agents_core::a2a::{
     HandlerOutput, Message, Policy, TurnContext, TurnHost, TurnOptions, TurnResult,
-    caller_history_of, host_error, resolve_policy,
+    caller_history_of, host_error, resolve_policy, result_for,
 };
 use lk_agents_net::env::{ProcessEnv, ProcessError};
 use lk_agents_net::task::{Leave, TaskSet};
@@ -192,6 +193,8 @@ pub struct Turn {
     /// The response stream, which watches the turn from outside; its identity is independent
     /// of the task's and recorded with submission.
     publisher: Option<Arc<door::stream::Publisher>>,
+    /// The responses following each task, whichever request's run executes it.
+    hub: Option<Arc<door::hub::Hub>>,
     host_context: Option<lk_agents_abi::HostRef>,
     /// The span the handler runs in: the request's `a2a_request`.
     span: Option<telemetry::SpanContext>,
@@ -222,6 +225,7 @@ impl Turn {
             clock,
             opts: options,
             publisher: None,
+            hub: None,
             host_context: None,
             span: None,
             cancels: Arc::default(),
@@ -250,7 +254,9 @@ impl Turn {
             self.thread.id().to_owned(),
             None,
             Some(sender),
+            Default::default(),
         )));
+        self.hub = Some(Arc::default());
         self
     }
 
@@ -289,6 +295,10 @@ impl Turn {
         let wall = wall.as_secs_f64();
         let msg = Message::from_a2a(&message, wall, None)?;
         let task_id = task_id.unwrap_or_else(|| shortuuid("AST_"));
+        // before the task is durable, so no run can report it unobserved
+        if let (Some(hub), Some(publisher)) = (&self.hub, &self.publisher) {
+            hub.follow(publisher.follows(&task_id), publisher);
+        }
         let mut machine =
             TaskMachine::new(self.partition_key.clone(), msg, task_id, &self.opts, wall)
                 .with_endpoint(self.endpoint.clone());
@@ -455,7 +465,16 @@ impl Turn {
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
             Operation::Commit { answer_task, lease, drained_id } => {
-                call.commit(CommitOptions { answer_task, lease, drained_id }).await?
+                let committed =
+                    call.commit(CommitOptions { answer_task, lease, drained_id }).await?;
+                if let (Some(hub), Completion::Committed { task: Some(row), run_id }) =
+                    (&self.hub, &committed)
+                    && (row.terminal() || row.status == TaskState::InputRequired)
+                {
+                    let thread_id = self.thread.id();
+                    hub.finish(thread_id, &result_for(row.clone(), thread_id, Some(run_id))).await;
+                }
+                committed
             }
             Operation::Abandon { outcome, reason } => {
                 self.close_handler(call).await;
@@ -693,17 +712,11 @@ impl Turn {
                 }
                 Some(Read::Checkpoint) => return Ok(HandlerEvent::Checkpoint),
                 Some(Read::Exact(output)) => {
-                    let result = match &self.publisher {
-                        Some(publisher) => publisher.exact(&output.task_id, &output.message).await,
-                        None => Err(lk_agents_abi::errors::HostError::new(
-                            "exact output requires a live A2A observer",
-                        )),
-                    };
-                    output.delivered.resolve(result);
+                    output.delivered.resolve(self.exact(&output.task_id, &output.message).await);
                 }
                 Some(Read::Event(event)) => {
-                    if let Some(publisher) = &self.publisher {
-                        publisher.event(&event).await;
+                    if let Some(hub) = &self.hub {
+                        hub.event(self.thread.id(), &event).await;
                     }
                 }
                 Some(Read::Output(output)) => {
@@ -713,6 +726,20 @@ impl Turn {
                     return Err(StorageError::Invalid("the handler already returned".into()));
                 }
             }
+        }
+    }
+
+    /// A source's exact output, to the responses following its task.
+    async fn exact(
+        &self,
+        task_id: &str,
+        message: &lk_agents_abi::ChatMessage,
+    ) -> Result<(), lk_agents_abi::errors::HostError> {
+        match &self.hub {
+            Some(hub) => hub.exact(self.thread.id(), task_id, message).await,
+            None => Err(lk_agents_abi::errors::HostError::new(
+                "exact output requires a live A2A observer",
+            )),
         }
     }
 

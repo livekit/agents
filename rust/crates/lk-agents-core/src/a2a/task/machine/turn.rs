@@ -186,7 +186,7 @@ impl TaskMachine {
                 }
                 let turn = self.turn.take().expect("a turn is running");
                 if turn.drain {
-                    self.drain_commit()
+                    self.drain_commit(Some(turn.answer_task))
                 } else {
                     self.phase = Phase::Run { path: Path::Main, step: RunStep::Commit };
                     Operation::Commit {
@@ -267,6 +267,8 @@ impl TaskMachine {
         };
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
+        // a released managed turn's tool body runs on under this owner
+        let held = live && self.live.report.as_ref().is_some_and(|report| report.working);
         let own_task = self.task_id.clone();
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -284,6 +286,7 @@ impl TaskMachine {
             answer_canceled,
             continued: turn.continued.as_ref(),
             partition_question,
+            held,
             now: turn.at,
             ids,
         });

@@ -144,6 +144,31 @@ fn batch_preserves_the_callers_continuation_target() {
     assert_eq!(pending, Operation::ReadPending("waiting".into()));
 }
 
+#[test]
+fn a_drain_commit_reads_its_turns_task_back() {
+    let mut m = machine(Policy::Batch);
+    m.phase = Phase::Run { path: Path::Drain, step: RunStep::Pickup };
+    m.pending = Some(1);
+    m.rows = vec![InboxRow {
+        id: 1,
+        task_id: "receipt".into(),
+        message: m.message.to_a2a(),
+        received_at_ms: 10000,
+        message_id: "m".into(),
+        partition_key: "partition_key".into(),
+    }];
+    step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+    step(&mut m, Completion::Tasks(Vec::new()));
+    step(&mut m, Completion::Done);
+    step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(answered("done")))));
+
+    let Operation::Commit { answer_task, .. } = step(&mut m, Completion::Done) else {
+        panic!("a settled drain commits")
+    };
+
+    assert_eq!(answer_task.as_deref(), Some("receipt"));
+}
+
 /// A2A_SEED=310 (worker_lost_only_when_it_died, Task): a turn that lost the database abandoned
 /// its run, releasing the partition, before failing its task; a waiting holder took the partition, found the
 /// task `working` and failed it `worker-lost`. The task fails first, under the lease.

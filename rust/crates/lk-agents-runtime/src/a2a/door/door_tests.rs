@@ -1,6 +1,7 @@
 use super::Admission;
 use super::serve::serve;
 use super::{Door, MAX_PAYLOAD_BYTES};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use lk_agents_abi::worker::http::{
     EndpointRequest, ExchangeError, ExchangeEvent, ExchangeMessage, HttpExchange, HttpScheme,
     RequestHead,
 };
+use lk_agents_net::signal;
 use lk_agents_storage::testing::{Backend, Store};
 use serde_json::{Value, json};
 
@@ -48,16 +50,20 @@ host!(Host, |_ctx, turn| {
     HandlerOutput { output: Some(json!("reply")), ..Default::default() }
 });
 
-host!(AskingHost, |ctx, turn| {
-    let text = ctx
-        .batch
+/// The text of the turn's last message.
+fn text(ctx: &TurnContext) -> &str {
+    ctx.batch
         .last()
         .and_then(|message| message.parts.first())
         .and_then(|part| match part {
             lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } => Some(text.as_str()),
             _ => None,
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+host!(AskingHost, |ctx, turn| {
+    let text = text(ctx);
     turn.progress("answering".into()).await;
     if text == "start" {
         HandlerOutput { input_required: Some("Your name?".into()), ..Default::default() }
@@ -65,6 +71,47 @@ host!(AskingHost, |ctx, turn| {
         HandlerOutput { output: Some(json!(format!("Hello {text}"))), ..Default::default() }
     }
 });
+
+/// A live handler per message text: it reports, checkpoints, and returns once its gate opens.
+struct Gated {
+    started: signal::Producer<HashSet<String>>,
+    opened: signal::Producer<HashSet<String>>,
+}
+
+impl Default for Gated {
+    fn default() -> Self {
+        Self { started: signal::signal(HashSet::new()).0, opened: signal::signal(HashSet::new()).0 }
+    }
+}
+
+impl Gated {
+    fn open(&self, text: &str) {
+        self.opened.modify(|opened| opened.insert(text.into()));
+    }
+
+    async fn started(&self, text: &str) {
+        self.started.cell().until(|started| started.contains(text)).await;
+    }
+}
+
+impl TurnHost for Gated {
+    fn handle<'a>(
+        &'a self,
+        _cx: &lk_agents_abi::telemetry::Cx,
+        ctx: &'a TurnContext,
+        turn: Arc<dyn HandlerPort>,
+        _cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
+    ) -> lk_agents_abi::BoxFuture<'a, Result<HandlerOutput, ProviderError>> {
+        Box::pin(async move {
+            let text = text(ctx);
+            self.started.modify(|started| started.insert(text.into()));
+            turn.progress(format!("{text} working")).await;
+            turn.checkpoint().await;
+            self.opened.cell().until(|opened| opened.contains(text)).await;
+            Ok(HandlerOutput { output: Some(json!(format!("{text} done"))), ..Default::default() })
+        })
+    }
+}
 
 host!(BurstHost, |_ctx, turn| {
     for n in 0..100 {
@@ -92,6 +139,13 @@ fn principal(write: bool) -> AuthPrincipal {
 fn door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
     let env = lk_agents_net::env::ProcessEnv::current_runtime();
     Door::new(&env, store.namespace.clone(), config(), host, None).unwrap()
+}
+
+fn live_door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let mut config = config();
+    config.options.policy = PolicySpec::All(Policy::Live);
+    Door::new(&env, store.namespace.clone(), config, host, None).unwrap()
 }
 
 fn config() -> DoorConfig {
@@ -331,6 +385,95 @@ async fn a_slow_observer_detaches_without_canceling_the_task(backend: Backend) {
     let saved = thread.task(&task.id).await.unwrap().unwrap();
     assert_eq!(saved.status, lk_agents_storage::TaskState::Completed);
     thread.close().await;
+    store.close().await;
+}
+
+/// The next stream event, or `None` once the response ended; a stalled stream fails the test.
+async fn next_event(response: &super::Response) -> Option<StreamResponse> {
+    let frame = tokio::time::timeout(Duration::from_secs(5), response.next())
+        .await
+        .expect("the response stalled")
+        .unwrap()?;
+    let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+    Some(serde_json::from_value(envelope.result.unwrap()).unwrap())
+}
+
+fn stream(text: &str, context: Option<&str>) -> Vec<u8> {
+    body(
+        "SendStreamingMessage",
+        json!({"message": {"messageId": text, "contextId": context, "role": "ROLE_USER", "parts": [{"text": text}]}}),
+    )
+}
+
+/// Two streaming requests on one live thread: `first` holds the lane and its owner runs the
+/// second's task too.
+async fn two_live_tasks(door: &Door) -> (super::Response, a2a::Task, super::Response) {
+    let first =
+        door.dispatch(stream("first", None), principal(true), None, None, None, None, None).await;
+    let Some(StreamResponse::Task(task)) = next_event(&first).await else { panic!("task first") };
+    assert!(matches!(next_event(&first).await, Some(StreamResponse::StatusUpdate(_))));
+    let second = door
+        .dispatch(
+            stream("second", Some(&task.context_id)),
+            principal(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    (first, task, second)
+}
+
+fn task_of(event: &StreamResponse) -> &str {
+    match event {
+        StreamResponse::Task(task) => &task.id,
+        StreamResponse::StatusUpdate(update) => &update.task_id,
+        StreamResponse::ArtifactUpdate(update) => &update.task_id,
+        StreamResponse::Message(_) => panic!("a task stream carries no message"),
+    }
+}
+
+async fn a_second_live_task_streams_its_progress_to_its_own_request(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (_first, _, second) = two_live_tasks(&door).await;
+
+    let Some(StreamResponse::Task(task)) = next_event(&second).await else { panic!("task first") };
+    let Some(StreamResponse::StatusUpdate(progress)) = next_event(&second).await else {
+        panic!("its progress")
+    };
+
+    assert_eq!(progress.task_id, task.id);
+    assert_eq!(progress.status.message.unwrap().parts, vec![a2a::Part::text("second working")]);
+    host.open("first");
+    host.open("second");
+    door.aclose().await;
+    store.close().await;
+}
+
+async fn a_live_owners_response_ends_at_its_tasks_outcome_while_the_lane_runs_on(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (first, task, _second) = two_live_tasks(&door).await;
+    tokio::time::timeout(Duration::from_secs(5), host.started("second"))
+        .await
+        .expect("the owner runs the second task");
+
+    host.open("first");
+    let mut events = Vec::new();
+    while let Some(event) = next_event(&first).await {
+        events.push(event);
+    }
+
+    assert!(events.iter().all(|event| task_of(event) == task.id));
+    let Some(StreamResponse::StatusUpdate(last)) = events.last() else { panic!("status last") };
+    assert_eq!(last.status.state, a2a::TaskState::Completed);
+    host.open("second");
+    door.aclose().await;
     store.close().await;
 }
 
@@ -723,6 +866,8 @@ lk_agents_storage::contract!(
     streaming_acceptance_precedes_the_partition_wait,
     a_continuation_keeps_one_wire_identity,
     a_slow_observer_detaches_without_canceling_the_task,
+    a_second_live_task_streams_its_progress_to_its_own_request,
+    a_live_owners_response_ends_at_its_tasks_outcome_while_the_lane_runs_on,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
     the_card_publishes_where_the_request_reached_the_endpoint,

@@ -83,7 +83,7 @@ impl TaskMachine {
             self.picked = self.rows[self.index].id;
             Operation::Pickup(self.rows[self.index].task_id.clone())
         } else if self.batch.is_empty() {
-            self.drain_commit()
+            self.drain_commit(None)
         } else {
             let skip = self.rows.iter().map(|r| r.task_id.clone()).collect();
             self.fail_orphans(skip, Phase::Run { path: Path::Drain, step: RunStep::Recover })
@@ -117,11 +117,12 @@ impl TaskMachine {
         Ok(Some(self.drain_pickup()))
     }
 
-    /// Commits the drain run, keeping the lease for what arrives meanwhile.
-    pub(super) fn drain_commit(&mut self) -> Operation {
+    /// Commits the drain run, keeping the lease for what arrives meanwhile; `answer_task` is the
+    /// settled turn's, read back with the commit.
+    pub(super) fn drain_commit(&mut self, answer_task: Option<String>) -> Operation {
         self.phase = Phase::Run { path: Path::Drain, step: RunStep::Commit };
         Operation::Commit {
-            answer_task: None,
+            answer_task,
             lease: LeaseAfterCommit::Keep,
             drained_id: self.rows.last().map(|r| r.id),
         }

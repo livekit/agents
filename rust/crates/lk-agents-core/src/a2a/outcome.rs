@@ -158,6 +158,9 @@ pub struct Settle<'a> {
     /// A question becomes the partition's pending one, the next message's to answer; not under a run
     /// without the partition's lease, which no lease orders against the partition's other turns.
     pub partition_question: bool,
+    /// A live source still owns the task after this turn: its `working` answer leaves the row
+    /// to that source, not answered.
+    pub held: bool,
     /// Unix seconds, after everything loaded.
     pub now: f64,
     pub ids: TurnIds,
@@ -217,7 +220,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
     if let Some(status) = out.status {
-        return settled.transport_status(status, answer, patch);
+        return settled.transport_status(status, answer, patch, s.held);
     }
     Ok(settled.completed(answer, output, patch, s.ids.artifact))
 }
@@ -376,6 +379,7 @@ impl Settlement {
         status: TaskState,
         answer: String,
         patch: TaskPatch,
+        held: bool,
     ) -> Result<Self, StorageError> {
         self.outcome = match status {
             TaskState::Rejected => RunOutcome::Rejected,
@@ -386,7 +390,7 @@ impl Settlement {
                 )));
             }
         };
-        let patch = TaskPatch { answered: status == TaskState::Working, ..patch };
+        let patch = TaskPatch { answered: status == TaskState::Working && !held, ..patch };
         self.transitions.push(TaskTransition { task_id: answer, status, patch });
         Ok(self)
     }
@@ -572,6 +576,7 @@ mod tests {
             answer_canceled,
             continued: None,
             partition_question: true,
+            held: false,
             now: 2.0,
             ids: ids(),
         })
@@ -738,6 +743,7 @@ mod tests {
             answer_canceled: false,
             continued: pending.continued.as_ref(),
             partition_question: true,
+            held: false,
             now: 2.0,
             ids: ids(),
         })
