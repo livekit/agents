@@ -577,6 +577,74 @@ async def test_ws3_stream_keeps_options_after_parent_update() -> None:
     assert [metric.metadata.model_name for metric in metrics] == ["coda", "coda", "mistv2"]
 
 
+class _PooledWS:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def send_str(self, data: str) -> None:
+        pass
+
+    async def receive(self, *, timeout: float | None = None) -> aiohttp.WSMessage:
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
+
+    def exception(self) -> BaseException | None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_ws3_pool_reconnects_after_rime_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.utils import connection_pool
+    from livekit.plugins.rime._legacy_websocket_adapter import LegacyWebSocketAdapter
+
+    clock = [1000.0]
+    monkeypatch.setattr(
+        connection_pool,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], perf_counter=lambda: clock[0]),
+    )
+    connections: list[_PooledWS] = []
+
+    async def connect_ws(
+        self: LegacyWebSocketAdapter, *, websocket_url: str, timeout: float
+    ) -> aiohttp.ClientWebSocketResponse:
+        websocket = _PooledWS()
+        connections.append(websocket)
+        return cast(aiohttp.ClientWebSocketResponse, websocket)
+
+    monkeypatch.setattr(LegacyWebSocketAdapter, "_connect", connect_ws)
+    adapter = LegacyWebSocketAdapter(
+        websocket_url="wss://example.invalid/ws3",
+        api_key="test-key",
+        ensure_session=lambda: cast(aiohttp.ClientSession, None),
+        sentence_tokenizer=cast(Any, None),
+    )
+    pool = adapter._pools.current
+    try:
+        first = await pool.get(timeout=1)
+        pool.put(first)
+
+        # a short pause is still inside the socket's idle life, so it is reused.
+        clock[0] += 20
+        assert await pool.get(timeout=1) is first
+        pool.put(first)
+
+        # Rime drops the socket after ~30 s idle, so the next acquisition has to
+        # connect a fresh one instead of reusing a socket the server closed.
+        clock[0] += 30
+        refreshed = await pool.get(timeout=1)
+        assert refreshed is not first
+        pool.put(refreshed)
+    finally:
+        await adapter.aclose()
+
+    assert first.closed
+    assert len(connections) == 2
+
+
 _PCM = b"\x01\x00" * 2205
 
 
