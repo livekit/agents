@@ -438,6 +438,81 @@ class TestToolSearchToolset:
         ctx = ToolContext([ts])
         assert "weather_tool" in ctx.function_tools
 
+    async def test_setup_reload_propagates_to_wrapped_and_nested_mcp_toolsets(self):
+        """setup(reload=True) refreshes wrapped MCPToolsets (including inside container Toolsets)
+        and prunes loaded sources that no longer expose any tools."""
+        from typing import Any
+
+        from livekit.agents.llm.mcp import MCPServer, MCPToolset
+
+        class _FakeDesc:
+            def __init__(self, name: str, description: str) -> None:
+                self.name = name
+                self.description = description
+                self.input_schema: dict[str, Any] = {"type": "object", "properties": {}}
+                self.meta = None
+
+        class _FakeResult:
+            def __init__(self, tools: list[_FakeDesc]) -> None:
+                self.tools = tools
+
+        class _DynamicClient:
+            def __init__(self, specs: list[tuple[str, str]]) -> None:
+                self.specs = specs
+                self.list_tools_calls = 0
+
+            async def list_tools(self) -> _FakeResult:
+                self.list_tools_calls += 1
+                return _FakeResult([_FakeDesc(n, d) for n, d in self.specs])
+
+        class _DynamicMCPServer(MCPServer):
+            def __init__(self, specs: list[tuple[str, str]]) -> None:
+                super().__init__(client_session_timeout_seconds=5)
+                self.fake_client = _DynamicClient(specs)
+                self._client = self.fake_client  # type: ignore[assignment]
+
+            def client_streams(self):  # type: ignore[no-untyped-def]
+                raise NotImplementedError
+
+        primary_server = _DynamicMCPServer([("get_weather", "Get current weather")])
+        ephemeral_server = _DynamicMCPServer([("temp_alert", "Temporary weather alert")])
+        primary_mcp = MCPToolset(id="primary_mcp", mcp_server=primary_server)
+        ephemeral_mcp = MCPToolset(id="ephemeral_mcp", mcp_server=ephemeral_server)
+
+        class OuterToolset(Toolset):
+            def __init__(self) -> None:
+                super().__init__(id="outer", tools=[primary_mcp])
+
+        outer = OuterToolset()
+        ts = ToolSearchToolset(id="search", tools=[outer, ephemeral_mcp])
+        await ts.setup()
+        assert primary_server.fake_client.list_tools_calls == 1
+        assert ephemeral_server.fake_client.list_tools_calls == 1
+
+        # Load both toolsets via search
+        await ts._handle_search({"query": "weather"})
+        assert outer in ts._loaded_tools
+        assert ephemeral_mcp in ts._loaded_tools
+
+        # Repeat setup(reload=False) must be a no-op
+        await ts.setup()
+        assert primary_server.fake_client.list_tools_calls == 1
+
+        # Update MCP servers: primary swaps tool, ephemeral removes all tools
+        primary_server.fake_client.specs = [("lookup_stock", "Look up stock ticker price")]
+        ephemeral_server.fake_client.specs = []
+
+        await ts.setup(reload=True)
+        assert primary_server.fake_client.list_tools_calls == 2
+        assert ephemeral_server.fake_client.list_tools_calls == 2
+        assert [item.name for item in ts._search_items] == ["lookup_stock"]
+        assert ephemeral_mcp not in ts._loaded_tools
+
+        ctx = ToolContext([ts])
+        assert "lookup_stock" in ctx.function_tools
+        assert "get_weather" not in ctx.function_tools
+        assert "temp_alert" not in ctx.function_tools
+
 
 class TestToolSearchWithToolContext:
     async def test_tool_context_sees_search_tool(self):
