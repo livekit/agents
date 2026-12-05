@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
@@ -18,10 +19,12 @@ from livekit.agents import (
     Failed,
     InputRequired,
     RunContext,
+    SessionState,
     TextSession,
     VoiceSession,
     _core,
     llm,
+    persisted,
 )
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
@@ -177,9 +180,17 @@ if WORLD["role"] == "front":
 
 else:
 
+    @dataclass
+    class Desk:
+        """What a desk keeps between messages, loaded and saved as an application does."""
+
+        session: SessionState = persisted(default_factory=SessionState)
+
     @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=WORLD["inbox"])
     async def desk(ctx: A2ASessionContext) -> object:
         task_id = ctx.task_id
+        app = Desk()
+        await ctx.store.load_context(app)
         await ask(
             "/received",
             {
@@ -191,6 +202,7 @@ else:
         )
         agent = Agent(
             name=NAME,
+            context_type=Desk,
             instructions="Hand each request to work and report what it returns.",
             llm=DirectedLLM("desk"),
             tools=remote_tools(WORLD["calls"]),
@@ -226,6 +238,7 @@ else:
 
         result = await TextSession(
             agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
-        ).run(ctx.message, context=ctx.store.bind())
+        ).run(ctx.message, context=ctx.store.bind(app))
+        await ctx.store.save_context(app)
         # a failed business step fails the desk's task, whatever its model replied
         return Failed(failed[0]) if failed else result
