@@ -457,6 +457,78 @@ async def test_init_recording_defers_to_job_enable_recording() -> None:
     await _cleanup(session)
 
 
+async def test_defer_audio_attaches_the_recorder_without_starting_it() -> None:
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        await session.start(SimpleAgent(), record={"defer_audio": True})
+        assert mock_cls is not None
+        recorder = mock_cls.return_value
+        recorder.record_input.assert_called_once()
+        recorder.record_output.assert_called_once()
+        recorder.start.assert_not_called()
+
+        recorder.recording = False
+        await session.start_recording()
+        recorder.start.assert_awaited_once_with(
+            output_path=mock_ctx.session_directory / "audio.ogg"
+        )
+
+        # a second call while the recording runs does not restart it
+        recorder.recording = True
+        await session.start_recording()
+        recorder.start.assert_awaited_once()
+
+    await _cleanup(session)
+
+
+async def test_defer_audio_is_honoured_by_console_recording() -> None:
+    """``console --record`` must not record what the session deferred until consent."""
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+    console = MagicMock(enabled=True, record=True, io_acquired=True)
+
+    with (
+        _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls,
+        patch(f"{_AGENT_SESSION_MOD}.cli.AgentsConsole.get_instance", return_value=console),
+    ):
+        await session.start(SimpleAgent(), record={"defer_audio": True})
+        assert mock_cls is not None
+        recorder = mock_cls.return_value
+        recorder.start.assert_not_called()
+
+        recorder.recording = False
+        await session.start_recording()
+        recorder.start.assert_awaited_once()
+
+        await _cleanup(session)
+
+
+async def test_audio_recording_starts_with_the_session_by_default() -> None:
+    session = _create_simple_session()
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        await session.start(SimpleAgent(), record=True)
+        assert mock_cls is not None
+        mock_cls.return_value.start.assert_awaited_once()
+
+    await _cleanup(session)
+
+
+async def test_start_recording_without_a_recorder_raises() -> None:
+    session = _create_simple_session()
+    with pytest.raises(RuntimeError, match="must be started"):
+        await session.start_recording()
+
+    await session.start(SimpleAgent(), record=False)
+    with pytest.raises(RuntimeError, match="no audio recorder"):
+        await session.start_recording()
+
+    await _cleanup(session)
+
+
 async def test_init_recording_called_when_job_recording_disabled() -> None:
     """init_recording should be called even when job.enable_recording=False (evals need it)."""
     session = _create_simple_session()
