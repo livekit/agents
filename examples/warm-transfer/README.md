@@ -166,3 +166,6 @@ Fallback and safety notes:
   1,024 bytes before dialing.
 - Keep the token out of prompts, chat history, and logs. RPC responses are recorded in
   traces as PII (`lk.pii.rpc.response`), so keep PII redaction on if you export traces.
+- LiveKit SIP can also populate `sip.twilio.callToken` on the participant.
+  The SDK can copy that attribute to traces as `lk.sip.twilio.callToken`,
+  which PII redaction leaves intact.
