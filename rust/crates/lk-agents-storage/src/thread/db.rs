@@ -453,22 +453,55 @@ pub(crate) async fn session_checkpoint(
         state: SqlValue::opt_json(commit.state.as_ref()),
     });
     match conn.batch(batch.0).await {
-        Err(StorageError::Invalid(error)) => {
-            let rows = conn.query(SelectFence { partition_key }.bind()).await?;
-            let current = rows.first().is_some_and(|row| {
-                row[0].as_i64() == Some(fence.version)
-                    && row[1].as_str() == Some(fence.token.as_str())
-            });
-            if current {
-                Err(StorageError::Invalid(error))
-            } else {
-                Err(StorageError::VersionConflict {
-                    partition_key: partition_key.to_owned(),
-                    expected: fence.version,
-                })
-            }
-        }
+        Err(StorageError::Invalid(error)) => Err(refused(conn, partition_key, fence, error).await),
         result => result.map(drop),
+    }
+}
+
+/// Fails a `working` row, behind the run's fence when it holds one: whether this write failed it.
+/// `VersionConflict` when another holder took the partition: nothing was written.
+pub(crate) async fn fail_orphan(
+    conn: &dyn ThreadDbConnection,
+    partition_key: &str,
+    task_id: &str,
+    status_message: &a2a::Message,
+    fence: Option<&Fence>,
+) -> Result<bool, StorageError> {
+    let mut b = Batch::default();
+    if let Some(fence) = fence {
+        b.add(AssertFence { partition_key, version: fence.version, token: &fence.token });
+    }
+    let message = SqlValue::json(status_message);
+    let fail = b.add(FailOrphan { partition_key, task_id, status_message: message });
+    match (conn.batch(b.0).await, fence) {
+        (Err(StorageError::Invalid(error)), Some(fence)) => {
+            Err(refused(conn, partition_key, fence, error).await)
+        }
+        (out, _) => Ok(out?.at(fail)?.rows_affected() > 0),
+    }
+}
+
+/// Why a fenced batch was aborted: `VersionConflict` once the partition moved past `fence`.
+async fn refused(
+    conn: &dyn ThreadDbConnection,
+    partition_key: &str,
+    fence: &Fence,
+    error: String,
+) -> StorageError {
+    let rows = match conn.query(SelectFence { partition_key }.bind()).await {
+        Ok(rows) => rows,
+        Err(read) => return read,
+    };
+    let current = rows.first().is_some_and(|row| {
+        row[0].as_i64() == Some(fence.version) && row[1].as_str() == Some(fence.token.as_str())
+    });
+    if current {
+        StorageError::Invalid(error)
+    } else {
+        StorageError::VersionConflict {
+            partition_key: partition_key.to_owned(),
+            expected: fence.version,
+        }
     }
 }
 

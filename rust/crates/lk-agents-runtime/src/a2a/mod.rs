@@ -462,7 +462,10 @@ impl Turn {
             }
             Operation::ReadWorking => Completion::Tasks(call.run()?.tasks().working().await?),
             Operation::FailOrphans { reason, failed } => {
-                self.fail_orphans(&call.partition_key, reason, failed).await?
+                // fenced on the lease the call holds: a run open, or one kept between runs
+                let lease = call.run.as_ref().and_then(Run::lease).or(call.lease.as_ref());
+                let fence = lease.map(Lease::fence);
+                self.fail_orphans(&call.partition_key, fence, reason, failed).await?
             }
             Operation::ReadTarget(named) => {
                 Completion::Task(call.run()?.tasks().open_task(&named).await?)
@@ -609,12 +612,13 @@ impl Turn {
     async fn fail_orphans(
         &self,
         partition_key: &Partition,
+        fence: Option<&lk_agents_storage::Fence>,
         reason: lk_agents_abi::storage::thread::TaskReason,
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
             // a row that already ended stays as it was
-            if !partition_key.fail_orphan(&task_id, &message).await? {
+            if !partition_key.fail_orphan(&task_id, &message, fence).await? {
                 continue;
             }
             log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");

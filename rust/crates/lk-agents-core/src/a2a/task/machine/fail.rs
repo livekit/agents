@@ -135,6 +135,18 @@ impl TaskMachine {
                 // failure its task does not show
                 return Err(Finish::Error(error));
             }
+            if matches!(then, Phase::FailRun | Phase::RunFailed)
+                && matches!(error, StorageError::VersionConflict { .. })
+            {
+                // another holder took the partition and owns its rows: the task as it stands
+                return Ok(Some(match self.ended.take() {
+                    Some((outcome, reason)) => {
+                        self.phase = Phase::Abandon(AfterAbandon::AnswerTask);
+                        Operation::Abandon { outcome, reason }
+                    }
+                    None => self.answer_task(None),
+                }));
+            }
             // any other failure while failing tasks is the failure of the phase that started it
             self.phase = then;
         }

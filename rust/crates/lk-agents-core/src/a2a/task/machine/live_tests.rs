@@ -466,6 +466,22 @@ fn a_handler_error_while_a_source_finalizes_fails_every_open_sources_task() {
     assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
 }
 
+/// The holder that took the partition owns its rows: the run fails nothing more and reads its
+/// own task as that holder left it.
+#[test]
+fn a_lost_run_whose_failure_is_refused_answers_its_task_as_it_stands() {
+    let (mut machine, _) = owner();
+    three_sources(&mut machine);
+    let next = machine.fail(StorageError::LeaseLost("lapsed".into()), Duration::ZERO).unwrap();
+    assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
+    let taken = StorageError::VersionConflict { partition_key: "desk".into(), expected: 0 };
+
+    let next = machine.fail(taken, Duration::ZERO).unwrap();
+
+    assert!(matches!(next, Some(Operation::Abandon { .. })), "{next:?}");
+    assert_eq!(step(&mut machine, Completion::Done), Operation::ReadTask("task_A".into()));
+}
+
 /// The tasks the run failed would read `failed` while their handlers still act.
 #[test]
 fn a_failed_run_cancels_its_managed_execution() {

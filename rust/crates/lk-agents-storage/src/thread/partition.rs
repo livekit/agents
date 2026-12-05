@@ -1,5 +1,5 @@
-use crate::sql::{SqlValue, Table};
-use crate::thread::db::{Acquire, Acquired, EventWrite, Receive};
+use crate::sql::Table;
+use crate::thread::db::{Acquire, Acquired, EventWrite, Fence, Receive};
 use crate::thread::run::{
     LEASE_WAIT_TIMEOUT, LOOKUP_LIMIT, RunOutcome, RunSummary, SUBMIT_CHANNEL, TaskState,
 };
@@ -109,18 +109,17 @@ impl Partition {
         self.thread.resend(StorageWrite::Pickup).send(pickup).await
     }
 
-    /// A `working` row whose holder died ends `failed` with the given status message. Keyed by
-    /// the message: after a lost acknowledgment a row failed with it is this write's.
+    /// A `working` row ends `failed` with the given status message, behind `fence` when the caller
+    /// holds the partition. Keyed by the message: after a lost acknowledgment a row failed with it
+    /// is this write's.
     pub async fn fail_orphan(
         &self,
         task_id: &str,
         status_message: &a2a::Message,
+        fence: Option<&Fence>,
     ) -> Result<bool, StorageError> {
-        let fail = || async move {
-            let message = SqlValue::json(status_message);
-            let fail = FailOrphan { partition_key: &self.name, task_id, status_message: message };
-            Ok(self.thread.exec(fail).await? > 0)
-        };
+        let conn = &*self.thread.conn;
+        let fail = || db::fail_orphan(conn, &self.name, task_id, status_message, fence);
         let failed_by_it = || async move {
             let row = self.task(task_id).await?;
             let failed = row.is_some_and(|row| {

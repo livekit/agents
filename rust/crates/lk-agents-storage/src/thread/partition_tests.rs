@@ -238,7 +238,10 @@ async fn partition_writes_whose_answer_was_lost_answer_as_applied() {
 
     let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
     faulty.fail_next_write("SET status = 'failed'", WriteFault::LoseAckAfter);
-    assert!(partition_key.fail_orphan("AST_1", &failed).await.unwrap(), "failed by this write");
+    assert!(
+        partition_key.fail_orphan("AST_1", &failed, None).await.unwrap(),
+        "failed by this write"
+    );
 
     let held = partition_key.open(RunOptions::new("r1", ""), &owner).await.unwrap();
 
@@ -271,9 +274,52 @@ async fn an_ended_task_is_never_failed_as_an_orphan() {
     partition_key.cancel_task("AST_1", Default::default()).await.unwrap();
     let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
 
-    assert!(!partition_key.fail_orphan("AST_1", &failed).await.unwrap());
+    assert!(!partition_key.fail_orphan("AST_1", &failed, None).await.unwrap());
     let row = partition_key.task("AST_1").await.unwrap().unwrap();
     assert_eq!(row.status, TaskState::Canceled);
+}
+
+/// A working row its run's fence fails, as a run that cannot go on leaves it.
+async fn working_under_a_run(db: &TempDatabase) -> (crate::Partition, crate::Run) {
+    let partition_key = handle(db).await.partition(PARTITION_KEY);
+    partition_key.submit(&crate::thread::tests::submitted("AST_1")).await.unwrap();
+    partition_key.pickup("AST_1").await.unwrap();
+    let run = partition_key.open(RunOptions::new("r1", ""), &Holder::new("old")).await.unwrap();
+    (partition_key, run)
+}
+
+/// The holder that took the partition owns its rows: the run that lost it fails none of them.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_failure_on_a_taken_partition_writes_nothing() {
+    let db = database();
+    let (partition_key, stale) = working_under_a_run(&db).await;
+    let fence = stale.lease().unwrap().fence().clone();
+    stale.lease().unwrap().release(None).await.unwrap();
+    let taken = handle(&db).await.partition(PARTITION_KEY);
+    let _next = taken.open(reject("r2"), &Holder::new("new")).await.unwrap();
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+
+    let refused = partition_key.fail_orphan("AST_1", &failed, Some(&fence)).await;
+
+    assert!(matches!(refused, Err(StorageError::VersionConflict { .. })), "{refused:?}");
+    let row = partition_key.task("AST_1").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Working);
+}
+
+/// A lease that lapsed with nobody taking the partition still fences its run's failure.
+#[tokio::test(start_paused = true)]
+async fn an_orphan_failure_on_a_lapsed_untaken_lease_fails_the_row() {
+    let db = database();
+    let (partition_key, run) = working_under_a_run(&db).await;
+    let lease = run.lease().unwrap();
+    lease.stop();
+    tokio::time::sleep(LeaseTiming::default().ttl + Duration::from_secs(1)).await;
+    assert!(lease.check().is_err(), "the lease lapsed");
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+
+    assert!(partition_key.fail_orphan("AST_1", &failed, Some(lease.fence())).await.unwrap());
+    let row = partition_key.task("AST_1").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Failed);
 }
 
 #[tokio::test(start_paused = true)]

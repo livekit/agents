@@ -389,6 +389,8 @@ enum AfterAbandon {
     AnswerFailedTask,
     /// Nothing was failed: the caller hears the run's error.
     RaiseError,
+    /// Another holder took the partition: the answer is the task as it stands.
+    AnswerTask,
 }
 
 /// How long a partition poll pauses between tries.
@@ -1007,6 +1009,7 @@ impl TaskMachine {
             Phase::Abandon(AfterAbandon::AnswerFailedTask) => {
                 self.answer_task(Some(TaskReason::StorageUnavailable))
             }
+            Phase::Abandon(AfterAbandon::AnswerTask) => self.answer_task(None),
             Phase::Abandon(AfterAbandon::RaiseError) => {
                 return Err(Finish::Error(self.error.take().unwrap_or_else(|| {
                     StorageError::Invalid("a run was abandoned without its cause".into())
