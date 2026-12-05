@@ -173,6 +173,97 @@ def test_sent_tokenizer_terminator_runs(
     assert tokenizer.tokenize(text=text) == expected
 
 
+NON_FINAL_ABBREVIATION_CASES = [
+    # Turkish titles and addresses
+    "Randevunuz Uzm. Mehmet Kaya ile yarın saat onda.",
+    "Kartınız Bağdat Cad. No: 12 Kadıköy adresine gönderildi.",
+    "Kartınız Moda Mah. Şair Nefi Sok. No: 4 adresine gönderildi.",
+    # Spanish
+    "Su cita con la Dra. Martínez es en la Avda. Diagonal mañana.",
+    # Portuguese
+    "A consulta com a Dra. Silva fica marcada para amanhã cedo.",
+    # Italian
+    "Il suo appuntamento con il Dott. Rossi è domani alle dieci.",
+    # Dutch
+    "Uw afspraak met dhr. Jansen is morgen om tien uur precies.",
+    # Polish
+    "Biuro mieści się przy ul. Długiej i jest czynne od dziewiątej.",
+    # German
+    "Bitte wenden Sie sich an Hrn. Meier im Büro im zweiten Stock.",
+]
+
+
+@pytest.mark.parametrize("text", NON_FINAL_ABBREVIATION_CASES)
+def test_blingfire_sent_tokenizer_keeps_non_english_abbreviations(text: str):
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == [text]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # a sentence that ends in an ordinary word still ends there
+        (
+            "Kartınız Bağdat Caddesi'ne gönderildi. Yarın elinizde olur.",
+            ["Kartınız Bağdat Caddesi'ne gönderildi.", "Yarın elinizde olur."],
+        ),
+        # "Hz" is left out: in English it is hertz and can end a sentence
+        (
+            "The signal runs at 50 Hz. Then it stops.",
+            ["The signal runs at 50 Hz.", "Then it stops."],
+        ),
+        # only whole words match: "İstanbul" ends in "ul" (Polish "ulica")
+        (
+            "Toplantı yeri İstanbul. Yarın görüşürüz.",
+            ["Toplantı yeri İstanbul.", "Yarın görüşürüz."],
+        ),
+        # "ir" (Dutch) and "os" (Polish) are left out: words in other languages
+        (
+            "Hoy no puedo ir. Mañana te llamo sin falta.",
+            ["Hoy no puedo ir.", "Mañana te llamo sin falta."],
+        ),
+        (
+            "Il s'est cassé un os. Il ira à l'hôpital demain.",
+            ["Il s'est cassé un os.", "Il ira à l'hôpital demain."],
+        ),
+    ],
+)
+def test_blingfire_sent_tokenizer_still_splits_after_other_words(text: str, expected: list[str]):
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == expected
+
+
+def test_blingfire_sent_tokenizer_normalizes_last_sentence_ending_in_abbreviation():
+    text = "Kartınız şu adrese gönderildi:\nBağdat Cad."
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == [
+        "Kartınız şu adrese gönderildi: Bağdat Cad."
+    ]
+
+
+async def test_streamed_blingfire_sent_tokenizer_keeps_turkish_address():
+    # as Agent.tts_node streams an LLM reply: retain_format, chunks that start with a space
+    text = "Kartınız Bağdat Cad. No: 12 Kadıköy adresine bugün kargoya verildi. Başka bir isteğiniz var mı?"
+    stream = blingfire.SentenceTokenizer(retain_format=True).stream()
+    for i, word in enumerate(text.split(" ")):
+        stream.push_text(word if i == 0 else " " + word)
+    stream.end_input()
+
+    tokens = [ev.token.strip() async for ev in stream]
+    assert tokens == [
+        "Kartınız Bağdat Cad. No: 12 Kadıköy adresine bugün kargoya verildi.",
+        "Başka bir isteğiniz var mı?",
+    ]
+
+
+async def test_streamed_blingfire_sent_tokenizer_waits_after_abbreviation_and_space():
+    # the separating space ends the first chunk: it must not commit "... Cad." early
+    stream = blingfire.SentenceTokenizer(retain_format=True).stream()
+    stream.push_text("Kartınız Bağdat Cad. ")
+    stream.push_text("No: 12 Kadıköy adresine bugün kargoya verildi.")
+    stream.end_input()
+
+    tokens = [ev.token async for ev in stream]
+    assert tokens == ["Kartınız Bağdat Cad. No: 12 Kadıköy adresine bugün kargoya verildi."]
+
+
 def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
     # with the default min_sentence_len the pieces were merged back with spaces
     text = "That is amazing!!! I cannot believe it happened today."
