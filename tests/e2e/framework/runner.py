@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+import logging
 import os
 import signal
 import socket
@@ -49,6 +50,9 @@ async def run(module: str, marker: Path, registered: bool) -> None:
     server = application.server
     if not isinstance(server, AgentServer):
         raise TypeError(f"{module}.server must be an AgentServer")
+    # a diagnosis run reads the SDK's debug lines in the application's log
+    if level := os.environ.get("E2E_LOG_LEVEL"):
+        logging.getLogger("livekit.agents").setLevel(level.upper())
     # SIGTERM, the harness's teardown, closes at once; SIGINT drains first, as the CLI does
     stopped, draining = asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()

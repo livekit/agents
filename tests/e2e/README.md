@@ -94,7 +94,7 @@ A failed scenario prints a `timeline` section. It holds every event on one clock
 
 Read it from the end. The assertion says what the test waited for (`the person heard nothing within 20.0 s`). A `FAILED:` line from the director means a scripted model could not act on what it was shown, and says why: the framework did not show it a task ID, a question or a tool it needed. That is a finding about the framework, not about the test. Then find the last event that happened as expected and the first one that did not.
 
-Each agent's `started, logs in <dir>` line names its directory. Its full log is `app-1.log` there, and each restart writes the next `app-N.log`. A desk's SQLite store is under `threads/` in the same directory.
+Each agent's `started, logs in <dir>` line names its directory. Its full log is `app-1.log` there, and each restart writes the next `app-N.log`. A desk's SQLite store is under `threads/` in the same directory. Run with `E2E_LOG_LEVEL=debug` in the environment to have every agent log the SDK's debug lines.
 
 Every wait is bounded at 20 s, and stops at once when a scripted model failed.
 
