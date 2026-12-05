@@ -92,6 +92,11 @@ impl ContextActivation {
         Ok(ContextValues { revision, fields: values })
     }
 
+    /// Stages a save of `scope_id`. A managed save passes `stored`, the scope as stored now: when
+    /// a sibling source of the same owner committed it after this activation loaded it, only the
+    /// fields this activation changed since its load are written onto it, a field changed on both
+    /// sides is refused, and a save that leaves the stored scope as it is writes nothing. A refused
+    /// save leaves the activation's scopes and staged writes as they were.
     pub fn save(
         &mut self,
         scope_id: &str,
@@ -99,6 +104,7 @@ impl ContextActivation {
         revision: i64,
         fields: &[ContextField],
         session: Option<Value>,
+        stored: Option<ContextScope>,
     ) -> Result<ContextValues, StorageError> {
         self.ensure_open()?;
         if self.read_only {
@@ -133,82 +139,69 @@ impl ContextActivation {
                 .as_ref(),
             self.scopes.values().filter(|other| other.scope_id != scope_id).chain([&scope]),
         )?;
-        let values = ContextValues { revision: scope.revision, fields: scope.fields.clone() };
-        let write = ContextScopeWrite {
-            expected_revision: *self.base_revisions.get(scope_id).unwrap_or(&0),
-            scope: scope.clone(),
+
+        let base = self.committed_scopes.get(scope_id).cloned().unwrap_or_default();
+        let moved = stored.filter(|stored| stored.revision != base.revision);
+        let write = match moved {
+            None => Some(ContextScopeWrite {
+                expected_revision: *self.base_revisions.get(scope_id).unwrap_or(&0),
+                scope: scope.clone(),
+            }),
+            Some(stored) => {
+                let mut merged = stored.clone();
+                for (name, value) in &scope.fields {
+                    let loaded = base.fields.get(name);
+                    if loaded == Some(value) {
+                        continue;
+                    }
+                    let now = stored.fields.get(name);
+                    if now != loaded && now != Some(value) {
+                        return Err(StorageError::VersionConflict {
+                            partition_key: scope_id.into(),
+                            expected: base.revision,
+                        });
+                    }
+                    merged.fields.insert(name.clone(), value.clone());
+                }
+                for (name, schema) in &scope.contracts {
+                    if merged.contracts.get(name).is_some_and(|other| other != schema) {
+                        return Err(StorageError::Invalid(format!(
+                            "context scope {scope_id} has an incompatible contract for field {name}"
+                        )));
+                    }
+                    merged.contracts.insert(name.clone(), schema.clone());
+                }
+                for manifest in &scope.manifests {
+                    match merged.manifests.iter_mut().find(|m| m.identity == manifest.identity) {
+                        Some(previous) => previous.clone_from(manifest),
+                        None => merged.manifests.push(manifest.clone()),
+                    }
+                }
+                let unchanged = merged == stored;
+                if !unchanged {
+                    merged.revision = stored.revision.checked_add(1).ok_or_else(|| {
+                        StorageError::Invalid(format!(
+                            "context scope {scope_id} exhausted its revision"
+                        ))
+                    })?;
+                }
+                scope = merged;
+                (!unchanged).then(|| ContextScopeWrite {
+                    expected_revision: stored.revision,
+                    scope: scope.clone(),
+                })
+            }
         };
+
+        let values = ContextValues { revision: scope.revision, fields: scope.fields.clone() };
         self.scopes.insert(scope_id.to_owned(), scope);
-        self.writes.insert(scope_id.to_owned(), write);
+        match write {
+            Some(write) => self.writes.insert(scope_id.to_owned(), write),
+            None => self.writes.remove(scope_id),
+        };
         if let Some(session) = session {
             self.routing_state = Some(session);
         }
-        Ok(values)
-    }
-
-    /// Moves a staged save onto `stored` when a sibling source of the same owner committed the
-    /// scope after this activation loaded it: only the fields this activation changed since its
-    /// load are written, a field changed on both sides is refused, and a save that leaves the
-    /// stored scope as it is writes nothing.
-    pub fn rebase_save(
-        &mut self,
-        scope_id: &str,
-        stored: Option<ContextScope>,
-    ) -> Result<ContextValues, StorageError> {
-        let working = self.scopes.get(scope_id).cloned().ok_or_else(|| {
-            StorageError::Invalid("load_context must be called before save_context".into())
-        })?;
-        let base = self.committed_scopes.get(scope_id).cloned().unwrap_or_default();
-        let stored = stored.unwrap_or_else(|| ContextScope {
-            scope_id: scope_id.to_owned(),
-            ..Default::default()
-        });
-        if stored.revision == base.revision {
-            return Ok(ContextValues { revision: working.revision, fields: working.fields });
-        }
-        let mut merged = stored.clone();
-        for (name, value) in &working.fields {
-            let loaded = base.fields.get(name);
-            if loaded == Some(value) {
-                continue;
-            }
-            let now = stored.fields.get(name);
-            if now != loaded && now != Some(value) {
-                // the refused values are never committed with the turn
-                self.writes.remove(scope_id);
-                return Err(StorageError::VersionConflict {
-                    partition_key: scope_id.into(),
-                    expected: base.revision,
-                });
-            }
-            merged.fields.insert(name.clone(), value.clone());
-        }
-        for (name, schema) in &working.contracts {
-            if merged.contracts.get(name).is_some_and(|other| other != schema) {
-                return Err(StorageError::Invalid(format!(
-                    "context scope {scope_id} has an incompatible contract for field {name}"
-                )));
-            }
-            merged.contracts.insert(name.clone(), schema.clone());
-        }
-        for manifest in &working.manifests {
-            match merged.manifests.iter_mut().find(|m| m.identity == manifest.identity) {
-                Some(previous) => previous.clone_from(manifest),
-                None => merged.manifests.push(manifest.clone()),
-            }
-        }
-        if merged == stored {
-            self.writes.remove(scope_id);
-        } else {
-            merged.revision = stored.revision.checked_add(1).ok_or_else(|| {
-                StorageError::Invalid(format!("context scope {scope_id} exhausted its revision"))
-            })?;
-            let write =
-                ContextScopeWrite { expected_revision: stored.revision, scope: merged.clone() };
-            self.writes.insert(scope_id.to_owned(), write);
-        }
-        let values = ContextValues { revision: merged.revision, fields: merged.fields.clone() };
-        self.scopes.insert(scope_id.to_owned(), merged);
         Ok(values)
     }
 
@@ -440,7 +433,7 @@ mod tests {
         let second = vec![field("draft", json!("second"))];
         for (id, fields) in [("booking_a", &first), ("booking_b", &second)] {
             let loaded = activation.load(id, "Booking", fields).unwrap();
-            activation.save(id, "Booking", loaded.revision, fields, None).unwrap();
+            activation.save(id, "Booking", loaded.revision, fields, None, None).unwrap();
         }
         let scopes = activation.writes().into_iter().map(|write| write.scope).collect();
         let mut restored = ContextActivation::new(scopes, None, false).unwrap();
@@ -448,9 +441,9 @@ mod tests {
         let b = restored.load("booking_b", "Booking", &first).unwrap();
         assert_eq!((a.revision, a.fields["draft"].clone()), (1, json!("first")));
         assert_eq!((b.revision, b.fields["draft"].clone()), (1, json!("second")));
-        restored.save("booking_a", "Booking", a.revision, &second, None).unwrap();
+        restored.save("booking_a", "Booking", a.revision, &second, None, None).unwrap();
         assert!(matches!(
-            restored.save("booking_a", "Booking", a.revision, &first, None),
+            restored.save("booking_a", "Booking", a.revision, &first, None, None),
             Err(StorageError::VersionConflict { .. })
         ));
         assert_eq!(restored.writes()[0].expected_revision, 1);
@@ -472,11 +465,11 @@ mod tests {
         let mut activation = ContextActivation::new(Vec::new(), None, false).unwrap();
         let fields = vec![field("draft", json!("é\\\"".repeat(6000)))];
         let a = activation.load("a", "Booking", &fields).unwrap();
-        activation.save("a", "Booking", a.revision, &fields, None).unwrap();
+        activation.save("a", "Booking", a.revision, &fields, None, None).unwrap();
         let before = activation.writes();
         let b = activation.load("b", "Booking", &fields).unwrap();
         assert!(matches!(
-            activation.save("b", "Booking", b.revision, &fields, None),
+            activation.save("b", "Booking", b.revision, &fields, None, None),
             Err(StorageError::TooLarge { .. })
         ));
         assert_eq!(activation.writes(), before);
@@ -516,7 +509,7 @@ mod tests {
         };
         let mut activation = ContextActivation::new(Vec::new(), None, false).unwrap();
         activation.load("root", "Booking", std::slice::from_ref(&field)).unwrap();
-        activation.save("root", "Booking", 0, &[field], None).unwrap();
+        activation.save("root", "Booking", 0, &[field], None, None).unwrap();
         let first = activation.writes().remove(0);
         batch(&mut conn, &[scope_write("desk", &first, None).unwrap()]).unwrap();
         let saved = scopes_from_rows(

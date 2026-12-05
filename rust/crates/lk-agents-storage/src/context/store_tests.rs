@@ -526,6 +526,71 @@ async fn a_managed_save_that_changes_nothing_a_sibling_stored_writes_nothing() {
     fixture.cleanup(&[&thread]).await;
 }
 
+/// A refused save leaves what an earlier save of the same scope staged, which returned `Ok`.
+#[tokio::test]
+async fn a_conflicting_save_keeps_the_earlier_save_staged() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let empty = vec![field("a", json!("")), field("b", json!(""))];
+    let (thread, a, b) = sources(&fixture, empty).await;
+    let first = vec![field("a", json!("")), field("b", json!("x"))];
+    let saved = b.save("root:desk".into(), "App".into(), 1, first, None).await.unwrap();
+    let one = vec![field("a", json!("one")), field("b", json!(""))];
+    a.save("root:desk".into(), "App".into(), 1, one, None).await.unwrap();
+    commit_saves(&thread, &a).await.unwrap();
+
+    let second = vec![field("a", json!("two")), field("b", json!("x"))];
+    let refused = b.save("root:desk".into(), "App".into(), saved.revision, second, None).await;
+
+    assert!(matches!(refused, Err(StorageError::VersionConflict { .. })), "{refused:?}");
+    let staged = b.writes();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert_eq!(staged[0].scope.fields["b"], json!("x"));
+    fixture.cleanup(&[&thread]).await;
+}
+
+/// A save refused for a contract a sibling stored stages nothing.
+#[tokio::test]
+async fn an_incompatible_contract_stages_nothing() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let (thread, a, b) = sources(&fixture, vec![field("a", json!(""))]).await;
+    let text = vec![field("a", json!("")), field("c", json!("one"))];
+    a.save("root:desk".into(), "App".into(), 1, text, None).await.unwrap();
+    commit_saves(&thread, &a).await.unwrap();
+
+    let number = ContextField { schema: json!({"type": "integer"}), ..field("c", json!("one")) };
+    let refused = b
+        .save("root:desk".into(), "App".into(), 1, vec![field("a", json!("")), number], None)
+        .await;
+
+    assert!(matches!(refused, Err(StorageError::Invalid(_))), "{refused:?}");
+    assert!(b.writes().is_empty(), "{:?}", b.writes());
+    fixture.cleanup(&[&thread]).await;
+}
+
+/// A managed save that cannot read the stored scope reports it and stages nothing.
+#[tokio::test]
+async fn a_managed_save_whose_stored_read_fails_reports_it() {
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let store = ContextStore::turn(
+        fixture.storage.clone(),
+        "AT_missing".into(),
+        "desk".into(),
+        Vec::new(),
+        None,
+        false,
+        Cx::NONE,
+    )
+    .await
+    .unwrap();
+    store.load("root:desk".into(), "App".into(), vec![field("a", json!(""))]).await.unwrap();
+
+    let saved =
+        store.save("root:desk".into(), "App".into(), 0, vec![field("a", json!("one"))], None).await;
+
+    assert!(saved.is_err(), "{saved:?}");
+    assert!(store.writes().is_empty(), "{:?}", store.writes());
+}
+
 crate::contract!(
     direct_context_saves_survive_reload_and_refuse_stale_activations,
     several_context_declarations_share_one_direct_scope,
