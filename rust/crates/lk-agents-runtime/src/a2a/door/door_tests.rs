@@ -708,7 +708,8 @@ async fn a_queued_answer_finding_its_task_working_keeps_it_observed(backend: Bac
     let told = next_event(&saturday).await.expect("the answer is told why");
 
     assert_eq!((task_of(&announced), task_of(&told)), (task.id.as_str(), task.id.as_str()));
-    assert!(relayed(&told, "the task is running; send to it when it asks or ends"), "{told:?}");
+    let why = "The message \"Saturday\" was not taken: the task is running; send to it when it asks or ends";
+    assert!(relayed(&told, why), "{told:?}");
     saturday.aclose().await;
     door.aclose().await;
     store.close().await;

@@ -134,12 +134,28 @@ impl Publisher {
                 sender.try_send(Ok(self.refused_frame(task_id, reason)));
             }
             Some((Named::Continuing(task_id), reason)) => {
-                // announced as that task: it hears why, then follows the task to its end
-                let event = TurnEvent::Progress {
-                    task_id: task_id.clone(),
-                    text: reason.to_owned(),
-                    reply_required: true,
+                // announced as that task: it hears which message was not taken and why, then
+                // follows the task to its end
+                let said = result.task.data.history.last().map(|message| {
+                    message
+                        .parts
+                        .iter()
+                        .filter_map(a2a::Part::as_text)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                let text = match said.filter(|said| !said.is_empty()) {
+                    Some(said) => {
+                        let mut quoted: String = said.chars().take(80).collect();
+                        if quoted.len() < said.len() {
+                            quoted.push('…');
+                        }
+                        format!("The message \"{quoted}\" was not taken: {reason}")
+                    }
+                    None => format!("This message was not taken: {reason}"),
                 };
+                let event =
+                    TurnEvent::Progress { task_id: task_id.clone(), text, reply_required: true };
                 let told = state.0.event(&event, &self.context, shortuuid("msg_"), unix_now_ms());
                 self.emit(&mut state, told.into_iter().collect(), task_id);
                 return;
