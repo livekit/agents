@@ -1,0 +1,49 @@
+livekit-agents/livekit/agents/inference/interruption.py
+  s_ede69908da7660::t_66923f3f8ddd0b 225-227,230-232,235-238,240-244,247-254,259-262,271-274,282-283,287,353-355,478,507,668,670,672-678,690,703,718-719
+  s_ede69908da7660::t_9ea4a12d467404 239,256-258
+  s_ede69908da7660::t_7c5bed14204060 255
+tests/test_krisp_detectors.py
+  s_ede69908da7660::t_00960fe1291c68 23-24,27-28,398-399,401,417-418,420,435-436,438,452,454,456,471,473-474,488,490-491,508,523-524,526,528,530,551,611
+  s_ede69908da7660::t_d93e4195976c05 22,25
+  s_ede69908da7660::t_406f5af23b95b3 26
+tests/test_realtime_adaptive_interruption.py
+  s_ede69908da7660::t_d93e4195976c05 12-14,16-18,494,509,553,609-610,612,614-618,632,648,666,676-677,679-681
+  s_ede69908da7660::t_406f5af23b95b3 15
+tests/test_interruption/test_interruption_speech_boundary.py
+  s_ede69908da7660::t_00960fe1291c68 17-18,20-21,79-80,118-119,165,171-172
+  s_ede69908da7660::t_0c9b4f3cae3786 166
+tests/test_interruption/test_interruption_failover.py
+  s_ede69908da7660::t_406f5af23b95b3 22
+  s_ede69908da7660::t_00960fe1291c68 25,70-71,272
+  s_ede69908da7660::t_0c9b4f3cae3786 273
+livekit-agents/livekit/agents/inference/__init__.py
+  s_ede69908da7660::t_66923f3f8ddd0b 17-18,24-25,77-80
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_ede69908da7660::t_6aa31090c87103 2259,2549-2551
+  s_ede69908da7660::t_cc688a27bddda3 2552
+livekit-plugins/livekit-plugins-krisp/livekit/plugins/krisp/interruption.py
+  s_ede69908da7660::t_6aa31090c87103 40-42,46-47,220,222,231,234-235,239-240
+tests/test_custom_interruption_detector.py
+  s_ede69908da7660::t_d93e4195976c05 6-7,11,84-103,106-116,118-119
+  s_ede69908da7660::t_3dd2ed2f80514a 104-105,117
+tests/test_agent_session.py
+  s_ede69908da7660::t_6aa31090c87103 2852-2854
+livekit-agents/livekit/agents/voice/audio_recognition.py
+  s_ede69908da7660::t_6aa31090c87103 23,149,558,589,653-657,660,662-667,713-715,2044-2053
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "57f943431e69ea363149a3b72aa6428eb4a9d18e",
+  "prompts": {},
+  "sessions": {
+    "s_ede69908da7660": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24341-3bb4-7740-b112-7195aa8033f7",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
