@@ -496,6 +496,40 @@ fn an_original_outlived_by_a_joined_turn_keeps_its_task_working() {
     assert_eq!(relay.as_deref(), Some("Booked for Friday."));
 }
 
+/// What a joined source's native turn that releases a body commits: its handler's tokens were
+/// dropped, so its words reach the task's followers only as the relay.
+fn joined_release(machine: &mut TaskMachine, change: &str) -> Option<String> {
+    let release = LiveTurnReport { working: true, ..report(change) };
+    assert!(matches!(
+        machine.managed_turn(release, Duration::ZERO).unwrap(),
+        Some(Operation::Stage(_))
+    ));
+    let Operation::Commit { relay, .. } = step(machine, Completion::Done) else {
+        panic!("the settled turn commits")
+    };
+    relay
+}
+
+/// A joined turn that releases a body while the original still runs relays its words.
+#[test]
+fn a_joined_release_beside_its_original_is_relayed() {
+    let (mut machine, _) = owner();
+    let change = join(&mut machine).message.id;
+
+    assert_eq!(joined_release(&mut machine, &change).as_deref(), Some("accepted A"));
+}
+
+/// A joined turn left alone on the task, once the original settled, still relays a release.
+#[test]
+fn a_joined_release_after_its_original_settled_is_relayed() {
+    let (mut machine, original) = owner();
+    let change = join(&mut machine).message.id;
+    returned(&mut machine, &original, "Booked for Friday.");
+    assert!(matches!(step(&mut machine, Completion::Done), Operation::Commit { .. }));
+
+    assert_eq!(joined_release(&mut machine, &change).as_deref(), Some("accepted A"));
+}
+
 /// A native report that its own source is done does not end a task a joined turn still runs.
 #[test]
 fn a_final_managed_report_with_a_joined_turn_open_keeps_its_task_working() {

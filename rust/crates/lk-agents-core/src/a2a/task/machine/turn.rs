@@ -46,6 +46,8 @@ pub(super) struct Turning {
     staged: Stage,
     /// The words this turn wrote on a task another source still runs.
     pub(super) relay: Option<String>,
+    /// Its handler was opened while another source ran its task: its tokens reach no follower.
+    held: bool,
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
     pub(super) output: Option<HandlerOutput>,
@@ -77,6 +79,7 @@ impl TaskMachine {
             continued: None,
             staged: Stage::default(),
             relay: None,
+            held: false,
             user_message: None,
             stop: None,
             output: None,
@@ -290,6 +293,7 @@ impl TaskMachine {
         let turn = self.turning();
         let message = batch_to_chat_message(&turn.batch, turn.at, id);
         turn.user_message = Some(message.clone());
+        turn.held = held;
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
             endpoint,
@@ -355,8 +359,9 @@ impl TaskMachine {
         };
         let wrote = settled.transitions.iter().find(|t| t.task_id == turn.answer_task);
         let status = wrote.and_then(|t| t.patch.status_message.as_ref());
-        // a held release's words already streamed as its tokens
-        turn.relay = status.filter(|_| shared && !own_working).map(|message| {
+        // a held settle's words, unless they streamed as tokens: an unheld handler's release
+        let unstreamed = turn.held || (shared && !own_working);
+        turn.relay = status.filter(|_| held && unstreamed).map(|message| {
             message
                 .parts
                 .iter()
