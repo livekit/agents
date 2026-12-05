@@ -3952,6 +3952,7 @@ source = { editable = "livekit-plugins/livekit-plugins-speechmatics" }
 dependencies = [
     { name = "livekit-agents" },
     { name = "speechmatics-agent-stt" },
+    { name = "speechmatics-rt" },
     { name = "speechmatics-voice" },
 ]
 
@@ -3959,6 +3960,7 @@ dependencies = [
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
     { name = "speechmatics-agent-stt", specifier = "~=0.3.0" },
+    { name = "speechmatics-rt", specifier = ">=1.1.1,<2" },
     { name = "speechmatics-voice", specifier = ">=0.2.8" },
 ]
 
