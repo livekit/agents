@@ -198,7 +198,8 @@ pub struct Turn {
     host_context: Option<lk_agents_abi::HostRef>,
     /// The span the handler runs in: the request's `a2a_request`.
     span: Option<telemetry::SpanContext>,
-    /// The cancels of tasks turns left unanswered, owned by the door.
+    /// Work turns leave behind, owned by the door: the cancel of a task a turn left unanswered,
+    /// a managed execution still settling past its teardown deadline.
     cancels: Arc<TaskSet>,
     /// The executor each run's background work spawns on, read when the run starts.
     spawner: fn() -> Result<Arc<dyn Spawner>, ProcessError>,
@@ -375,11 +376,10 @@ impl Turn {
                     // nothing renews the lease from here: it goes before any wait
                     drop((call.run.take(), call.lease.take()));
                     let deadline = self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
-                    let settled = tokio::select! {
-                        biased;
-                        settled = call.managed.settled(answer.is_err()) => settled,
-                        () = self.clock.wait_until(deadline) => false,
-                    };
+                    let cancel = answer.is_err();
+                    let (clock, spawner) = (&*self.clock, &*call.spawner);
+                    let settled =
+                        call.managed.settled(cancel, clock, deadline, &self.cancels, spawner).await;
                     if !settled {
                         log::warn!(target: lk_agents_abi::LOG_TARGET,
                             "the managed text execution ended without its cleanup receipt");

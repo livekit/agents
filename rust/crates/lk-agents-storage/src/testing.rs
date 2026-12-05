@@ -424,7 +424,13 @@ impl ThreadDbConnection for Faulty {
 impl Fixture {
     /// A handle over a SQLite thread whose connection takes injected faults.
     pub async fn faulty_thread(&self) -> (Thread, Arc<Faulty>) {
-        let conn = FileConnection::open(self.file(), false, threads()).await.unwrap();
+        self.faulty_thread_on(threads()).await
+    }
+
+    /// [`faulty_thread`](Self::faulty_thread) whose connection runs on `workers`: [`tasks`] keeps
+    /// a paused-time test's clock from moving while a statement runs.
+    pub async fn faulty_thread_on(&self, workers: Workers) -> (Thread, Arc<Faulty>) {
+        let conn = FileConnection::open(self.file(), false, workers).await.unwrap();
         let faulty = Arc::new(Faulty::new(Box::new(conn)));
         let schema = SchemaCell::default();
         let thread = Thread::new(faulty.clone(), &self.thread_id, self.lease, schema, background())

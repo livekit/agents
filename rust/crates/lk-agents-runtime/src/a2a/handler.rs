@@ -2,7 +2,7 @@ use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
-use lk_agents_net::task::Cancellation;
+use lk_agents_net::task::{Cancellation, TaskSet};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -44,7 +44,17 @@ impl ManagedOwner {
         })
     }
 
-    pub(super) async fn settled(&self, cancel: bool) -> bool {
+    /// Settles the managed execution: cancels it, or closes its live owner, then awaits it. At
+    /// `deadline` it stops waiting and leaves that same work to `background`, never dropping it
+    /// partway.
+    pub(super) async fn settled(
+        &self,
+        cancel: bool,
+        clock: &dyn Clock,
+        deadline: Ts,
+        background: &Arc<TaskSet>,
+        spawner: &dyn lk_agents_abi::Spawner,
+    ) -> bool {
         let task = self.execution.lock().take();
         let Some(task) = task else { return true };
         let commands = self.commands.lock().clone().and_then(|commands| commands.upgrade());
@@ -53,17 +63,33 @@ impl ManagedOwner {
                 .downcast_ref::<crate::session::CommandPort>()
                 .cloned()
         });
-        let close = match port {
-            Some(port) if cancel => {
-                if let Some(live) = &port.live {
-                    live.cancel.cancel();
+        let mut settling = Box::pin(async move {
+            let close = match port {
+                Some(port) if cancel => {
+                    if let Some(live) = &port.live {
+                        live.cancel.cancel();
+                    }
+                    true
                 }
-                true
-            }
-            Some(port) => port.close_live_owner().await.is_ok(),
-            None => true,
+                Some(port) => port.close_live_owner().await.is_ok(),
+                None => true,
+            };
+            task.await.is_ok() && close
+        });
+        let settled = tokio::select! {
+            biased;
+            settled = &mut settling => Some(settled),
+            () = clock.wait_until(deadline) => None,
         };
-        task.await.is_ok() && close
+        match settled {
+            Some(settled) => settled,
+            None => {
+                background.spawn(spawner, "managed execution settle", async move {
+                    settling.await;
+                });
+                false
+            }
+        }
     }
 }
 

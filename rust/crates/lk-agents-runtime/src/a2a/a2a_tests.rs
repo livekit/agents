@@ -167,6 +167,21 @@ enum Behavior {
     Silent(&'static str),
     /// Leaves its partition a managed execution that never ends, returns the text.
     Lingering(&'static str),
+    /// Leaves its partition a managed execution that ends a minute after it starts, writing
+    /// `"ended"` or, dropped before that, `"cancelled"` to `outcome`; returns the text.
+    Settling {
+        output: &'static str,
+        outcome: Arc<Mutex<Option<&'static str>>>,
+    },
+}
+
+/// Writes `"cancelled"` to its outcome when dropped before the work it guards wrote one.
+struct Settles(Arc<Mutex<Option<&'static str>>>);
+
+impl Drop for Settles {
+    fn drop(&mut self) {
+        self.0.lock().get_or_insert("cancelled");
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -321,6 +336,15 @@ impl Fake {
             }
             Behavior::Lingering(output) => {
                 let execution = spawner()().unwrap().spawn(std::future::pending::<()>());
+                turn.retain_session(execution).expect("a live partition owner");
+                Ok(text(output))
+            }
+            Behavior::Settling { output, outcome } => {
+                let settles = Settles(outcome.clone());
+                let execution = spawner()().unwrap().spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    *settles.0.lock() = Some("ended");
+                });
                 turn.retain_session(execution).expect("a live partition owner");
                 Ok(text(output))
             }
@@ -966,11 +990,10 @@ async fn a_refused_commit_fails_the_original_task_storage_unavailable() {
 
 /// A turn that ends holding its lease releases it before it waits on a managed execution, and
 /// stops waiting at the teardown deadline: the lease never lapses unrenewed under a live worker.
-/// Real time: the database's waits are real, and a paused clock would run the timeout past them.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failed_turn_releases_its_lease_before_its_execution_settles() {
     let fx = Backend::Sqlite.fixture(None).await;
-    let (s, faults) = fx.faulty_thread().await;
+    let (s, faults) = fx.faulty_thread_on(lk_agents_storage::testing::tasks()).await;
     faults.fail_next_commit(lk_agents_storage::testing::WriteFault::RefuseTooLarge);
     let host = Fake::new(Behavior::Lingering("done"));
     let desk = turn(&s, host, Some(Policy::Live));
@@ -982,6 +1005,25 @@ async fn a_failed_turn_releases_its_lease_before_its_execution_settles() {
     let partition = s.partition(PARTITION_KEY).info().await.unwrap().unwrap();
     assert_eq!(partition.lease_expires_at_ms, 0, "released, not left to lapse");
     assert!(history_texts(&s).await.is_empty(), "nothing written after the refusal");
+    fx.cleanup(&[&s]).await;
+}
+
+/// A failed turn's managed execution still settling at the teardown deadline is left to finish,
+/// never cancelled.
+#[tokio::test(start_paused = true)]
+async fn a_managed_execution_still_settling_at_the_deadline_is_not_cancelled() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let (s, faults) = fx.faulty_thread_on(lk_agents_storage::testing::tasks()).await;
+    faults.fail_next_commit(lk_agents_storage::testing::WriteFault::RefuseTooLarge);
+    let outcome = Arc::new(Mutex::new(None));
+    let host = Fake::new(Behavior::Settling { output: "done", outcome: outcome.clone() });
+    let desk = turn(&s, host, Some(Policy::Live));
+
+    let r = desk.run(a2a("hello", "m1", None, None), Some("AST_1".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    assert_eq!(r.task.status, TaskState::Failed);
+    assert_eq!(*outcome.lock(), Some("ended"));
     fx.cleanup(&[&s]).await;
 }
 
