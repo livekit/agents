@@ -195,7 +195,7 @@ class LLM(llm.LLM):
             extra_body.update(sampling)
             extra["extra_body"] = extra_body
 
-        extra["max_tokens"] = self._opts.max_tokens if is_given(self._opts.max_tokens) else 1024
+        extra["max_tokens"] = self._opts.max_tokens if is_given(self._opts.max_tokens) else 4096
 
         beta_flag: str | None = None
         if tools:
@@ -345,6 +345,7 @@ class LLMStream(llm.LLMStream):
         self._cache_creation_tokens = 0
         self._cache_read_tokens = 0
         self._output_tokens = 0
+        self._stop_reason: str | None = None
 
     async def _run(self) -> None:
         retryable = True
@@ -385,6 +386,19 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
 
+        if self._stop_reason == "max_tokens":
+            logger.warning(
+                "Anthropic response truncated due to max_tokens limit (request_id=%s)",
+                self._request_id,
+            )
+            raise APIStatusError(
+                "Anthropic response was truncated because max_tokens was reached",
+                status_code=200,
+                request_id=self._request_id,
+                body=None,
+                retryable=False,
+            )
+
     def _parse_event(self, event: anthropic.types.RawMessageStreamEvent) -> llm.ChatChunk | None:
         if event.type == "message_start":
             self._request_id = event.message.id
@@ -395,6 +409,8 @@ class LLMStream(llm.LLMStream):
             if event.message.usage.cache_read_input_tokens:
                 self._cache_read_tokens = event.message.usage.cache_read_input_tokens
         elif event.type == "message_delta":
+            if getattr(event, "delta", None) is not None and event.delta.stop_reason is not None:
+                self._stop_reason = event.delta.stop_reason
             # usage on message_delta is cumulative: it replaces the message_start counts
             usage = event.usage
             self._output_tokens = usage.output_tokens
