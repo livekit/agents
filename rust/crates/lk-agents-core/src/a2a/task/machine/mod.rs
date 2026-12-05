@@ -546,6 +546,11 @@ impl TaskMachine {
         result
     }
 
+    /// The step the machine is in, for a log line: it carries no operation's payload.
+    pub fn phase(&self) -> impl std::fmt::Debug {
+        self.phase
+    }
+
     pub fn wake_at(&self) -> Option<Duration> {
         match self.phase {
             Phase::Debounce { at, .. } | Phase::Poll { at, .. } => Some(at),

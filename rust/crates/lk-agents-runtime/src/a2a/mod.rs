@@ -355,14 +355,9 @@ impl Turn {
         loop {
             match effects.pop() {
                 Some(A2aTaskEffect::Execute { id, operation }) => {
-                    // the variant's name only, formatted only when it can be logged
-                    let kind =
-                        log::log_enabled!(target: lk_agents_abi::LOG_TARGET, log::Level::Debug)
-                            .then(|| format!("{operation:?}"));
                     let result = self.execute(&mut call, machine, operation).await;
                     if let Err(error) = &result {
-                        let kind = kind.as_deref().and_then(|k| k.split(['(', ' ', '{']).next());
-                        log::debug!(target: lk_agents_abi::LOG_TARGET, "A2A {} on {} failed: {error}", kind.unwrap_or("operation"), self.partition_key);
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, "A2A step {:?} on {} failed: {error}", machine.phase(), self.partition_key);
                         self.close_handler(&mut call).await;
                     }
                     effects = machine.handle(
