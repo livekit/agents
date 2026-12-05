@@ -75,7 +75,10 @@ FACTS: tuple[tuple[tuple[str, ...], str], ...] = (
         "Yes.",
     ),
     (("card", "amex"), "The Visa."),
-    (("which one", "which would", "prefer", "option", "cheapest", "$", "dollar"), CHEAPEST),
+    (
+        ("which one", "which would", "either", "prefer", "option", "cheapest", "$", "dollar"),
+        CHEAPEST,
+    ),
     (("check in", "check-in", "checking in", "night", "guest", "room", "stay"), STAY),
     (("from", "city", "when", "day", "date", "how many", "travel", "return", "fly", "leav"), TRIP),
     (("anything else", "also", "as well", "need a hotel"), "No, thank you."),

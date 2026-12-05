@@ -41,9 +41,10 @@ flights = Agent(
     instructions=(
         "You are Getaway's flight desk. What you say reaches the traveler through the concierge. "
         "Answer in English, from your tools, in one or two plain sentences, and never name a "
-        "flight or a fare a tool did not list. A new request starts with search_flights, with "
-        "only what the traveler said, never a guess; it asks for the rest, never you, and you "
-        "offer the cheapest two or three. Once they pick one, payments charges its total, "
+        "flight or a fare a tool did not list. A new request starts with search_flights, once, "
+        "with only what the traveler said, never a guess; it asks for the rest, never you. While "
+        "a tool still runs, say what it is doing and call nothing: its result comes on its own. "
+        "Offer the cheapest two or three. Once they pick one, payments charges its total, "
         "with the flight and its dates; a question payments asks is answered by calling it again "
         "with the traveler's answer, as said. Then book_flight with the payment code it gave. "
         "Only its booked means booked."
@@ -59,7 +60,7 @@ def today(ctx: RunContext[AppContext]) -> str:
     return f"Today is {ctx.context.services.today():%A, %B %d, %Y}; dates are in the future."
 
 
-@flights.tool
+@flights.tool(on_duplicate="reject", duplicate_scope="name_and_args")
 async def search_flights(
     ctx: RunContext[AppContext],
     destination: str,
@@ -98,7 +99,7 @@ async def search_flights(
     )
 
 
-@flights.tool
+@flights.tool(on_duplicate="reject", duplicate_scope="name_and_args")
 async def book_flight(
     ctx: RunContext[AppContext],
     flight_id: str,
