@@ -11,7 +11,7 @@ use super::{
 use crate::a2a::rpc::ENDED_TASK;
 use crate::a2a::{
     HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, agent_text,
-    answer_pending, batch_to_chat_message, resolve_policy, settle,
+    batch_to_chat_message, correlate, resolve_policy, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -19,8 +19,8 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the question of the task the message names.
-    Pending,
+    /// Reading the task the message names.
+    Target,
     Prepare,
     Handle,
     Next,
@@ -45,7 +45,7 @@ pub(super) struct Turning {
     continued: Option<Ask>,
     /// The message joined the working task it names.
     joined: bool,
-    /// The pending question's settlement, staged before the handler runs.
+    /// The message's correlation, staged before the handler runs.
     staged: Stage,
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
@@ -53,10 +53,8 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. Only an explicit `taskId` continues a waiting task: any
-    /// other message is new work with its own task, and a waiting question stays pending. A
-    /// `concurrent` run answers no question: it holds no lease to claim one and may only append
-    /// to the history.
+    /// Starts the turn over `batch`, reading the task its last message names first. Only that
+    /// `taskId` puts a message on another task; any other message is its own.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -85,11 +83,11 @@ impl TaskMachine {
             output: None,
         });
         match named {
-            Some(named) if self.policy != Policy::Concurrent => {
-                self.phase = Phase::Turn(Step::Pending);
+            Some(named) => {
+                self.phase = Phase::Turn(Step::Target);
                 Operation::ReadTarget(named)
             }
-            _ => self.prepare(None),
+            None => self.prepare(None),
         }
     }
 
@@ -118,7 +116,7 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            (Step::Pending, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Target, Completion::Task(target)) => self.prepare(target.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -221,13 +219,12 @@ impl TaskMachine {
 
     /// Stage transport task correlation. Human response admission belongs to the owner. A
     /// refused message leaves the turn: alone, the turn ends rejected with no handler.
-    fn prepare(&mut self, pending: Option<&TaskRow>) -> Operation {
-        // the field, not `turning()`, so `self.policies` stays readable beside it
+    fn prepare(&mut self, target: Option<&TaskRow>) -> Operation {
         let turn = self.turn.as_mut().expect("a turn is running");
         let last = turn.batch.last().expect("a turn has a message");
         let received = turn.task_ids.last().expect("a turn has a task").clone();
         let policy = resolve_policy(&self.policies, &last.channel);
-        let answer = answer_pending(pending, last, &received, policy);
+        let answer = correlate(target, last, &received, policy);
         if answer.refused {
             let status_message = self.mint("msg");
             let turn = self.turning();

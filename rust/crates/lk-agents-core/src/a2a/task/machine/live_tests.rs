@@ -26,7 +26,7 @@ fn admit(machine: &mut TaskMachine, task: &str) -> String {
         Duration::ZERO,
     );
     let Some(Operation::Handle(handle)) =
-        machine.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap()
+        machine.turn_step(Step::Target, Completion::Task(None), Duration::ZERO).unwrap()
     else {
         panic!("a source opens its own handler")
     };
@@ -314,7 +314,9 @@ fn a_row_arriving_before_any_release_gets_its_own_handler_without_failing_the_fi
         Operation::Pickup("task_B".into())
     );
     open_turn(&mut machine, "task_B");
-    assert_eq!(machine.live.turns.len(), 2);
+
+    let both = Operation::Checkpoint(vec!["task_A".into(), "task_B".into()]);
+    assert_eq!(step(&mut machine, inbox(&[])), both);
 }
 
 #[test]

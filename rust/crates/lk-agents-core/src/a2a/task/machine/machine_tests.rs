@@ -656,7 +656,7 @@ fn a_message_naming_an_ended_task_is_refused_without_a_handler() {
             Duration::ZERO,
         );
         assert_eq!(first, Operation::ReadTarget("ended".into()), "{policy:?}");
-        let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
+        let next = m.turn_step(Step::Target, Completion::Task(None), Duration::ZERO).unwrap();
         let Some(Operation::Stage(stage)) = next else {
             panic!("{policy:?}: the refusal is staged, no handler opens, got {next:?}")
         };
@@ -678,7 +678,7 @@ fn a_refused_message_leaves_the_rest_of_its_batch_to_run() {
     let tasks = vec!["earlier".into(), "receipt".into()];
     m.start_turn(batch, tasks, Path::Drain, Duration::ZERO);
 
-    let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
+    let next = m.turn_step(Step::Target, Completion::Task(None), Duration::ZERO).unwrap();
 
     let Some(Operation::Stage(stage)) = next else { panic!("the refusal is staged: {next:?}") };
     let rows: Vec<_> = stage.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
@@ -694,15 +694,16 @@ fn a_refused_message_leaves_the_rest_of_its_batch_to_run() {
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
 /// both claimed one pending question with no lease to make the claim exclusive; the second's
 /// terminal write was dropped and its client answered the first's outcome. A concurrent turn
-/// takes no question: the message naming it is refused and the question left to the partition's
-/// exclusive turns.
+/// takes no question: it reads the named task like any turn, then refuses the message and leaves
+/// the question to the partition's exclusive turns.
 #[test]
 fn a_concurrent_turn_leaves_a_pending_question_alone() {
     let mut m = continuing(Policy::Concurrent, Some("waiting"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
-    let Operation::Stage(stage) = step(&mut m, Completion::Done) else {
-        panic!("a concurrent turn reads no pending question")
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadTarget("waiting".into()));
+    let Operation::Stage(stage) = step(&mut m, Completion::Task(Some(question()))) else {
+        panic!("the refusal is staged")
     };
     let rows: Vec<_> = stage.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
     assert_eq!(rows, [("receipt", TaskState::Rejected)]);

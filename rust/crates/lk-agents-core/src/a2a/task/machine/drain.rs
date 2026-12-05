@@ -10,10 +10,8 @@ use super::{
 use crate::a2a::Message;
 
 impl TaskMachine {
-    /// The rows of the next turn, from the head of the inbox, in arrival order, past every row
-    /// this machine already picked up: the drain cursor only moves forward. One endpoint's rows
-    /// share a turn. A live owner serves a live-channel row alone, its own task and result source,
-    /// and a burst of other channels' rows as one merged turn, as `batch` would; any other run
+    /// The next turn's rows: one endpoint's, in arrival order, past every row already picked up.
+    /// A live owner serves a live-channel row alone and merges a burst of other rows; any other run
     /// merges every row.
     pub(super) fn next_drain(
         &mut self,

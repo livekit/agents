@@ -408,13 +408,19 @@ fn stream(text: &str, context: Option<&str>) -> Vec<u8> {
     )
 }
 
-/// Two streaming requests on one live thread: `first` holds the lane and its owner runs the
-/// second's task too.
-async fn two_live_tasks(door: &Door) -> (super::Response, a2a::Task, super::Response) {
+/// `first` dispatched and working: its response and its task.
+async fn running_first(door: &Door) -> (super::Response, a2a::Task) {
     let first =
         door.dispatch(stream("first", None), principal(true), None, None, None, None, None).await;
     let Some(StreamResponse::Task(task)) = next_event(&first).await else { panic!("task first") };
     assert!(matches!(next_event(&first).await, Some(StreamResponse::StatusUpdate(_))));
+    (first, task)
+}
+
+/// Two streaming requests on one live thread: `first` holds the lane and its owner runs the
+/// second's task too.
+async fn two_live_tasks(door: &Door) -> (super::Response, a2a::Task, super::Response) {
+    let (first, task) = running_first(door).await;
     let second = door
         .dispatch(
             stream("second", Some(&task.context_id)),
@@ -440,10 +446,7 @@ fn task_of(event: &StreamResponse) -> &str {
 
 /// `first` holds the lane; a message naming its task while it works is sent: both responses.
 async fn change_first(door: &Door) -> (a2a::Task, super::Response, super::Response) {
-    let first =
-        door.dispatch(stream("first", None), principal(true), None, None, None, None, None).await;
-    let Some(StreamResponse::Task(task)) = next_event(&first).await else { panic!("task first") };
-    assert!(matches!(next_event(&first).await, Some(StreamResponse::StatusUpdate(_))));
+    let (first, task) = running_first(door).await;
     let change = json!({"message": {"messageId": "change", "contextId": task.context_id, "taskId": task.id, "role": "ROLE_USER", "parts": [{"text": "change"}]}});
     let change = door
         .dispatch(
@@ -459,34 +462,29 @@ async fn change_first(door: &Door) -> (a2a::Task, super::Response, super::Respon
     (task, first, change)
 }
 
-/// The change's handler returns and the owner settles it, then the first returns; the change's
-/// response, to its end.
-async fn joined_events(
-    store: &Store,
-    host: &Gated,
-    task: &a2a::Task,
-    change: &super::Response,
-) -> Vec<StreamResponse> {
+/// Whether `event` is the change's answer as its task's working status.
+fn relayed(event: &StreamResponse) -> bool {
+    let StreamResponse::StatusUpdate(update) = event else { return false };
+    update.status.state == a2a::TaskState::Working
+        && update
+            .status
+            .message
+            .as_ref()
+            .is_some_and(|m| m.parts == [a2a::Part::text("change done")])
+}
+
+/// The change's handler returns and the owner relays its answer, then the first returns; the
+/// change's response, to its end.
+async fn joined_events(host: &Gated, change: &super::Response) -> Vec<StreamResponse> {
     tokio::time::timeout(Duration::from_secs(5), host.started("change"))
         .await
         .expect("the owner runs the change");
     host.open("change");
-    let thread = store.storage.open(&task.context_id).await.unwrap();
-    // the change's answer is the task's working status once the owner read all it said
-    let said = |row: Option<lk_agents_storage::thread::schema::TaskRow>| {
-        row.and_then(|row| row.data.status_message)
-            .is_some_and(|message| message.parts == [a2a::Part::text("change done")])
-    };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !said(thread.task(&task.id).await.unwrap()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the owner settles the change");
-    thread.close().await;
-    host.open("first");
     let mut events = Vec::new();
+    while !events.last().is_some_and(relayed) {
+        events.push(next_event(change).await.expect("the owner settles the change"));
+    }
+    host.open("first");
     while let Some(event) = next_event(change).await {
         events.push(event);
     }
@@ -499,7 +497,7 @@ async fn a_change_to_a_running_live_task_streams_that_task(backend: Backend) {
     let door = live_door(&store, host.clone());
     let (task, _first, change) = change_first(&door).await;
 
-    let events = joined_events(&store, &host, &task, &change).await;
+    let events = joined_events(&host, &change).await;
 
     assert!(events.iter().all(|event| task_of(event) == task.id));
     let Some(StreamResponse::StatusUpdate(last)) = events.last() else { panic!("status last") };
@@ -512,9 +510,9 @@ async fn a_joined_turns_text_is_not_streamed_as_its_tasks_answer(backend: Backen
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (task, _first, change) = change_first(&door).await;
+    let (_, _first, change) = change_first(&door).await;
 
-    let events = joined_events(&store, &host, &task, &change).await;
+    let events = joined_events(&host, &change).await;
 
     let streamed: Vec<_> = events
         .iter()
@@ -534,19 +532,16 @@ async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (task, _first, change) = change_first(&door).await;
+    let (_, _first, change) = change_first(&door).await;
 
-    let events = joined_events(&store, &host, &task, &change).await;
+    let events = joined_events(&host, &change).await;
 
-    let relayed = events.iter().filter(|event| {
+    let spoken = |event: &&StreamResponse| {
         let StreamResponse::StatusUpdate(update) = event else { return false };
-        let Some(message) = &update.status.message else { return false };
-        let spoken = message.metadata.as_ref().and_then(|m| m.get(PROGRESS_KEY));
-        update.status.state == a2a::TaskState::Working
-            && message.parts == [a2a::Part::text("change done")]
-            && spoken == Some(&json!(true))
-    });
-    assert_eq!(relayed.count(), 1, "{events:?}");
+        let metadata = update.status.message.as_ref().and_then(|m| m.metadata.as_ref());
+        metadata.and_then(|m| m.get(PROGRESS_KEY)) == Some(&json!(true))
+    };
+    assert_eq!(events.iter().filter(|e| relayed(e)).filter(spoken).count(), 1, "{events:?}");
     door.aclose().await;
     store.close().await;
 }
@@ -584,6 +579,29 @@ async fn a_change_racing_the_tasks_end_is_refused(backend: Backend) {
     assert_eq!(row.status, lk_agents_storage::TaskState::Rejected);
     assert!(!host.started.get().contains("change"));
     thread.close().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// On a `queue` door a message naming a task a turn is running is refused at once.
+async fn a_change_to_a_running_queued_task_is_refused(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = door(&store, host.clone());
+    let (task, _first, change) = change_first(&door).await;
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), change.next())
+        .await
+        .expect("the change is answered")
+        .unwrap()
+        .expect("a first frame");
+
+    let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+    assert_eq!(envelope.error.map(|e| e.code), Some(a2a::error_code::UNSUPPORTED_OPERATION));
+    let thread = store.storage.open(&task.context_id).await.unwrap();
+    assert!(thread.partition("desk").task_for_message("change").await.unwrap().is_none());
+    thread.close().await;
+    host.open("first");
     door.aclose().await;
     store.close().await;
 }
@@ -1025,6 +1043,7 @@ lk_agents_storage::contract!(
     a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
     a_joined_turns_text_reaches_its_task_as_progress,
     a_change_racing_the_tasks_end_is_refused,
+    a_change_to_a_running_queued_task_is_refused,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
     the_card_publishes_where_the_request_reached_the_endpoint,

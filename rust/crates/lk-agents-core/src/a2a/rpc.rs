@@ -418,21 +418,32 @@ pub fn listed(
     wire::success(id, result, None)
 }
 
-/// What a message naming `taskId` meets before its turn: the task's row on the thread. A task
-/// not in the thread is not found, a terminal one takes no follow-up; one of this partition the
-/// message under `policy` [`continues`](crate::a2a::continues) is the task it is announced under.
+/// What a message naming `taskId` meets before its turn: a task not in the thread is not found,
+/// a terminal one takes no follow-up. Off `live` the message must [`continues`] the task of this
+/// partition; on `live` its turn decides.
+///
+/// [`continues`]: crate::a2a::continues
 pub fn follow_up(
     id: JsonRpcId,
     task: &TaskRef,
     row: Option<&TaskRow>,
     partition_key: &str,
     policy: crate::a2a::Policy,
-) -> Result<Option<String>, DoorFrame> {
+) -> Result<(), DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
         Some(row) if row.terminal() => Err(ended_task(id)),
-        Some(row) => Ok((row.partition_key == partition_key && crate::a2a::continues(row, policy))
-            .then(|| task.id.clone())),
+        Some(row)
+            if policy != crate::a2a::Policy::Live
+                && !(row.partition_key == partition_key && crate::a2a::continues(row, policy)) =>
+        {
+            let message = "the task is running; send to it when it asks or ends";
+            Err(wire::frame(
+                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
+                None,
+            ))
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -713,24 +724,37 @@ mod tests {
         assert_eq!(code(canceled(id(), &task, Some(&row(TaskState::Canceled)))), Value::Null);
     }
 
-    /// On `live` a message naming a running task of this partition is announced as that task.
+    /// A message naming a running task is admitted only on `live`; `concurrent` admits none.
     #[test]
-    fn a_follow_up_to_a_working_task_continues_it() {
+    fn a_follow_up_is_admitted_only_where_it_can_continue() {
         let task = TaskRef { id: "AST_1".into(), context_id: "AT_1".into() };
-        let running = lk_agents_abi::storage::thread::TaskWrite {
-            task_id: "AST_1".into(),
-            status: TaskState::Working,
-            message_id: Some("m".into()),
-            name: None,
-            data: Default::default(),
-            internal: None,
+        let row = |status, ask: Option<lk_agents_abi::storage::Ask>| {
+            let internal = ask.map(|ask| lk_agents_abi::storage::TaskInternal {
+                ask: Some(ask),
+                ..Default::default()
+            });
+            lk_agents_abi::storage::thread::TaskWrite {
+                task_id: "AST_1".into(),
+                status,
+                message_id: Some("m".into()),
+                name: None,
+                data: Default::default(),
+                internal,
+            }
+            .row("desk")
+        };
+        let running = row(TaskState::Working, None);
+        let waiting = row(TaskState::InputRequired, Some(lk_agents_abi::storage::Ask::default()));
+        let admitted = |row: &TaskRow, policy| {
+            follow_up(JsonRpcId::Number(1), &task, Some(row), "desk", policy).is_ok()
+        };
+
+        assert!(admitted(&running, Policy::Live));
+        for policy in [Policy::Queue, Policy::Batch, Policy::Concurrent] {
+            assert!(!admitted(&running, policy), "{policy:?}");
         }
-        .row("desk");
-
-        let continuing =
-            follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk", Policy::Live);
-
-        assert_eq!(continuing.unwrap(), Some("AST_1".to_owned()));
+        assert!(admitted(&waiting, Policy::Queue));
+        assert!(!admitted(&waiting, Policy::Concurrent));
     }
 
     // Catches: a `reject` partition answering INTERNAL_ERROR, which hides the task the client must

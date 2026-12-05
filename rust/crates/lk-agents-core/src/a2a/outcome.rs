@@ -64,9 +64,9 @@ impl HistoryEdit {
     }
 }
 
-/// Which task a message answers once a pending question was settled.
+/// Which task a message is on, as its turn correlates it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PendingAnswer {
+pub struct Correlation {
     /// The task that carries the reply.
     pub answer_task: String,
     pub transitions: Vec<TaskTransition>,
@@ -78,10 +78,14 @@ pub struct PendingAnswer {
     pub refused: bool,
 }
 
-/// Whether a message under `policy` naming `row` is on that task rather than its own receipt: a
-/// waiting question on every policy, any other task that has not ended only on `live`.
+/// Whether a message under `policy` naming `row` can be on that task: on `live` any task that
+/// has not ended, on `concurrent` none (no lease orders it), elsewhere only a waiting question.
 pub fn continues(row: &TaskRow, policy: Policy) -> bool {
-    waiting(row).is_some() || policy == Policy::Live && !row.terminal()
+    match policy {
+        Policy::Live => !row.terminal(),
+        Policy::Concurrent => false,
+        _ => waiting(row).is_some(),
+    }
 }
 
 fn waiting(row: &TaskRow) -> Option<&Ask> {
@@ -89,19 +93,16 @@ fn waiting(row: &TaskRow) -> Option<&Ask> {
     ask.filter(|_| row.status == TaskState::InputRequired)
 }
 
-/// Correlate an incoming message with transport tasks. The conversation owner recognizes a
-/// human response; transport admission never turns arbitrary input into a tool result.
-/// Only a message that [`continues`] the task it names (`taskId`) is on it: the task becomes the
-/// answer, working with the message appended to its history, and the row the message came in
-/// under merges into it. A waiting task's question is answered; a running one is joined. Any
-/// other message naming a task is refused; one naming none is on its receipt.
-pub fn answer_pending(
+/// The task a message is on: the one it names (`taskId`) when it [`continues`] it, working with
+/// the message appended and the receipt merged into it; else refused, or its receipt when it names
+/// none.
+pub fn correlate(
     pending: Option<&TaskRow>,
     last: &Message,
     received_task: &str,
     policy: Policy,
-) -> PendingAnswer {
-    let mut out = PendingAnswer {
+) -> Correlation {
+    let mut out = Correlation {
         answer_task: received_task.to_owned(),
         transitions: Vec::new(),
         continued: None,
@@ -175,7 +176,7 @@ pub struct Settle<'a> {
     pub stop: Option<Stop>,
     /// The answer row was already canceled by a client when the turn yielded.
     pub answer_canceled: bool,
-    /// The question of the task the message continued ([`PendingAnswer::continued`]).
+    /// The question of the task the message continued ([`Correlation::continued`]).
     pub continued: Option<&'a Ask>,
     /// A question becomes the partition's pending one, the next message's to answer; not under a run
     /// without the partition's lease, which no lease orders against the partition's other turns.
@@ -216,7 +217,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         return Ok(settled.client_canceled(answer, s.answer_canceled, s.continued));
     }
     // a continued task (an answer to its pending question) keeps its own message and the
-    // history `answer_pending` gave it: the message is the receipt row's
+    // history `correlate` gave it: the message is the receipt row's
     let received = s.task_ids.last().is_some_and(|t| *t == answer);
     let base = match received {
         true => TaskPatch {
@@ -741,7 +742,7 @@ mod tests {
     #[test]
     fn a_plain_question_can_continue_its_existing_task() {
         let (waiting, message) = asked_name(Some("AST_waiting"));
-        let answer = answer_pending(Some(&waiting), &message, "AST_receipt", Policy::Queue);
+        let answer = correlate(Some(&waiting), &message, "AST_receipt", Policy::Queue);
         assert_eq!(answer.answer_task, "AST_waiting");
         assert_eq!(answer.transitions[0].task_id, "AST_receipt");
     }
@@ -751,7 +752,7 @@ mod tests {
     fn a_message_that_does_not_name_the_waiting_task_leaves_it_waiting() {
         for named in [None, Some("AST_other")] {
             let (waiting, message) = asked_name(named);
-            let answer = answer_pending(Some(&waiting), &message, "AST_receipt", Policy::Queue);
+            let answer = correlate(Some(&waiting), &message, "AST_receipt", Policy::Queue);
             assert_eq!(answer.answer_task, "AST_receipt", "{named:?}");
             assert_eq!(answer.transitions, Vec::new(), "{named:?}");
             assert_eq!(answer.continued, None, "{named:?}");
@@ -766,7 +767,7 @@ mod tests {
         running.status = TaskState::Working;
         running.internal = None;
 
-        let answer = answer_pending(Some(&running), &change, "AST_receipt", Policy::Live);
+        let answer = correlate(Some(&running), &change, "AST_receipt", Policy::Live);
 
         assert_eq!(answer.answer_task, "AST_waiting");
         assert!(answer.joined);
@@ -786,7 +787,7 @@ mod tests {
         running.internal = None;
 
         for policy in [Policy::Queue, Policy::Batch] {
-            let answer = answer_pending(Some(&running), &change, "AST_receipt", policy);
+            let answer = correlate(Some(&running), &change, "AST_receipt", policy);
 
             assert_eq!((answer.answer_task.as_str(), answer.transitions.len()), ("AST_receipt", 0));
             assert!(answer.refused, "{policy:?}");
@@ -794,7 +795,7 @@ mod tests {
     }
 
     /// A reply "two" continuing the pending question "For how many?" of `AST_waiting` by its
-    /// `taskId`, through `answer_pending` and the settlement of a turn that ended with `out` or
+    /// `taskId`, through `correlate` and the settlement of a turn that ended with `out` or
     /// `stop`: the continued row, then the reply's receipt, as the commit leaves them.
     fn continued(out: HandlerOutput, stop: Option<Stop>) -> Vec<TaskWrite> {
         let mut waiting = unpersisted_failed(
@@ -834,7 +835,7 @@ mod tests {
             let i = rows.iter().position(|r| r.task_id == t.task_id).unwrap();
             rows[i] = merge_write(&t.task_id, Some(&rows[i]), t.status, t.patch).unwrap();
         };
-        let pending = answer_pending(Some(&waiting), &answer, "AST_receipt", Policy::Queue);
+        let pending = correlate(Some(&waiting), &answer, "AST_receipt", Policy::Queue);
         pending.transitions.iter().cloned().for_each(&mut write);
         let batch = [answer.clone()];
         let settled = settle(Settle {

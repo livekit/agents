@@ -424,10 +424,10 @@ impl Inner {
                 match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key, policy)
                 {
                     // the turn decides when a live owner takes the message, within a poll
-                    Ok(_) if policy == lk_agents_core::a2a::Policy::Live => {
+                    Ok(()) if policy == lk_agents_core::a2a::Policy::Live => {
                         Some(stream::Named::Deferred(task.id))
                     }
-                    Ok(continuing) => continuing.map(stream::Named::Continuing),
+                    Ok(()) => Some(stream::Named::Continuing(task.id)),
                     Err(refused) => {
                         thread.close().await;
                         return Ok(vec![refused]);
