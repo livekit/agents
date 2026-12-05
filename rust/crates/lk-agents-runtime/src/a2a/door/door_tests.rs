@@ -528,6 +528,31 @@ async fn a_joined_turns_text_is_not_streamed_as_its_tasks_answer(backend: Backen
     store.close().await;
 }
 
+/// On a `queue` door a message naming a running task is its own turn, with its own reply.
+async fn a_change_to_a_running_queued_task_gets_its_own_reply(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = door(&store, host.clone());
+    let (task, _first, change) = change_first(&door).await;
+    // accepted while the task it names still runs
+    let mut events = vec![next_event(&change).await.expect("the change is accepted")];
+
+    host.open("first");
+    host.open("change");
+    while let Some(event) = next_event(&change).await {
+        events.push(event);
+    }
+
+    assert!(events.iter().all(|event| task_of(event) != task.id), "{events:?}");
+    let answered = events.iter().any(|event| {
+        matches!(event, StreamResponse::ArtifactUpdate(update)
+            if update.artifact.parts.contains(&a2a::Part::text("change done")))
+    });
+    assert!(answered, "{events:?}");
+    door.aclose().await;
+    store.close().await;
+}
+
 async fn a_second_live_task_streams_its_progress_to_its_own_request(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
@@ -963,6 +988,7 @@ lk_agents_storage::contract!(
     a_live_owners_response_ends_at_its_tasks_outcome_while_the_lane_runs_on,
     a_change_to_a_running_live_task_streams_that_task,
     a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
+    a_change_to_a_running_queued_task_gets_its_own_reply,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
     the_card_publishes_where_the_request_reached_the_endpoint,

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::a2a::{
     HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    resolve_policy, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -225,10 +225,12 @@ impl TaskMachine {
 
     /// Stage transport task correlation. Human response admission belongs to the owner.
     fn prepare(&mut self, pending: Option<&TaskRow>) -> Operation {
-        let turn = self.turning();
+        // the field, not `turning()`, so `self.policies` stays readable beside it
+        let turn = self.turn.as_mut().expect("a turn is running");
         let last = turn.batch.last().expect("a turn has a message");
         let received = turn.task_ids.last().expect("a turn has a task").clone();
-        let answer = answer_pending(pending, last, &received);
+        let policy = resolve_policy(&self.policies, &last.channel);
+        let answer = answer_pending(pending, last, &received, policy);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
         turn.joined = answer.joined;

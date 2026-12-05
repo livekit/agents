@@ -11,7 +11,7 @@ use lk_agents_abi::storage::thread::{
 };
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
-use crate::a2a::{HandlerOutput, Message, TurnResult, chat_message};
+use crate::a2a::{HandlerOutput, Message, Policy, TurnResult, chat_message};
 
 /// One microsecond, in Unix seconds: how far apart items made in the same instant are ordered.
 pub(crate) const ITEM_ORDER_STEP: f64 = 1e-6;
@@ -76,16 +76,28 @@ pub struct PendingAnswer {
     pub joined: bool,
 }
 
+/// Whether a message under `policy` naming `row` is on that task rather than its own receipt: a
+/// waiting question on every policy, any other task that has not ended only on `live`.
+pub fn continues(row: &TaskRow, policy: Policy) -> bool {
+    waiting(row).is_some() || policy == Policy::Live && !row.terminal()
+}
+
+fn waiting(row: &TaskRow) -> Option<&Ask> {
+    let ask = row.internal.as_ref().and_then(|internal| internal.ask.as_ref());
+    ask.filter(|_| row.status == TaskState::InputRequired)
+}
+
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Only a message naming a waiting or working task (`taskId`) continues it: the task becomes the
+/// Only a message that [`continues`] the task it names (`taskId`) is on it: the task becomes the
 /// answer, working with the message appended to its history, and the row the message came in
-/// under merges into it. A waiting task's question is answered; a working one is joined. Any
+/// under merges into it. A waiting task's question is answered; a running one is joined. Any
 /// other message leaves the task as it is.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
     received_task: &str,
+    policy: Policy,
 ) -> PendingAnswer {
     let mut out = PendingAnswer {
         answer_task: received_task.to_owned(),
@@ -93,14 +105,14 @@ pub fn answer_pending(
         continued: None,
         joined: false,
     };
-    let Some(pending) = pending.filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()))
+    let Some(pending) = pending
+        .filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()) && continues(p, policy))
     else {
         return out;
     };
-    match (pending.status, pending.internal.as_ref().and_then(|internal| internal.ask.as_ref())) {
-        (TaskState::InputRequired, Some(ask)) => out.continued = Some(ask.clone()),
-        (TaskState::Working, _) => out.joined = true,
-        _ => return out,
+    match waiting(pending) {
+        Some(ask) => out.continued = Some(ask.clone()),
+        None => out.joined = true,
     }
     out.answer_task = pending.task_id.clone();
     out.transitions.push(TaskTransition {
@@ -717,7 +729,7 @@ mod tests {
     #[test]
     fn a_plain_question_can_continue_its_existing_task() {
         let (waiting, message) = asked_name(Some("AST_waiting"));
-        let answer = answer_pending(Some(&waiting), &message, "AST_receipt");
+        let answer = answer_pending(Some(&waiting), &message, "AST_receipt", Policy::Queue);
         assert_eq!(answer.answer_task, "AST_waiting");
         assert_eq!(answer.transitions[0].task_id, "AST_receipt");
     }
@@ -727,22 +739,22 @@ mod tests {
     fn a_message_that_does_not_name_the_waiting_task_leaves_it_waiting() {
         for named in [None, Some("AST_other")] {
             let (waiting, message) = asked_name(named);
-            let answer = answer_pending(Some(&waiting), &message, "AST_receipt");
+            let answer = answer_pending(Some(&waiting), &message, "AST_receipt", Policy::Queue);
             assert_eq!(answer.answer_task, "AST_receipt", "{named:?}");
             assert_eq!(answer.transitions, Vec::new(), "{named:?}");
             assert_eq!(answer.continued, None, "{named:?}");
         }
     }
 
-    /// A change naming a running task joins it: the task answers, still working, with the change
-    /// in its history, and the receipt merges into it.
+    /// On `live` a change naming a running task joins it: the task answers, still working, with
+    /// the change in its history, and the receipt merges into it.
     #[test]
     fn a_message_naming_a_working_task_joins_it() {
         let (mut running, change) = asked_name(Some("AST_waiting"));
         running.status = TaskState::Working;
         running.internal = None;
 
-        let answer = answer_pending(Some(&running), &change, "AST_receipt");
+        let answer = answer_pending(Some(&running), &change, "AST_receipt", Policy::Live);
 
         assert_eq!(answer.answer_task, "AST_waiting");
         assert!(answer.joined);
@@ -752,6 +764,20 @@ mod tests {
             statuses,
             [("AST_receipt", TaskState::Completed), ("AST_waiting", TaskState::Working)]
         );
+    }
+
+    /// Off `live` a message naming a running task is its own turn, on its receipt.
+    #[test]
+    fn a_message_naming_a_working_task_off_live_stays_on_its_receipt() {
+        let (mut running, change) = asked_name(Some("AST_waiting"));
+        running.status = TaskState::Working;
+        running.internal = None;
+
+        for policy in [Policy::Queue, Policy::Batch] {
+            let answer = answer_pending(Some(&running), &change, "AST_receipt", policy);
+
+            assert_eq!((answer.answer_task.as_str(), answer.transitions.len()), ("AST_receipt", 0));
+        }
     }
 
     /// A reply "two" continuing the pending question "For how many?" of `AST_waiting` by its
@@ -795,7 +821,7 @@ mod tests {
             let i = rows.iter().position(|r| r.task_id == t.task_id).unwrap();
             rows[i] = merge_write(&t.task_id, Some(&rows[i]), t.status, t.patch).unwrap();
         };
-        let pending = answer_pending(Some(&waiting), &answer, "AST_receipt");
+        let pending = answer_pending(Some(&waiting), &answer, "AST_receipt", Policy::Queue);
         pending.transitions.iter().cloned().for_each(&mut write);
         let batch = [answer.clone()];
         let settled = settle(Settle {

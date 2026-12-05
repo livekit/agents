@@ -419,13 +419,14 @@ pub fn listed(
 }
 
 /// What a message naming `taskId` meets before its turn: the task's row on the thread. A task
-/// not in the thread is not found, a terminal one takes no follow-up; one of this partition that
-/// has not ended is the task the message is announced under.
+/// not in the thread is not found, a terminal one takes no follow-up; one of this partition the
+/// message under `policy` [`continues`](crate::a2a::continues) is the task it is announced under.
 pub fn follow_up(
     id: JsonRpcId,
     task: &TaskRef,
     row: Option<&TaskRow>,
     partition_key: &str,
+    policy: crate::a2a::Policy,
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
@@ -436,7 +437,8 @@ pub fn follow_up(
                 None,
             ))
         }
-        Some(row) => Ok((row.partition_key == partition_key).then(|| task.id.clone())),
+        Some(row) => Ok((row.partition_key == partition_key && crate::a2a::continues(row, policy))
+            .then(|| task.id.clone())),
     }
 }
 
@@ -490,6 +492,7 @@ pub fn sent(id: JsonRpcId, row: &TaskRow, context: &str, history: Option<usize>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::a2a::Policy;
     use serde_json::json;
 
     fn request(method: &str, params: Value) -> Vec<u8> {
@@ -695,11 +698,11 @@ mod tests {
             |f: DoorFrame| serde_json::from_str::<Value>(&f.json).unwrap()["error"]["code"].clone();
         let id = || JsonRpcId::Number(1);
         assert_eq!(
-            code(follow_up(id(), &task, None, "desk").unwrap_err()),
+            code(follow_up(id(), &task, None, "desk", Policy::Queue).unwrap_err()),
             json!(error_code::TASK_NOT_FOUND)
         );
         let done = row(TaskState::Completed);
-        let refused = follow_up(id(), &task, Some(&done), "desk").unwrap_err();
+        let refused = follow_up(id(), &task, Some(&done), "desk", Policy::Queue).unwrap_err();
         assert_eq!(code(refused), json!(error_code::UNSUPPORTED_OPERATION));
         assert_eq!(
             code(canceled(id(), &task, Some(&done))),
@@ -708,7 +711,7 @@ mod tests {
         assert_eq!(code(canceled(id(), &task, Some(&row(TaskState::Canceled)))), Value::Null);
     }
 
-    /// A message naming a running task of this partition is announced as that task.
+    /// On `live` a message naming a running task of this partition is announced as that task.
     #[test]
     fn a_follow_up_to_a_working_task_continues_it() {
         let task = TaskRef { id: "AST_1".into(), context_id: "AT_1".into() };
@@ -722,7 +725,8 @@ mod tests {
         }
         .row("desk");
 
-        let continuing = follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk");
+        let continuing =
+            follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk", Policy::Live);
 
         assert_eq!(continuing.unwrap(), Some("AST_1".to_owned()));
     }

@@ -514,6 +514,35 @@ async fn a_named_task_is_read_while_it_works(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// Two messages name one running task with no commit between them: the second reads the task
+/// as this run leaves it, so its history holds both, in order.
+async fn a_named_task_is_read_with_this_runs_pending_write(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    partition_key.submit(&submitted("AST_1")).await.unwrap();
+    let mut run = partition_key
+        .open(RunOptions::new("r1", "AST_1"), &crate::Holder::new("test"))
+        .await
+        .unwrap();
+    partition_key.pickup("AST_1").await.unwrap();
+
+    for id in ["m1", "m2"] {
+        let target = run.tasks().open_task("AST_1").await.unwrap().expect("a running task");
+        let mut history = target.data.history;
+        let mut change = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(id)]);
+        change.message_id = id.into();
+        history.push(change);
+        let patch = TaskPatch { history: Some(history), ..TaskPatch::default() };
+        run.tasks().write("AST_1", TaskState::Working, patch).await.unwrap();
+    }
+
+    let staged = &run.tasks().writes()[0].data.history;
+    let ids: Vec<_> = staged.iter().map(|message| message.message_id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+    fx.cleanup(&[&s]).await;
+}
+
 /// A concurrent run reads its rows live, so a client's cancel mid-turn is the base of its write.
 /// The write keeps the client's row, as the commit would, instead of refusing the whole turn.
 async fn a_concurrent_write_keeps_a_row_canceled_mid_turn(backend: Backend) {
@@ -670,6 +699,7 @@ crate::contract!(
     a_cancel_never_overwrites_a_terminal_task,
     a_pickup_leaves_a_row_answered_working,
     a_named_task_is_read_while_it_works,
+    a_named_task_is_read_with_this_runs_pending_write,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,
     the_second_partition_waits_while_the_first_holds_and_gets_it_after_the_commit,

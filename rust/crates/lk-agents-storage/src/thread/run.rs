@@ -697,10 +697,20 @@ impl Tasks {
         }
     }
 
-    /// The task `task_id` as stored, while it has not ended: a message naming it continues it.
-    /// Not as loaded: the owner picks up rows after its acquire.
+    /// The task `task_id` as this run leaves it, while it has not ended: a message naming it
+    /// continues it. Read as stored, not as loaded: the owner picks up rows after its acquire.
     pub async fn open_task(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
-        Ok(self.partition_key.task(task_id).await?.filter(|row| !row.terminal()))
+        let Some(stored) = self.partition_key.task(task_id).await? else { return Ok(None) };
+        // a pending write over the stored row, unless a client ended it, as the commit leaves it
+        let row = match self.writes.iter().find(|w| w.task_id == task_id) {
+            Some(write) if !stored.terminal() => TaskRow {
+                pos: stored.pos,
+                updated_at_ms: stored.updated_at_ms,
+                ..write.row(&stored.partition_key)
+            },
+            _ => stored,
+        };
+        Ok((!row.terminal()).then_some(row))
     }
 
     /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A

@@ -419,7 +419,10 @@ impl Inner {
             Some(task_id) => {
                 let task = TaskRef { id: task_id, context_id: context.clone() };
                 let row = thread.task(&task.id).await;
-                match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key) {
+                let channel = lk_agents_core::a2a::channel_of(&message);
+                let policy = lk_agents_core::a2a::resolve_policy(&self.options.policy, &channel);
+                match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key, policy)
+                {
                     Ok(continuing) => continuing,
                     Err(refused) => {
                         thread.close().await;
