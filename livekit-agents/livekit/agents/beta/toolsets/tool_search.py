@@ -104,7 +104,6 @@ class ToolSearchToolset(Toolset):
         return [self._search_tool, *self._loaded_tools]
 
     async def setup(self, *, reload: bool = False) -> Self:
-        await super().setup()
         async with self._lock:
             if not reload and self._initialized:
                 return self
@@ -112,7 +111,9 @@ class ToolSearchToolset(Toolset):
             # setup wrapped toolsets
             toolsets = [t for t in self._tools if isinstance(t, Toolset)]
             if toolsets:
-                await asyncio.gather(*(ts.setup() for ts in toolsets))
+                await asyncio.gather(
+                    *(_setup_wrapped_toolset(ts, reload=reload) for ts in toolsets)
+                )
 
             self._search_items = []
 
@@ -139,6 +140,10 @@ class ToolSearchToolset(Toolset):
 
             for tool in self._tools:
                 _index_tool(tool, tool)
+
+            if self._loaded_tools:
+                valid_sources = {id(item.source) for item in self._search_items}
+                self._loaded_tools = [t for t in self._loaded_tools if id(t) in valid_sources]
 
             result = self._strategy.build_index(self._search_items)
             if inspect.isawaitable(result):
@@ -174,6 +179,26 @@ class ToolSearchToolset(Toolset):
         result = self._strategy.cleanup()
         if inspect.isawaitable(result):
             await result
+
+
+async def _setup_wrapped_toolset(ts: Toolset, *, reload: bool) -> None:
+    if not reload:
+        await ts.setup()
+        return
+
+    params = inspect.signature(ts.setup).parameters
+    if any(p.name == "reload" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        setup_fn: Any = ts.setup
+        await setup_fn(reload=True)
+        return
+
+    if type(ts).setup is Toolset.setup:
+        nested = [child for child in ts.tools if isinstance(child, Toolset)]
+        if nested:
+            await asyncio.gather(*(_setup_wrapped_toolset(child, reload=True) for child in nested))
+        return
+
+    await ts.setup()
 
 
 def _get_tool_description(tool: FunctionTool | RawFunctionTool) -> str:
