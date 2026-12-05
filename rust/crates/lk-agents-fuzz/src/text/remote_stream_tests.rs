@@ -242,7 +242,8 @@ async fn lost_stream(resubscribe: Resubscribe) {
 }
 
 /// A peer whose task stream dies after `working`: it is then unreachable for `down_for`, and
-/// answers each read with the next of `answers`, repeating the last.
+/// answers each read with the next of `answers`, repeating the last: a task state, or a refusal
+/// (`not found`, `forbidden`) or an `internal error`.
 struct ReadingPeer {
     clock: Arc<dyn Clock>,
     down_for: Duration,
@@ -324,7 +325,32 @@ impl HttpExchangePort for ReadingPeer {
                             let mut answers = self.answers.lock();
                             if answers.len() > 1 { answers.remove(0) } else { answers[0] }
                         };
-                        ("application/json", json_body(result(read_answer(state))))
+                        let error = |code: i32, message: &str| {
+                            json_body(json!({"jsonrpc":"2.0","id":rpc.id,"error":{
+                                "code":code,"message":message}}))
+                        };
+                        match state {
+                            "forbidden" => {
+                                return Err(AttemptFailure::Rejected {
+                                    status: 403,
+                                    message: "the caller may not read this thread".into(),
+                                    request_id: None,
+                                    retryable: None,
+                                });
+                            }
+                            "not found" => (
+                                "application/json",
+                                error(
+                                    a2a::error_code::TASK_NOT_FOUND,
+                                    "task booking is not in thread trip",
+                                ),
+                            ),
+                            "internal error" => (
+                                "application/json",
+                                error(a2a::error_code::INTERNAL_ERROR, "storage unavailable"),
+                            ),
+                            state => ("application/json", json_body(result(read_answer(state)))),
+                        }
                     }
                     a2a::methods::CANCEL_TASK => {
                         *self.cancellations.lock() += 1;
@@ -377,6 +403,29 @@ async fn a_desk_down_for_a_minute_ends_the_call() {
     assert!(result.is_err(), "an unreachable desk ends the call: {result:?}");
     assert!(waited >= Duration::from_secs(60), "reads fail for a minute first: {waited:?}");
     assert!(waited < Duration::from_secs(90), "and not much longer: {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_a_read_ends_the_call_at_once() {
+    for (refusal, said) in [("not found", "-32001"), ("forbidden", "403")] {
+        let (result, _, waited) = reading(Duration::ZERO, vec![refusal], false).await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains(said)),
+            "the peer's refusal ends the call: {result:?}"
+        );
+        assert!(waited < Duration::from_secs(1), "{refusal} is not read again: {waited:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_internal_error_on_a_read_is_read_again() {
+    let answers = vec!["internal error", "TASK_STATE_WORKING", "completed"];
+    let (result, _, _) = reading(Duration::ZERO, answers, false).await;
+    assert!(
+        matches!(&result, Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } })
+            if text.contains("Booked Friday")),
+        "the task's result reaches the original call: {result:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

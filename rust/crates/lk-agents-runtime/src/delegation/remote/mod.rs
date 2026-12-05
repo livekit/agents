@@ -368,7 +368,7 @@ struct Delegation {
 /// The first wait before a working task is read again; it doubles up to `READ_DELAY_CAP`.
 const READ_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const READ_DELAY_CAP: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long reads may fail after the last one the peer answered before the call ends.
+/// How long reads may fail to reach the peer after the last one it answered before the call ends.
 const UNREACHABLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Reading {

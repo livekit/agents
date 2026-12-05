@@ -275,7 +275,8 @@ impl Delegation {
     }
 
     /// Reads the task once: its event once it asks or ends, else `None` with the next read
-    /// scheduled. Reads may fail for `UNREACHABLE` after the last one the peer answered.
+    /// scheduled. A refusal from the peer ends the call at once; only failures to reach it may
+    /// continue for `UNREACHABLE` after the last read it answered.
     pub(super) async fn read_task(&mut self) -> Result<Option<RemoteEvent>, AgentClientError> {
         let state = self.interaction.0.lock().policy.snapshot();
         let task = lk_agents_core::a2a::rpc::TaskRef {
@@ -319,10 +320,17 @@ impl Delegation {
                 reading.answered_at = clock.now();
             }
             Ok(None) => reading.answered_at = clock.now(),
-            Err(error) if clock.now() >= reading.answered_at.saturating_add(UNREACHABLE) => {
-                return Err(error.into());
+            Err(error) => {
+                // a refusal is the peer's answer; only a failure to reach it is read again
+                let unreachable = match &error {
+                    ClientError::Transport(failure) => failure.error_kind.retryable(),
+                    ClientError::Rpc { code, .. } => *code == a2a::error_code::INTERNAL_ERROR,
+                    ClientError::Protocol(_) | ClientError::InvalidInput(_) => false,
+                };
+                if !unreachable || clock.now() >= reading.answered_at.saturating_add(UNREACHABLE) {
+                    return Err(error.into());
+                }
             }
-            Err(_) => {}
         }
         reading.at = clock.now().saturating_add(reading.delay);
         reading.delay = (reading.delay * 2).min(READ_DELAY_CAP);
