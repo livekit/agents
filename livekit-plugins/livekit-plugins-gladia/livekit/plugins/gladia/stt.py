@@ -806,8 +806,11 @@ class SpeechStream(stt.SpeechStream):
             self._opts.maximum_duration_without_endpointing = maximum_duration_without_endpointing
         if interim_results is not None:
             self._opts.interim_results = interim_results
-        if sample_rate is not None:
-            self._opts.sample_rate = sample_rate
+        if sample_rate is not None and sample_rate != self._opts.sample_rate:
+            # the base stream resamples input to the rate it was created with
+            logger.warning(
+                "sample_rate is fixed for an active stream, keeping %d Hz", self._opts.sample_rate
+            )
         if bit_depth is not None:
             self._opts.bit_depth = bit_depth
         if channels is not None:
