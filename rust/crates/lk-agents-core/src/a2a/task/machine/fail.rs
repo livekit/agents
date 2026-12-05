@@ -39,10 +39,9 @@ impl TaskMachine {
         Operation::Pickup(task_id)
     }
 
-    /// A run whose save could not be written: the tasks it owes fail, then the message's own,
-    /// `storage-unavailable`; nobody else would fail them but `worker-lost`. It owes the inbox rows
-    /// its drain picked up and, live, every open source's task and the one settling or committing.
-    /// They fail while the run still holds the partition: a holder taking it would find them `working`.
+    /// Fails the tasks the run owes, then the message's own, `storage-unavailable`, while the run
+    /// holds the partition. It owes the rows its drain picked up and, live, every open source's
+    /// task and the one settling or committing.
     pub(super) fn fail_run(&mut self) -> Operation {
         self.cancels_execution = true;
         self.answer = None;
@@ -212,11 +211,7 @@ impl TaskMachine {
                 }
             }
             (Phase::Turn(_) | Phase::Live(_), _) => {
-                // the turn's or the live owner's step cannot go on: the database is lost, or the
-                // handler's own save was refused (a stale save, a field that is not JSON, a state
-                // too large). The host passes only storage errors and cancellation through (its
-                // handler's other exceptions are the output's `error`): a cancellation ends the
-                // run `canceled`, and a thread that is gone has no task to fail.
+                // its owed tasks fail, unless it was cancelled or lost its partition or thread
                 let fail_task = !matches!(
                     error,
                     StorageError::Cancelled(_)

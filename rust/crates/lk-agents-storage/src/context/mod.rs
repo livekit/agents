@@ -92,11 +92,8 @@ impl ContextActivation {
         Ok(ContextValues { revision, fields: values })
     }
 
-    /// Stages a save of `scope_id`. A managed save passes `stored`, the scope as stored now: when
-    /// a sibling source of the same owner committed it after this activation loaded it, only the
-    /// fields this activation changed since its load are written onto it, a field changed on both
-    /// sides is refused, and a save that leaves the stored scope as it is writes nothing. A refused
-    /// save leaves the activation's scopes and staged writes as they were.
+    /// Stages a save; a managed save passes `stored`, the scope as stored now, and writes only its
+    /// own changes onto it. A refused save leaves the scopes and staged writes as they were.
     pub fn save(
         &mut self,
         scope_id: &str,
