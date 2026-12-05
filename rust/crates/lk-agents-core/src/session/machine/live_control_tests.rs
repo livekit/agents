@@ -37,7 +37,7 @@ fn opaque_dialogue_stays_provisional_until_its_exact_write_acknowledgment() {
     assert!(!driver.session.live_dialogue_pending());
     assert!(driver.session.state.chat_history.iter().any(|item| item.id == "opaque_assistant"));
     assert!(
-        driver.session.input_candidates(None).is_empty(),
+        driver.session.input_candidates().is_empty(),
         "observed words grant no input occurrence authority"
     );
 }

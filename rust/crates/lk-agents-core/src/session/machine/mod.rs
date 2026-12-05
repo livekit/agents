@@ -13,7 +13,7 @@ pub(super) mod tool_output;
 impl Session {
     pub fn new(config: SessionConfig, input: SessionInput) -> Result<Self, RoutingError> {
         config.validate()?;
-        let task_id = input.task_id.clone();
+        let tasked = input.task_id.is_some();
         let mut state = match input.state {
             Some(mut state) => {
                 if state.session_id != input.session_id {
@@ -71,7 +71,7 @@ impl Session {
             wall: input.wall,
             cleanup_timeout: input.cleanup_timeout,
             delegated: input.delegated,
-            task_id,
+            tasked,
             checkpoints: false,
             persistence_failure: None,
             closing: false,
@@ -238,12 +238,7 @@ impl Session {
                 }
                 // Capture the actual offered occurrences before recovery can observe a new
                 // question. Later observations cannot turn this human message into its answer.
-                let human = crate::session::live::FrozenHuman {
-                    message,
-                    candidates: self.input_candidates(self.turn_task()),
-                    offered: crate::delegation::remote::routing::offered(&self.state),
-                    history: self.state.chat_history.clone(),
-                };
+                let human = self.freeze(message, self.turn_task());
                 if let Some(resume) =
                     self.phase.invocation_mut().and_then(|invocation| invocation.recovery.as_mut())
                 {
@@ -1023,6 +1018,7 @@ impl Session {
     }
 
     fn record_dialogue(&mut self, message: ChatMessage) {
+        let execution = self.state.execution_id.clone();
         let frame = self.active_frame_mut();
         if !matches!(message.role, Role::User | Role::Assistant)
             || frame.starting_history_ids.contains(&message.id)
@@ -1030,6 +1026,9 @@ impl Session {
             return;
         }
         record_delivered(frame, message.clone());
+        // the conversation copy names the turn's task, so routing can stay within one task
+        let mut message = message;
+        crate::agent_run::execution::record(&mut message, &execution);
         match self.state.chat_history.iter_mut().find(|item| item.id == message.id) {
             Some(delivered) => *delivered = message,
             None => self.state.chat_history.push(message),

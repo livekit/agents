@@ -255,7 +255,7 @@ impl Session {
                 &question.question,
                 stamp,
             );
-            crate::agent_run::execution::ask(&mut source_message, &execution);
+            crate::agent_run::execution::record(&mut source_message, &execution);
             frame.input_requests.insert(
                 id.clone(),
                 lk_agents_abi::session::AgentInputRequest {
@@ -447,7 +447,7 @@ pub(super) fn retain_input(
                 &requirement.question,
                 stamp,
             );
-            crate::agent_run::execution::ask(&mut source_message, execution);
+            crate::agent_run::execution::record(&mut source_message, execution);
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
                 source_message,

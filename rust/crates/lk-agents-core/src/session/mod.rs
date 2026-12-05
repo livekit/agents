@@ -188,8 +188,8 @@ pub struct Session {
     wall: WallAnchor,
     cleanup_timeout: Duration,
     delegated: bool,
-    /// The task this request's message came on; `None` for a taskless conversation.
-    task_id: Option<String>,
+    /// Whether this request's message came on a task; a front session's has none.
+    tasked: bool,
     checkpoints: bool,
     persistence_failure: Option<lk_agents_abi::storage::StorageError>,
     closing: bool,

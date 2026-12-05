@@ -11,12 +11,7 @@ impl Session {
         now: lk_agents_abi::Ts,
         effects: &mut Vec<super::SessionEffect>,
     ) {
-        let human = crate::session::live::FrozenHuman {
-            message,
-            candidates: self.input_candidates(self.turn_task()),
-            offered: crate::delegation::remote::routing::offered(&self.state),
-            history: self.state.chat_history.clone(),
-        };
+        let human = self.freeze(message, self.turn_task());
         self.route_frozen_input(human, now, effects);
     }
 
@@ -121,45 +116,56 @@ impl Session {
         input::route(&mut self.state, &request.message, &request.candidates, verdict)
             .map_err(|error| StorageError::Invalid(error.0))
     }
-    /// A message on a task that asked a question still open is offered only that task's own
-    /// questions; any other message, with or without a task, is offered every question.
-    pub fn input_candidates(&self, task: Option<&str>) -> Vec<InputCandidate> {
-        use lk_agents_abi::session::{InputRequestRef, InputRequestState};
-        let candidates = input::candidates(&self.state);
-        let asked = |input: &lk_agents_abi::session::AgentInputRequest| {
-            crate::agent_run::execution::asked(&input.source_message)
+    pub fn input_candidates(&self) -> Vec<InputCandidate> {
+        input::candidates(&self.state)
+    }
+
+    /// Freeze `message` with what its router may see. A message on a task this session
+    /// already knows is routed within that task: its own questions and dialogue, and whatever
+    /// carries no task; a message on a new task, or on none, is routed over everything.
+    pub(super) fn freeze(
+        &self,
+        message: ChatMessage,
+        task: Option<&str>,
+    ) -> crate::session::live::FrozenHuman {
+        use lk_agents_abi::session::InputRequestRef;
+        let recorded = |item: &ChatMessage| {
+            crate::agent_run::execution::stored(item).map(|execution| execution.id)
         };
-        let Some(task) = task.filter(|task| {
-            self.state.frames.values().flat_map(|frame| frame.input_requests.values()).any(
-                |input| {
-                    matches!(input.state, InputRequestState::Open | InputRequestState::Responding)
-                        && asked(input).as_deref() == Some(*task)
-                },
-            )
-        }) else {
-            return candidates;
-        };
-        candidates
-            .into_iter()
-            .filter(|candidate| match &candidate.reference {
+        let mut candidates = input::candidates(&self.state);
+        let mut history = self.state.chat_history.clone();
+        // the incoming message itself does not make its task known
+        let known = task.filter(|task| {
+            let mut questions =
+                self.state.frames.values().flat_map(|frame| frame.input_requests.values());
+            questions.any(|input| recorded(&input.source_message).as_deref() == Some(*task))
+                || history
+                    .iter()
+                    .any(|item| item.id != message.id && recorded(item).as_deref() == Some(*task))
+        });
+        if let Some(task) = known {
+            let within = |item: &ChatMessage| recorded(item).is_none_or(|owner| owner == task);
+            candidates.retain(|candidate| match &candidate.reference {
                 InputRequestRef::Agent { agent_id, request_id } => self
                     .state
                     .frames
                     .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
                     .and_then(|frame| frame.input_requests.get(request_id))
-                    .and_then(asked)
-                    .is_none_or(|asker| asker == task),
+                    .is_none_or(|input| within(&input.source_message)),
                 InputRequestRef::RemoteTask { .. } => true,
-            })
-            .collect()
+            });
+            history.retain(within);
+        }
+        crate::session::live::FrozenHuman {
+            message,
+            candidates,
+            offered: crate::delegation::remote::routing::offered(&self.state),
+            history,
+        }
     }
 
-    /// The task the current human turn came on: its live source's, else this request's.
+    /// The task the current message came on: a live source's or a tasked request's.
     pub(super) fn turn_task(&self) -> Option<&str> {
-        self.live
-            .as_ref()
-            .and_then(|live| live.origin())
-            .map(|origin| origin.execution_id.as_str())
-            .or(self.task_id.as_deref())
+        (self.tasked || self.live.is_some()).then_some(self.state.execution_id.as_str())
     }
 }

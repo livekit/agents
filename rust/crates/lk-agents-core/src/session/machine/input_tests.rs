@@ -242,7 +242,7 @@ fn task_continuation_uses_saved_context_without_consuming_a_question() {
 fn recognition_requires_actual_delivery_and_excludes_private_and_queued_questions() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
     let reference = question(&mut driver.session);
-    assert!(driver.session.input_candidates(None).is_empty());
+    assert!(driver.session.input_candidates().is_empty());
     assert!(
         driver
             .session
@@ -264,7 +264,7 @@ fn recognition_requires_actual_delivery_and_excludes_private_and_queued_question
         "a human message cannot be a delivery receipt"
     );
     present(&mut driver, vec![reference.clone()]);
-    let candidates = driver.session.input_candidates(None);
+    let candidates = driver.session.input_candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].reference, reference);
     assert_eq!(candidates[0].question, "Which day?");
@@ -296,7 +296,7 @@ fn grouped_answers_reserve_all_occurrences_or_none_and_repeat_idempotently() {
     let selected = driver.session.snapshot();
     answer(&mut driver.session, vec![name, flight], "Ada, next Friday");
     assert_eq!(driver.session.snapshot(), selected);
-    let candidates = driver.session.input_candidates(None);
+    let candidates = driver.session.input_candidates();
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|candidate| {
         candidate.response.as_ref().is_some_and(|response| response.id == "answer")
@@ -313,7 +313,7 @@ fn an_answer_is_held_through_a_child_without_its_remote_tool_and_a_native_restar
     let child_id = driver.session.state.active_frame_id.clone();
     assert_ne!(child_id, driver.session.state.root_frame_id);
     assert!(driver.session.config.agents["booking"].definition.tools.is_empty());
-    assert_eq!(driver.session.input_candidates(None)[0].reference, reference);
+    assert_eq!(driver.session.input_candidates()[0].reference, reference);
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     let snapshot = driver.session.snapshot();
     assert_eq!(snapshot.active_frame_id, child_id);
@@ -398,7 +398,7 @@ fn a_response_cannot_be_corrected_after_dispatch_may_have_started() {
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     remote(&mut driver.session, send("response", "Friday", Some(reference.clone())));
     remote(&mut driver.session, RemoteInput::DispatchStarted { request_id: "response".into() });
-    assert!(driver.session.input_candidates(None).is_empty());
+    assert!(driver.session.input_candidates().is_empty());
     driver.session.record_dialogue(message("correction", Role::User, "Actually Saturday"));
     let before = driver.session.snapshot();
     assert!(
@@ -603,7 +603,7 @@ fn routing_exposes_reservations_only_after_the_whole_group_is_accepted() {
         let flight = question(&mut driver.session);
         let name = local_question(&mut driver.session);
         present(&mut driver, vec![name.clone(), flight.clone()]);
-        let offered = driver.session.input_candidates(None);
+        let offered = driver.session.input_candidates();
         let human = message("reply", Role::User, "Ada, next Friday");
         driver.session.record_dialogue(human.clone());
         if stale {
@@ -921,4 +921,88 @@ fn a_routed_answer_names_the_question_it_answers() {
         .find(|text| text.starts_with("This human message responds to these presented"))
         .unwrap();
     assert!(note.contains(CARD), "{note}");
+}
+
+fn routed_history(driver: &Driver) -> Vec<String> {
+    let request = driver
+        .effects
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            SessionEffect::RouteInput(request) => Some(request),
+            _ => None,
+        })
+        .expect("the message was routed");
+    request.history.iter().map(|message| message.raw_text_content().unwrap_or_default()).collect()
+}
+
+#[test]
+fn an_answer_on_a_task_is_routed_with_that_tasks_dialogue_only() {
+    let (config, state) = two_asking_tasks();
+    let on = |task| routed_history(&turn_on(&config, state.clone(), task, "The Visa."));
+    assert_eq!(on(Some("task-42")), ["Book a room", CARD, "The Visa."]);
+    // new work on its own task, or a message with no task, sees the whole conversation
+    assert_eq!(on(Some("task-44")).len(), 5);
+    assert_eq!(on(None).len(), 5);
+}
+
+#[test]
+fn a_live_message_is_routed_with_its_own_tasks_dialogue() {
+    use lk_agents_abi::text_session::LiveTurnOrigin;
+    let (config, state) = two_asking_tasks();
+    let live = |task: &str| LiveTurnOrigin {
+        request_id: format!("request-{task}"),
+        execution_id: task.into(),
+        task_ids: vec![task.into()],
+    };
+    let mut driver = Driver {
+        session: Session::new(config.clone(), input(Some(state)))
+            .unwrap()
+            .with_live(live("task-44")),
+        config,
+        effects: Vec::new(),
+        auto_release: true,
+    };
+    driver.send(SessionEvent::Start(message("third", Role::User, "Book a third room")));
+    let request_id = routing_id(&driver.session);
+    driver.send(SessionEvent::InputRouted {
+        request_id,
+        result: Some(Ok(InputRoute::NoMatch)),
+        usage: Default::default(),
+    });
+    driver.reply("Booking a third room.", &[]);
+    let queued = driver
+        .session
+        .admit_live(live("task-42"), message("visa", Role::User, "The Visa."), Ts::ZERO)
+        .unwrap();
+    driver.effects.extend(queued);
+    let turn = driver
+        .effects
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            SessionEffect::LiveTurnFinished { turn, .. } => Some(*turn),
+            _ => None,
+        })
+        .unwrap();
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    assert_eq!(routed_history(&driver), ["Book a room", CARD]);
+}
+
+#[test]
+fn a_later_message_on_an_answered_task_is_not_offered_another_tasks_question() {
+    let (config, state) = two_asking_tasks();
+    let mut answered = turn_on(&config, state, Some("task-42"), "The Visa.");
+    answered.route_answer();
+    answered.reply("Charging the Visa.", &[]);
+    let later = turn_on(&config, answered.turn().state, Some("task-42"), "Actually, the Amex.");
+    // the task's own question is answered, so nothing is left for its message to answer
+    let offered: Vec<_> = match &later.session.phase {
+        Phase::Routing { candidates, .. } => {
+            candidates.iter().map(|candidate| candidate.question.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    assert!(offered.is_empty(), "offered {offered:?}");
+    assert!(!later.effects.iter().any(|effect| matches!(effect, SessionEffect::RouteInput(_))));
 }

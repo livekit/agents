@@ -157,10 +157,11 @@ impl Live {
         }
     }
 
+    /// The frame a running body speaks in, and the task that started it.
     pub(in crate::session) fn output_source(&self, key: &BodyKey) -> Option<(&FrameId, &str)> {
         let body = self.bodies.get(key)?;
         matches!(body.state, BodyState::Running | BodyState::Detached)
-            .then_some((&body.frame_id, body.call.id.as_str()))
+            .then_some((&body.frame_id, body.origin.execution_id.as_str()))
     }
 
     pub(in crate::session) fn running(&self, current: &str) -> Vec<RunningToolExecution> {

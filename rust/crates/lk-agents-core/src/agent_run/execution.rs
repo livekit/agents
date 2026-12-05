@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 const EXECUTION_KEY: &str = "lk.execution";
 
 #[derive(Serialize, Deserialize)]
-struct Execution {
-    id: String,
+pub(crate) struct Execution {
+    pub(crate) id: String,
     pending: bool,
 }
 
-fn stored(message: &ChatMessage) -> Option<Execution> {
+pub(crate) fn stored(message: &ChatMessage) -> Option<Execution> {
     serde_json::from_value(message.extra.get(EXECUTION_KEY)?.clone()).ok()
 }
 
@@ -42,26 +42,17 @@ pub fn bind(
         .or_else(|| stored(message).map(|state| state.id))
         .or_else(|| pending(history))
         .unwrap_or_else(|| invocation_id.to_owned());
-    message.extra.insert(
-        EXECUTION_KEY.into(),
-        serde_json::to_value(Execution { id: execution.clone(), pending: false })
-            .expect("execution identity contains only a string and boolean"),
-    );
+    record(message, &execution);
     execution
 }
 
-/// Record the execution a question was asked in on the question's own message.
-pub fn ask(question: &mut ChatMessage, execution: &str) {
-    question.extra.insert(
+/// Record on a question or a dialogue message the execution it belongs to.
+pub fn record(message: &mut ChatMessage, execution: &str) {
+    message.extra.insert(
         EXECUTION_KEY.into(),
         serde_json::to_value(Execution { id: execution.to_owned(), pending: false })
             .expect("execution identity contains only a string and boolean"),
     );
-}
-
-/// The execution a question was asked in, when it was recorded.
-pub fn asked(question: &ChatMessage) -> Option<String> {
-    stored(question).map(|state| state.id)
 }
 
 pub(super) fn settle(message: &mut ChatMessage, pending: bool) {

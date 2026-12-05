@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::live::{FrozenHuman, TurnInput};
+use crate::session::live::TurnInput;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::text_session::LiveTurnOrigin;
@@ -56,12 +56,7 @@ impl Session {
         if self.closing || self.persistence_failure.is_some() {
             return Err(StorageError::Invalid("the conversation owner is closing".into()));
         }
-        let human = FrozenHuman {
-            message,
-            candidates: self.input_candidates(Some(&origin.execution_id)),
-            offered: crate::delegation::remote::routing::offered(&self.state),
-            history: self.state.chat_history.clone(),
-        };
+        let human = self.freeze(message, Some(&origin.execution_id));
         self.live
             .as_mut()
             .ok_or_else(|| {

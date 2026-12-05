@@ -4,6 +4,8 @@ use lk_agents_abi::agent::run::SayOutcome;
 
 pub(in crate::session) struct Pending {
     frame: FrameId,
+    /// The task the words are said for: a body that outlived its turn keeps its own.
+    execution: String,
     call: agent_run::CallId,
     stream: bool,
     phase: OutputPhase,
@@ -48,28 +50,30 @@ impl Session {
             }
             // A lost tool operation or body has no live source to speak for.
             let call = call.ok_or(SayOutcome::Failed)?;
+            let execution = self.state.execution_id.clone();
             if let Some(invocation) =
                 self.phase.invocation_mut().filter(|invocation| invocation.id == invocation_id)
                 && let Some(message) = invocation.run.plan_tool_output(call, text.clone(), now)
             {
-                return Ok((invocation.frame_id.clone(), call, message));
+                return Ok((invocation.frame_id.clone(), execution, call, message));
             }
-            let source = self
+            let (source, execution) = self
                 .live
                 .as_ref()
                 .and_then(|live| live.output_source(&(invocation_id.clone(), call)))
-                .map(|(frame, _)| frame.clone())
+                .map(|(frame, execution)| (frame.clone(), execution.to_owned()))
                 .ok_or(SayOutcome::Failed)?;
             let id = self.mint("say");
             let at = self.stamp(now);
-            Ok((source, call, ChatMessage::text(id, Role::Assistant, text, at)))
+            Ok((source, execution, call, ChatMessage::text(id, Role::Assistant, text, at)))
         })();
         match planned {
-            Ok((frame, call, message)) => {
+            Ok((frame, execution, call, message)) => {
                 self.tool_outputs.insert(
                     key,
                     Pending {
                         frame: frame.clone(),
+                        execution,
                         call,
                         stream,
                         phase: OutputPhase::Delivering(Box::new(message.clone())),
@@ -143,7 +147,9 @@ impl Session {
             }
             record_delivered(frame, *message.clone());
             if !self.state.chat_history.iter().any(|known| known.id == message.id) {
-                self.state.chat_history.push(*message.clone());
+                let mut said = *message.clone();
+                crate::agent_run::execution::record(&mut said, &pending.execution);
+                self.state.chat_history.push(said);
             }
             if let Some(invocation) =
                 self.phase.invocation_mut().filter(|current| current.frame_id == pending.frame)
