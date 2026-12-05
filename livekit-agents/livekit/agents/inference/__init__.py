@@ -14,11 +14,15 @@ from .decision_model import DecisionModel, DecisionModels
 from .eot import TurnDetector, TurnDetectorModels, TurnDetectorVersions
 from .interruption import (
     AdaptiveInterruptionDetector,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionDataFrameType,
     InterruptionDetectionError,
     InterruptionDetector,
     InterruptionStream,
     OverlappingSpeechEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from .llm import LLM, LLMModels, LLMStream, llm_from_model_string
 
@@ -70,6 +74,10 @@ __all__ = [
     "InterruptionDetectionError",
     "OverlappingSpeechEvent",
     "InterruptionDataFrameType",
+    "AgentSpeechStartedEvent",
+    "AgentSpeechEndedEvent",
+    "OverlapSpeechStartedEvent",
+    "OverlapSpeechEndedEvent",
     "TurnDetector",
     "TurnDetectorModels",
     "TurnDetectorVersions",

@@ -14,11 +14,11 @@ from livekit import rtc
 from livekit.agents.inference import OverlappingSpeechEvent
 from livekit.agents.inference.interruption import (
     AdaptiveInterruptionDetector,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionWebSocketStream,
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from livekit.agents.types import APIConnectOptions
 
@@ -76,8 +76,8 @@ def _make_audio_frame() -> rtc.AudioFrame:
 
 
 async def _start_agent_overlap(stream: InterruptionWebSocketStream, ws: _FakeWebSocket) -> int:
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=time.time()))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=time.time()))
     stream.push_frame(_make_audio_frame())
 
     payload = await asyncio.wait_for(ws.sent_audio.get(), timeout=1.0)
@@ -115,8 +115,8 @@ async def test_late_verdict_from_previous_agent_speech_is_ignored() -> None:
 
     try:
         old_request_id = await _start_agent_overlap(stream, ws)
-        stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True))
-        stream.push_frame(_AgentSpeechEndedSentinel())
+        stream.push_frame(OverlapSpeechEndedEvent(ended_at=time.time(), agent_ended=True))
+        stream.push_frame(AgentSpeechEndedEvent())
 
         new_request_id = await _start_agent_overlap(stream, ws)
         events.clear()
@@ -162,16 +162,14 @@ async def test_agent_speech_end_invalidates_a_blocked_send() -> None:
     stream = detector.stream(conn_options=CONN_OPTIONS)
 
     try:
-        stream.push_frame(_AgentSpeechStartedSentinel())
-        stream.push_frame(
-            _OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=time.time())
-        )
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=time.time()))
         stream.push_frame(_make_audio_frame())
         payload = await asyncio.wait_for(ws.sent_audio.get(), timeout=1.0)
         request_id = struct.unpack_from("<Q", payload)[0]
 
-        stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True))
-        stream.push_frame(_AgentSpeechEndedSentinel())
+        stream.push_frame(OverlapSpeechEndedEvent(ended_at=time.time(), agent_ended=True))
+        stream.push_frame(AgentSpeechEndedEvent())
         stream.end_input()
 
         async def _agent_speech_ended() -> None:

@@ -3,9 +3,12 @@ replaces the built-in adaptive detector."""
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from livekit.agents import Agent, AgentSession, TurnHandlingOptions, inference
+from livekit.agents.inference import interruption
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.agents.voice.agent_activity import AgentActivity
 
@@ -78,3 +81,39 @@ async def test_detector_instance_still_requires_stt() -> None:
 
 def test_adaptive_detector_is_an_interruption_detector() -> None:
     assert issubclass(inference.AdaptiveInterruptionDetector, inference.InterruptionDetector)
+
+
+@pytest.mark.parametrize("built_in", [False, True], ids=["custom", "built-in"])
+async def test_stream_open_failure_falls_back_to_vad(
+    monkeypatch: pytest.MonkeyPatch, built_in: bool
+) -> None:
+    stream_called = asyncio.Event()
+
+    def fail_to_open(**kwargs: object) -> inference.InterruptionStream:
+        stream_called.set()
+        raise RuntimeError("could not open detector stream")
+
+    detector: inference.InterruptionDetector
+    if built_in:
+        detector = inference.AdaptiveInterruptionDetector(api_key="test", api_secret="test")
+        monkeypatch.setattr(interruption, "InterruptionWebSocketStream", fail_to_open)
+    else:
+        detector = _CustomDetector()
+        monkeypatch.setattr(detector, "stream", fail_to_open)
+
+    emitted_errors: list[inference.InterruptionDetectionError] = []
+    detector.on("error", emitted_errors.append)
+    session = _session(detector)
+    try:
+        await session.start(agent=_agent())
+        await asyncio.wait_for(stream_called.wait(), timeout=1.0)
+
+        activity = session._activity
+        assert activity is not None
+        assert not activity._interruption_detection_enabled
+        assert activity.interruption_by_audio_activity_enabled
+        assert activity._audio_recognition is not None
+        assert activity._audio_recognition._interruption_ch is None
+        assert not emitted_errors
+    finally:
+        await session.aclose()

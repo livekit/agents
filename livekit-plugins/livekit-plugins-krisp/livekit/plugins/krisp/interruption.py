@@ -37,14 +37,14 @@ import numpy as np
 
 from livekit import rtc
 from livekit.agents import inference, utils
-from livekit.agents.inference.interruption import (
+from livekit.agents.inference import (
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionDataFrameType,
     InterruptionDetectionError,
     OverlappingSpeechEvent,
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from livekit.agents.metrics.base import InterruptionMetrics, Metadata
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -217,9 +217,9 @@ class InterruptionDetectorStream:
 
     async def _process_input(self) -> None:
         async for item in self._input_ch:
-            if isinstance(item, _AgentSpeechStartedSentinel | _AgentSpeechEndedSentinel):
+            if isinstance(item, AgentSpeechStartedEvent | AgentSpeechEndedEvent):
                 was_speaking = self._bot_speaking
-                self._bot_speaking = isinstance(item, _AgentSpeechStartedSentinel)
+                self._bot_speaking = isinstance(item, AgentSpeechStartedEvent)
                 self._overlap_started_at = None
                 self._last_probability = 0.0
                 if self._bot_speaking and not was_speaking:
@@ -228,16 +228,16 @@ class InterruptionDetectorStream:
                     # Krisp resets IP's state on the botSpeaking true -> false transition; send
                     # it now, as the next audio may already belong to the next agent turn
                     await asyncio.to_thread(self._process, [self._silence], False)
-            elif isinstance(item, _OverlapSpeechStartedSentinel):
+            elif isinstance(item, OverlapSpeechStartedEvent):
                 if self._bot_speaking:
                     # judged on the next scored frame: _last_probability may predate this overlap
-                    self._overlap_started_at = item._started_at
-            elif isinstance(item, _OverlapSpeechEndedSentinel):
+                    self._overlap_started_at = item.started_at
+            elif isinstance(item, OverlapSpeechEndedEvent):
                 if self._overlap_started_at is not None:
                     self._emit(
                         is_interruption=False,
-                        detected_at=item._ended_at,
-                        agent_ended=item._agent_ended,
+                        detected_at=item.ended_at,
+                        agent_ended=item.agent_ended,
                     )
             elif isinstance(item, rtc.AudioFrame):
                 if not self._bot_speaking:

@@ -19,10 +19,10 @@ from livekit import rtc
 from livekit.agents._exceptions import APIError, APIStatusError
 from livekit.agents.inference.interruption import (
     AdaptiveInterruptionDetector,
+    AgentSpeechStartedEvent,
     InterruptionDetectionError,
     InterruptionWebSocketStream,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechStartedSentinel,
+    OverlapSpeechStartedEvent,
 )
 from livekit.agents.types import APIConnectOptions
 
@@ -67,8 +67,8 @@ async def _feed_audio_continuously(
     stop_event: asyncio.Event,
 ) -> None:
     """Feed overlap audio frames until stop_event is set."""
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.5, started_at=time.time()))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.5, started_at=time.time()))
     while not stop_event.is_set():
         try:
             stream.push_frame(_make_audio_frame())
@@ -269,10 +269,8 @@ class TestWsConnectionReset:
         detector = _create_detector(mock_session)
         errors = _collect_errors(detector)
         stream = detector.stream(conn_options=CONN_OPTIONS)
-        stream.push_frame(_AgentSpeechStartedSentinel())
-        stream.push_frame(
-            _OverlapSpeechStartedSentinel(speech_duration=0.5, started_at=time.time())
-        )
+        stream.push_frame(AgentSpeechStartedEvent())
+        stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.5, started_at=time.time()))
         stream.push_frame(_make_audio_frame())
 
         try:

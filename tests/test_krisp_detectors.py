@@ -19,12 +19,13 @@ import numpy as np
 import pytest
 
 from livekit import rtc
-from livekit.agents.inference import InterruptionDetectionError, OverlappingSpeechEvent
-from livekit.agents.inference.interruption import (
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+from livekit.agents.inference import (
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
+    InterruptionDetectionError,
+    OverlappingSpeechEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from livekit.plugins.krisp import _sdk, interruption, turn_detector
 
@@ -394,10 +395,10 @@ async def test_interruption_detected_during_overlap(
     detector.on("overlapping_speech", emitted.append)
     stream = detector.stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=1.0))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0))
     stream.push_frame(_frames(5))
-    stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=2.0))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=2.0))
     events = await _collect(stream)
 
     assert [ev.is_interruption for ev in events] == [True]  # one verdict per overlap
@@ -413,10 +414,10 @@ async def test_backchannel_reported_when_overlap_ends(
     _install(monkeypatch, interruption, _ip_script([0.1, 0.2, 0.1]))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=1.0))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0))
     stream.push_frame(_frames(3))
-    stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=1.5, agent_ended=False))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=1.5, agent_ended=False))
     events = await _collect(stream)
 
     assert len(events) == 1
@@ -431,10 +432,10 @@ async def test_no_verdict_without_agent_speech(
     pair = _install(monkeypatch, interruption, _ip_script([0.9, 0.9]))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechEndedSentinel())  # no agent turn to end: nothing to reset
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=1.0))
+    stream.push_frame(AgentSpeechEndedEvent())  # no agent turn to end: nothing to reset
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0))
     stream.push_frame(_frames(2))
-    stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=2.0))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=2.0))
     events = await _collect(stream)
 
     assert events == []
@@ -448,11 +449,11 @@ async def test_agent_speech_end_resets_krisp_once(
     pair = _install(monkeypatch, interruption, _ip_script([0.1] * 4))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_frames(2))
-    stream.push_frame(_AgentSpeechEndedSentinel())
+    stream.push_frame(AgentSpeechEndedEvent())
     stream.push_frame(_frames(2))  # the agent is silent: skipped
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_frames(1))
     await _collect(stream)
 
@@ -467,10 +468,10 @@ async def test_quick_agent_restart_still_resets_krisp(
     pair = _install(monkeypatch, interruption, _ip_script([0.1] * 3))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_frames(1))
-    stream.push_frame(_AgentSpeechEndedSentinel())
-    stream.push_frame(_AgentSpeechStartedSentinel())  # no audio in between
+    stream.push_frame(AgentSpeechEndedEvent())
+    stream.push_frame(AgentSpeechStartedEvent())  # no audio in between
     stream.push_frame(_frames(1))
     await _collect(stream)
 
@@ -484,10 +485,10 @@ async def test_audio_before_a_gap_is_not_glued_to_the_next_turn(
     pair = _install(monkeypatch, interruption, _ip_script([0.1] * 3))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_samples(FRAME_SAMPLES * 3 // 2))  # one frame, half a frame left over
-    stream.push_frame(_AgentSpeechEndedSentinel())
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechEndedEvent())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_samples(FRAME_SAMPLES // 2))  # would complete the stale half frame
     await _collect(stream)
 
@@ -504,7 +505,7 @@ async def test_ip_load_failure_emits_unrecoverable_error(
     detector.on("error", errors.append)
     stream = detector.stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_frames(2))  # still accepted after the failure
     await _drain()
 
@@ -519,14 +520,14 @@ async def test_new_overlap_does_not_reuse_previous_score(
     _install(monkeypatch, interruption, _ip_script([0.8, 0.8, 0.1, 0.1]))
     stream = interruption.InterruptionDetector().stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=1.0))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0))
     stream.push_frame(_frames(2))  # 0.8: interruption
-    stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=1.5))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=1.5))
     # a second overlap must not be judged on the first one's 0.8
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=2.0))
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=2.0))
     stream.push_frame(_frames(2))  # 0.1
-    stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=2.5))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=2.5))
     events = await _collect(stream)
 
     assert [ev.is_interruption for ev in events] == [True, False]
@@ -547,7 +548,7 @@ async def test_ip_processing_failure_emits_unrecoverable_error(
     detector.on("error", errors.append)
     stream = detector.stream()
 
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
     stream.push_frame(_frames(2))  # the 2nd frame fails
     await _drain()
     stream.push_frame(_frames(1))  # still accepted until the session detaches the stream
@@ -607,7 +608,7 @@ async def test_ip_license_failure_emits_unrecoverable_error(
     errors: list[InterruptionDetectionError] = []
     detector.on("error", errors.append)
     stream = detector.stream()
-    stream.push_frame(_AgentSpeechStartedSentinel())
+    stream.push_frame(AgentSpeechStartedEvent())
 
     # Krisp keeps processing through transient errors during its grace period
     manager._licensing_error_callback(_LicensingError.NetworkError, "offline")

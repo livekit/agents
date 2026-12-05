@@ -2256,8 +2256,7 @@ class AgentActivity(RecognitionHooks):
             error_event = ErrorEvent(error=error, source=self.tts)
             self._session.emit("error", error_event)
         elif isinstance(error, inference.InterruptionDetectionError):
-            if not error.recoverable:
-                self._fallback_to_vad_interruption(error)
+            self.on_interruption_error(error)
             return
 
         self._session._on_error(error)
@@ -2546,6 +2545,10 @@ class AgentActivity(RecognitionHooks):
             and self._turn_detection not in ("manual", "realtime_llm")
         ):
             self._rt_session.clear_audio()
+
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        if not error.recoverable:
+            self._fallback_to_vad_interruption(error)
 
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None:
         if ev.is_interruption:
