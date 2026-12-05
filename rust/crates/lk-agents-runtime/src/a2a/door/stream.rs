@@ -1,8 +1,9 @@
 use a2a::{JsonRpcId, StreamResponse};
 use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
+use lk_agents_core::a2a::rpc::{self, TaskRef};
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
-use lk_agents_core::a2a::{TurnResult, rpc};
+use lk_agents_core::a2a::{Refusal, TurnResult};
 use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -58,25 +59,36 @@ impl Publisher {
         }
     }
 
-    /// The task the message names, when `result` is its own receipt its turn refused instead.
-    fn refused(&self, result: &TurnResult) -> Option<&Named> {
+    /// The task the message names and the receipt's reason, when `result` is its own receipt its
+    /// turn refused instead.
+    fn refused<'a>(&'a self, result: &'a TurnResult) -> Option<(&'a Named, &'a str)> {
         let named = self.named.as_ref()?;
         let (Named::Continuing(task_id) | Named::Deferred(task_id)) = named;
         let task = &result.task;
-        (*task_id != task.task_id && task.status == lk_agents_storage::TaskState::Rejected)
-            .then_some(named)
+        if *task_id == task.task_id || task.status != lk_agents_storage::TaskState::Rejected {
+            return None;
+        }
+        let message = task.data.status_message.as_ref();
+        let parts = message.map(|message| message.parts.as_slice()).unwrap_or_default();
+        Some((named, parts.iter().find_map(a2a::Part::as_text).unwrap_or_default()))
     }
 
     /// The error a result answers with when its turn refused the task the message names.
     pub fn refusal(&self, result: &TurnResult) -> Option<DoorFrame> {
-        matches!(self.refused(result), Some(Named::Deferred(_)))
-            .then(|| rpc::ended_task(self.request_id.clone()))
+        let (Named::Deferred(task_id), reason) = self.refused(result)? else { return None };
+        Some(self.refused_frame(task_id, reason))
+    }
+
+    fn refused_frame(&self, task_id: &str, reason: &str) -> DoorFrame {
+        let task = TaskRef { id: task_id.to_owned(), context_id: self.context.clone() };
+        let refusal = Refusal::of_reason(reason).unwrap_or(Refusal::Ended);
+        rpc::refused(self.request_id.clone(), &task, refusal)
     }
 
     /// Whether the response, already following the task its message names, stays on that task
     /// after its turn refused the message.
     pub fn follows_on(&self, result: &TurnResult) -> bool {
-        matches!(self.refused(result), Some(Named::Continuing(_)))
+        matches!(self.refused(result), Some((Named::Continuing(_), _)))
     }
 
     /// Until the response ends: its task asked or ended, or its observer let go.
@@ -117,18 +129,15 @@ impl Publisher {
         let mut state = self.state.lock().await;
         let Some(sender) = state.1.as_ref() else { return };
         match self.refused(result) {
-            Some(Named::Deferred(_)) => {
+            Some((Named::Deferred(task_id), reason)) => {
                 // the response's first frame: its queue has room
-                sender.try_send(Ok(rpc::ended_task(self.request_id.clone())));
+                sender.try_send(Ok(self.refused_frame(task_id, reason)));
             }
-            Some(Named::Continuing(task_id)) => {
+            Some((Named::Continuing(task_id), reason)) => {
                 // announced as that task: it hears why, then follows the task to its end
-                let message = result.task.data.status_message.as_ref();
-                let parts = message.map(|message| message.parts.as_slice()).unwrap_or_default();
-                let text = parts.iter().filter_map(a2a::Part::as_text).collect::<Vec<_>>();
                 let event = TurnEvent::Progress {
                     task_id: task_id.clone(),
-                    text: text.join("\n"),
+                    text: reason.to_owned(),
                     reply_required: true,
                 };
                 let told = state.0.event(&event, &self.context, shortuuid("msg_"), unix_now_ms());

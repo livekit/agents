@@ -15,6 +15,7 @@ use lk_agents_abi::a2a::turn::TurnHost;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::storage::{Storage as _, StorageError, StorageNamespace, Unapplied};
 use lk_agents_abi::worker::http::EndpointExchange;
+use lk_agents_core::a2a::TurnError;
 use lk_agents_core::a2a::auth::{authorize, first_message_scope};
 use lk_agents_core::a2a::rpc::{self, Call, Request, TaskRef};
 use lk_agents_core::a2a::wire;
@@ -414,20 +415,19 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        let named = match message.task_id.clone() {
+        let task = message.task_id.clone().map(|id| TaskRef { id, context_id: context.clone() });
+        let named = match &task {
             None => None,
-            Some(task_id) => {
-                let task = TaskRef { id: task_id, context_id: context.clone() };
+            Some(task) => {
                 let row = thread.task(&task.id).await;
                 let channel = lk_agents_core::a2a::channel_of(&message);
                 let policy = lk_agents_core::a2a::resolve_policy(&self.options.policy, &channel);
-                match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key, policy)
-                {
+                match rpc::follow_up(id.clone(), task, row?.as_ref(), &self.partition_key, policy) {
                     // the turn decides when a live owner takes the message, within a poll
                     Ok(()) if policy == lk_agents_core::a2a::Policy::Live => {
-                        Some(stream::Named::Deferred(task.id))
+                        Some(stream::Named::Deferred(task.id.clone()))
                     }
-                    Ok(()) => Some(stream::Named::Continuing(task.id)),
+                    Ok(()) => Some(stream::Named::Continuing(task.id.clone())),
                     Err(refused) => {
                         thread.close().await;
                         return Ok(vec![refused]);
@@ -486,7 +486,13 @@ impl Inner {
                     None => vec![rpc::sent(id, &result.task, &context, history)],
                 })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => match (error, &task) {
+                // refused at the turn's own read of the task, as the door refuses at its read
+                (TurnError::Refused(refusal), Some(task)) => {
+                    Ok(vec![rpc::refused(id, task, refusal)])
+                }
+                (error, _) => Err(StorageError::from(error).into()),
+            },
         }
     }
 }

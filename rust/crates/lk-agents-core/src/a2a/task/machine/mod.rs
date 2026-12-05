@@ -19,8 +19,8 @@ use lk_agents_abi::storage::thread::{
 use serde_json::Value;
 
 use crate::a2a::{
-    HandlerOutput, HistoryEdit, Message, Policy, PolicySpec, TaskTransition, TurnOptions,
-    TurnResult, resolve_debounce, resolve_policy, result_for, unpersisted_failed,
+    HandlerOutput, HistoryEdit, Message, Policy, PolicySpec, Refusal, TaskTransition, TurnError,
+    TurnOptions, TurnResult, resolve_debounce, resolve_policy, result_for, unpersisted_failed,
 };
 use fail::Failing;
 use live::{LiveSchedule, LiveStep};
@@ -568,13 +568,13 @@ impl TaskMachine {
         match step {
             Ok(Some(operation)) => self.issue(operation),
             Ok(None) => Vec::new(),
-            Err(Finish::Answer(answer)) => {
+            Err(finish) => {
                 self.phase = Phase::Finished;
-                vec![A2aTaskEffect::Finished(Ok(*answer))]
-            }
-            Err(Finish::Error(error)) => {
-                self.phase = Phase::Finished;
-                vec![A2aTaskEffect::Finished(Err(error))]
+                vec![A2aTaskEffect::Finished(match finish {
+                    Finish::Answer(answer) => Ok(*answer),
+                    Finish::Error(error) => Err(error.into()),
+                    Finish::Refused(refused) => Err(TurnError::Refused(refused)),
+                })]
             }
         }
     }
@@ -769,15 +769,9 @@ impl TaskMachine {
     fn on_target(&mut self, completion: Completion) -> Result<Option<Operation>, Finish> {
         match completion {
             Completion::Task(row) => {
-                use crate::a2a::Refusal;
                 match crate::a2a::refusal(row.as_ref(), &self.partition_key, self.policy) {
                     None => Ok(Some(self.arrive())),
-                    Some(refused @ (Refusal::NotFound | Refusal::OtherPartition)) => {
-                        Err(Finish::Error(StorageError::NotFound(refused.reason().into())))
-                    }
-                    Some(refused) => {
-                        Err(Finish::Error(StorageError::Invalid(refused.reason().into())))
-                    }
+                    Some(refused) => Err(Finish::Refused(refused)),
                 }
             }
             other => Err(self.unexpected(other)),
@@ -1099,4 +1093,5 @@ fn answered(row: &TaskRow) -> bool {
 enum Finish {
     Answer(Box<Answer>),
     Error(StorageError),
+    Refused(Refusal),
 }

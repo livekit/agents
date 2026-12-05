@@ -97,6 +97,38 @@ impl Refusal {
             Refusal::Running => "the task is running; send to it when it asks or ends",
         }
     }
+
+    /// The refusal a stored receipt's [`reason`](Self::reason) names.
+    pub fn of_reason(text: &str) -> Option<Refusal> {
+        let all = [Refusal::NotFound, Refusal::OtherPartition, Refusal::Ended, Refusal::Running];
+        all.into_iter().find(|refusal| refusal.reason() == text)
+    }
+}
+
+/// Why a turn ends without an answer: its storage failed, or its message was refused before its
+/// receipt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnError {
+    Storage(StorageError),
+    Refused(Refusal),
+}
+
+impl From<StorageError> for TurnError {
+    fn from(error: StorageError) -> Self {
+        TurnError::Storage(error)
+    }
+}
+
+impl From<TurnError> for StorageError {
+    fn from(error: TurnError) -> Self {
+        match error {
+            TurnError::Storage(error) => error,
+            TurnError::Refused(refused @ (Refusal::NotFound | Refusal::OtherPartition)) => {
+                StorageError::NotFound(refused.reason().into())
+            }
+            TurnError::Refused(refused) => StorageError::Invalid(refused.reason().into()),
+        }
+    }
 }
 
 /// Why a message under `policy` naming `row` cannot be on it, if it cannot. A task of this

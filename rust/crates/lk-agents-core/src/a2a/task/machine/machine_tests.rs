@@ -244,7 +244,10 @@ fn a_task_failure_the_database_could_not_store_answers_its_error() {
     assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
     let effects = at(&mut m, Duration::ZERO, unavailable());
     assert!(
-        matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),
+        matches!(
+            &effects[..],
+            [A2aTaskEffect::Finished(Err(TurnError::Storage(StorageError::Unavailable(_))))]
+        ),
         "{effects:?}"
     );
 }
@@ -316,8 +319,10 @@ fn every_typed_storage_error_on_the_partition_claim_has_its_outcome() {
         PartitionRun { task_id: Some("AST_r".into()), interrupted: true },
     ];
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Runs(runs)));
-    assert!(matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Rejected {
-        running_task_id: Some(id) }))] if id == "AST_r"));
+    assert!(
+        matches!(&effects[..], [A2aTaskEffect::Finished(Err(TurnError::Storage(StorageError::Rejected {
+        running_task_id: Some(id) })))] if id == "AST_r")
+    );
     // a waiter whose wait ran out fails its task lease-timeout
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
@@ -340,7 +345,7 @@ fn every_typed_storage_error_on_the_partition_claim_has_its_outcome() {
         m.pending = Some(1);
         let effects = at(&mut m, Duration::ZERO, Err(error.clone()));
         assert!(
-            matches!(&effects[..], [A2aTaskEffect::Finished(Err(e))] if *e == error),
+            matches!(&effects[..], [A2aTaskEffect::Finished(Err(TurnError::Storage(e)))] if *e == error),
             "{error}"
         );
     }
@@ -599,7 +604,10 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     );
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(None)));
     assert!(
-        matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),
+        matches!(
+            &effects[..],
+            [A2aTaskEffect::Finished(Err(TurnError::Storage(StorageError::Unavailable(_))))]
+        ),
         "{effects:?}"
     );
 }
@@ -692,7 +700,7 @@ fn a_message_naming_a_running_task_is_refused_at_admission() {
 
     let admitted = m.complete(Completion::Task(Some(running)), Duration::ZERO);
 
-    assert!(matches!(admitted, Err(Finish::Error(StorageError::Invalid(_)))), "{admitted:?}");
+    assert!(matches!(admitted, Err(Finish::Refused(Refusal::Running))), "{admitted:?}");
 }
 
 /// A merged batch whose last message names an ended task runs without that message; an earlier

@@ -427,29 +427,27 @@ pub fn follow_up(
     partition_key: &str,
     policy: crate::a2a::Policy,
 ) -> Result<(), DoorFrame> {
+    crate::a2a::refusal(row, partition_key, policy).map_or(Ok(()), |r| Err(refused(id, task, r)))
+}
+
+/// The frame of a message refused on the task it names, a code in [`NOT_TAKEN`].
+pub fn refused(id: JsonRpcId, task: &TaskRef, refusal: crate::a2a::Refusal) -> DoorFrame {
     use crate::a2a::Refusal;
-    let Some(refused) = crate::a2a::refusal(row, partition_key, policy) else { return Ok(()) };
-    let (code, message) = match refused {
-        Refusal::NotFound => return Err(task_not_found(id, task)),
+    let (code, message) = match refusal {
+        Refusal::NotFound => return task_not_found(id, task),
         Refusal::OtherPartition => {
             (error_code::TASK_NOT_FOUND, format!("task {} is not served by this endpoint", task.id))
         }
         Refusal::Ended | Refusal::Running => {
-            (error_code::UNSUPPORTED_OPERATION, refused.reason().to_owned())
+            (error_code::UNSUPPORTED_OPERATION, refusal.reason().to_owned())
         }
     };
-    Err(wire::frame(failure(id, rpc_error(code, message)), None))
+    wire::frame(failure(id, rpc_error(code, message)), None)
 }
 
 /// The codes the door answers a message with only before it stores a receipt, or for a receipt
 /// it rejected: a client may read them as "not taken". Every other code may follow a stored one.
 pub const NOT_TAKEN: [i32; 2] = [error_code::UNSUPPORTED_OPERATION, error_code::TASK_NOT_FOUND];
-
-/// `UnsupportedOperationError` for a message naming a task that ended.
-pub fn ended_task(id: JsonRpcId) -> DoorFrame {
-    let message = crate::a2a::Refusal::Ended.reason();
-    wire::frame(failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)), None)
-}
 
 /// The task of a message for a thread that does not exist: failed `thread-not-found`, never
 /// stored.
@@ -771,6 +769,21 @@ mod tests {
             let refused = follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk", policy);
             let error = serde_json::from_str::<Value>(&refused.unwrap_err().json).unwrap();
             assert_eq!(error["error"]["code"], json!(error_code::TASK_NOT_FOUND), "{policy:?}");
+        }
+    }
+
+    /// A refusal, read at the door or at the turn's target read, is answered "not taken".
+    #[test]
+    fn every_refusal_is_not_taken() {
+        use crate::a2a::Refusal;
+        let task = TaskRef { id: "AST_1".into(), context_id: "AT_1".into() };
+        for refusal in
+            [Refusal::NotFound, Refusal::OtherPartition, Refusal::Ended, Refusal::Running]
+        {
+            let frame = super::refused(JsonRpcId::Number(1), &task, refusal);
+            let code =
+                serde_json::from_str::<Value>(&frame.json).unwrap()["error"]["code"].as_i64();
+            assert!(code.is_some_and(|code| NOT_TAKEN.contains(&(code as i32))), "{refusal:?}");
         }
     }
 

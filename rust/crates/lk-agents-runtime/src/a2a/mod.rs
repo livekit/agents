@@ -16,7 +16,7 @@ use lk_agents_core::a2a::task::{
     RunEnd, Stage, TaskMachine,
 };
 use lk_agents_core::a2a::{
-    HandlerOutput, Message, Policy, TurnContext, TurnHost, TurnOptions, TurnResult,
+    HandlerOutput, Message, Policy, TurnContext, TurnError, TurnHost, TurnOptions, TurnResult,
     caller_history_of, host_error, resolve_policy, result_for,
 };
 use lk_agents_net::env::{ProcessEnv, ProcessError};
@@ -277,7 +277,7 @@ impl Turn {
     ) -> Result<TurnResult, StorageError> {
         let message: a2a::Message = serde_json::from_value(message)
             .map_err(|e| StorageError::Invalid(format!("an A2A v1 message: {e}")))?;
-        self.run_message(message, task_id).await
+        Ok(self.run_message(message, task_id).await?)
     }
 
     /// Execute an already decoded native protocol message.
@@ -285,7 +285,7 @@ impl Turn {
         &self,
         message: a2a::Message,
         task_id: Option<String>,
-    ) -> Result<TurnResult, StorageError> {
+    ) -> Result<TurnResult, TurnError> {
         // the delegation's `chat_ctx` part, which `Message::from_a2a` strips
         let _ = caller_history_of(&message)?;
         let epoch = self.clock.now();
