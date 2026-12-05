@@ -58,12 +58,30 @@ impl Publisher {
         }
     }
 
+    /// The task the message names, when `result` is its own receipt its turn refused instead.
+    fn refused(&self, result: &TurnResult) -> Option<&Named> {
+        let named = self.named.as_ref()?;
+        let (Named::Continuing(task_id) | Named::Deferred(task_id)) = named;
+        let task = &result.task;
+        (*task_id != task.task_id && task.status == lk_agents_storage::TaskState::Rejected)
+            .then_some(named)
+    }
+
     /// The error a result answers with when its turn refused the task the message names.
     pub fn refusal(&self, result: &TurnResult) -> Option<DoorFrame> {
-        let Some(Named::Deferred(named)) = &self.named else { return None };
-        let task = &result.task;
-        (*named != task.task_id && task.status == lk_agents_storage::TaskState::Rejected)
+        matches!(self.refused(result), Some(Named::Deferred(_)))
             .then(|| rpc::ended_task(self.request_id.clone()))
+    }
+
+    /// Whether the response, already following the task its message names, stays on that task
+    /// after its turn refused the message.
+    pub fn follows_on(&self, result: &TurnResult) -> bool {
+        matches!(self.refused(result), Some(Named::Continuing(_)))
+    }
+
+    /// Until the response ends: its task asked or ended, or its observer let go.
+    pub async fn ended(&self) {
+        self.end.cancelled().await;
     }
 
     /// Lets go of the observer: the response ends after what it already holds.
@@ -93,16 +111,34 @@ impl Publisher {
         }
     }
 
-    /// The task's answer and final status, once: the response then ends.
+    /// The task's answer and final status, once: the response then ends. A message refused under
+    /// the task it was announced as is told why and stays on that task.
     pub async fn finish(&self, result: &TurnResult) {
         let mut state = self.state.lock().await;
         let Some(sender) = state.1.as_ref() else { return };
-        if let Some(refusal) = self.refusal(result) {
-            let sent = sender.try_send(Ok(refusal));
-            debug_assert!(sent, "nothing was announced before a refusal");
-        } else {
-            let events = state.0.finish(result, &self.context, unix_now_ms());
-            self.emit(&mut state, events, &result.task.task_id);
+        match self.refused(result) {
+            Some(Named::Deferred(_)) => {
+                let sent = sender.try_send(Ok(rpc::ended_task(self.request_id.clone())));
+                debug_assert!(sent, "nothing was announced before a refusal");
+            }
+            Some(Named::Continuing(task_id)) => {
+                // announced as that task: it hears why, then follows the task to its end
+                let message = result.task.data.status_message.as_ref();
+                let parts = message.map(|message| message.parts.as_slice()).unwrap_or_default();
+                let text = parts.iter().filter_map(a2a::Part::as_text).collect::<Vec<_>>();
+                let event = TurnEvent::Progress {
+                    task_id: task_id.clone(),
+                    text: text.join("\n"),
+                    reply_required: true,
+                };
+                let told = state.0.event(&event, &self.context, shortuuid("msg_"), unix_now_ms());
+                self.emit(&mut state, told.into_iter().collect(), task_id);
+                return;
+            }
+            None => {
+                let events = state.0.finish(result, &self.context, unix_now_ms());
+                self.emit(&mut state, events, &result.task.task_id);
+            }
         }
         self.detach(&mut state);
     }

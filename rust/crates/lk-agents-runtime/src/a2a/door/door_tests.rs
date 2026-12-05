@@ -116,6 +116,33 @@ impl TurnHost for Gated {
     }
 }
 
+/// A desk whose "first" asks which day, and whose answer holds until its gate opens, then keeps
+/// the task working in the background.
+#[derive(Default)]
+struct Rescheduling(Gated);
+
+impl TurnHost for Rescheduling {
+    fn handle<'a>(
+        &'a self,
+        _cx: &lk_agents_abi::telemetry::Cx,
+        ctx: &'a TurnContext,
+        _turn: Arc<dyn HandlerPort>,
+        _cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
+    ) -> lk_agents_abi::BoxFuture<'a, Result<HandlerOutput, ProviderError>> {
+        Box::pin(async move {
+            let text = text(ctx);
+            if text == "first" {
+                let input_required = Some("Which day?".into());
+                return Ok(HandlerOutput { input_required, ..Default::default() });
+            }
+            self.0.started.modify(|started| started.insert(text.into()));
+            self.0.opened.cell().until(|opened| opened.contains(text)).await;
+            let status = Some(lk_agents_storage::TaskState::Working);
+            Ok(HandlerOutput { output: Some(json!("on it")), status, ..Default::default() })
+        })
+    }
+}
+
 host!(BurstHost, |_ctx, turn| {
     for n in 0..100 {
         turn.progress(format!("step {n}")).await;
@@ -453,11 +480,14 @@ async fn change_first(door: &Door, method: &str) -> (a2a::Task, super::Response,
     (task, first, change)
 }
 
-/// Whether `event` is `text` as its task's working status.
+/// Whether `event` is `text` as its task's working status, as progress the caller reads.
 fn relayed(event: &StreamResponse, text: &str) -> bool {
     let StreamResponse::StatusUpdate(update) = event else { return false };
+    let Some(message) = update.status.message.as_ref() else { return false };
+    let progress = message.metadata.as_ref().and_then(|m| m.get(PROGRESS_KEY));
     update.status.state == a2a::TaskState::Working
-        && update.status.message.as_ref().is_some_and(|m| m.parts == [a2a::Part::text(text)])
+        && message.parts == [a2a::Part::text(text)]
+        && progress == Some(&json!(true))
 }
 
 /// The change's handler returns and the owner relays its answer, then the first returns; the
@@ -523,16 +553,7 @@ async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
 
     let events = joined_events(&host, &change).await;
 
-    let spoken = |event: &&StreamResponse| {
-        let StreamResponse::StatusUpdate(update) = event else { return false };
-        let metadata = update.status.message.as_ref().and_then(|m| m.metadata.as_ref());
-        metadata.and_then(|m| m.get(PROGRESS_KEY)) == Some(&json!(true))
-    };
-    assert_eq!(
-        events.iter().filter(|e| relayed(e, "change done")).filter(spoken).count(),
-        1,
-        "{events:?}"
-    );
+    assert_eq!(events.iter().filter(|e| relayed(e, "change done")).count(), 1, "{events:?}");
     door.aclose().await;
     store.close().await;
 }
@@ -635,6 +656,91 @@ async fn a_change_to_a_running_queued_task_is_refused(backend: Backend) {
     assert!(thread.partition("desk").task_for_message("change").await.unwrap().is_none());
     thread.close().await;
     host.open("first");
+    door.aclose().await;
+    store.close().await;
+}
+
+/// The task of `message_id`'s receipt, once stored.
+async fn receipt(store: &Store, context: &str, message_id: &str) -> String {
+    let thread = store.storage.open(context).await.unwrap();
+    let partition = thread.partition("desk");
+    let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = partition.task_for_message(message_id).await.unwrap() {
+                return row.task_id;
+            }
+            // no storage signal tells a stored receipt
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message is received");
+    thread.close().await;
+    receipt
+}
+
+/// On a `queue` door "first" asks which day and "Friday" answers it, held; `method` sends
+/// "Saturday" to the waiting task, which runs again once "Friday" returns: the task, Saturday's
+/// response, and the responses to close.
+async fn rescheduled(
+    store: &Store,
+    door: &Door,
+    host: &Rescheduling,
+    method: &str,
+) -> (a2a::Task, super::Response, [super::Response; 2]) {
+    let first =
+        door.dispatch(stream("first", None), principal(true), None, None, None, None, None).await;
+    let Some(StreamResponse::Task(task)) = next_event(&first).await else { panic!("task first") };
+    while next_event(&first).await.is_some() {}
+    let answer = |method: &str, text: &str| {
+        let message = json!({"message": {"messageId": text, "contextId": task.context_id, "taskId": task.id, "role": "ROLE_USER", "parts": [{"text": text}]}});
+        door.dispatch(body(method, message), principal(true), None, None, None, None, None)
+    };
+    let friday = answer("SendStreamingMessage", "Friday").await;
+    tokio::time::timeout(Duration::from_secs(5), host.0.started("Friday"))
+        .await
+        .expect("the desk takes the first answer");
+    let saturday = answer(method, "Saturday").await;
+    receipt(store, &task.context_id, "Saturday").await;
+    host.0.open("Friday");
+    (task, saturday, [first, friday])
+}
+
+/// On `queue`, an answer admitted while its task waited but picked up once the task runs again
+/// keeps following that task, told why it was not taken, never ending on its own receipt.
+async fn a_queued_answer_finding_its_task_working_keeps_it_observed(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Rescheduling::default());
+    let door = door(&store, host.clone());
+    let (task, saturday, _others) = rescheduled(&store, &door, &host, "SendStreamingMessage").await;
+
+    let announced = next_event(&saturday).await.expect("the answer is announced");
+    let told = next_event(&saturday).await.expect("the answer is told why");
+
+    assert_eq!((task_of(&announced), task_of(&told)), (task.id.as_str(), task.id.as_str()));
+    assert!(relayed(&told, "the task is running; send to it when it asks or ends"), "{told:?}");
+    saturday.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// Without a stream, that answer is the task it names as it stands, not its rejected receipt.
+async fn a_sent_queued_answer_finding_its_task_working_answers_with_that_task(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Rescheduling::default());
+    let door = door(&store, host.clone());
+    let (task, saturday, _others) = rescheduled(&store, &door, &host, "SendMessage").await;
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), saturday.next())
+        .await
+        .expect("the answer is answered")
+        .unwrap()
+        .expect("one frame");
+
+    let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+    let result = envelope.result.expect("a task, not an error");
+    assert_eq!(result["task"]["id"], json!(task.id));
+    assert_eq!(result["task"]["status"]["state"], json!("TASK_STATE_WORKING"));
     door.aclose().await;
     store.close().await;
 }
@@ -1079,6 +1185,8 @@ lk_agents_storage::contract!(
     a_change_racing_the_tasks_end_is_refused,
     a_sent_change_racing_the_tasks_end_is_refused,
     a_change_to_a_running_queued_task_is_refused,
+    a_queued_answer_finding_its_task_working_keeps_it_observed,
+    a_sent_queued_answer_finding_its_task_working_answers_with_that_task,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
     the_card_publishes_where_the_request_reached_the_endpoint,

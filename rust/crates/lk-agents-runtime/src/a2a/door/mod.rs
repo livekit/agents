@@ -462,10 +462,24 @@ impl Inner {
             )
         };
         let result = turn.run_message(message, None).await;
+        // a message refused under the task it was announced as answers with that task
+        let named = match &result {
+            Ok(result) if !streaming && publisher.follows_on(result) => {
+                Some(thread.task(publisher.follows(&result.task.task_id)).await)
+            }
+            _ => None,
+        };
         thread.close().await;
         match result {
             Ok(result) => {
                 publisher.finish(&result).await;
+                if let Some(named) = named {
+                    let task = named?.unwrap_or(result.task);
+                    return Ok(vec![rpc::sent(id, &task, &context, history)]);
+                }
+                if publisher.follows_on(&result) {
+                    publisher.ended().await;
+                }
                 Ok(match publisher.refusal(&result) {
                     _ if streaming => Vec::new(),
                     Some(refusal) => vec![refusal],
