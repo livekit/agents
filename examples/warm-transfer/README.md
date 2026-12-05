@@ -142,6 +142,8 @@ return await WarmTransferTask(
 )
 ```
 
+In the [Telnyx trunk setup](https://docs.livekit.io/sip/quickstarts/configuring-telnyx-trunk/),
+set both the inbound origination and destination number formats to `+E.164`.
 Set `LIVEKIT_SIP_OUTBOUND_TRUNK` to an outbound trunk that terminates on Telnyx, and
 `LIVEKIT_SIP_NUMBER` to your business number. No CallToken or Telnyx-specific SDK
 option is needed.
