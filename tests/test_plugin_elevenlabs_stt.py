@@ -1393,7 +1393,11 @@ async def test_stream_finishes_guarded_partial_on_teardown(
         await stream.aclose()
         await asyncio.gather(collector, return_exceptions=True)
 
-    expected = [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.INTERIM_TRANSCRIPT]
+    expected = [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.RECOGNITION_USAGE,
+    ]
     if local_vad:
         expected.append(stt.SpeechEventType.END_OF_SPEECH)
     assert events == expected
@@ -1800,6 +1804,8 @@ async def test_reconnect_finishes_deferred_turn_without_more_transcripts(
         else:
             sockets[0].received.put_nowait({"message_type": "transcriber_error"})
 
+        usage = await asyncio.wait_for(stream.__anext__(), timeout=1)
+        assert usage.type == stt.SpeechEventType.RECOGNITION_USAGE
         endpoint = await asyncio.wait_for(stream.__anext__(), timeout=1)
         assert endpoint.type == stt.SpeechEventType.END_OF_SPEECH
         assert endpoint.alternatives[0].text == "hello"
