@@ -71,7 +71,9 @@ images = [
     "pillow>=10.3.0; python_version < '3.11'",
     "pillow>=13.0.0; python_version >= '3.11'",
 ]
+
 aircaps = ["livekit-plugins-aircaps>=1.9.1"]
+akapulu = ["livekit-plugins-akapulu>=1.9.1"]
 anam = ["livekit-plugins-anam>=1.9.1"]
 anthropic = ["livekit-plugins-anthropic>=1.9.1"]
 assemblyai = ["livekit-plugins-assemblyai>=1.9.1"]
@@ -158,6 +160,7 @@ xai = ["livekit-plugins-xai>=1.9.1"]
 zoom-ai = ["livekit-plugins-zoom-ai>=1.9.1"]
 phonic = ["livekit-plugins-phonic>=1.9.1"]
 did = ["livekit-plugins-did>=1.9.1"]
+
 
 
 [project.urls]
