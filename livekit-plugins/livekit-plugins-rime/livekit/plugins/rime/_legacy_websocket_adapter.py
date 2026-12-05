@@ -40,6 +40,12 @@ from .log import logger
 
 NUM_CHANNELS = 1
 
+# Rime closes a WebSocket that has been idle for roughly 30 seconds, so a pooled
+# socket must not be reused after that. Expire it a little early to leave room for
+# the connect and the first write; otherwise the next synthesis lands on a socket
+# the server has already dropped and fails before any audio is produced.
+_MAX_SESSION_DURATION = 25.0
+
 _Pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse]
 
 
@@ -76,7 +82,7 @@ class LegacyWebSocketAdapter:
         return utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
             connect_cb=_connect,
             close_cb=self._close,
-            max_session_duration=300,
+            max_session_duration=_MAX_SESSION_DURATION,
             mark_refreshed_on_get=True,
         )
 
