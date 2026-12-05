@@ -448,6 +448,10 @@ pub fn follow_up(
     }
 }
 
+/// The codes the door answers a message with only before it stores a receipt, or for a receipt
+/// it rejected: a client may read them as "not taken". Every other code may follow a stored one.
+pub const NOT_TAKEN: [i32; 2] = [error_code::UNSUPPORTED_OPERATION, error_code::TASK_NOT_FOUND];
+
 /// Why a message naming a task that ended is refused.
 pub const ENDED_TASK: &str = "a follow-up to a terminal task must start a new task";
 

@@ -136,26 +136,34 @@ impl Delegation {
         };
         let sent = match sent {
             Ok(reply) => self.claim_reply(reply).await,
-            // a refusal before any frame is definite: the task never took the message
-            Err(ClientError::Rpc { message, .. }) => Err(AgentClientError::InvalidInput(
-                lk_agents_core::delegation::remote::facts::not_taken(&message),
-            )),
+            // only a refusal before any frame is definite: the task never took the message
+            Err(ClientError::Rpc { code, message, .. })
+                if lk_agents_core::a2a::rpc::NOT_TAKEN.contains(&code) =>
+            {
+                Err(AgentClientError::InvalidInput(
+                    lk_agents_core::delegation::remote::facts::not_taken(&message),
+                ))
+            }
             Err(error) => Err(error.into()),
         };
         drop(response_claim);
         match sent {
             Ok(sent) => {
-                if let Some(previous) = previous {
-                    close_observation(previous).await?;
-                }
                 command.done.resolve(Ok(()));
-                match sent {
+                let event = match sent {
                     Some(sent) => {
                         *reply = Some(sent);
-                        Ok(None)
+                        None
                     }
-                    None => Ok(Some(forwarded())),
+                    None => Some(forwarded()),
+                };
+                // the message was taken: an old source that does not close never ends the new one
+                if let Some(previous) = previous
+                    && close_observation(previous).await.is_err()
+                {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, "a replaced remote observation did not finish cleanup");
                 }
+                Ok(event)
             }
             Err(error) => {
                 command.done.resolve(Err(error));

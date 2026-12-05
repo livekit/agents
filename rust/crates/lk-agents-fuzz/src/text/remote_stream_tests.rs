@@ -250,6 +250,10 @@ enum FollowUp {
     Unanswered,
     /// The task ends first, then the message is refused as a follow-up to an ended task.
     Ended,
+    /// An internal error before any frame: the peer may have stored the message.
+    Internal,
+    /// Taken, while the old stream's close waits on a held write past its bound.
+    Accepted,
 }
 
 /// The production client over a peer whose task works until released.
@@ -260,7 +264,12 @@ struct FollowUpPeer {
     follow_ups: Mutex<u32>,
     subscriptions: Mutex<u32>,
     reads: Mutex<u32>,
+    database: Arc<Store>,
+    held: Held,
 }
+
+/// A held write: whether it applied, and its release.
+type Held = Arc<Mutex<Option<(signal::Cell<Option<()>>, signal::Producer<Option<()>>)>>>;
 
 impl FollowUpPeer {
     fn release(&self) {
@@ -308,10 +317,28 @@ impl HttpExchangePort for FollowUpPeer {
                 )
             } else {
                 let rpc: a2a::JsonRpcRequest = serde_json::from_slice(&request.body).unwrap();
-                let refused = |message: &str| {
-                    json!({"jsonrpc":"2.0","id":rpc.id,"error":{
-                        "code":a2a::error_code::UNSUPPORTED_OPERATION,"message":message}})
-                };
+                let failed = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":rpc.id,"error":{"code":code,"message":message}});
+                let refused =
+                    |message: &str| failed(a2a::error_code::UNSUPPORTED_OPERATION, message);
+                // the task works until released, then books and completes
+                let task_stream =
+                    |released: signal::Cell<Option<()>>, hold: Option<(Arc<Store>, Held)>| {
+                        let end = sse(&rpc.id, &booked());
+                        futures_util::stream::iter(sse(&rpc.id, &[working(json!([]))])).chain(
+                            futures_util::stream::once(async move {
+                                if let Some((database, held)) = hold {
+                                    // the client has taken the first frame; the next write is the
+                                    // old stream's end
+                                    *held.lock() = Some(
+                                        database.hold_next_receipt("UPDATE partitions SET state ="),
+                                    );
+                                }
+                                released.wait().await.unwrap();
+                                futures_util::stream::iter(end)
+                            })
+                            .flatten(),
+                        )
+                    };
                 match rpc.method.as_str() {
                     a2a::methods::SEND_STREAMING_MESSAGE
                         if rpc
@@ -339,21 +366,22 @@ impl HttpExchangePort for FollowUpPeer {
                                     )),
                                 )
                             }
+                            FollowUp::Internal => (
+                                "application/json",
+                                json_body(failed(
+                                    a2a::error_code::INTERNAL_ERROR,
+                                    "storage unavailable",
+                                )),
+                            ),
+                            FollowUp::Accepted => {
+                                let hold = (self.database.clone(), self.held.clone());
+                                let body = task_stream(self.released.clone(), Some(hold));
+                                ("text/event-stream", Box::pin(body))
+                            }
                         }
                     }
                     a2a::methods::SEND_STREAMING_MESSAGE => {
-                        // the task works until released, then books and completes
-                        let released = self.released.clone();
-                        let end = sse(&rpc.id, &booked());
-                        let body = futures_util::stream::iter(sse(&rpc.id, &[working(json!([]))]))
-                            .chain(
-                                futures_util::stream::once(async move {
-                                    released.wait().await.unwrap();
-                                    futures_util::stream::iter(end)
-                                })
-                                .flatten(),
-                            );
-                        ("text/event-stream", Box::pin(body))
+                        ("text/event-stream", Box::pin(task_stream(self.released.clone(), None)))
                     }
                     a2a::methods::SUBSCRIBE_TO_TASK => {
                         *self.subscriptions.lock() += 1;
@@ -404,10 +432,20 @@ async fn a_refused_follow_up_to_an_ended_task_delivers_its_outcome() {
     follow_up(FollowUp::Ended).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_internal_error_on_a_follow_up_stays_uncertain() {
+    follow_up(FollowUp::Internal).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_taken_follow_up_outlives_an_old_stream_that_does_not_close() {
+    follow_up(FollowUp::Accepted).await;
+}
+
 async fn follow_up(follow_up: FollowUp) {
     let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
     let env = environment(clock.clone());
-    let database = Store::open(174, false, clock.clone()).await;
+    let database = Arc::new(Store::open(174, false, clock.clone()).await);
     let store = ContextStore::bound(
         database.backend.clone(),
         database.thread_id.clone(),
@@ -425,6 +463,8 @@ async fn follow_up(follow_up: FollowUp) {
         follow_ups: Mutex::new(0),
         subscriptions: Mutex::new(0),
         reads: Mutex::new(0),
+        database: database.clone(),
+        held: Arc::default(),
     });
     let client = AgentClient::with_transport(
         ENDPOINT.into(),
@@ -466,22 +506,37 @@ async fn follow_up(follow_up: FollowUp) {
         refused = &mut change => refused,
         result = &mut running => panic!("the change was never answered: {result:?}"),
     };
-    let reason = match follow_up {
-        FollowUp::Refused => Some("the task is running; send to it when it asks or ends"),
-        FollowUp::Ended => Some("a follow-up to a terminal task must start a new task"),
-        FollowUp::Unanswered => None,
-    };
-    match reason {
-        Some(reason) => assert!(
-            matches!(&refused, Err(AgentClientError::InvalidInput(text))
-                if *text == lk_agents_core::delegation::remote::facts::not_taken(reason)),
-            "a refusal before any frame is definite, and the model reads the peer's reason: \
-             {refused:?}"
-        ),
-        None => assert!(
+    let not_taken = lk_agents_core::delegation::remote::facts::not_taken;
+    match follow_up {
+        FollowUp::Refused | FollowUp::Ended => {
+            let reason = match follow_up {
+                FollowUp::Refused => "the task is running; send to it when it asks or ends",
+                _ => "a follow-up to a terminal task must start a new task",
+            };
+            assert!(
+                matches!(&refused, Err(AgentClientError::InvalidInput(text))
+                    if *text == not_taken(reason)),
+                "a refusal before any frame is definite, and the model reads the peer's reason: \
+                 {refused:?}"
+            );
+        }
+        FollowUp::Unanswered => assert!(
             matches!(refused, Err(AgentClientError::Provider(_))),
             "an unacknowledged change stays uncertain: {refused:?}"
         ),
+        FollowUp::Internal => assert!(
+            matches!(refused, Err(AgentClientError::Protocol(_))),
+            "an internal error after the message may be stored stays uncertain: {refused:?}"
+        ),
+        FollowUp::Accepted => {
+            assert!(matches!(refused, Ok(())), "the peer took the change: {refused:?}");
+            let applied = peer.held.lock().as_ref().map(|(applied, _)| applied.clone());
+            applied.expect("the old stream's end is held").wait().await.unwrap();
+            // past the close's bound, the old stream has still not ended
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let (_, release) = peer.held.lock().take().unwrap();
+            release.resolve(());
+        }
     }
     peer.release();
     let result = running.await;
@@ -491,10 +546,8 @@ async fn follow_up(follow_up: FollowUp) {
     assert_eq!(text.matches("Booked Friday").count(), 1, "{text}");
     interaction.settled().await;
     assert_eq!(*peer.follow_ups.lock(), 1);
-    if follow_up != FollowUp::Ended {
-        assert_eq!(*peer.subscriptions.lock(), 0, "the running task stayed observed");
-        assert_eq!(*peer.reads.lock(), 0, "the running task stayed observed");
-    }
+    assert_eq!(*peer.subscriptions.lock(), 0, "the task stayed observed");
+    assert_eq!(*peer.reads.lock(), 0, "the outcome came from the kept stream, not a read");
     assert_eq!(
         Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
         Closed::Clean
