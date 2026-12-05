@@ -164,6 +164,12 @@ class RecordingOptions(TypedDict, total=False):
     """Encode session audio at a constant bit rate instead of a variable one. Defaults to
     ``False``. Players that estimate an Ogg Opus duration from the file size (e.g. macOS
     Finder and QuickLook) only get it right on a constant bit rate."""
+    defer_audio: bool
+    """Hold off on recording session audio until :meth:`AgentSession.start_recording` is
+    called, e.g. once the user has consented to being recorded. Nothing said before that
+    call is written to the recording, and if it is never called no audio is recorded.
+    Defaults to ``False`` (recording starts with the session). Only affects ``audio``
+    recording."""
 
 
 _RECORDING_ALL_ON: RecordingOptions = {
@@ -1145,7 +1151,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         self.input.audio = self._recorder_io.record_input(self.input.audio)
                         self.output.audio = self._recorder_io.record_output(self.output.audio)
 
-                        if (c.enabled and c.record) or not c.enabled:
+                        # honoured in console mode too: deferring is a consent decision
+                        defer_audio = self._opts.recording_options.get("defer_audio", False)
+                        if ((c.enabled and c.record) or not c.enabled) and not defer_audio:
                             task = asyncio.create_task(
                                 self._recorder_io.start(
                                     output_path=job_ctx.session_directory / "audio.ogg"
@@ -1544,6 +1552,37 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     async def aclose(self) -> None:
         await self._aclose_impl(reason=CloseReason.USER_INITIATED)
+
+    async def start_recording(self) -> None:
+        """Start recording session audio that was deferred with ``record={"defer_audio": True}``.
+
+        Use this to begin recording only after the user has consented to it: the recording
+        starts at the moment of this call, so nothing said earlier in the session is written
+        to it. Calling it again while the recording is running does nothing.
+
+        Raises:
+            RuntimeError: If the session has not started, or it has no audio recorder because
+                audio recording is disabled or there is no job context or audio I/O.
+        """
+        if not self._started:
+            raise RuntimeError("AgentSession must be started before calling start_recording()")
+
+        if self._recorder_io is None:
+            raise RuntimeError(
+                "no audio recorder is attached to this session: start it with "
+                'record={"audio": True, "defer_audio": True} inside a job'
+            )
+
+        if self._recorder_io.recording:
+            return
+
+        c = cli.AgentsConsole.get_instance()
+        if c.enabled and not c.record:
+            # the console only writes a recording when run with --record
+            return
+
+        job_ctx = get_job_context()
+        await self._recorder_io.start(output_path=job_ctx.session_directory / "audio.ogg")
 
     def update_options(
         self,
