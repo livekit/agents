@@ -120,14 +120,20 @@ impl Delegation {
                 }
             },
             driver::Message::Reconcile => {
-                if let Some(previous) = previous {
-                    close_observation(previous).await?;
-                }
                 drop(response_claim);
                 let event = self.read_task().await;
                 // The read belongs to this original call. The duplicate operation that
                 // requested observation was already admitted and must not become a retry.
                 command.done.resolve(Ok(()));
+                // an open stream keeps observing a task that still works
+                match (&event, previous) {
+                    (Ok(Some(_)), Some(previous)) => {
+                        if close_observation(previous).await.is_err() {
+                            log::warn!(target: lk_agents_abi::LOG_TARGET, "a reconciled remote observation did not finish cleanup");
+                        }
+                    }
+                    (_, previous) => *reply = previous,
+                }
                 return event;
             }
             driver::Message::Cancel { .. } => {

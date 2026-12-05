@@ -480,6 +480,8 @@ enum FollowUp {
     Internal,
     /// Taken, while the old stream's close waits on a held write past its bound.
     Accepted,
+    /// No follow-up: another call asks the task's owner to read it again.
+    Reconciled,
 }
 
 /// The production client over a peer whose task works until released.
@@ -604,6 +606,7 @@ impl HttpExchangePort for FollowUpPeer {
                                 let body = task_stream(self.released.clone(), Some(hold));
                                 ("text/event-stream", Box::pin(body))
                             }
+                            FollowUp::Reconciled => panic!("a reconcile sends no follow-up"),
                         }
                     }
                     a2a::methods::SEND_STREAMING_MESSAGE => {
@@ -656,6 +659,11 @@ async fn an_unacknowledged_follow_up_keeps_the_running_tasks_observation() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_follow_up_to_an_ended_task_delivers_its_outcome() {
     follow_up(FollowUp::Ended).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconcile_keeps_the_open_stream_of_a_working_task() {
+    follow_up(FollowUp::Reconciled).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -722,7 +730,13 @@ async fn follow_up(follow_up: FollowUp) {
         structured: false,
         input_request: None,
     };
-    let change = driver.input(input, None, Some(origin()));
+    let change = async {
+        if follow_up == FollowUp::Reconciled {
+            driver.reconcile().await;
+            return Ok(());
+        }
+        driver.input(input, None, Some(origin())).await
+    };
     tokio::pin!(change);
     let refused = tokio::select! {
         biased;
@@ -751,6 +765,7 @@ async fn follow_up(follow_up: FollowUp) {
             matches!(refused, Err(AgentClientError::Protocol(_))),
             "an internal error after the message may be stored stays uncertain: {refused:?}"
         ),
+        FollowUp::Reconciled => assert!(refused.is_ok()),
         FollowUp::Accepted => {
             assert!(matches!(refused, Ok(())), "the peer took the change: {refused:?}");
             let applied = peer.held.lock().as_ref().map(|(applied, _)| applied.clone());
@@ -768,9 +783,11 @@ async fn follow_up(follow_up: FollowUp) {
     };
     assert_eq!(text.matches("Booked Friday").count(), 1, "{text}");
     interaction.settled().await;
-    assert_eq!(*peer.follow_ups.lock(), 1);
+    let reconciled = follow_up == FollowUp::Reconciled;
+    assert_eq!(*peer.follow_ups.lock(), u32::from(!reconciled));
     assert_eq!(*peer.subscriptions.lock(), 0, "the task stayed observed");
-    assert_eq!(*peer.reads.lock(), 0, "the outcome came from the kept stream, not a read");
+    let reads = u32::from(reconciled);
+    assert_eq!(*peer.reads.lock(), reads, "the outcome came from the kept stream, not a read");
     assert_eq!(
         Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
         Closed::Clean
