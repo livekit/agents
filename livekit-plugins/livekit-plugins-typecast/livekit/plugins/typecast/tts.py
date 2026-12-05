@@ -617,22 +617,36 @@ class ChunkedStream(tts.ChunkedStream):
             for span in spans:
                 text = span["text"]
                 if field == "words":
-                    position = self._input_text.find(text, self._word_cursor)
-                    if self._word_tracking and position >= 0:
-                        prefix = self._input_text[self._word_cursor : position]
+                    source = self._input_text
+                    position = source.find(text, self._word_cursor)
+                    end = position + len(text)
+                    at_word_boundary = (
+                        position >= 0
+                        and (position == 0 or not source[position - 1].isalnum())
+                        and (end == len(source) or not source[end].isalnum())
+                    )
+                    prefix = source[self._word_cursor : position] if position >= 0 else ""
+                    skipped_word = any(char.isalnum() for char in prefix)
+                    # Adjacent spans can be parts of a word. A jump past source text needs
+                    # both boundaries so a normalized span cannot land inside another word.
+                    if (
+                        self._word_tracking
+                        and position >= 0
+                        and (not skipped_word or at_word_boundary)
+                    ):
                         separator = (
-                            prefix
-                            if not any(char.isalnum() for char in prefix)
-                            else "".join(char for char in prefix if char.isspace())
+                            "".join(char for char in prefix if char.isspace())
+                            if skipped_word
+                            else prefix
                         )
                         text = separator + text
-                        self._word_cursor = position + len(span["text"])
+                        self._word_cursor = end
                     else:
                         self._word_tracking = False
                         previous = self._last_word
                         if (
                             previous
-                            and any(char.isspace() for char in self._input_text)
+                            and any(char.isspace() for char in source)
                             and not previous[-1].isspace()
                             and text
                             and not text[0].isspace()
@@ -656,14 +670,7 @@ class ChunkedStream(tts.ChunkedStream):
                             )
                         ):
                             text = " " + text
-                        end = position + len(span["text"])
-                        if (
-                            position >= 0
-                            and (position == 0 or not self._input_text[position - 1].isalnum())
-                            and (
-                                end == len(self._input_text) or not self._input_text[end].isalnum()
-                            )
-                        ):
+                        if at_word_boundary:
                             self._word_cursor = end
                             self._word_tracking = True
                     self._last_word = text

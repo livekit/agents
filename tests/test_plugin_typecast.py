@@ -700,6 +700,27 @@ async def test_native_stream_preserves_interword_and_suffix_punctuation_at_eof()
     assert len(session.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("source", "words", "expected"),
+    [
+        ("I said 1 done, now!", ["I", "said", "one", "done", "now"], "I said one done, now!"),
+        ("1 onerous task, now!", ["one", "onerous", "task", "now"], "one onerous task, now!"),
+        ("你好世界, again!", ["你好", "世界", "again"], "你好世界, again!"),
+    ],
+)
+async def test_word_alignment_uses_boundaries_when_skipping_source_text(
+    source: str, words: list[str], expected: str
+) -> None:
+    spans = [{"text": word, "start": i / 10, "end": (i + 1) / 10} for i, word in enumerate(words)]
+    session = _FakeSession([_record(_wav_bytes(), words=spans)])
+    frames = await _synthesize(_make_tts(session), source)
+
+    transcript = [
+        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    assert "".join(transcript) == expected
+
+
 async def test_word_alignment_keeps_space_before_quote_after_normalized_number() -> None:
     session = _FakeSession(
         [
