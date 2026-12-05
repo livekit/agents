@@ -471,15 +471,25 @@ impl Turn {
                 Completion::Done
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
-            Operation::Commit { answer_task, lease, drained_id } => {
+            Operation::Commit { answer_task, lease, drained_id, relay } => {
                 let committed =
                     call.commit(CommitOptions { answer_task, lease, drained_id }).await?;
                 if let (Some(hub), Completion::Committed { task: Some(row), run_id }) =
                     (&self.hub, &committed)
-                    && (row.terminal() || row.status == TaskState::InputRequired)
                 {
                     let thread_id = self.thread.id();
-                    hub.finish(thread_id, &result_for(row.clone(), thread_id, Some(run_id))).await;
+                    if row.terminal() || row.status == TaskState::InputRequired {
+                        let result = result_for(row.clone(), thread_id, Some(run_id));
+                        hub.finish(thread_id, &result).await;
+                    } else if let (true, Some(status)) = (relay, &row.data.status_message) {
+                        let text = status.parts.iter().filter_map(a2a::Part::as_text);
+                        let event = lk_agents_abi::a2a::turn::TurnEvent::Progress {
+                            task_id: row.task_id.clone(),
+                            text: text.collect::<Vec<_>>().join("\n"),
+                            reply_required: true,
+                        };
+                        hub.event(thread_id, &event).await;
+                    }
                 }
                 committed
             }

@@ -258,6 +258,7 @@ impl TaskMachine {
                     answer_task: None,
                     lease: LeaseAfterCommit::Keep,
                     drained_id: Some(self.picked),
+                    relay: false,
                 }));
             }
             return Ok(Some(self.wait_live()));
@@ -309,12 +310,14 @@ impl TaskMachine {
     /// cursor is picked up again after a crash, and a row whose turn had not committed fails
     /// `worker-lost` then, while an answered one is skipped.
     pub(super) fn commit_live_turn(&mut self) -> Operation {
-        let answer_task = self.turn.take().map(|turn| turn.answer_task);
+        let turn = self.turn.take();
+        let relay = turn.as_ref().is_some_and(|turn| self.joins_held(turn));
         self.phase = Phase::Live(LiveStep::Commit);
         Operation::Commit {
-            answer_task,
+            answer_task: turn.map(|turn| turn.answer_task),
             lease: LeaseAfterCommit::Keep,
             drained_id: self.live.turns.is_empty().then_some(self.picked),
+            relay,
         }
     }
 

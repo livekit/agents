@@ -94,7 +94,7 @@ impl TaskMachine {
     }
 
     /// Whether `turn` joined a task that a live source other than its own runs.
-    fn joins_held(&self, turn: &Turning) -> bool {
+    pub(super) fn joins_held(&self, turn: &Turning) -> bool {
         let own = turn.user_message.as_ref().map(|message| message.id.as_str());
         turn.joined
             && self.live.turns.iter().any(|(source, other)| {
@@ -206,6 +206,7 @@ impl TaskMachine {
                         answer_task: Some(turn.answer_task),
                         lease: LeaseAfterCommit::Release,
                         drained_id: None,
+                        relay: false,
                     }
                 }
             }

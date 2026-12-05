@@ -120,6 +120,8 @@ pub enum Operation {
         answer_task: Option<String>,
         lease: LeaseAfterCommit,
         drained_id: Option<i64>,
+        /// A joined turn's working status, read back, goes to the task's followers.
+        relay: bool,
     },
     /// Ends the open run without its writes: `run_ended` and the release.
     Abandon {

@@ -181,7 +181,7 @@ pub struct Settle<'a> {
     /// without the partition's lease, which no lease orders against the partition's other turns.
     pub partition_question: bool,
     /// A live source still owns the task after this turn: the turn ends nothing on it, and its
-    /// `working` answer leaves the row to that source, not answered.
+    /// answer or question is a `working` status that leaves the row to that source.
     pub held: bool,
     /// Unix seconds, after everything loaded.
     pub now: f64,
@@ -233,12 +233,13 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         return Ok(settled.canceled_by_handler(answer, base, s.held));
     }
     let metadata = Some(out.metadata.clone()).filter(|m| !m.is_empty());
-    if let Some(question) = &out.input_required {
+    let question = out.input_required.as_deref();
+    if let Some(question) = question.filter(|_| !s.held) {
         let asked = Asked { question, partition_question: s.partition_question, metadata };
         return Ok(settled.input_required(out, answer, asked, base, s.ids.status_message));
     }
     let output = out.output.clone().filter(|o| !o.is_null());
-    let text = output.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty());
+    let text = question.or(output.as_ref().and_then(Value::as_str)).filter(|t| !t.is_empty());
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
     // a held task's own source ends it: this answer is its working status
@@ -617,15 +618,19 @@ mod tests {
         s.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect()
     }
 
-    /// A turn on a task another live source runs ends nothing: an answer is that task's working
-    /// status, and a raise or an interrupt stays on the run.
+    /// A turn on a task another live source runs ends nothing: an answer or a question is that
+    /// task's working status, and a raise or an interrupt stays on the run.
     #[test]
     fn a_held_turn_writes_nothing_terminal_on_its_task() {
         let batch = [msg("m2", "make it Saturday")];
         let answered = HandlerOutput { output: Some(json!("noted")), ..HandlerOutput::default() };
+        let asked = HandlerOutput {
+            input_required: Some("Which time?".into()),
+            ..HandlerOutput::default()
+        };
         let raised = HandlerOutput { error: Some("boom".into()), ..HandlerOutput::default() };
         let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
-        for out in [answered, raised, interrupted] {
+        for out in [answered, asked, raised, interrupted] {
             let s = settle(Settle {
                 batch: &batch,
                 task_ids: &["AST_receipt".to_owned()],
@@ -642,9 +647,12 @@ mod tests {
             })
             .unwrap();
 
-            let ended =
-                s.transitions.iter().any(|t| t.task_id == "AST_running" && t.status.is_terminal());
+            let ended = s.transitions.iter().any(|t| {
+                t.task_id == "AST_running"
+                    && (t.status.is_terminal() || t.status == TaskState::InputRequired)
+            });
             assert!(!ended, "{out:?}");
+            assert!(s.transitions.iter().all(|t| t.patch.ask.is_none()), "{out:?}");
         }
     }
 

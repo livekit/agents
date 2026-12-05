@@ -11,6 +11,7 @@ use lk_agents_abi::a2a::auth::{AuthGrant, AuthPrincipal, PrincipalKind};
 use lk_agents_abi::a2a::card::EndpointDescriptor;
 use lk_agents_abi::a2a::door::{A2ADoor as _, DoorConfig, DoorError, TextServing};
 use lk_agents_abi::a2a::metadata::EXTENSION_URI;
+use lk_agents_abi::a2a::metadata::PROGRESS_KEY;
 use lk_agents_abi::a2a::options::{DebounceSpec, Policy, PolicySpec, TurnOptions};
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnContext, TurnHost};
 use lk_agents_abi::errors::ProviderError;
@@ -528,6 +529,28 @@ async fn a_joined_turns_text_is_not_streamed_as_its_tasks_answer(backend: Backen
     store.close().await;
 }
 
+/// The change's answer reaches the task's followers once, as a working status to speak.
+async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (task, _first, change) = change_first(&door).await;
+
+    let events = joined_events(&store, &host, &task, &change).await;
+
+    let relayed = events.iter().filter(|event| {
+        let StreamResponse::StatusUpdate(update) = event else { return false };
+        let Some(message) = &update.status.message else { return false };
+        let spoken = message.metadata.as_ref().and_then(|m| m.get(PROGRESS_KEY));
+        update.status.state == a2a::TaskState::Working
+            && message.parts == [a2a::Part::text("change done")]
+            && spoken == Some(&json!(true))
+    });
+    assert_eq!(relayed.count(), 1, "{events:?}");
+    door.aclose().await;
+    store.close().await;
+}
+
 /// A change admitted while its task runs, whose task ends before the owner picks it up.
 async fn a_change_racing_the_tasks_end_is_refused(backend: Backend) {
     let store = backend.store(Default::default()).await;
@@ -1000,6 +1023,7 @@ lk_agents_storage::contract!(
     a_live_owners_response_ends_at_its_tasks_outcome_while_the_lane_runs_on,
     a_change_to_a_running_live_task_streams_that_task,
     a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
+    a_joined_turns_text_reaches_its_task_as_progress,
     a_change_racing_the_tasks_end_is_refused,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
