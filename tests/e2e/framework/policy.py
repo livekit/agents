@@ -27,6 +27,7 @@ OUTCOMES_TOGETHER = "Present these remote tool outcomes to the person"
 NOTES = (
     "Continue the recognized human responses reserved for your remote tools",
     "This human message responds to these presented input requests",
+    "This human message answers a question that no longer applies",
     "This message was not recognized as a response",
     "Response routing was unclear or unavailable",
 )
@@ -202,7 +203,7 @@ def _route(director: Director, chat_ctx: ChatContext, tools: list[str]) -> dict[
 
 def _route_input(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
     """Pick the presented questions the tasks the person answers asked; a cancelled task's
-    questions are rightly no longer offered."""
+    question may be offered or not."""
     text = prompt["latest_message"]
     utterance = _routed_utterance(director, text, prompt["history"])
     if utterance.unclear:
