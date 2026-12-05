@@ -896,6 +896,19 @@ fn a_read_whose_take_fails_answers_the_row_it_read() {
     }
 }
 
+/// A thread that is gone or a cancelled read is not a failed take: the reader hears the error.
+#[test]
+fn a_read_whose_thread_is_gone_or_cancelled_keeps_its_error() {
+    for error in [StorageError::NotFound("gone".into()), StorageError::Cancelled("off".into())] {
+        let mut m = machine(Policy::Queue);
+        m.handle(A2aTaskEvent::Read(Box::new(row(TaskState::Working))), Duration::ZERO);
+
+        let effects = at(&mut m, Duration::ZERO, Err(error));
+
+        assert!(matches!(&effects[..], [A2aTaskEffect::Finished(Err(_))]), "{effects:?}");
+    }
+}
+
 /// A row no turn owes an answer, or another partition's, is answered without a run.
 #[test]
 fn a_read_of_a_row_nobody_owes_opens_nothing() {
