@@ -868,6 +868,100 @@ async def test_forced_interrupt_of_unplayed_speeches_returns_to_listening() -> N
     await session.aclose()
 
 
+async def _first_speaking_at(session: AgentSession, agent: Agent) -> float:
+    states: list[AgentStateChangedEvent] = []
+    session.on("agent_state_changed", states.append)
+    t_origin = await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+    return next(ev.created_at for ev in states if ev.new_state == "speaking") - t_origin
+
+
+@pytest.mark.parametrize(
+    ("hold", "noise", "expected"),
+    [
+        (True, None, 3.0),
+        (True, (2.9, 3.1), 3.6),  # the noise ends at 3.1, the VAD at 3.1 + 0.5
+        (False, (2.9, 3.1), 3.0),  # after forwarding started, before the first frame
+        (False, (2.5, 2.9), 3.0),
+        (False, (2.1, 2.7), 5.2),  # min_duration reached: an interruption, held as before
+    ],
+)
+async def test_hold_reply_while_user_speaking(
+    hold: bool, noise: tuple[float, float] | None, expected: float
+) -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "Hello there", stt_delay=0.1)  # EOU at 2.0s
+    actions.add_llm("Hi, how can I help?", ttft=0.7, duration=0.9)
+    actions.add_tts(2.0, ttfb=0.5, duration=0.7)  # first audio at 3.0s
+    if noise:
+        actions.add_user_speech(*noise, "")
+
+    session = create_session(
+        actions,
+        can_pause_audio=True,
+        turn_handling={"interruption": {"hold_reply_while_user_speaking": hold}},
+    )
+    speaking_at = await _first_speaking_at(session, MyAgent())
+    check_timestamp(speaking_at, expected, max_abs_diff=0.05)
+
+
+@pytest.mark.parametrize("kind", ["say", "generate_reply"])
+@pytest.mark.parametrize("hold", [True, False])
+async def test_hold_reply_while_user_speaking_at_authorization(hold: bool, kind: str) -> None:
+    # the caller is making a noise from when the reply is created, at 1.0s, until 2.5s
+    actions = FakeActions()
+    actions.add_user_speech(0.1, 0.2, "")  # over, and its silence set, by 0.7s
+    actions.add_llm("Hello.", input="instructions:greet", ttft=0.1, duration=0.2)
+    actions.add_tts(1.0, input="Hello.", ttfb=0.2, duration=0.3)
+    session = create_session(
+        actions,
+        can_pause_audio=True,
+        turn_handling={"interruption": {"hold_reply_while_user_speaking": hold}},
+    )
+    loop = asyncio.get_running_loop()
+
+    def _reply_during_noise() -> None:
+        assert session._activity is not None
+        silence = session._activity._user_silence_event
+        silence.clear()
+        loop.call_later(1.5, silence.set)
+        if kind == "say":
+            session.say("Hello.")
+        else:
+            session.generate_reply(instructions="instructions:greet")
+
+    loop.call_later(1.0, _reply_during_noise)
+    speaking_at = await _first_speaking_at(session, MyAgent())
+    assert (speaking_at >= 2.4) is hold
+
+
+async def test_words_still_interrupt_a_reply_that_was_not_held() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "Hello there", stt_delay=0.1)
+    actions.add_llm("Hi, how can I help?", ttft=0.7, duration=0.9)
+    actions.add_tts(2.0, ttfb=0.5, duration=0.7)
+    actions.add_user_speech(2.6, 3.4, "And one more thing", stt_delay=0.1)
+    actions.add_llm("Sure, tell me.")
+    actions.add_tts(1.0)
+
+    session = create_session(
+        actions,
+        can_pause_audio=True,
+        turn_handling={"interruption": {"hold_reply_while_user_speaking": False}},
+    )
+    items: list[ConversationItemAddedEvent] = []
+    session.on("conversation_item_added", items.append)
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+
+    replies = [
+        ev.item
+        for ev in items
+        if ev.item.type == "message" and ev.item.role == "assistant" and ev.item.text_content
+    ]
+    assert replies[-1].text_content == "Sure, tell me."
+    assert not replies[-1].interrupted
+    assert all(reply.interrupted for reply in replies[:-1])
+
+
 async def test_false_interruption_before_speaking_resumes() -> None:
     """Brief VAD-only noise while thinking pauses, then resumes the reply on VAD EOS."""
     actions = FakeActions()
