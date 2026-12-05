@@ -35,8 +35,13 @@ use turn::{Step, Turning};
 #[derive(Debug)]
 pub enum A2aTaskEvent {
     Start,
+    /// A reader's row: one a dead holder left `working` is settled before it is answered.
+    Read(Box<TaskRow>),
     Wake,
-    Completed { id: u64, result: Box<Result<Completion, StorageError>> },
+    Completed {
+        id: u64,
+        result: Box<Result<Completion, StorageError>>,
+    },
 }
 
 /// The operations the runtime executes against storage, the response stream and the handler.
@@ -298,6 +303,7 @@ enum Next {
 enum After {
     Observe,
     Receipt,
+    Answer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -363,6 +369,8 @@ enum Recovery {
     StaleSubmitted,
     /// Only the dead holder's rows.
     Orphans,
+    /// A reader's: the dead holder's rows, then the task as it stands; a live holder refuses it.
+    Read,
 }
 
 /// What a partition poll does when it wakes.
@@ -547,6 +555,18 @@ impl TaskMachine {
             A2aTaskEvent::Start if self.phase == Phase::New => {
                 self.phase = Phase::Receipt;
                 Ok(Some(Operation::FindReceipt(self.message.message_id.clone())))
+            }
+            A2aTaskEvent::Read(row) if self.phase == Phase::New => {
+                let unanswered = row.status == TaskState::Working && !answered(&row);
+                if unanswered && row.partition_key == self.partition_key {
+                    Ok(Some(self.recovery_open(Recovery::Read)))
+                } else {
+                    Err(Finish::Answer(Box::new(Answer::row(
+                        self.task_id.clone(),
+                        Some(*row),
+                        None,
+                    ))))
+                }
             }
             A2aTaskEvent::Wake => match self.phase {
                 Phase::Debounce { at, next } if now >= at => Ok(Some(self.next(next))),
@@ -813,6 +833,7 @@ impl TaskMachine {
         Ok(Some(match after {
             After::Receipt => self.find_receipt(),
             After::Observe => self.observe(),
+            After::Answer => self.answer_task(None),
         }))
     }
 
@@ -923,7 +944,7 @@ impl TaskMachine {
                 let then = Phase::Run { path, step: RunStep::Orphan };
                 self.fail_task(self.task_id.clone(), TaskReason::WorkerLost, then)
             }
-            Path::Recovery(Recovery::Orphans) => {
+            Path::Recovery(Recovery::Orphans | Recovery::Read) => {
                 self.fail_orphans(Vec::new(), Phase::Run { path, step: RunStep::Recover })
             }
         }
@@ -934,6 +955,7 @@ impl TaskMachine {
         match path {
             Path::Main => self.single_turn(now),
             Path::Drain => self.start_turn(self.batch.clone(), self.task_ids.clone(), path, now),
+            Path::Recovery(Recovery::Read) => self.close(After::Answer),
             Path::Recovery(_) => self.close(After::Observe),
         }
     }

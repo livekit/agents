@@ -300,7 +300,22 @@ impl Inner {
             Call::Subscribe { .. } => rpc::subscription_unsupported(id),
             Call::Get { task, history_length } => {
                 let thread = self.thread(&principal, &task.context_id, AuthOperation::Read).await?;
-                let row = thread.task(&task.id).await;
+                let row = match thread.task(&task.id).await {
+                    // a row its holder left `working` is settled once that holder's lease lapsed
+                    Ok(Some(row)) => {
+                        let turn = Turn::new(
+                            thread.clone(),
+                            &self.holder,
+                            &self.partition_key,
+                            self.host.clone(),
+                            self.clock.clone(),
+                            self.spawner,
+                            self.options.clone(),
+                        );
+                        turn.read(row).await
+                    }
+                    row => row,
+                };
                 thread.close().await;
                 rpc::got(id, &task, row?.as_ref(), history_length)
             }

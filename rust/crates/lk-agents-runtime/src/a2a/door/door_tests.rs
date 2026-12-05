@@ -23,6 +23,8 @@ use lk_agents_net::signal;
 use lk_agents_storage::testing::{Backend, Store};
 use serde_json::{Value, json};
 
+#[path = "recovery_tests.rs"]
+mod recovery;
 #[path = "routing_tests.rs"]
 mod routing;
 

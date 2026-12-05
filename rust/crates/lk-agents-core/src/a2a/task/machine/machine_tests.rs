@@ -836,3 +836,58 @@ fn batch_preserves_endpoint_order_and_selects_the_oldest_destination_for_recover
     assert!(matches!(step(&mut machine, Completion::Inbox(vec![foreign])), Operation::Open { .. }));
     assert_eq!(machine.drain_endpoint.as_deref(), Some("beta"));
 }
+
+/// A reader's row that a dead holder left `working` fails `worker-lost` under the partition, then
+/// is answered as it now stands.
+#[test]
+fn a_read_of_an_orphaned_working_task_fails_it() {
+    let mut m = machine(Policy::Queue);
+    let working = row(TaskState::Working);
+
+    let open = operation(m.handle(A2aTaskEvent::Read(Box::new(working.clone())), Duration::ZERO));
+    assert!(matches!(open, Operation::Open { access: Access::Exclusive(WhenHeld::Reject), .. }));
+    assert_eq!(step(&mut m, opened(false, false)), Operation::ReadWorking);
+    let Operation::FailOrphans { reason, failed } = step(&mut m, Completion::Tasks(vec![working]))
+    else {
+        panic!("the orphan fails")
+    };
+    let failed: Vec<_> = failed.into_iter().map(|(task_id, _)| task_id).collect();
+    assert_eq!((reason, failed), (TaskReason::WorkerLost, vec!["receipt".to_owned()]));
+    assert_eq!(step(&mut m, Completion::Done), Operation::CloseRun);
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadTask("receipt".into()));
+    let ended = row(TaskState::Failed);
+    let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(ended.clone()))));
+    assert!(
+        matches!(&effects[..], [A2aTaskEffect::Finished(Ok(Answer { task: Some(t), .. }))] if *t == ended)
+    );
+}
+
+/// A live holder refuses a reader's take: the row is read again and answered, never polled.
+#[test]
+fn a_read_refused_by_a_live_holder_answers_the_row() {
+    let mut m = machine(Policy::Queue);
+    m.handle(A2aTaskEvent::Read(Box::new(row(TaskState::Working))), Duration::ZERO);
+
+    let refused = Err(StorageError::Rejected { running_task_id: None });
+
+    assert_eq!(
+        operation(at(&mut m, Duration::ZERO, refused)),
+        Operation::ReadTask("receipt".into())
+    );
+}
+
+/// A row no turn owes an answer, or another partition's, is answered without a run.
+#[test]
+fn a_read_of_a_row_nobody_owes_opens_nothing() {
+    let answered = TaskInternal { answered: true, ..Default::default() };
+    let answered = TaskRow { internal: Some(answered), ..row(TaskState::Working) };
+    let other = TaskRow { partition_key: "other".into(), ..row(TaskState::Working) };
+    for read in [row(TaskState::Completed), question(), answered, other] {
+        let mut m = machine(Policy::Queue);
+
+        let effects = m.handle(A2aTaskEvent::Read(Box::new(read.clone())), Duration::ZERO);
+
+        let answer = matches!(&effects[..], [A2aTaskEffect::Finished(Ok(Answer { task: Some(t), .. }))] if *t == read);
+        assert!(answer, "{read:?}: {effects:?}");
+    }
+}

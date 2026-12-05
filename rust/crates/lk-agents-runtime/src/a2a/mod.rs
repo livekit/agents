@@ -9,11 +9,11 @@ use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
 use lk_agents_abi::storage::TaskState;
-use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
+use lk_agents_abi::storage::thread::{TaskReason, TaskRow, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
 use lk_agents_core::a2a::task::{
-    A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
-    RunEnd, Stage, TaskMachine,
+    A2aTaskEffect, A2aTaskEvent, Access, Answer, Completion, Handle, HandlerEvent, Operation,
+    PartitionRun, RunEnd, Stage, TaskMachine,
 };
 use lk_agents_core::a2a::{
     HandlerOutput, Message, Policy, TurnContext, TurnError, TurnHost, TurnOptions, TurnResult,
@@ -289,10 +289,7 @@ impl Turn {
         // the delegation's `chat_ctx` part, which `Message::from_a2a` strips
         let _ = caller_history_of(&message)?;
         let epoch = self.clock.now();
-        let elapsed = || self.clock.now().saturating_duration_since(epoch);
-        // the run's clock, as every time the machine reads: the DST's is virtual
-        let wall = self.clock.wall().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let wall = wall.as_secs_f64();
+        let wall = self.wall();
         let msg = Message::from_a2a(&message, wall, None)?;
         let task_id = task_id.unwrap_or_else(|| shortuuid("AST_"));
         // before the task is durable, so no run can report it unobserved
@@ -302,6 +299,38 @@ impl Turn {
         let mut machine =
             TaskMachine::new(self.partition_key.clone(), msg, task_id, &self.opts, wall)
                 .with_endpoint(self.endpoint.clone());
+        let (answer, now) = self.drive(&mut machine, A2aTaskEvent::Start, epoch).await?;
+        Ok(machine.result(answer, self.thread.id(), now))
+    }
+
+    /// The task's row for a reader: one a dead holder left `working` is settled first.
+    pub async fn read(&self, row: TaskRow) -> Result<Option<TaskRow>, StorageError> {
+        let epoch = self.clock.now();
+        let wall = self.wall();
+        // the task's first message gives the machine its channel; a row without one is as read
+        let first = row.data.history.first().map(|first| Message::from_a2a(first, wall, None));
+        let Some(Ok(first)) = first else { return Ok(Some(row)) };
+        let task_id = row.task_id.clone();
+        let mut machine =
+            TaskMachine::new(self.partition_key.clone(), first, task_id, &self.opts, wall);
+        let (answer, _) =
+            self.drive(&mut machine, A2aTaskEvent::Read(Box::new(row)), epoch).await?;
+        Ok(answer.task)
+    }
+
+    /// The run's clock in Unix seconds, as every time the machine reads: the DST's is virtual.
+    fn wall(&self) -> f64 {
+        self.clock.wall().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+    }
+
+    /// Runs `machine` from `first` to its answer and the time it came, measured from `epoch`.
+    async fn drive(
+        &self,
+        machine: &mut TaskMachine,
+        first: A2aTaskEvent,
+        epoch: lk_agents_abi::Ts,
+    ) -> Result<(Answer, std::time::Duration), TurnError> {
+        let elapsed = || self.clock.now().saturating_duration_since(epoch);
         let partition_key = self.thread.partition(&self.partition_key);
         let holder = Holder::new(&self.holder);
         let spawner = (self.spawner)().map_err(|error| {
@@ -321,11 +350,11 @@ impl Turn {
             submitted: None,
             spawner,
         };
-        let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
+        let mut effects = machine.handle(first, elapsed());
         loop {
             match effects.pop() {
                 Some(A2aTaskEffect::Execute { id, operation }) => {
-                    let result = self.execute(&mut call, &machine, operation).await;
+                    let result = self.execute(&mut call, machine, operation).await;
                     if result.is_err() {
                         self.close_handler(&mut call).await;
                     }
@@ -348,7 +377,7 @@ impl Turn {
                     if !holder.wait_released(&*self.clock).await {
                         log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
                     }
-                    return answer.map(|answer| machine.result(answer, self.thread.id(), now));
+                    return answer.map(|answer| (answer, now));
                 }
                 None => {
                     let at = machine.wake_at().ok_or_else(|| {

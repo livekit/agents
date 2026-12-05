@@ -4,8 +4,8 @@ use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::thread::{RunOutcome, TaskReason};
 
 use super::{
-    AfterAbandon, Answer, Completion, Finish, Operation, Path, Phase, RUNS_FOR_REJECT, RunStep,
-    TaskMachine, answered,
+    AfterAbandon, Answer, Completion, Finish, Operation, Path, Phase, RUNS_FOR_REJECT, Recovery,
+    RunStep, TaskMachine, answered,
 };
 use crate::a2a::{Policy, failed_message, python_reason};
 
@@ -153,6 +153,11 @@ impl TaskMachine {
                 // a durable task is watched through a transient failure, not given up on
                 return Ok(self.poll(now));
             }
+            // a live holder: the reader gets the task as it stands
+            (
+                Phase::Run { path: Path::Recovery(Recovery::Read), step: RunStep::Open },
+                StorageError::Rejected { .. },
+            ) => self.answer_task(None),
             (Phase::Run { step: RunStep::Open, .. }, StorageError::Rejected { .. }) => {
                 return Ok(self.poll(now));
             }
