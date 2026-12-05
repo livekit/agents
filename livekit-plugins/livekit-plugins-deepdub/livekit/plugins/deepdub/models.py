@@ -4,6 +4,8 @@ DEFAULT_TTS_BASE_URL = "wss://wss.deepdub.ai"
 """US host for streaming text-to-speech. The EU host is ``wss://wss.eu.deepdub.ai``."""
 
 DEFAULT_STT_BASE_URL = "wss://wsgw.deepdub.ai"
+"""US host for speech-to-text. The EU host is ``wss://wsgw.eu.deepdub.ai``, which serves only
+``chorus``."""
 
 TTS_PATH = "/ws"
 STT_PATH = "/transcribe-websocket"
@@ -11,8 +13,8 @@ STT_PATH = "/transcribe-websocket"
 TTSModels = Literal["dd-etts-4.0", "dd-etts-3.4", "dd-etts-3.0"]
 DEFAULT_TTS_MODEL: TTSModels = "dd-etts-4.0"
 
-STTModels = Literal["stt-egf"]
-DEFAULT_STT_MODEL: STTModels = "stt-egf"
+STTModels = Literal["chorus", "stt-egf"]
+DEFAULT_STT_MODEL: STTModels = "chorus"
 
 TTSSampleRate = Literal[8000, 16000, 22050, 24000, 32000, 36000, 44100, 48000]
 TTS_SAMPLE_RATES: frozenset[int] = frozenset(get_args(TTSSampleRate))

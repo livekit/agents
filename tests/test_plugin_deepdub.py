@@ -397,7 +397,7 @@ async def test_stt_stream_emits_interim_preflight_and_final():
 
     assert seen["auth"] == "Bearer dd-test"
     assert seen["config"] == {
-        "model": "stt-egf",
+        "model": "chorus",
         "audio_format": "pcm_s16le",
         "sample_rate": 16000,
         "num_channels": 1,
@@ -593,7 +593,7 @@ def test_stt_options_validation():
     from livekit.plugins.deepdub import STT
 
     s = STT(api_key="dd-test")
-    assert s.model == "stt-egf"
+    assert s.model == "chorus"
     assert s.provider == "Deepdub"
     assert s.capabilities.offline_recognize is False
     assert s.capabilities.manual_flush is True

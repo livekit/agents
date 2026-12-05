@@ -70,7 +70,9 @@ class STT(stt.STT):
     Args:
         api_key: Deepdub API key. Defaults to the ``DEEPDUB_API_KEY`` environment
             variable.
-        model: Deepdub speech-to-text model. Defaults to ``"stt-egf"``.
+        model: Deepdub speech-to-text model. Defaults to ``"chorus"``, which writes
+            numbers as words. ``"stt-egf"`` writes digits and is served only by the US
+            host.
         language: ``"en"`` or ``"he"`` to lock recognition to one language. When
             not set, the language is detected per utterance and can switch between
             Hebrew and English within a session.
@@ -82,7 +84,8 @@ class STT(stt.STT):
             500 to 3000. Uses the server default when not set.
         sample_rate: Sample rate of the audio sent to Deepdub. Defaults to 16000.
         client_reference_id: Your own identifier, echoed in Deepdub logs.
-        base_url: WebSocket host. Defaults to ``"wss://wsgw.deepdub.ai"``.
+        base_url: WebSocket host. Defaults to ``"wss://wsgw.deepdub.ai"``; use
+            ``"wss://wsgw.eu.deepdub.ai"`` for an EU account.
         http_session: Optional shared ``aiohttp.ClientSession``.
     """
 

@@ -60,7 +60,8 @@ async with tts:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `api_key` | `str` | env `DEEPDUB_API_KEY` | Deepdub API key |
-| `model` | `str` | `"stt-egf"` | Deepdub speech-to-text model |
+| `base_url` | `str` | `"wss://wsgw.deepdub.ai"` | API host; `wss://wsgw.eu.deepdub.ai` for EU accounts |
+| `model` | `str` | `"chorus"` | Deepdub speech-to-text model. `chorus` writes numbers as words; `stt-egf` writes digits and is US only |
 | `language` | `str` | detected | `en` or `he` to lock the language; otherwise it is detected per utterance and may switch within a session |
 | `language_hints_strict` | `bool` | `False` | Restrict detection to the hinted language |
 | `context_terms` | `list[str] \| None` | `None` | Words to boost, such as names and product terms (up to 200) |
