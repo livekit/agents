@@ -7,6 +7,7 @@ use super::*;
 use futures_util::StreamExt as _;
 use lk_agents_abi::a2a::client::AgentClientError;
 use lk_agents_abi::a2a::remote::{RemoteEvent, RemoteInteraction as _};
+use lk_agents_abi::delegation::remote::{A2AJournalPayload, A2AResponse};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::session::remote::{RemoteAgentView as _, RemoteTaskView as _};
 use lk_agents_runtime::net::http::port::ResponseBody;
@@ -263,6 +264,9 @@ fn read_answer(state: &str) -> Value {
         "failed" => json!({"id":"booking","contextId":"trip","status":{"state":"TASK_STATE_FAILED",
             "message":{"messageId":"lost","role":"ROLE_AGENT",
                 "parts":[{"text":"the worker was lost"}]}}}),
+        "checking seats" => json!({"id":"booking","contextId":"trip",
+            "status":{"state":"TASK_STATE_WORKING","message":{"messageId":"seats",
+                "role":"ROLE_AGENT","parts":[{"text":"checking seats"}]}}}),
         state => json!({"id":"booking","contextId":"trip","status":{"state":state}}),
     }
 }
@@ -372,7 +376,7 @@ impl HttpExchangePort for ReadingPeer {
 
 #[tokio::test(start_paused = true)]
 async fn a_working_task_whose_stream_is_lost_is_read_until_it_ends() {
-    let (result, peer, _) =
+    let (result, peer, _, _) =
         reading(Duration::ZERO, vec!["TASK_STATE_WORKING", "TASK_STATE_WORKING", "failed"], false)
             .await;
     assert!(
@@ -381,14 +385,28 @@ async fn a_working_task_whose_stream_is_lost_is_read_until_it_ends() {
         "the task's end reaches the original call: {result:?}"
     );
     assert_eq!(*peer.subscriptions.lock(), 1, "a refused subscription is not asked again");
-    // an unchanged answer is not journaled; a changed one is read again under the journal
-    assert_eq!(*peer.reads.lock(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_changed_answer_of_a_read_task_is_journaled() {
+    let answers = vec!["TASK_STATE_WORKING", "checking seats", "failed"];
+    let (result, _, _, snapshots) = reading(Duration::ZERO, answers, false).await;
+    assert!(result.is_ok(), "the task's end reaches the original call: {result:?}");
+    assert_eq!(
+        snapshots,
+        [
+            (a2a::TaskState::Working, None),
+            (a2a::TaskState::Working, Some("seats".into())),
+            (a2a::TaskState::Failed, Some("lost".into())),
+        ],
+        "each read's answer is journaled as it was read, once"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_desk_down_longer_than_the_retry_count_allows_is_read_until_it_ends() {
     let answers = vec!["TASK_STATE_WORKING", "completed"];
-    let (result, _, _) = reading(Duration::from_secs(40), answers, false).await;
+    let (result, _, _, _) = reading(Duration::from_secs(40), answers, false).await;
     assert!(
         matches!(&result, Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } })
             if text.contains("Booked Friday")),
@@ -398,7 +416,7 @@ async fn a_desk_down_longer_than_the_retry_count_allows_is_read_until_it_ends() 
 
 #[tokio::test(start_paused = true)]
 async fn a_desk_down_for_a_minute_ends_the_call() {
-    let (result, _, waited) =
+    let (result, _, waited, _) =
         reading(Duration::from_secs(3600), vec!["TASK_STATE_WORKING"], false).await;
     assert!(result.is_err(), "an unreachable desk ends the call: {result:?}");
     assert!(waited >= Duration::from_secs(60), "reads fail for a minute first: {waited:?}");
@@ -408,7 +426,7 @@ async fn a_desk_down_for_a_minute_ends_the_call() {
 #[tokio::test(start_paused = true)]
 async fn a_refusal_of_a_read_ends_the_call_at_once() {
     for (refusal, said) in [("not found", "-32001"), ("forbidden", "403")] {
-        let (result, _, waited) = reading(Duration::ZERO, vec![refusal], false).await;
+        let (result, _, waited, _) = reading(Duration::ZERO, vec![refusal], false).await;
         assert!(
             matches!(&result, Err(error) if error.to_string().contains(said)),
             "the peer's refusal ends the call: {result:?}"
@@ -420,7 +438,7 @@ async fn a_refusal_of_a_read_ends_the_call_at_once() {
 #[tokio::test(start_paused = true)]
 async fn an_internal_error_on_a_read_is_read_again() {
     let answers = vec!["internal error", "TASK_STATE_WORKING", "completed"];
-    let (result, _, _) = reading(Duration::ZERO, answers, false).await;
+    let (result, _, _, _) = reading(Duration::ZERO, answers, false).await;
     assert!(
         matches!(&result, Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } })
             if text.contains("Booked Friday")),
@@ -430,17 +448,23 @@ async fn an_internal_error_on_a_read_is_read_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cancel_ends_the_wait_for_a_working_task() {
-    let (result, peer, _) = reading(Duration::ZERO, vec!["TASK_STATE_WORKING"], true).await;
+    let (result, peer, _, _) = reading(Duration::ZERO, vec!["TASK_STATE_WORKING"], true).await;
     assert!(result.is_ok(), "the canceled task ends the call: {result:?}");
     assert_eq!(*peer.cancellations.lock(), 1);
 }
 
-/// The call's result, the peer, and how long the call ran.
+/// The call's result, the peer, how long the call ran, and the journaled reads: each task
+/// snapshot's state and status message id.
 async fn reading(
     down_for: Duration,
     answers: Vec<&'static str>,
     cancel: bool,
-) -> (Result<RemoteEvent, AgentClientError>, Arc<ReadingPeer>, Duration) {
+) -> (
+    Result<RemoteEvent, AgentClientError>,
+    Arc<ReadingPeer>,
+    Duration,
+    Vec<(a2a::TaskState, Option<String>)>,
+) {
     let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
     let env = environment(clock.clone());
     let database = Store::open(175, false, clock.clone()).await;
@@ -506,6 +530,14 @@ async fn reading(
     let waited = clock.now().saturating_duration_since(started);
     interaction.settled().await;
     assert_eq!(*peer.sends.lock(), 1, "a task being read is never sent again");
+    let mut snapshots = Vec::new();
+    for entry in view.remote_agents().remove(ENDPOINT).unwrap().events().unwrap() {
+        if let A2AJournalPayload::Response(response) = entry.payload
+            && let A2AResponse::Task(task) = *response
+        {
+            snapshots.push((task.status.state, task.status.message.map(|m| m.message_id)));
+        }
+    }
     assert_eq!(
         Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
         Closed::Clean
@@ -513,7 +545,7 @@ async fn reading(
     binding.close();
     store.finish_session(false).await.unwrap();
     assert!(!database.held(PARTITION_KEY).await);
-    (result, peer, waited)
+    (result, peer, waited, snapshots)
 }
 
 /// How the peer answers a message naming its task while that task works.

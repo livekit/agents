@@ -358,12 +358,31 @@ impl AgentClient {
         cx: &lk_agents_telemetry::Cx,
         observer: Option<Arc<dyn observer::RequestObserver>>,
     ) -> Result<a2a::Task, ClientError> {
+        self.read(task, cx, observer).await.map(|read| read.task)
+    }
+
+    /// Reads a task with no observer; the answer can be journaled later only through
+    /// [`TaskRead::observe`].
+    pub async fn read_task(
+        &self,
+        task: TaskRef,
+        cx: &lk_agents_telemetry::Cx,
+    ) -> Result<TaskRead, ClientError> {
+        self.read(task, cx, None).await
+    }
+
+    async fn read(
+        &self,
+        task: TaskRef,
+        cx: &lk_agents_telemetry::Cx,
+        observer: Option<Arc<dyn observer::RequestObserver>>,
+    ) -> Result<TaskRead, ClientError> {
         self.connect().await?;
         let id = self.inner.next_id();
         let request = self.inner.core.lock().get_task(&task, JsonRpcId::Number(id as i64))?;
-        let (_, mut updates) = self.open(id, request.traced(cx.span()), observer).await?;
+        let (_, mut updates) = self.open(id, request.clone().traced(cx.span()), observer).await?;
         match updates.recv().await?.map(|event| event.response) {
-            Some(a2a::StreamResponse::Task(task)) => Ok(task),
+            Some(a2a::StreamResponse::Task(task)) => Ok(TaskRead { request, task }),
             _ => Err(ClientError::invalid_response("GetTask did not return its task")),
         }
     }
@@ -379,6 +398,38 @@ impl AgentClient {
         if operations.is_empty() {
             self.inner.core.lock().close();
         }
+    }
+}
+
+/// The peer's answer to a task read made with no observer. Its fields stay private, so only an
+/// answer the peer gave can reach an observer.
+pub struct TaskRead {
+    request: Request,
+    task: a2a::Task,
+}
+
+impl TaskRead {
+    pub fn task(&self) -> &a2a::Task {
+        &self.task
+    }
+
+    /// Runs `observer` over this answer as the read's own observer would have, without reading
+    /// again. The owner may answer with the task it already accepted.
+    pub async fn observe(
+        self,
+        observer: Option<Arc<dyn observer::RequestObserver>>,
+    ) -> Result<a2a::Task, ClientError> {
+        let Self { request, task } = self;
+        let Some(observer) = observer else { return Ok(task) };
+        observer.prepared(&request).await?;
+        observer.dispatch_started().await?;
+        let accepted = match observer.response(&request, a2a::StreamResponse::Task(task)).await {
+            Ok(a2a::StreamResponse::Task(task)) => Ok(task),
+            Ok(_) => Err(ClientError::invalid_response("a task method returned another response")),
+            Err(error) => Err(error),
+        };
+        observer.ended(accepted.as_ref().err().cloned()).await?;
+        accepted
     }
 }
 

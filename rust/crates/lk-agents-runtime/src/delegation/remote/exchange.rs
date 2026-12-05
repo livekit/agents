@@ -294,21 +294,15 @@ impl Delegation {
             journaled: None,
         });
         // after the first read, only an answer that differs from the last journaled one is written
-        let unchanged = if again {
-            match self.client.get_task(task.clone(), &self.request.cx, None).await {
-                Ok(answer) => Ok(reading.journaled.as_ref() == Some(&answer)),
+        let read = if again {
+            match self.client.read_task(task, &self.request.cx).await {
+                Ok(read) if reading.journaled.as_ref() == Some(read.task()) => Ok(None),
+                Ok(read) => read.observe(self.observer()).await.map(Some),
                 Err(error) => Err(error),
             }
         } else {
-            Ok(false)
-        };
-        let read = match unchanged {
-            Ok(true) => Ok(None),
-            Ok(false) => {
-                let observer = self.observer();
-                self.client.get_task(task, &self.request.cx, observer).await.map(Some)
-            }
-            Err(error) => Err(error),
+            let observer = self.observer();
+            self.client.get_task(task, &self.request.cx, observer).await.map(Some)
         };
         match read {
             Ok(Some(answer)) => {
