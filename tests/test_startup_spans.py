@@ -23,7 +23,7 @@ from livekit.agents.ipc.job_proc_lazy_main import (
 )
 from livekit.agents.ipc.proto import JoinTiming, StartJobRequest
 from livekit.agents.job import AutoSubscribe, JobAcceptArguments, RunningJobInfo
-from livekit.agents.telemetry import session_context, set_tracer_provider, trace_types, tracer
+from livekit.agents.telemetry import pii, session_context, set_tracer_provider, trace_types, tracer
 from livekit.protocol import agent as agent_proto
 
 from .fake_session import FakeActions, create_session, run_session
@@ -357,8 +357,9 @@ def test_shutdown_callback_wrapper_keeps_the_user_name() -> None:
 # -- SIP join keys --
 
 
-async def test_sip_participant_attributes_copied_with_only_the_number_tagged(
-    span_exporter: InMemorySpanExporter,
+@pytest.mark.parametrize("inbound", [True, False], ids=["inbound", "outbound"])
+async def test_sip_participant_trace_tags_the_outbound_trunk_number_as_pii(
+    span_exporter: InMemorySpanExporter, inbound: bool
 ) -> None:
     actions = FakeActions()
     actions.add_user_speech(0.5, 1.0, "Hi", stt_delay=0.1)
@@ -377,6 +378,8 @@ async def test_sip_participant_attributes_copied_with_only_the_number_tagged(
         "sip.h.x-custom": "route-7",
         "unrelated": "ignored",
     }
+    if inbound:
+        sip.attributes["sip.ruleID"] = "SDR_abc"
 
     # link the SIP participant once the session is up; run_session owns start/close so the
     # fake pipeline and the transcript synchronizer are torn down cleanly
@@ -393,15 +396,22 @@ async def test_sip_participant_attributes_copied_with_only_the_number_tagged(
 
     [root] = _spans(span_exporter, "agent_session")
     attrs = root.attributes or {}
-    # the customer's own identifiers stay plain
     assert attrs["lk.sip.callID"] == "SCL_abc"
     assert attrs["lk.sip.trunkID"] == "ST_xyz"
-    assert attrs["lk.sip.trunkPhoneNumber"] == "+15550009999"
     assert attrs["lk.sip.h.x-custom"] == "route-7"
-    # the end user's number is the one PII value
     assert attrs[trace_types.ATTR_SIP_PHONE_NUMBER] == "+15550001111"
     assert "lk.sip.phoneNumber" not in attrs
     assert "lk.sip.unrelated" not in attrs
+
+    redacted_attrs = pii.filter_attributes(attrs)
+    assert trace_types.ATTR_SIP_PHONE_NUMBER not in redacted_attrs
+    if inbound:
+        assert redacted_attrs["lk.sip.trunkPhoneNumber"] == "+15550009999"
+        assert "lk.pii.sip.trunkPhoneNumber" not in attrs
+    else:
+        assert attrs.get("lk.pii.sip.trunkPhoneNumber") == "+15550009999"
+        assert "lk.sip.trunkPhoneNumber" not in attrs
+        assert "lk.pii.sip.trunkPhoneNumber" not in redacted_attrs
     [linked] = [e for e in root.events if e.name == "participant_linked"]
     assert (linked.attributes or {})[trace_types.ATTR_PARTICIPANT_KIND] == "PARTICIPANT_KIND_SIP"
     # the whole tree, not just the edges this test names (tests/trace_schema.py)
