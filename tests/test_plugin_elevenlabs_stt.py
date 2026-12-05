@@ -606,6 +606,37 @@ def test_secondary_languages_ignored_for_batch_model(caplog: pytest.LogCaptureFi
     assert "only supported for realtime models" in caplog.text
 
 
+def test_multilang_mode_defaults_to_false() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+
+    assert instance._opts.multilang_mode is False
+
+
+def test_multilang_mode_can_be_enabled_for_scribe_v3_live() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live", multilang_mode=True)
+
+    assert instance._opts.multilang_mode is True
+
+
+@pytest.mark.parametrize("model", ["scribe_v1", "scribe_v2", "scribe_v2_realtime", "scribe_v3"])
+def test_multilang_mode_rejects_unsupported_models(model: str) -> None:
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=True)
+
+    assert elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=False)
+
+
+async def test_connect_ws_includes_multilang_mode() -> None:
+    stream = _new_stream()
+    stream._opts.multilang_mode = True
+
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+async def test_connect_ws_omits_multilang_mode_by_default() -> None:
+    assert "multilang_mode" not in await _connect_ws_url(_new_stream())
+
+
 async def test_connect_ws_requests_language_detection_when_no_language_is_pinned() -> None:
     url = await _connect_ws_url(_new_stream(language=None))
 

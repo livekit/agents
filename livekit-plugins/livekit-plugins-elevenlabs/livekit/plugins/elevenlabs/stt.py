@@ -103,6 +103,11 @@ def _validate_commit_strategy(model: str, commit_strategy: NotGivenOr[CommitStra
         raise ValueError("turn_prediction is only supported for scribe_v3_live")
 
 
+def _validate_multilang_mode(model: str, multilang_mode: NotGivenOr[bool]) -> None:
+    if multilang_mode is True and model != "scribe_v3_live":
+        raise ValueError("multilang_mode is only supported for scribe_v3_live")
+
+
 def _warn_missing_turn_prediction_vad(
     model: str, commit_strategy: NotGivenOr[CommitStrategy], vad: vad_module.VAD | None
 ) -> None:
@@ -133,6 +138,7 @@ class STTOptions:
     previous_text: str | None
     audio_chunk_duration_ms: int = 50
     commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN
+    multilang_mode: bool = False
 
     @property
     def resolved_commit_strategy(self) -> CommitStrategy:
@@ -165,6 +171,7 @@ class STT(stt.STT):
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
         enable_logging: bool = True,
         previous_text: NotGivenOr[str] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of ElevenLabs STT.
@@ -221,6 +228,9 @@ class STT(stt.STT):
                 mode will be used. Defaults to True.
             previous_text (NotGivenOr[str]): Preceding text context sent once on the first realtime
                 audio chunk to improve transcription accuracy. Only supported for realtime models.
+            multilang_mode (NotGivenOr[bool]): When True, each language is transcribed in its own
+                script and the transcript follows language switches, including in the middle of a
+                sentence. Only supported for scribe_v3_live. Default is False.
         """
 
         if (
@@ -254,6 +264,7 @@ class STT(stt.STT):
         model = model if is_given(model) else "scribe_v1"
         use_realtime = model in _REALTIME_MODELS
         _validate_commit_strategy(model, commit_strategy)
+        _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
 
         if not use_realtime and is_given(server_vad):
@@ -305,6 +316,7 @@ class STT(stt.STT):
             no_verbatim=no_verbatim if is_given(no_verbatim) else False,
             enable_logging=enable_logging,
             previous_text=resolved_previous_text,
+            multilang_mode=multilang_mode is True,
         )
         super().__init__(
             capabilities=STTCapabilities(
@@ -884,6 +896,9 @@ class SpeechStream(stt.SpeechStream):
 
         if self._opts.no_verbatim:
             params.append("no_verbatim=true")
+
+        if self._opts.multilang_mode:
+            params.append("multilang_mode=true")
 
         if is_given(self._opts.keyterms):
             params.extend(f"keyterms={quote(keyterm)}" for keyterm in self._opts.keyterms)
