@@ -573,3 +573,127 @@ def test_basic_sent_xml_wrapper_keeps_last_char() -> None:
     )
     text = "<expr type='expression' label='happy'/>Hello world."
     assert wrapped(text) == [(text, 0, len(text))]
+
+
+@pytest.mark.parametrize("chunk_size", [1, 100])
+@pytest.mark.parametrize("context_len", [1, 100])
+async def test_streamed_sent_tokenizer_retains_format_when_flushed(chunk_size, context_len):
+    text = "  Hello.\n\n\tWorld.  "
+    tokenizer = basic.SentenceTokenizer(
+        min_sentence_len=1, stream_context_len=context_len, retain_format=True
+    )
+    stream = tokenizer.stream()
+    for start in range(0, len(text), chunk_size):
+        stream.push_text(text[start : start + chunk_size])
+    stream.end_input()
+
+    assert "".join([event.token async for event in stream]) == text
+
+
+@pytest.mark.parametrize("retain_format", [True, False])
+@pytest.mark.parametrize("chunk_size", [1, 100])
+async def test_streamed_blingfire_retains_format_when_batching(retain_format, chunk_size):
+    text = "Hello.\n\tWorld.  Goodbye!"
+    tokenizer = blingfire.SentenceTokenizer(
+        min_sentence_len=1,
+        min_token_len=100,
+        stream_context_len=1,
+        retain_format=retain_format,
+    )
+    stream = tokenizer.stream()
+    for start in range(0, len(text), chunk_size):
+        stream.push_text(text[start : start + chunk_size])
+    stream.end_input()
+
+    result = "".join([event.token async for event in stream])
+    assert result == (text if retain_format else "Hello. World. Goodbye!")
+
+
+@pytest.mark.parametrize("text", ["Hello.\n\t", "\n\t"])
+async def test_streamed_blingfire_retains_trailing_whitespace(text):
+    tokenizer = blingfire.SentenceTokenizer(
+        min_sentence_len=1, stream_context_len=1, retain_format=True
+    )
+    stream = tokenizer.stream()
+    stream.push_text(text)
+    stream.end_input()
+
+    assert "".join([event.token async for event in stream]) == text
+    assert "".join(tokenizer.tokenize(text)) == text
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_xml_sent_tokenizer_retains_format(streaming):
+    text = "\n<emphasis>Hi. There.</emphasis>\n\nNext.\t"
+    tokenizer = blingfire.SentenceTokenizer(
+        min_sentence_len=1,
+        min_token_len=100,
+        stream_context_len=1,
+        retain_format=True,
+        xml_aware=True,
+    )
+    if streaming:
+        stream = tokenizer.stream()
+        for char in text:
+            stream.push_text(char)
+        stream.end_input()
+        tokens = [event.token async for event in stream]
+    else:
+        tokens = tokenizer.tokenize(text)
+
+    assert "".join(tokens) == text
+
+
+@pytest.mark.parametrize("retain_format", [True, False])
+@pytest.mark.parametrize("chunk_size", [1, 100])
+async def test_streamed_blingfire_caps_formatted_batches(retain_format, chunk_size):
+    tokenizer = blingfire.SentenceTokenizer(
+        min_sentence_len=1,
+        min_token_len=100,
+        max_token_len=13,
+        stream_context_len=1,
+        retain_format=retain_format,
+    )
+    text = "Hello. World. Again."
+    stream = tokenizer.stream()
+    for start in range(0, len(text), chunk_size):
+        stream.push_text(text[start : start + chunk_size])
+    stream.end_input()
+    tokens = [event.token async for event in stream]
+
+    assert tokens == ["Hello. World.", " Again." if retain_format else "Again."]
+    assert all(len(token) <= 13 for token in tokens)
+
+
+@pytest.mark.parametrize("tokenizer_type", [basic.SentenceTokenizer, blingfire.SentenceTokenizer])
+async def test_formatted_sentence_stream_flush_starts_a_new_segment(tokenizer_type):
+    tokenizer = tokenizer_type(min_sentence_len=1, stream_context_len=100, retain_format=True)
+    stream = tokenizer.stream()
+    stream.push_text("Hello.\nWorld.")
+    stream.flush()
+    stream.push_text("\tNext.   End.")
+    stream.end_input()
+    events = [event async for event in stream]
+
+    assert [event.token for event in events] == ["Hello.\nWorld.", "\tNext.   End."]
+    assert events[0].segment_id != events[1].segment_id
+
+
+@pytest.mark.parametrize("retain_format", [True, False])
+@pytest.mark.parametrize("chunk_size", [1, 100])
+async def test_buffered_sentence_stream_retains_string_token_whitespace(retain_format, chunk_size):
+    stream = tokenize.BufferedSentenceStream(
+        tokenizer=lambda text: text.splitlines(keepends=True),
+        min_token_len=1,
+        min_ctx_len=1,
+        retain_format=retain_format,
+    )
+    text = "Hello.\n\tWorld.\n"
+    for start in range(0, len(text), chunk_size):
+        stream.push_text(text[start : start + chunk_size])
+    stream.end_input()
+
+    assert [event.token async for event in stream] == [
+        "Hello.\n",
+        "\tWorld.\n" if retain_format else "World.\n",
+    ]
