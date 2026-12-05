@@ -72,7 +72,8 @@ host!(AskingHost, |ctx, turn| {
     }
 });
 
-/// A live handler per message text: it reports, checkpoints, and returns once its gate opens.
+/// A live handler per message text: it reports, checkpoints, and once its gate opens streams
+/// and returns its answer.
 struct Gated {
     started: signal::Producer<HashSet<String>>,
     opened: signal::Producer<HashSet<String>>,
@@ -108,6 +109,7 @@ impl TurnHost for Gated {
             turn.progress(format!("{text} working")).await;
             turn.checkpoint().await;
             self.opened.cell().until(|opened| opened.contains(text)).await;
+            turn.token(format!("{text} done")).await;
             Ok(HandlerOutput { output: Some(json!(format!("{text} done"))), ..Default::default() })
         })
     }
@@ -433,6 +435,97 @@ fn task_of(event: &StreamResponse) -> &str {
         StreamResponse::ArtifactUpdate(update) => &update.task_id,
         StreamResponse::Message(_) => panic!("a task stream carries no message"),
     }
+}
+
+/// `first` holds the lane; a message naming its task while it works is sent: both responses.
+async fn change_first(door: &Door) -> (a2a::Task, super::Response, super::Response) {
+    let first =
+        door.dispatch(stream("first", None), principal(true), None, None, None, None, None).await;
+    let Some(StreamResponse::Task(task)) = next_event(&first).await else { panic!("task first") };
+    assert!(matches!(next_event(&first).await, Some(StreamResponse::StatusUpdate(_))));
+    let change = json!({"message": {"messageId": "change", "contextId": task.context_id, "taskId": task.id, "role": "ROLE_USER", "parts": [{"text": "change"}]}});
+    let change = door
+        .dispatch(
+            body("SendStreamingMessage", change),
+            principal(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    (task, first, change)
+}
+
+/// The change's handler returns and the owner settles it, then the first returns; the change's
+/// response, to its end.
+async fn joined_events(
+    store: &Store,
+    host: &Gated,
+    task: &a2a::Task,
+    change: &super::Response,
+) -> Vec<StreamResponse> {
+    tokio::time::timeout(Duration::from_secs(5), host.started("change"))
+        .await
+        .expect("the owner runs the change");
+    host.open("change");
+    let thread = store.storage.open(&task.context_id).await.unwrap();
+    // the change's answer is the task's working status once the owner read all it said
+    let said = |row: Option<lk_agents_storage::thread::schema::TaskRow>| {
+        row.and_then(|row| row.data.status_message)
+            .is_some_and(|message| message.parts == [a2a::Part::text("change done")])
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !said(thread.task(&task.id).await.unwrap()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the owner settles the change");
+    thread.close().await;
+    host.open("first");
+    let mut events = Vec::new();
+    while let Some(event) = next_event(change).await {
+        events.push(event);
+    }
+    events
+}
+
+async fn a_change_to_a_running_live_task_streams_that_task(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (task, _first, change) = change_first(&door).await;
+
+    let events = joined_events(&store, &host, &task, &change).await;
+
+    assert!(events.iter().all(|event| task_of(event) == task.id));
+    let Some(StreamResponse::StatusUpdate(last)) = events.last() else { panic!("status last") };
+    assert_eq!(last.status.state, a2a::TaskState::Completed);
+    door.aclose().await;
+    store.close().await;
+}
+
+async fn a_joined_turns_text_is_not_streamed_as_its_tasks_answer(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (task, _first, change) = change_first(&door).await;
+
+    let events = joined_events(&store, &host, &task, &change).await;
+
+    let streamed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamResponse::ArtifactUpdate(update) => Some(update.artifact.parts.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!streamed.contains(&a2a::Part::text("change done")), "{streamed:?}");
+    door.aclose().await;
+    store.close().await;
 }
 
 async fn a_second_live_task_streams_its_progress_to_its_own_request(backend: Backend) {
@@ -868,6 +961,8 @@ lk_agents_storage::contract!(
     a_slow_observer_detaches_without_canceling_the_task,
     a_second_live_task_streams_its_progress_to_its_own_request,
     a_live_owners_response_ends_at_its_tasks_outcome_while_the_lane_runs_on,
+    a_change_to_a_running_live_task_streams_that_task,
+    a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,
     the_card_publishes_where_the_request_reached_the_endpoint,

@@ -358,3 +358,82 @@ fn a_fresh_owner_fails_a_working_row_worker_lost() {
     assert!(matches!(next, Operation::FailOrphans { reason: TaskReason::WorkerLost, failed }
         if failed.len() == 1 && failed[0].0 == "task_dead"));
 }
+
+/// The owner of `owner()` picks up row 2, a change naming `task_A` while it works, and opens
+/// the change's handler: its source and the task it runs on.
+fn join(machine: &mut TaskMachine) -> (String, String) {
+    let mut change = row(2, "task_R");
+    change.message.task_id = Some("task_A".into());
+    let rows = Completion::Inbox(vec![row(1, "task_A").into(), change.into()]);
+    assert!(matches!(step(machine, rows), Operation::Checkpoint(_)));
+    let statuses = vec![Some(TaskState::Working)];
+    assert_eq!(
+        step(machine, Completion::Checkpoint { statuses }),
+        Operation::Pickup("task_R".into())
+    );
+    assert_eq!(
+        step(machine, Completion::Picked(Some(TaskState::Submitted))),
+        Operation::ReadWorking
+    );
+    assert_eq!(
+        step(machine, Completion::Tasks(Vec::new())),
+        Operation::ReadTarget("task_A".into())
+    );
+    let running = lk_agents_abi::storage::thread::TaskWrite {
+        task_id: "task_A".into(),
+        status: TaskState::Working,
+        message_id: Some("wire_task_A".into()),
+        name: None,
+        data: Default::default(),
+        internal: None,
+    }
+    .row("desk");
+    let mut next = step(machine, Completion::Task(Some(running)));
+    if matches!(next, Operation::Stage(_)) {
+        next = step(machine, Completion::Done);
+    }
+    let Operation::Handle(handle) = next else { panic!("the change opens its handler") };
+    step(machine, Completion::Done);
+    (handle.message.id, handle.task_id)
+}
+
+/// What `source` returning `output` stages for `task_A`.
+fn returned(machine: &mut TaskMachine, source: &str, output: &str) -> TaskTransition {
+    let output = Box::new(HandlerOutput { output: Some(output.into()), ..Default::default() });
+    let returned = HandlerEvent::LiveOutput { request_id: source.into(), output };
+    let Operation::Stage(stage) = step(machine, Completion::Event(returned)) else {
+        panic!("a returned source stages its turn")
+    };
+    stage.transitions.into_iter().find(|t| t.task_id == "task_A").expect("its task row")
+}
+
+#[test]
+fn a_change_to_a_running_live_task_opens_its_handler_on_that_task() {
+    let (mut machine, _) = owner();
+
+    let (_, task) = join(&mut machine);
+
+    assert_eq!(task, "task_A");
+}
+
+/// The original source still runs `task_A`: the change's answer is its working status.
+#[test]
+fn a_joined_turn_cannot_end_the_task_another_source_runs() {
+    let (mut machine, _) = owner();
+    let (change, _) = join(&mut machine);
+
+    let task = returned(&mut machine, &change, "Saturday noted.");
+
+    assert_eq!(task.status, TaskState::Working);
+    assert!(!task.patch.answered);
+}
+
+#[test]
+fn the_original_source_still_ends_a_task_a_change_joined() {
+    let (mut machine, original) = owner();
+    join(&mut machine);
+
+    let task = returned(&mut machine, &original, "Booked for Saturday.");
+
+    assert_eq!(task.status, TaskState::Completed);
+}

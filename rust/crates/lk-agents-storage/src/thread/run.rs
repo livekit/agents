@@ -697,14 +697,10 @@ impl Tasks {
         }
     }
 
-    /// The task `task_id` while it waits on a question.
-    pub async fn pending_ask(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
-        Ok(self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?.filter(
-            |row| {
-                row.status == TaskState::InputRequired
-                    && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
-            },
-        ))
+    /// The task `task_id` as stored, while it has not ended: a message naming it continues it.
+    /// Not as loaded: the owner picks up rows after its acquire.
+    pub async fn open_task(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        Ok(self.partition_key.task(task_id).await?.filter(|row| !row.terminal()))
     }
 
     /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A

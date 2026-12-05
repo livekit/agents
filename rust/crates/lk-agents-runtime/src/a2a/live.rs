@@ -144,7 +144,11 @@ impl Turn {
                 output.delivered.resolve(self.exact(&output.task_id, &output.message).await);
             }
             Some(Read::Event(event)) => {
-                if let Some(hub) = &self.hub {
+                // a joined turn's text is not the answer of the task its source does not own
+                let joined_text =
+                    matches!(event, lk_agents_abi::a2a::turn::TurnEvent::Token { .. })
+                        && call.joined.contains(&id);
+                if let (Some(hub), false) = (&self.hub, joined_text) {
                     hub.event(self.thread.id(), &event).await;
                 }
             }

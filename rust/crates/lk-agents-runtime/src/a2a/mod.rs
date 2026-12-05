@@ -45,6 +45,9 @@ struct Call {
     checkpoints: tokio::sync::mpsc::Receiver<checkpoint::Write>,
     deferred: std::collections::VecDeque<Completion>,
     submitted: Option<Submitted>,
+    /// The open handlers that joined a task another source runs, as of the current operation:
+    /// their text is not that task's answer.
+    joined: std::collections::BTreeSet<String>,
     /// Where the turn's background work (an unanswered task's cancel) runs.
     spawner: Arc<dyn Spawner>,
 }
@@ -319,6 +322,7 @@ impl Turn {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            joined: Default::default(),
             spawner,
         };
         let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
@@ -367,6 +371,8 @@ impl Turn {
         machine: &TaskMachine,
         operation: Operation,
     ) -> Result<Completion, StorageError> {
+        call.joined =
+            call.handlers.keys().filter(|id| machine.joins_held_task(id)).cloned().collect();
         Ok(match operation {
             Operation::CancelLive(tasks) => self.cancel_live_tasks(call, tasks).await?,
             Operation::CancelSource(source) => {
@@ -424,8 +430,8 @@ impl Turn {
             Operation::FailOrphans { reason, failed } => {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
-            Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().pending_ask(&named).await?)
+            Operation::ReadTarget(named) => {
+                Completion::Task(call.run()?.tasks().open_task(&named).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
@@ -898,6 +904,7 @@ mod lease_tests {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            joined: Default::default(),
             spawner: spawner().unwrap(),
         };
         let result = turn.next_event(&mut call, Some(false)).await;

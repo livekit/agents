@@ -72,13 +72,16 @@ pub struct PendingAnswer {
     pub transitions: Vec<TaskTransition>,
     /// The question of the task the message continues by its `taskId`.
     pub continued: Option<Ask>,
+    /// The message joined the working task it names.
+    pub joined: bool,
 }
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Only a message naming the waiting task (`taskId`) continues it: the task becomes the answer,
-/// working again with the message appended to its history, and the row the message came in under
-/// merges into it. Any other message leaves the waiting task as it is.
+/// Only a message naming a waiting or working task (`taskId`) continues it: the task becomes the
+/// answer, working with the message appended to its history, and the row the message came in
+/// under merges into it. A waiting task's question is answered; a working one is joined. Any
+/// other message leaves the task as it is.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -88,33 +91,36 @@ pub fn answer_pending(
         answer_task: received_task.to_owned(),
         transitions: Vec::new(),
         continued: None,
+        joined: false,
     };
-    let Some(pending) = pending else { return out };
-    let Some(ask) = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref()) else {
+    let Some(pending) = pending.filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()))
+    else {
         return out;
     };
-    if last.task_id.as_deref() == Some(pending.task_id.as_str()) {
-        out.answer_task = pending.task_id.clone();
-        out.continued = Some(ask.clone());
-        out.transitions.push(TaskTransition {
-            task_id: received_task.to_owned(),
-            status: TaskState::Completed,
-            patch: TaskPatch {
-                message_id: Some(last.message_id.clone()),
-                history: Some(vec![last.to_a2a()]),
-                metadata: Some(merged_into(&pending.task_id)),
-                ..TaskPatch::default()
-            },
-        });
-        // the continued task keeps its own message and history; the reply is appended
-        let mut history = pending.data.history.clone();
-        history.push(last.to_a2a());
-        out.transitions.push(TaskTransition {
-            task_id: pending.task_id.clone(),
-            status: TaskState::Working,
-            patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
-        });
+    match (pending.status, pending.internal.as_ref().and_then(|internal| internal.ask.as_ref())) {
+        (TaskState::InputRequired, Some(ask)) => out.continued = Some(ask.clone()),
+        (TaskState::Working, _) => out.joined = true,
+        _ => return out,
     }
+    out.answer_task = pending.task_id.clone();
+    out.transitions.push(TaskTransition {
+        task_id: received_task.to_owned(),
+        status: TaskState::Completed,
+        patch: TaskPatch {
+            message_id: Some(last.message_id.clone()),
+            history: Some(vec![last.to_a2a()]),
+            metadata: Some(merged_into(&pending.task_id)),
+            ..TaskPatch::default()
+        },
+    });
+    // the continued task keeps its own message and history; the message is appended
+    let mut history = pending.data.history.clone();
+    history.push(last.to_a2a());
+    out.transitions.push(TaskTransition {
+        task_id: pending.task_id.clone(),
+        status: TaskState::Working,
+        patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
+    });
     out
 }
 
@@ -158,8 +164,8 @@ pub struct Settle<'a> {
     /// A question becomes the partition's pending one, the next message's to answer; not under a run
     /// without the partition's lease, which no lease orders against the partition's other turns.
     pub partition_question: bool,
-    /// A live source still owns the task after this turn: its `working` answer leaves the row
-    /// to that source, not answered.
+    /// A live source still owns the task after this turn: the turn ends nothing on it, and its
+    /// `working` answer leaves the row to that source, not answered.
     pub held: bool,
     /// Unix seconds, after everything loaded.
     pub now: f64,
@@ -205,10 +211,10 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         false => TaskPatch::default(),
     };
     if let Some(err) = &out.error {
-        return Ok(settled.failed(answer, err, base, s.ids.status_message));
+        return Ok(settled.failed(answer, err, base, s.ids.status_message, s.held));
     }
     if settled.interrupted {
-        return Ok(settled.canceled_by_handler(answer, base));
+        return Ok(settled.canceled_by_handler(answer, base, s.held));
     }
     let metadata = Some(out.metadata.clone()).filter(|m| !m.is_empty());
     if let Some(question) = &out.input_required {
@@ -219,7 +225,8 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let text = output.as_ref().and_then(Value::as_str).filter(|t| !t.is_empty());
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
-    if let Some(status) = out.status {
+    // a held task's own source ends it: this answer is its working status
+    if let Some(status) = out.status.or(s.held.then_some(TaskState::Working)) {
         return settled.transport_status(status, answer, patch, s.held);
     }
     Ok(settled.completed(answer, output, patch, s.ids.artifact))
@@ -313,31 +320,38 @@ impl Settlement {
         self
     }
 
+    /// A raise fails the answer row, unless another source holds it: then it stays on the run.
     fn failed(
         mut self,
         answer: String,
         err: &str,
         base: TaskPatch,
         status_message: String,
+        held: bool,
     ) -> Self {
-        let status_message = Some(agent_text(&answer, err, status_message));
-        self.transitions.push(TaskTransition {
-            task_id: answer,
-            status: TaskState::Failed,
-            patch: TaskPatch { status_message, ..base },
-        });
+        if !held {
+            let status_message = Some(agent_text(&answer, err, status_message));
+            self.transitions.push(TaskTransition {
+                task_id: answer,
+                status: TaskState::Failed,
+                patch: TaskPatch { status_message, ..base },
+            });
+        }
         self.events.push(JournalEvent::Error { error: err.to_owned() });
         self.outcome = RunOutcome::Failed;
         self.reason = Some(err.to_owned());
         self
     }
 
-    fn canceled_by_handler(mut self, answer: String, base: TaskPatch) -> Self {
-        self.transitions.push(TaskTransition {
-            task_id: answer,
-            status: TaskState::Canceled,
-            patch: TaskPatch { metadata: Some(interrupted_metadata()), ..base },
-        });
+    /// An interrupt cancels the answer row, unless another source holds it.
+    fn canceled_by_handler(mut self, answer: String, base: TaskPatch, held: bool) -> Self {
+        if !held {
+            self.transitions.push(TaskTransition {
+                task_id: answer,
+                status: TaskState::Canceled,
+                patch: TaskPatch { metadata: Some(interrupted_metadata()), ..base },
+            });
+        }
         self.outcome = RunOutcome::Canceled;
         self
     }
@@ -587,6 +601,37 @@ mod tests {
         s.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect()
     }
 
+    /// A turn on a task another live source runs ends nothing: an answer is that task's working
+    /// status, and a raise or an interrupt stays on the run.
+    #[test]
+    fn a_held_turn_writes_nothing_terminal_on_its_task() {
+        let batch = [msg("m2", "make it Saturday")];
+        let answered = HandlerOutput { output: Some(json!("noted")), ..HandlerOutput::default() };
+        let raised = HandlerOutput { error: Some("boom".into()), ..HandlerOutput::default() };
+        let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
+        for out in [answered, raised, interrupted] {
+            let s = settle(Settle {
+                batch: &batch,
+                task_ids: &["AST_receipt".to_owned()],
+                answer_task: "AST_running",
+                user_message: crate::a2a::batch_to_chat_message(&batch, 2.0, "item_u".into()),
+                out: &out,
+                stop: None,
+                answer_canceled: false,
+                continued: None,
+                partition_question: true,
+                held: true,
+                now: 2.0,
+                ids: ids(),
+            })
+            .unwrap();
+
+            let ended =
+                s.transitions.iter().any(|t| t.task_id == "AST_running" && t.status.is_terminal());
+            assert!(!ended, "{out:?}");
+        }
+    }
+
     /// A handler's `Rejected` and `Working` set those task states with their text as the status message; neither completes with an artifact.
     #[test]
     fn a_rejected_or_working_handler_sets_that_state_without_an_artifact() {
@@ -687,6 +732,26 @@ mod tests {
             assert_eq!(answer.transitions, Vec::new(), "{named:?}");
             assert_eq!(answer.continued, None, "{named:?}");
         }
+    }
+
+    /// A change naming a running task joins it: the task answers, still working, with the change
+    /// in its history, and the receipt merges into it.
+    #[test]
+    fn a_message_naming_a_working_task_joins_it() {
+        let (mut running, change) = asked_name(Some("AST_waiting"));
+        running.status = TaskState::Working;
+        running.internal = None;
+
+        let answer = answer_pending(Some(&running), &change, "AST_receipt");
+
+        assert_eq!(answer.answer_task, "AST_waiting");
+        assert!(answer.joined);
+        let statuses: Vec<_> =
+            answer.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
+        assert_eq!(
+            statuses,
+            [("AST_receipt", TaskState::Completed), ("AST_waiting", TaskState::Working)]
+        );
     }
 
     /// A reply "two" continuing the pending question "For how many?" of `AST_waiting` by its

@@ -419,8 +419,8 @@ pub fn listed(
 }
 
 /// What a message naming `taskId` meets before its turn: the task's row on the thread. A task
-/// not in the thread is not found, a terminal one takes no follow-up; a question of this partition
-/// waiting is the task the answer is announced under.
+/// not in the thread is not found, a terminal one takes no follow-up; one of this partition that
+/// has not ended is the task the message is announced under.
 pub fn follow_up(
     id: JsonRpcId,
     task: &TaskRef,
@@ -436,10 +436,7 @@ pub fn follow_up(
                 None,
             ))
         }
-        Some(row) => Ok((row.partition_key == partition_key
-            && row.status == TaskState::InputRequired
-            && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
-        .then(|| task.id.clone())),
+        Some(row) => Ok((row.partition_key == partition_key).then(|| task.id.clone())),
     }
 }
 
@@ -709,6 +706,25 @@ mod tests {
             json!(error_code::TASK_NOT_CANCELABLE)
         );
         assert_eq!(code(canceled(id(), &task, Some(&row(TaskState::Canceled)))), Value::Null);
+    }
+
+    /// A message naming a running task of this partition is announced as that task.
+    #[test]
+    fn a_follow_up_to_a_working_task_continues_it() {
+        let task = TaskRef { id: "AST_1".into(), context_id: "AT_1".into() };
+        let running = lk_agents_abi::storage::thread::TaskWrite {
+            task_id: "AST_1".into(),
+            status: TaskState::Working,
+            message_id: Some("m".into()),
+            name: None,
+            data: Default::default(),
+            internal: None,
+        }
+        .row("desk");
+
+        let continuing = follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk");
+
+        assert_eq!(continuing.unwrap(), Some("AST_1".to_owned()));
     }
 
     // Catches: a `reject` partition answering INTERNAL_ERROR, which hides the task the client must

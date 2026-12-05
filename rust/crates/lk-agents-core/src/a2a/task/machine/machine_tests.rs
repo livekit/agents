@@ -39,7 +39,7 @@ fn turn(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutput) ->
     let mut op = step(m, Completion::Done);
     loop {
         op = match op {
-            Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
+            Operation::ReadTarget(_) => step(m, Completion::Task(pending.clone())),
             Operation::Stage(staged) if staged.end.is_some() => return step(m, Completion::Done),
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
             Operation::Next(_) => {
@@ -141,7 +141,7 @@ fn batch_preserves_the_callers_continuation_target() {
         Operation::ReadWorking
     ));
     let pending = step(&mut m, Completion::Tasks(Vec::new()));
-    assert_eq!(pending, Operation::ReadPending("waiting".into()));
+    assert_eq!(pending, Operation::ReadTarget("waiting".into()));
 }
 
 #[test]
@@ -630,7 +630,7 @@ fn a_message_naming_the_waiting_task_continues_it() {
     let mut m = continuing(Policy::Queue, Some("waiting"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("waiting".into()));
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadTarget("waiting".into()));
     let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
         panic!("the continuation is staged before the handler")
     };
@@ -655,7 +655,7 @@ fn a_message_naming_a_task_that_stopped_waiting_opens_its_own_task() {
             Path::Main,
             Duration::ZERO,
         );
-        assert_eq!(first, Operation::ReadPending("ended".into()), "{policy:?}");
+        assert_eq!(first, Operation::ReadTarget("ended".into()), "{policy:?}");
         let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
         let Some(Operation::Handle(handle)) = next else {
             panic!("{policy:?}: the message opens its own handler, got {next:?}")
@@ -714,7 +714,7 @@ fn a_raised_handler_commits_none_of_its_staged_writes() {
     let mut op = step(&mut m, Completion::Done);
     let end = loop {
         op = match op {
-            Operation::ReadPending(_) => step(&mut m, Completion::Task(None)),
+            Operation::ReadTarget(_) => step(&mut m, Completion::Task(None)),
             Operation::Stage(staged) if staged.end.is_some() => break staged.end.unwrap(),
             Operation::Stage(_) | Operation::Handle(_) => step(&mut m, Completion::Done),
             Operation::Next(_) => {

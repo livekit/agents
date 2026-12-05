@@ -102,8 +102,8 @@ pub enum Operation {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
     },
-    /// The question of the task a message names, in the open run, while that task still waits.
-    ReadPending(String),
+    /// The task a message names, as stored, while it has not ended.
+    ReadTarget(String),
     /// Applies history edits, task rows, journal entries and, once the turn settled, how it
     /// ended to the open run; nothing is committed.
     Stage(Box<Stage>),

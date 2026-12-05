@@ -42,6 +42,8 @@ pub(super) struct Turning {
     pub(super) answer_task: String,
     /// The question of the task the message continues.
     continued: Option<Ask>,
+    /// The message joined the working task it names.
+    joined: bool,
     /// The pending question's settlement, staged before the handler runs.
     staged: Stage,
     pub(super) user_message: Option<ItemRow>,
@@ -75,6 +77,7 @@ impl TaskMachine {
             at,
             answer_task,
             continued: None,
+            joined: false,
             staged: Stage::default(),
             user_message: None,
             stop: None,
@@ -83,10 +86,25 @@ impl TaskMachine {
         match named {
             Some(named) if self.policy != Policy::Concurrent => {
                 self.phase = Phase::Turn(Step::Pending);
-                Operation::ReadPending(named)
+                Operation::ReadTarget(named)
             }
             _ => self.prepare(None),
         }
+    }
+
+    /// Whether the live source `source` joined a task another source still runs: its text is
+    /// not that task's answer.
+    pub fn joins_held_task(&self, source: &str) -> bool {
+        self.live.turns.get(source).is_some_and(|turn| self.joins_held(turn))
+    }
+
+    /// Whether `turn` joined a task that a live source other than its own runs.
+    fn joins_held(&self, turn: &Turning) -> bool {
+        let own = turn.user_message.as_ref().map(|message| message.id.as_str());
+        turn.joined
+            && self.live.turns.iter().any(|(source, other)| {
+                Some(source.as_str()) != own && other.answer_task == turn.answer_task
+            })
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -213,6 +231,7 @@ impl TaskMachine {
         let answer = answer_pending(pending, last, &received);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
+        turn.joined = answer.joined;
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
         if turn.staged == Stage::default() {
             return self.open_handler();
@@ -267,8 +286,10 @@ impl TaskMachine {
         };
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
-        // a released managed turn's tool body runs on under this owner
-        let held = live && self.live.report.as_ref().is_some_and(|report| report.working);
+        // a released tool body, or another source of a joined task, runs on under this owner
+        let held = live
+            && (self.live.report.as_ref().is_some_and(|report| report.working)
+                || self.turn.as_ref().is_some_and(|turn| self.joins_held(turn)));
         let own_task = self.task_id.clone();
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
