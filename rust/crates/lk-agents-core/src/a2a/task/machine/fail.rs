@@ -39,14 +39,24 @@ impl TaskMachine {
         Operation::Pickup(task_id)
     }
 
-    /// A run whose save could not be written: the inbox rows its drain picked up fail, then the
-    /// message's own task, `storage-unavailable`; nobody else would fail them but `worker-lost`.
+    /// A run whose save could not be written: the tasks it owes fail, then the message's own,
+    /// `storage-unavailable`; nobody else would fail them but `worker-lost`. It owes the inbox rows
+    /// its drain picked up and, live, every open source's task and the one settling or committing.
     /// They fail while the run still holds the partition: a holder taking it would find them `working`.
     pub(super) fn fail_run(&mut self) -> Operation {
         self.answer = None;
         let own = self.task_id.clone();
-        let picked: Vec<String> =
-            std::mem::take(&mut self.task_ids).into_iter().filter(|t| *t != own).collect();
+        let mut owed = std::mem::take(&mut self.task_ids);
+        if self.policy == Policy::Live {
+            let sources = std::mem::take(&mut self.live.turns).into_values();
+            owed.extend(sources.chain(self.turn.take()).map(|turn| turn.answer_task));
+        }
+        let mut picked: Vec<String> = Vec::new();
+        for task in owed {
+            if task != own && !picked.contains(&task) {
+                picked.push(task);
+            }
+        }
         if picked.is_empty() {
             return self.fail_task(own, TaskReason::StorageUnavailable, Phase::RunFailed);
         }
@@ -162,29 +172,6 @@ impl TaskMachine {
             (Phase::Run { step: RunStep::Open, .. }, StorageError::Rejected { .. }) => {
                 return Ok(self.poll(now));
             }
-            (Phase::Turn(_), _) => {
-                // the turn's save cannot be written: the database is lost, or the handler's own
-                // save was refused (a stale save, a field that is not JSON, a state too large).
-                // The host passes only storage errors and cancellation through (its handler's
-                // other exceptions are the output's `error`): a cancellation ends the run
-                // `canceled`, and a thread that is gone has no task to fail.
-                let fail_task =
-                    !matches!(error, StorageError::Cancelled(_) | StorageError::NotFound(_));
-                let outcome = match error {
-                    StorageError::Cancelled(_) => RunOutcome::Canceled,
-                    _ => RunOutcome::Failed,
-                };
-                let reason = python_reason(&error);
-                self.error = Some(error);
-                self.turn = None;
-                if fail_task {
-                    self.ended = Some((outcome, reason));
-                    self.fail_run()
-                } else {
-                    self.phase = Phase::Abandon(AfterAbandon::RaiseError);
-                    Operation::Abandon { outcome, reason }
-                }
-            }
             (Phase::Answer { reason }, _) => {
                 // the answer's row is unreadable: the task as this worker left it
                 let answer = Answer::row(self.answering(), None, reason);
@@ -207,18 +194,37 @@ impl TaskMachine {
                     // stays as it is; applied, the commit names its answer, and a holder that
                     // takes the partition fails it `worker-lost` if it never applied
                     StorageError::Uncertain(_) => self.drop_uncertain(),
-                    // the save was refused, whatever the reason: the message's own task fails;
-                    // its staged changes are absent, so a question it answered still waits.
-                    // A live lane's open sources' tasks fail with it.
+                    // the save was refused, whatever the reason: the tasks the run owes fail;
+                    // its staged changes are absent, so a question it answered still waits
                     _ => {
-                        for turn in self.live.turns.values() {
-                            if !self.task_ids.contains(&turn.answer_task) {
-                                self.task_ids.push(turn.answer_task.clone());
-                            }
-                        }
                         self.error = Some(error);
                         self.fail_run()
                     }
+                }
+            }
+            (Phase::Turn(_) | Phase::Live(_), _) => {
+                // the turn's or the live owner's step cannot go on: the database is lost, or the
+                // handler's own save was refused (a stale save, a field that is not JSON, a state
+                // too large). The host passes only storage errors and cancellation through (its
+                // handler's other exceptions are the output's `error`): a cancellation ends the
+                // run `canceled`, and a thread that is gone has no task to fail.
+                let fail_task =
+                    !matches!(error, StorageError::Cancelled(_) | StorageError::NotFound(_));
+                let outcome = match error {
+                    StorageError::Cancelled(_) => RunOutcome::Canceled,
+                    _ => RunOutcome::Failed,
+                };
+                let reason = python_reason(&error);
+                self.error = Some(error);
+                if fail_task {
+                    self.ended = Some((outcome, reason));
+                    let operation = self.fail_run();
+                    self.turn = None;
+                    operation
+                } else {
+                    self.turn = None;
+                    self.phase = Phase::Abandon(AfterAbandon::RaiseError);
+                    Operation::Abandon { outcome, reason }
                 }
             }
             _ => return Err(Finish::Error(error)),

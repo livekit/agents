@@ -413,6 +413,75 @@ fn a_live_commit_that_did_not_apply_fails_every_open_sources_task() {
     assert_eq!(step(&mut machine, Completion::Done), Operation::Pickup("task_A".into()));
 }
 
+/// The owner of `owner()` with `task_B`'s handler open and checkpointed, and `task_C`'s just
+/// opened: `task_B`'s source.
+fn three_sources(machine: &mut TaskMachine) -> String {
+    assert_eq!(
+        poll(machine, &[(1, "task_A"), (2, "task_B")], 1),
+        Operation::Pickup("task_B".into())
+    );
+    let b = open_turn(machine, "task_B");
+    checkpoint(machine, &b);
+    let rows = [(1, "task_A"), (2, "task_B"), (3, "task_C")];
+    assert_eq!(poll(machine, &rows, 2), Operation::Pickup("task_C".into()));
+    open_turn(machine, "task_C");
+    b
+}
+
+/// The tasks a failing run fails first, before the message's own.
+fn failed_tasks(next: Option<Operation>) -> Vec<String> {
+    let Some(Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }) = next
+    else {
+        panic!("the owed tasks fail storage-unavailable: {next:?}")
+    };
+    let mut tasks: Vec<String> = failed.into_iter().map(|(task, _)| task).collect();
+    tasks.sort();
+    tasks
+}
+
+fn unavailable() -> StorageError {
+    StorageError::Unavailable(lk_agents_abi::storage::Unapplied::local("down"))
+}
+
+#[test]
+fn a_handler_error_while_the_owner_waits_fails_every_open_sources_task() {
+    let (mut machine, _) = owner();
+    three_sources(&mut machine);
+
+    let next = machine.fail(unavailable(), Duration::ZERO).expect("the owed tasks fail");
+
+    assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
+    assert_eq!(step(&mut machine, Completion::Done), Operation::Pickup("task_A".into()));
+}
+
+#[test]
+fn a_handler_error_while_a_source_finalizes_fails_every_open_sources_task() {
+    let (mut machine, original) = owner();
+    three_sources(&mut machine);
+    let finalizing = machine.managed_turn(report(&original), Duration::ZERO).unwrap();
+    assert!(matches!(finalizing, Some(Operation::NextSource { .. })));
+
+    let next = machine.fail(unavailable(), Duration::ZERO).expect("the owed tasks fail");
+
+    assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
+}
+
+/// The committing source left the open sources when it returned, and a later pickup replaced
+/// its row's: its task still fails with the commit.
+#[test]
+fn a_failed_commit_fails_the_committing_source_that_was_not_the_last_pickup() {
+    let (mut machine, _) = owner();
+    let b = three_sources(&mut machine);
+    let output = Box::new(HandlerOutput { output: Some("done".into()), ..Default::default() });
+    let returned = HandlerEvent::LiveOutput { request_id: b, output };
+    assert!(matches!(step(&mut machine, Completion::Event(returned)), Operation::Stage(_)));
+    assert!(matches!(step(&mut machine, Completion::Done), Operation::Commit { .. }));
+
+    let next = machine.fail(StorageError::Invalid("refused".into()), Duration::ZERO).unwrap();
+
+    assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
+}
+
 /// The owner of `owner()` picks up row 2, a change naming `task_A` while it works, and opens
 /// the change's handler: its source and the task it runs on.
 fn join(machine: &mut TaskMachine) -> Handle {

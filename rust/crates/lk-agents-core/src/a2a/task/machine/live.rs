@@ -306,15 +306,16 @@ impl TaskMachine {
         Ok(Some(Operation::PrepareDialogue { source, messages }))
     }
 
-    /// Commits the settled turn. The inbox drains only once no handler is open: a row past the
-    /// cursor is picked up again after a crash, and a row whose turn had not committed fails
-    /// `worker-lost` then, while an answered one is skipped.
+    /// Commits the settled turn, kept until the commit answers so a refused commit fails its task
+    /// too. The inbox drains only once no handler is open: a row past the cursor is picked up
+    /// again after a crash, and a row whose turn had not committed fails `worker-lost` then, while
+    /// an answered one is skipped.
     pub(super) fn commit_live_turn(&mut self) -> Operation {
-        let turn = self.turn.take();
+        let turn = self.turn.as_ref();
         self.phase = Phase::Live(LiveStep::Commit);
         Operation::Commit {
-            relay: turn.as_ref().and_then(|turn| turn.relay.clone()),
-            answer_task: turn.map(|turn| turn.answer_task),
+            relay: turn.and_then(|turn| turn.relay.clone()),
+            answer_task: turn.map(|turn| turn.answer_task.clone()),
             lease: LeaseAfterCommit::Keep,
             drained_id: self.live.turns.is_empty().then_some(self.picked),
         }
@@ -367,6 +368,7 @@ impl TaskMachine {
                 self.open_live_run()
             }
             (LiveStep::Commit, Completion::Committed { run_id, .. }) => {
+                self.turn = None;
                 self.run_id = Some(run_id);
                 if let OpaqueWrite::Committing { source } = &self.live.opaque {
                     let source = source.clone();
