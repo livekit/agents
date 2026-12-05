@@ -17,6 +17,7 @@ from openai.types.chat.chat_completion_chunk import (
     ChoiceDeltaToolCall,
     ChoiceDeltaToolCallFunction,
 )
+from pydantic import BaseModel
 
 import livekit.agents.inference.llm as inference_llm
 from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, inference, llm
@@ -560,3 +561,105 @@ async def test_token_counts_survive_a_response_that_generates_nothing() -> None:
     assert metrics[0].ttft == -1
     assert metrics[0].completion_tokens == 7
     assert metrics[0].total_tokens == 18
+
+
+# ---------------------------------------------------------------------------
+# per-call options override model-level extra_kwargs
+# ---------------------------------------------------------------------------
+
+
+@llm.function_tool
+async def _lookup(query: str) -> str:
+    """Look up information."""
+    return query
+
+
+class _ReplyFormat(BaseModel):
+    answer: str
+
+
+@pytest.mark.parametrize(
+    ("model_extra", "chat_kwargs", "field", "expected"),
+    [
+        (
+            {"temperature": 0.7, "max_completion_tokens": 256},
+            {"extra_kwargs": {"temperature": 0.0}},
+            "temperature",
+            0.0,
+        ),
+        (
+            {"reasoning_effort": "low"},
+            {"extra_kwargs": {"reasoning_effort": "high"}},
+            "reasoning_effort",
+            "high",
+        ),
+        (
+            {"parallel_tool_calls": False},
+            {"tools": [_lookup], "parallel_tool_calls": True},
+            "parallel_tool_calls",
+            True,
+        ),
+        (
+            {"parallel_tool_calls": False},
+            {"tools": [_lookup], "extra_kwargs": {"parallel_tool_calls": True}},
+            "parallel_tool_calls",
+            True,
+        ),
+        (
+            {"tool_choice": "auto"},
+            {"tools": [_lookup], "tool_choice": "required"},
+            "tool_choice",
+            "required",
+        ),
+        (
+            {"tool_choice": "none"},
+            {
+                "tools": [_lookup],
+                "extra_kwargs": {
+                    "tool_choice": {"type": "function", "function": {"name": "_lookup"}}
+                },
+            },
+            "tool_choice",
+            {"type": "function", "function": {"name": "_lookup"}},
+        ),
+        (
+            {"response_format": {"type": "text"}},
+            {"response_format": _ReplyFormat},
+            "response_format",
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "_ReplyFormat",
+                    "schema": {
+                        "additionalProperties": False,
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"],
+                        "type": "object",
+                    },
+                    "strict": True,
+                },
+            },
+        ),
+    ],
+    ids=[
+        "per-call-extra-kwargs",
+        "per-call-reasoning-effort-without-model-reasoning",
+        "explicit-parallel-tool-calls",
+        "extra-kwargs-parallel-tool-calls",
+        "explicit-tool-choice",
+        "extra-kwargs-tool-choice",
+        "explicit-response-format",
+    ],
+)
+async def test_per_call_options_override_model_extra_kwargs(
+    model_extra: dict[str, Any],
+    chat_kwargs: dict[str, Any],
+    field: str,
+    expected: Any,
+) -> None:
+    model = _llm(model="openai/gpt-4.1", extra_kwargs=model_extra)
+    body = await _wire_body(model, **chat_kwargs)
+
+    assert body[field] == expected
+    if "max_completion_tokens" in model_extra:
+        assert body["max_completion_tokens"] == 256
