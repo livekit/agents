@@ -1,5 +1,5 @@
 use super::{Phase, Session};
-use crate::session::{InputCandidate, input};
+use crate::session::input;
 use lk_agents_abi::session::SessionInputCommand;
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::{ChatMessage, Role};
@@ -115,9 +115,6 @@ impl Session {
         }
         input::route(&mut self.state, &request.message, &request.candidates, verdict)
             .map_err(|error| StorageError::Invalid(error.0))
-    }
-    pub fn input_candidates(&self) -> Vec<InputCandidate> {
-        input::candidates(&self.state)
     }
 
     /// Freeze `message` with what its router may see. A message on a task this session

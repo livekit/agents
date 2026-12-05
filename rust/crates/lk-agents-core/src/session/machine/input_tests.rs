@@ -242,7 +242,7 @@ fn task_continuation_uses_saved_context_without_consuming_a_question() {
 fn recognition_requires_actual_delivery_and_excludes_private_and_queued_questions() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
     let reference = question(&mut driver.session);
-    assert!(driver.session.input_candidates().is_empty());
+    assert!(crate::session::input::candidates(&driver.session.state).is_empty());
     assert!(
         driver
             .session
@@ -264,7 +264,7 @@ fn recognition_requires_actual_delivery_and_excludes_private_and_queued_question
         "a human message cannot be a delivery receipt"
     );
     present(&mut driver, vec![reference.clone()]);
-    let candidates = driver.session.input_candidates();
+    let candidates = crate::session::input::candidates(&driver.session.state);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].reference, reference);
     assert_eq!(candidates[0].question, "Which day?");
@@ -296,7 +296,7 @@ fn grouped_answers_reserve_all_occurrences_or_none_and_repeat_idempotently() {
     let selected = driver.session.snapshot();
     answer(&mut driver.session, vec![name, flight], "Ada, next Friday");
     assert_eq!(driver.session.snapshot(), selected);
-    let candidates = driver.session.input_candidates();
+    let candidates = crate::session::input::candidates(&driver.session.state);
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|candidate| {
         candidate.response.as_ref().is_some_and(|response| response.id == "answer")
@@ -313,7 +313,7 @@ fn an_answer_is_held_through_a_child_without_its_remote_tool_and_a_native_restar
     let child_id = driver.session.state.active_frame_id.clone();
     assert_ne!(child_id, driver.session.state.root_frame_id);
     assert!(driver.session.config.agents["booking"].definition.tools.is_empty());
-    assert_eq!(driver.session.input_candidates()[0].reference, reference);
+    assert_eq!(crate::session::input::candidates(&driver.session.state)[0].reference, reference);
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     let snapshot = driver.session.snapshot();
     assert_eq!(snapshot.active_frame_id, child_id);
@@ -398,7 +398,7 @@ fn a_response_cannot_be_corrected_after_dispatch_may_have_started() {
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     remote(&mut driver.session, send("response", "Friday", Some(reference.clone())));
     remote(&mut driver.session, RemoteInput::DispatchStarted { request_id: "response".into() });
-    assert!(driver.session.input_candidates().is_empty());
+    assert!(crate::session::input::candidates(&driver.session.state).is_empty());
     driver.session.record_dialogue(message("correction", Role::User, "Actually Saturday"));
     let before = driver.session.snapshot();
     assert!(
@@ -603,7 +603,7 @@ fn routing_exposes_reservations_only_after_the_whole_group_is_accepted() {
         let flight = question(&mut driver.session);
         let name = local_question(&mut driver.session);
         present(&mut driver, vec![name.clone(), flight.clone()]);
-        let offered = driver.session.input_candidates();
+        let offered = crate::session::input::candidates(&driver.session.state);
         let human = message("reply", Role::User, "Ada, next Friday");
         driver.session.record_dialogue(human.clone());
         if stale {
@@ -976,15 +976,7 @@ fn a_live_message_is_routed_with_its_own_tasks_dialogue() {
         .admit_live(live("task-42"), message("visa", Role::User, "The Visa."), Ts::ZERO)
         .unwrap();
     driver.effects.extend(queued);
-    let turn = driver
-        .effects
-        .iter()
-        .rev()
-        .find_map(|effect| match effect {
-            SessionEffect::LiveTurnFinished { turn, .. } => Some(*turn),
-            _ => None,
-        })
-        .unwrap();
+    let (turn, _, _) = super::live_session::last_turn(&driver);
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     assert_eq!(routed_history(&driver), ["Book a room", CARD]);
 }

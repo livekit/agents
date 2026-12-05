@@ -10,7 +10,7 @@ fn origin(id: &str) -> LiveTurnOrigin {
     }
 }
 
-fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
+pub(super) fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
     driver
         .effects
         .iter()
