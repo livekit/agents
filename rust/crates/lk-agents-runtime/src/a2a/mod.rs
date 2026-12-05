@@ -618,7 +618,10 @@ impl Turn {
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
-            partition_key.fail_orphan(&task_id, &message).await?;
+            // a row that already ended stays as it was
+            if !partition_key.fail_orphan(&task_id, &message).await? {
+                continue;
+            }
             log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
         }
         Ok(Completion::Done)
