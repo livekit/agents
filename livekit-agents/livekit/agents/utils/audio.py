@@ -106,12 +106,17 @@ class AudioByteStream:
                 the frame size on each subsequent emission until
                 ``samples_per_channel`` is reached.
         """
-        self._sample_rate = sample_rate
-        self._num_channels = num_channels
-
+        if sample_rate <= 0:
+            raise ValueError("sample_rate must be positive")
+        if num_channels <= 0:
+            raise ValueError("num_channels must be positive")
         if samples_per_channel is None:
             samples_per_channel = sample_rate // 10  # 100ms by default
+        if samples_per_channel <= 0:
+            raise ValueError("samples_per_channel must be positive")
 
+        self._sample_rate = sample_rate
+        self._num_channels = num_channels
         self._bytes_per_sample = num_channels * ctypes.sizeof(ctypes.c_int16)
         self._target_bytes_per_frame = samples_per_channel * self._bytes_per_sample
         self._buf = bytearray()
