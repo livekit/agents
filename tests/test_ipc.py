@@ -1288,3 +1288,21 @@ async def test_job_token_round_trip_through_ipc() -> None:
         (fake_job.job.id, '{"video": {"roomList": true}}'),
         (fake_job.job.id, '{"sha256": "x"}'),
     ]
+
+
+@pytest.mark.parametrize("cut", [0, 2, 4, 6])
+async def test_async_duplex_recv_resumes_after_cancellation(cut: int) -> None:
+    reader = asyncio.StreamReader()
+    duplex = duplex_unix._AsyncDuplex(MagicMock(), reader, MagicMock())
+    frame = (4).to_bytes(4, "big") + b"abcd"
+    reader.feed_data(frame[:cut])
+    task = asyncio.create_task(duplex.recv_bytes())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    reader.feed_data(frame[cut:] + bytes(4) + (3).to_bytes(4, "big") + b"xyz")
+    assert await asyncio.wait_for(duplex.recv_bytes(), timeout=1) == b"abcd"
+    assert await asyncio.wait_for(duplex.recv_bytes(), timeout=1) == b""
+    assert await asyncio.wait_for(duplex.recv_bytes(), timeout=1) == b"xyz"
