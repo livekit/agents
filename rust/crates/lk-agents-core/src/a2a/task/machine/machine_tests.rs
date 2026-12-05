@@ -643,10 +643,10 @@ fn a_message_naming_the_waiting_task_continues_it() {
     assert_eq!(handle.task_id, "waiting");
 }
 
-/// A2A_SEED=68 88 130 (one_question_pending, Partition): a message naming a task that no longer
-/// waits runs under its own task and touches no other waiting row.
+/// A2A_SEED=68 88 130 (one_question_pending, Partition): a message naming a task that ended
+/// before its turn read it is refused without a handler, and touches no other row.
 #[test]
-fn a_message_naming_a_task_that_stopped_waiting_opens_its_own_task() {
+fn a_message_naming_an_ended_task_is_refused_without_a_handler() {
     for policy in [Policy::Queue, Policy::Batch, Policy::Live] {
         let mut m = continuing(policy, Some("ended"));
         let first = m.start_turn(
@@ -657,26 +657,55 @@ fn a_message_naming_a_task_that_stopped_waiting_opens_its_own_task() {
         );
         assert_eq!(first, Operation::ReadTarget("ended".into()), "{policy:?}");
         let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
-        let Some(Operation::Handle(handle)) = next else {
-            panic!("{policy:?}: the message opens its own handler, got {next:?}")
+        let Some(Operation::Stage(stage)) = next else {
+            panic!("{policy:?}: the refusal is staged, no handler opens, got {next:?}")
         };
-        assert_eq!(handle.task_id, "receipt", "{policy:?}");
+        let rows: Vec<_> =
+            stage.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
+        assert_eq!(rows, [("receipt", TaskState::Rejected)], "{policy:?}");
+        assert!(stage.edits.is_empty(), "{policy:?}");
+        assert_eq!(stage.end.map(|end| end.outcome), Some(RunOutcome::Rejected), "{policy:?}");
     }
+}
+
+/// A merged batch whose last message names an ended task runs without that message.
+#[test]
+fn a_refused_message_leaves_the_rest_of_its_batch_to_run() {
+    let mut m = continuing(Policy::Batch, Some("ended"));
+    let mut earlier = m.message.clone();
+    earlier.task_id = None;
+    let batch = vec![earlier, m.message.clone()];
+    let tasks = vec!["earlier".into(), "receipt".into()];
+    m.start_turn(batch, tasks, Path::Drain, Duration::ZERO);
+
+    let next = m.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap();
+
+    let Some(Operation::Stage(stage)) = next else { panic!("the refusal is staged: {next:?}") };
+    let rows: Vec<_> = stage.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
+    assert_eq!(
+        (rows.as_slice(), stage.end.is_none()),
+        ([("receipt", TaskState::Rejected)].as_slice(), true)
+    );
+    let next = m.turn_step(Step::Prepare, Completion::Done, Duration::ZERO).unwrap();
+    let Some(Operation::Handle(handle)) = next else { panic!("the earlier message still runs") };
+    assert_eq!((handle.task_id.as_str(), handle.batch.len()), ("earlier", 1));
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
 /// both claimed one pending question with no lease to make the claim exclusive; the second's
 /// terminal write was dropped and its client answered the first's outcome. A concurrent turn
-/// answers on its own task and leaves the question to the partition's exclusive turns.
+/// takes no question: the message naming it is refused and the question left to the partition's
+/// exclusive turns.
 #[test]
 fn a_concurrent_turn_leaves_a_pending_question_alone() {
     let mut m = continuing(Policy::Concurrent, Some("waiting"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
-    let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+    let Operation::Stage(stage) = step(&mut m, Completion::Done) else {
         panic!("a concurrent turn reads no pending question")
     };
-    assert_eq!(handle.task_id, "receipt");
+    let rows: Vec<_> = stage.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
+    assert_eq!(rows, [("receipt", TaskState::Rejected)]);
 }
 
 /// A2A_SEED=2 (request_answered_once, Inbox): a batch message whose drained turn asked a question

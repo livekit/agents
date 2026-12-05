@@ -153,7 +153,7 @@ fn another_sources_return_waits_for_the_exact_native_finalization_without_replac
 }
 
 #[test]
-fn a_live_continuation_is_announced_as_the_task_it_names() {
+fn a_live_continuation_is_announced_only_once_its_turn_takes_it() {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("High.")]);
     wire.message_id = "answer".into();
     wire.task_id = Some("task_asked".into());
@@ -165,10 +165,11 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
         0.0,
     );
 
-    let accepted =
-        machine.on_received(Completion::Received { duplicate: None, leased: false }).unwrap();
+    let accepted = machine
+        .on_received(Completion::Received { duplicate: None, leased: false }, Duration::ZERO)
+        .unwrap();
 
-    assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
+    assert_eq!(accepted, Some(Operation::ReadTask("task_receipt".into())));
 }
 
 fn step(machine: &mut TaskMachine, completion: Completion) -> Operation {
@@ -361,7 +362,7 @@ fn a_fresh_owner_fails_a_working_row_worker_lost() {
 
 /// The owner of `owner()` picks up row 2, a change naming `task_A` while it works, and opens
 /// the change's handler: its source and the task it runs on.
-fn join(machine: &mut TaskMachine) -> (String, String) {
+fn join(machine: &mut TaskMachine) -> Handle {
     let mut change = row(2, "task_R");
     change.message.task_id = Some("task_A".into());
     let rows = Completion::Inbox(vec![row(1, "task_A").into(), change.into()]);
@@ -394,7 +395,7 @@ fn join(machine: &mut TaskMachine) -> (String, String) {
     }
     let Operation::Handle(handle) = next else { panic!("the change opens its handler") };
     step(machine, Completion::Done);
-    (handle.message.id, handle.task_id)
+    *handle
 }
 
 /// What `source` returning `output` stages for `task_A`.
@@ -411,16 +412,51 @@ fn returned(machine: &mut TaskMachine, source: &str, output: &str) -> TaskTransi
 fn a_change_to_a_running_live_task_opens_its_handler_on_that_task() {
     let (mut machine, _) = owner();
 
-    let (_, task) = join(&mut machine);
+    let handle = join(&mut machine);
 
-    assert_eq!(task, "task_A");
+    assert_eq!(handle.task_id, "task_A");
+    assert!(handle.held);
+}
+
+/// A change that names a working task no other source runs is that task's only turn.
+#[test]
+fn a_join_of_a_task_no_source_runs_is_not_held() {
+    let mut machine = machine();
+    machine.leased = true;
+    machine.phase = Phase::Inbox;
+    let mut change = row(1, "task_R");
+    change.message.task_id = Some("task_A".into());
+    assert!(matches!(
+        step(&mut machine, Completion::Inbox(vec![change.into()])),
+        Operation::Open { .. }
+    ));
+    assert_eq!(step(&mut machine, opened()), Operation::Pickup("task_R".into()));
+    step(&mut machine, Completion::Picked(Some(TaskState::Submitted)));
+    step(&mut machine, Completion::Tasks(Vec::new()));
+    let working = lk_agents_abi::storage::thread::TaskWrite {
+        task_id: "task_A".into(),
+        status: TaskState::Working,
+        message_id: Some("wire_task_A".into()),
+        name: None,
+        data: Default::default(),
+        internal: None,
+    }
+    .row("desk");
+    assert!(matches!(step(&mut machine, Completion::Task(Some(working))), Operation::Stage(_)));
+
+    let Operation::Handle(handle) = step(&mut machine, Completion::Done) else {
+        panic!("the change opens its handler")
+    };
+
+    assert_eq!(handle.task_id, "task_A");
+    assert!(!handle.held);
 }
 
 /// The original source still runs `task_A`: the change's answer is its working status.
 #[test]
 fn a_joined_turn_cannot_end_the_task_another_source_runs() {
     let (mut machine, _) = owner();
-    let (change, _) = join(&mut machine);
+    let change = join(&mut machine).message.id;
 
     let task = returned(&mut machine, &change, "Saturday noted.");
 

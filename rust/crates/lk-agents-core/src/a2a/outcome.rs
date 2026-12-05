@@ -74,6 +74,8 @@ pub struct PendingAnswer {
     pub continued: Option<Ask>,
     /// The message joined the working task it names.
     pub joined: bool,
+    /// The message names a task it cannot be on: it is refused, never new work.
+    pub refused: bool,
 }
 
 /// Whether a message under `policy` naming `row` is on that task rather than its own receipt: a
@@ -92,7 +94,7 @@ fn waiting(row: &TaskRow) -> Option<&Ask> {
 /// Only a message that [`continues`] the task it names (`taskId`) is on it: the task becomes the
 /// answer, working with the message appended to its history, and the row the message came in
 /// under merges into it. A waiting task's question is answered; a running one is joined. Any
-/// other message leaves the task as it is.
+/// other message naming a task is refused; one naming none is on its receipt.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -104,10 +106,12 @@ pub fn answer_pending(
         transitions: Vec::new(),
         continued: None,
         joined: false,
+        refused: false,
     };
     let Some(pending) = pending
         .filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()) && continues(p, policy))
     else {
+        out.refused = last.task_id.is_some();
         return out;
     };
     match waiting(pending) {
@@ -766,9 +770,9 @@ mod tests {
         );
     }
 
-    /// Off `live` a message naming a running task is its own turn, on its receipt.
+    /// Off `live` a message naming a running task is refused: it never becomes new work.
     #[test]
-    fn a_message_naming_a_working_task_off_live_stays_on_its_receipt() {
+    fn a_message_naming_a_working_task_off_live_is_refused() {
         let (mut running, change) = asked_name(Some("AST_waiting"));
         running.status = TaskState::Working;
         running.internal = None;
@@ -777,6 +781,7 @@ mod tests {
             let answer = answer_pending(Some(&running), &change, "AST_receipt", policy);
 
             assert_eq!((answer.answer_task.as_str(), answer.transitions.len()), ("AST_receipt", 0));
+            assert!(answer.refused, "{policy:?}");
         }
     }
 

@@ -305,6 +305,8 @@ pub struct Handler {
     cancel: Arc<Cancellation>,
     _managed: Arc<ManagedOwner>,
     outputs: Arc<lk_agents_net::task::TaskSet>,
+    /// Another live source runs the handler's task: its text is not that task's answer.
+    pub(super) held: bool,
 }
 
 impl Handler {
@@ -379,6 +381,7 @@ impl Handler {
             cancel,
             _managed: managed,
             outputs,
+            held: false,
         }
     }
 

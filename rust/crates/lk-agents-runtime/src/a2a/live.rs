@@ -147,7 +147,7 @@ impl Turn {
                 // a joined turn's text is not the answer of the task its source does not own
                 let joined_text =
                     matches!(event, lk_agents_abi::a2a::turn::TurnEvent::Token { .. })
-                        && call.joined.contains(&id);
+                        && call.handlers.get(&id).is_some_and(|handler| handler.held);
                 if let (Some(hub), false) = (&self.hub, joined_text) {
                     hub.event(self.thread.id(), &event).await;
                 }

@@ -45,9 +45,6 @@ struct Call {
     checkpoints: tokio::sync::mpsc::Receiver<checkpoint::Write>,
     deferred: std::collections::VecDeque<Completion>,
     submitted: Option<Submitted>,
-    /// The open handlers that joined a task another source runs, as of the current operation:
-    /// their text is not that task's answer.
-    joined: std::collections::BTreeSet<String>,
     /// Where the turn's background work (an unanswered task's cancel) runs.
     spawner: Arc<dyn Spawner>,
 }
@@ -322,7 +319,6 @@ impl Turn {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
-            joined: Default::default(),
             spawner,
         };
         let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
@@ -371,8 +367,6 @@ impl Turn {
         machine: &TaskMachine,
         operation: Operation,
     ) -> Result<Completion, StorageError> {
-        call.joined =
-            call.handlers.keys().filter(|id| machine.joins_held_task(id)).cloned().collect();
         Ok(match operation {
             Operation::CancelLive(tasks) => self.cancel_live_tasks(call, tasks).await?,
             Operation::CancelSource(source) => {
@@ -434,7 +428,14 @@ impl Turn {
                 Completion::Task(call.run()?.tasks().open_task(&named).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
-            Operation::Handle(handle) => self.open_handler(call, *handle).await?,
+            Operation::Handle(handle) => {
+                if let Some(hub) = &self.hub
+                    && handle.receipt != handle.task_id
+                {
+                    hub.take(self.thread.id(), &handle.receipt, &handle.task_id).await;
+                }
+                self.open_handler(call, *handle).await?
+            }
             Operation::NextAll { should_yield, pause } => {
                 self.next_all(call, should_yield, pause).await?
             }
@@ -633,17 +634,16 @@ impl Turn {
         let cx = telemetry::Cx::NONE.continuing(self.span);
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
-        call.handlers.insert(
-            id.clone(),
-            Handler::open_managed(
-                host,
-                cx,
-                host_ctx,
-                policy,
-                call.managed.clone(),
-                call.spawner.clone(),
-            ),
+        let mut handler = Handler::open_managed(
+            host,
+            cx,
+            host_ctx,
+            policy,
+            call.managed.clone(),
+            call.spawner.clone(),
         );
+        handler.held = handle.held;
+        call.handlers.insert(id.clone(), handler);
         call.handler_id = Some(id);
         Ok(Completion::Done)
     }
@@ -904,7 +904,6 @@ mod lease_tests {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
-            joined: Default::default(),
             spawner: spawner().unwrap(),
         };
         let result = turn.next_event(&mut call, Some(false)).await;

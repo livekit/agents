@@ -1,16 +1,17 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
+use crate::a2a::rpc::ENDED_TASK;
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    resolve_policy, settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, agent_text,
+    answer_pending, batch_to_chat_message, resolve_policy, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -90,12 +91,6 @@ impl TaskMachine {
             }
             _ => self.prepare(None),
         }
-    }
-
-    /// Whether the live source `source` joined a task another source still runs: its text is
-    /// not that task's answer.
-    pub fn joins_held_task(&self, source: &str) -> bool {
-        self.live.turns.get(source).is_some_and(|turn| self.joins_held(turn))
     }
 
     /// Whether `turn` joined a task that a live source other than its own runs.
@@ -223,7 +218,8 @@ impl TaskMachine {
         Ok(Some(operation))
     }
 
-    /// Stage transport task correlation. Human response admission belongs to the owner.
+    /// Stage transport task correlation. Human response admission belongs to the owner. A
+    /// refused message leaves the turn: alone, the turn ends rejected with no handler.
     fn prepare(&mut self, pending: Option<&TaskRow>) -> Operation {
         // the field, not `turning()`, so `self.policies` stays readable beside it
         let turn = self.turn.as_mut().expect("a turn is running");
@@ -231,6 +227,48 @@ impl TaskMachine {
         let received = turn.task_ids.last().expect("a turn has a task").clone();
         let policy = resolve_policy(&self.policies, &last.channel);
         let answer = answer_pending(pending, last, &received, policy);
+        if answer.refused {
+            let status_message = self.mint("msg");
+            let turn = self.turning();
+            let message = turn.batch.pop().expect("a turn has a message");
+            turn.task_ids.pop();
+            let refused = TaskTransition {
+                task_id: received.clone(),
+                status: TaskState::Rejected,
+                patch: TaskPatch {
+                    message_id: Some(message.message_id.clone()),
+                    history: Some(vec![message.to_a2a()]),
+                    status_message: Some(agent_text(&received, ENDED_TASK, status_message)),
+                    ..TaskPatch::default()
+                },
+            };
+            if let Some(answer_task) = turn.task_ids.last().cloned() {
+                // the rest of a merged batch runs without it
+                turn.answer_task = answer_task;
+                self.phase = Phase::Turn(Step::Prepare);
+                return Operation::Stage(Box::new(Stage {
+                    transitions: vec![refused],
+                    ..Stage::default()
+                }));
+            }
+            turn.answer_task.clone_from(&received);
+            if !turn.drain {
+                self.answer = Some((received, None));
+            }
+            self.phase = Phase::Turn(Step::Settle);
+            return Operation::Stage(Box::new(Stage {
+                transitions: vec![refused],
+                end: Some(RunEnd {
+                    outcome: RunOutcome::Rejected,
+                    reason: Some(ENDED_TASK.into()),
+                    state: None,
+                    scope_writes: Vec::new(),
+                    app_writes: Vec::new(),
+                    usage: Default::default(),
+                }),
+                ..Stage::default()
+            }));
+        }
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
         turn.joined = answer.joined;
@@ -244,6 +282,7 @@ impl TaskMachine {
     }
 
     fn open_handler(&mut self) -> Operation {
+        let held = self.turn.as_ref().is_some_and(|turn| self.joins_held(turn));
         let id = self.mint("item");
         let partition_key = self.partition_key.clone();
         let read_only = self.policy == Policy::Concurrent;
@@ -266,6 +305,8 @@ impl TaskMachine {
             message,
             batch: turn.batch.clone(),
             task_id: turn.answer_task.clone(),
+            receipt: turn.task_ids.last().cloned().unwrap_or_default(),
+            held,
             policy: self.policy,
         };
         if let Some((id, turn)) = saved {

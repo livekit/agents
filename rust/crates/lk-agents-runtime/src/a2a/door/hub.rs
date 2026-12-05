@@ -28,6 +28,23 @@ impl Hub {
         followers.entry(key).or_default().push(Arc::downgrade(publisher));
     }
 
+    /// The turn took the task a message names: the responses following the message's receipt
+    /// follow that task from now on, and announce it.
+    pub async fn take(&self, context: &str, receipt: &str, task_id: &str) {
+        let taken: Vec<_> = {
+            let mut followers = self.0.lock();
+            let Some(list) = followers.remove(&(context.to_owned(), receipt.to_owned())) else {
+                return;
+            };
+            let taken = list.iter().filter_map(Weak::upgrade).collect();
+            followers.entry((context.to_owned(), task_id.to_owned())).or_default().extend(list);
+            taken
+        };
+        for publisher in taken {
+            publisher.announce(task_id).await;
+        }
+    }
+
     /// The task's live followers, read under the lock and published to after it.
     fn followers(&self, context: &str, task_id: &str) -> Vec<Arc<Publisher>> {
         let followers = self.0.lock();

@@ -1,8 +1,8 @@
 use a2a::{JsonRpcId, StreamResponse};
 use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
-use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
+use lk_agents_core::a2a::{TurnResult, rpc};
 use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -16,11 +16,19 @@ pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
 /// What a response has said and the observer it still says it to.
 type State = (Publication, Option<Sender>);
 
+/// The task a message names, as its response follows it.
+pub enum Named {
+    /// Its admission took it: announced in place of the receipt.
+    Continuing(String),
+    /// Its turn decides: announced when the turn takes it; its receipt rejected is the turn's
+    /// refusal.
+    Deferred(String),
+}
+
 pub struct Publisher {
     request_id: JsonRpcId,
     context: String,
-    /// The task a continuation names, announced in place of its receipt.
-    continuing: Option<String>,
+    named: Option<Named>,
     state: Mutex<State>,
     /// Ends the response once its frames are drained: cancelled when the observer is let go.
     end: CancellationToken,
@@ -30,12 +38,12 @@ impl Publisher {
     pub fn new(
         request_id: JsonRpcId,
         context: String,
-        continuing: Option<String>,
+        named: Option<Named>,
         sender: Option<Sender>,
         end: CancellationToken,
     ) -> Self {
         let publication = Publication::new(shortuuid("art_"));
-        Self { request_id, context, continuing, state: Mutex::new((publication, sender)), end }
+        Self { request_id, context, named, state: Mutex::new((publication, sender)), end }
     }
 
     pub fn context(&self) -> &str {
@@ -44,7 +52,18 @@ impl Publisher {
 
     /// The task this response follows: the one its message continues, else `own`.
     pub fn follows<'a>(&'a self, own: &'a str) -> &'a str {
-        self.continuing.as_deref().unwrap_or(own)
+        match &self.named {
+            Some(Named::Continuing(task_id)) => task_id,
+            _ => own,
+        }
+    }
+
+    /// The error a result answers with when its turn refused the task the message names.
+    pub fn refusal(&self, result: &TurnResult) -> Option<DoorFrame> {
+        let Some(Named::Deferred(named)) = &self.named else { return None };
+        let task = &result.task;
+        (*named != task.task_id && task.status == lk_agents_storage::TaskState::Rejected)
+            .then(|| rpc::ended_task(self.request_id.clone()))
     }
 
     /// Lets go of the observer: the response ends after what it already holds.
@@ -77,17 +96,24 @@ impl Publisher {
     /// The task's answer and final status, once: the response then ends.
     pub async fn finish(&self, result: &TurnResult) {
         let mut state = self.state.lock().await;
-        if state.1.is_none() {
-            return;
+        let Some(sender) = state.1.as_ref() else { return };
+        if let Some(refusal) = self.refusal(result) {
+            let sent = sender.try_send(Ok(refusal));
+            debug_assert!(sent, "nothing was announced before a refusal");
+        } else {
+            let events = state.0.finish(result, &self.context, unix_now_ms());
+            self.emit(&mut state, events, &result.task.task_id);
         }
-        let events = state.0.finish(result, &self.context, unix_now_ms());
-        self.emit(&mut state, events, &result.task.task_id);
         self.detach(&mut state);
     }
 
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
-        let task_id = self.follows(&task.task_id);
+        self.announce(self.follows(&task.task_id)).await;
+    }
+
+    /// The response's task, once.
+    pub async fn announce(&self, task_id: &str) {
         let mut state = self.state.lock().await;
         let announced = state.0.announce(task_id, &self.context, unix_now_ms());
         self.emit(&mut state, announced.into_iter().collect(), task_id);

@@ -414,7 +414,7 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        let continuing = match message.task_id.clone() {
+        let named = match message.task_id.clone() {
             None => None,
             Some(task_id) => {
                 let task = TaskRef { id: task_id, context_id: context.clone() };
@@ -423,7 +423,11 @@ impl Inner {
                 let policy = lk_agents_core::a2a::resolve_policy(&self.options.policy, &channel);
                 match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key, policy)
                 {
-                    Ok(continuing) => continuing,
+                    // the turn decides when a live owner takes the message, within a poll
+                    Ok(_) if policy == lk_agents_core::a2a::Policy::Live => {
+                        Some(stream::Named::Deferred(task.id))
+                    }
+                    Ok(continuing) => continuing.map(stream::Named::Continuing),
                     Err(refused) => {
                         thread.close().await;
                         return Ok(vec![refused]);
@@ -434,7 +438,7 @@ impl Inner {
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
-            continuing,
+            named,
             streaming.then_some(sender.clone()),
             call.end,
         ));
@@ -462,8 +466,11 @@ impl Inner {
         match result {
             Ok(result) => {
                 publisher.finish(&result).await;
-                let answer = rpc::sent(id, &result.task, &context, history);
-                Ok(if streaming { Vec::new() } else { vec![answer] })
+                Ok(match publisher.refusal(&result) {
+                    _ if streaming => Vec::new(),
+                    Some(refusal) => vec![refusal],
+                    None => vec![rpc::sent(id, &result.task, &context, history)],
+                })
             }
             Err(error) => Err(error.into()),
         }

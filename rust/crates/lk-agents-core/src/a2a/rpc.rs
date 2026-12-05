@@ -430,16 +430,18 @@ pub fn follow_up(
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
-        Some(row) if row.terminal() => {
-            let message = "a follow-up to a terminal task must start a new task";
-            Err(wire::frame(
-                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
-                None,
-            ))
-        }
+        Some(row) if row.terminal() => Err(ended_task(id)),
         Some(row) => Ok((row.partition_key == partition_key && crate::a2a::continues(row, policy))
             .then(|| task.id.clone())),
     }
+}
+
+/// Why a message naming a task that ended is refused.
+pub const ENDED_TASK: &str = "a follow-up to a terminal task must start a new task";
+
+/// `UnsupportedOperationError` for a message naming a task that ended.
+pub fn ended_task(id: JsonRpcId) -> DoorFrame {
+    wire::frame(failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, ENDED_TASK)), None)
 }
 
 /// The task of a message for a thread that does not exist: failed `thread-not-found`, never

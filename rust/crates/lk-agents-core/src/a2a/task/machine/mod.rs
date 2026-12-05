@@ -183,6 +183,10 @@ pub struct Handle {
     pub batch: Vec<Message>,
     /// The task that carries the reply.
     pub task_id: String,
+    /// The message's own receipt: `task_id` unless the turn took the task the message names.
+    pub receipt: String,
+    /// Another live source runs `task_id`: the handler's text is not its answer.
+    pub held: bool,
     /// Without the partition's lease (`concurrent`) context fields are not written.
     pub read_only: bool,
     /// How many of the partition's newest task rows the handler's context carries.
@@ -712,7 +716,7 @@ impl TaskMachine {
             Phase::Target => self.on_target(completion),
             Phase::Submit | Phase::RejectSubmit => self.on_submitted(completion),
             Phase::Closing(after) => self.on_closed(after, completion),
-            Phase::Receive => self.on_received(completion),
+            Phase::Receive => self.on_received(completion, now),
             Phase::Accepted(_) | Phase::RejectAccepted => self.on_accepted(completion, now),
             Phase::Run { path, step } => self.on_run(path, step, completion, now),
             Phase::FailRun | Phase::RunFailed | Phase::Abandon(_) => {
@@ -765,7 +769,7 @@ impl TaskMachine {
             Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
                 if row.terminal() {
                     return Err(Finish::Error(StorageError::Invalid(
-                        "a follow-up to a terminal task must start a new task".into(),
+                        crate::a2a::rpc::ENDED_TASK.into(),
                     )));
                 }
                 Ok(Some(self.arrive()))
@@ -816,7 +820,11 @@ impl TaskMachine {
     }
 
     /// The `batch` receipt: a duplicate is watched, a new one drains under the lease it took.
-    fn on_received(&mut self, completion: Completion) -> Result<Option<Operation>, Finish> {
+    fn on_received(
+        &mut self,
+        completion: Completion,
+        now: Duration,
+    ) -> Result<Option<Operation>, Finish> {
         match completion {
             Completion::Received { duplicate: Some(task_id), .. } => {
                 self.task_id = task_id;
@@ -825,12 +833,11 @@ impl TaskMachine {
             Completion::Received { duplicate: None, leased } => {
                 self.leased = leased;
                 self.phase = Phase::Accepted(if leased { Next::Drain } else { Next::Open });
-                // A live continuation is observed as the task it names, never its receipt.
-                let announced = match &self.message.task_id {
-                    Some(target) if self.policy == Policy::Live => target.clone(),
-                    _ => self.task_id.clone(),
-                };
-                Ok(Some(Operation::Accepted(announced)))
+                // a live message naming a task is announced once its turn takes it
+                if self.policy == Policy::Live && self.message.task_id.is_some() {
+                    return self.on_accepted(Completion::Done, now);
+                }
+                Ok(Some(Operation::Accepted(self.task_id.clone())))
             }
             other => Err(self.unexpected(other)),
         }
