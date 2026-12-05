@@ -8,7 +8,6 @@ use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
-use crate::a2a::rpc::ENDED_TASK;
 use crate::a2a::{
     HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, agent_text,
     batch_to_chat_message, correlate, resolve_policy, settle,
@@ -224,7 +223,7 @@ impl TaskMachine {
         let received = turn.task_ids.last().expect("a turn has a task").clone();
         let policy = resolve_policy(&self.policies, &last.channel);
         let answer = correlate(target, last, &received, policy);
-        if answer.refused {
+        if let Some(refusal) = answer.refused {
             let status_message = self.mint("msg");
             let turn = self.turning();
             let message = turn.batch.pop().expect("a turn has a message");
@@ -235,7 +234,7 @@ impl TaskMachine {
                 patch: TaskPatch {
                     message_id: Some(message.message_id.clone()),
                     history: Some(vec![message.to_a2a()]),
-                    status_message: Some(agent_text(&received, ENDED_TASK, status_message)),
+                    status_message: Some(agent_text(&received, refusal.reason(), status_message)),
                     ..TaskPatch::default()
                 },
             };
@@ -257,7 +256,7 @@ impl TaskMachine {
                 transitions: vec![refused],
                 end: Some(RunEnd {
                     outcome: RunOutcome::Rejected,
-                    reason: Some(ENDED_TASK.into()),
+                    reason: Some(refusal.reason().into()),
                     state: None,
                     scope_writes: Vec::new(),
                     app_writes: Vec::new(),

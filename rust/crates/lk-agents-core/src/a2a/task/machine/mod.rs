@@ -765,20 +765,21 @@ impl TaskMachine {
         }
     }
 
-    /// The task a continuation names must be an open task of this partition.
+    /// A message naming a task arrives only where no [`refusal`](crate::a2a::refusal) holds.
     fn on_target(&mut self, completion: Completion) -> Result<Option<Operation>, Finish> {
         match completion {
-            Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
-                if row.terminal() {
-                    return Err(Finish::Error(StorageError::Invalid(
-                        crate::a2a::rpc::ENDED_TASK.into(),
-                    )));
+            Completion::Task(row) => {
+                use crate::a2a::Refusal;
+                match crate::a2a::refusal(row.as_ref(), &self.partition_key, self.policy) {
+                    None => Ok(Some(self.arrive())),
+                    Some(refused @ (Refusal::NotFound | Refusal::OtherPartition)) => {
+                        Err(Finish::Error(StorageError::NotFound(refused.reason().into())))
+                    }
+                    Some(refused) => {
+                        Err(Finish::Error(StorageError::Invalid(refused.reason().into())))
+                    }
                 }
-                Ok(Some(self.arrive()))
             }
-            Completion::Task(_) => Err(Finish::Error(StorageError::NotFound(
-                "the addressed task is not in this partition_key".into(),
-            ))),
             other => Err(self.unexpected(other)),
         }
     }

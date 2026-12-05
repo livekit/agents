@@ -72,17 +72,49 @@ pub struct Correlation {
     pub transitions: Vec<TaskTransition>,
     /// The question of the task the message continues by its `taskId`.
     pub continued: Option<Ask>,
-    /// The message names a task it cannot be on: it is refused, never new work.
-    pub refused: bool,
+    /// Why the message cannot be on the task it names: it is refused, never new work.
+    pub refused: Option<Refusal>,
 }
 
-/// Whether a message under `policy` naming `row` can be on that task: on `live` any task that
-/// has not ended, on `concurrent` none (no lease orders it), elsewhere only a waiting question.
-pub fn continues(row: &TaskRow, policy: Policy) -> bool {
-    match policy {
-        Policy::Live => !row.terminal(),
+/// Why a message naming a task cannot be on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    NotFound,
+    /// The task is another endpoint's.
+    OtherPartition,
+    Ended,
+    /// The task runs and is not waiting for this message.
+    Running,
+}
+
+impl Refusal {
+    /// What the refused message is told.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Refusal::NotFound => "the task is not in this thread",
+            Refusal::OtherPartition => "the task is not served by this endpoint",
+            Refusal::Ended => "a follow-up to a terminal task must start a new task",
+            Refusal::Running => "the task is running; send to it when it asks or ends",
+        }
+    }
+}
+
+/// Why a message under `policy` naming `row` cannot be on it, if it cannot. A task of this
+/// partition that has not ended takes it on `live`, never on `concurrent` (no lease orders it),
+/// elsewhere only while it waits for its input.
+pub fn refusal(row: Option<&TaskRow>, partition_key: &str, policy: Policy) -> Option<Refusal> {
+    let Some(row) = row else { return Some(Refusal::NotFound) };
+    let continues = match policy {
+        Policy::Live => true,
         Policy::Concurrent => false,
         _ => waiting(row).is_some(),
+    };
+    if row.partition_key != partition_key {
+        Some(Refusal::OtherPartition)
+    } else if row.terminal() {
+        Some(Refusal::Ended)
+    } else {
+        (!continues).then_some(Refusal::Running)
     }
 }
 
@@ -91,7 +123,7 @@ fn waiting(row: &TaskRow) -> Option<&Ask> {
     ask.filter(|_| row.status == TaskState::InputRequired)
 }
 
-/// The task a message is on: the one it names (`taskId`) when it [`continues`] it, working with
+/// The task a message is on: the one it names (`taskId`) when no [`refusal`] holds, working with
 /// the message appended and the receipt merged into it; else refused, or its receipt when it names
 /// none.
 pub fn correlate(
@@ -104,14 +136,18 @@ pub fn correlate(
         answer_task: received_task.to_owned(),
         transitions: Vec::new(),
         continued: None,
-        refused: false,
+        refused: None,
     };
-    let Some(pending) = pending
-        .filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()) && continues(p, policy))
-    else {
-        out.refused = last.task_id.is_some();
+    if last.task_id.is_none() {
         return out;
+    }
+    // the turn reads only a task of its partition that has not ended
+    let target = pending.filter(|p| last.task_id.as_deref() == Some(p.task_id.as_str()));
+    out.refused = match target {
+        None => Some(Refusal::Ended),
+        Some(target) => refusal(Some(target), &target.partition_key, policy),
     };
+    let Some(pending) = target.filter(|_| out.refused.is_none()) else { return out };
     out.continued = waiting(pending).cloned();
     out.answer_task = pending.task_id.clone();
     out.transitions.push(TaskTransition {
@@ -799,7 +835,7 @@ mod tests {
             let answer = correlate(Some(&running), &change, "AST_receipt", policy);
 
             assert_eq!((answer.answer_task.as_str(), answer.transitions.len()), ("AST_receipt", 0));
-            assert!(answer.refused, "{policy:?}");
+            assert_eq!(answer.refused, Some(Refusal::Running), "{policy:?}");
         }
     }
 

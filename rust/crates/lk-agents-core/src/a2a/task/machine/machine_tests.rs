@@ -668,6 +668,33 @@ fn a_message_naming_an_ended_task_is_refused_without_a_handler() {
     }
 }
 
+/// Off `live`, a message admitted while its task waited and picked up once that task runs again
+/// is refused for that reason, not as a follow-up to an ended task.
+#[test]
+fn a_message_whose_task_runs_again_is_refused_as_running() {
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    m.start_turn(vec![m.message.clone()], vec!["receipt".into()], Path::Main, Duration::ZERO);
+    let running = TaskRow { status: TaskState::Working, internal: None, ..question() };
+
+    let next = m.turn_step(Step::Target, Completion::Task(Some(running)), Duration::ZERO).unwrap();
+
+    let Some(Operation::Stage(stage)) = next else { panic!("the refusal is staged: {next:?}") };
+    let reason = stage.end.and_then(|end| end.reason);
+    assert_eq!(reason.as_deref(), Some("the task is running; send to it when it asks or ends"));
+}
+
+/// Without a door, a queued message naming a task that runs is refused before its receipt.
+#[test]
+fn a_message_naming_a_running_task_is_refused_at_admission() {
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    m.phase = Phase::Target;
+    let running = TaskRow { status: TaskState::Working, internal: None, ..question() };
+
+    let admitted = m.complete(Completion::Task(Some(running)), Duration::ZERO);
+
+    assert!(matches!(admitted, Err(Finish::Error(StorageError::Invalid(_)))), "{admitted:?}");
+}
+
 /// A merged batch whose last message names an ended task runs without that message.
 #[test]
 fn a_refused_message_leaves_the_rest_of_its_batch_to_run() {

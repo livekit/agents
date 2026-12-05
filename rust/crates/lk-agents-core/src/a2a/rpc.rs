@@ -418,11 +418,8 @@ pub fn listed(
     wire::success(id, result, None)
 }
 
-/// What a message naming `taskId` meets before its turn: a task not in this endpoint's partition
-/// is not found, a terminal one takes no follow-up. Off `live` the message must [`continues`] the
-/// task; on `live` its turn decides.
-///
-/// [`continues`]: crate::a2a::continues
+/// What a message naming `taskId` meets before its turn: its [`refusal`](crate::a2a::refusal)
+/// as a frame; on `live` a task that has not ended is the turn's to decide.
 pub fn follow_up(
     id: JsonRpcId,
     task: &TaskRef,
@@ -430,34 +427,28 @@ pub fn follow_up(
     partition_key: &str,
     policy: crate::a2a::Policy,
 ) -> Result<(), DoorFrame> {
-    match row {
-        None => Err(task_not_found(id, task)),
-        Some(row) if row.partition_key != partition_key => {
-            let message = format!("task {} is not served by this endpoint", task.id);
-            Err(wire::frame(failure(id, rpc_error(error_code::TASK_NOT_FOUND, message)), None))
+    use crate::a2a::Refusal;
+    let Some(refused) = crate::a2a::refusal(row, partition_key, policy) else { return Ok(()) };
+    let (code, message) = match refused {
+        Refusal::NotFound => return Err(task_not_found(id, task)),
+        Refusal::OtherPartition => {
+            (error_code::TASK_NOT_FOUND, format!("task {} is not served by this endpoint", task.id))
         }
-        Some(row) if row.terminal() => Err(ended_task(id)),
-        Some(row) if policy != crate::a2a::Policy::Live && !crate::a2a::continues(row, policy) => {
-            let message = "the task is running; send to it when it asks or ends";
-            Err(wire::frame(
-                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
-                None,
-            ))
+        Refusal::Ended | Refusal::Running => {
+            (error_code::UNSUPPORTED_OPERATION, refused.reason().to_owned())
         }
-        Some(_) => Ok(()),
-    }
+    };
+    Err(wire::frame(failure(id, rpc_error(code, message)), None))
 }
 
 /// The codes the door answers a message with only before it stores a receipt, or for a receipt
 /// it rejected: a client may read them as "not taken". Every other code may follow a stored one.
 pub const NOT_TAKEN: [i32; 2] = [error_code::UNSUPPORTED_OPERATION, error_code::TASK_NOT_FOUND];
 
-/// Why a message naming a task that ended is refused.
-pub const ENDED_TASK: &str = "a follow-up to a terminal task must start a new task";
-
 /// `UnsupportedOperationError` for a message naming a task that ended.
 pub fn ended_task(id: JsonRpcId) -> DoorFrame {
-    wire::frame(failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, ENDED_TASK)), None)
+    let message = crate::a2a::Refusal::Ended.reason();
+    wire::frame(failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)), None)
 }
 
 /// The task of a message for a thread that does not exist: failed `thread-not-found`, never
