@@ -229,16 +229,20 @@ def _route_input(director: Director, agent: str, prompt: dict[str, Any]) -> dict
                 f"{len(on)} task(s): nothing in the request says which task it came on"
             )
     picked: list[int] = []
+    unoffered: list[Task] = []
     for task in utterance.answers:
         asked = [question for reached in task.lineage for question in reached.asked]
         offered = [c["index"] for c in prompt["candidates"] if c["question"] in asked]
         if not offered and not task.cancel_requested:
-            questions = [c["question"] for c in prompt["candidates"]]
-            raise PolicyFailure(
-                f"{text!r} answers {task}, but none of its questions {task.asked} was offered "
-                f"for routing; offered {questions}"
-            )
+            unoffered.append(task)
         picked += offered
+    # words that answer two tasks reach a desk once on each task, with that task's question
+    if unoffered and not (picked and agent in director.desks):
+        questions = [c["question"] for c in prompt["candidates"]]
+        raise PolicyFailure(
+            f"{text!r} answers {unoffered[0]}, but none of its questions {unoffered[0].asked} "
+            f"was offered for routing; offered {questions}"
+        )
     return {"call": "route_input_response", "arguments": {"candidates": picked, "unclear": False}}
 
 
