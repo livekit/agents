@@ -32,7 +32,8 @@ class Peer:
         """Task returned for unaddressed work; a continuation keeps its addressed ID."""
         self.events: Callable[[Json], Sequence[Json | asyncio.Event]] | None = None
         """Scripted stream events per message; an ``asyncio.Event`` among them holds the stream
-        open there until it is set or the peer closes."""
+        open there until it is set or the peer closes, and a first ``{"error": ...}`` refuses
+        the message as the door does."""
         self.response_gate: asyncio.Event | None = None
         """An optional boundary holding a stream after its first admission event."""
         self.gated_after = 0
@@ -136,6 +137,10 @@ class Peer:
         self.received.set()
         if self.events is not None:
             scripted = list(self.events(message))
+            if scripted and isinstance(scripted[0], dict) and "error" in scripted[0]:
+                refusal = {"jsonrpc": "2.0", "id": rpc["id"], **scripted[0]}
+                await self._respond(writer, "application/json", json.dumps(refusal).encode())
+                return
             if self.response_gate is not None:
                 scripted.insert(self.gated_after + 1, self.response_gate)
             if not any(isinstance(event, asyncio.Event) for event in scripted):

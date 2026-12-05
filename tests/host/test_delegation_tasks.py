@@ -900,6 +900,89 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
     assert peer.cancelled == []
 
 
+async def test_a_refused_change_keeps_the_running_tasks_result_on_its_original_call(
+    peer: Peer,
+) -> None:
+    release = asyncio.Event()
+    task = {"id": "remote-task", "contextId": "trip"}
+
+    def events(message: dict[str, Any]) -> list[Any]:
+        if "taskId" in message:
+            refused = "the task is running; send to it when it asks or ends"
+            return [{"error": {"code": -32004, "message": refused}}]
+        answer = {"artifactId": "answer", "parts": [{"text": "Confirmed"}]}
+        return [
+            {"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}},
+            release,
+            {"artifactUpdate": {"taskId": "remote-task", "contextId": "trip", "artifact": answer}},
+            {
+                "statusUpdate": {
+                    "taskId": "remote-task",
+                    "contextId": "trip",
+                    "status": {"state": "TASK_STATE_COMPLETED"},
+                }
+            },
+        ]
+
+    peer.events = events
+    # a read of the task finds it working, as the desk would
+    peer.task_snapshot = {**task, "status": {"state": "TASK_STATE_WORKING"}}
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return tool_call("travel", request="Book a flight for Friday")
+        if latest_human(history) == "Actually Saturday" and len(calls) == 1:
+            return tool_call("travel", request="Actually Saturday")
+        return "I'm checking."
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        return call_route(routing_input(history), "continue", "remote-task")
+
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        vad=None,
+        delegation=DelegationOptions(routing_model=FakeLLM(route)),
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight for Friday")
+        await until(lambda: len(peer.messages) == 1, "the original flight request never started")
+        original = next(item for item in session.history.items if item.type == "function_call")
+
+        def output(call_id: str) -> Any:
+            return next(
+                (
+                    item
+                    for item in session.history.items
+                    if item.type == "function_call_output" and item.id == f"{call_id}_out"
+                ),
+                None,
+            )
+
+        def change() -> Any:
+            calls = [item for item in session.history.items if item.type == "function_call"]
+            return output(calls[1].id) if len(calls) == 2 else None
+
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(change, "the change got no output")
+        release.set()
+        await until(
+            lambda: "Confirmed" in getattr(output(original.id), "output", ""),
+            "the running task's result did not reach its original call",
+        )
+        await session.wait_for_idle()
+        assert change().is_error
+        assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage"]
+        assert peer.messages[1]["taskId"] == "remote-task"
+
+
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"

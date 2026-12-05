@@ -100,32 +100,34 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
-        // The old source is fully closed before another exchange starts, so an artifact delta
-        // can never be observed by two local response streams for this task.
-        if let Some(previous) = reply.take() {
-            close_observation(previous).await?;
-        }
+        // the old source closes, unread, only once the peer acknowledges the new one
+        let previous = reply.take();
         let sent = match command.message {
             driver::Message::Input(input) => {
                 self.send(
-                    message
-                        .expect("an ordinary task message was built before closing the old reply"),
+                    message.expect("an ordinary task message was built before it is sent"),
                     command.origin,
                     input.input_request,
                 )
                 .await
             }
             driver::Message::Resume { request_id, request, streaming, input_request } => {
-                let observer =
-                    self.observer_for_input(request_id, command.origin, input_request)
-                        .ok_or_else(|| protocol("a recovered send needs its native owner"))?;
-                match self.client.resume_send(*request, streaming, &self.request.cx, observer).await
-                {
-                    Ok(reply) => self.claim_reply(reply).await,
-                    Err(error) => Err(error.into()),
+                match self.observer_for_input(request_id, command.origin, input_request) {
+                    Some(observer) => match self
+                        .client
+                        .resume_send(*request, streaming, &self.request.cx, observer)
+                        .await
+                    {
+                        Ok(reply) => self.claim_reply(reply).await,
+                        Err(error) => Err(error.into()),
+                    },
+                    None => Err(protocol("a recovered send needs its native owner")),
                 }
             }
             driver::Message::Reconcile => {
+                if let Some(previous) = previous {
+                    close_observation(previous).await?;
+                }
                 drop(response_claim);
                 let event = self.reconcile_task().await;
                 // The read belongs to this original call. The duplicate operation that
@@ -139,17 +141,26 @@ impl Delegation {
         };
         drop(response_claim);
         match sent {
-            Ok(Some(sent)) => {
-                *reply = Some(sent);
+            Ok(sent) => {
+                if let Some(previous) = previous {
+                    close_observation(previous).await?;
+                }
                 command.done.resolve(Ok(()));
-                Ok(None)
-            }
-            Ok(None) => {
-                command.done.resolve(Ok(()));
-                Ok(Some(forwarded()))
+                match sent {
+                    Some(sent) => {
+                        *reply = Some(sent);
+                        Ok(None)
+                    }
+                    None => Ok(Some(forwarded())),
+                }
             }
             Err(error) => {
                 command.done.resolve(Err(error));
+                if previous.is_some() {
+                    // a refused or unacknowledged follow-up leaves the task observed as it was
+                    *reply = previous;
+                    return Ok(None);
+                }
                 if !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
                     return Ok(None);

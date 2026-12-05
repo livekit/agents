@@ -1,11 +1,14 @@
-//! A live task stream dies after the peer committed the work. The original call follows the
-//! same task again (or reads it once) and never resends the business request.
+//! A live task stream dies after the peer committed the work, or a follow-up to it is refused.
+//! The original call keeps the same task (followed again, read once, or never let go) and never
+//! resends the business request.
 
 use super::bound_cancellation::invocation;
 use super::*;
+use futures_util::StreamExt as _;
 use lk_agents_abi::a2a::remote::{RemoteEvent, RemoteInteraction as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::session::remote::{RemoteAgentView as _, RemoteTaskView as _};
+use lk_agents_runtime::net::http::port::ResponseBody;
 use lk_agents_runtime::net::signal;
 
 /// How the peer answers a resubscription after the first stream dropped.
@@ -227,6 +230,253 @@ async fn lost_stream(resubscribe: Resubscribe) {
                 "recovery without progress stops within the connection policy"
             );
         }
+    }
+    assert_eq!(
+        Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
+        Closed::Clean
+    );
+    binding.close();
+    store.finish_session(false).await.unwrap();
+    assert!(!database.held(PARTITION_KEY).await);
+}
+
+/// How the peer answers a message naming its task while that task works.
+#[derive(Clone, Copy, PartialEq)]
+enum FollowUp {
+    /// Refused before any frame; the task keeps working.
+    Refused,
+    /// No frame at all: the client's read timeout ends the send.
+    Unanswered,
+    /// The task ends first, then the message is refused as a follow-up to an ended task.
+    Ended,
+}
+
+/// The production client over a peer whose task works until released.
+struct FollowUpPeer {
+    follow_up: FollowUp,
+    release: Mutex<Option<signal::Producer<Option<()>>>>,
+    released: signal::Cell<Option<()>>,
+    follow_ups: Mutex<u32>,
+    subscriptions: Mutex<u32>,
+    reads: Mutex<u32>,
+}
+
+impl FollowUpPeer {
+    fn release(&self) {
+        if let Some(release) = self.release.lock().take() {
+            release.resolve(());
+        }
+    }
+}
+
+fn booked() -> [Value; 2] {
+    [
+        json!({"artifactUpdate":{"taskId":"booking","contextId":"trip","lastChunk":true,
+            "artifact":{"artifactId":"receipt","parts":[{"text":"Booked Friday"}]}}}),
+        json!({"statusUpdate":{"taskId":"booking","contextId":"trip",
+            "status":{"state":"TASK_STATE_COMPLETED"}}}),
+    ]
+}
+
+impl HttpExchangePort for FollowUpPeer {
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        request: HttpRequest,
+        _policy: ResponsePolicy,
+        reporter: Reporter<(u32, Sent)>,
+        attempt: u32,
+    ) -> BoxFuture<'a, Result<HttpResponse, AttemptFailure>> {
+        Box::pin(async move {
+            reporter.report((attempt, Sent::Connected)).await;
+            reporter.report((attempt, Sent::RequestWritten)).await;
+            let json_body = |value: Value| -> ResponseBody {
+                Box::pin(futures_util::stream::iter(vec![Ok(bytes::Bytes::from(
+                    value.to_string(),
+                ))]))
+            };
+            let (content_type, body): (_, ResponseBody) = if method == Method::GET {
+                (
+                    "application/json",
+                    json_body(json!({"name":"booking","version":"1",
+                    "description":"Book a seat","defaultInputModes":["text/plain"],
+                    "defaultOutputModes":["text/plain"],"skills":[],
+                    "supportedInterfaces":[{"url":format!("{ENDPOINT}/rpc"),
+                        "protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                    "capabilities":{"streaming":true}})),
+                )
+            } else {
+                let rpc: a2a::JsonRpcRequest = serde_json::from_slice(&request.body).unwrap();
+                let refused = |message: &str| {
+                    json!({"jsonrpc":"2.0","id":rpc.id,"error":{
+                        "code":a2a::error_code::UNSUPPORTED_OPERATION,"message":message}})
+                };
+                match rpc.method.as_str() {
+                    a2a::methods::SEND_STREAMING_MESSAGE
+                        if rpc
+                            .params
+                            .as_ref()
+                            .is_some_and(|params| params["message"]["taskId"].is_string()) =>
+                    {
+                        *self.follow_ups.lock() += 1;
+                        match self.follow_up {
+                            FollowUp::Refused => (
+                                "application/json",
+                                json_body(refused(
+                                    "the task is running; send to it when it asks or ends",
+                                )),
+                            ),
+                            FollowUp::Unanswered => {
+                                ("text/event-stream", Box::pin(futures_util::stream::pending()))
+                            }
+                            FollowUp::Ended => {
+                                self.release();
+                                (
+                                    "application/json",
+                                    json_body(refused(
+                                        "a follow-up to a terminal task must start a new task",
+                                    )),
+                                )
+                            }
+                        }
+                    }
+                    a2a::methods::SEND_STREAMING_MESSAGE => {
+                        // the task works until released, then books and completes
+                        let released = self.released.clone();
+                        let end = sse(&rpc.id, &booked());
+                        let body = futures_util::stream::iter(sse(&rpc.id, &[working(json!([]))]))
+                            .chain(
+                                futures_util::stream::once(async move {
+                                    released.wait().await.unwrap();
+                                    futures_util::stream::iter(end)
+                                })
+                                .flatten(),
+                            );
+                        ("text/event-stream", Box::pin(body))
+                    }
+                    a2a::methods::SUBSCRIBE_TO_TASK => {
+                        *self.subscriptions.lock() += 1;
+                        (
+                            "application/json",
+                            json_body(refused(
+                                "task subscriptions are not supported; use GetTask for the current task",
+                            )),
+                        )
+                    }
+                    a2a::methods::GET_TASK => {
+                        *self.reads.lock() += 1;
+                        let state = if self.release.lock().is_some() {
+                            "TASK_STATE_WORKING"
+                        } else {
+                            "TASK_STATE_COMPLETED"
+                        };
+                        (
+                            "application/json",
+                            json_body(json!({"jsonrpc":"2.0","id":rpc.id,
+                            "result":{"id":"booking","contextId":"trip","status":{"state":state},
+                                "artifacts":[{"artifactId":"receipt","parts":[
+                                    {"text":"Booked Friday"}]}]}})),
+                        )
+                    }
+                    method => panic!("a refused follow-up never sends {method}"),
+                }
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            Ok(HttpResponse { status: StatusCode::OK, headers, body })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_follow_up_keeps_the_running_tasks_observation() {
+    follow_up(FollowUp::Refused).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unacknowledged_follow_up_keeps_the_running_tasks_observation() {
+    follow_up(FollowUp::Unanswered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_follow_up_to_an_ended_task_delivers_its_outcome() {
+    follow_up(FollowUp::Ended).await;
+}
+
+async fn follow_up(follow_up: FollowUp) {
+    let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
+    let env = environment(clock.clone());
+    let database = Store::open(174, false, clock.clone()).await;
+    let store = ContextStore::bound(
+        database.backend.clone(),
+        database.thread_id.clone(),
+        PARTITION_KEY.into(),
+        env.tracer.root(),
+    )
+    .await
+    .unwrap();
+    let (owner, updates, binding, _) = owner(&env, store.clone()).await;
+    let (release, released) = signal::once();
+    let peer = Arc::new(FollowUpPeer {
+        follow_up,
+        release: Mutex::new(Some(release)),
+        released,
+        follow_ups: Mutex::new(0),
+        subscriptions: Mutex::new(0),
+        reads: Mutex::new(0),
+    });
+    let client = AgentClient::with_transport(
+        ENDPOINT.into(),
+        None,
+        Default::default(),
+        peer.clone(),
+        (env.process.spawner)().unwrap(),
+        clock.clone(),
+    )
+    .unwrap();
+    let interaction = interaction();
+    let (ready, _) = signal::once();
+    let request = invocation(&env, owner.clone(), ready, Default::default());
+    let running = interaction.run_with_client(&env.process, client, request);
+    tokio::pin!(running);
+    let task = RemoteTaskRef { task_id: "booking".into(), context_id: "trip".into() };
+    let driver = loop {
+        tokio::select! {
+            biased;
+            result = &mut running => panic!("the task is still working: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        if let Some(driver) = owner.remote_driver(ENDPOINT, ENDPOINT, &task).await.unwrap() {
+            break driver;
+        }
+    };
+    let change = driver.input(
+        lk_agents_abi::a2a::remote::DelegationInput {
+            arguments: json!({"request":"Make it Saturday"}),
+            structured: false,
+            input_request: None,
+        },
+        None,
+        Some(origin()),
+    );
+    tokio::pin!(change);
+    let refused = tokio::select! {
+        biased;
+        refused = &mut change => refused,
+        result = &mut running => panic!("the change was never answered: {result:?}"),
+    };
+    assert!(refused.is_err(), "the peer took no change");
+    peer.release();
+    let result = running.await;
+    let Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } }) = result else {
+        panic!("the original call keeps its task's result: {result:?}")
+    };
+    assert_eq!(text.matches("Booked Friday").count(), 1, "{text}");
+    interaction.settled().await;
+    assert_eq!(*peer.follow_ups.lock(), 1);
+    if follow_up != FollowUp::Ended {
+        assert_eq!(*peer.subscriptions.lock(), 0, "the running task stayed observed");
+        assert_eq!(*peer.reads.lock(), 0, "the running task stayed observed");
     }
     assert_eq!(
         Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,

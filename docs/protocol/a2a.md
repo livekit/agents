@@ -133,7 +133,8 @@ answer artifact chunks and the outcome update. Existing `answer` artifact and me
 conventions remain. A task can finish the current exchange in `input-required` or `working`
 without being terminal. Later input or completion events continue the same logical work.
 On a `live` endpoint a message with `taskId` starts its stream when its turn takes it; a task
-that ended by then rejects it as below, with that error as the stream's first frame.
+that ended by then rejects it as below, with that error as the stream's first frame. A
+rejected message, at admission or at its turn, leaves the task's other streams as they were.
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "AST_1", "contextId": "AT_x", "status": {"state": "TASK_STATE_SUBMITTED"}}}}
