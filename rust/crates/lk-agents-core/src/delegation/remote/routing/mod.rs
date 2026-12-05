@@ -148,6 +148,23 @@ pub fn request(
     let selected_task = selected_task
         .map(|task_id| {
             let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
+            // an answer to a question whose task has ended is explained, never sent as new work
+            let withdrawn = offered.iter().find_map(|candidate| {
+                let (owner, target, request) = candidate.reference.remote()?;
+                let saved = remote.tasks.get(task_id).filter(|saved| {
+                    owner == remote_id
+                        && target.task_id == task_id
+                        && saved.task.context_id == target.context_id
+                })?;
+                let input = saved.input_requests.get(request)?;
+                let response = candidate.response.as_ref()?;
+                let answered = input.human_response_id.as_deref() == Some(response.id.as_str());
+                let end = crate::session::input::withdrawn(saved, input).filter(|_| answered)?;
+                Some(super::facts::withdrawn_answer(&candidate.question, end, true))
+            });
+            if let Some(withdrawn) = withdrawn {
+                return Err(invalid(&withdrawn));
+            }
             crate::session::remote::task(remote, task_id)
         })
         .transpose()?;

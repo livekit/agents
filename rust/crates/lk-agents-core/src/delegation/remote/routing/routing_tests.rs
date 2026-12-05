@@ -467,6 +467,18 @@ fn a_call_carrying_a_withdrawn_answer_is_refused_while_other_work_starts() {
     assert_eq!(admit(&state, &porto, Some(Ok(CallRoute::New))).unwrap(), CallAdmission::New);
 }
 
+/// Naming the ended task does not turn its withdrawn answer into new work.
+#[test]
+fn a_call_naming_the_ended_task_of_a_withdrawn_answer_says_why_it_was_not_sent() {
+    let (mut state, reference, _) = withdrawn();
+    let open = crate::session::input::candidates(&state);
+    matched(&mut state, &open, vec![reference]);
+    let tuesday = json!({"request":"Tuesday"});
+    let refused =
+        request(&state, REMOTE, ENDPOINT, tuesday, Some("flight"), &offered(&state)).unwrap_err();
+    assert!(refused.to_string().contains("no longer applies"), "{refused}");
+}
+
 #[test]
 fn a_grouped_answer_reserves_the_live_question_and_explains_the_withdrawn_one() {
     let (mut state, flight) = flight();
