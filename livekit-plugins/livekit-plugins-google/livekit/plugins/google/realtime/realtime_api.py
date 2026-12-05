@@ -165,6 +165,11 @@ def _warn_vertex_scheduling_unsupported() -> None:
 # response that sets `scheduling`, whatever its value (#8911), and rejects BLOCKING tools.
 MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
 
+_OPEN_INTERACTION_STATUSES: tuple[types.InteractionStatus, ...] = (
+    types.InteractionStatus.IN_PROGRESS,
+    types.InteractionStatus.REQUIRES_ACTION,
+)
+
 
 def _thinks_above_minimal(
     model: str, use_vertexai: bool, thinking_config: NotGivenOr[types.ThinkingConfig]
@@ -272,8 +277,10 @@ class _ResponseGeneration:
     text_ch: utils.aio.Chan[str]
     audio_ch: utils.aio.Chan[rtc.AudioFrame]
 
+    current_message_id: str = ""
     input_transcription: str = ""
     output_text: str = ""
+    _completed_segments: list[tuple[str, str]] = field(default_factory=list)
 
     _created_timestamp: float = field(default_factory=time.time)
     """The timestamp when the generation is created"""
@@ -283,6 +290,14 @@ class _ResponseGeneration:
     """Whether the generation is done (set when the turn is complete)"""
     _extra_content_warned: bool = False
     """Whether we've warned about audio/text arriving after generation completed"""
+    _awaiting_next_segment: bool = False
+    """Whether a background-reasoning turn finished while the interaction is still open"""
+    _emit_input_speech_stopped: bool = True
+    """Whether finishing this generation should emit input_speech_stopped"""
+
+    def __post_init__(self) -> None:
+        if not self.current_message_id:
+            self.current_message_id = self.response_id
 
     def push_text(self, text: str) -> None:
         if self.text_ch.closed:
@@ -653,6 +668,9 @@ class RealtimeSession(llm.RealtimeSession):
         # means we're draining that turn's trailing events (which have no generation to attach
         # to). reset when the next generation starts.
         self._rejected_tool_calls = 0
+        # tracks an open background-reasoning interaction across server turns (e.g. filler +
+        # tool call + answer) so later turns don't emit spurious input_speech_started events
+        self._interaction_in_progress = False
         # call ids we made up for tool calls the server sent without one; their responses must
         # not carry an id, since the server never issued it. kept for the session's lifetime: a
         # resumption can replay a response long after it was first queued
@@ -1522,6 +1540,7 @@ class RealtimeSession(llm.RealtimeSession):
                             # 2) the generation is not started (interrupted -> turn_complete)
                             # for both cases, we interrupt the agent if there is no pending generation from `generate_reply`
                             # for the second case, the pending generation will be stopped by `turn_complete` event coming later
+                            self._interaction_in_progress = False
                             if not self._pending_generation_fut:
                                 self._handle_input_speech_started()
 
@@ -1575,6 +1594,7 @@ class RealtimeSession(llm.RealtimeSession):
                 self._session_error = e
                 self._mark_restart_needed(on_error=True)
         finally:
+            self._interaction_in_progress = False
             self._mark_current_generation_done()
 
     def _tools_config(self) -> list[types.Tool]:
@@ -1690,6 +1710,10 @@ class RealtimeSession(llm.RealtimeSession):
             generation_event.user_initiated = True
             self._pending_generation_fut.set_result(generation_event)
             self._pending_generation_fut = None
+        elif self._interaction_in_progress:
+            # continuing an open background-reasoning interaction (e.g. reply after a tool call):
+            # don't emit input_speech_started or it will interrupt the model's own filler/tool turn
+            self._current_generation._emit_input_speech_stopped = False
         else:
             # emit input_speech_started event before starting an agent initiated generation
             # to interrupt the previous audio playout if any
@@ -1697,7 +1721,43 @@ class RealtimeSession(llm.RealtimeSession):
 
         self.emit("generation_created", generation_event)
 
+    def _open_next_message_segment(self, gen: _ResponseGeneration) -> None:
+        if gen.output_text:
+            gen._completed_segments.append((gen.current_message_id, gen.output_text))
+            gen.output_text = ""
+
+        message_id = utils.shortuuid("GR_")
+        text_ch = utils.aio.Chan[str]()
+        audio_ch = utils.aio.Chan[rtc.AudioFrame]()
+        if not self._realtime_model.capabilities.audio_output:
+            audio_ch.close()
+
+        msg_modalities = asyncio.Future[list[Literal["text", "audio"]]]()
+        msg_modalities.set_result(
+            ["audio", "text"] if self._realtime_model.capabilities.audio_output else ["text"]
+        )
+
+        gen.current_message_id = message_id
+        gen.text_ch = text_ch
+        gen.audio_ch = audio_ch
+        gen._extra_content_warned = False
+        gen._awaiting_next_segment = False
+        gen.message_ch.send_nowait(
+            llm.MessageGeneration(
+                message_id=message_id,
+                text_stream=text_ch,
+                audio_stream=audio_ch,
+                modalities=msg_modalities,
+            )
+        )
+
     def _handle_server_content(self, server_content: types.LiveServerContent) -> None:
+        interaction_status = server_content.interaction_status
+        if server_content.interrupted or interaction_status == types.InteractionStatus.IDLE:
+            self._interaction_in_progress = False
+        elif interaction_status in _OPEN_INTERACTION_STATUSES:
+            self._interaction_in_progress = True
+
         current_gen = self._current_generation
         if not current_gen:
             if self._rejected_tool_calls:
@@ -1707,8 +1767,11 @@ class RealtimeSession(llm.RealtimeSession):
                         "lk.pii.server_content": server_content.model_dump_json(exclude_none=True)
                     },
                 )
-            else:
+            elif interaction_status is None:
                 logger.warning("received server content but no active generation.")
+            return
+
+        if current_gen._done:
             return
 
         # With audio output and output transcription on, spoken words arrive through
@@ -1717,6 +1780,20 @@ class RealtimeSession(llm.RealtimeSession):
             not self._realtime_model.capabilities.audio_output
             or self._opts.output_audio_transcription is None
         )
+
+        if current_gen._awaiting_next_segment:
+            has_model_output = bool(
+                server_content.model_turn
+                and any(
+                    not part.thought and (part.inline_data or (part.text and forward_model_text))
+                    for part in (server_content.model_turn.parts or [])
+                )
+            )
+            has_output_transcript = bool(
+                server_content.output_transcription and server_content.output_transcription.text
+            )
+            if has_model_output or has_output_transcript:
+                self._open_next_message_segment(current_gen)
 
         if model_turn := server_content.model_turn:
             for part in model_turn.parts or []:
@@ -1780,21 +1857,38 @@ class RealtimeSession(llm.RealtimeSession):
         if server_content.generation_complete:
             self._close_output_streams(current_gen)
 
-        if server_content.interrupted and not self._pending_generation_fut:
-            # interrupt agent if there is no pending user initiated generation
-            self._handle_input_speech_started()
+        if server_content.interrupted:
+            if not self._pending_generation_fut:
+                # interrupt agent if there is no pending user initiated generation
+                self._handle_input_speech_started()
+            if current_gen._awaiting_next_segment:
+                self._mark_current_generation_done()
+                return
 
         if server_content.turn_complete:
+            if interaction_status in _OPEN_INTERACTION_STATUSES and not server_content.interrupted:
+                # background reasoning spans multiple server turns; close this segment's
+                # output streams but keep the generation open until interaction_status is IDLE
+                self._close_output_streams(current_gen)
+                current_gen._awaiting_next_segment = True
+            else:
+                self._interaction_in_progress = False
+                self._mark_current_generation_done()
+        elif (
+            interaction_status == types.InteractionStatus.IDLE
+            and current_gen._awaiting_next_segment
+        ):
             self._mark_current_generation_done()
 
     def _mark_current_generation_done(self) -> None:
         if not self._current_generation or self._current_generation._done:
             return
 
-        # emit input_speech_stopped event after the generation is done
-        self._handle_input_speech_stopped()
-
         gen = self._current_generation
+
+        # emit input_speech_stopped event after the generation is done
+        if gen._emit_input_speech_stopped:
+            self._handle_input_speech_stopped()
 
         # The only way we'd know that the transcription is complete is by when they are
         # done with generation
@@ -1817,11 +1911,18 @@ class RealtimeSession(llm.RealtimeSession):
                 id=gen.input_id,
             )
 
+        for message_id, text in gen._completed_segments:
+            self._chat_ctx.add_message(
+                role="assistant",
+                content=text,
+                id=message_id,
+            )
+
         if gen.output_text:
             self._chat_ctx.add_message(
                 role="assistant",
                 content=gen.output_text,
-                id=gen.response_id,
+                id=gen.current_message_id,
             )
 
         self._close_output_streams(gen)
@@ -1908,6 +2009,8 @@ class RealtimeSession(llm.RealtimeSession):
                     arguments=arguments,
                 )
             )
+        if self._above_minimal_thinking():
+            self._interaction_in_progress = True
         self._mark_current_generation_done()
 
         # mirror the server history, after the turn's messages added above, so the

@@ -1706,3 +1706,339 @@ async def test_tools_keep_free_form_objects_with_parameters_json_schema(
     assert action is not None
     assert action["properties"]["arguments"]["additionalProperties"] is True
     assert action["required"] == ["action"]
+
+
+class _ReplayLiveSession(_FakeLiveSession):
+    """Fake live session that replays a scripted list of server messages."""
+
+    def __init__(self, messages: list[types.LiveServerMessage]) -> None:
+        super().__init__()
+        self._messages = messages
+        self.replayed = asyncio.Event()
+
+    async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+        for msg in self._messages:
+            yield msg
+            await asyncio.sleep(0)
+        self.replayed.set()
+        await self._closed.wait()
+
+    async def close(self) -> None:
+        self._closed.set()
+
+
+@asynccontextmanager
+async def _connect_replay_session(
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[types.LiveServerMessage],
+    **model_options: Any,
+) -> AsyncIterator[tuple[RealtimeSession, _ReplayLiveSession]]:
+    from google.genai.live import AsyncLive
+
+    fake = _ReplayLiveSession(messages)
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_ReplayLiveSession]:
+        yield fake
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = RealtimeModel(**model_options).session()
+    try:
+        yield session, fake
+    finally:
+        fake._closed.set()
+        await session.aclose()
+
+
+async def test_background_reasoning_keeps_one_generation_until_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-turn background reasoning stays in one generation until interaction_status is IDLE."""
+    messages = [
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="What times are open?"),
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
+                    ]
+                ),
+                output_transcription=types.Transcription(text="Let me check on that."),
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IN_PROGRESS,
+            )
+        ),
+        # thought-only chunks between turns must not open an empty message segment
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    parts=[types.Part(text="checking calendar...", thought=True)]
+                )
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
+                    ]
+                ),
+                output_transcription=types.Transcription(text="10 AM and 2 PM are open."),
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IDLE,
+            )
+        ),
+    ]
+
+    async with _connect_replay_session(
+        monkeypatch,
+        messages,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as (session, fake):
+        generations: list[llm.GenerationCreatedEvent] = []
+        speech_started = 0
+        speech_stopped = 0
+        final_inputs: list[str] = []
+
+        def _on_started(_: llm.InputSpeechStartedEvent) -> None:
+            nonlocal speech_started
+            speech_started += 1
+
+        def _on_stopped(_: llm.InputSpeechStoppedEvent) -> None:
+            nonlocal speech_stopped
+            speech_stopped += 1
+
+        def _on_tx(ev: llm.InputTranscriptionCompleted) -> None:
+            if ev.is_final:
+                final_inputs.append(ev.transcript)
+
+        session.on("generation_created", generations.append)
+        session.on("input_speech_started", _on_started)
+        session.on("input_speech_stopped", _on_stopped)
+        session.on("input_audio_transcription_completed", _on_tx)
+
+        await asyncio.wait_for(fake.replayed.wait(), timeout=5)
+        await asyncio.sleep(0)
+
+        assert len(generations) == 1
+        assert speech_started == 1
+        assert speech_stopped == 1
+        assert final_inputs == ["What times are open?"]
+
+        segments: list[tuple[str, int]] = []
+        async for msg in generations[0].message_stream:
+            text = "".join([chunk async for chunk in msg.text_stream])
+            frames = [frame async for frame in msg.audio_stream]
+            segments.append((text, len(frames)))
+        assert segments == [("Let me check on that.", 1), ("10 AM and 2 PM are open.", 1)]
+        assert [call.name async for call in generations[0].function_stream] == []
+        assert [
+            (item.role, item.text_content)
+            for item in session.chat_ctx.items
+            if item.type == "message"
+        ] == [
+            ("user", "What times are open?"),
+            ("assistant", "Let me check on that."),
+            ("assistant", "10 AM and 2 PM are open."),
+        ]
+
+
+async def test_background_reasoning_tool_call_reply_skips_spurious_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow-up answer after a filler + tool call does not emit input_speech_started."""
+    messages = [
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="Check my calendar"),
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
+                    ]
+                ),
+                output_transcription=types.Transcription(text="Let me check."),
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IN_PROGRESS,
+            )
+        ),
+        types.LiveServerMessage(
+            tool_call=types.LiveServerToolCall(
+                function_calls=[types.FunctionCall(id="fc-1", name="check_times", args={})]
+            )
+        ),
+        # continuation turn after tool call still belongs to the same interaction
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
+                    ]
+                ),
+                output_transcription=types.Transcription(text="10 AM is open."),
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IDLE,
+            )
+        ),
+        # next user turn after IDLE resumes normal input_speech_started behavior
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="Thanks"),
+                output_transcription=types.Transcription(text="You are welcome."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IDLE,
+            )
+        ),
+    ]
+
+    async with _connect_replay_session(
+        monkeypatch,
+        messages,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as (session, fake):
+        generations: list[llm.GenerationCreatedEvent] = []
+        speech_started = 0
+        speech_stopped = 0
+
+        def _on_started(_: llm.InputSpeechStartedEvent) -> None:
+            nonlocal speech_started
+            speech_started += 1
+
+        def _on_stopped(_: llm.InputSpeechStoppedEvent) -> None:
+            nonlocal speech_stopped
+            speech_stopped += 1
+
+        session.on("generation_created", generations.append)
+        session.on("input_speech_started", _on_started)
+        session.on("input_speech_stopped", _on_stopped)
+
+        await asyncio.wait_for(fake.replayed.wait(), timeout=5)
+        await asyncio.sleep(0)
+
+        assert len(generations) == 3
+        assert speech_started == 2
+        assert speech_stopped == 2
+        assert await _drain_generation(generations[0]) == ("Let me check.", 1, ["check_times"])
+        assert await _drain_generation(generations[1]) == ("10 AM is open.", 1, [])
+        assert await _drain_generation(generations[2]) == ("You are welcome.", 0, [])
+
+
+async def test_background_reasoning_standalone_idle_and_user_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standalone IDLE closes a waiting generation, and user interruption resets interaction state."""
+    async with _make_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
+    ) as session:
+        generations: list[llm.GenerationCreatedEvent] = []
+        speech_started = 0
+        speech_stopped = 0
+
+        def _on_started(_: llm.InputSpeechStartedEvent) -> None:
+            nonlocal speech_started
+            speech_started += 1
+
+        def _on_stopped(_: llm.InputSpeechStoppedEvent) -> None:
+            nonlocal speech_stopped
+            speech_stopped += 1
+
+        session.on("generation_created", generations.append)
+        session.on("input_speech_started", _on_started)
+        session.on("input_speech_stopped", _on_stopped)
+
+        # Case 1: REQUIRES_ACTION holds generation open, standalone IDLE finishes it
+        session._start_new_generation()
+        session._handle_server_content(
+            _audio_content(
+                output_transcription=types.Transcription(text="Hold on."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.REQUIRES_ACTION,
+            )
+        )
+        assert session._current_generation is not None
+        assert not session._current_generation._done
+        assert speech_stopped == 0
+
+        session._handle_server_content(
+            types.LiveServerContent(interaction_status=types.InteractionStatus.IDLE)
+        )
+        assert session._current_generation._done
+        assert not session._interaction_in_progress
+        assert speech_stopped == 1
+        assert await _drain_generation(generations[0]) == ("Hold on.", 1, [])
+
+        # Case 2: user interruption while waiting between turns closes generation and resets flag
+        session._start_new_generation()
+        session._handle_server_content(
+            _audio_content(
+                output_transcription=types.Transcription(text="Thinking..."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IN_PROGRESS,
+            )
+        )
+        assert session._interaction_in_progress
+        assert not session._current_generation._done
+
+        session._handle_server_content(types.LiveServerContent(interrupted=True))
+        assert not session._interaction_in_progress
+        assert session._current_generation._done
+        assert speech_started == 3
+        assert speech_stopped == 2
+        assert await _drain_generation(generations[1]) == ("Thinking...", 1, [])
+
+
+@pytest.mark.parametrize(
+    "status",
+    [None, types.InteractionStatus.INTERACTION_STATUS_UNSPECIFIED],
+)
+async def test_turn_complete_without_open_interaction_status_closes_immediately(
+    monkeypatch: pytest.MonkeyPatch, status: types.InteractionStatus | None
+) -> None:
+    """Models that omit interaction_status (or send UNSPECIFIED) keep normal turn_complete behavior."""
+    async with _make_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+    ) as session:
+        generations: list[llm.GenerationCreatedEvent] = []
+        session.on("generation_created", generations.append)
+        session._start_new_generation()
+        session._handle_server_content(
+            _audio_content(
+                output_transcription=types.Transcription(text="Done."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=status,
+            )
+        )
+        assert session._current_generation is not None
+        assert session._current_generation._done
+        assert not session._interaction_in_progress
+        assert await _drain_generation(generations[0]) == ("Done.", 1, [])
