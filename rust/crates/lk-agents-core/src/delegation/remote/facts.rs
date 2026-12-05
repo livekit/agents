@@ -62,6 +62,23 @@ pub fn asked_by(task_id: &str) -> String {
     )
 }
 
+/// What the model reads when the person answers a question whose task has ended, both as the
+/// recognition note and as the refusal of a call that forwards that answer.
+pub fn withdrawn_answer(question: &str, state: &lk_agents_abi::a2a_protocol::TaskState) -> String {
+    use lk_agents_abi::a2a_protocol::TaskState;
+    let end = match state {
+        TaskState::Canceled => "was canceled",
+        TaskState::Failed => "failed",
+        TaskState::Rejected => "was rejected",
+        _ => "already finished",
+    };
+    format!(
+        "This human message answers a question that no longer applies ({question:?}): its \
+         request {end}, so the answer cannot be applied. Explain this to the person; do not \
+         forward the answer, and start new work for it only if they ask."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -350,3 +350,142 @@ fn owner_authored_captures_overwrite_model_metadata_and_survive_function_call_ro
     call.extra.insert(INPUT_OFFERS_KEY.into(), json!({"request_id":"invented"}));
     assert!(captured_offers(&call).is_err());
 }
+
+fn present(state: &mut SessionSnapshot, id: &str, text: &str, requests: Vec<InputRequestRef>) {
+    state.chat_history.push(message(id, Role::Assistant, text));
+    crate::session::input::apply(
+        state,
+        vec![SessionInputCommand::Presented { requests, message_id: id.into() }],
+    )
+    .unwrap();
+}
+
+fn flight() -> (SessionSnapshot, InputRequestRef) {
+    let mut state = SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    apply(&mut state, send("start", "Book a flight to Lisbon", None));
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "start".into() });
+    let reference = observe(&mut state, question("question_1", "Which day?")).unwrap();
+    (state, reference)
+}
+
+fn hotel(state: &mut SessionSnapshot) -> InputRequestRef {
+    apply(state, send("hotel", "Find a hotel in Lisbon", None));
+    apply(state, RemoteInput::DispatchStarted { request_id: "hotel".into() });
+    apply(
+        state,
+        RemoteInput::Response {
+            request_id: "hotel".into(),
+            response: Box::new(A2AResponse::Stream(
+                serde_json::from_value(json!({"task":{"id":"hotel", "contextId":"stay",
+                    "status":{"state":"TASK_STATE_INPUT_REQUIRED", "message":{
+                        "messageId":"question_2", "role":"ROLE_AGENT", "parts":[{"text":"Which area?"}]}}}}))
+                .unwrap(),
+            )),
+        },
+    )
+    .unwrap()
+}
+
+fn cancel(state: &mut SessionSnapshot) {
+    observe(
+        state,
+        json!({"task":{"id":"flight", "contextId":"trip", "status":{"state":"TASK_STATE_CANCELED"}}}),
+    );
+}
+
+/// The flight question was presented, the flight was canceled, and the person answers it.
+/// Also returns the offer captured while the question was still open.
+fn withdrawn() -> (SessionSnapshot, InputRequestRef, Vec<InputCandidate>) {
+    let (mut state, reference) = flight();
+    present(
+        &mut state,
+        "presentation",
+        "Which day would you like to fly out?",
+        vec![reference.clone()],
+    );
+    let open = crate::session::input::candidates(&state);
+    cancel(&mut state);
+    state.chat_history.push(message("human", Role::User, "Tuesday"));
+    (state, reference, open)
+}
+
+fn matched(
+    state: &mut SessionSnapshot,
+    candidates: &[InputCandidate],
+    requests: Vec<InputRequestRef>,
+) -> lk_agents_abi::session::InputAdmission {
+    let human = state.chat_history.last().unwrap().clone();
+    let verdict = lk_agents_abi::session::InputRoute::Matched(requests);
+    crate::session::input::route(state, &human, candidates, Some(Ok(verdict))).unwrap()
+}
+
+#[test]
+fn a_withdrawn_question_stays_recognizable_until_answered_or_followed_by_another_question() {
+    let (mut state, reference, _) = withdrawn();
+    let offered = crate::session::input::candidates(&state);
+    assert!(offered.iter().any(|offer| offer.reference == reference && offer.response.is_none()));
+    let mut answered = state.clone();
+    matched(&mut answered, &offered, vec![reference.clone()]);
+    assert!(crate::session::input::candidates(&answered).is_empty());
+    let later = hotel(&mut state);
+    present(&mut state, "later_prompt", "Which area would you like?", vec![later.clone()]);
+    let offered = crate::session::input::candidates(&state);
+    assert_eq!(offered.iter().map(|offer| &offer.reference).collect::<Vec<_>>(), [&later]);
+}
+
+#[test]
+fn an_answer_to_a_withdrawn_question_reserves_nothing_and_says_why() {
+    let (mut state, reference, open) = withdrawn();
+    let admitted = matched(&mut state, &open, vec![reference.clone()]);
+    assert!(admitted.requests.is_empty());
+    assert!(
+        admitted
+            .observation
+            .starts_with("This human message answers a question that no longer applies"),
+        "{}",
+        admitted.observation
+    );
+    assert!(admitted.observation.contains("was canceled"), "{}", admitted.observation);
+    let input =
+        &state.remote_agents[REMOTE].tasks["flight"].input_requests[reference.remote().unwrap().2];
+    assert_eq!(input.state, InputRequestState::Closed);
+    assert_eq!(input.human_response_id.as_deref(), Some("human"));
+    state.chat_history.push(message("later", Role::User, "Tuesday, I said"));
+    assert!(offered(&state).is_empty(), "the next human turn is free");
+}
+
+#[test]
+fn a_call_carrying_a_withdrawn_answer_is_refused_while_other_work_starts() {
+    let (mut state, reference, _) = withdrawn();
+    let offered = crate::session::input::candidates(&state);
+    matched(&mut state, &offered, vec![reference.clone()]);
+    let tuesday = routing(&state, "Tuesday");
+    assert_eq!(tuesday.candidates.len(), 1, "the canceled task carries the withdrawn answer");
+    let refused = admit(&state, &tuesday, Some(Ok(CallRoute::Respond(reference)))).unwrap_err();
+    assert!(refused.to_string().contains("no longer applies"), "{refused}");
+    let porto = routing(&state, "Book a flight to Porto");
+    assert_eq!(admit(&state, &porto, Some(Ok(CallRoute::New))).unwrap(), CallAdmission::New);
+}
+
+#[test]
+fn a_grouped_answer_reserves_the_live_question_and_explains_the_withdrawn_one() {
+    let (mut state, flight) = flight();
+    let stay = hotel(&mut state);
+    present(
+        &mut state,
+        "presentation",
+        "Which day, and which area?",
+        vec![flight.clone(), stay.clone()],
+    );
+    let open = crate::session::input::candidates(&state);
+    cancel(&mut state);
+    state.chat_history.push(message("human", Role::User, "Tuesday, near the river"));
+    let admitted = matched(&mut state, &open, vec![flight, stay.clone()]);
+    assert_eq!(admitted.requests, [stay]);
+    assert!(
+        admitted.observation.starts_with("This human message responds to these presented"),
+        "{}",
+        admitted.observation
+    );
+    assert!(admitted.observation.contains("no longer applies"), "{}", admitted.observation);
+}

@@ -706,7 +706,8 @@ fn a_stale_or_late_detector_cannot_reserve_or_reopen_a_request() {
         );
         let observed = &session.state.remote_agents["flights"].tasks["flight"].input_requests
             [reference.remote().unwrap().2];
-        assert_eq!(observed.human_response_id, None);
+        // an answer to the ended task's question is recorded for its explanation, never reserved
+        assert_eq!(observed.human_response_id.as_deref(), (!cancel).then_some("reply"));
         assert_eq!(
             observed.state,
             if cancel { InputRequestState::Open } else { InputRequestState::Closed }

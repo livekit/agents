@@ -64,8 +64,8 @@ pub fn offered(state: &SessionSnapshot) -> Vec<InputCandidate> {
 }
 
 /// `offered` for a known human turn, which the snapshot may not hold yet. Only that turn's own
-/// forwarded responses are offered: an answer an earlier turn already sent is not a response
-/// to this one, so a correction cannot be recognized as its duplicate.
+/// forwarded or withdrawn responses are offered: an answer an earlier turn already sent is not
+/// a response to this one, so a correction cannot be recognized as its duplicate.
 pub fn offered_to(
     state: &SessionSnapshot,
     human: &lk_agents_abi::ChatMessage,
@@ -74,11 +74,14 @@ pub fn offered_to(
     for (remote_id, remote) in &state.remote_agents {
         for (task_id, task) in &remote.tasks {
             for (request_id, input) in &task.input_requests {
-                if !matches!(
+                let forwarded = matches!(
                     input.state,
                     InputRequestState::Responding | InputRequestState::Responded
-                ) || input.human_response_id.as_deref() != Some(human.id.as_str())
-                    || input.response_message_id.is_none()
+                ) && input.response_message_id.is_some();
+                let withdrawn = input.state == InputRequestState::Closed
+                    && task.task.status.state.is_terminal();
+                if !(forwarded || withdrawn)
+                    || input.human_response_id.as_deref() != Some(human.id.as_str())
                 {
                     continue;
                 }
@@ -217,28 +220,37 @@ pub fn admit(
             if owner != request.remote_id {
                 return Err(invalid("the response belongs to another remote"));
             }
-            let offered = request
+            let (question, offered) = request
                 .candidates
                 .iter()
                 .filter(|candidate| &candidate.task == task)
                 .flat_map(|candidate| &candidate.responses)
                 .find(|candidate| candidate.reference == reference)
-                .and_then(|candidate| candidate.response.as_ref())
+                .and_then(|candidate| Some((&candidate.question, candidate.response.as_ref()?)))
                 .ok_or_else(|| invalid("the response was not offered to this model turn"))?;
-            let saved = remote
+            let (saved_task, saved) = remote
                 .filter(|_| request.selected_task.as_ref().is_none_or(|selected| selected == task))
                 .and_then(|remote| remote.tasks.get(&task.task_id))
                 .filter(|saved| saved.task.context_id == task.context_id)
                 .and_then(|saved| {
-                    saved.input_requests.get(reference.remote().expect("remote checked").2)
+                    Some((
+                        saved,
+                        saved.input_requests.get(reference.remote().expect("remote checked").2)?,
+                    ))
                 })
-                .filter(|input| {
-                    matches!(
-                        input.state,
-                        InputRequestState::Responding | InputRequestState::Responded
-                    ) && input.human_response_id.as_deref() == Some(offered.id.as_str())
+                .filter(|(_, input)| {
+                    input.human_response_id.as_deref() == Some(offered.id.as_str())
                 })
                 .ok_or_else(|| invalid("the offered input occurrence changed or was consumed"))?;
+            // an answer to a question whose task has ended is explained, never sent or started
+            let end = &saved_task.task.status.state;
+            if saved.state == InputRequestState::Closed && end.is_terminal() {
+                return Err(invalid(&super::facts::withdrawn_answer(question, end)));
+            }
+            if !matches!(saved.state, InputRequestState::Responding | InputRequestState::Responded)
+            {
+                return Err(invalid("the offered input occurrence changed or was consumed"));
+            }
             let current = state.chat_history.iter().find(|message| {
                 message.id == offered.id && message.role == lk_agents_abi::Role::User
             });

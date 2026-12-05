@@ -129,7 +129,29 @@ pub fn route(
             if unique(&requests).is_ok()
                 && requests.iter().all(|reference| offered.contains_key(reference)) =>
         {
-            let commands = requests
+            // an answer to a question whose task has ended reserves nothing; it is explained
+            let mut withdrawn = Vec::new();
+            let mut live = Vec::new();
+            for reference in requests {
+                let ended = reference.remote().and_then(|(remote_id, task, request_id)| {
+                    let saved = state
+                        .remote_agents
+                        .get(remote_id)?
+                        .tasks
+                        .get(&task.task_id)
+                        .filter(|saved| saved.task.context_id == task.context_id)?;
+                    let input = saved.input_requests.get(request_id)?;
+                    (input.state == InputRequestState::Closed
+                        && saved.task.status.state.is_terminal()
+                        && input.human_response_id.as_ref().is_none_or(|id| *id == message_id))
+                    .then(|| saved.task.status.state.clone())
+                });
+                match ended {
+                    Some(end) => withdrawn.push((reference, end)),
+                    None => live.push(reference),
+                }
+            }
+            let commands = live
                 .iter()
                 .map(|reference| match &offered[reference] {
                     Some(previous_message_id) => SessionInputCommand::Correct {
@@ -146,17 +168,32 @@ pub fn route(
             let selected = apply(state, commands);
             match selected {
                 Ok(()) => {
-                    let observation = format!(
-                        "This human message responds to these presented input requests: {}. \
-                     The responses are reserved; they are not proof of remote delivery. \
-                     Use the matching remote tool to forward a reserved remote response \
-                     through its existing task; do not start it again as separate work. \
-                     Continue handling the entire message, including any other topic. \
-                     Recognition is not approval for a business operation.",
-                        serde_json::to_string(&requests).expect("input references serialize"),
-                    );
-                    accepted = requests;
-                    observation
+                    let mut notes = Vec::new();
+                    if !live.is_empty() {
+                        notes.push(format!(
+                            "This human message responds to these presented input requests: {}. \
+                         The responses are reserved; they are not proof of remote delivery. \
+                         Use the matching remote tool to forward a reserved remote response \
+                         through its existing task; do not start it again as separate work. \
+                         Continue handling the entire message, including any other topic. \
+                         Recognition is not approval for a business operation.",
+                            serde_json::to_string(&live).expect("input references serialize"),
+                        ));
+                    }
+                    for (reference, end) in &withdrawn {
+                        if let Ok(Target::Remote(input)) = target(state, reference) {
+                            input.human_response_id = Some(message_id.clone());
+                        }
+                        let question = candidates
+                            .iter()
+                            .find(|candidate| &candidate.reference == reference)
+                            .map_or("", |candidate| candidate.question.as_str());
+                        notes.push(crate::delegation::remote::facts::withdrawn_answer(
+                            question, end,
+                        ));
+                    }
+                    accepted = live;
+                    notes.join(" ")
                 }
                 Err(_) => "The selected input requests changed. Keep them pending and clarify; \
                     do not guess a destination or forward an answer automatically."
@@ -394,6 +431,29 @@ fn retain(
 /// a later decision; lacking a tool cannot turn a clear earlier answer into unrelated input.
 pub fn candidates(state: &SessionSnapshot) -> Vec<InputCandidate> {
     let mut candidates = Vec::new();
+    // a question whose task has ended stays recognizable until answered or followed by another
+    let presentations: BTreeSet<&str> = state
+        .frames
+        .values()
+        .flat_map(|agent| agent.input_requests.values())
+        .filter_map(|input| input.presented_message_id.as_deref())
+        .chain(
+            state
+                .remote_agents
+                .values()
+                .flat_map(|remote| remote.tasks.values())
+                .flat_map(|task| task.input_requests.values())
+                .filter_map(|input| input.presented_message_id.as_deref()),
+        )
+        .collect();
+    let newest = state
+        .chat_history
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == Role::Assistant && presentations.contains(message.id.as_str())
+        })
+        .map(|message| message.id.as_str());
     for (agent_id, agent) in &state.frames {
         for (request_id, input) in &agent.input_requests {
             let response = match input.state {
@@ -449,6 +509,13 @@ pub fn candidates(state: &SessionSnapshot) -> Vec<InputCandidate> {
                             continue;
                         };
                         Some(response.clone())
+                    }
+                    InputRequestState::Closed
+                        if task.task.status.state.is_terminal()
+                            && input.human_response_id.is_none()
+                            && input.presented_message_id.as_deref() == newest =>
+                    {
+                        None
                     }
                     _ => continue,
                 };
