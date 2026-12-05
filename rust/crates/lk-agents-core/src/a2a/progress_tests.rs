@@ -27,3 +27,32 @@ fn silent_progress_remains_sdk_working_status_without_a_conversational_wakeup() 
         assert_eq!(flagged, reply_required);
     }
 }
+
+#[test]
+fn an_answer_unlike_its_streamed_text_replaces_it() {
+    let mut publication = Publication::new("art_stream".into());
+    let mut events: Vec<_> = publication.announce("task", "trip", 0).into_iter().collect();
+    for delta in ["Searching.", "Booked."] {
+        let token = TurnEvent::Token { task_id: "task".into(), delta: delta.into() };
+        events.extend(publication.event(&token, "trip", "msg".into(), 0));
+    }
+    let mut row = TaskRow {
+        task_id: "task".into(),
+        partition_key: "desk".into(),
+        pos: 1,
+        name: None,
+        message_id: None,
+        status: StoredState::Completed,
+        updated_at_ms: 0,
+        data: Default::default(),
+        internal: None,
+    };
+    let answer = crate::a2a::outcome::artifact(&"Booked.".into(), "art_1".into());
+    row.data.artifacts = Some(vec![answer]);
+    events.extend(publication.finish(&crate::a2a::result_for(row, "trip", None), "trip", 0));
+
+    let mut reply = crate::a2a::client::ReplyState::new(None);
+    let settled = events.into_iter().filter_map(|event| reply.accept(event).unwrap()).last();
+
+    assert_eq!(settled.unwrap().text, "Booked.");
+}

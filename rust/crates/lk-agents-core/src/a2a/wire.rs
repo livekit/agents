@@ -299,10 +299,16 @@ impl Publication {
             events.push(if streamed {
                 artifact(&row.task_id, context, &self.artifact_id, None, true, true)
             } else {
+                let mut answer = answer.clone();
+                // an answer unlike the streamed text replaces it rather than standing beside it
+                if !self.text.is_empty() {
+                    answer.artifact_id.clone_from(&self.artifact_id);
+                    answer.name = Some(lk_agents_abi::a2a::metadata::ANSWER_ARTIFACT_NAME.into());
+                }
                 StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
                     task_id: row.task_id.clone(),
                     context_id: context.into(),
-                    artifact: answer.clone(),
+                    artifact: answer,
                     append: Some(false),
                     last_chunk: Some(true),
                     metadata: None,
