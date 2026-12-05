@@ -1,6 +1,7 @@
 //! A task driver serializes exchange replacement, native continuations and reconciliation.
 
 use super::*;
+use lk_agents_core::a2a::client::ClientError;
 
 impl Delegation {
     fn check_configuration(&self, existing: &dyn RemoteTaskDriver) -> Result<(), AgentClientError> {
@@ -12,25 +13,22 @@ impl Delegation {
         Ok(())
     }
 
+    /// The peer's acknowledgement; an error is the client's own, before any frame arrived.
     pub(super) async fn send(
         &mut self,
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
-    ) -> Result<Option<Owned<Reply>>, AgentClientError> {
+    ) -> Result<Reply, ClientError> {
         let message = MessageInput::Message(Box::new(message));
-        let message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
+        let message = lk_agents_net::a2a_client::host::message_to_wire(message)
+            .map_err(|error| ClientError::InvalidInput(error.to_string()))?;
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
             origin,
             input_request,
         );
-        let reply = self
-            .client
-            .send_observed(message, None, None, None, &self.request.cx, observer)
-            .await
-            .map_err(AgentClientError::from)?;
-        self.claim_reply(reply).await
+        self.client.send_observed(message, None, None, None, &self.request.cx, observer).await
     }
 
     /// `None` means the peer admitted work onto an already-owned task. Its duplicate local
@@ -111,19 +109,16 @@ impl Delegation {
                 )
                 .await
             }
-            driver::Message::Resume { request_id, request, streaming, input_request } => {
-                match self.observer_for_input(request_id, command.origin, input_request) {
-                    Some(observer) => match self
-                        .client
-                        .resume_send(*request, streaming, &self.request.cx, observer)
-                        .await
-                    {
-                        Ok(reply) => self.claim_reply(reply).await,
-                        Err(error) => Err(error.into()),
-                    },
-                    None => Err(protocol("a recovered send needs its native owner")),
+            driver::Message::Resume { request_id, request, streaming, input_request } => match self
+                .observer_for_input(request_id, command.origin, input_request)
+            {
+                Some(observer) => {
+                    self.client.resume_send(*request, streaming, &self.request.cx, observer).await
                 }
-            }
+                None => {
+                    Err(ClientError::Protocol("a recovered send needs its native owner".into()))
+                }
+            },
             driver::Message::Reconcile => {
                 if let Some(previous) = previous {
                     close_observation(previous).await?;
@@ -138,6 +133,14 @@ impl Delegation {
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")
             }
+        };
+        let sent = match sent {
+            Ok(reply) => self.claim_reply(reply).await,
+            // a refusal before any frame is definite: the task never took the message
+            Err(ClientError::Rpc { message, .. }) => Err(AgentClientError::InvalidInput(
+                lk_agents_core::delegation::remote::facts::not_taken(&message),
+            )),
+            Err(error) => Err(error.into()),
         };
         drop(response_claim);
         match sent {

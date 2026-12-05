@@ -647,7 +647,10 @@ impl Delegation {
                     default_context,
                 )?;
                 let input = self.interaction.0.lock().policy.snapshot().input_request;
-                let sent = self.send(message, None, input).await;
+                let sent = match self.send(message, None, input).await {
+                    Ok(reply) => self.claim_reply(reply).await,
+                    Err(error) => Err(error.into()),
+                };
                 drop(self.response_claim.take());
                 match sent {
                     Ok(observed) => *reply = observed,

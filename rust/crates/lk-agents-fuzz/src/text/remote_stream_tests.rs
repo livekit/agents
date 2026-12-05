@@ -5,6 +5,7 @@
 use super::bound_cancellation::invocation;
 use super::*;
 use futures_util::StreamExt as _;
+use lk_agents_abi::a2a::client::AgentClientError;
 use lk_agents_abi::a2a::remote::{RemoteEvent, RemoteInteraction as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::session::remote::{RemoteAgentView as _, RemoteTaskView as _};
@@ -465,7 +466,23 @@ async fn follow_up(follow_up: FollowUp) {
         refused = &mut change => refused,
         result = &mut running => panic!("the change was never answered: {result:?}"),
     };
-    assert!(refused.is_err(), "the peer took no change");
+    let reason = match follow_up {
+        FollowUp::Refused => Some("the task is running; send to it when it asks or ends"),
+        FollowUp::Ended => Some("a follow-up to a terminal task must start a new task"),
+        FollowUp::Unanswered => None,
+    };
+    match reason {
+        Some(reason) => assert!(
+            matches!(&refused, Err(AgentClientError::InvalidInput(text))
+                if *text == lk_agents_core::delegation::remote::facts::not_taken(reason)),
+            "a refusal before any frame is definite, and the model reads the peer's reason: \
+             {refused:?}"
+        ),
+        None => assert!(
+            matches!(refused, Err(AgentClientError::Provider(_))),
+            "an unacknowledged change stays uncertain: {refused:?}"
+        ),
+    }
     peer.release();
     let result = running.await;
     let Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } }) = result else {

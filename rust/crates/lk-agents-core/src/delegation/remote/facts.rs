@@ -54,6 +54,15 @@ pub fn running(task_id: Option<&str>, request: &str) -> String {
     }
 }
 
+/// What the model reads when the remote task refused a follow-up before taking it, for the
+/// peer's `reason`: true whether that task is running, waiting or ended.
+pub fn not_taken(reason: &str) -> String {
+    format!(
+        "The remote task did not take this message ({reason}); nothing reached it. Whatever \
+         the task produces still arrives through its original call."
+    )
+}
+
 /// Appended to a remote question's recorded output: the task that asked it.
 pub fn asked_by(task_id: &str) -> String {
     format!(
