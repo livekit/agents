@@ -604,11 +604,19 @@ impl AgentRun {
                     a.calls.progress(call, message.clone(), silent, &mut fx);
                 }
                 if self.live_tools {
+                    // the model reads that the tool still runs; braces in the tool's words stay
+                    let rendered = match self.phase.acting().and_then(|a| a.calls.item(call)) {
+                        Some(item) => lk_agents_abi::llm::provider_format::tools::UPDATE_TEMPLATE
+                            .replace("{function_name}", &item.name)
+                            .replace("{call_id}", &item.call_id)
+                            .replace("{message}", &message),
+                        None => message.clone(),
+                    };
                     self.tool_settled(
                         call,
                         ToolOutcome::Update {
-                            raw: message.clone(),
-                            message,
+                            raw: message,
+                            message: rendered,
                             reply_required: !silent,
                         }
                         .into(),

@@ -153,6 +153,72 @@ fn value(text: &str) -> ToolOutcome {
     ToolOutcome::Value { text: text.into(), reply_required: true, verbatim: false, more: None }
 }
 
+fn released(config: SessionConfig, words: &str) -> (Driver, FunctionCall) {
+    let mut driver = driver(config);
+    driver.send(SessionEvent::Start(message("human", Role::User, "Reserve a room.")));
+    driver.reply("", &[("book", json!({"nights":2}))]);
+    driver.prepare(json!({"nights":2}));
+    let (_, body, call) = body(&driver);
+    driver.run(agent_run::AgentRunEvent::ToolProgress {
+        call: body,
+        message: words.into(),
+        silent: false,
+    });
+    (driver, call)
+}
+
+#[test]
+fn a_released_local_tool_reads_as_still_running() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    config.agents.get_mut("desk").unwrap().agent_tools.clear();
+    let (driver, call) = released(config, "Checking {call_id} rooms.");
+    let (_, chat_ctx) = driver.request();
+    let expected = "The tool `book` has updated, message: Checking {call_id} rooms.\nThe task is \
+                    still running, so DON'T make up or give information not included in the \
+                    message above."
+        .to_string();
+    let output = chat_ctx.items.iter().find_map(|item| match item {
+        ChatItem::FunctionCallOutput(output) if output.id == call.output_id() => {
+            Some(&output.output)
+        }
+        _ => None,
+    });
+    assert_eq!(output, Some(&expected));
+}
+
+#[test]
+fn a_live_desk_refuses_a_same_argument_call_while_the_first_runs_detached() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    let desk = config.agents.get_mut("desk").unwrap();
+    desk.agent_tools.clear();
+    desk.definition.tools[0].on_duplicate = DuplicateMode::Reject;
+    desk.definition.tools[0].duplicate_scope = DuplicateScope::NameAndArgs;
+    let (mut driver, _) = released(config, "Checking.");
+    driver.reply("", &[("book", json!({"nights":2}))]);
+    driver.prepare(json!({"nights":2}));
+    let executed = driver
+        .effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                SessionEffect::Run { effect: agent_run::AgentRunEffect::ToolExecute { .. }, .. }
+            )
+        })
+        .count();
+    assert_eq!(executed, 1);
+    assert!(driver.effects.iter().any(|effect| matches!(
+        effect,
+        SessionEffect::Run {
+            effect: agent_run::AgentRunEffect::RenderToolHandlingTemplate {
+                template: lk_agents_abi::agent::ToolTemplate::DuplicateReject { .. },
+                ..
+            },
+            ..
+        }
+    )));
+}
+
 fn root_body() -> (Driver, String, agent_run::CallId, FunctionCall) {
     let mut config = config(false, ChatHistory::Fresh, false);
     config.agents.get_mut("desk").unwrap().agent_tools.clear();

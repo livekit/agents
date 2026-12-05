@@ -8,11 +8,13 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
 import httpx
 
 from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
+from livekit.agents._generated.tool_context import UPDATE_TEMPLATE
 from livekit.agents.a2a import A2ASessionContext
 from livekit.agents.llm import ChatContext
 from livekit.agents.storage import ContextStore
@@ -212,6 +214,29 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+async def test_a_released_tool_reads_as_still_running_while_its_caller_reads_the_words(
+    a2a_door: Door,
+) -> None:
+    """After the first update releases its step, the model reads the update template; the A2A
+    caller reads the tool's own words."""
+    service = BookingService()
+    agent = front_desk(service)
+    model = cast(FakeLLM, agent.llm)
+    async with (
+        a2a_door(handler_for(agent), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: service.acknowledged.is_set(), "the released step was not answered")
+        call = next(i for i in model.requests[-1].items if i.type == "function_call")
+        output = next(i for i in model.requests[-1].items if i.type == "function_call_output")
+        assert output.output == UPDATE_TEMPLATE.format(
+            function_name="reserve", call_id=call.call_id, message="Checking the booking service."
+        )
+        assert booking.progress() == ["Checking the booking service."]
+        service.gate.set()
+        await until(lambda: booking.reader.done(), "the booking task did not settle on release")
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(
