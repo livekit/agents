@@ -453,6 +453,8 @@ pub struct TaskMachine {
     failing: Option<Failing>,
     /// The row a reader brought: its answer when the take fails.
     read: Option<Box<TaskRow>>,
+    /// The run failed its tasks, was dropped or raised.
+    cancels_execution: bool,
 }
 
 impl TaskMachine {
@@ -503,6 +505,7 @@ impl TaskMachine {
             turn: None,
             failing: None,
             read: None,
+            cancels_execution: false,
         }
     }
 
@@ -549,6 +552,11 @@ impl TaskMachine {
     /// The step the machine is in, for a log line: it carries no operation's payload.
     pub fn phase(&self) -> impl std::fmt::Debug {
         self.phase
+    }
+
+    /// Whether the managed execution is cancelled rather than closed: the run did not end well.
+    pub fn cancels_execution(&self) -> bool {
+        self.cancels_execution
     }
 
     pub fn wake_at(&self) -> Option<Duration> {
@@ -599,6 +607,7 @@ impl TaskMachine {
             Ok(None) => Vec::new(),
             Err(finish) => {
                 self.phase = Phase::Finished;
+                self.cancels_execution |= !matches!(finish, Finish::Answer(_));
                 vec![A2aTaskEffect::Finished(match finish {
                     Finish::Answer(answer) => Ok(*answer),
                     Finish::Error(error) => Err(error.into()),
@@ -727,6 +736,7 @@ impl TaskMachine {
     }
 
     fn drop_uncertain(&mut self) -> Operation {
+        self.cancels_execution = true;
         self.phase = Phase::Uncertain;
         Operation::DropUncertain
     }

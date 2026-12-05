@@ -466,6 +466,18 @@ fn a_handler_error_while_a_source_finalizes_fails_every_open_sources_task() {
     assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
 }
 
+/// The tasks the run failed would read `failed` while their handlers still act.
+#[test]
+fn a_failed_run_cancels_its_managed_execution() {
+    let (mut machine, source) = owner();
+    at_commit(&mut machine, &source);
+    assert!(!machine.cancels_execution());
+
+    machine.fail(StorageError::Invalid("refused".into()), Duration::ZERO).unwrap();
+
+    assert!(machine.cancels_execution());
+}
+
 /// The committing source left the open sources when it returned, and a later pickup replaced
 /// its row's: its task still fails with the commit.
 #[test]

@@ -64,15 +64,17 @@ impl ManagedOwner {
                 .cloned()
         });
         let mut settling = Box::pin(async move {
-            let close = match port {
-                Some(port) if cancel => {
-                    if let Some(live) = &port.live {
-                        live.cancel.cancel();
-                    }
-                    true
+            let close = if cancel {
+                if let Some(live) = port.as_ref().and_then(|port| port.live.as_ref()) {
+                    live.cancel.cancel();
                 }
-                Some(port) => port.close_live_owner().await.is_ok(),
-                None => true,
+                task.cancel();
+                true
+            } else {
+                match port {
+                    Some(port) => port.close_live_owner().await.is_ok(),
+                    None => true,
+                }
             };
             task.await.is_ok() && close
         });

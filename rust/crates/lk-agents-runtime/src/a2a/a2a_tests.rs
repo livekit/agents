@@ -1008,21 +1008,40 @@ async fn a_failed_turn_releases_its_lease_before_its_execution_settles() {
     fx.cleanup(&[&s]).await;
 }
 
-/// A failed turn's managed execution still settling at the teardown deadline is left to finish,
-/// never cancelled.
+/// A failed turn's tasks read `failed`: its managed execution is cancelled, not left to act.
 #[tokio::test(start_paused = true)]
-async fn a_managed_execution_still_settling_at_the_deadline_is_not_cancelled() {
+async fn a_failed_turns_managed_execution_is_cancelled() {
     let fx = Backend::Sqlite.fixture(None).await;
     let (s, faults) = fx.faulty_thread_on(lk_agents_storage::testing::tasks()).await;
     faults.fail_next_commit(lk_agents_storage::testing::WriteFault::RefuseTooLarge);
     let outcome = Arc::new(Mutex::new(None));
     let host = Fake::new(Behavior::Settling { output: "done", outcome: outcome.clone() });
     let desk = turn(&s, host, Some(Policy::Live));
+    let run = desk.run(a2a("hello", "m1", None, None), Some("AST_1".into()));
 
-    let r = desk.run(a2a("hello", "m1", None, None), Some("AST_1".into())).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(15), run).await.expect("the turn returns");
     tokio::time::sleep(Duration::from_secs(60)).await;
 
-    assert_eq!(r.task.status, TaskState::Failed);
+    assert_eq!(r.unwrap().task.status, TaskState::Failed);
+    assert_eq!(*outcome.lock(), Some("cancelled"));
+    fx.cleanup(&[&s]).await;
+}
+
+/// A turn that ended well leaves its managed execution, still settling at the teardown
+/// deadline, to finish.
+#[tokio::test(start_paused = true)]
+async fn a_managed_execution_still_settling_at_the_deadline_is_left_to_finish() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let (s, _) = fx.faulty_thread_on(lk_agents_storage::testing::tasks()).await;
+    let outcome = Arc::new(Mutex::new(None));
+    let host = Fake::new(Behavior::Settling { output: "done", outcome: outcome.clone() });
+    let desk = turn(&s, host, Some(Policy::Live));
+    let run = desk.run(a2a("hello", "m1", None, None), Some("AST_1".into()));
+
+    let r = tokio::time::timeout(Duration::from_secs(15), run).await.expect("the turn returns");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    assert_eq!(r.unwrap().task.status, TaskState::Completed);
     assert_eq!(*outcome.lock(), Some("ended"));
     fx.cleanup(&[&s]).await;
 }

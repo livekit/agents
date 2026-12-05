@@ -44,6 +44,7 @@ impl TaskMachine {
     /// its drain picked up and, live, every open source's task and the one settling or committing.
     /// They fail while the run still holds the partition: a holder taking it would find them `working`.
     pub(super) fn fail_run(&mut self) -> Operation {
+        self.cancels_execution = true;
         self.answer = None;
         let own = self.task_id.clone();
         let mut owed = std::mem::take(&mut self.task_ids);
