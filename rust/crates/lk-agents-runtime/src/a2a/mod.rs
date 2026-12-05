@@ -354,8 +354,14 @@ impl Turn {
         loop {
             match effects.pop() {
                 Some(A2aTaskEffect::Execute { id, operation }) => {
+                    // the variant's name only, formatted only when it can be logged
+                    let kind =
+                        log::log_enabled!(target: lk_agents_abi::LOG_TARGET, log::Level::Debug)
+                            .then(|| format!("{operation:?}"));
                     let result = self.execute(&mut call, machine, operation).await;
-                    if result.is_err() {
+                    if let Err(error) = &result {
+                        let kind = kind.as_deref().and_then(|k| k.split(['(', ' ', '{']).next());
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, "A2A {} on {} failed: {error}", kind.unwrap_or("operation"), self.partition_key);
                         self.close_handler(&mut call).await;
                     }
                     effects = machine.handle(
@@ -364,16 +370,26 @@ impl Turn {
                     );
                 }
                 Some(A2aTaskEffect::Finished(answer)) => {
-                    if !call.managed.settled(answer.is_err()).await {
+                    let ended = if answer.is_ok() { "ok" } else { "error" };
+                    log::debug!(target: lk_agents_abi::LOG_TARGET, "A2A turn on {} ends ({ended}); settling its managed execution", self.partition_key);
+                    // nothing renews the lease from here: it goes before any wait
+                    drop((call.run.take(), call.lease.take()));
+                    let deadline = self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
+                    let settled = tokio::select! {
+                        biased;
+                        settled = call.managed.settled(answer.is_err()) => settled,
+                        () = self.clock.wait_until(deadline) => false,
+                    };
+                    if !settled {
                         log::warn!(target: lk_agents_abi::LOG_TARGET,
                             "the managed text execution ended without its cleanup receipt");
                     }
                     let now = elapsed();
-                    let Call { holder, run, lease, mut submitted, .. } = call;
+                    let Call { holder, mut submitted, .. } = call;
                     if let (Ok(_), Some(submitted)) = (&answer, submitted.as_mut()) {
                         submitted.answered = true;
                     }
-                    drop((run, lease, submitted));
+                    drop(submitted);
                     if !holder.wait_released(&*self.clock).await {
                         log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
                     }

@@ -527,6 +527,15 @@ impl Run {
     fn settle(&self, out: &Result<Committed, StorageError>, after: LeaseAfterCommit) {
         let Some(lease) = &self.lease else { return };
         lease.stop();
+        let (run_id, partition_key) = (&self.run_id, self.partition_key.name());
+        match out {
+            Ok(_) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, "run {run_id} on {partition_key}: commit applied; its lease renewal stops");
+            }
+            Err(error) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, "run {run_id} on {partition_key}: commit failed: {error}; its lease renewal stops");
+            }
+        }
         if out.is_ok() && after == LeaseAfterCommit::Release {
             lease.mark_released();
         }

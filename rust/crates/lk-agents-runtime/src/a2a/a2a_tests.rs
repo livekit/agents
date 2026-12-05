@@ -14,7 +14,7 @@ use lk_agents_abi::a2a::turn::HandlerPort;
 use lk_agents_abi::a2a::turn::TurnContext;
 use lk_agents_abi::errors::{HostError, HostErrorKind, ProviderError};
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
-use lk_agents_abi::{Clock, Spawner};
+use lk_agents_abi::{Clock, Spawner, SpawnerExt};
 use lk_agents_core::a2a::{
     DebounceSpec, HandlerOutput, PendingCall, Policy, PolicySpec, TurnHost, TurnOptions, TurnResult,
 };
@@ -165,6 +165,8 @@ enum Behavior {
     Ask,
     /// Checkpoints as before a model request, reports nothing for three seconds, returns the text.
     Silent(&'static str),
+    /// Leaves its partition a managed execution that never ends, returns the text.
+    Lingering(&'static str),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,6 +317,11 @@ impl Fake {
             Behavior::Silent(output) => {
                 turn.checkpoint().await;
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(text(output))
+            }
+            Behavior::Lingering(output) => {
+                let execution = spawner()().unwrap().spawn(std::future::pending::<()>());
+                turn.retain_session(execution).expect("a live partition owner");
                 Ok(text(output))
             }
             Behavior::Ask => {
@@ -955,6 +962,27 @@ async fn a_refused_commit_fails_the_original_task_storage_unavailable() {
         );
         fx.cleanup(&[&s]).await;
     }
+}
+
+/// A turn that ends holding its lease releases it before it waits on a managed execution, and
+/// stops waiting at the teardown deadline: the lease never lapses unrenewed under a live worker.
+/// Real time: the database's waits are real, and a paused clock would run the timeout past them.
+#[tokio::test]
+async fn a_failed_turn_releases_its_lease_before_its_execution_settles() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let (s, faults) = fx.faulty_thread().await;
+    faults.fail_next_commit(lk_agents_storage::testing::WriteFault::RefuseTooLarge);
+    let host = Fake::new(Behavior::Lingering("done"));
+    let desk = turn(&s, host, Some(Policy::Live));
+    let run = desk.run(a2a("hello", "m1", None, None), Some("AST_1".into()));
+
+    let r = tokio::time::timeout(Duration::from_secs(15), run).await.expect("the turn returns");
+
+    assert_eq!(r.unwrap().task.status, TaskState::Failed);
+    let partition = s.partition(PARTITION_KEY).info().await.unwrap().unwrap();
+    assert_eq!(partition.lease_expires_at_ms, 0, "released, not left to lapse");
+    assert!(history_texts(&s).await.is_empty(), "nothing written after the refusal");
+    fx.cleanup(&[&s]).await;
 }
 
 /// A live turn that reports nothing for longer than the owner's inbox poll is still its owner's:
