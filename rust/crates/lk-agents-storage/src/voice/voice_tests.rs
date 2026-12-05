@@ -941,6 +941,44 @@ async fn an_in_flight_receipt_does_not_turn_our_previous_write_into_a_foreign_ed
     fixture.cleanup(&[]).await;
 }
 
+/// A save captured before our commit still recognises the row that commit wrote.
+#[tokio::test]
+async fn a_save_from_before_our_commit_accepts_the_row_it_wrote() {
+    use lk_agents_abi::storage::voice::{VoiceConversationBoundary, VoiceConversationProgress};
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let store = VoiceStore::bound(
+        fixture.storage.clone(),
+        fixture.thread_id.clone(),
+        "desk".into(),
+        None,
+        Cx::NONE,
+    )
+    .await
+    .unwrap();
+    let before = store.acquire(1, VoiceHistory::new(Vec::new())).await.unwrap();
+    let mut reply =
+        ChatMessage::text("reply", Role::Assistant, "Your table is booked.", std::time::UNIX_EPOCH);
+    // its shortest decimal form has a significand above 2^53
+    reply.metrics.tts_node_ttfb = Some(0.10850024223327637);
+    let mut spoken = before;
+    spoken.items = vec![ChatItem::Message(reply)];
+    store.finish(Some(1), 1, spoken.clone()).await.unwrap();
+    // the person's first words are captured before the commit's receipt reaches the session
+    let input = ChatMessage::text("input", Role::User, "Four for Saturday", std::time::UNIX_EPOCH);
+    store
+        .conversation(VoiceConversationProgress {
+            sequence: 2,
+            agent: "desk".into(),
+            history: spoken,
+            pending_user_turns: vec![input],
+            boundary: VoiceConversationBoundary::Progress,
+        })
+        .await
+        .expect("our own committed row is not another writer's edit");
+    store.aclose().await.unwrap();
+    fixture.cleanup(&[]).await;
+}
+
 /// agent-db evicting the database idle refuses the turn's commit in flight unapplied (`retry`)
 /// and closes the socket: the commit is sent again on the redialed socket and the turn settles,
 /// so the call goes on. Before, the refusal ended the call as a storage failure.

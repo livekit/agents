@@ -636,6 +636,12 @@ mod tests {
     }
 
     #[test]
+    fn a_json_column_reads_back_the_float_it_was_written_with() {
+        let cell = SqlValue::json(&0.10850024223327637_f64);
+        assert_eq!(Value::from_cell(&cell).unwrap(), serde_json::json!(0.10850024223327637_f64));
+    }
+
+    #[test]
     fn placeholders_are_fields_and_sent_numbered() {
         assert!(placeholders_are("x = :a AND y = :b AND z = :a", &["a", "b"]));
         assert!(!placeholders_are("x = :a", &["a", "b"]), "an unused field");
