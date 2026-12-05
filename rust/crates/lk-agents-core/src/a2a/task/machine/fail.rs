@@ -211,14 +211,9 @@ impl TaskMachine {
                 }
             }
             (Phase::Turn(_) | Phase::Live(_), _) => {
-                // its owed tasks fail, unless it was cancelled or lost its partition or thread
-                let fail_task = !matches!(
-                    error,
-                    StorageError::Cancelled(_)
-                        | StorageError::NotFound(_)
-                        | StorageError::LeaseLost(_)
-                        | StorageError::VersionConflict { .. }
-                );
+                // its owed tasks fail, unless it was cancelled or its thread is gone
+                let fail_task =
+                    !matches!(error, StorageError::Cancelled(_) | StorageError::NotFound(_));
                 let outcome = match error {
                     StorageError::Cancelled(_) => RunOutcome::Canceled,
                     _ => RunOutcome::Failed,

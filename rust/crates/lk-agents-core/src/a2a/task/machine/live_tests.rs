@@ -466,21 +466,6 @@ fn a_handler_error_while_a_source_finalizes_fails_every_open_sources_task() {
     assert_eq!(failed_tasks(next), ["task_B", "task_C"]);
 }
 
-/// A holder that took the partition may be working those rows: the run abandons, and the next
-/// holder fails what it left `worker-lost`.
-#[test]
-fn a_run_that_lost_its_partition_fails_no_task() {
-    let fenced = StorageError::VersionConflict { partition_key: "desk".into(), expected: 1 };
-    for error in [StorageError::LeaseLost("lapsed".into()), fenced] {
-        let (mut machine, _) = owner();
-        three_sources(&mut machine);
-
-        let next = machine.fail(error, Duration::ZERO).unwrap();
-
-        assert!(matches!(next, Some(Operation::Abandon { .. })), "{next:?}");
-    }
-}
-
 /// The tasks the run failed would read `failed` while their handlers still act.
 #[test]
 fn a_failed_run_cancels_its_managed_execution() {
