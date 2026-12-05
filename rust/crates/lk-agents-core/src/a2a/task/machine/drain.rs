@@ -123,7 +123,7 @@ impl TaskMachine {
             answer_task,
             lease: LeaseAfterCommit::Keep,
             drained_id: self.rows.last().map(|r| r.id),
-            relay: false,
+            relay: None,
         }
     }
 

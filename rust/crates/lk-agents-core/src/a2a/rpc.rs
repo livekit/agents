@@ -418,9 +418,9 @@ pub fn listed(
     wire::success(id, result, None)
 }
 
-/// What a message naming `taskId` meets before its turn: a task not in the thread is not found,
-/// a terminal one takes no follow-up. Off `live` the message must [`continues`] the task of this
-/// partition; on `live` its turn decides.
+/// What a message naming `taskId` meets before its turn: a task not in this endpoint's partition
+/// is not found, a terminal one takes no follow-up. Off `live` the message must [`continues`] the
+/// task; on `live` its turn decides.
 ///
 /// [`continues`]: crate::a2a::continues
 pub fn follow_up(
@@ -432,11 +432,12 @@ pub fn follow_up(
 ) -> Result<(), DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
+        Some(row) if row.partition_key != partition_key => {
+            let message = format!("task {} is not served by this endpoint", task.id);
+            Err(wire::frame(failure(id, rpc_error(error_code::TASK_NOT_FOUND, message)), None))
+        }
         Some(row) if row.terminal() => Err(ended_task(id)),
-        Some(row)
-            if policy != crate::a2a::Policy::Live
-                && !(row.partition_key == partition_key && crate::a2a::continues(row, policy)) =>
-        {
+        Some(row) if policy != crate::a2a::Policy::Live && !crate::a2a::continues(row, policy) => {
             let message = "the task is running; send to it when it asks or ends";
             Err(wire::frame(
                 failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
@@ -755,6 +756,27 @@ mod tests {
         }
         assert!(admitted(&waiting, Policy::Queue));
         assert!(!admitted(&waiting, Policy::Concurrent));
+    }
+
+    /// A task of another partition of the thread is not this endpoint's to continue.
+    #[test]
+    fn a_follow_up_to_another_partitions_task_is_not_found() {
+        let task = TaskRef { id: "AST_1".into(), context_id: "AT_1".into() };
+        let running = lk_agents_abi::storage::thread::TaskWrite {
+            task_id: "AST_1".into(),
+            status: TaskState::Working,
+            message_id: Some("m".into()),
+            name: None,
+            data: Default::default(),
+            internal: None,
+        }
+        .row("other");
+
+        for policy in [Policy::Live, Policy::Queue] {
+            let refused = follow_up(JsonRpcId::Number(1), &task, Some(&running), "desk", policy);
+            let error = serde_json::from_str::<Value>(&refused.unwrap_err().json).unwrap();
+            assert_eq!(error["error"]["code"], json!(error_code::TASK_NOT_FOUND), "{policy:?}");
+        }
     }
 
     // Catches: a `reject` partition answering INTERNAL_ERROR, which hides the task the client must

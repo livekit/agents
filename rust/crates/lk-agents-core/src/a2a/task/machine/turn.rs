@@ -47,6 +47,8 @@ pub(super) struct Turning {
     joined: bool,
     /// The message's correlation, staged before the handler runs.
     staged: Stage,
+    /// The words this turn wrote on a joined task another source holds.
+    pub(super) relay: Option<String>,
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
     pub(super) output: Option<HandlerOutput>,
@@ -78,6 +80,7 @@ impl TaskMachine {
             continued: None,
             joined: false,
             staged: Stage::default(),
+            relay: None,
             user_message: None,
             stop: None,
             output: None,
@@ -204,7 +207,7 @@ impl TaskMachine {
                         answer_task: Some(turn.answer_task),
                         lease: LeaseAfterCommit::Release,
                         drained_id: None,
-                        relay: false,
+                        relay: None,
                     }
                 }
             }
@@ -328,9 +331,9 @@ impl TaskMachine {
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
         // a released tool body, or another source of a joined task, runs on under this owner
-        let held = live
-            && (self.live.report.as_ref().is_some_and(|report| report.working)
-                || self.turn.as_ref().is_some_and(|turn| self.joins_held(turn)));
+        let joined_held = self.turn.as_ref().is_some_and(|turn| self.joins_held(turn));
+        let held =
+            live && (self.live.report.as_ref().is_some_and(|report| report.working) || joined_held);
         let own_task = self.task_id.clone();
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -356,6 +359,16 @@ impl TaskMachine {
             Ok(settled) => settled,
             Err(error) => return self.fail(error, now),
         };
+        let wrote = settled.transitions.iter().find(|t| t.task_id == turn.answer_task);
+        let status = wrote.and_then(|t| t.patch.status_message.as_ref());
+        turn.relay = status.filter(|_| joined_held).map(|message| {
+            message
+                .parts
+                .iter()
+                .filter_map(lk_agents_abi::a2a_protocol::Part::as_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.
         let own_continuation =

@@ -445,20 +445,11 @@ fn task_of(event: &StreamResponse) -> &str {
 }
 
 /// `first` holds the lane; a message naming its task while it works is sent: both responses.
-async fn change_first(door: &Door) -> (a2a::Task, super::Response, super::Response) {
+async fn change_first(door: &Door, method: &str) -> (a2a::Task, super::Response, super::Response) {
     let (first, task) = running_first(door).await;
     let change = json!({"message": {"messageId": "change", "contextId": task.context_id, "taskId": task.id, "role": "ROLE_USER", "parts": [{"text": "change"}]}});
-    let change = door
-        .dispatch(
-            body("SendStreamingMessage", change),
-            principal(true),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await;
+    let change =
+        door.dispatch(body(method, change), principal(true), None, None, None, None, None).await;
     (task, first, change)
 }
 
@@ -495,7 +486,7 @@ async fn a_change_to_a_running_live_task_streams_that_task(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (task, _first, change) = change_first(&door).await;
+    let (task, _first, change) = change_first(&door, "SendStreamingMessage").await;
 
     let events = joined_events(&host, &change).await;
 
@@ -510,7 +501,7 @@ async fn a_joined_turns_text_is_not_streamed_as_its_tasks_answer(backend: Backen
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (_, _first, change) = change_first(&door).await;
+    let (_, _first, change) = change_first(&door, "SendStreamingMessage").await;
 
     let events = joined_events(&host, &change).await;
 
@@ -532,7 +523,7 @@ async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (_, _first, change) = change_first(&door).await;
+    let (_, _first, change) = change_first(&door, "SendStreamingMessage").await;
 
     let events = joined_events(&host, &change).await;
 
@@ -546,12 +537,13 @@ async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
     store.close().await;
 }
 
-/// A change admitted while its task runs, whose task ends before the owner picks it up.
-async fn a_change_racing_the_tasks_end_is_refused(backend: Backend) {
+/// A change sent by `method` and admitted while its task runs, whose task ends before the owner
+/// picks it up: its answer is the refusal, its receipt is rejected and no handler runs it.
+async fn a_change_racing_the_tasks_end(backend: Backend, method: &str) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = live_door(&store, host.clone());
-    let (task, first, change) = change_first(&door).await;
+    let (task, first, change) = change_first(&door, method).await;
     let thread = store.storage.open(&task.context_id).await.unwrap();
     let partition = thread.partition("desk");
     let receipt = tokio::time::timeout(Duration::from_secs(5), async {
@@ -583,12 +575,21 @@ async fn a_change_racing_the_tasks_end_is_refused(backend: Backend) {
     store.close().await;
 }
 
+async fn a_change_racing_the_tasks_end_is_refused(backend: Backend) {
+    a_change_racing_the_tasks_end(backend, "SendStreamingMessage").await;
+}
+
+/// Without a stream the JSON-RPC answer is the refusal, not the rejected receipt.
+async fn a_sent_change_racing_the_tasks_end_is_refused(backend: Backend) {
+    a_change_racing_the_tasks_end(backend, "SendMessage").await;
+}
+
 /// On a `queue` door a message naming a task a turn is running is refused at once.
 async fn a_change_to_a_running_queued_task_is_refused(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let host = Arc::new(Gated::default());
     let door = door(&store, host.clone());
-    let (task, _first, change) = change_first(&door).await;
+    let (task, _first, change) = change_first(&door, "SendStreamingMessage").await;
 
     let frame = tokio::time::timeout(Duration::from_secs(5), change.next())
         .await
@@ -1043,6 +1044,7 @@ lk_agents_storage::contract!(
     a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
     a_joined_turns_text_reaches_its_task_as_progress,
     a_change_racing_the_tasks_end_is_refused,
+    a_sent_change_racing_the_tasks_end_is_refused,
     a_change_to_a_running_queued_task_is_refused,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,

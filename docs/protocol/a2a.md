@@ -177,8 +177,9 @@ completed result becomes an artifact only when an actual task owns it; otherwise
 a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-A message with `taskId` on a terminal task is rejected; create new work in the same context,
-optionally using `referenceTaskIds`, rather than reopening it.
+A message with `taskId` is rejected on a terminal task, and off a `live` endpoint on a task that
+is not waiting for its input (a `concurrent` endpoint takes none); for an ended task, create new
+work in the same context, optionally using `referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 

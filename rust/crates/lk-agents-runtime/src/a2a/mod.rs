@@ -481,11 +481,10 @@ impl Turn {
                     if row.terminal() || row.status == TaskState::InputRequired {
                         let result = result_for(row.clone(), thread_id, Some(run_id));
                         hub.finish(thread_id, &result).await;
-                    } else if let (true, Some(status)) = (relay, &row.data.status_message) {
-                        let text = status.parts.iter().filter_map(a2a::Part::as_text);
+                    } else if let Some(text) = relay {
                         let event = lk_agents_abi::a2a::turn::TurnEvent::Progress {
                             task_id: row.task_id.clone(),
-                            text: text.collect::<Vec<_>>().join("\n"),
+                            text,
                             reply_required: true,
                         };
                         hub.event(thread_id, &event).await;

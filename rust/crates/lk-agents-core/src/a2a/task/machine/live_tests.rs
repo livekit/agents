@@ -466,6 +466,22 @@ fn a_joined_turn_cannot_end_the_task_another_source_runs() {
     assert!(!task.patch.answered);
 }
 
+/// A joined turn that raised wrote nothing on the task another source runs: nothing is relayed.
+#[test]
+fn a_held_joined_turn_that_raises_relays_nothing() {
+    let (mut machine, _) = owner();
+    let change = join(&mut machine).message.id;
+    let output = Box::new(HandlerOutput { error: Some("boom".into()), ..Default::default() });
+    let raised = HandlerEvent::LiveOutput { request_id: change, output };
+    assert!(matches!(step(&mut machine, Completion::Event(raised)), Operation::Stage(_)));
+
+    let Operation::Commit { relay, .. } = step(&mut machine, Completion::Done) else {
+        panic!("the settled turn commits")
+    };
+
+    assert_eq!(relay, None);
+}
+
 #[test]
 fn the_original_source_still_ends_a_task_a_change_joined() {
     let (mut machine, original) = owner();

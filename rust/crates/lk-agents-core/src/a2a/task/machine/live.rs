@@ -258,7 +258,7 @@ impl TaskMachine {
                     answer_task: None,
                     lease: LeaseAfterCommit::Keep,
                     drained_id: Some(self.picked),
-                    relay: false,
+                    relay: None,
                 }));
             }
             return Ok(Some(self.wait_live()));
@@ -311,13 +311,12 @@ impl TaskMachine {
     /// `worker-lost` then, while an answered one is skipped.
     pub(super) fn commit_live_turn(&mut self) -> Operation {
         let turn = self.turn.take();
-        let relay = turn.as_ref().is_some_and(|turn| self.joins_held(turn));
         self.phase = Phase::Live(LiveStep::Commit);
         Operation::Commit {
+            relay: turn.as_ref().and_then(|turn| turn.relay.clone()),
             answer_task: turn.map(|turn| turn.answer_task),
             lease: LeaseAfterCommit::Keep,
             drained_id: self.live.turns.is_empty().then_some(self.picked),
-            relay,
         }
     }
 
