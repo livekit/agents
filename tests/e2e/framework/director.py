@@ -76,10 +76,17 @@ class Task:
         self._cancelled = asyncio.Event()  # its desk tool saw its run cancelled
         self._steps: asyncio.Queue[Step] = asyncio.Queue()
         self._handed: Step | None = None
+        self._stepping = 0  # tool calls waiting for their next step
         self._arrived = asyncio.Event()
 
     def __repr__(self) -> str:
         return f"{self.desk.name}#{self.number}"
+
+    @property
+    def waits(self) -> bool:
+        """Its tool returned a question and was not called since."""
+        handed = self._handed
+        return self._stepping == 0 and handed is not None and handed.kind == "ask"
 
     @property
     def lineage(self) -> list[Task]:
@@ -183,7 +190,11 @@ class Task:
         # the tool asking again means the step it was handed is done
         if self._handed is not None and not self._handed.done.done():
             self._handed.done.set_result(None)
-        step = await self._steps.get()
+        self._stepping += 1
+        try:
+            step = await self._steps.get()
+        finally:
+            self._stepping -= 1
         self._handed = step
         if step.kind in ("ask", "result", "fail", "delegate"):
             step.done.set_result(None)
