@@ -63,7 +63,9 @@ impl Session {
                 .and_then(|live| live.output_source(&(invocation_id.clone(), call)))
                 .map(|(frame, execution)| (frame.clone(), execution.to_owned()))
                 .ok_or(SayOutcome::Failed)?;
-            let id = self.mint("say");
+            // an item id of its own: a provider groups assistant messages by the part before `/`
+            self.state.next_id += 1;
+            let id = lk_agents_abi::types::ids::short("item", self.id_seed, self.state.next_id);
             let at = self.stamp(now);
             Ok((source, execution, call, ChatMessage::text(id, Role::Assistant, text, at)))
         })();

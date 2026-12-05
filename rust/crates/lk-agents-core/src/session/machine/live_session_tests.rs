@@ -673,3 +673,66 @@ fn a_joined_turn_reports_working_only_for_its_own_bodies() {
     assert_eq!(source, change);
     assert!(!working);
 }
+
+fn say(driver: &mut Driver, owner: &str, call: agent_run::CallId, output: u64, text: &str) {
+    let output = agent_run::ToolOutputId(output);
+    for event in [
+        agent_run::AgentRunEvent::ToolOutputRequested {
+            output,
+            call: Some(call),
+            text: text.into(),
+            stream: false,
+        },
+        agent_run::AgentRunEvent::ToolOutputDelivered {
+            output,
+            outcome: lk_agents_abi::agent::run::SayOutcome::Delivered,
+        },
+    ] {
+        driver.send(SessionEvent::Run { invocation_id: owner.into(), event });
+    }
+}
+
+/// Start the desk's next turn and format its model request as a provider groups it.
+fn assert_next_request_formats(driver: &mut Driver, said: &[&str]) {
+    let next = message("next", Role::User, "Anything else?");
+    let effects = driver.session.admit_live(origin("next"), next, Ts::ZERO).unwrap();
+    driver.effects.extend(effects);
+    let (_, chat_ctx) = driver.request();
+    for words in said {
+        assert!(chat_ctx.items.iter().any(|item| {
+            item.as_message()
+                .is_some_and(|message| message.raw_text_content().as_deref() == Some(*words))
+        }));
+    }
+    crate::llm::provider_format::group_tool_calls(chat_ctx.items.iter()).unwrap();
+}
+
+#[test]
+fn a_released_body_that_speaks_twice_leaves_a_formattable_context() {
+    let (mut driver, owner, body, _) = root_body();
+    say(&mut driver, &owner, body, 1, "Charged $480.");
+    say(&mut driver, &owner, body, 2, "Receipt R1.");
+    assert_next_request_formats(&mut driver, &["Charged $480.", "Receipt R1."]);
+}
+
+#[test]
+fn two_released_bodies_that_each_speak_leave_a_formattable_context() {
+    let (mut driver, booking, first, _) = root_body();
+    let flight = message("flight", Role::User, "Book a flight.");
+    let effects = driver.session.admit_live(origin("flight"), flight, Ts::ZERO).unwrap();
+    driver.effects.extend(effects);
+    driver.reply("", &[("book", json!({"nights":3}))]);
+    driver.prepare(json!({"nights":3}));
+    let (owner, second, _) = body(&driver);
+    driver.run(agent_run::AgentRunEvent::ToolProgress {
+        call: second,
+        message: "Checking.".into(),
+        silent: false,
+    });
+    driver.reply("I'm checking.", &[]);
+    let (turn, _, _) = last_turn(&driver);
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    say(&mut driver, &booking, first, 1, "Charged $480.");
+    say(&mut driver, &owner, second, 2, "Charged $360.");
+    assert_next_request_formats(&mut driver, &["Charged $480.", "Charged $360."]);
+}
