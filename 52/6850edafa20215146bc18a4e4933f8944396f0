@@ -1,0 +1,19 @@
+examples/warm-transfer/README.md
+  s_8f7009b9aae336::t_066a1c195922fd 145-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "526850edafa20215146bc18a4e4933f8944396f0",
+  "prompts": {},
+  "sessions": {
+    "s_8f7009b9aae336": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24833-94d1-72a0-be4c-b733223e52d4",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
