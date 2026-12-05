@@ -359,6 +359,60 @@ fn a_fresh_owner_fails_a_working_row_worker_lost() {
         if failed.len() == 1 && failed[0].0 == "task_dead"));
 }
 
+/// `source` releases a body and its turn's commit is sent.
+fn at_commit(machine: &mut TaskMachine, source: &str) {
+    let release = LiveTurnReport { working: true, ..report(source) };
+    step(machine, Completion::Event(HandlerEvent::Managed(Box::new(release))));
+    assert!(matches!(step(machine, Completion::Done), Operation::Commit { .. }));
+}
+
+fn failed_storage_unavailable(next: &Operation, task: &str) -> bool {
+    matches!(next, Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
+        if failed.len() == 1 && failed[0].0 == task)
+}
+
+/// The owner still holds the partition: it fails its task and answers it, as a run does.
+#[test]
+fn a_live_commit_that_did_not_apply_fails_its_task() {
+    let (mut machine, source) = owner();
+    at_commit(&mut machine, &source);
+
+    let next = machine.fail(StorageError::Invalid("refused".into()), Duration::ZERO).unwrap();
+
+    assert_eq!(next, Some(Operation::Pickup("task_A".into())));
+    let next = step(&mut machine, Completion::Picked(Some(TaskState::Working)));
+    assert!(failed_storage_unavailable(&next, "task_A"));
+    assert_eq!(step(&mut machine, Completion::Done), Operation::ReadTask("task_A".into()));
+}
+
+#[test]
+fn an_uncertain_live_commit_drops_the_run() {
+    let (mut machine, source) = owner();
+    at_commit(&mut machine, &source);
+    let lost = StorageError::Uncertain(lk_agents_abi::storage::Unacknowledged::sent("lost"));
+
+    let next = machine.fail(lost, Duration::ZERO).unwrap();
+
+    assert_eq!(next, Some(Operation::DropUncertain));
+}
+
+/// Another open source's task fails with it: nobody else would answer it but a takeover.
+#[test]
+fn a_live_commit_that_did_not_apply_fails_every_open_sources_task() {
+    let (mut machine, source) = owner();
+    assert_eq!(
+        poll(&mut machine, &[(1, "task_A"), (2, "task_B")], 1),
+        Operation::Pickup("task_B".into())
+    );
+    open_turn(&mut machine, "task_B");
+    at_commit(&mut machine, &source);
+
+    let next = machine.fail(StorageError::Invalid("refused".into()), Duration::ZERO).unwrap();
+
+    assert!(failed_storage_unavailable(&next.expect("an operation"), "task_B"));
+    assert_eq!(step(&mut machine, Completion::Done), Operation::Pickup("task_A".into()));
+}
+
 /// The owner of `owner()` picks up row 2, a change naming `task_A` while it works, and opens
 /// the change's handler: its source and the task it runs on.
 fn join(machine: &mut TaskMachine) -> Handle {

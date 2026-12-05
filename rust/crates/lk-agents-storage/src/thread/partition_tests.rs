@@ -262,6 +262,20 @@ async fn a_pickup_refused_unapplied_is_sent_again() {
     assert_eq!(row.status, TaskState::Working);
 }
 
+/// A failed run fails only what still works: a task that already ended stays as it is.
+#[tokio::test(start_paused = true)]
+async fn an_ended_task_is_never_failed_as_an_orphan() {
+    let db = database();
+    let partition_key = handle(&db).await.partition(PARTITION_KEY);
+    partition_key.submit(&crate::thread::tests::submitted("AST_1")).await.unwrap();
+    partition_key.cancel_task("AST_1", Default::default()).await.unwrap();
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+
+    assert!(!partition_key.fail_orphan("AST_1", &failed).await.unwrap());
+    let row = partition_key.task("AST_1").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Canceled);
+}
+
 #[tokio::test(start_paused = true)]
 async fn checkpoint_lost_ack_retries_once_and_abort_keeps_the_committed_prefix() {
     use livekit_protocol::agent::ChatRole;

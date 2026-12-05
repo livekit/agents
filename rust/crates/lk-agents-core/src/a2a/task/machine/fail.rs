@@ -3,6 +3,7 @@ use std::time::Duration;
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::thread::{RunOutcome, TaskReason};
 
+use super::live::LiveStep;
 use super::{
     AfterAbandon, Answer, Completion, Finish, Operation, Path, Phase, RUNS_FOR_REJECT, Recovery,
     RunStep, TaskMachine, answered,
@@ -192,8 +193,14 @@ impl TaskMachine {
                     ..answer
                 })));
             }
-            // a commit: the turn's, a drain's, or the close of a run with nothing of its own
-            (Phase::Run { step: RunStep::Commit, .. } | Phase::Closing(_), _) => {
+            // a commit: the turn's, a drain's, a live lane's, or the close of a run with nothing
+            // of its own
+            (
+                Phase::Run { step: RunStep::Commit, .. }
+                | Phase::Closing(_)
+                | Phase::Live(LiveStep::Commit | LiveStep::Close),
+                _,
+            ) => {
                 self.answer = None;
                 match error {
                     // an outcome unknown at the deadline is not a failure: the message's task
@@ -201,8 +208,14 @@ impl TaskMachine {
                     // takes the partition fails it `worker-lost` if it never applied
                     StorageError::Uncertain(_) => self.drop_uncertain(),
                     // the save was refused, whatever the reason: the message's own task fails;
-                    // its staged changes are absent, so a question it answered still waits
+                    // its staged changes are absent, so a question it answered still waits.
+                    // A live lane's open sources' tasks fail with it.
                     _ => {
+                        for turn in self.live.turns.values() {
+                            if !self.task_ids.contains(&turn.answer_task) {
+                                self.task_ids.push(turn.answer_task.clone());
+                            }
+                        }
                         self.error = Some(error);
                         self.fail_run()
                     }

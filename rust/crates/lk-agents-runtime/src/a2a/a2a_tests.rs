@@ -925,16 +925,20 @@ lk_agents_storage::contract!(
 
 /// A save refused past its resends fails the original task `storage-unavailable`, its staged
 /// changes absent: no new task, no answer in the history. A save refused as too large does too:
-/// it reached the client as the raw `TooLarge`, the task left `working`.
+/// it reached the client as the raw `TooLarge`, the task left `working`. A live owner's save
+/// does the same.
 #[tokio::test(start_paused = true)]
 async fn a_refused_commit_fails_the_original_task_storage_unavailable() {
     use lk_agents_storage::testing::WriteFault;
-    for fault in [WriteFault::RefuseEvery, WriteFault::RefuseTooLarge] {
+    let cases = [Policy::Queue, Policy::Live].into_iter().flat_map(|policy| {
+        [(policy, WriteFault::RefuseEvery), (policy, WriteFault::RefuseTooLarge)]
+    });
+    for (policy, fault) in cases {
         let fx = Backend::Sqlite.fixture(None).await;
         let (s, faults) = fx.faulty_thread().await;
         faults.fail_next_commit(fault);
         let host = Fake::new(Behavior::Echo);
-        let r = turn(&s, host, Some(Policy::Queue))
+        let r = turn(&s, host, Some(policy))
             .run(a2a("hello", "m1", None, None), Some("AST_1".into()))
             .await
             .unwrap();
