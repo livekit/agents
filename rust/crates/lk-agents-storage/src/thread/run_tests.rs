@@ -861,6 +861,33 @@ async fn a_stale_scope_write_is_refused_as_a_version_conflict() {
     fixture.cleanup(&[&thread]).await;
 }
 
+/// A stale scope write that would store what is already stored writes nothing; the run commits.
+#[tokio::test]
+async fn a_stale_scope_write_equal_to_the_stored_scope_writes_nothing() {
+    use lk_agents_abi::storage::context::{ContextScope, ContextScopeWrite};
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let thread = fixture.thread().await;
+    let owner = crate::Holder::new("owner");
+    let write = || {
+        let mut scope = ContextScope { scope_id: "root".into(), revision: 1, ..Default::default() };
+        scope.fields.insert("draft".into(), json!("same"));
+        vec![ContextScopeWrite { expected_revision: 0, scope }]
+    };
+    let mut first =
+        thread.partition(PARTITION_KEY).open(RunOptions::new("r1", ""), &owner).await.unwrap();
+    first.stage_scopes(write());
+    first.commit(CommitOptions::default()).await.unwrap();
+    let mut stale =
+        thread.partition(PARTITION_KEY).open(RunOptions::new("r2", ""), &owner).await.unwrap();
+    stale.stage_scopes(write());
+
+    stale.commit(CommitOptions::default()).await.expect("nothing stored changes");
+
+    assert_eq!(thread.partition(PARTITION_KEY).info().await.unwrap().unwrap().version, 2);
+    assert_eq!(thread.context_scopes(PARTITION_KEY).await.unwrap()[0].revision, 1);
+    fixture.cleanup(&[&thread]).await;
+}
+
 #[tokio::test]
 async fn session_checkpoints_keep_ownership_and_do_not_commit_application_saves() {
     let fixture = Backend::Sqlite.fixture(None).await;

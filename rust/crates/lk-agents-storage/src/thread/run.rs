@@ -363,11 +363,22 @@ impl Run {
     }
 
     /// The run's writes, as the core composes them. Under the lease the run's loaded scopes are
-    /// the stored ones: a scope write staged at another revision is refused before it is sent.
+    /// the stored ones: a scope write staged at another revision is refused before it is sent,
+    /// unless it would store the loaded scope as it is, and then it writes nothing.
     pub fn writes(&self, opts: CommitOptions) -> Result<Commit, StorageError> {
-        for write in self.scope_writes.iter().filter(|_| self.lease.is_some()) {
+        let mut scope_writes = Vec::with_capacity(self.scope_writes.len());
+        for write in &self.scope_writes {
             let loaded = self.context_scopes.iter().find(|s| s.scope_id == write.scope.scope_id);
-            if loaded.map_or(0, |scope| scope.revision) != write.expected_revision {
+            let stale = self.lease.is_some()
+                && loaded.map_or(0, |scope| scope.revision) != write.expected_revision;
+            if !stale {
+                scope_writes.push(write.clone());
+                continue;
+            }
+            let unchanged = loaded.is_some_and(|scope| {
+                ContextScope { revision: write.scope.revision, ..scope.clone() } == write.scope
+            });
+            if !unchanged {
                 return Err(StorageError::VersionConflict {
                     partition_key: self.partition_key.name().to_owned(),
                     expected: write.expected_revision,
@@ -393,7 +404,7 @@ impl Run {
             answer_task: opts.answer_task,
         })?;
         commit.context_scopes = self.context_scopes.clone();
-        commit.scope_writes = self.scope_writes.clone();
+        commit.scope_writes = scope_writes;
         commit.app_writes = self.app_writes.clone();
         if let Some(state) = &commit.state {
             let (packed, items) =
