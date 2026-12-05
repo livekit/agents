@@ -214,8 +214,13 @@ impl TaskMachine {
                 // too large). The host passes only storage errors and cancellation through (its
                 // handler's other exceptions are the output's `error`): a cancellation ends the
                 // run `canceled`, and a thread that is gone has no task to fail.
-                let fail_task =
-                    !matches!(error, StorageError::Cancelled(_) | StorageError::NotFound(_));
+                let fail_task = !matches!(
+                    error,
+                    StorageError::Cancelled(_)
+                        | StorageError::NotFound(_)
+                        | StorageError::LeaseLost(_)
+                        | StorageError::VersionConflict { .. }
+                );
                 let outcome = match error {
                     StorageError::Cancelled(_) => RunOutcome::Canceled,
                     _ => RunOutcome::Failed,
