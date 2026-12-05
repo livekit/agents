@@ -213,7 +213,7 @@ def _route(
 def _route_input(director: Director, agent: str, prompt: dict[str, Any]) -> dict[str, Any]:
     """Pick the presented questions the tasks the person answers asked; a cancelled task's
     question may be offered or not. A desk's router is not told which task a message came
-    on, so for a message on a task it is offered that task's questions only."""
+    on, so for a message on a task it is given that task's questions and dialogue only."""
     text = prompt["latest_message"]
     utterance = _routed_utterance(director, text, prompt["history"])
     if utterance.unclear:
@@ -227,6 +227,14 @@ def _route_input(director: Director, agent: str, prompt: dict[str, Any]) -> dict
             raise PolicyFailure(
                 f"the {agent} desk's router is offered {questions} for {text!r}, which came on "
                 f"{len(on)} task(s): nothing in the request says which task it came on"
+            )
+        mine = {message for task in on for message in task.messages}
+        told = {entry["text"] for entry in prompt["history"]}
+        others = [t.messages[0] for t in served - on if t.messages and t.messages[0] not in mine]
+        if on and told & set(others):
+            raise PolicyFailure(
+                f"the {agent} desk's router judges {text!r}, which came on {sorted(map(str, on))}, "
+                f"with another task's request in its history: {sorted(told & set(others))}"
             )
     picked: list[int] = []
     unoffered: list[Task] = []
