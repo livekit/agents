@@ -196,6 +196,7 @@ impl Session {
         now: Ts,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
         let active_id = self.state.active_frame_id.clone();
+        let execution = self.state.execution_id.clone();
         let stamp = self.stamp(now);
         let fallback = match &result.outcome {
             RunOutcome::InputRequired(_)
@@ -227,7 +228,7 @@ impl Session {
             _ => None,
         };
         for requirement in &result.input_requirements {
-            let reference = retain_input(frame, requirement, stamp);
+            let reference = retain_input(frame, requirement, &execution, stamp);
             if let Some(message_id) = requirement.presentation_message_id.as_ref().filter(|id| {
                 frame.visible_dialogue.iter().any(|message| {
                     message.id == **id
@@ -248,16 +249,18 @@ impl Session {
         // Framework read-backs and a structured child's own question have no tool-body
         // requirement. They still own an input occurrence, under the same delivery rules.
         if let (Some(id), RunOutcome::InputRequired(question)) = (fallback, &result.outcome) {
+            let mut source_message = lk_agents_abi::ChatMessage::text(
+                &id,
+                lk_agents_abi::Role::Assistant,
+                &question.question,
+                stamp,
+            );
+            crate::agent_run::execution::ask(&mut source_message, &execution);
             frame.input_requests.insert(
                 id.clone(),
                 lk_agents_abi::session::AgentInputRequest {
                     state: lk_agents_abi::session::InputRequestState::Open,
-                    source_message: lk_agents_abi::ChatMessage::text(
-                        &id,
-                        lk_agents_abi::Role::Assistant,
-                        &question.question,
-                        stamp,
-                    ),
+                    source_message,
                     response_message: None,
                     origin: result.pending_call.as_ref().map(|call| {
                         lk_agents_abi::session::ToolCallRef {
@@ -432,19 +435,22 @@ impl Session {
 pub(super) fn retain_input(
     frame: &mut SessionFrame,
     requirement: &lk_agents_abi::agent::run::RunInputRequirement,
+    execution: &str,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
     requirement.input_request.clone().unwrap_or_else(|| {
         let id = format!("{}/input/{}", requirement.invocation_id, requirement.call.id);
         frame.input_requests.entry(id.clone()).or_insert_with(|| {
+            let mut source_message = lk_agents_abi::ChatMessage::text(
+                id.clone(),
+                lk_agents_abi::Role::Assistant,
+                &requirement.question,
+                stamp,
+            );
+            crate::agent_run::execution::ask(&mut source_message, execution);
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
-                source_message: lk_agents_abi::ChatMessage::text(
-                    id.clone(),
-                    lk_agents_abi::Role::Assistant,
-                    &requirement.question,
-                    stamp,
-                ),
+                source_message,
                 response_message: None,
                 origin: Some(lk_agents_abi::session::ToolCallRef {
                     agent_id: frame.id.value.clone(),

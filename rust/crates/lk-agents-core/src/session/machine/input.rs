@@ -13,7 +13,7 @@ impl Session {
     ) {
         let human = crate::session::live::FrozenHuman {
             message,
-            candidates: self.input_candidates(),
+            candidates: self.input_candidates(self.turn_task()),
             offered: crate::delegation::remote::routing::offered(&self.state),
             history: self.state.chat_history.clone(),
         };
@@ -121,7 +121,45 @@ impl Session {
         input::route(&mut self.state, &request.message, &request.candidates, verdict)
             .map_err(|error| StorageError::Invalid(error.0))
     }
-    pub fn input_candidates(&self) -> Vec<InputCandidate> {
-        input::candidates(&self.state)
+    /// A message on a task that asked a question still open is offered only that task's own
+    /// questions; any other message, with or without a task, is offered every question.
+    pub fn input_candidates(&self, task: Option<&str>) -> Vec<InputCandidate> {
+        use lk_agents_abi::session::{InputRequestRef, InputRequestState};
+        let candidates = input::candidates(&self.state);
+        let asked = |input: &lk_agents_abi::session::AgentInputRequest| {
+            crate::agent_run::execution::asked(&input.source_message)
+        };
+        let Some(task) = task.filter(|task| {
+            self.state.frames.values().flat_map(|frame| frame.input_requests.values()).any(
+                |input| {
+                    matches!(input.state, InputRequestState::Open | InputRequestState::Responding)
+                        && asked(input).as_deref() == Some(*task)
+                },
+            )
+        }) else {
+            return candidates;
+        };
+        candidates
+            .into_iter()
+            .filter(|candidate| match &candidate.reference {
+                InputRequestRef::Agent { agent_id, request_id } => self
+                    .state
+                    .frames
+                    .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
+                    .and_then(|frame| frame.input_requests.get(request_id))
+                    .and_then(asked)
+                    .is_none_or(|asker| asker == task),
+                InputRequestRef::RemoteTask { .. } => true,
+            })
+            .collect()
+    }
+
+    /// The task the current human turn came on: its live source's, else this request's.
+    pub(super) fn turn_task(&self) -> Option<&str> {
+        self.live
+            .as_ref()
+            .and_then(|live| live.origin())
+            .map(|origin| origin.execution_id.as_str())
+            .or(self.task_id.as_deref())
     }
 }

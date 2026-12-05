@@ -173,14 +173,25 @@ pub fn route(
                 Ok(()) => {
                     let mut notes = Vec::new();
                     if !live.is_empty() {
+                        let answered: Vec<_> = live
+                            .iter()
+                            .map(|reference| {
+                                let question = candidates
+                                    .iter()
+                                    .find(|candidate| &candidate.reference == reference)
+                                    .map_or("", |candidate| candidate.question.as_str());
+                                serde_json::json!({"request": reference, "question": question})
+                            })
+                            .collect();
                         notes.push(format!(
-                            "This human message responds to these presented input requests: {}. \
+                            "This human message responds to these presented input requests, \
+                         each with the question it answers: {}. \
                          The responses are reserved; they are not proof of remote delivery. \
                          Use the matching remote tool to forward a reserved remote response \
                          through its existing task; do not start it again as separate work. \
                          Continue handling the entire message, including any other topic. \
                          Recognition is not approval for a business operation.",
-                            serde_json::to_string(&live).expect("input references serialize"),
+                            serde_json::to_string(&answered).expect("input references serialize"),
                         ));
                     }
                     for (reference, end) in &ended {

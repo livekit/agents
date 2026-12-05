@@ -13,6 +13,7 @@ pub(super) mod tool_output;
 impl Session {
     pub fn new(config: SessionConfig, input: SessionInput) -> Result<Self, RoutingError> {
         config.validate()?;
+        let task_id = input.task_id.clone();
         let mut state = match input.state {
             Some(mut state) => {
                 if state.session_id != input.session_id {
@@ -70,6 +71,7 @@ impl Session {
             wall: input.wall,
             cleanup_timeout: input.cleanup_timeout,
             delegated: input.delegated,
+            task_id,
             checkpoints: false,
             persistence_failure: None,
             closing: false,
@@ -238,7 +240,7 @@ impl Session {
                 // question. Later observations cannot turn this human message into its answer.
                 let human = crate::session::live::FrozenHuman {
                     message,
-                    candidates: self.input_candidates(),
+                    candidates: self.input_candidates(self.turn_task()),
                     offered: crate::delegation::remote::routing::offered(&self.state),
                     history: self.state.chat_history.clone(),
                 };
@@ -820,12 +822,13 @@ impl Session {
                     let history = invocation.run.progress_history();
                     let mut approvals = self.approvals(invocation, &history);
                     let stamp = self.stamp(now);
+                    let execution = self.state.execution_id.clone();
                     let frame = self.active_frame_mut();
                     frame.history = history;
                     continuation::retain_approvals(&mut approvals, &frame.pending_calls);
                     frame.pending_calls = approvals;
                     for requirement in &input_requirements {
-                        continuation::retain_input(frame, requirement, stamp);
+                        continuation::retain_input(frame, requirement, &execution, stamp);
                     }
                 }
                 self.failure_input_requirements = input_requirements;

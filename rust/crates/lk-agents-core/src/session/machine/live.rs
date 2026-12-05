@@ -58,7 +58,7 @@ impl Session {
         }
         let human = FrozenHuman {
             message,
-            candidates: self.input_candidates(),
+            candidates: self.input_candidates(Some(&origin.execution_id)),
             offered: crate::delegation::remote::routing::offered(&self.state),
             history: self.state.chat_history.clone(),
         };

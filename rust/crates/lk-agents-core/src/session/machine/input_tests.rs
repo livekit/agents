@@ -242,7 +242,7 @@ fn task_continuation_uses_saved_context_without_consuming_a_question() {
 fn recognition_requires_actual_delivery_and_excludes_private_and_queued_questions() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
     let reference = question(&mut driver.session);
-    assert!(driver.session.input_candidates().is_empty());
+    assert!(driver.session.input_candidates(None).is_empty());
     assert!(
         driver
             .session
@@ -264,7 +264,7 @@ fn recognition_requires_actual_delivery_and_excludes_private_and_queued_question
         "a human message cannot be a delivery receipt"
     );
     present(&mut driver, vec![reference.clone()]);
-    let candidates = driver.session.input_candidates();
+    let candidates = driver.session.input_candidates(None);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].reference, reference);
     assert_eq!(candidates[0].question, "Which day?");
@@ -296,7 +296,7 @@ fn grouped_answers_reserve_all_occurrences_or_none_and_repeat_idempotently() {
     let selected = driver.session.snapshot();
     answer(&mut driver.session, vec![name, flight], "Ada, next Friday");
     assert_eq!(driver.session.snapshot(), selected);
-    let candidates = driver.session.input_candidates();
+    let candidates = driver.session.input_candidates(None);
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|candidate| {
         candidate.response.as_ref().is_some_and(|response| response.id == "answer")
@@ -313,7 +313,7 @@ fn an_answer_is_held_through_a_child_without_its_remote_tool_and_a_native_restar
     let child_id = driver.session.state.active_frame_id.clone();
     assert_ne!(child_id, driver.session.state.root_frame_id);
     assert!(driver.session.config.agents["booking"].definition.tools.is_empty());
-    assert_eq!(driver.session.input_candidates()[0].reference, reference);
+    assert_eq!(driver.session.input_candidates(None)[0].reference, reference);
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     let snapshot = driver.session.snapshot();
     assert_eq!(snapshot.active_frame_id, child_id);
@@ -398,7 +398,7 @@ fn a_response_cannot_be_corrected_after_dispatch_may_have_started() {
     answer(&mut driver.session, vec![reference.clone()], "Friday");
     remote(&mut driver.session, send("response", "Friday", Some(reference.clone())));
     remote(&mut driver.session, RemoteInput::DispatchStarted { request_id: "response".into() });
-    assert!(driver.session.input_candidates().is_empty());
+    assert!(driver.session.input_candidates(None).is_empty());
     driver.session.record_dialogue(message("correction", Role::User, "Actually Saturday"));
     let before = driver.session.snapshot();
     assert!(
@@ -603,7 +603,7 @@ fn routing_exposes_reservations_only_after_the_whole_group_is_accepted() {
         let flight = question(&mut driver.session);
         let name = local_question(&mut driver.session);
         present(&mut driver, vec![name.clone(), flight.clone()]);
-        let offered = driver.session.input_candidates();
+        let offered = driver.session.input_candidates(None);
         let human = message("reply", Role::User, "Ada, next Friday");
         driver.session.record_dialogue(human.clone());
         if stale {
@@ -800,4 +800,125 @@ fn a_revised_transcript_is_classified_again_before_it_can_answer_a_question() {
         .collect();
     assert_eq!(human.len(), 1);
     assert_eq!(human[0].raw_text_content().as_deref(), Some("Why do you need the date?"));
+}
+
+const CARD: &str = "Which card should pay?";
+
+/// A desk session whose next turn starts with `text` on `task`, or on no task.
+fn turn_on(
+    config: &SessionConfig,
+    state: SessionSnapshot,
+    task: Option<&str>,
+    text: &str,
+) -> Driver {
+    let mut request = input(Some(state));
+    request.task_id = task.map(str::to_owned);
+    let mut driver = Driver {
+        session: Session::new(config.clone(), request).unwrap(),
+        effects: Vec::new(),
+        config: config.clone(),
+        auto_release: true,
+    };
+    let id = format!("human-{}", driver.session.state.next_id);
+    driver.send(SessionEvent::Start(message(&id, Role::User, text)));
+    driver
+}
+
+/// Task "task-42" waits on its tool's card question, then task "task-43" on a read-back.
+fn two_asking_tasks() -> (SessionConfig, SessionSnapshot) {
+    use lk_agents_abi::llm::tool_executor::ToolOutcome;
+    let mut config = config(false, ChatHistory::Fresh, false);
+    let desk = config.agents.get_mut("desk").unwrap();
+    desk.agent_tools.clear();
+    let mut charge = desk.definition.tools[0].clone();
+    charge.spec.name = "charge".into();
+    charge.needs_approval = Some(ReadBack::Default);
+    desk.definition.tools.push(charge);
+
+    let mut first = Driver::new(config.clone(), None, "Book a room");
+    first.auto_release = false;
+    first.reply("", &[("book", json!({"nights":2}))]);
+    first.prepare(json!({"nights":2}));
+    let call = first
+        .effects
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolExecute { call, .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        })
+        .unwrap();
+    first.run(agent_run::AgentRunEvent::ToolSettled {
+        call,
+        report: ToolOutcome::InputRequired { question: CARD.into(), verbatim: true }.into(),
+    });
+    first.present_text();
+
+    let mut second = turn_on(&config, first.turn().state, Some("task-43"), "Charge a room");
+    second.auto_release = false;
+    let request_id = routing_id(&second.session);
+    second.send(SessionEvent::InputRouted {
+        request_id,
+        result: Some(Ok(InputRoute::NoMatch)),
+        usage: Default::default(),
+    });
+    second.reply("", &[("charge", json!({"nights":3}))]);
+    second.prepare(json!({"nights":3}));
+    second.present_text();
+    (config, second.turn().state)
+}
+
+fn offered(driver: &Driver) -> Vec<String> {
+    let Phase::Routing { candidates, .. } = &driver.session.phase else {
+        panic!("the message awaits routing")
+    };
+    candidates.iter().map(|candidate| candidate.question.clone()).collect()
+}
+
+#[test]
+fn an_answer_on_a_task_is_offered_only_the_questions_that_task_asked() {
+    let (config, state) = two_asking_tasks();
+    let on = |task| offered(&turn_on(&config, state.clone(), task, "The Visa."));
+    assert_eq!(on(Some("task-42")), [CARD]);
+    let read_back = on(Some("task-43"));
+    assert_eq!(read_back.len(), 1);
+    assert_ne!(read_back[0], CARD);
+    // new work on its own task, or a message with no task, is offered every open question
+    assert_eq!(on(Some("task-44")).len(), 2);
+    assert_eq!(on(None).len(), 2);
+}
+
+#[test]
+fn an_answer_on_one_task_leaves_the_other_tasks_question_open() {
+    let (config, state) = two_asking_tasks();
+    let mut driver = turn_on(&config, state, Some("task-42"), "The Visa.");
+    driver.route_answer();
+    let root = &driver.session.state.frames[&driver.session.state.root_frame_id];
+    let open: Vec<_> = root
+        .input_requests
+        .values()
+        .filter(|input| input.state == InputRequestState::Open)
+        .map(|input| input.source_message.raw_text_content().unwrap_or_default())
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0], CARD);
+}
+
+#[test]
+fn a_routed_answer_names_the_question_it_answers() {
+    let (config, state) = two_asking_tasks();
+    let mut driver = turn_on(&config, state, Some("task-42"), "The Visa.");
+    driver.route_answer();
+    let root = &driver.session.state.frames[&driver.session.state.root_frame_id];
+    let note = root
+        .history
+        .iter()
+        .filter_map(ChatItem::as_message)
+        .filter_map(ChatMessage::raw_text_content)
+        .find(|text| text.starts_with("This human message responds to these presented"))
+        .unwrap();
+    assert!(note.contains(CARD), "{note}");
 }

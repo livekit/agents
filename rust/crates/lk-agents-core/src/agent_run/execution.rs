@@ -50,6 +50,20 @@ pub fn bind(
     execution
 }
 
+/// Record the execution a question was asked in on the question's own message.
+pub fn ask(question: &mut ChatMessage, execution: &str) {
+    question.extra.insert(
+        EXECUTION_KEY.into(),
+        serde_json::to_value(Execution { id: execution.to_owned(), pending: false })
+            .expect("execution identity contains only a string and boolean"),
+    );
+}
+
+/// The execution a question was asked in, when it was recorded.
+pub fn asked(question: &ChatMessage) -> Option<String> {
+    stored(question).map(|state| state.id)
+}
+
 pub(super) fn settle(message: &mut ChatMessage, pending: bool) {
     if let Some(mut state) = stored(message) {
         state.pending = pending;
