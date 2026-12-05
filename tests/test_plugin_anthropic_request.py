@@ -230,3 +230,39 @@ async def test_usage_takes_the_cumulative_message_delta_counts(
     assert response.usage is not None
     assert response.usage.prompt_tokens == prompt_tokens
     assert response.usage.completion_tokens == completion_tokens
+
+
+async def test_default_max_tokens_is_4096_and_explicit_overrides() -> None:
+    default_req = await _request()
+    assert default_req["max_tokens"] == 4096
+
+    explicit_req = await _request(llm_kwargs={"max_tokens": 8192})
+    assert explicit_req["max_tokens"] == 8192
+
+
+async def test_stop_reason_max_tokens_raises_api_status_error() -> None:
+    from livekit.agents import APIStatusError
+
+    body = _sse(
+        _message_start({"input_tokens": 10, "output_tokens": 1}),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens", "stop_sequence": None},
+            "usage": {"output_tokens": 4096},
+        },
+        {"type": "message_stop"},
+    )
+    client = anthropic.AsyncClient(
+        api_key="sk-ant-test",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=body
+                )
+            )
+        ),
+    )
+    instance = LLM(model="claude-sonnet-4-6", api_key="sk-ant-test", client=client)
+
+    with pytest.raises(APIStatusError, match="max_tokens"):
+        await instance.chat(chat_ctx=ChatContext()).collect()
