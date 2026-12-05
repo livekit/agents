@@ -102,6 +102,10 @@ class Task:
         self.updates.append(text)
         await self._give(Step("update", text), f"{self} reported {text!r}")
 
+    async def say(self, text: str) -> None:
+        """The tool says `text` exactly, as a receipt is said, and goes on working."""
+        await self._give(Step("say", text), f"{self} said {text!r}")
+
     async def ask(self, question: str) -> None:
         self.asked.append(question)
         await self._give(Step("ask", question), f"{self} asked {question!r}")
@@ -380,6 +384,18 @@ class Director:
             if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
                 self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
         try:
+            # a provider format groups an assistant message by its id before the first "/"
+            groups = [
+                item.id.split("/")[0]
+                for item in chat_ctx.items
+                if isinstance(item, ChatMessage) and item.role == "assistant"
+            ]
+            shared = sorted({group for group in groups if groups.count(group) > 1})
+            if shared:
+                raise PolicyFailure(
+                    f"a real model would refuse this request: two assistant messages share "
+                    f"the tool-call group {shared[0]!r}"
+                )
             overridden = self.overrides.get((agent, role == "router"))
             parts = overridden.pop(0) if overridden else None
             if parts is None:

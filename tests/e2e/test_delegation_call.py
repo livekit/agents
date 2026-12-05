@@ -77,6 +77,30 @@ async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(world: World) -
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
+async def test_two_tasks_on_one_live_desk_each_say_a_receipt_after_their_turn(world: World) -> None:
+    payments = world.desk("payments", inbox="live")
+    async with world.call() as call:
+        await call.say("Pay for the flight", starts=payments)
+        flight = await payments.task()
+        await flight.update("Authorizing the flight.")
+        assert await call.hear() == "Authorizing the flight."
+        # its tool was released by the report: the receipt is said after that turn ended
+        await flight.say("Charged the flight, receipt 0498.")
+        assert await call.hear() == "Charged the flight, receipt 0498."
+
+        await call.say("Pay for the hotel", starts=payments)
+        hotel = await payments.task()
+        await hotel.update("Authorizing the hotel.")
+        assert await call.hear() == "Authorizing the hotel."
+        await hotel.say("Charged the hotel, receipt 1585.")
+        assert await call.hear() == "Charged the hotel, receipt 1585."
+
+        await flight.finish("The flight is paid.")
+        assert await call.hear() == "The flight is paid."
+        await hotel.finish("The hotel is paid.")
+        assert await call.hear() == "The hotel is paid."
+
+
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_a_slow_desk_result_is_heard(world: World, inbox: str) -> None:
     flights = world.desk("flights", inbox=inbox)

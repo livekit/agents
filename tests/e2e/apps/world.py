@@ -221,6 +221,8 @@ else:
                         await asyncio.sleep(step["wait"])
                     elif "update" in step:
                         await run.update(step["update"])
+                    elif "say" in step:
+                        await run.say(step["say"])
                     elif "ask" in step:
                         return InputRequired(step["ask"])
                     elif "result" in step:
