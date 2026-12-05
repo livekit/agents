@@ -78,8 +78,7 @@ pub fn offered_to(
                     input.state,
                     InputRequestState::Responding | InputRequestState::Responded
                 ) && input.response_message_id.is_some();
-                let withdrawn = input.state == InputRequestState::Closed
-                    && task.task.status.state.is_terminal();
+                let withdrawn = crate::session::input::withdrawn(task, input).is_some();
                 if !(forwarded || withdrawn)
                     || input.human_response_id.as_deref() != Some(human.id.as_str())
                 {
@@ -243,9 +242,8 @@ pub fn admit(
                 })
                 .ok_or_else(|| invalid("the offered input occurrence changed or was consumed"))?;
             // an answer to a question whose task has ended is explained, never sent or started
-            let end = &saved_task.task.status.state;
-            if saved.state == InputRequestState::Closed && end.is_terminal() {
-                return Err(invalid(&super::facts::withdrawn_answer(question, end)));
+            if let Some(end) = crate::session::input::withdrawn(saved_task, saved) {
+                return Err(invalid(&super::facts::withdrawn_answer(question, end, true)));
             }
             if !matches!(saved.state, InputRequestState::Responding | InputRequestState::Responded)
             {

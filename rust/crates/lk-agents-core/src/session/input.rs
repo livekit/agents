@@ -2,6 +2,8 @@
 //! actual delivery receipts and persistence; these rules contain no model or transport loop.
 
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
+use lk_agents_abi::a2a_protocol::TaskState;
+use lk_agents_abi::delegation::remote::{InputRequest, RemoteTaskState};
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{InputRequestRef, InputRequestState, SessionInputCommand};
 use lk_agents_abi::storage::StorageError;
@@ -130,10 +132,10 @@ pub fn route(
                 && requests.iter().all(|reference| offered.contains_key(reference)) =>
         {
             // an answer to a question whose task has ended reserves nothing; it is explained
-            let mut withdrawn = Vec::new();
+            let mut ended = Vec::new();
             let mut live = Vec::new();
             for reference in requests {
-                let ended = reference.remote().and_then(|(remote_id, task, request_id)| {
+                let end = reference.remote().and_then(|(remote_id, task, request_id)| {
                     let saved = state
                         .remote_agents
                         .get(remote_id)?
@@ -141,13 +143,14 @@ pub fn route(
                         .get(&task.task_id)
                         .filter(|saved| saved.task.context_id == task.context_id)?;
                     let input = saved.input_requests.get(request_id)?;
-                    (input.state == InputRequestState::Closed
-                        && saved.task.status.state.is_terminal()
-                        && input.human_response_id.as_ref().is_none_or(|id| *id == message_id))
-                    .then(|| saved.task.status.state.clone())
+                    withdrawn(saved, input)
+                        .filter(|_| {
+                            input.human_response_id.as_ref().is_none_or(|id| *id == message_id)
+                        })
+                        .cloned()
                 });
-                match ended {
-                    Some(end) => withdrawn.push((reference, end)),
+                match end {
+                    Some(end) => ended.push((reference, end)),
                     None => live.push(reference),
                 }
             }
@@ -180,7 +183,7 @@ pub fn route(
                             serde_json::to_string(&live).expect("input references serialize"),
                         ));
                     }
-                    for (reference, end) in &withdrawn {
+                    for (reference, end) in &ended {
                         if let Ok(Target::Remote(input)) = target(state, reference) {
                             input.human_response_id = Some(message_id.clone());
                         }
@@ -189,7 +192,7 @@ pub fn route(
                             .find(|candidate| &candidate.reference == reference)
                             .map_or("", |candidate| candidate.question.as_str());
                         notes.push(crate::delegation::remote::facts::withdrawn_answer(
-                            question, end,
+                            question, end, false,
                         ));
                     }
                     accepted = live;
@@ -510,10 +513,9 @@ pub fn candidates(state: &SessionSnapshot) -> Vec<InputCandidate> {
                         };
                         Some(response.clone())
                     }
-                    InputRequestState::Closed
-                        if task.task.status.state.is_terminal()
-                            && input.human_response_id.is_none()
-                            && input.presented_message_id.as_deref() == newest =>
+                    _ if withdrawn(task, input).is_some()
+                        && input.human_response_id.is_none()
+                        && input.presented_message_id.as_deref() == newest =>
                     {
                         None
                     }
@@ -541,6 +543,12 @@ pub fn candidates(state: &SessionSnapshot) -> Vec<InputCandidate> {
         }
     }
     candidates
+}
+
+/// The end of the task that withdrew this occurrence: it closed because its task ended.
+pub fn withdrawn<'a>(task: &'a RemoteTaskState, input: &InputRequest) -> Option<&'a TaskState> {
+    (input.state == InputRequestState::Closed && task.task.status.state.is_terminal())
+        .then_some(&task.task.status.state)
 }
 
 enum Target<'a> {

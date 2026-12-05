@@ -62,9 +62,13 @@ pub fn asked_by(task_id: &str) -> String {
     )
 }
 
-/// What the model reads when the person answers a question whose task has ended, both as the
-/// recognition note and as the refusal of a call that forwards that answer.
-pub fn withdrawn_answer(question: &str, state: &lk_agents_abi::a2a_protocol::TaskState) -> String {
+/// What the model reads when the person answers a question whose task has ended: the
+/// recognition note, or with `refused` the refusal of a call that forwards that answer.
+pub fn withdrawn_answer(
+    question: &str,
+    state: &lk_agents_abi::a2a_protocol::TaskState,
+    refused: bool,
+) -> String {
     use lk_agents_abi::a2a_protocol::TaskState;
     let end = match state {
         TaskState::Canceled => "was canceled",
@@ -72,11 +76,20 @@ pub fn withdrawn_answer(question: &str, state: &lk_agents_abi::a2a_protocol::Tas
         TaskState::Rejected => "was rejected",
         _ => "already finished",
     };
-    format!(
-        "This human message answers a question that no longer applies ({question:?}): its \
-         request {end}, so the answer cannot be applied. Explain this to the person; do not \
-         forward the answer, and start new work for it only if they ask."
-    )
+    let withdrawn =
+        format!("a question that no longer applies (\"{question}\"): its request {end}");
+    if refused {
+        format!(
+            "This call forwards the answer to {withdrawn}, so the answer was not sent. Explain \
+             this to the person; start new work for it only if they ask."
+        )
+    } else {
+        format!(
+            "This human message answers {withdrawn}, so the answer cannot be applied. Explain \
+             this to the person; do not forward the answer, and start new work for it only if \
+             they ask."
+        )
+    }
 }
 
 #[cfg(test)]
@@ -111,5 +124,16 @@ mod tests {
         );
         let long = request_summary(&json!({"request": "é".repeat(300)}));
         assert_eq!(long.chars().count(), REQUEST_CHARS + 3);
+    }
+
+    #[test]
+    fn a_withdrawn_answer_quotes_the_question_as_written_and_says_who_carried_it() {
+        let canceled = lk_agents_abi::a2a_protocol::TaskState::Canceled;
+        let note = withdrawn_answer("Which \"day\"?", &canceled, false);
+        assert!(note.starts_with("This human message answers a question that no longer applies"));
+        assert!(note.contains(r#""Which "day"?""#), "{note}");
+        let refusal = withdrawn_answer("Which day?", &canceled, true);
+        assert!(refusal.starts_with("This call forwards"), "{refusal}");
+        assert!(refusal.contains("was canceled"), "{refusal}");
     }
 }
