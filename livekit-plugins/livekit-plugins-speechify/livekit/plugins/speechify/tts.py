@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -66,6 +68,24 @@ CALLER_HEADER = "Speechify-Caller"
 CALLER_VERSION_HEADER = "Speechify-Caller-Version"
 # Unauthenticated, so warming the connection never presents the API key.
 PREWARM_PATH = "/health"
+
+# speechify-api 5 turned SpeechifyEnvironment from an enum of base URLs into a class with
+# `base` and `websocket` URLs, and AsyncSpeechify takes it as `environment` instead of a
+# `base_url`; the dependency range admits both, so support both.
+_SDK_TAKES_BASE_URL = "base_url" in inspect.signature(AsyncSpeechify.__init__).parameters
+
+
+def _default_base_url() -> str:
+    env: Any = SpeechifyEnvironment.DEFAULT
+    return cast(str, env.base if hasattr(env, "base") else env.value)
+
+
+def _client_url_kwargs(base_url: str) -> dict[str, Any]:
+    if _SDK_TAKES_BASE_URL:
+        return {"base_url": base_url}
+    ws_url = re.sub(r"^http", "ws", base_url)  # https -> wss, http -> ws
+    env_cls: Any = SpeechifyEnvironment
+    return {"environment": env_cls(base=base_url, websocket=ws_url)}
 
 
 @dataclass
@@ -163,7 +183,7 @@ class TTS(tts.TTS):
 
         self._owns_client = client is None
         self._prewarm_task: asyncio.Task[None] | None = None
-        self._base_url = base_url if is_given(base_url) else SpeechifyEnvironment.DEFAULT.value
+        self._base_url = base_url if is_given(base_url) else _default_base_url()
         if client is not None:
             self._client = client
         else:
@@ -190,8 +210,11 @@ class TTS(tts.TTS):
             )
             self._client = AsyncSpeechify(
                 token=resolved_key,
-                base_url=self._base_url,
                 httpx_client=self._httpx_client,  # type: ignore[arg-type]
+                # speechify-api 4 derived this from the client's read timeout; 5 leaves it unset
+                # and then sends httpx.USE_CLIENT_DEFAULT, which httpx2 rejects with a TypeError
+                timeout=self._httpx_client.timeout.read,
+                **_client_url_kwargs(self._base_url),
             )
 
         self._tokenizer = tokenizer if is_given(tokenizer) else tokenize.basic.SentenceTokenizer()

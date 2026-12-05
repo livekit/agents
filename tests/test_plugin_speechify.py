@@ -337,3 +337,59 @@ def test_warn_voice_model_compat(caplog: pytest.LogCaptureFixture) -> None:
         sfy_tts._warn_voice_model_compat("henry", "simba-english")
         sfy_tts._warn_voice_model_compat("henry", "simba-3.2")
         assert not caplog.records
+
+
+class _EnvV5:
+    """Stand-in for speechify-api 5's SpeechifyEnvironment (base and websocket URLs)."""
+
+    DEFAULT: _EnvV5
+
+    def __init__(self, *, base: str, websocket: str) -> None:
+        self.base = base
+        self.websocket = websocket
+
+
+_EnvV5.DEFAULT = _EnvV5(
+    base="https://api.sws.speechify.com", websocket="wss://api.sws.speechify.com"
+)
+
+
+def test_sdk_v5_environment_carries_the_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sfy_tts, "SpeechifyEnvironment", _EnvV5)
+    monkeypatch.setattr(sfy_tts, "_SDK_TAKES_BASE_URL", False)
+    assert sfy_tts._default_base_url() == "https://api.sws.speechify.com"
+    env = sfy_tts._client_url_kwargs("https://proxy.example.com/sfy")["environment"]
+    assert isinstance(env, _EnvV5)
+    assert env.base == "https://proxy.example.com/sfy"
+    assert env.websocket == "wss://proxy.example.com/sfy"
+    assert sfy_tts._client_url_kwargs("http://localhost:8080")["environment"].websocket == (
+        "ws://localhost:8080"
+    )
+
+
+def test_sdk_v4_takes_a_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sfy_tts, "_SDK_TAKES_BASE_URL", True)
+    assert sfy_tts._client_url_kwargs("https://x.example.com") == {
+        "base_url": "https://x.example.com"
+    }
+
+
+@pytest.mark.parametrize("base_url", [NOT_GIVEN, "https://proxy.example.com/sfy"])
+def test_tts_builds_a_client_with_the_installed_sdk(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    # whichever speechify-api is installed, constructing the TTS must not fail and the
+    # client must target the plugin's base URL through the plugin's own httpx client
+    monkeypatch.setenv("SPEECHIFY_API_KEY", "test-key")
+    t = sfy_tts.TTS(base_url=base_url)
+    expected = base_url if base_url is not NOT_GIVEN else sfy_tts._default_base_url()
+    assert t._base_url == expected
+    wrapper: object = t._client._client_wrapper
+    if hasattr(wrapper, "get_environment"):
+        assert wrapper.get_environment().base == expected
+    else:
+        assert wrapper.get_base_url() == expected
+    assert wrapper.httpx_client.httpx_client is t._httpx_client
+    # speechify-api 5 no longer derives a timeout from a custom client and would send
+    # httpx.USE_CLIENT_DEFAULT, which the plugin's httpx2 client rejects on every request
+    assert wrapper.get_timeout() == t._httpx_client.timeout.read == 30.0
