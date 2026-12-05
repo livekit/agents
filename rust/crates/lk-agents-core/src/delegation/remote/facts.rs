@@ -54,13 +54,28 @@ pub fn running(task_id: Option<&str>, request: &str) -> String {
     }
 }
 
+/// What the model reads when a follow-up names a task that has ended, refused here or by the peer.
+pub const ENDED: &str = "Nothing reached that task: it has ended. Call this tool again with the \
+     same request and no task_id.";
+
+/// What the model reads when the peer refused a follow-up because its task is running.
+pub const RUNNING_NOT_TAKEN: &str = "Nothing reached the task and the change was not made: the \
+     task is running, and the remote agent takes one message at a time. Send the change again \
+     when the task asks a question or ends. Whatever the task produces still arrives through its \
+     original call.";
+
 /// What the model reads when the remote task refused a follow-up before taking it, for the
-/// peer's `reason`: true whether that task is running, waiting or ended.
+/// peer's `reason`: a reason it does not recognise is quoted.
 pub fn not_taken(reason: &str) -> String {
-    format!(
-        "The remote task did not take this message ({reason}); nothing reached it. Whatever \
-         the task produces still arrives through its original call."
-    )
+    use crate::a2a::Refusal;
+    match Refusal::of_reason(reason) {
+        Some(Refusal::Running) => RUNNING_NOT_TAKEN.into(),
+        Some(Refusal::Ended) => ENDED.into(),
+        _ => format!(
+            "The remote task did not take this message ({reason}); nothing reached it. Whatever \
+             the task produces still arrives through its original call."
+        ),
+    }
 }
 
 /// Appended to a remote question's recorded output: the task that asked it.
@@ -144,5 +159,34 @@ mod tests {
         let refusal = withdrawn_answer("Which day?", &canceled, true);
         assert!(refusal.starts_with("This call forwards"), "{refusal}");
         assert!(refusal.contains("was canceled"), "{refusal}");
+    }
+
+    #[test]
+    fn a_running_refusal_says_the_change_was_not_made_and_when_to_send_it() {
+        assert_eq!(
+            not_taken(crate::a2a::Refusal::Running.reason()),
+            "Nothing reached the task and the change was not made: the task is running, and the \
+             remote agent takes one message at a time. Send the change again when the task asks \
+             a question or ends. Whatever the task produces still arrives through its original \
+             call."
+        );
+    }
+
+    #[test]
+    fn an_ended_refusal_says_to_call_again_without_task_id() {
+        assert_eq!(
+            not_taken(crate::a2a::Refusal::Ended.reason()),
+            "Nothing reached that task: it has ended. Call this tool again with the same request \
+             and no task_id."
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_refusal_quotes_the_peers_reason() {
+        assert_eq!(
+            not_taken("busy"),
+            "The remote task did not take this message (busy); nothing reached it. Whatever the \
+             task produces still arrives through its original call."
+        );
     }
 }

@@ -979,8 +979,8 @@ async def test_a_refused_change_keeps_the_running_tasks_result_on_its_original_c
         )
         await session.wait_for_idle()
         refusal = change()
-        assert refusal.is_error and "did not take this message" in refusal.output
-        assert "the task is running" in refusal.output
+        assert refusal.is_error and "the change was not made" in refusal.output
+        assert "still arrives through its original call" in refusal.output
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage"]
         assert peer.messages[1]["taskId"] == "remote-task"
 

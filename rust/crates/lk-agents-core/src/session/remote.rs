@@ -160,9 +160,7 @@ pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, S
         return Err(StorageError::Invalid("the saved task identity is invalid".into()));
     }
     if saved.task.status.state.is_terminal() {
-        return Err(StorageError::Invalid(
-            "the task has ended; start new work without task_id".into(),
-        ));
+        return Err(StorageError::Invalid(crate::delegation::remote::facts::ENDED.into()));
     }
     Ok(RemoteTaskRef { task_id: task_id.into(), context_id: saved.task.context_id.clone() })
 }

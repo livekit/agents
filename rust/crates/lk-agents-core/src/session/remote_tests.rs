@@ -329,3 +329,15 @@ fn settling_compacts_old_replies_but_keeps_the_send_of_an_unresolved_call() {
         "the unresolved call still recovers its original reply"
     );
 }
+
+#[test]
+fn a_follow_up_to_an_ended_task_says_to_call_again_without_task_id() {
+    assert_eq!(
+        super::task(&working("TASK_STATE_COMPLETED"), "booking").unwrap_err(),
+        StorageError::Invalid(
+            "Nothing reached that task: it has ended. Call this tool again with the same request \
+             and no task_id."
+                .into()
+        )
+    );
+}
