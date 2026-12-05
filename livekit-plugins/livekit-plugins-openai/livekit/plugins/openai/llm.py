@@ -806,7 +806,7 @@ class LLM(llm.LLM):
     @staticmethod
     def with_together(
         *,
-        model: str | TogetherChatModels = "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+        model: str | TogetherChatModels = "Qwen/Qwen3.5-9B",
         api_key: str | None = None,
         base_url: str = "https://api.together.xyz/v1",
         client: openai.AsyncClient | None = None,

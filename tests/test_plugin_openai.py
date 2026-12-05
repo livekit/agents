@@ -7,6 +7,7 @@ import io
 import json
 import time
 import wave
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -92,7 +93,7 @@ async def test_chat_cache_breakpoints_resolve_per_model_and_host(make_llm, enabl
         await llm.aclose()
 
 
-async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
+async def _chat_wire_body(make_llm: Callable[..., LLM] = LLM, **kwargs: Any) -> dict[str, Any]:
     captured: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -102,7 +103,7 @@ async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
     client = openai.AsyncClient(
         api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    llm = LLM(model=model, client=client, **kwargs)
+    llm = make_llm(client=client, **kwargs)
     stream = llm.chat(chat_ctx=_chat_ctx())
     try:
         async for _ in stream:
@@ -115,7 +116,7 @@ async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
 
 
 async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> None:
-    body = await _chat_wire_body("gpt-5.6", prompt_cache_options={"ttl": "30m"})
+    body = await _chat_wire_body(model="gpt-5.6", prompt_cache_options={"ttl": "30m"})
 
     assert body["messages"][0]["content"] == [
         {"type": "text", "text": STATIC, "prompt_cache_breakpoint": BREAKPOINT},
@@ -125,10 +126,16 @@ async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> N
 
 
 async def test_chat_wire_omits_breakpoint_for_gpt_4_1() -> None:
-    body = await _chat_wire_body("gpt-4.1")
+    body = await _chat_wire_body(model="gpt-4.1")
 
     assert body["messages"][0]["content"] == f"{STATIC}\n{DYNAMIC}"
     assert "prompt_cache_breakpoint" not in json.dumps(body)
+
+
+async def test_with_together_default_model_in_request_body() -> None:
+    body = await _chat_wire_body(LLM.with_together, api_key="k")
+
+    assert body["model"] == "Qwen/Qwen3.5-9B"
 
 
 @pytest.mark.parametrize(
