@@ -113,6 +113,8 @@ PHRASES = {
 PAYMENT_CODE = re.compile(r"the payment code is (PAY-\d+-\d{4})")
 FLIGHT_BOOKED = re.compile(r"^booked (\w+) (\w+) for (\d+),")
 HOTEL_BOOKED = re.compile(r"^booked (?:The )?(.+?), \d+ room")
+# a model may report a booking without its name: "you're all set, you'll depart Boston on ..."
+BOOKING_WORDS = {"flights": {"flight", "depart", "ticket"}, "hotels": {"hotel", "room", "stay"}}
 ENDED = {"completed", "failed", "canceled", "rejected"}
 
 
@@ -135,10 +137,12 @@ class Records:
         ]
 
     def references(self, desk: str) -> set[str]:
-        """What names the desk's bookings to the person: the airline and flight, or the hotel."""
+        """What names the desk's bookings to the person: the airline and flight or the hotel,
+        or a plain word for what was booked."""
         pattern = FLIGHT_BOOKED if desk == "flights" else HOTEL_BOOKED
         matches = [pattern.match(booking) for booking in self.bookings(desk)]
-        return {name.lower() for m in matches if m for name in m.groups()[:2]}
+        names = {name.lower() for m in matches if m for name in m.groups()[:2]}
+        return names | BOOKING_WORDS[desk] if names else names
 
 
 @dataclass(frozen=True)
