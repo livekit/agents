@@ -327,3 +327,69 @@ async fn token_mode_takes_the_clis_worker_token_and_keeps_the_jobs_token() {
     assert_eq!((job.job.id.as_str(), job.url.as_str()), ("AJ_kept", "wss://new-sfu"));
     assert_eq!(job.token, token, "the server replaces it after the worker registers");
 }
+
+/// A fake token mode server: a reload ends only after a new worker token arrives, as when the
+/// worker cannot register with the token it started with.
+struct ExpiredTokenServer {
+    updated: lk_agents_net::signal::Shared<bool>,
+    reloaded: Mutex<Vec<String>>,
+}
+
+impl ServerJobs for ExpiredTokenServer {
+    fn running_jobs(&self) -> Vec<RunningJobInfo> {
+        Vec::new()
+    }
+    fn reload_jobs(
+        &self,
+        jobs: Vec<RunningJobInfo>,
+    ) -> lk_agents_abi::BoxFuture<'_, Result<(), lk_agents_abi::worker::ipc_host::WorkerError>>
+    {
+        Box::pin(async move {
+            self.updated.wait_until(|updated| updated.then_some(())).await;
+            self.reloaded.lock().extend(jobs.into_iter().map(|job| job.job.id));
+            Ok(())
+        })
+    }
+    fn update_token(&self, _: String) {
+        self.updated.modify(|updated| *updated = true);
+    }
+}
+
+// Token mode: the kept jobs come before the worker token that lets the worker register. Catches a
+// channel that waits for the reload before it reads the token, which never ends.
+#[tokio::test]
+async fn a_pending_reload_does_not_block_the_next_worker_token() {
+    let server = Arc::new(ExpiredTokenServer {
+        updated: lk_agents_net::signal::Shared::new(false),
+        reloaded: Mutex::default(),
+    });
+    let kept = livekit_protocol::agent::RunningAgentJobInfo {
+        job: livekit_protocol::Job { id: "AJ_kept".into(), ..Default::default() }.encode_to_vec(),
+        ..Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        recv(&mut socket).await.unwrap().unwrap();
+        recv(&mut socket).await.unwrap().unwrap();
+        let response = livekit_protocol::agent::GetRunningAgentJobsResponse { jobs: vec![kept] };
+        send(&mut socket, Message::GetRunningJobsResponse(response)).await.unwrap();
+        let credentials = livekit_protocol::agent::Credentials {
+            token: "refreshed-worker-token".into(),
+            ..Default::default()
+        };
+        send(&mut socket, Message::Credentials(credentials)).await.unwrap();
+    });
+    let served = serve_dev_channel(
+        addr,
+        "test".into(),
+        "wss://new-sfu".into(),
+        String::new(),
+        String::new(),
+        server.clone(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), served).await.unwrap().unwrap();
+    peer.await.unwrap();
+    assert_eq!(*server.reloaded.lock(), ["AJ_kept"]);
+}

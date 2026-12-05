@@ -1,4 +1,5 @@
 use lk_agents_abi::errors::HostError;
+use lk_agents_abi::worker::ipc_host::WorkerError;
 use prost::Message as _;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -126,12 +127,27 @@ async fn serve_dev_channel(
     send(&mut stream, Message::GetRunningJobsRequest(GetRunningAgentJobsRequest {}))
         .await
         .map_err(io)?;
-    while let Some(message) = recv(&mut stream).await.map_err(io)? {
+    // The reload of the kept jobs runs beside the loop. In token mode it waits for the worker to
+    // register, and a worker with an expired token registers only after the loop reads the next
+    // `Credentials`.
+    let mut reload = None;
+    loop {
+        let message = {
+            // `recv` reads a frame in parts, so it stays pinned while the reload ends.
+            let mut next = std::pin::pin!(recv(&mut stream));
+            loop {
+                tokio::select! {
+                    message = &mut next => break message,
+                    result = finish(&mut reload) => result?,
+                }
+            }
+        };
+        let Some(message) = message.map_err(io)? else { break };
         match message.message {
             Some(Message::GetRunningJobsResponse(kept)) if !kept.jobs.is_empty() => {
                 let jobs = kept_jobs(kept.jobs, &url, &api_key, &api_secret);
                 if !jobs.is_empty() {
-                    server.reload_jobs(jobs).await.map_err(|e| HostError::new(e.to_string()))?;
+                    reload = Some(server.reload_jobs(jobs));
                 }
             }
             // The CLI asks before restarting this process, to resume these jobs after the reload.
@@ -144,7 +160,21 @@ async fn serve_dev_channel(
             _ => {}
         }
     }
-    Ok(())
+    // The CLI closed the channel; the kept jobs still resume.
+    match reload {
+        Some(reload) => reload.await.map_err(|e| HostError::new(e.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Waits for the reload to end, then clears it. Waits forever when there is none.
+async fn finish(
+    reload: &mut Option<lk_agents_abi::BoxFuture<'_, Result<(), WorkerError>>>,
+) -> Result<(), HostError> {
+    let Some(pending) = reload.as_mut() else { return std::future::pending().await };
+    let result = pending.await;
+    *reload = None;
+    result.map_err(|e| HostError::new(e.to_string()))
 }
 
 /// The jobs kept across a reload, with tokens that outlive it: extended with the key pair, or
