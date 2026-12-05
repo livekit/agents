@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import utils
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
-from ..vad import VAD, VADEventType
+from ..vad import VAD, VADEvent, VADEventType
 from .stt import STT, RecognizeStream, SpeechEvent, SpeechEventType, STTCapabilities
 
 if TYPE_CHECKING:
@@ -122,14 +122,25 @@ class StreamAdapterWrapper(RecognizeStream):
 
             vad_stream.end_input()
 
+        # recognizing a segment awaits the wrapped STT, and the VAD events of the next
+        # segment are only read after it returns. Stamp an event when it is read so a
+        # queued one keeps the time it happened; _recognize then consumes them in order.
+        pending: asyncio.Queue[tuple[VADEvent, float] | None] = asyncio.Queue()
+
+        async def _collect_vad_events() -> None:
+            async for event in vad_stream:
+                pending.put_nowait((event, time.time()))
+            pending.put_nowait(None)
+
         async def _recognize() -> None:
             """recognize speech from vad"""
-            async for event in vad_stream:
+            while (item := await pending.get()) is not None:
+                event, observed_at = item
                 if event.type == VADEventType.START_OF_SPEECH:
                     self._event_ch.send_nowait(SpeechEvent(SpeechEventType.START_OF_SPEECH))
                 elif event.type == VADEventType.END_OF_SPEECH:
                     speech_end_time = (
-                        time.time() - event.silence_duration - event.inference_duration
+                        observed_at - event.silence_duration - event.inference_duration
                     )
                     self._event_ch.send_nowait(
                         SpeechEvent(
@@ -165,6 +176,7 @@ class StreamAdapterWrapper(RecognizeStream):
 
         tasks = [
             asyncio.create_task(_forward_input(), name="forward_input"),
+            asyncio.create_task(_collect_vad_events(), name="collect_vad_events"),
             asyncio.create_task(_recognize(), name="recognize"),
         ]
         try:
