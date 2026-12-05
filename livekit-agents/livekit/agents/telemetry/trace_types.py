@@ -35,10 +35,11 @@ ATTR_DISPATCH_ID = "lk.dispatch_id"
 ATTR_WORKER_ID = "lk.job.worker_id"
 ATTR_JOB_AGENT_ID = "lk.job.agent_id"
 ATTR_SIP_PREFIX = "lk.sip."
-"""Prefix under which a linked SIP participant's ``sip.*`` attributes are copied (call id,
-trunk id and number, rule id, hostname, status, headers)."""
+"""Prefix for the linked SIP participant's attributes that are not tagged as PII."""
 ATTR_SIP_PHONE_NUMBER = "lk.pii.sip.phoneNumber"
-"""The end user's phone number (``sip.phoneNumber``), the one SIP attribute that is PII."""
+"""The linked SIP participant's phone number (``sip.phoneNumber``)."""
+ATTR_SIP_TRUNK_PHONE_NUMBER = "lk.pii.sip.trunkPhoneNumber"
+"""The outbound caller ID, which can carry the original caller's phone number."""
 
 # job dispatch timeline (job_entrypoint and job_dispatch spans). The stage instants are
 # timestamped events (job_received, job_accepted, job_assigned, process_assigned,

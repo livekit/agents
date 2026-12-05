@@ -2302,16 +2302,19 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
     def _on_room_io_participant_linked(self, participant: rtc.RemoteParticipant) -> None:
         self.reset_away_timer()
 
+        is_sip = participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+        is_outbound_sip = is_sip and not participant.attributes.get(_SIP_RULE_ID_ATTR)
+
         if (span := self._session_span) is not None and span.is_recording():
             span.add_event("participant_linked", trace_utils.participant_attributes(participant))
-            if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
-                # join keys with the telephony trace; only the end user's number is PII
+            if is_sip:
+                pii_keys = {"sip.phoneNumber": trace_types.ATTR_SIP_PHONE_NUMBER}
+                if is_outbound_sip:
+                    pii_keys["sip.trunkPhoneNumber"] = trace_types.ATTR_SIP_TRUNK_PHONE_NUMBER
                 span.set_attributes(
                     {
-                        (
-                            trace_types.ATTR_SIP_PHONE_NUMBER
-                            if key == "sip.phoneNumber"
-                            else trace_types.ATTR_SIP_PREFIX + key.removeprefix("sip.")
+                        pii_keys.get(
+                            key, trace_types.ATTR_SIP_PREFIX + key.removeprefix("sip.")
                         ): value
                         for key, value in participant.attributes.items()
                         if key.startswith("sip.")
@@ -2323,10 +2326,6 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         from ..job import current_simulation
 
-        is_outbound_sip = (
-            participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
-            and not participant.attributes.get(_SIP_RULE_ID_ATTR)
-        )
         # a simulator publishes synthesized audio, so the agent's speech never echoes back
         no_warmup = is_outbound_sip or current_simulation() is not None
         self._opts.aec_warmup_duration = None if no_warmup else _DEFAULT_AEC_WARMUP_DURATION
