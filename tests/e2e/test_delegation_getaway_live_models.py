@@ -156,7 +156,9 @@ class Perceived:
         lowered = self.text.lower()
         prices = lowered.count("$") + lowered.count("dollar")
         several = any(word in lowered for word in (" or ", "option", "another"))
-        return prices > 1 or bool(prices and several) or "cheapest" in lowered
+        # spoken fares may carry no currency at all: "a few options ... 420 or 680 for two"
+        listed = "option" in lowered and " or " in lowered
+        return prices > 1 or bool(prices and several) or listed or "cheapest" in lowered
 
     @property
     def asks(self) -> bool:
