@@ -589,3 +589,21 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     assert!(driver.session.live_idle());
 }
+
+/// A change reports its own bodies only: the A2A owner, not native `working`, holds the task.
+#[test]
+fn a_joined_turn_reports_working_only_for_its_own_bodies() {
+    let (mut driver, ..) = root_body();
+    let change = LiveTurnOrigin { request_id: "request_change".into(), ..origin("booking") };
+    let effects = driver
+        .session
+        .admit_live(change.clone(), message("change", Role::User, "Make it Saturday."), Ts::ZERO)
+        .unwrap();
+    driver.effects.extend(effects);
+
+    driver.reply("Saturday noted.", &[]);
+
+    let (_, source, working) = last_turn(&driver);
+    assert_eq!(source, change);
+    assert!(!working);
+}

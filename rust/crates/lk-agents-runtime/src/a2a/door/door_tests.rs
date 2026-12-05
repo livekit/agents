@@ -453,15 +453,11 @@ async fn change_first(door: &Door, method: &str) -> (a2a::Task, super::Response,
     (task, first, change)
 }
 
-/// Whether `event` is the change's answer as its task's working status.
-fn relayed(event: &StreamResponse) -> bool {
+/// Whether `event` is `text` as its task's working status.
+fn relayed(event: &StreamResponse, text: &str) -> bool {
     let StreamResponse::StatusUpdate(update) = event else { return false };
     update.status.state == a2a::TaskState::Working
-        && update
-            .status
-            .message
-            .as_ref()
-            .is_some_and(|m| m.parts == [a2a::Part::text("change done")])
+        && update.status.message.as_ref().is_some_and(|m| m.parts == [a2a::Part::text(text)])
 }
 
 /// The change's handler returns and the owner relays its answer, then the first returns; the
@@ -472,7 +468,7 @@ async fn joined_events(host: &Gated, change: &super::Response) -> Vec<StreamResp
         .expect("the owner runs the change");
     host.open("change");
     let mut events = Vec::new();
-    while !events.last().is_some_and(relayed) {
+    while !events.last().is_some_and(|event| relayed(event, "change done")) {
         events.push(next_event(change).await.expect("the owner settles the change"));
     }
     host.open("first");
@@ -532,7 +528,43 @@ async fn a_joined_turns_text_reaches_its_task_as_progress(backend: Backend) {
         let metadata = update.status.message.as_ref().and_then(|m| m.metadata.as_ref());
         metadata.and_then(|m| m.get(PROGRESS_KEY)) == Some(&json!(true))
     };
-    assert_eq!(events.iter().filter(|e| relayed(e)).filter(spoken).count(), 1, "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| relayed(e, "change done")).filter(spoken).count(),
+        1,
+        "{events:?}"
+    );
+    door.aclose().await;
+    store.close().await;
+}
+
+/// The first returns while the change still runs: its answer is relayed, and the change, settling
+/// last, ends the task with its own.
+async fn a_joined_change_outlives_the_tasks_first_result(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let host = Arc::new(Gated::default());
+    let door = live_door(&store, host.clone());
+    let (_, _first, change) = change_first(&door, "SendStreamingMessage").await;
+    tokio::time::timeout(Duration::from_secs(5), host.started("change"))
+        .await
+        .expect("the owner runs the change");
+
+    host.open("first");
+    let mut events = Vec::new();
+    while !events.last().is_some_and(|event| relayed(event, "first done")) {
+        events.push(next_event(&change).await.expect("the first's answer is relayed"));
+    }
+    host.open("change");
+    while let Some(event) = next_event(&change).await {
+        events.push(event);
+    }
+
+    let [.., StreamResponse::ArtifactUpdate(answer), StreamResponse::StatusUpdate(last)] =
+        events.as_slice()
+    else {
+        panic!("an answer and a final status last: {events:?}")
+    };
+    assert_eq!(answer.artifact.parts, [a2a::Part::text("change done")]);
+    assert_eq!(last.status.state, a2a::TaskState::Completed);
     door.aclose().await;
     store.close().await;
 }
@@ -1043,6 +1075,7 @@ lk_agents_storage::contract!(
     a_change_to_a_running_live_task_streams_that_task,
     a_joined_turns_text_is_not_streamed_as_its_tasks_answer,
     a_joined_turns_text_reaches_its_task_as_progress,
+    a_joined_change_outlives_the_tasks_first_result,
     a_change_racing_the_tasks_end_is_refused,
     a_sent_change_racing_the_tasks_end_is_refused,
     a_change_to_a_running_queued_task_is_refused,

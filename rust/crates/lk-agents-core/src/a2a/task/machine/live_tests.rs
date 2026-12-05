@@ -19,15 +19,12 @@ fn machine() -> TaskMachine {
 fn admit(machine: &mut TaskMachine, task: &str) -> String {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(task)]);
     wire.message_id = format!("wire_{task}");
-    machine.start_turn(
+    let Operation::Handle(handle) = machine.start_turn(
         vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
         vec![task.into()],
         Path::Main,
         Duration::ZERO,
-    );
-    let Some(Operation::Handle(handle)) =
-        machine.turn_step(Step::Target, Completion::Task(None), Duration::ZERO).unwrap()
-    else {
+    ) else {
         panic!("a source opens its own handler")
     };
     assert_eq!(
@@ -466,9 +463,9 @@ fn a_joined_turn_cannot_end_the_task_another_source_runs() {
     assert!(!task.patch.answered);
 }
 
-/// A joined turn that raised wrote nothing on the task another source runs: nothing is relayed.
+/// A joined turn that raised says its error on the task another source runs, nothing older.
 #[test]
-fn a_held_joined_turn_that_raises_relays_nothing() {
+fn a_held_joined_turn_that_raises_relays_its_error() {
     let (mut machine, _) = owner();
     let change = join(&mut machine).message.id;
     let output = Box::new(HandlerOutput { error: Some("boom".into()), ..Default::default() });
@@ -479,15 +476,37 @@ fn a_held_joined_turn_that_raises_relays_nothing() {
         panic!("the settled turn commits")
     };
 
-    assert_eq!(relay, None);
+    assert_eq!(relay.as_deref(), Some("boom"));
 }
 
+/// The original returns while a change still runs its task: its answer is the task's working
+/// status, relayed, and the change, settling last, ends the task.
 #[test]
-fn the_original_source_still_ends_a_task_a_change_joined() {
+fn an_original_outlived_by_a_joined_turn_keeps_its_task_working() {
     let (mut machine, original) = owner();
     join(&mut machine);
 
-    let task = returned(&mut machine, &original, "Booked for Saturday.");
+    let task = returned(&mut machine, &original, "Booked for Friday.");
+    let Operation::Commit { relay, .. } = step(&mut machine, Completion::Done) else {
+        panic!("the settled turn commits")
+    };
 
-    assert_eq!(task.status, TaskState::Completed);
+    assert_eq!(task.status, TaskState::Working);
+    assert_eq!(task.patch.artifacts, None);
+    assert_eq!(relay.as_deref(), Some("Booked for Friday."));
+}
+
+/// A native report that its own source is done does not end a task a joined turn still runs.
+#[test]
+fn a_final_managed_report_with_a_joined_turn_open_keeps_its_task_working() {
+    let (mut machine, original) = owner();
+    join(&mut machine);
+    let finalizing = machine.managed_turn(report(&original), Duration::ZERO).unwrap();
+    assert!(matches!(finalizing, Some(Operation::NextSource { .. })));
+
+    let returned = machine.live_output(original, Box::default(), Duration::ZERO).unwrap();
+
+    let Some(Operation::Stage(stage)) = returned else { panic!("the original stages its turn") };
+    let task = stage.transitions.iter().find(|t| t.task_id == "task_A").expect("its task row");
+    assert_eq!(task.status, TaskState::Working);
 }

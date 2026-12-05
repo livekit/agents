@@ -120,7 +120,7 @@ pub enum Operation {
         answer_task: Option<String>,
         lease: LeaseAfterCommit,
         drained_id: Option<i64>,
-        /// The words a joined turn wrote on a task another source holds, for its followers.
+        /// The words a turn wrote on a task another source still runs, for its followers.
         relay: Option<String>,
     },
     /// Ends the open run without its writes: `run_ended` and the release.

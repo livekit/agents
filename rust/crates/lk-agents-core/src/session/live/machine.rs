@@ -189,8 +189,9 @@ impl Live {
             TurnInput::Delivery(keys) => keys.as_slice(),
             TurnInput::Initial | TurnInput::Human(_) | TurnInput::Cancelled => &[],
         };
+        // its own source's bodies: another source on the same task reports its own
         let working = self.bodies.iter().any(|(key, body)| {
-            body.origin.task_ids == turn.origin.task_ids && !completing.contains(key)
+            body.origin.request_id == turn.origin.request_id && !completing.contains(key)
         });
         let result = (turn.id, turn.origin.clone(), working);
         self.foreground = Foreground::Committing(turn);

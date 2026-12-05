@@ -72,8 +72,6 @@ pub struct Correlation {
     pub transitions: Vec<TaskTransition>,
     /// The question of the task the message continues by its `taskId`.
     pub continued: Option<Ask>,
-    /// The message joined the working task it names.
-    pub joined: bool,
     /// The message names a task it cannot be on: it is refused, never new work.
     pub refused: bool,
 }
@@ -106,7 +104,6 @@ pub fn correlate(
         answer_task: received_task.to_owned(),
         transitions: Vec::new(),
         continued: None,
-        joined: false,
         refused: false,
     };
     let Some(pending) = pending
@@ -115,10 +112,7 @@ pub fn correlate(
         out.refused = last.task_id.is_some();
         return out;
     };
-    match waiting(pending) {
-        Some(ask) => out.continued = Some(ask.clone()),
-        None => out.joined = true,
-    }
+    out.continued = waiting(pending).cloned();
     out.answer_task = pending.task_id.clone();
     out.transitions.push(TaskTransition {
         task_id: received_task.to_owned(),
@@ -182,7 +176,7 @@ pub struct Settle<'a> {
     /// without the partition's lease, which no lease orders against the partition's other turns.
     pub partition_question: bool,
     /// A live source still owns the task after this turn: the turn ends nothing on it, and its
-    /// answer or question is a `working` status that leaves the row to that source.
+    /// answer, question or error is a `working` status that leaves the row to that source.
     pub held: bool,
     /// Unix seconds, after everything loaded.
     pub now: f64,
@@ -243,7 +237,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let text = question.or(output.as_ref().and_then(Value::as_str)).filter(|t| !t.is_empty());
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
-    // a held task's own source ends it: this answer is its working status
+    // the last source on a held task ends it: this answer is its working status
     if let Some(status) = out.status.or(s.held.then_some(TaskState::Working)) {
         return settled.transport_status(status, answer, patch, s.held);
     }
@@ -338,7 +332,7 @@ impl Settlement {
         self
     }
 
-    /// A raise fails the answer row, unless another source holds it: then it stays on the run.
+    /// A raise fails the answer row, unless another source holds it: then it is its working status.
     fn failed(
         mut self,
         answer: String,
@@ -347,14 +341,12 @@ impl Settlement {
         status_message: String,
         held: bool,
     ) -> Self {
-        if !held {
-            let status_message = Some(agent_text(&answer, err, status_message));
-            self.transitions.push(TaskTransition {
-                task_id: answer,
-                status: TaskState::Failed,
-                patch: TaskPatch { status_message, ..base },
-            });
-        }
+        let status_message = Some(agent_text(&answer, err, status_message));
+        self.transitions.push(TaskTransition {
+            task_id: answer,
+            status: if held { TaskState::Working } else { TaskState::Failed },
+            patch: TaskPatch { status_message, ..base },
+        });
         self.events.push(JournalEvent::Error { error: err.to_owned() });
         self.outcome = RunOutcome::Failed;
         self.reason = Some(err.to_owned());
@@ -619,11 +611,30 @@ mod tests {
         s.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect()
     }
 
-    /// A turn on a task another live source runs ends nothing: an answer or a question is that
-    /// task's working status, and a raise or an interrupt stays on the run.
+    /// What a turn on `AST_running`, which another live source runs, settles to.
+    fn held(out: &HandlerOutput) -> Settlement {
+        let batch = [msg("m2", "make it Saturday")];
+        settle(Settle {
+            batch: &batch,
+            task_ids: &["AST_receipt".to_owned()],
+            answer_task: "AST_running",
+            user_message: crate::a2a::batch_to_chat_message(&batch, 2.0, "item_u".into()),
+            out,
+            stop: None,
+            answer_canceled: false,
+            continued: None,
+            partition_question: true,
+            held: true,
+            now: 2.0,
+            ids: ids(),
+        })
+        .unwrap()
+    }
+
+    /// A turn on a task another live source runs ends nothing: an answer, a question or a raise
+    /// is that task's working status, and an interrupt stays on the run.
     #[test]
     fn a_held_turn_writes_nothing_terminal_on_its_task() {
-        let batch = [msg("m2", "make it Saturday")];
         let answered = HandlerOutput { output: Some(json!("noted")), ..HandlerOutput::default() };
         let asked = HandlerOutput {
             input_required: Some("Which time?".into()),
@@ -632,21 +643,7 @@ mod tests {
         let raised = HandlerOutput { error: Some("boom".into()), ..HandlerOutput::default() };
         let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
         for out in [answered, asked, raised, interrupted] {
-            let s = settle(Settle {
-                batch: &batch,
-                task_ids: &["AST_receipt".to_owned()],
-                answer_task: "AST_running",
-                user_message: crate::a2a::batch_to_chat_message(&batch, 2.0, "item_u".into()),
-                out: &out,
-                stop: None,
-                answer_canceled: false,
-                continued: None,
-                partition_question: true,
-                held: true,
-                now: 2.0,
-                ids: ids(),
-            })
-            .unwrap();
+            let s = held(&out);
 
             let ended = s.transitions.iter().any(|t| {
                 t.task_id == "AST_running"
@@ -655,6 +652,18 @@ mod tests {
             assert!(!ended, "{out:?}");
             assert!(s.transitions.iter().all(|t| t.patch.ask.is_none()), "{out:?}");
         }
+    }
+
+    /// A held raise is said on the task as its working status, and still fails its own run.
+    #[test]
+    fn a_held_raise_is_its_tasks_working_status() {
+        let s = held(&HandlerOutput { error: Some("boom".into()), ..HandlerOutput::default() });
+
+        let task = s.transitions.iter().find(|t| t.task_id == "AST_running").expect("a status");
+        assert_eq!(task.status, TaskState::Working);
+        let message = task.patch.status_message.as_ref().expect("its error");
+        assert_eq!(message.parts[0], a2a::Part::text("boom"));
+        assert_eq!(s.outcome, RunOutcome::Failed);
     }
 
     /// A handler's `Rejected` and `Working` set those task states with their text as the status message; neither completes with an artifact.
@@ -770,7 +779,7 @@ mod tests {
         let answer = correlate(Some(&running), &change, "AST_receipt", Policy::Live);
 
         assert_eq!(answer.answer_task, "AST_waiting");
-        assert!(answer.joined);
+        assert_eq!(answer.continued, None);
         let statuses: Vec<_> =
             answer.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect();
         assert_eq!(

@@ -43,11 +43,9 @@ pub(super) struct Turning {
     pub(super) answer_task: String,
     /// The question of the task the message continues.
     continued: Option<Ask>,
-    /// The message joined the working task it names.
-    joined: bool,
     /// The message's correlation, staged before the handler runs.
     staged: Stage,
-    /// The words this turn wrote on a joined task another source holds.
+    /// The words this turn wrote on a task another source still runs.
     pub(super) relay: Option<String>,
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
@@ -78,7 +76,6 @@ impl TaskMachine {
             at,
             answer_task,
             continued: None,
-            joined: false,
             staged: Stage::default(),
             relay: None,
             user_message: None,
@@ -94,13 +91,12 @@ impl TaskMachine {
         }
     }
 
-    /// Whether `turn` joined a task that a live source other than its own runs.
-    pub(super) fn joins_held(&self, turn: &Turning) -> bool {
+    /// Whether a live source other than `turn`'s own runs its task.
+    pub(super) fn shares_task(&self, turn: &Turning) -> bool {
         let own = turn.user_message.as_ref().map(|message| message.id.as_str());
-        turn.joined
-            && self.live.turns.iter().any(|(source, other)| {
-                Some(source.as_str()) != own && other.answer_task == turn.answer_task
-            })
+        self.live.turns.iter().any(|(source, other)| {
+            Some(source.as_str()) != own && other.answer_task == turn.answer_task
+        })
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -272,7 +268,6 @@ impl TaskMachine {
         }
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
-        turn.joined = answer.joined;
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
         if turn.staged == Stage::default() {
             return self.open_handler();
@@ -283,7 +278,7 @@ impl TaskMachine {
     }
 
     fn open_handler(&mut self) -> Operation {
-        let held = self.turn.as_ref().is_some_and(|turn| self.joins_held(turn));
+        let held = self.turn.as_ref().is_some_and(|turn| self.shares_task(turn));
         let id = self.mint("item");
         let partition_key = self.partition_key.clone();
         let read_only = self.policy == Policy::Concurrent;
@@ -330,10 +325,10 @@ impl TaskMachine {
         };
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
-        // a released tool body, or another source of a joined task, runs on under this owner
-        let joined_held = self.turn.as_ref().is_some_and(|turn| self.joins_held(turn));
-        let held =
-            live && (self.live.report.as_ref().is_some_and(|report| report.working) || joined_held);
+        // a released tool body, or another source of its task, runs on under this owner
+        let own_working = self.live.report.as_ref().is_some_and(|report| report.working);
+        let shared = self.turn.as_ref().is_some_and(|turn| self.shares_task(turn));
+        let held = live && (own_working || shared);
         let own_task = self.task_id.clone();
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -361,7 +356,8 @@ impl TaskMachine {
         };
         let wrote = settled.transitions.iter().find(|t| t.task_id == turn.answer_task);
         let status = wrote.and_then(|t| t.patch.status_message.as_ref());
-        turn.relay = status.filter(|_| joined_held).map(|message| {
+        // a held release's words already streamed as its tokens
+        turn.relay = status.filter(|_| shared && !own_working).map(|message| {
             message
                 .parts
                 .iter()
