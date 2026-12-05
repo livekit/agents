@@ -241,6 +241,232 @@ async fn lost_stream(resubscribe: Resubscribe) {
     assert!(!database.held(PARTITION_KEY).await);
 }
 
+/// A peer whose task stream dies after `working`: it is then unreachable for `down_for`, and
+/// answers each read with the next of `answers`, repeating the last.
+struct ReadingPeer {
+    clock: Arc<dyn Clock>,
+    down_for: Duration,
+    down_until: Mutex<Ts>,
+    answers: Mutex<Vec<&'static str>>,
+    sends: Mutex<u32>,
+    subscriptions: Mutex<u32>,
+    reads: Mutex<u32>,
+    cancellations: Mutex<u32>,
+}
+
+fn read_answer(state: &str) -> Value {
+    match state {
+        "completed" => json!({"id":"booking","contextId":"trip",
+            "status":{"state":"TASK_STATE_COMPLETED"},
+            "artifacts":[{"artifactId":"receipt","parts":[{"text":"Booked Friday"}]}]}),
+        "failed" => json!({"id":"booking","contextId":"trip","status":{"state":"TASK_STATE_FAILED",
+            "message":{"messageId":"lost","role":"ROLE_AGENT",
+                "parts":[{"text":"the worker was lost"}]}}}),
+        state => json!({"id":"booking","contextId":"trip","status":{"state":state}}),
+    }
+}
+
+impl HttpExchangePort for ReadingPeer {
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        request: HttpRequest,
+        _policy: ResponsePolicy,
+        reporter: Reporter<(u32, Sent)>,
+        attempt: u32,
+    ) -> BoxFuture<'a, Result<HttpResponse, AttemptFailure>> {
+        Box::pin(async move {
+            let json_body = |value: Value| vec![Ok(bytes::Bytes::from(value.to_string()))];
+            let (content_type, body) = if method == Method::GET {
+                reporter.report((attempt, Sent::Connected)).await;
+                reporter.report((attempt, Sent::RequestWritten)).await;
+                (
+                    "application/json",
+                    json_body(json!({"name":"booking","version":"1",
+                    "description":"Book a seat","defaultInputModes":["text/plain"],
+                    "defaultOutputModes":["text/plain"],"skills":[],
+                    "supportedInterfaces":[{"url":format!("{ENDPOINT}/rpc"),
+                        "protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+                    "capabilities":{"streaming":true}})),
+                )
+            } else {
+                let rpc: a2a::JsonRpcRequest = serde_json::from_slice(&request.body).unwrap();
+                if rpc.method != a2a::methods::SEND_STREAMING_MESSAGE
+                    && self.clock.now() < *self.down_until.lock()
+                {
+                    return Err(AttemptFailure::Connection("the desk is down".into()));
+                }
+                reporter.report((attempt, Sent::Connected)).await;
+                reporter.report((attempt, Sent::RequestWritten)).await;
+                let result = |value: Value| json!({"jsonrpc":"2.0","id":rpc.id,"result":value});
+                match rpc.method.as_str() {
+                    a2a::methods::SEND_STREAMING_MESSAGE => {
+                        *self.sends.lock() += 1;
+                        *self.down_until.lock() = self.clock.now().saturating_add(self.down_for);
+                        let mut body = sse(&rpc.id, &[working(json!([]))]);
+                        body.push(lost());
+                        ("text/event-stream", body)
+                    }
+                    a2a::methods::SUBSCRIBE_TO_TASK => {
+                        *self.subscriptions.lock() += 1;
+                        (
+                            "application/json",
+                            json_body(json!({"jsonrpc":"2.0","id":rpc.id,"error":{
+                                "code":a2a::error_code::UNSUPPORTED_OPERATION,
+                                "message":"task subscriptions are not supported"}})),
+                        )
+                    }
+                    a2a::methods::GET_TASK => {
+                        *self.reads.lock() += 1;
+                        let state = if *self.cancellations.lock() > 0 {
+                            "TASK_STATE_CANCELED"
+                        } else {
+                            let mut answers = self.answers.lock();
+                            if answers.len() > 1 { answers.remove(0) } else { answers[0] }
+                        };
+                        ("application/json", json_body(result(read_answer(state))))
+                    }
+                    a2a::methods::CANCEL_TASK => {
+                        *self.cancellations.lock() += 1;
+                        ("application/json", json_body(result(read_answer("TASK_STATE_CANCELED"))))
+                    }
+                    method => panic!("a task being read never sends {method}"),
+                }
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            Ok(HttpResponse {
+                status: StatusCode::OK,
+                headers,
+                body: Box::pin(futures_util::stream::iter(body)),
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_working_task_whose_stream_is_lost_is_read_until_it_ends() {
+    let (result, peer, _) =
+        reading(Duration::ZERO, vec!["TASK_STATE_WORKING", "TASK_STATE_WORKING", "failed"], false)
+            .await;
+    assert!(
+        matches!(&result, Ok(RemoteEvent::Outcome { outcome: ToolOutcome::ToolError(text) })
+            if text.contains("the worker was lost")),
+        "the task's end reaches the original call: {result:?}"
+    );
+    assert_eq!(*peer.subscriptions.lock(), 1, "a refused subscription is not asked again");
+    // an unchanged answer is not journaled; a changed one is read again under the journal
+    assert_eq!(*peer.reads.lock(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desk_down_longer_than_the_retry_count_allows_is_read_until_it_ends() {
+    let answers = vec!["TASK_STATE_WORKING", "completed"];
+    let (result, _, _) = reading(Duration::from_secs(40), answers, false).await;
+    assert!(
+        matches!(&result, Ok(RemoteEvent::Outcome { outcome: ToolOutcome::Value { text, .. } })
+            if text.contains("Booked Friday")),
+        "the task's result reaches the original call: {result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desk_down_for_a_minute_ends_the_call() {
+    let (result, _, waited) =
+        reading(Duration::from_secs(3600), vec!["TASK_STATE_WORKING"], false).await;
+    assert!(result.is_err(), "an unreachable desk ends the call: {result:?}");
+    assert!(waited >= Duration::from_secs(60), "reads fail for a minute first: {waited:?}");
+    assert!(waited < Duration::from_secs(90), "and not much longer: {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_ends_the_wait_for_a_working_task() {
+    let (result, peer, _) = reading(Duration::ZERO, vec!["TASK_STATE_WORKING"], true).await;
+    assert!(result.is_ok(), "the canceled task ends the call: {result:?}");
+    assert_eq!(*peer.cancellations.lock(), 1);
+}
+
+/// The call's result, the peer, and how long the call ran.
+async fn reading(
+    down_for: Duration,
+    answers: Vec<&'static str>,
+    cancel: bool,
+) -> (Result<RemoteEvent, AgentClientError>, Arc<ReadingPeer>, Duration) {
+    let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
+    let env = environment(clock.clone());
+    let database = Store::open(175, false, clock.clone()).await;
+    let store = ContextStore::bound(
+        database.backend.clone(),
+        database.thread_id.clone(),
+        PARTITION_KEY.into(),
+        env.tracer.root(),
+    )
+    .await
+    .unwrap();
+    let (owner, updates, binding, view) = owner(&env, store.clone()).await;
+    let peer = Arc::new(ReadingPeer {
+        clock: clock.clone(),
+        down_for,
+        down_until: Mutex::new(Ts::ZERO),
+        answers: Mutex::new(answers),
+        sends: Mutex::new(0),
+        subscriptions: Mutex::new(0),
+        reads: Mutex::new(0),
+        cancellations: Mutex::new(0),
+    });
+    let client = AgentClient::with_transport(
+        ENDPOINT.into(),
+        None,
+        Default::default(),
+        peer.clone(),
+        (env.process.spawner)().unwrap(),
+        clock.clone(),
+    )
+    .unwrap();
+    let interaction = interaction();
+    let (ready, _) = signal::once();
+    let request = invocation(&env, owner, ready, Default::default());
+    let started = clock.now();
+    let running = interaction.run_with_client(&env.process, client, request);
+    tokio::pin!(running);
+    if cancel {
+        while *peer.reads.lock() < 2 {
+            tokio::select! {
+                biased;
+                result = &mut running => panic!("the working task is still read: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+        let task = view
+            .remote_agents()
+            .remove(ENDPOINT)
+            .unwrap()
+            .tasks()
+            .unwrap()
+            .remove("booking")
+            .unwrap();
+        let cancellation = task.cancel(&env.process);
+        tokio::pin!(cancellation);
+        tokio::select! {
+            biased;
+            canceled = &mut cancellation => canceled.unwrap(),
+            result = &mut running => panic!("the cancel was never answered: {result:?}"),
+        }
+    }
+    let result = running.await;
+    let waited = clock.now().saturating_duration_since(started);
+    interaction.settled().await;
+    assert_eq!(*peer.sends.lock(), 1, "a task being read is never sent again");
+    assert_eq!(
+        Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
+        Closed::Clean
+    );
+    binding.close();
+    store.finish_session(false).await.unwrap();
+    assert!(!database.held(PARTITION_KEY).await);
+    (result, peer, waited)
+}
+
 /// How the peer answers a message naming its task while that task works.
 #[derive(Clone, Copy, PartialEq)]
 enum FollowUp {
@@ -491,15 +717,12 @@ async fn follow_up(follow_up: FollowUp) {
             break driver;
         }
     };
-    let change = driver.input(
-        lk_agents_abi::a2a::remote::DelegationInput {
-            arguments: json!({"request":"Make it Saturday"}),
-            structured: false,
-            input_request: None,
-        },
-        None,
-        Some(origin()),
-    );
+    let input = lk_agents_abi::a2a::remote::DelegationInput {
+        arguments: json!({"request":"Make it Saturday"}),
+        structured: false,
+        input_request: None,
+    };
+    let change = driver.input(input, None, Some(origin()));
     tokio::pin!(change);
     let refused = tokio::select! {
         biased;

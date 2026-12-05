@@ -109,22 +109,11 @@ pub enum DelegationUpdate {
 pub enum ObservationLoss {
     /// Follow the same task on a fresh stream.
     Resubscribe(TaskRef),
-    /// Read the task once: the peer cannot stream it, or refused the resubscription.
+    /// Read the task until it asks or ends: the peer cannot stream it.
     Snapshot(TaskRef),
     /// No task identity was observed, or recovery made no progress within the connection
     /// policy: the outcome stays unknown.
     Unknown,
-}
-
-impl ObservationLoss {
-    /// A peer that answered the resubscription (refused it, or the task already ended) can
-    /// still be read once; a transport failure leaves the outcome unknown.
-    pub fn resubscribe_failed(task: TaskRef, error: &crate::a2a::client::ClientError) -> Self {
-        match error {
-            crate::a2a::client::ClientError::Rpc { .. } => Self::Snapshot(task),
-            _ => Self::Unknown,
-        }
-    }
 }
 
 /// One interaction's decision owner. A reusable RemoteAgent holds none of this state.
@@ -407,9 +396,8 @@ impl RemoteInteraction {
         })
     }
 
-    /// A snapshot read after a lost observation. A task still running cannot be observed
-    /// further this way: `None` keeps its outcome unknown rather than polling or resending.
-    /// A merged task is followed to its replacement.
+    /// A snapshot read after a lost observation. `None`: the same task still works, so it is
+    /// read again later, never resent. A merged task is followed to its replacement.
     pub fn reconcile_lost(
         &mut self,
         response: a2a::StreamResponse,

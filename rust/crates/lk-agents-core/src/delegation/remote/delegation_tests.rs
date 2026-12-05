@@ -545,14 +545,6 @@ fn a_lost_observation_reads_a_known_task_again_and_never_guesses_without_one() {
     running.update(&update(TaskState::Working, "trip", "booking", "")).unwrap();
     assert_eq!(running.observation_lost(true, 3), ObservationLoss::Resubscribe(task.clone()));
     assert_eq!(running.observation_lost(true, 3), ObservationLoss::Unknown, "bounded");
-    let refused =
-        crate::a2a::client::ClientError::Rpc { code: -32004, message: "no".into(), data: None };
-    assert_eq!(
-        ObservationLoss::resubscribe_failed(task.clone(), &refused),
-        ObservationLoss::Snapshot(task.clone())
-    );
-    let lost = crate::a2a::client::ClientError::incomplete();
-    assert_eq!(ObservationLoss::resubscribe_failed(task, &lost), ObservationLoss::Unknown);
 }
 
 #[test]

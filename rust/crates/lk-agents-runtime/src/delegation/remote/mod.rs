@@ -335,6 +335,7 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
+            reading: None,
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -360,6 +361,22 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
+    /// A known task no stream observes, read again until it asks or ends.
+    reading: Option<Reading>,
+}
+
+/// The first wait before a working task is read again; it doubles up to `READ_DELAY_CAP`.
+const READ_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const READ_DELAY_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long reads may fail after the last one the peer answered before the call ends.
+const UNREACHABLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct Reading {
+    at: lk_agents_abi::Ts,
+    delay: std::time::Duration,
+    answered_at: lk_agents_abi::Ts,
+    /// The last snapshot journaled: an unchanged one is not written again.
+    journaled: Option<a2a::Task>,
 }
 
 enum Prepared {
@@ -370,6 +387,7 @@ enum Prepared {
 enum Next {
     Update(Result<Option<TaskUpdate>, AgentClientError>),
     Command(Option<driver::Command>),
+    Read,
     Stop,
 }
 
@@ -693,6 +711,11 @@ impl Delegation {
             } else {
                 // Only reads race here. A consumed update's host delivery and journal write
                 // finish outside the race; a queued terminal result wins over a correction.
+                if reply.is_some() {
+                    self.reading = None;
+                }
+                let read_at = self.reading.as_ref().map(|reading| reading.at);
+                let clock = self.background.clock.clone();
                 let next = match reply.as_ref().map(|current| &**current) {
                     Some(current) => tokio::select! {
                         biased;
@@ -704,6 +727,9 @@ impl Delegation {
                         biased;
                         command = self.commands.recv() => Next::Command(command),
                         () = stop.cancelled() => Next::Stop,
+                        () = clock.wait_until(read_at.unwrap_or_default()), if read_at.is_some() => {
+                            Next::Read
+                        }
                     },
                 };
                 match next {
@@ -719,6 +745,10 @@ impl Delegation {
                     }
                     Next::Command(Some(command)) => {
                         initial = self.message_command(command, reply).await?;
+                        continue;
+                    }
+                    Next::Read => {
+                        initial = self.read_task().await?;
                         continue;
                     }
                     Next::Command(None) => return Err(protocol("the remote driver ended")),
@@ -746,14 +776,19 @@ impl Delegation {
                     let task =
                         lk_agents_core::a2a::rpc::TaskRef { id: task_id, context_id: thread_id };
                     let observer = self.observer();
-                    let followed = self
+                    match self
                         .client
                         .subscribe_observed(task, None, &self.request.cx, observer)
                         .await
-                        .map_err(AgentClientError::from)?;
-                    *reply = self.claim_reply(followed).await?;
-                    if reply.is_none() {
-                        return Ok(forwarded());
+                    {
+                        Ok(followed) => {
+                            *reply = self.claim_reply(followed).await?;
+                            if reply.is_none() {
+                                return Ok(forwarded());
+                            }
+                        }
+                        // a task that cannot be followed is read until it asks or ends
+                        Err(_) => initial = self.read_task().await?,
                     }
                 }
                 RemoteEvent::InputRequired { question, verbatim_full, input_request, .. }

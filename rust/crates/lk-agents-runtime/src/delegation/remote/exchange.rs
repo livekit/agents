@@ -124,11 +124,11 @@ impl Delegation {
                     close_observation(previous).await?;
                 }
                 drop(response_claim);
-                let event = self.reconcile_task().await;
+                let event = self.read_task().await;
                 // The read belongs to this original call. The duplicate operation that
                 // requested observation was already admitted and must not become a retry.
                 command.done.resolve(Ok(()));
-                return event.map(Some);
+                return event;
             }
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")
@@ -178,7 +178,7 @@ impl Delegation {
                 }
                 // A send may have committed before losing its acknowledgement, or the task
                 // may have ended while the old stream closed. Reconcile; never resend it.
-                self.reconcile_task().await.map(Some)
+                self.read_task().await
             }
         }
     }
@@ -237,8 +237,8 @@ impl Delegation {
     }
 
     /// The observation stream ended or failed before an outcome. A known task is followed on
-    /// a fresh stream, or read once; the operation that created it is never sent again. `None`
-    /// continues with the recovered observation.
+    /// a fresh stream, or read until it asks or ends; the operation that created it is never
+    /// sent again. `None` continues with the recovered observation.
     pub(super) async fn observation_lost(
         &mut self,
         reply: &mut Option<Owned<Reply>>,
@@ -250,28 +250,27 @@ impl Delegation {
         }
         let streaming = self.client.offers_streaming();
         let max_retry = self.request.conn_options.max_retry;
-        let mut loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
-        if let ObservationLoss::Resubscribe(task) = loss {
-            let observer = self.observer();
-            match self
-                .client
-                .subscribe_observed(task.clone(), None, &self.request.cx, observer)
-                .await
-            {
-                Ok(followed) => {
-                    *reply = self.claim_reply(followed).await?;
-                    return Ok(reply.is_none().then(forwarded));
+        let loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
+        match loss {
+            ObservationLoss::Unknown => Err(error),
+            ObservationLoss::Snapshot(_) => self.read_task().await,
+            ObservationLoss::Resubscribe(task) => {
+                let observer = self.observer();
+                match self.client.subscribe_observed(task, None, &self.request.cx, observer).await {
+                    Ok(followed) => {
+                        *reply = self.claim_reply(followed).await?;
+                        Ok(reply.is_none().then(forwarded))
+                    }
+                    // a refused or failed resubscription reads the task instead
+                    Err(_) => self.read_task().await,
                 }
-                Err(failure) => loss = ObservationLoss::resubscribe_failed(task, &failure),
             }
         }
-        let ObservationLoss::Snapshot(task) = loss else { return Err(error) };
-        let observer = self.observer();
-        let task = self.client.get_task(task, &self.request.cx, observer).await?;
-        self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))?.ok_or(error).map(Some)
     }
 
-    async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
+    /// Reads the task once: its event once it asks or ends, else `None` with the next read
+    /// scheduled. Reads may fail for `UNREACHABLE` after the last one the peer answered.
+    pub(super) async fn read_task(&mut self) -> Result<Option<RemoteEvent>, AgentClientError> {
         let state = self.interaction.0.lock().policy.snapshot();
         let task = lk_agents_core::a2a::rpc::TaskRef {
             id: state.pending_task_id.ok_or_else(|| protocol("the live task lost its id"))?,
@@ -279,9 +278,50 @@ impl Delegation {
                 .context_id
                 .ok_or_else(|| protocol("the live task lost its context"))?,
         };
-        let observer = self.observer();
-        let task = self.client.get_task(task, &self.request.cx, observer).await?;
-        self.interaction.reconciled(a2a::StreamResponse::Task(task))
+        let clock = self.background.clock.clone();
+        let again = self.reading.is_some();
+        let mut reading = self.reading.take().unwrap_or(Reading {
+            at: clock.now(),
+            delay: READ_DELAY,
+            answered_at: clock.now(),
+            journaled: None,
+        });
+        // after the first read, only an answer that differs from the last journaled one is written
+        let unchanged = if again {
+            match self.client.get_task(task.clone(), &self.request.cx, None).await {
+                Ok(answer) => Ok(reading.journaled.as_ref() == Some(&answer)),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(false)
+        };
+        let read = match unchanged {
+            Ok(true) => Ok(None),
+            Ok(false) => {
+                let observer = self.observer();
+                self.client.get_task(task, &self.request.cx, observer).await.map(Some)
+            }
+            Err(error) => Err(error),
+        };
+        match read {
+            Ok(Some(answer)) => {
+                let response = a2a::StreamResponse::Task(answer.clone());
+                if let Some(event) = self.interaction.reconciled_lost(response)? {
+                    return Ok(Some(event));
+                }
+                reading.journaled = Some(answer);
+                reading.answered_at = clock.now();
+            }
+            Ok(None) => reading.answered_at = clock.now(),
+            Err(error) if clock.now() >= reading.answered_at.saturating_add(UNREACHABLE) => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+        reading.at = clock.now().saturating_add(reading.delay);
+        reading.delay = (reading.delay * 2).min(READ_DELAY_CAP);
+        self.reading = Some(reading);
+        Ok(None)
     }
 
     pub(super) fn observer(
