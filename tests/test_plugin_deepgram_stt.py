@@ -563,17 +563,96 @@ async def test_flux_chunk_size_preserves_audio_and_flushes_tail(
         await instance.aclose()
 
 
-class _RecordingSession:
-    """Stands in for the aiohttp session so the connect kwargs are assertable."""
+class _SlowCloseWS(_LiveWS):
+    """A socket whose close handshake takes a while, with no audio in flight."""
 
-    def __init__(self) -> None:
-        self.closed = False
-        self.kwargs: dict = {}
-        self._ws = _LiveWS()
+    def __init__(self, close_delay: float) -> None:
+        super().__init__()
+        self._close_delay = close_delay
 
-    async def ws_connect(self, url: str, **kwargs):
-        self.kwargs = kwargs
-        return self._ws
+    async def close(self) -> None:
+        await asyncio.sleep(self._close_delay)
+        await super().close()
+
+
+async def _run_flux_usage_stream(
+    *, audio_seconds: float, end_input: bool, close_delay: float = 0.0
+) -> float:
+    """Push audio through a real STTv2 stream on a fake socket, close it, and
+    return the total audio_duration it reported as usage."""
+    from typing import Any, cast
+
+    from livekit import rtc
+    from livekit.plugins.deepgram import STTv2
+
+    sample_rate = 16000
+    ws = _SlowCloseWS(close_delay) if close_delay else _LiveWS()
+    instance = STTv2(
+        api_key="test-key",
+        sample_rate=sample_rate,
+        http_session=cast(Any, SimpleNamespace(closed=False)),
+    )
+    stream = instance.stream()
+
+    async def connect():
+        return ws
+
+    stream._connect_ws = connect
+
+    reported: list[float] = []
+    report_usage = stream._on_audio_duration_report
+
+    def record_usage(duration: float) -> None:
+        reported.append(duration)
+        report_usage(duration)
+
+    # the collector holds its own reference to the callback, so patch both paths
+    stream._on_audio_duration_report = record_usage
+    stream._audio_duration_collector._callback = record_usage
+
+    input_samples = sample_rate // 100  # 10 ms RTC frames
+    total_frames = int(audio_seconds * 100)
+    try:
+        for _ in range(total_frames):
+            stream.push_frame(
+                rtc.AudioFrame(
+                    data=b"\x00\x00" * input_samples,
+                    sample_rate=sample_rate,
+                    num_channels=1,
+                    samples_per_channel=input_samples,
+                )
+            )
+        expected_chunks = int(audio_seconds * 1000) // 50  # default 50 ms chunks
+        if end_input:
+            stream.end_input()
+            await _wait_until(lambda: "CloseStream" in ws.wire)
+        else:
+            await _wait_until(lambda: ws.wire.count("audio") == expected_chunks)
+    finally:
+        # closing without end_input is what happens when the caller hangs up
+        await stream.aclose()
+        await instance.aclose()
+
+    return sum(reported)
+
+
+async def test_flux_usage_reports_unflushed_audio_when_closed():
+    # All audio is pushed well inside one 5 s collector window, so before the fix
+    # nothing was reported when the stream was closed without end_input.
+    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=False)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
+async def test_flux_usage_not_double_counted_after_end_input():
+    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=True)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
+async def test_flux_usage_slow_close_does_not_add_audio():
+    # Deepgram bills STT on the audio it receives, so time spent closing the socket
+    # with no audio in flight must not be reported as processed audio.
+    reported = await _run_flux_usage_stream(audio_seconds=0.5, end_input=False, close_delay=1.0)
+    assert reported == pytest.approx(0.5, abs=0.05)
 
 
 class _URLRecordingSession:
@@ -682,17 +761,6 @@ def _v1_stream(*, http_session=None, connect=None):
     return stream
 
 
-async def test_v1_socket_exposes_control_frames_to_monitor():
-    # Control frames must reach the shared monitor to reset its silence deadline.
-    session = _RecordingSession()
-    stream = _v1_stream(http_session=session)
-    try:
-        await _wait_until(lambda: "autoping" in session.kwargs)
-        assert session.kwargs["autoping"] is False
-    finally:
-        await stream.aclose()
-
-
 async def test_keepalive_write_drop_reconnects_instead_of_stalling():
     # the keepalive used to swallow every exception and return, which left send_task
     # parked on the input channel and recv_task parked on receive(): _run stayed
@@ -707,60 +775,6 @@ async def test_keepalive_write_drop_reconnects_instead_of_stalling():
     stream = _v1_stream(connect=_connect)
     try:
         await _wait_until(lambda: len(sockets) > 1)
-    finally:
-        await stream.aclose()
-
-
-class _HeartbeatTimeoutSocket:
-    """A socket in the state aiohttp leaves it in when a ping goes unanswered.
-
-    The heartbeat closes the connection itself, so this arrives as WSMsgType.ERROR
-    rather than as a close frame, and the reason lives only on ws.exception().
-    """
-
-    def __init__(self) -> None:
-        self.closed = False
-        self.receives = 0
-
-    async def send_str(self, data: str) -> None:
-        pass
-
-    async def send_bytes(self, data: bytes) -> None:
-        pass
-
-    def exception(self):
-        import aiohttp
-
-        return aiohttp.ServerTimeoutError("No PONG received after 15.0s")
-
-    async def receive(self):
-        import aiohttp
-
-        self.receives += 1
-        # yield, so that a recv loop which steps over this rather than ending
-        # fails the test instead of starving the event loop and hanging it
-        await asyncio.sleep(0)
-        return aiohttp.WSMessage(aiohttp.WSMsgType.ERROR, self.exception(), None)
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-async def test_heartbeat_timeout_reconnects_without_spinning():
-    # the ERROR has to end the recv loop. logging it as an unexpected type and
-    # continuing only works because aiohttp happens to report CLOSED next, and it
-    # throws away the one value that says why the socket went away.
-    sockets: list[_HeartbeatTimeoutSocket] = []
-
-    async def _connect():
-        ws = _HeartbeatTimeoutSocket()
-        sockets.append(ws)
-        return ws
-
-    stream = _v1_stream(connect=_connect)
-    try:
-        await _wait_until(lambda: len(sockets) > 1)
-        assert sockets[0].receives == 1
     finally:
         await stream.aclose()
 

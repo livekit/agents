@@ -17,6 +17,9 @@
 * ``zoom_ai.STT()`` — **Scribe Live**: streaming recognition over WebSocket. Scribe's own
   VAD ends each turn and returns its final transcript; use
   ``turn_handling={"turn_detection": "stt"}``.
+* ``zoom_ai.STT(turn_detection="none")`` — **Scribe Live with LiveKit turn detection**:
+  Scribe's VAD is off, and each flush from LiveKit's VAD or turn detector commits the
+  audio so far for its final transcript.
 * ``zoom_ai.STT(mode="fast")`` — **Scribe Fast**: one HTTP request per utterance. Not
   streaming, so ``AgentSession`` wraps it with its VAD automatically.
 
@@ -28,6 +31,7 @@ https://developers.zoom.us/docs/ai-services/scribe/fast-mode/
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -38,7 +42,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlparse
 
 import aiohttp
@@ -143,14 +147,15 @@ def _zoom_reason(body: str) -> str | None:
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
-def _check_url(url: str, name: str) -> str:
-    """Return ``url``, warning if it sends the API key and audio unencrypted to a remote host."""
+def _check_url(url: str, name: str, data: str = "audio") -> str:
+    """Return ``url``, warning if it sends the API key and ``data`` unencrypted to a remote host."""
     parsed = urlparse(url)
     if parsed.scheme.lower() in ("http", "ws") and parsed.hostname not in _LOOPBACK_HOSTS:
         logger.warning(
-            "%s is not encrypted (%s://); the API key and audio are sent in plaintext",
+            "%s is not encrypted (%s://); the API key and %s are sent in plaintext",
             name,
             parsed.scheme,
+            data,
         )
     return url
 
@@ -198,6 +203,7 @@ def _to_locale(language: str) -> str:
 @dataclass
 class STTOptions:
     language: str
+    turn_detection: Literal["server", "none"]
     diarization: bool
     silence_duration_ms: int | None
     word_time_offsets: bool
@@ -260,6 +266,32 @@ class _RequestView:
         )
 
 
+def _join_speech(first: stt.SpeechData, second: stt.SpeechData) -> stt.SpeechData:
+    """One final for two consecutive segments of an utterance (turn_detection="none")."""
+    metadata: dict[str, Any] | None = None
+    if first.metadata or second.metadata:
+        a, b = first.metadata or {}, second.metadata or {}
+        metadata = {**a, **b}
+        if "transcript" in a or "transcript" in b:
+            # The recognized text of each segment: its metadata["transcript"] when it was
+            # polished, else its text (polishing failed or was off for that segment).
+            metadata["transcript"] = " ".join(
+                t for t in (a.get("transcript", first.text), b.get("transcript", second.text)) if t
+            )
+        if "speaker_segments" in a or "speaker_segments" in b:
+            metadata["speaker_segments"] = [
+                *(a.get("speaker_segments") or []),
+                *(b.get("speaker_segments") or []),
+            ]
+    return dataclasses.replace(
+        second,
+        text=" ".join(t for t in (first.text, second.text) if t),
+        start_time=first.start_time,
+        speaker_id=first.speaker_id if first.speaker_id == second.speaker_id else None,
+        metadata=metadata,
+    )
+
+
 class STT(stt.STT):
     """Zoom Scribe speech-to-text: streaming (Scribe Live) or per-utterance (Scribe Fast).
 
@@ -274,6 +306,17 @@ class STT(stt.STT):
     Without it, LiveKit's VAD and turn detector add their own delay on top of Scribe's,
     and a turn can be committed before a later final arrives.
 
+    To let LiveKit's VAD (and turn detector) decide when the user is done instead, turn
+    Scribe's VAD off with ``turn_detection="none"``. Each time LiveKit ends the user's
+    speech, the plugin commits the audio so far and Scribe returns its final transcript::
+
+        session = AgentSession(
+            stt=zoom_ai.STT(turn_detection="none"),
+            vad=silero.VAD.load(),
+            turn_handling={"turn_detection": inference.TurnDetector()},  # or "vad"
+            ...
+        )
+
     In Live mode, ``recognize()`` (batch recognition) uses Scribe Fast.
     """
 
@@ -285,6 +328,7 @@ class STT(stt.STT):
         language: str = "en-US",
         model: str | None = None,
         language_detection: str | None = None,
+        turn_detection: Literal["server", "none"] = "server",
         silence_duration_ms: int | None = DEFAULT_SILENCE_DURATION_MS,
         diarization: bool = False,
         word_time_offsets: bool = False,
@@ -305,7 +349,7 @@ class STT(stt.STT):
 
         Args:
             mode: ``"live"`` (streaming, default) or ``"fast"`` (one request per utterance).
-            api_key: Zoom AI Services API key (Platform Studio → Credentials). Defaults to
+            api_key: Zoom AI Services API key (from https://www.zoom.ai/). Defaults to
                 ``$ZOOM_AI_API_KEY``. It is sent on every request and reconnect, so it
                 must stay valid for as long as the agent runs.
             language: A Scribe locale, e.g. ``"en-US"``; base codes such as ``"en"`` map to
@@ -320,8 +364,21 @@ class STT(stt.STT):
                 turns it off. A detected language Scribe reports is in
                 ``SpeechData.language``; when Scribe reports none, it is empty. With
                 ``zoom-scribe-multilingual`` in Live, set it to get each final's language.
+            turn_detection: Live only: who ends each turn. ``"server"`` (default):
+                Scribe's voice activity detection, with ``silence_duration_ms``; use
+                ``turn_handling={"turn_detection": "stt"}``. ``"none"``: Scribe's voice
+                activity detection is off (``turn_detection.type``), and each STT flush
+                from LiveKit (at the end of speech from its VAD, or at the end of turn from
+                its turn detector) sends ``input_audio_buffer.commit``, for which Scribe
+                returns the final transcript. Use it with a VAD and
+                ``turn_handling={"turn_detection": "vad"}`` or a turn detector model, not
+                ``"stt"``: in this mode the STT sends no start or end of speech events,
+                and finals have no ``speech_end_time`` (LiveKit's VAD times the turn).
+                Every flush gets one final; a flush after only digital silence gets an
+                empty one without a commit.
             silence_duration_ms: Live only: milliseconds of silence that end a turn in
-                Scribe's voice activity detection. Defaults to 350, tuned for voice agents;
+                Scribe's voice activity detection; not used with ``turn_detection="none"``.
+                Defaults to 350, tuned for voice agents;
                 lower is faster, higher keeps sentences with longer pauses together. For
                 transcription without an agent, a longer value such as 600 can improve
                 accuracy. ``None`` uses Scribe's default (see the Scribe docs).
@@ -357,6 +414,13 @@ class STT(stt.STT):
         """
         if mode not in ("live", "fast"):
             raise ValueError(f'mode must be "live" or "fast", got {mode!r}')
+        if turn_detection not in ("server", "none"):
+            raise ValueError(f'turn_detection must be "server" or "none", got {turn_detection!r}')
+        if mode == "fast" and turn_detection == "none":
+            logger.warning(
+                'turn_detection="none" is ignored with mode="fast": Scribe Fast transcribes '
+                "one utterance per request"
+            )
         if extra_kwargs is not None and not isinstance(extra_kwargs, dict):
             raise ValueError(f"extra_kwargs must be a dict, got {type(extra_kwargs).__name__}")
         extra_kwargs = dict(extra_kwargs or {})
@@ -367,6 +431,8 @@ class STT(stt.STT):
                 diarization=diarization
                 or bool((extra_kwargs.get("config") or {}).get("diarization")),
                 offline_recognize=True,
+                # With Scribe's VAD off, LiveKit flushes the stream to end each turn.
+                manual_flush=mode == "live" and turn_detection == "none",
             )
         )
         api_key = api_key if is_given(api_key) else os.environ.get("ZOOM_AI_API_KEY", "")
@@ -389,6 +455,7 @@ class STT(stt.STT):
         self._session = http_session
         self._opts = STTOptions(
             language=_to_locale(language),
+            turn_detection=turn_detection,
             diarization=diarization,
             silence_duration_ms=silence_duration_ms,
             word_time_offsets=word_time_offsets,
@@ -603,7 +670,7 @@ class STT(stt.STT):
         Args:
             language: Scribe locale, e.g. ``"en-US"``.
             silence_duration_ms: Silence (ms) that ends a turn; ``None`` uses Scribe's
-                default.
+                default. Not used with ``turn_detection="none"``.
 
         A turn in progress keeps its session until Scribe's final transcript ends it (at
         most 10 s), so the reconnect doesn't lose it.
@@ -621,20 +688,45 @@ class STT(stt.STT):
 class SpeechStream(stt.SpeechStream):
     """One Scribe Live session; reconnects on option changes and server-side session ends."""
 
+    _carried: stt.SpeechData | None
+
     def __init__(self, *, stt: STT, opts: STTOptions, conn_options: APIConnectOptions) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=SAMPLE_RATE)
         self._zoom = stt
         self._opts = opts
+        # turn_detection can't change after the stream starts (see update_options).
+        self._manual_commit = opts.turn_detection == "none"
         # What the current session was configured with (options plus extra_kwargs).
         self._view = _RequestView.of(self._session_update())
         self._reconnect_event = asyncio.Event()
         self._audio_duration = 0.0
         self._speech_started = False
+        # turn_detection="none" (manual commit) state:
+        # - what is still owed a final, in order: "commit" (a flush that sent a commit),
+        #   "silent" (a flush after only digital silence: no commit, answered once the finals
+        #   before it arrive) and "drain" (the plugin's own commit before an options
+        #   reconnect: its final isn't an answer to any flush);
+        self._flushes: collections.deque[Literal["commit", "silent", "drain"]] = collections.deque()
+        # - transcript of drain commits, delivered with the final of the next flush so it
+        #   can't end a turn early (e.g. commit_user_turn() waiting on that flush);
+        self._carried = None
+        # - non-silent audio sent to the current session since its last commit;
+        self._uncommitted = False
+        # - an options reconnect is waiting: input is held back instead of being sent;
+        self._draining = False
+        # - input held back while draining, sent first on the next session, in order; a
+        #   frame leaves it only once sent, so a failed send keeps it for the retry.
+        self._held: collections.deque[rtc.AudioFrame | SpeechStream._FlushSentinel] = (
+            collections.deque()
+        )
+        # Serializes sends with the drain commit, so no audio follows it on the old session.
+        self._send_lock = asyncio.Lock()
         self._tracking_id: str | None = None  # the current session's x-zm-trackingid
         self._session_updated = False  # Scribe accepted the current session's settings
-        # Time between the start of this _run attempt and the current Scribe session.
-        # The base class adds whole attempts to start_time_offset when it retries.
-        self._session_offset = 0.0
+        self._closing = False  # session.close is being sent: no more audio or reconnects
+        # Audio held back for the current session when it opened. Scribe counts it from 0,
+        # ahead of the first frame read, which start_time_offset is anchored on.
+        self._held_s = 0.0
 
     def update_options(
         self,
@@ -650,7 +742,10 @@ class SpeechStream(stt.SpeechStream):
                 default.
 
         A turn in progress keeps its session until Scribe's final transcript ends it (at
-        most 10 s), so the reconnect doesn't lose it.
+        most 10 s), so the reconnect doesn't lose it. With ``turn_detection="none"``, audio
+        sent since the last flush is committed first, and input that arrives meanwhile is
+        sent to the new session; ``silence_duration_ms`` isn't used in that mode, so
+        changing only it doesn't reconnect.
         """
         if not is_given(language) and not is_given(silence_duration_ms):
             return
@@ -658,6 +753,12 @@ class SpeechStream(stt.SpeechStream):
             self._opts.language = _to_locale(language)
         if is_given(silence_duration_ms):
             self._opts.silence_duration_ms = silence_duration_ms
+            if self._manual_commit and not is_given(language):
+                logger.warning(
+                    'silence_duration_ms is not used with turn_detection="none"; '
+                    "the Zoom Scribe Live session is unchanged"
+                )
+                return
         self._reconnect_event.set()
 
     def _session_update(self) -> dict[str, Any]:
@@ -670,7 +771,7 @@ class SpeechStream(stt.SpeechStream):
         config = _recognition_config(self._opts)
         if config:
             update["config"] = config
-        if self._opts.silence_duration_ms is not None:
+        if self._opts.turn_detection == "server" and self._opts.silence_duration_ms is not None:
             update["turn_detection"] = {"silence_duration_ms": self._opts.silence_duration_ms}
         if self._opts.text_polishing:
             update["outputs"] = {"text_polishing": {"enabled": True}}
@@ -678,6 +779,9 @@ class SpeechStream(stt.SpeechStream):
         # Fields the plugin depends on, whatever extra_kwargs says.
         update["type"] = "session.update"
         update["audio"] = {**(update.get("audio") or {}), "format": "pcm16"}
+        if self._opts.turn_detection == "none":
+            # Scribe's VAD is off; each flush from LiveKit commits the turn.
+            update["turn_detection"] = {"type": "none"}
         polishing = (update.get("outputs") or {}).get("text_polishing")
         if isinstance(polishing, dict) and polishing.get("enabled"):
             # Live returns only the polished text unless the transcript is asked for too,
@@ -697,7 +801,8 @@ class SpeechStream(stt.SpeechStream):
                     self._zoom._live_url,
                     protocols=("live-asr",),
                     headers=self._zoom._headers(tracking_id),
-                    heartbeat=30.0,  # notice a dead connection; audio keeps Scribe's session alive
+                    # WebSocketMonitor probes the connection; audio keeps Scribe's session alive
+                    autoping=False,
                 ),
                 self._conn_options.timeout,
             )
@@ -723,61 +828,179 @@ class SpeechStream(stt.SpeechStream):
         self._report_connection_acquired(time.perf_counter() - started_at, False)
         return ws
 
+    def _turn_open(self) -> bool:
+        """A turn whose final transcript a reconnect would lose."""
+        if self._manual_commit:
+            return any(kind != "silent" for kind in self._flushes)
+        return self._speech_started
+
+    def _send_final(self, data: stt.SpeechData, request_id: str = "") -> None:
+        """Emit a final transcript event with the supplied speech data."""
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                request_id=request_id,
+                alternatives=[data],
+            )
+        )
+
+    def _answer_flush(self, data: stt.SpeechData | None = None, request_id: str = "") -> None:
+        """Answer a flush (turn_detection="none"), with any carried drain transcript first."""
+        if data is None:
+            data = self._carried or stt.SpeechData(
+                language=_reported_language(
+                    None, self._view.language_detection, self._opts.language
+                ),
+                text="",
+            )
+        elif self._carried is not None:
+            data = _join_speech(self._carried, data)
+        self._carried = None
+        self._send_final(data, request_id)
+
+    def _carry(self, data: stt.SpeechData) -> None:
+        """Keep a drain commit's transcript for the final of the next flush."""
+        if data.text:
+            self._carried = data if self._carried is None else _join_speech(self._carried, data)
+
+    async def _commit(
+        self, ws: aiohttp.ClientWebSocketResponse, kind: Literal["commit", "drain"] = "commit"
+    ) -> None:
+        """Commit the audio sent since the last commit; Scribe answers with one final."""
+        self._flushes.append(kind)
+        try:
+            await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
+        except BaseException:
+            self._flushes.pop()  # not sent: the caller keeps the flush for the next session
+            raise
+        self._uncommitted = False
+
+    async def _start_drain(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Prepare a turn_detection="none" session for an options reconnect.
+
+        Audio sent since the last flush is committed so its final isn't lost (a commit
+        covering only digital silence is skipped), and further input is held back for the
+        next session. The reconnect then waits for every outstanding final.
+        """
+        async with self._send_lock:
+            if self._closing:
+                return  # input ended: this session drains instead
+            self._draining = True
+            if self._uncommitted:
+                await self._commit(ws, "drain")
+
     async def _wait_for_turn_end(self) -> None:
         """Return once no turn is open, or after ``RECONNECT_HOLD_S``."""
         deadline = time.monotonic() + RECONNECT_HOLD_S
-        while self._speech_started and time.monotonic() < deadline:
+        while self._turn_open() and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
-    def _end_open_utterance(self) -> None:
+    def _end_open_utterance(self, *, closing: bool = False) -> None:
         """Close an utterance cut off by a reconnect so turn detection doesn't wait forever."""
+        # With turn_detection="none", answer each flush the old session left unanswered
+        # (with an empty final, or the carried transcript), so a flush (e.g.
+        # commit_user_turn()) doesn't wait for one. A cut-off drain commit owes no answer.
+        for kind in self._flushes:
+            if kind != "drain":
+                self._answer_flush()
+        self._flushes.clear()
+        if closing and self._carried is not None:
+            self._send_final(self._carried)  # no flush is left to deliver it with
+            self._carried = None
+        self._uncommitted = False  # audio not committed on the old session is gone with it
+        self._draining = False
         if self._speech_started:
             self._speech_started = False
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
 
     async def _run(self) -> None:
-        self._session_offset = 0.0
-        closing = False
-        closed = asyncio.Event()  # Scribe confirmed our session.close
+        self._closing = False
         last_audio_at = time.monotonic()  # last audio sent, input or silence
         last_input_at = time.monotonic()  # last input audio sent
         gap_filled = False  # silence already sent for the current input gap
         session_audio_s = 0.0  # audio sent on the current Scribe session, keepalive included
+        drain_started = asyncio.Event()  # the last audio was sent; session.close follows
+        receiver_done = asyncio.Event()
+
+        async def send_failed(e: BaseException) -> NoReturn:
+            if not self._closing:
+                # A failed send usually means Scribe closed the socket. Give the receiver a
+                # moment to report the error event Scribe sent first (e.g. an unsupported
+                # language). A failed session.close fails at once.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(receiver_done.wait(), 1.0)
+            raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly") from e
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing, last_audio_at, last_input_at, gap_filled, session_audio_s
+            nonlocal last_audio_at, last_input_at, gap_filled, session_audio_s
             anchored = False
-            try:
-                async for frame in self._input_ch:
-                    # Scribe's own VAD ends the turn, so a flush needs nothing sent.
-                    if isinstance(frame, self._FlushSentinel) or not frame.samples_per_channel:
-                        continue
-                    # Each frame is sent as it arrives (10-20 ms in an agent). The docs suggest
-                    # about 100 ms per message, but smaller messages end turns slightly sooner.
-                    self._audio_duration += frame.duration
-                    await ws.send_bytes(frame.data.tobytes())
-                    last_audio_at = last_input_at = time.monotonic()
-                    gap_filled = False
-                    # Scribe's audio_*_ms count from the session's first audio. Audio queued
-                    # while connecting goes out in a burst, so anchor that 0 ms at the
-                    # earliest "now minus audio sent", which is when that audio was captured.
-                    session_audio_s += frame.duration
-                    captured_at = time.time() - session_audio_s
-                    if not anchored or captured_at < self.start_time:
-                        self.start_time = captured_at
-                        anchored = True
-                closing = True
-                await ws.send_str(json.dumps({"type": "session.close"}))
-            except (aiohttp.ClientError, ConnectionError) as e:
-                if closing or self._zoom._http.closed:
+
+            async def send(frame: rtc.AudioFrame | SpeechStream._FlushSentinel) -> None:
+                nonlocal last_audio_at, last_input_at, gap_filled, session_audio_s, anchored
+                if isinstance(frame, self._FlushSentinel):
+                    # LiveKit ended the user's speech. With Scribe's VAD off, commit the
+                    # audio so far for its final; otherwise Scribe's VAD ends the turn.
+                    if self._manual_commit:
+                        if self._uncommitted:
+                            await self._commit(ws)
+                        elif self._flushes:
+                            # Only digital silence since the last commit (e.g. end_input()
+                            # after a long pause): Scribe can return made-up text for
+                            # that, so this flush gets an empty final instead, after the
+                            # finals still due for earlier commits.
+                            self._flushes.append("silent")
+                        else:
+                            self._answer_flush()
                     return
-                raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly") from e
-            # Wait for the remaining final transcript and session.closed, but not forever.
+                if not frame.samples_per_channel:
+                    return
+                # Each frame is sent as it arrives (10-20 ms in an agent). The docs suggest
+                # about 100 ms per message, but smaller messages end turns slightly sooner.
+                data = frame.data.tobytes()
+                await ws.send_bytes(data)
+                # Counted once sent: a frame whose send fails is sent again on the retry.
+                self._audio_duration += frame.duration
+                if self._manual_commit and not self._uncommitted and data.strip(b"\0"):
+                    self._uncommitted = True
+                last_audio_at = last_input_at = time.monotonic()
+                gap_filled = False
+                # Scribe's audio_*_ms count from the session's first audio. Audio queued
+                # while connecting goes out in a burst, so anchor that 0 ms at the
+                # earliest "now minus audio sent", which is when that audio was captured.
+                session_audio_s += frame.duration
+                captured_at = time.time() - session_audio_s
+                if not anchored or captured_at < self.start_time:
+                    self.start_time = captured_at
+                    anchored = True
+
+            async def send_held() -> None:
+                # Each held frame leaves the queue only once sent, so if this session
+                # fails, the retry resumes from the first unsent one.
+                while self._held:
+                    await send(self._held[0])
+                    self._held.popleft()
+
             try:
-                await asyncio.wait_for(closed.wait(), self._conn_options.timeout)
-            except asyncio.TimeoutError:
-                logger.warning("Zoom Scribe Live did not confirm session.close; closing")
-                await ws.close()
+                async with self._send_lock:
+                    await send_held()  # held back while the previous session drained
+                async for frame in self._input_ch:
+                    async with self._send_lock:
+                        if self._draining:
+                            self._held.append(frame)  # for the next session
+                            continue
+                        self._held.append(frame)  # kept until sent, for a retry
+                        await send_held()
+                # Input ended while a reconnect was waiting: there is no next session, so
+                # send what was held to this one. Scribe then returns any remaining final
+                # transcripts and session.closed.
+                async with self._send_lock:
+                    self._draining = False
+                    await send_held()
+                    drain_started.set()
+                    self._closing = True
+                    await ws.send_str(json.dumps({"type": "session.close"}))
+            except (aiohttp.ClientError, ConnectionError) as e:
+                await send_failed(e)
 
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             # Scribe Live ends a session after 30 s without audio (e.g. the user muted), and it
@@ -787,14 +1010,16 @@ class SpeechStream(stt.SpeechStream):
             nonlocal last_audio_at, session_audio_s, gap_filled
             keepalive = bytes(SAMPLE_RATE * 2 // 10)  # 100 ms
             try:
-                while not closing:
+                while not self._closing:
                     await asyncio.sleep(INPUT_GAP_S / 2)
-                    if closing:
+                    if self._closing:
                         break
                     now = time.monotonic()
                     silence = b""
                     if (
-                        self._speech_started
+                        # Only Scribe's VAD needs silence to end a turn; else the commit does.
+                        not self._manual_commit
+                        and self._speech_started
                         and not gap_filled
                         and now - last_input_at >= INPUT_GAP_S
                     ):
@@ -809,110 +1034,98 @@ class SpeechStream(stt.SpeechStream):
                         session_audio_s += len(silence) / (2 * SAMPLE_RATE)
                         last_audio_at = now
             except (aiohttp.ClientError, ConnectionError) as e:
-                if closing or self._zoom._http.closed:
-                    return
-                raise APIConnectionError("Zoom Scribe Live connection closed unexpectedly") from e
+                if self._closing:
+                    return  # the receiver reports how the session ended
+                await send_failed(e)
 
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            while True:
-                msg = await ws.receive()
-                if msg.type in (
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSING,
-                ):
-                    if closing:
-                        closed.set()
-                        return
-                    raise APIStatusError(
-                        "Zoom Scribe Live connection closed unexpectedly",
-                        status_code=ws.close_code or -1,
-                        request_id=self._tracking_id,
-                        body=f"{msg.data=} {msg.extra=}",
-                    )
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    continue
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
+            try:
+                while True:
+                    msg = await monitor.receive()
+                    if msg.type in (
+                        aiohttp.WSMsgType.CLOSED,
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                    ):
+                        if self._closing:
+                            return
+                        raise APIStatusError(
+                            "Zoom Scribe Live connection closed unexpectedly",
+                            status_code=ws.close_code or -1,
+                            request_id=self._tracking_id,
+                            body=f"{msg.data=} {msg.extra=}",
+                        )
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    try:
+                        ev = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        logger.warning("ignoring non-JSON message from Zoom Scribe")
+                        continue
+                    if ev.get("type") == "session.closed" and not self._closing:
+                        # Server-side end (session time limit, idle timeout): raise a
+                        # retryable error so the base class reconnects with a new session.
+                        raise APIStatusError(
+                            f"Zoom Scribe Live {ev['type']} ({ev.get('reason')})",
+                            status_code=-1,
+                            request_id=self._tracking_id,
+                            body=ev,
+                            retryable=True,
+                        )
+                    try:
+                        if self._process_event(ev):
+                            return  # session.closed after our session.close
+                    except APIStatusError:
+                        raise
+                    except Exception:
+                        logger.exception("failed to process Zoom Scribe message")
+            finally:
+                receiver_done.set()
+
+        async def reconnect_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            # Options changed: reconnect with the new config, once the turn in progress (if
+            # any) has its final transcript, or after RECONNECT_HOLD_S.
+            await self._reconnect_event.wait()
+            if self._manual_commit:
                 try:
-                    ev = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    logger.warning("ignoring non-JSON message from Zoom Scribe")
-                    continue
-                if ev.get("type") == "session.closed" and not closing:
-                    # Server-side end (session time limit, idle timeout):
-                    # raise a retryable error so the base class reconnects with a new session.
-                    raise APIStatusError(
-                        f"Zoom Scribe Live {ev['type']} ({ev.get('reason')})",
-                        status_code=-1,
-                        request_id=self._tracking_id,
-                        body=ev,
-                        retryable=True,
-                    )
-                try:
-                    if self._process_event(ev):
-                        closed.set()
-                        return  # session.closed after our session.close
-                except APIStatusError:
-                    raise
-                except Exception:
-                    logger.exception("failed to process Zoom Scribe message")
+                    await self._start_drain(ws)
+                except (aiohttp.ClientError, ConnectionError) as e:
+                    await send_failed(e)
+            await self._wait_for_turn_end()
+            if not self._closing:  # input ended meanwhile: this session drains instead
+                reconnect.set()
 
         while True:
             self._end_open_utterance()
-            connected_at = time.time()
             session_audio_s = 0.0
             self._reconnect_event.clear()  # this connect reads the current options
+            drain_started.clear()
+            receiver_done.clear()
+            reconnect = asyncio.Event()
             ws = await self._connect_ws()
-            tasks = [
-                asyncio.create_task(send_task(ws)),
-                asyncio.create_task(recv_task(ws)),
-                asyncio.create_task(keepalive_task(ws)),
-            ]
-            io_done: asyncio.Future[list[None]] = asyncio.gather(*tasks[:2])
-            wait_reconnect = asyncio.create_task(self._reconnect_event.wait())
-            hold: asyncio.Task[None] | None = None  # waits for the turn in progress to end
-            reconnect = False
+            # Scribe's audio_*_ms restart at 0 on the new session. It starts with the input
+            # held back while the previous session drained, which precedes the next frame read.
+            self._input_ch.restart_provider_clock()
+            self._held_s = sum(f.duration for f in self._held if isinstance(f, rtc.AudioFrame))
             try:
-                waiters: set[asyncio.Future[Any]] = {io_done, wait_reconnect, tasks[2]}
-                while True:
-                    done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-                    for task in done:
-                        if task is wait_reconnect or task is hold:
-                            continue
-                        if isinstance(task.exception(), APIConnectionError):
-                            # A failed send usually means Scribe closed the socket; prefer the
-                            # error event it sent first (e.g. an unsupported language).
-                            await asyncio.wait({tasks[1]}, timeout=1.0)
-                            if tasks[1].done() and isinstance(tasks[1].exception(), APIStatusError):
-                                tasks[1].result()
-                        task.result()  # surface errors from I/O and keepalive
-                    if io_done in done:
-                        break  # input ended and the session closed cleanly
-                    if hold is not None and hold in done:
-                        reconnect = True  # the turn ended: reconnect with the new config
-                        break
-                    if wait_reconnect in done:
-                        # Options changed: reconnect with the new config, once the turn in
-                        # progress (if any) has its final transcript.
-                        waiters.discard(wait_reconnect)
-                        if not self._speech_started:
-                            reconnect = True
-                            break
-                        hold = asyncio.create_task(self._wait_for_turn_end())
-                        waiters.add(hold)
-                        continue
-                    waiters.discard(tasks[2])  # keepalive stopped while closing; keep waiting
+                if not await self._run_connection_tasks(
+                    asyncio.create_task(send_task(ws)),
+                    asyncio.create_task(recv_task(ws)),
+                    reconnect=reconnect,
+                    background=[
+                        asyncio.create_task(keepalive_task(ws)),
+                        asyncio.create_task(reconnect_task(ws)),
+                    ],
+                    drain_started=drain_started,
+                ):
+                    break
             finally:
-                await utils.aio.gracefully_cancel(*tasks, wait_reconnect, *([hold] if hold else []))
-                io_done.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    io_done.exception()  # retrieve it so asyncio doesn't log it at shutdown
                 await ws.close()
-            if not reconnect:
-                self._end_open_utterance()  # Scribe closed without a final for the last turn
-                return
-            # Scribe's audio_*_ms restart at 0 on the new session; keep stream-relative
-            # timestamps moving forward, as the base class does when it retries.
-            self._session_offset += time.time() - connected_at
+        # Scribe closed without a final for the last turn
+        self._end_open_utterance(closing=True)
 
     def _speech_end_time(self, end_ms: int) -> float | None:
         """Wall-clock end of speech for a final ending at ``end_ms``.
@@ -920,16 +1133,29 @@ class SpeechStream(stt.SpeechStream):
         Scribe ends a segment after ``silence_duration_ms`` of silence, so ``audio_end_ms``
         is that much later than the end of speech. With ``silence_duration_ms=None`` the
         window is Scribe's, so ``audio_end_ms`` is used as is.
+
+        With ``turn_detection="none"`` the segment ends where the flush committed it, after
+        LiveKit's VAD silence (and any turn detector hold), not at the end of speech. Only
+        LiveKit's VAD knows when speech ended, so no time is reported.
         """
-        if not end_ms:
+        if not end_ms or self._manual_commit:
             return None
         silence_ms = self._view.silence_duration_ms or 0
         return self.start_time + max(0, end_ms - silence_ms) / 1000
 
     def _process_event(self, ev: dict[str, Any]) -> bool:
         kind = ev.get("type")
+        if kind in (
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "transcription.delta",
+            "transcription.completed",
+        ):
+            self._mark_provider_progress()
         if kind == "input_audio_buffer.speech_started":
-            if not self._speech_started:
+            # With turn_detection="none", Scribe opens its next turn right after each
+            # commit; LiveKit's VAD owns the user's turn.
+            if not self._speech_started and not self._manual_commit:
                 self._speech_started = True
                 start_ms = ev.get("audio_start_ms")
                 self._event_ch.send_nowait(
@@ -958,7 +1184,11 @@ class SpeechStream(stt.SpeechStream):
                     metadata = {**(metadata or {}), "speaker_segments": spans}
                 else:
                     speaker_id = ev.get("speaker") or None
-            if text and not self._speech_started:
+            answers: Literal["commit", "silent", "drain"] = "commit"
+            if self._manual_commit:
+                # This final answers the oldest commit ("silent" entries never get one).
+                answers = self._flushes.popleft() if self._flushes else "commit"
+            elif text and not self._speech_started:
                 # No speech_started for this transcript (e.g. it was lost in a reconnect):
                 # open the turn so turn_detection="stt" still commits it.
                 self._speech_started = True
@@ -970,29 +1200,34 @@ class SpeechStream(stt.SpeechStream):
                         else None,
                     )
                 )
-            if text:
+            data = stt.SpeechData(
+                language=_reported_language(
+                    ev.get("language"), self._view.language_detection, self._opts.language
+                ),
+                text=text,
+                start_time=start_ms / 1000 + self.start_time_offset - self._held_s,
+                end_time=end_ms / 1000 + self.start_time_offset - self._held_s,
+                speaker_id=speaker_id,
+                metadata=metadata,
+            )
+            if self._manual_commit:
+                # Each final answers a flush, so an empty one is sent too: it tells LiveKit
+                # the flush is done (e.g. commit_user_turn() waits). A drain commit's
+                # transcript waits for the next flush's final instead.
+                if answers == "drain":
+                    self._carry(data)
+                else:
+                    self._answer_flush(data, ev.get("item_id", ""))
+                # Then answer the silence-only flushes that were waiting behind this one.
+                while self._flushes and self._flushes[0] == "silent":
+                    self._flushes.popleft()
+                    self._answer_flush()
+            elif text:
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                         request_id=ev.get("item_id", ""),
-                        alternatives=[
-                            stt.SpeechData(
-                                language=_reported_language(
-                                    ev.get("language"),
-                                    self._view.language_detection,
-                                    self._opts.language,
-                                ),
-                                text=text,
-                                start_time=start_ms / 1000
-                                + self.start_time_offset
-                                + self._session_offset,
-                                end_time=end_ms / 1000
-                                + self.start_time_offset
-                                + self._session_offset,
-                                speaker_id=speaker_id,
-                                metadata=metadata,
-                            )
-                        ],
+                        alternatives=[data],
                         speech_end_time=self._speech_end_time(end_ms),
                     )
                 )
