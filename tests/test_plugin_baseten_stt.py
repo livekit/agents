@@ -451,7 +451,7 @@ async def test_client_flush_sends_no_vad_and_asks_livekit_to_flush(
         }
     ]
     # dropped, but not quietly
-    assert any("vad_threshold" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "option", None) == "vad_threshold" for r in caplog.records)
     assert STT(
         model="streaming-v2", api_key="k", model_id="m", segmentation_mode="client_flush"
     ).capabilities.manual_flush
@@ -543,7 +543,7 @@ async def test_refusals_are_logged_and_the_session_goes_on(
     events = await _run_v2_stream(server, partial_transcript_interval_s=0.1)
 
     assert _v2_final_texts(events) == ["hello world"]
-    assert any("partial_interval_s" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "option", None) == "partial_interval_s" for r in caplog.records)
 
 
 async def test_at_capacity_is_retried_on_a_new_connection() -> None:

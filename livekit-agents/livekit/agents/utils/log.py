@@ -9,6 +9,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 def log_exceptions(msg: str = "", logger: logging.Logger = logging.getLogger()) -> Callable[[F], F]:  # noqa: B008
     def deco(fn: F) -> F:
+        extra = {"function_name": getattr(fn, "__name__", type(fn).__name__)}
+        if msg:
+            extra["operation"] = msg
+
         if inspect.iscoroutinefunction(fn):
 
             @functools.wraps(fn)
@@ -16,10 +20,7 @@ def log_exceptions(msg: str = "", logger: logging.Logger = logging.getLogger()) 
                 try:
                     return await fn(*args, **kwargs)
                 except Exception:
-                    err = f"Error in {fn.__name__}"
-                    if msg:
-                        err += f" – {msg}"
-                    logger.exception(err)
+                    logger.exception("task failed", extra=extra)
                     raise
 
             return cast(F, async_fn_logs)
@@ -31,10 +32,7 @@ def log_exceptions(msg: str = "", logger: logging.Logger = logging.getLogger()) 
                 try:
                     return fn(*args, **kwargs)
                 except Exception:
-                    err = f"Error in {fn.__name__}"
-                    if msg:
-                        err += f" – {msg}"
-                    logger.exception(err)
+                    logger.exception("task failed", extra=extra)
                     raise
 
             return cast(F, fn_logs)

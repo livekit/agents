@@ -36,6 +36,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
@@ -246,7 +247,7 @@ class TTS(tts.TTS):
 
         c_request_id = ws._response.headers.get(REQUEST_ID_HEADER)
         logger.debug(
-            "Established new Cartesia TTS WebSocket connection",
+            "established new Cartesia TTS WebSocket connection",
             extra={"cartesia_request_id": c_request_id},
         )
         return ws
@@ -358,12 +359,13 @@ class TTS(tts.TTS):
             or self._opts.model != MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
         ):
             logger.warning(
-                f"speed and emotion controls are only supported for model '{MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS}', and API version '{API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS}', "
-                "see https://docs.cartesia.ai/developer-tools/changelog for details",
+                "Cartesia model or API version does not support speed and emotion controls",
                 extra={
                     "model": self._opts.model,
                     "speed": self._opts.speed,
                     "emotion": self._opts.emotion,
+                    "supported_model": MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
+                    "supported_api_version": API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
                 },
             )
 
@@ -494,7 +496,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                     aiohttp.WSMsgType.CLOSING,
                 ):
                     logger.error(
-                        "Cartesia connection closed unexpectedly. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
+                        "Cartesia connection closed unexpectedly. Include the cartesia_context_id to support@cartesia.ai for help debugging",
                         extra={"cartesia_context_id": cartesia_context_id},
                     )
                     raise APIStatusError(
@@ -505,7 +507,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Cartesia message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Cartesia message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -556,8 +560,8 @@ class SynthesizeStream(tts.SynthesizeStream):
                     pass  # phoneme_timestamps are received but not surfaced by the output emitter
                 elif data.get("type") == "error":
                     logger.error(
-                        "Cartesia returned error. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
-                        extra={"cartesia_context_id": cartesia_context_id, "error": data},
+                        "Cartesia returned error. Include the cartesia_context_id to support@cartesia.ai for help debugging",
+                        extra={"cartesia_context_id": cartesia_context_id, ATTR_LK_ERROR: data},
                     )
                     raise APIError(f"Cartesia returned error: {data}")
                 elif data.get("type") == "flush_done":
@@ -592,7 +596,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise
         except Exception as e:
             logger.exception(
-                "Cartesia connection error. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
+                "Cartesia connection error. Include the cartesia_context_id to support@cartesia.ai for help debugging",
                 extra={"cartesia_context_id": cartesia_context_id},
             )
             raise APIConnectionError() from e

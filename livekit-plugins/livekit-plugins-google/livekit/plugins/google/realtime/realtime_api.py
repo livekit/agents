@@ -141,23 +141,21 @@ def _warn_model_api_mismatch(model: str, use_vertexai: bool) -> None:
     """Warn when a known model may not be available on the selected API."""
     if use_vertexai and model in KNOWN_GEMINI_API_MODELS and model not in KNOWN_VERTEXAI_MODELS:
         logger.warning(
-            f"Model '{model}' may not be available on VertexAI (vertexai=True). "
-            "If the connection fails, use a VertexAI model "
-            "(e.g., 'gemini-live-2.5-flash-native-audio') or set vertexai=False."
+            "Gemini model may be unavailable on Vertex AI; select a Vertex AI model if the connection fails",
+            extra={"model": model},
         )
 
     if not use_vertexai and model in KNOWN_VERTEXAI_MODELS and model not in KNOWN_GEMINI_API_MODELS:
         logger.warning(
-            f"Model '{model}' may not be available on the Gemini API (vertexai=False). "
-            "If the connection fails, use a Gemini API model "
-            "(e.g., 'gemini-2.5-flash-native-audio-preview-12-2025') or set vertexai=True."
+            "Gemini model may be unavailable on the Gemini API; select a Gemini API model if the connection fails",
+            extra={"model": model},
         )
 
 
 def _warn_vertex_scheduling_unsupported() -> None:
     logger.warning(
         "tool_response_scheduling is not supported by Vertex AI and will be ignored; "
-        "tool responses use the default scheduling there."
+        "tool responses use the default scheduling there"
     )
 
 
@@ -694,7 +692,7 @@ class RealtimeSession(llm.RealtimeSession):
                 try:
                     await self._active_session.close()
                 except Exception as e:
-                    logger.warning(f"error closing Gemini session: {e}")
+                    logger.warning("error closing Gemini session", exc_info=e)
                 finally:
                     self._active_session = None
 
@@ -762,12 +760,12 @@ class RealtimeSession(llm.RealtimeSession):
             if tool_choice == "none":
                 logger.warning(
                     "the Google Realtime API has no tool_choice='none'; tool calls emitted "
-                    "this turn will be rejected so the model replies directly."
+                    "this turn will be rejected so the model replies directly"
                 )
             elif tool_choice not in (None, "auto"):
                 logger.warning(
-                    f"tool_choice='{tool_choice}' is not supported by the Google Realtime API, "
-                    "falling back to 'auto'."
+                    "Google Realtime API does not support this tool choice, using auto",
+                    extra={"tool_choice": tool_choice},
                 )
 
         if should_restart:
@@ -787,7 +785,7 @@ class RealtimeSession(llm.RealtimeSession):
                     return
 
                 if _supports_context_update(self._opts.model, self._opts.vertexai):
-                    logger.debug("Updating instructions mid-session via context_update")
+                    logger.debug("updating instructions mid-session via context_update")
                     self._context_updated = True
                     self._send_client_event(
                         types.LiveClientContextUpdate(
@@ -797,7 +795,7 @@ class RealtimeSession(llm.RealtimeSession):
                     return
 
             # Active session exists — send mid-session system instruction update (no reconnect needed)
-            logger.debug("Updating instructions mid-session")
+            logger.debug("updating instructions mid-session")
             self._send_client_event(
                 types.LiveClientContent(
                     turns=[
@@ -823,10 +821,8 @@ class RealtimeSession(llm.RealtimeSession):
         )
         if system_msg_count > 0:
             logger.warning(
-                f"Gemini Realtime model '{self._opts.model}' does not support 'system' or "
-                f"'developer' roles in chat history. Dropping {system_msg_count} system "
-                f"message(s) from chat context. Gemini Realtime only supports 'user' and "
-                f"'model' roles. Use update_instructions() to set system-level context instead."
+                "dropped unsupported system and developer messages from Gemini chat history",
+                extra={"model": self._opts.model, "dropped_message_count": system_msg_count},
             )
 
         chat_ctx = chat_ctx.copy(
@@ -886,16 +882,15 @@ class RealtimeSession(llm.RealtimeSession):
                     if item.type == "function_call_output" and not item.reply_required
                 ]
             ):
-                fix = (
+                hint = (
                     "lower thinking_level to MINIMAL"
                     if self._above_minimal_thinking()
                     else "pass tool_behavior=NON_BLOCKING"
                 )
                 logger.warning(
-                    f"a tool result wants no reply, but Gemini will answer it anyway; {fix} "
-                    "to keep it silent. Sending it regardless, since an unanswered call "
-                    "blocks the session.",
-                    extra={"functions": silenced},
+                    "a tool result wants no reply, but Gemini will answer it anyway; "
+                    "sending it to avoid blocking the session",
+                    extra={"functions": silenced, "hint": hint},
                 )
 
             tool_results = get_tool_results_for_realtime(
@@ -964,7 +959,7 @@ class RealtimeSession(llm.RealtimeSession):
                 self._mark_restart_needed()
                 return
 
-            logger.debug("Updating tools mid-session via context_update")
+            logger.debug("updating tools mid-session via context_update")
             self._context_updated = True
             self._send_client_event(
                 types.LiveClientContextUpdate(
@@ -1041,7 +1036,7 @@ class RealtimeSession(llm.RealtimeSession):
             return fut
         if self._pending_generation_fut and not self._pending_generation_fut.done():
             logger.warning(
-                "generate_reply called while another generation is pending, cancelling previous."
+                "generate_reply called while another generation is pending, cancelling previous"
             )
             # clear the slot before cancelling so the done callback doesn't treat it
             # as an external cancellation and signal the server.
@@ -1130,7 +1125,7 @@ class RealtimeSession(llm.RealtimeSession):
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.warning("truncate is not supported by the Google Realtime API.")
+        logger.warning("truncate is not supported by the Google Realtime API")
         pass
 
     async def aclose(self) -> None:
@@ -1180,7 +1175,7 @@ class RealtimeSession(llm.RealtimeSession):
             session = None
             try:
                 config = self._build_connect_config()
-                logger.debug("connecting to Gemini Realtime API...")
+                logger.debug("connecting to Gemini Realtime API")
                 t0 = time.perf_counter()
                 async with self._client.aio.live.connect(
                     model=self._opts.model, config=config
@@ -1240,11 +1235,11 @@ class RealtimeSession(llm.RealtimeSession):
                             )
                             if system_msg_count > 0:
                                 logger.warning(
-                                    f"Gemini Realtime model '{self._opts.model}' does not support 'system' or "
-                                    f"'developer' roles in chat history. Dropping {system_msg_count} system "
-                                    f"message(s) from initial chat context during session initialization. "
-                                    f"Gemini Realtime only supports 'user' and 'model' roles. Use "
-                                    f"update_instructions() to set system-level context instead."
+                                    "dropped unsupported system and developer messages from initial Gemini chat history",
+                                    extra={
+                                        "model": self._opts.model,
+                                        "dropped_message_count": system_msg_count,
+                                    },
                                 )
 
                             # results of calls still open go out as tool responses so they get a reply
@@ -1343,7 +1338,11 @@ class RealtimeSession(llm.RealtimeSession):
 
                     for task in done:
                         if task is not restart_wait_task and task.exception():
-                            logger.error(f"error in task {task.get_name()}: {task.exception()}")
+                            logger.error(
+                                "Gemini realtime task failed",
+                                exc_info=task.exception(),
+                                extra={"task_name": task.get_name()},
+                            )
                             raise task.exception() or Exception(f"{task.get_name()} failed")
 
                     if restart_wait_task not in done and self._msg_ch.closed:
@@ -1365,10 +1364,7 @@ class RealtimeSession(llm.RealtimeSession):
             except Exception as e:
                 # Provide a hint for 1008 errors (often model/API mismatch for unknown models)
                 hint = _get_1008_error_hint(str(e))
-                if hint:
-                    logger.error(f"Gemini Realtime API error: {e}{hint}", exc_info=e)
-                else:
-                    logger.error(f"Gemini Realtime API error: {e}", exc_info=e)
+                logger.error("Gemini Realtime API error", exc_info=e, extra={"hint": hint})
 
                 if not self._msg_ch.closed:
                     # Gemini Live closes with 1007 ("Request contains an invalid argument")
@@ -1379,7 +1375,7 @@ class RealtimeSession(llm.RealtimeSession):
                         logger.error(
                             "Gemini Live closed the session: context exhausted (1007). "
                             "Reconnecting would replay the same context and fail again; "
-                            "terminating the session.",
+                            "terminating the session",
                             exc_info=e,
                         )
                         self._emit_error(e, recoverable=False)
@@ -1406,9 +1402,13 @@ class RealtimeSession(llm.RealtimeSession):
                     self._emit_error(e, recoverable=True)
                     retry_interval = self._opts.conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        f"Gemini Realtime API connection failed, retrying in {retry_interval}s",
+                        "Gemini Realtime API connection failed, retrying",
                         exc_info=e,
-                        extra={"attempt": self._num_retries, "max_retries": max_retries},
+                        extra={
+                            "attempt": self._num_retries,
+                            "max_retries": max_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                     )
                     await asyncio.sleep(retry_interval)
                     self._num_retries += 1
@@ -1455,7 +1455,9 @@ class RealtimeSession(llm.RealtimeSession):
                         tools=msg.tools.tools if msg.tools is not None else None,
                     )
                 else:
-                    logger.warning(f"Warning: Received unhandled message type: {type(msg)}")
+                    logger.debug(
+                        "ignored an unhandled Gemini message", extra={"message_type": type(msg)}
+                    )
 
                 if isinstance(msg, _ChatCtxContent | _ChatCtxToolResponse):
                     self._unsent_item_ids -= msg.item_ids
@@ -1472,17 +1474,20 @@ class RealtimeSession(llm.RealtimeSession):
                         msg.audio or msg.video or msg.text
                     ):
                         logger.debug(
-                            f">>> sent {type(msg).__name__}",
-                            extra={"lk.pii.content": msg.model_dump(exclude_defaults=True)},
+                            "sent a Gemini message",
+                            extra={
+                                "lk.pii.content": msg.model_dump(exclude_defaults=True),
+                                "message_type": type(msg).__name__,
+                            },
                         )
 
         except Exception as e:
             if not self._session_should_close.is_set():
-                logger.error(f"error in send task: {e}", exc_info=e)
+                logger.error("error in send task", exc_info=e)
                 self._session_error = e
                 self._mark_restart_needed(on_error=True)
         finally:
-            logger.debug("send task finished.")
+            logger.debug("send task finished")
 
     async def _recv_task(self, session: AsyncSession) -> None:
         try:
@@ -1491,7 +1496,7 @@ class RealtimeSession(llm.RealtimeSession):
                     if self._session_should_close.is_set() or (
                         not self._active_session or self._active_session != session
                     ):
-                        logger.debug("receive task: Session changed or closed, stopping receive.")
+                        logger.debug("receive task: Session changed or closed, stopping receive")
                         break
 
                 async for response in session.receive():
@@ -1536,7 +1541,7 @@ class RealtimeSession(llm.RealtimeSession):
                         if self._is_new_generation(response):
                             self._start_new_generation()
                             if lk_google_debug:
-                                logger.debug(f"new generation started: {self._current_generation}")
+                                logger.debug("started a Gemini generation")
 
                     if response.session_resumption_update:
                         if (
@@ -1571,7 +1576,7 @@ class RealtimeSession(llm.RealtimeSession):
                 # TODO(dz): a server-side turn is complete
         except Exception as e:
             if not self._session_should_close.is_set():
-                logger.error(f"error in receive task: {e}", exc_info=e)
+                logger.error("error in receive task", exc_info=e)
                 self._session_error = e
                 self._mark_restart_needed(on_error=True)
         finally:
@@ -1650,7 +1655,7 @@ class RealtimeSession(llm.RealtimeSession):
     def _start_new_generation(self) -> None:
         self._rejected_tool_calls = 0
         if self._current_generation and not self._current_generation._done:
-            logger.warning("starting new generation while another is active. Finalizing previous.")
+            logger.warning("starting new generation while another is active. Finalizing previous")
             self._mark_current_generation_done()
 
         response_id = utils.shortuuid("GR_")
@@ -1708,7 +1713,7 @@ class RealtimeSession(llm.RealtimeSession):
                     },
                 )
             else:
-                logger.warning("received server content but no active generation.")
+                logger.warning("received server content but no active generation")
             return
 
         # With audio output and output transcription on, spoken words arrive through
@@ -1747,7 +1752,9 @@ class RealtimeSession(llm.RealtimeSession):
                         )
                         current_gen.audio_ch.send_nowait(frame)
                     except ValueError as e:
-                        logger.error(f"Error creating audio frame from Gemini data: {e}")
+                        logger.error(
+                            "failed to create audio frame from Gemini response", exc_info=e
+                        )
 
         if input_transcription := server_content.input_transcription:
             text = input_transcription.text
@@ -1862,9 +1869,8 @@ class RealtimeSession(llm.RealtimeSession):
             # stop responding to break the loop; the user can still interrupt by voice
             if self._rejected_tool_calls == MAX_TOOL_CALL_REJECTIONS + 1:
                 logger.error(
-                    "model keeps calling tools despite tool_choice='none'; "
-                    f"stopping after {MAX_TOOL_CALL_REJECTIONS} rejections to avoid a loop",
-                    extra=extra,
+                    "model kept calling tools with tool_choice set to none; stopped rejecting calls",
+                    extra={**extra, "max_tool_call_rejections": MAX_TOOL_CALL_REJECTIONS},
                 )
             return
 
@@ -1887,7 +1893,7 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _handle_tool_calls(self, tool_call: types.LiveServerToolCall) -> None:
         if not self._current_generation:
-            logger.warning("received tool call but no active generation.")
+            logger.warning("received tool call but no active generation")
             return
 
         gen = self._current_generation
@@ -1991,17 +1997,15 @@ class RealtimeSession(llm.RealtimeSession):
         self.emit("metrics_collected", metrics)
 
     def _handle_go_away(self, go_away: types.LiveServerGoAway) -> None:
-        logger.warning(
-            f"Gemini server indicates disconnection soon. Time left: {go_away.time_left}"
-        )
+        logger.warning("Gemini server will disconnect soon", extra={"time_left": go_away.time_left})
         # TODO(dz): this isn't a seamless reconnection just yet
         self._session_should_close.set()
 
     def commit_audio(self) -> None:
-        logger.warning("commit_audio is not supported by Gemini Realtime API.")
+        logger.warning("commit_audio is not supported by Gemini Realtime API")
 
     def clear_audio(self) -> None:
-        logger.warning("clear_audio is not supported by Gemini Realtime API.")
+        logger.warning("clear_audio is not supported by Gemini Realtime API")
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         if self._input_resampler:

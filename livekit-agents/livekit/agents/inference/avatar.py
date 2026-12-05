@@ -12,12 +12,13 @@ from livekit import rtc
 from .._exceptions import (
     APIConnectionError,
     APIError,
+    APIStatusError,
     APITimeoutError,
     create_api_error_from_http,
 )
 from .._token_mode import token_mode_token
 from ..job import get_job_context
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -460,15 +461,24 @@ class AvatarSession(BaseAvatarSession):
                     last_exc = APIConnectionError(str(e))
                     logger.warning(
                         "failed to call avatar gateway",
-                        extra={"provider": self._provider, "error": str(e)},
+                        extra={"provider": self._provider, **_exception_log_fields(e)},
                     )
                 except APIError as e:
                     last_exc = e
                     if not e.retryable:
                         raise
+                    if i == self._conn_options.max_retry:
+                        break
                     logger.warning(
-                        "avatar gateway returned a retryable error",
-                        extra={"provider": self._provider, "error": str(e)},
+                        "avatar gateway request failed; retrying",
+                        extra={
+                            "provider": self._provider,
+                            "attempt": i + 1,
+                            "max_attempts": self._conn_options.max_retry + 1,
+                            "retryable": e.retryable,
+                            "status_code": e.status_code if isinstance(e, APIStatusError) else None,
+                        },
+                        exc_info=e,
                     )
 
                 if i < self._conn_options.max_retry:

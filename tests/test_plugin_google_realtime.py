@@ -56,11 +56,13 @@ def test_model_api_mismatch_warns(
             location="eu",
         )
     assert realtime_model.provider == ("Vertex AI" if vertexai else "Gemini")
-    messages = [r.message for r in caplog.records if r.name == "livekit.plugins.google"]
+    records = [r for r in caplog.records if r.name == "livekit.plugins.google"]
     if warns:
-        assert len(messages) == 1
-        assert f"Model '{model}' may not be available" in messages[0]
-        assert f"vertexai={vertexai}" in messages[0]
+        [record] = records
+        assert record.model == model
+        assert (
+            "Vertex AI" in record.getMessage() if vertexai else "Gemini API" in record.getMessage()
+        )
     else:
         assert not caplog.records
 
@@ -555,6 +557,7 @@ async def test_blocking_tools_send_the_response_and_warn_it_cannot_be_silent(
         warnings = [r for r in caplog.records if "wants no reply" in r.message]
         assert len(warnings) == 2, "every update reports what it could not keep quiet"
         assert [r.functions for r in warnings] == [["lookup"], ["search"]]  # type: ignore[attr-defined]
+        assert [r.__dict__["hint"] for r in warnings] == ["pass tool_behavior=NON_BLOCKING"] * 2
 
 
 @pytest.mark.parametrize(
@@ -571,6 +574,7 @@ async def test_blocking_tools_send_the_response_and_warn_it_cannot_be_silent(
 )
 async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     thinking_level: types.ThinkingLevel | None,
     reply_required: bool,
     scheduling: types.FunctionResponseScheduling | None,
@@ -596,6 +600,13 @@ async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
         assert len(responses) == 1
         assert responses[0].function_responses is not None
         assert responses[0].function_responses[0].scheduling == scheduling
+
+        warnings = [r for r in caplog.records if "wants no reply" in r.message]
+        if scheduling is None and not reply_required:
+            (warning,) = warnings
+            assert warning.__dict__["hint"] == "lower thinking_level to MINIMAL"
+        else:
+            assert not warnings
 
 
 async def test_gemini_4_live_background_reasoning_rejects_tool_calls_without_scheduling(

@@ -24,7 +24,7 @@ from ..llm import (
 )
 from ..llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
 from ..llm.delegation import _DelegatedResponse
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..telemetry import gen_ai as gen_ai_telemetry, input_delta, otel_metrics, trace_types, tracer
 from ..types import (
     USERDATA_TIMED_TRANSCRIPT,
@@ -317,8 +317,9 @@ async def _llm_inference_task(
                 text_ch.send_nowait(chunk)
                 content = None
             else:
-                logger.warning(
-                    f"LLM node returned an unexpected type: {type(chunk)}",
+                logger.debug(
+                    "ignored an unsupported LLM chunk",
+                    extra={"chunk_type": type(chunk).__name__},
                 )
                 content = None
 
@@ -689,7 +690,7 @@ async def _audio_forwarding_task(
             try:
                 await tts_output.aclose()
             except Exception as e:
-                logger.warning("error while closing tts output: %s", e)
+                logger.warning("error while closing tts output", exc_info=e)
 
         if not cancelled and tts_data is not None and tts_data.error is not None:
             audio_output._mark_input_truncated()
@@ -907,11 +908,8 @@ async def _execute_tools_task(
 
             if (function_tool := tool_ctx.function_tools.get(fnc_call.name)) is None:
                 logger.warning(
-                    f"unknown AI function `{fnc_call.name}`",
-                    extra={
-                        "function": fnc_call.name,
-                        "speech_id": speech_handle.id,
-                    },
+                    "ignoring call to an unknown tool",
+                    extra={"function": fnc_call.name, "speech_id": speech_handle.id},
                 )
                 _tool_completed(
                     make_tool_output(
@@ -928,10 +926,11 @@ async def _execute_tools_task(
 
             if not isinstance(function_tool, llm.FunctionTool | llm.RawFunctionTool):
                 logger.error(
-                    f"unknown tool type: {type(function_tool)}",
+                    "received an unsupported tool type",
                     extra={
                         "function": fnc_call.name,
                         "speech_id": speech_handle.id,
+                        "tool_type": type(function_tool).__name__,
                     },
                 )
                 _tool_completed(
@@ -952,12 +951,12 @@ async def _execute_tools_task(
                 raw_args = llm_utils.parse_function_arguments(json_args)
             except ValueError as e:
                 logger.warning(
-                    f"invalid arguments for AI function `{fnc_call.name}`",
+                    "invalid tool arguments",
                     extra={
                         "function": fnc_call.name,
                         "lk.pii.arguments": fnc_call.arguments,
-                        "lk.pii.error": str(e),
                         "speech_id": speech_handle.id,
+                        **_exception_log_fields(e),
                     },
                 )
                 _tool_completed(
@@ -995,9 +994,10 @@ async def _execute_tools_task(
                 )
 
                 logger.debug(
-                    "executing mock tool" if mocked else "executing tool",
+                    "executing tool",
                     extra={
                         "function": fnc_call.name,
+                        "mocked": mocked,
                         "lk.pii.arguments": fnc_call.arguments,
                         "speech_id": speech_handle.id,
                     },
@@ -1057,7 +1057,7 @@ async def _execute_tools_task(
                                 extra={
                                     "function": fnc_call.name,
                                     "speech_id": speech_handle.id,
-                                    "lk.pii.error": e.message,
+                                    trace_types.ATTR_LK_ERROR: e.message,
                                 },
                             )
                         elif not isinstance(e, StopResponse):
@@ -1207,8 +1207,12 @@ def make_tool_output(
         other_outputs = [item for item in output if not isinstance(item, Agent)]
         if len(agent_tasks) > 1:
             logger.error(
-                f"AI function `{fnc_call.name}` returned multiple AgentTask instances, ignoring the output",  # noqa: E501
-                extra={"call_id": fnc_call.call_id, "lk.pii.output": output},
+                "tool returned more than one agent; ignoring its output",
+                extra={
+                    "call_id": fnc_call.call_id,
+                    "lk.pii.output": output,
+                    "function": fnc_call.name,
+                },
             )
             return ToolExecutionOutput(
                 fnc_call=fnc_call.model_copy(),
