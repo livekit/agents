@@ -786,6 +786,8 @@ class _StreamData:
     # text-to-dialogue alignment restarts at 0 on every message; this is where the
     # next message's audio starts within the context
     audio_offset_ms: float = 0.0
+    # End of the last alignment in the current dialogue generation.
+    alignment_end_ms: int | None = None
     # trailing bytes of an incomplete Ogg page (opus output)
     ogg_tail: bytes = b""
 
@@ -834,13 +836,12 @@ def _advance_dialogue_clock(
 
 def _accumulate_alignment(
     stream: SynthesizeStream,
-    emitter: tts.AudioEmitter,
     chars: list[str] | None,
     starts: list[int] | None,
     durs: list[int] | None,
-) -> None:
+) -> int | None:
     if not (chars and starts and durs and len(chars) == len(starts) == len(durs)):
-        return
+        return None
 
     stream._text_buffer += "".join(chars)
     # in case item in chars has multiple characters
@@ -850,13 +851,29 @@ def _accumulate_alignment(
             stream._durations_ms += [0] * (len(char) - 1)
         stream._start_times_ms.append(start)
         stream._durations_ms.append(dur)
+    return starts[-1] + durs[-1]
 
-    timed_words, stream._text_buffer = _to_timed_words(
-        stream._text_buffer, stream._start_times_ms, stream._durations_ms
+
+def _push_buffered_words(
+    stream: SynthesizeStream,
+    emitter: tts.AudioEmitter,
+    *,
+    audio_end_ms: int | None = None,
+    flush: bool = False,
+) -> None:
+    words, remaining = _to_timed_words(
+        stream._text_buffer,
+        stream._start_times_ms,
+        stream._durations_ms,
+        flush=flush,
+        audio_end_ms=audio_end_ms,
     )
-    emitter.push_timed_transcript(timed_words)
-    stream._start_times_ms = stream._start_times_ms[-len(stream._text_buffer) :]
-    stream._durations_ms = stream._durations_ms[-len(stream._text_buffer) :]
+    if words:
+        emitter.push_timed_transcript(words)
+    consumed = len(stream._text_buffer) - len(remaining)
+    stream._text_buffer = remaining
+    del stream._start_times_ms[:consumed]
+    del stream._durations_ms[:consumed]
 
 
 class _Connection:
@@ -1061,11 +1078,11 @@ class _Connection:
                 if alignment:
                     _accumulate_alignment(
                         stream,
-                        emitter,
                         alignment.get("chars"),
                         alignment.get("charStartTimesMs") or alignment.get("charsStartTimesMs"),
                         alignment.get("charDurationsMs") or alignment.get("charsDurationsMs"),
                     )
+                    _push_buffered_words(stream, emitter)
 
                 if data.get("audio"):
                     b64data = base64.b64decode(data["audio"])
@@ -1353,16 +1370,35 @@ class _DialogueConnection(_Connection):
                 audio = base64.b64decode(data["audio"]) if data.get("audio") else b""
                 alignment = data.get("alignment")
                 if alignment:
-                    # times restart at 0 on every message: shift them onto the context's clock
+                    # Alignment chunks and audio packets have different durations within a turn.
+                    offset = (
+                        ctx.alignment_end_ms
+                        if ctx.alignment_end_ms is not None
+                        else ctx.audio_offset_ms
+                    )
                     starts = alignment.get("char_start_times_ms")
-                    _accumulate_alignment(
+                    end = _accumulate_alignment(
                         stream,
-                        emitter,
                         alignment.get("chars"),
-                        [round(ctx.audio_offset_ms + s) for s in starts] if starts else None,
+                        [round(offset + s) for s in starts] if starts else None,
                         alignment.get("char_durations_ms"),
                     )
+                    if end is not None:
+                        ctx.alignment_end_ms = end
                 _advance_dialogue_clock(ctx, self._opts, audio, alignment)
+                turn_ended = bool(data.get("is_final_audio_for_turn"))
+                context_ended = bool(data.get("is_final"))
+                if stream._text_buffer:
+                    _push_buffered_words(
+                        stream,
+                        emitter,
+                        audio_end_ms=round(ctx.audio_offset_ms)
+                        if turn_ended or not context_ended
+                        else None,
+                        flush=turn_ended or context_ended,
+                    )
+                if turn_ended:
+                    ctx.alignment_end_ms = None
 
                 if audio:
                     emitter.push(audio)
@@ -1374,15 +1410,7 @@ class _DialogueConnection(_Connection):
                         # the final response is still pending, keep the idle timeout active
                         self._start_timeout_timer(context_id)
 
-                if data.get("is_final"):
-                    timed_words, _ = _to_timed_words(
-                        stream._text_buffer,
-                        stream._start_times_ms,
-                        stream._durations_ms,
-                        flush=True,
-                    )
-                    emitter.push_timed_transcript(timed_words)
-
+                if context_ended:
                     if not ctx.waiter.done():
                         ctx.waiter.set_result(None)
                     self._cleanup_context(context_id)
@@ -1524,23 +1552,33 @@ def _dialogue_multi_stream_url(opts: _TTSOptions) -> str:
 
 
 def _to_timed_words(
-    text: str, start_times_ms: list[int], durations_ms: list[int], flush: bool = False
+    text: str,
+    start_times_ms: list[int],
+    durations_ms: list[int],
+    flush: bool = False,
+    audio_end_ms: int | None = None,
 ) -> tuple[list[TimedString], str]:
     """Return timed words and the remaining text"""
     if not text:
         return [], ""
 
     timestamps = start_times_ms + [start_times_ms[-1] + durations_ms[-1]]  # N+1
+    if flush and audio_end_ms is not None:
+        timestamps = [min(t, audio_end_ms) for t in timestamps]
 
     words = split_words(text, ignore_punctuation=False, split_character=True)
     if not words:
-        return [], text
+        return [], "" if flush else text
 
     timed_words = []
     _, start_indices, _ = zip(*words, strict=False)
     end = 0
     # we don't know if the last word is complete, always leave it as remaining
-    for start, end in zip(start_indices[:-1], start_indices[1:], strict=False):
+    for start, next_start in zip(start_indices[:-1], start_indices[1:], strict=False):
+        # Keep words ahead of the received audio until more audio or the turn boundary arrives.
+        if audio_end_ms is not None and timestamps[next_start] > audio_end_ms:
+            break
+        end = next_start
         start_t = timestamps[start] / 1000
         end_t = timestamps[end] / 1000
         timed_words.append(
