@@ -32,6 +32,13 @@ NOTES = (
     "Response routing was unclear or unavailable",
 )
 WAITING = "waiting for the person's answer to: "
+# What a tool's output reads while its body runs on after reporting progress.
+UPDATED = re.compile(
+    r"The tool `\S+` has updated, message: (.*)\n"
+    r"The task is still running, so DON'T make up or give information not included in the "
+    r"message above\.",
+    re.DOTALL,
+)
 RUNNING = (
     "Remote task ",
     "The remote request (",
@@ -263,9 +270,10 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
     task's questions is in the request, and a tool output asking to hand a request over is a
     call to that desk. A change to a task of its own is acknowledged while a call of its tool
     holds the task, since a second call would wait for steps the test gives the first; once the
-    tool returned, the change is a new call. On a live desk the tool's final output replaces its
-    progress in place, also after later messages, so the output to report is any the desk has
-    not said yet."""
+    tool returned, the change is a new call. On a live desk a tool that reported progress reads
+    as still running, and the desk says only the words it reported; the tool's final output
+    replaces that in place, also after later messages, so the output to report is any the desk
+    has not said yet."""
     last = chat_ctx.items[-1]
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
@@ -312,13 +320,21 @@ def _desk(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str
         for item in chat_ctx.items
         if isinstance(item, ChatMessage) and item.role == "assistant"
     ]
-    unsaid = [
-        item.output
-        for item in chat_ctx.items
-        if item.type == "function_call_output"
-        and not (item.output.startswith(WAITING) or HANDED_OVER.fullmatch(item.output))
-        and not any(item.output in reply for reply in said)
-    ]
+    reported = {update for task in director.desks[agent].tasks.values() for update in task.updates}
+    words: list[str] = []
+    for item in chat_ctx.items:
+        if item.type != "function_call_output":
+            continue
+        if item.output.startswith(WAITING) or HANDED_OVER.fullmatch(item.output):
+            continue
+        if item.output in reported:
+            raise PolicyFailure(
+                f"the tool's progress {item.output!r} reads as its result: nothing in the "
+                "request says the tool still runs"
+            )
+        running = UPDATED.fullmatch(item.output)
+        words.append(running[1] if running else item.output)
+    unsaid = [text for text in words if not any(text in reply for reply in said)]
     if not unsaid:
         raise PolicyFailure(f"a desk has no reply to {last!r}")
     return [" ".join(unsaid)]

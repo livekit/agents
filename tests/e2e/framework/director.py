@@ -71,6 +71,7 @@ class Task:
         self.parent: Task | None = None  # the task whose desk delegated this one
         self.messages: list[str] = []
         self.asked: list[str] = []
+        self.updates: list[str] = []  # the progress its tool reported
         self.expected = 1  # its opening request, then each utterance the test aims at it
         self.cancel_requested = False  # the person asked to cancel it
         self._cancelled = asyncio.Event()  # its desk tool saw its run cancelled
@@ -98,6 +99,7 @@ class Task:
         await self._give(Step("wait", seconds), f"{self} worked {seconds} s")
 
     async def update(self, text: str) -> None:
+        self.updates.append(text)
         await self._give(Step("update", text), f"{self} reported {text!r}")
 
     async def ask(self, question: str) -> None:
