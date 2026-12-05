@@ -145,30 +145,10 @@ pub fn request(
     offered: &[InputCandidate],
 ) -> Result<CallRoutingRequest, StorageError> {
     let remote = crate::session::remote::state(state, remote_id, endpoint)?;
-    let selected_task = selected_task
-        .map(|task_id| {
-            let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
-            // an ended task stays selectable while this turn offers an answer to it: routing decides
-            let answered = offered.iter().any(|candidate| {
-                candidate.response.is_some()
-                    && candidate.reference.remote().is_some_and(|(owner, target, _)| {
-                        owner == remote_id && target.task_id == task_id
-                    })
-            });
-            if let Some(saved) = remote.tasks.get(task_id)
-                && answered
-                && saved.task.status.state.is_terminal()
-            {
-                let context_id = saved.task.context_id.clone();
-                return Ok(RemoteTaskRef { task_id: task_id.into(), context_id });
-            }
-            crate::session::remote::task(remote, task_id)
-        })
-        .transpose()?;
     let mut candidates = Vec::new();
     if let Some(remote) = remote {
         for (task_id, saved) in &remote.tasks {
-            if selected_task.as_ref().is_some_and(|task| &task.task_id != task_id) {
+            if selected_task.is_some_and(|selected| selected != task_id) {
                 continue;
             }
             let task = RemoteTaskRef {
@@ -202,6 +182,17 @@ pub fn request(
             });
         }
     }
+    // a selected task the loop did not keep is unknown, ended or invalid: say which
+    let selected_task = match selected_task {
+        Some(task_id) => match candidates.iter().find(|kept| kept.task.task_id == task_id) {
+            Some(kept) => Some(kept.task.clone()),
+            None => {
+                let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
+                Some(crate::session::remote::task(remote, task_id)?)
+            }
+        },
+        None => None,
+    };
     Ok(CallRoutingRequest {
         remote_id: remote_id.into(),
         endpoint: endpoint.into(),

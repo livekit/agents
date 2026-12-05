@@ -495,6 +495,23 @@ fn a_call_naming_the_ended_task_for_other_work_is_told_it_ended() {
     assert_eq!(refused, StorageError::Invalid(super::super::facts::ENDED.into()));
 }
 
+/// An answer offered on another context does not keep the ended task selectable.
+#[test]
+fn an_answer_offered_on_another_context_leaves_the_ended_task_ended() {
+    let (mut state, reference, _) = withdrawn();
+    let open = crate::session::input::candidates(&state);
+    matched(&mut state, &open, vec![reference]);
+    let mut moved = offered(&state);
+    for candidate in &mut moved {
+        if let InputRequestRef::RemoteTask { task, .. } = &mut candidate.reference {
+            task.context_id = "another-trip".into();
+        }
+    }
+    let call = json!({"request":"Tuesday"});
+    let refused = request(&state, REMOTE, ENDPOINT, call, Some("flight"), &moved).unwrap_err();
+    assert_eq!(refused, StorageError::Invalid(super::super::facts::ENDED.into()));
+}
+
 #[test]
 fn a_grouped_answer_reserves_the_live_question_and_explains_the_withdrawn_one() {
     let (mut state, flight) = flight();
