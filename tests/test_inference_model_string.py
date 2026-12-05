@@ -31,6 +31,7 @@ def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         "google/gemini-3.8-live",
         "google/gemini-3.8-live-extended-thinking",
         "google/gemini-4-live",
+        "google/gemini-4-live-translate",
         "google/gemini-live",
         "xai/grok-voice",
         "xai/grok-voice-latest",

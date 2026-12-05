@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytest
 from openai.types.realtime import (
+    AudioTranscription,
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
@@ -27,6 +28,7 @@ from livekit.agents.inference import RealtimeModel
 from livekit.agents.inference.realtime import openai as inference_realtime
 from livekit.agents.inference.realtime.openai import RealtimeSession
 from livekit.agents.llm._realtime.openai import _DiscardedGeneration, _MessageGeneration
+from livekit.agents.types import NOT_GIVEN
 
 pytestmark = pytest.mark.unit
 
@@ -472,6 +474,121 @@ def test_xai_explicit_turn_detection_is_preserved() -> None:
     assert model._opts.turn_detection == turn_detection
     assert model.capabilities.turn_detection is False
     assert model.capabilities.can_disable_turn_detection is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [None, "es"])
+async def test_translation_target_survives_reconnect(
+    paused_realtime_main: None, initial: str | None
+) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        target_language=initial if initial is not None else NOT_GIVEN,
+    )
+    session = model.session()
+    try:
+        output = session._msg_ch.recv_nowait()["session"]["audio"]["output"]
+        if initial is None:
+            assert "language" not in output
+        else:
+            assert output["language"] == initial
+        model.update_options(target_language="ja")
+        update = session._msg_ch.recv_nowait()
+        assert update["session"]["audio"] == {"output": {"language": "ja"}}
+        assert (
+            session._create_session_update_event()["session"]["audio"]["output"]["language"] == "ja"
+        )
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retargeting_preserves_session_input_audio_settings(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        input_audio_transcription=AudioTranscription(model="whisper-1"),
+        input_audio_noise_reduction="near_field",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        session.update_options(input_audio_transcription=None, input_audio_noise_reduction=None)
+        session._msg_ch.recv_nowait()
+
+        model.update_options(target_language="ja")
+
+        assert session._msg_ch.recv_nowait()["session"]["audio"] == {"output": {"language": "ja"}}
+        assert session._msg_ch.empty()
+        audio_input = session._create_session_update_event()["session"]["audio"]["input"]
+        assert audio_input["transcription"] is None
+        assert audio_input["noise_reduction"] is None
+
+        model.update_options(
+            input_audio_transcription=AudioTranscription(model="whisper-1"),
+            input_audio_noise_reduction="far_field",
+        )
+        update = session._msg_ch.recv_nowait()["session"]["audio"]["input"]
+        assert update == {
+            "transcription": {"model": "whisper-1"},
+            "noise_reduction": {"type": "far_field"},
+        }
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_translation_target_skips_tools_only_updates(paused_realtime_main: None) -> None:
+    model = RealtimeModel(
+        "google/gemini-4-live-translate",
+        api_key="key",
+        api_secret="secret",
+        target_language="es",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        update = session._create_tools_update_event([])
+        assert "model" not in update["session"]
+        assert "audio" not in update["session"]
+        session.update_options(target_language="ja")
+        session._msg_ch.recv_nowait()
+        assert "audio" not in session._create_tools_update_event([])["session"]
+    finally:
+        await session.aclose()
+
+
+def test_translation_target_requires_a_translation_model() -> None:
+    with pytest.raises(ValueError, match="target_language requires"):
+        RealtimeModel(
+            "openai/gpt-realtime", api_key="key", api_secret="secret", target_language="es"
+        )
+    model = RealtimeModel("openai/gpt-realtime", api_key="key", api_secret="secret")
+    with pytest.raises(ValueError, match="target_language requires"):
+        model.update_options(target_language="es")
+
+
+@pytest.mark.asyncio
+async def test_rejected_translation_target_sends_no_partial_update(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel("openai/gpt-realtime", api_key="key", api_secret="secret")
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        with pytest.raises(ValueError, match="target_language requires"):
+            model.update_options(target_language="es", voice="ash")
+        with pytest.raises(ValueError, match="target_language requires"):
+            session.update_options(target_language="es", voice="ash")
+        assert session._msg_ch.empty()
+        assert session._opts.voice != "ash"
+    finally:
+        await session.aclose()
 
 
 def test_google_models_keep_server_turn_detection() -> None:
