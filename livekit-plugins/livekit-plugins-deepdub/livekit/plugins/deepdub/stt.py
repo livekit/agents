@@ -13,7 +13,6 @@ from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
-    APIError,
     APIStatusError,
     APITimeoutError,
     stt,
@@ -255,7 +254,7 @@ class SpeechStream(stt.SpeechStream):
 
         self._input_ch.restart_provider_clock()
         self._reported_audio_ms = 0
-        input_done = asyncio.Event()
+        drain_started = asyncio.Event()
 
         async def _send_task() -> None:
             samples_per_chunk = self._stt._opts.sample_rate * _CHUNK_DURATION_MS // 1000
@@ -279,44 +278,28 @@ class SpeechStream(stt.SpeechStream):
 
             for frame in audio_bstream.flush():
                 await ws.send_bytes(frame.data.tobytes())
-            input_done.set()
+            drain_started.set()
             # An empty text frame ends the audio; the server answers with `finished`.
             await ws.send_str("")
 
         async def _keepalive_task() -> None:
             while True:
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
-                if input_done.is_set():
+                if drain_started.is_set():
                     return
                 await ws.send_str(_KEEPALIVE_MESSAGE)
 
-        tasks = [
-            asyncio.create_task(_send_task()),
-            asyncio.create_task(_keepalive_task()),
-        ]
-        recv = asyncio.create_task(self._receive(ws, input_done))
         try:
-            # The session ends when the receiver sees `finished`; a sender that fails
-            # first ends it early.
-            done: set[asyncio.Task[None]] = set()
-            while recv not in done:
-                pending = [t for t in (recv, *tasks) if not t.done()]
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    if task is not recv:
-                        task.result()
-            recv.result()
-        except APIError:
-            raise
-        except (aiohttp.ClientError, ConnectionError) as e:
-            raise APIConnectionError(type(e).__name__) from None
+            await self._run_connection_tasks(
+                asyncio.create_task(_send_task()),
+                asyncio.create_task(self._receive(ws)),
+                background=[asyncio.create_task(_keepalive_task())],
+                drain_started=drain_started,
+            )
         finally:
-            await utils.aio.gracefully_cancel(recv, *tasks)
             await ws.close()
 
-    async def _receive(
-        self, ws: aiohttp.ClientWebSocketResponse, input_done: asyncio.Event
-    ) -> None:
+    async def _receive(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         final = _TokenAccumulator()
         speaking = False
 
@@ -356,8 +339,8 @@ class SpeechStream(stt.SpeechStream):
                 aiohttp.WSMsgType.ERROR,
             ):
                 end_utterance()
-                if input_done.is_set():
-                    return
+                # Deepdub sends `finished` before it closes, so any close without it
+                # is a dropped connection.
                 raise APIConnectionError("Deepdub speech-to-text connection closed unexpectedly")
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
