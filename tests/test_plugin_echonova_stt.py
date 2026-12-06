@@ -350,6 +350,22 @@ async def test_audio_waits_for_session_started_and_is_sent_in_100ms_frames(
     assert not run.errors
 
 
+async def test_stereo_input_is_mixed_down_to_mono(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
+) -> None:
+    fake, _ = server
+    stt = make_stt(http, server)
+    left_right = b"\xe8\x03\xb8\x0b" * 320  # 20 ms at 16 kHz: left 1000, right 3000
+    async with open_stream(stt) as run:
+        for _ in range(10):
+            run.stream.push_frame(rtc.AudioFrame(left_right, 16000, 2, 320))
+        run.stream.end_input()
+        await asyncio.wait_for(run.task, 2)
+    audio = bytes(fake.sessions[0].audio)
+    assert len(audio) == int(0.2 * BYTES_PER_SECOND)
+    assert audio == b"\xd0\x07" * 3200  # 2000, the channels' average
+
+
 async def test_flush_ends_the_segment_and_emits_one_final(
     server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
 ) -> None:
