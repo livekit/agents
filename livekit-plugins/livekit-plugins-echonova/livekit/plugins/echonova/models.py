@@ -19,7 +19,7 @@ See https://echonova.ai/docs/developers for the API reference.
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict, Union
+from typing import Literal, TypedDict
 
 STTLanguages = Literal["auto", "ar", "en"]
 """Languages the speech-to-text models accept. ``"auto"`` detects Arabic or English per
@@ -54,7 +54,7 @@ class TerminologyKeyword(_TerminologyKeywordBase, total=False):
     """Only apply the term when one of ``context_words`` occurs nearby."""
 
 
-Keyword = Union[str, TerminologyKeyword]
+Keyword = str | TerminologyKeyword
 """A terminology entry: a plain term, or a :class:`TerminologyKeyword` with hints."""
 
 DEFAULT_BASE_URL = "https://api.echonova.ai"
