@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +52,7 @@ class _FakeWS:
         responder: Responder = _answer,
         *,
         ready: dict[str, Any] | None = None,
+        send_ready: bool = True,
     ) -> None:
         self.responder = responder
         self.sent: list[dict[str, Any]] = []
@@ -58,7 +60,8 @@ class _FakeWS:
         self.close_code: int | None = None
         self.fail_send = False
         self._inbox: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
-        self._inbox.put_nowait(_text(ready if ready is not None else {"type": "ready"}))
+        if send_ready:
+            self._inbox.put_nowait(_text(ready if ready is not None else {"type": "ready"}))
 
     async def send_str(self, data: str) -> None:
         if self.fail_send or self.closed:
@@ -85,6 +88,30 @@ class _FakeWS:
 
     def exception(self) -> BaseException | None:
         return None
+
+
+class _PingingWS(_FakeWS):
+    """A server that pings every second. Like aiohttp's ``receive(timeout=...)``,
+    its ``receive`` answers each ping and keeps reading with a fresh timeout."""
+
+    def __init__(self, responder: Responder = _answer, **kwargs: Any) -> None:
+        super().__init__(responder, **kwargs)
+        self._pinger = asyncio.ensure_future(self._ping_forever())
+
+    async def _ping_forever(self) -> None:
+        while True:
+            await asyncio.sleep(1)
+            self._inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PING, b"", None))
+
+    async def receive(self, timeout: float | None = None) -> aiohttp.WSMessage:
+        while True:
+            message = await super().receive(timeout)
+            if message.type is not aiohttp.WSMsgType.PING:
+                return message
+
+    async def close(self) -> bool:
+        self._pinger.cancel()
+        return await super().close()
 
 
 def _install(
@@ -134,6 +161,12 @@ async def _run_stream(
         ("https://api.wittify.ai/tts", "wss://api.wittify.ai/tts"),
         ("http://127.0.0.1:8795/v1/tts/stream", "ws://127.0.0.1:8795/v1/tts/stream"),
         ("wss://host/tts?region=ksa", "wss://host/tts?region=ksa"),
+        ("wss://host/tts/?region=ksa", "wss://host/tts?region=ksa"),
+        # a query value ending in "/" is not trimmed
+        ("wss://host/tts?next=a/", "wss://host/tts?next=a/"),
+        # path parameters survive the http(s) -> ws(s) conversion
+        ("https://host/tts;v=2", "wss://host/tts;v=2"),
+        ("HTTPS://host/tts", "wss://host/tts"),
     ],
 )
 def test_ws_url_is_used_as_given(base_url: str, expected: str) -> None:
@@ -232,6 +265,36 @@ def test_update_options_drops_a_voice_the_server_did_not_announce() -> None:
     assert tts.voice == "omar"
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    ["ws://10.0.0.5:8795/v1/tts/stream", "ws://tts.example.com/tts", "http://tts.example.com/tts"],
+)
+def test_an_unencrypted_remote_url_logs_a_warning(
+    base_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.wittify"):
+        _make_tts(base_url=base_url)
+    assert "not encrypted" in caplog.text
+    assert "test-key" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "wss://api.wittify.ai/tts",
+        "ws://127.0.0.1:8795/v1/tts/stream",
+        "ws://localhost:8795",
+        "ws://[::1]:8795",
+    ],
+)
+def test_an_encrypted_or_local_url_does_not_warn(
+    base_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.wittify"):
+        _make_tts(base_url=base_url)
+    assert "not encrypted" not in caplog.text
+
+
 # ---------------------------------------------------------------- text splitting
 
 
@@ -259,14 +322,9 @@ def test_split_long_pieces_rejoin_to_the_input() -> None:
 
 
 def _chunker(first: int = 20, batch: int = 150) -> Any:
-    from livekit.agents import tokenize
-    from livekit.plugins.wittify.tts import _RequestChunker
+    from livekit.plugins.wittify.tts import _RequestChunker, _sentence_tokenizer
 
-    return _RequestChunker(
-        tokenize.blingfire.SentenceTokenizer(retain_format=True),
-        first_min_chars=first,
-        batch_chars=batch,
-    )
+    return _RequestChunker(_sentence_tokenizer(), first_min_chars=first, batch_chars=batch)
 
 
 def _feed(chunker: Any, text: str, step: int = 3) -> list[str]:
@@ -315,6 +373,16 @@ def test_chunker_batches_later_sentences() -> None:
     assert all(len(r) >= 80 for r in requests[1:-1])
     assert len(requests) < len(sentences)
     assert "".join(requests) == text
+
+
+@pytest.mark.parametrize("opener", ["مرحبا!", "أهلاً.", "Hi!", "تمام؟"])
+def test_chunker_sends_a_short_opener_at_once(opener: str) -> None:
+    """A greeting shorter than the tokenizer's old 20-character minimum is its
+    own first request, sent as soon as the next sentence starts."""
+    chunker = _chunker()
+    assert chunker.push(f"{opener} ") == [opener]
+    assert chunker.push("كيف يمكنني مساعدتك") == []
+    assert chunker.flush() == [" كيف يمكنني مساعدتك"]
 
 
 @pytest.mark.parametrize(
@@ -610,6 +678,64 @@ async def test_an_unused_pooled_socket_is_closed_after_the_idle_timeout(
     assert not tts._idle_readers
     assert len(opened) == 1  # expired, not replaced
     await tts.aclose()
+
+
+async def test_a_short_greeting_is_sent_before_the_reply_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = _make_tts()
+    opened = _install(monkeypatch, tts, _FakeWS)
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5))
+    stream.push_text("مرحبا! ")
+    stream.push_text("كيف يمكنني")
+
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if opened and opened[0].sent:
+            break
+    assert opened[0].sent[0]["text"] == "مرحبا!"  # input has not ended yet
+
+    stream.push_text(" مساعدتك؟")
+    stream.end_input()
+    [ev async for ev in stream]
+    await stream.aclose()
+    assert [p["text"] for p in opened[0].sent] == ["مرحبا!", "كيف يمكنني مساعدتك؟"]
+    await tts.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_pings_do_not_extend_the_ready_frame_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = _make_tts()
+    opened = _install(monkeypatch, tts, lambda: _PingingWS(send_ready=False))
+
+    with pytest.raises(APITimeoutError, match="ready frame"):
+        await asyncio.wait_for(
+            _run_stream(tts, ["مرحبا."], conn_options=APIConnectOptions(max_retry=0, timeout=3)),
+            60,  # a guard, so a regression fails here instead of hanging
+        )
+    await tts.aclose()
+    for ws in opened:
+        await ws.close()
+
+
+@pytest.mark.virtual_time
+async def test_pings_do_not_extend_the_one_shot_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = _make_tts()
+    opened = _install(monkeypatch, tts, lambda: _PingingWS(lambda payload: []))
+
+    async def synthesize() -> None:
+        stream = tts.synthesize("مرحبا", conn_options=APIConnectOptions(max_retry=0, timeout=3))
+        [ev async for ev in stream]
+
+    with pytest.raises(APITimeoutError, match="stopped streaming"):
+        await asyncio.wait_for(synthesize(), 60)
+    await tts.aclose()
+    for ws in opened:
+        await ws.close()
 
 
 async def test_aclose_closes_pooled_sockets(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ import time
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
@@ -114,14 +115,44 @@ def _report(event: str, level: int, **fields: Any) -> None:
 def _ws_url(base_url: str) -> str:
     """The streaming URL for ``base_url``, which is used as given.
 
-    ``http(s)://`` is accepted for ``ws(s)://`` and a trailing slash is
-    dropped; the path is kept as it is.
+    ``http(s)://`` is accepted for ``ws(s)://``, and a trailing slash is
+    dropped from the path. Everything else (path parameters, query) is kept
+    exactly as written.
     """
-    parsed = urlparse(base_url.strip().rstrip("/"))
-    scheme = {"http": "ws", "https": "wss"}.get(parsed.scheme, parsed.scheme)
-    if scheme not in ("ws", "wss") or not parsed.netloc:
+    parts = urlsplit(base_url.strip())
+    scheme = parts.scheme.lower()
+    scheme = {"http": "ws", "https": "wss"}.get(scheme, scheme)
+    if scheme not in ("ws", "wss") or not parts.netloc:
         raise ValueError(f"base_url must be an absolute ws(s):// or http(s):// URL: {base_url!r}")
-    return urlunparse((scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
+    return urlunsplit((scheme, parts.netloc, parts.path.rstrip("/"), parts.query, ""))
+
+
+def _is_plaintext_remote(ws_url: str) -> bool:
+    """Whether ``ws_url`` sends the key and text unencrypted to another machine.
+
+    ``ws://`` to this machine (``localhost``, a loopback address) is fine.
+    """
+    parts = urlsplit(ws_url)
+    if parts.scheme != "ws":
+        return False
+    host = (parts.hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True  # a host name other than localhost
+
+
+def _sentence_tokenizer() -> tokenize.SentenceTokenizer:
+    """Finds the sentence boundaries `_RequestChunker` cuts the reply at.
+
+    `retain_format` is load-bearing: its sentences concatenate back to exactly
+    the input, which the chunker relies on. `min_sentence_len=1` keeps a short
+    opener ("Hi!", "أهلاً!") a sentence of its own, so it is sent at once
+    instead of waiting for the end of the sentence after it.
+    """
+    return tokenize.blingfire.SentenceTokenizer(retain_format=True, min_sentence_len=1)
 
 
 @dataclass
@@ -163,7 +194,9 @@ class TTS(tts.TTS):
                 to the ``WITTIFY_TTS_API_KEY`` environment variable.
             base_url: The streaming endpoint to connect to, used as given.
                 Falls back to the ``WITTIFY_TTS_URL`` environment variable,
-                then to ``wss://api.wittify.ai/tts``.
+                then to ``wss://api.wittify.ai/tts``. An unencrypted
+                ``ws://`` URL to another machine logs a warning, since the
+                API key and the text would be readable on the network.
             sample_rate: The output sample rate in Hz. Must match the rate the
                 endpoint streams (48000 for the hosted API); a mismatch fails
                 the connection rather than playing audio at the wrong speed.
@@ -205,11 +238,14 @@ class TTS(tts.TTS):
             first_chunk_min_chars=first_chunk_min_chars,
             batch_chars=batch_chars,
         )
+        if _is_plaintext_remote(self._opts.ws_url):
+            logger.warning(
+                "Wittify TTS base_url is not encrypted (ws://): the API key and the text "
+                "are sent in plain text to %s. Use wss:// unless the network is trusted.",
+                urlsplit(self._opts.ws_url).netloc,
+            )
         self._session = http_session
-        # Finds the sentence boundaries `_RequestChunker` cuts the reply at.
-        # `retain_format` is load-bearing: its sentences concatenate back to
-        # exactly the input, which the chunker relies on.
-        self._sentence_tokenizer = tokenize.blingfire.SentenceTokenizer(retain_format=True)
+        self._sentence_tokenizer = _sentence_tokenizer()
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
@@ -314,7 +350,10 @@ class TTS(tts.TTS):
         # The server announces its format before accepting any work. Reading it
         # here keeps connection-level messages out of the per-request loops.
         try:
-            hello = await ws.receive(timeout=timeout)
+            # One deadline for the whole wait: `receive(timeout=...)` restarts its
+            # timeout after every ping it answers, so a server that pings but
+            # never sends `ready` would hold the pool's connect lock forever.
+            hello = await asyncio.wait_for(ws.receive(), timeout)
             info = json.loads(hello.data) if hello.type is aiohttp.WSMsgType.TEXT else {}
             if not isinstance(info, dict) or info.get("type") != "ready":
                 raise APIConnectionError("Wittify TTS did not send a ready frame")
@@ -654,13 +693,16 @@ async def _receive_segment(
 ) -> int:
     """Consume one ``start`` → PCM frames → ``end`` exchange and return the
     PCM bytes pushed. ``timeout`` bounds the wait for each message, so a
-    stalled server fails (and is retried) instead of leaving the turn silent."""
+    stalled server fails (and is retried) instead of leaving the turn silent.
+    It is applied around the whole ``receive()``: aiohttp restarts its own
+    ``receive(timeout=...)`` after every ping, so pings alone would never let
+    it expire."""
     started = time.perf_counter()
     audio_bytes = 0
     segment_open = False
     while True:
         try:
-            message = await ws.receive(timeout=timeout)
+            message = await asyncio.wait_for(ws.receive(), timeout)
         except asyncio.TimeoutError as e:
             raise APITimeoutError("Wittify TTS stopped streaming") from e
         except (aiohttp.ClientError, ConnectionError) as e:
