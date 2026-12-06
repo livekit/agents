@@ -258,11 +258,7 @@ class TTS(tts.TTS):
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.WSServerHandshakeError as e:
-            # The request info can carry the authorization header: keep only the status.
-            # 401 and 403 are final; 429 (rate limit, concurrent streams) is retryable.
-            raise APIStatusError(
-                "EchoNova TTS refused the connection", status_code=e.status
-            ) from None
+            raise _utils.handshake_error("TTS", e.status) from None
         except Exception as e:
             raise APIConnectionError(type(e).__name__) from None
 

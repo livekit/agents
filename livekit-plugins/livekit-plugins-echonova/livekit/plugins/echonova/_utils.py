@@ -111,6 +111,25 @@ def error_status(code: object) -> int:
     return _ERROR_CODE_STATUS.get(code, 500) if isinstance(code, str) else 500
 
 
+_HANDSHAKE_REASONS = {
+    401: "invalid API key",
+    402: "insufficient balance or spending limit reached",
+    403: "the API key has no access to this service",
+    429: "rate limited or all of the workspace's concurrent streams in use",
+}
+
+
+def handshake_error(service: str, status: int) -> APIStatusError:
+    """Map a refused WebSocket upgrade to an API error.
+
+    Only the status is kept: the handshake error's request info carries the
+    authorization header. 429 is retryable and other 4xx statuses are final, by
+    :class:`APIStatusError`'s rule.
+    """
+    reason = _HANDSHAKE_REASONS.get(status, "connection refused")
+    return APIStatusError(f"EchoNova {service}: {reason}", status_code=status)
+
+
 def close_error(service: str, close_code: int | None, error_code: str | None = None) -> APIError:
     """Map a close the client did not ask for to an API error.
 

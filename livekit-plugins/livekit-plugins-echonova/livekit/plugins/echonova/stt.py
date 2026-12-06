@@ -486,11 +486,7 @@ class SpeechStream(stt.SpeechStream):
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.WSServerHandshakeError as e:
-            # 401 bad key and 403 no subscription are final; 429 (rate limit, or the
-            # workspace's concurrent streams in use) is retryable by APIStatusError's rule.
-            raise APIStatusError(
-                "EchoNova STT refused the connection", status_code=e.status
-            ) from None
+            raise _utils.handshake_error("STT", e.status) from None
         except Exception as e:
             raise APIConnectionError(type(e).__name__) from None
         self._report_connection_acquired(time.perf_counter() - t0, False)

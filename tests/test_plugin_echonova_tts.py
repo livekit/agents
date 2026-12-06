@@ -59,8 +59,14 @@ class FakeEchoNova:
         # text -> scripted reply instead of audio: an error code or a close code
         self.actions: dict[str, str | int] = {}
         self.voices: list[dict[str, Any]] = []
+        self.refuse_status: int | None = None
 
-    async def stream(self, request: web.Request) -> web.WebSocketResponse:
+    async def stream(self, request: web.Request) -> web.StreamResponse:
+        if self.refuse_status is not None:
+            return web.json_response(
+                {"success": False, "statusCode": self.refuse_status, "errorMessage": "refused"},
+                status=self.refuse_status,
+            )
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         conn = Connection(ws, request)
@@ -365,6 +371,25 @@ async def test_billing_close_is_fatal(
         await synthesize_stream(tts, "مرحبا.")
     assert failure.value.status_code == 402 and not failure.value.retryable
     assert len(fake.connections) == 1
+
+
+@pytest.mark.parametrize(
+    "status, reason, retryable",
+    [
+        (401, "invalid API key", False),
+        (402, "insufficient balance", False),
+        (429, "rate limited", True),
+    ],
+)
+async def test_refused_connection_names_the_reason(
+    server: tuple[FakeEchoNova, str], tts: echonova.TTS, status: int, reason: str, retryable: bool
+) -> None:
+    fake, _ = server
+    fake.refuse_status = status
+    with pytest.raises(APIStatusError) as failure:
+        await synthesize_stream(tts, "مرحبا.")
+    assert failure.value.status_code == status and failure.value.retryable is retryable
+    assert reason in failure.value.message and API_KEY not in str(failure.value)
 
 
 async def test_stale_pooled_socket_reconnects(

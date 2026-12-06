@@ -110,6 +110,7 @@ PROVIDERS = (
         completion_on_close=False,
         request_errors=(
             RequestError("auth", http_status=401),
+            RequestError("payment_required", http_status=402),
             # The rate limit, or every one of the workspace's concurrent streams in use.
             RequestError("rate_limited", http_status=429, retryable=True),
             RequestError(
