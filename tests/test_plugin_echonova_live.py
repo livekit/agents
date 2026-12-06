@@ -53,8 +53,10 @@ CASES = [
     ),
     pytest.param(
         FUSHA_VOICE,
-        "أريد أن أحجز meeting مع الـ team غدا في الساعة الثالثة.",
-        ["meeting", "team", "احجز", "الساعه"],
+        # Whole English clauses come back in Latin script; single English loanwords
+        # inside Arabic are written in Arabic script (الباسورد), so the switch is per clause.
+        "شكرا جزيلا على المساعدة. Thank you so much, see you tomorrow.",
+        ["شكرا", "جزيلا", "المساعده", "thank", "tomorrow"],
         id="code-switching",
     ),
 ]
