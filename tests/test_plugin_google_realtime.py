@@ -2169,14 +2169,15 @@ async def test_background_reasoning_generate_reply_while_awaiting_next_segment(
         await session.aclose()
 
 
-async def test_background_reasoning_user_transcript_and_tool_cancel_reset_flag(
+async def test_background_reasoning_late_transcript_and_tool_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """User input transcription and cancelled tool calls clear _interaction_in_progress."""
-    gap_messages = [
+    """Late input transcript fragments stay on the open generation; post-tool speech and tool
+    cancellation clear _interaction_in_progress."""
+    late_transcript_messages = [
         types.LiveServerMessage(
             server_content=types.LiveServerContent(
-                input_transcription=types.Transcription(text="Check something"),
+                input_transcription=types.Transcription(text="Check my calendar"),
                 model_turn=types.Content(
                     parts=[
                         types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
@@ -2194,8 +2195,17 @@ async def test_background_reasoning_user_transcript_and_tool_cancel_reset_flag(
         ),
         types.LiveServerMessage(
             server_content=types.LiveServerContent(
-                input_transcription=types.Transcription(text="Actually cancel that"),
-                output_transcription=types.Transcription(text="Cancelled."),
+                input_transcription=types.Transcription(text=" for Friday"),
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    parts=[
+                        types.Part(inline_data=types.Blob(data=_PCM_FRAME, mime_type="audio/pcm"))
+                    ]
+                ),
+                output_transcription=types.Transcription(text="You are free."),
                 generation_complete=True,
                 turn_complete=True,
                 interaction_status=types.InteractionStatus.IDLE,
@@ -2205,12 +2215,13 @@ async def test_background_reasoning_user_transcript_and_tool_cancel_reset_flag(
 
     async with _connect_replay_session(
         monkeypatch,
-        gap_messages,
+        late_transcript_messages,
         model="gemini-4-live",
         thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
     ) as (session, fake):
         generations: list[llm.GenerationCreatedEvent] = []
         events: list[str] = []
+        final_transcripts: list[llm.InputTranscriptionCompleted] = []
 
         def _on_started(_: llm.InputSpeechStartedEvent) -> None:
             events.append("started")
@@ -2218,15 +2229,26 @@ async def test_background_reasoning_user_transcript_and_tool_cancel_reset_flag(
         def _on_stopped(_: llm.InputSpeechStoppedEvent) -> None:
             events.append("stopped")
 
+        def _on_transcript(ev: llm.InputTranscriptionCompleted) -> None:
+            if ev.is_final:
+                final_transcripts.append(ev)
+
         session.on("generation_created", generations.append)
         session.on("input_speech_started", _on_started)
         session.on("input_speech_stopped", _on_stopped)
+        session.on("input_audio_transcription_completed", _on_transcript)
 
         await asyncio.wait_for(fake.replayed.wait(), timeout=5)
         await asyncio.sleep(0)
 
-        assert len(generations) == 2
-        assert events == ["started", "stopped", "started", "stopped"]
+        assert len(generations) == 1
+        assert events == ["started", "stopped"]
+        assert [t.transcript for t in final_transcripts] == ["Check my calendar for Friday"]
+        assert [(m.role, m.text_content) for m in session.chat_ctx.messages()] == [
+            ("user", "Check my calendar for Friday"),
+            ("assistant", "Let me check."),
+            ("assistant", "You are free."),
+        ]
 
     tool_messages = [
         types.LiveServerMessage(

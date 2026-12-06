@@ -1556,18 +1556,6 @@ class RealtimeSession(llm.RealtimeSession):
                         self._reject_tool_calls(response.tool_call.function_calls or [])
                         continue
 
-                    if (
-                        self._current_generation
-                        and not self._current_generation._done
-                        and self._current_generation._awaiting_next_segment
-                        and (sc := response.server_content)
-                        and sc.input_transcription
-                        and sc.input_transcription.text
-                    ):
-                        # new user speech during the gap between turns starts a fresh generation
-                        self._interaction_in_progress = False
-                        self._mark_current_generation_done()
-
                     if not self._current_generation or self._current_generation._done:
                         if (sc := response.server_content) and sc.interrupted:
                             # two cases an interrupted event is sent without an active generation
