@@ -47,7 +47,7 @@ hotels = Agent(
         "breakfast included. A new request starts with search_hotels, once, with only what the "
         "traveler said, never a guess; it asks for the rest, never you. While a tool still runs, "
         "say what it is doing and call nothing: its result comes on its own. Offer the cheapest "
-        "two or three. Once they pick one, payments charges its total, with the hotel, "
+        "two or three. Once they pick one, payments charges its quote code, with the hotel, "
         "nights and guests; a question payments asks is answered by calling it again with the "
         "traveler's answer, as said. Then book_hotel with the payment code it gave. Only its "
         "booked means booked."
@@ -71,8 +71,8 @@ async def search_hotels(
     nights: int | None = None,
     guests: int | None = None,
 ) -> str | InputRequired:
-    """Hotels with rooms free, one per line, as `<name>, <stars>, <price a room a night>, <total>`.
-    It takes a while, and it asks for what the traveler has not said.
+    """Hotels with rooms free, one per line, as `<name>, <stars>, <price a room a night>, <total>,
+    <quote code>`. It takes a while, and it asks for what the traveler has not said.
 
     Args:
         city: the city they stay in
@@ -97,7 +97,8 @@ async def search_hotels(
     return (
         "\n".join(
             f"{h.name}, {h.stars} stars, ${h.nightly} a room a night, "
-            f"${h.nightly * nights * rooms:,} for {nights} nights, {rooms} room(s)"
+            f"${h.nightly * nights * rooms:,} for {nights} nights, {rooms} room(s), "
+            f"quote {ctx.context.services.quote(h.nightly * nights * rooms)}"
             for h in found
         )
         or "every hotel is full that night"

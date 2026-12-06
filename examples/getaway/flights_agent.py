@@ -44,7 +44,7 @@ flights = Agent(
         "flight or a fare a tool did not list. A new request starts with search_flights, once, "
         "with only what the traveler said, never a guess; it asks for the rest, never you. While "
         "a tool still runs, say what it is doing and call nothing: its result comes on its own. "
-        "Offer the cheapest two or three. Once they pick one, payments charges its total, "
+        "Offer the cheapest two or three. Once they pick one, payments charges its quote code, "
         "with the flight and its dates; a question payments asks is answered by calling it again "
         "with the traveler's answer, as said. Then book_flight with the payment code it gave. "
         "Only its booked means booked."
@@ -69,8 +69,8 @@ async def search_flights(
     back: datetime.date | None = None,
     travelers: int | None = None,
 ) -> str | InputRequired:
-    """Round-trip flights, one per line, as `<id> - <airline>, out <when>, back <when>, <fare>`.
-    It takes a while, and it asks for what the traveler has not said.
+    """Round-trip flights, one per line, as `<id> - <airline>, out <when>, back <when>, <fare>,
+    <quote code>`. It takes a while, and it asks for what the traveler has not said.
 
     Args:
         destination: the city they fly to
@@ -94,7 +94,8 @@ async def search_flights(
     await asyncio.sleep(SEARCH_SECONDS[1])
     return "\n".join(
         f"{f.id} - {f.airline}, out {spoken(f.out)}, back {spoken(f.back)}, "
-        f"${f.fare} a traveler, ${f.fare * travelers:,} for {travelers}"
+        f"${f.fare} a traveler, ${f.fare * travelers:,} for {travelers}, "
+        f"quote {ctx.context.services.quote(f.fare * travelers)}"
         for f in found
     )
 

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 from travel import CARDS, Travel, travel
 
 from livekit.agents import (
@@ -25,6 +25,15 @@ from livekit.agents.a2a import A2ASessionContext
 MODEL = "google/gemma-4-31b-it"
 
 Card = Literal["visa", "amex"]
+
+
+def searched(code: str) -> str:
+    travel.quoted(code)
+    return code
+
+
+Quote = Annotated[str, AfterValidator(searched)]
+"""A total a desk's search computed: a model passes its code on and never writes an amount."""
 
 AUTHORIZING_SECONDS = 5
 """How long the card network takes to authorize a charge."""
@@ -48,7 +57,7 @@ payments = Agent(
     instructions=(
         "You are Getaway's payments desk. What the flight or hotel desk sends, however worded, is "
         "a booking to charge; your words and questions reach the traveler through them. A "
-        "charge is charge with the amount and what it is for, as the desk wrote them; it asks "
+        "charge is charge with the quote code and what it is for, as the desk wrote them; it asks "
         "which card, then reads the charge back for the traveler's yes. Their answer is the next "
         "request: a card or a yes, call it again with it; a no, charge nothing. Answer with what "
         "charge returned, in one plain sentence."
@@ -58,9 +67,10 @@ payments = Agent(
 
 
 def read_back(
-    ctx: RunContext[AppContext], amount: int, description: str, card: Card | None = None
+    ctx: RunContext[AppContext], quote: Quote, description: str, card: Card | None = None
 ) -> str | InputRequired:
     """What the traveler approves before anything is charged; the card first, when unpicked."""
+    amount = ctx.context.services.quoted(quote)
     card = card or ctx.context.wallet.card
     if card is None:
         # it names the charge: the traveler may hear another desk's card question next
@@ -73,16 +83,17 @@ def read_back(
 
 @payments.tool(needs_approval=read_back)
 async def charge(
-    ctx: RunContext[AppContext], amount: int, description: str, card: Card | None = None
+    ctx: RunContext[AppContext], quote: Quote, description: str, card: Card | None = None
 ) -> str:
     """Charge a booking. It asks which card when the traveler has not picked one, then reads the
     charge back; each answer comes back as this call's output, and then it is called again with it.
 
     Args:
-        amount: the total, in whole dollars
+        quote: the quote code of what is charged, as the desk's search wrote it
         description: what it pays for, as the desk wrote it
         card: the card the traveler picked
     """
+    amount = ctx.context.services.quoted(quote)
     card = card or ctx.context.wallet.card
     if card is None:
         raise ToolError("no card yet; call again with the traveler's pick")

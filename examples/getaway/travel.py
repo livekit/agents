@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import re
 from dataclasses import dataclass
 
 AIRLINES = ("Skyline", "Northwind", "Bluejet")
@@ -83,6 +84,18 @@ class Travel:
                 continue  # full that night
             found.append(Hotel(name.format(city.title()), 3 + n % 3, 10 * (9 + n // 5 % 26)))
         return sorted(found, key=lambda h: h.nightly)
+
+    @staticmethod
+    def quote(amount: int) -> str:
+        """A quote code that proves a total a search computed: `QUOTE-<amount>-<check>`."""
+        return f"QUOTE-{amount}-{seed('quote', amount) % 10000:04d}"
+
+    def quoted(self, code: str) -> int:
+        """The total a quote code stands for; no model writes an amount to charge."""
+        match = re.fullmatch(r"QUOTE-(\d+)-\d{4}", code.strip().upper())
+        if match is None or self.quote(int(match[1])) != match[0]:
+            raise ValueError("no search wrote that quote code; send the one the desk's search gave")
+        return int(match[1])
 
     @staticmethod
     def charge(amount: int, card: str) -> str:
