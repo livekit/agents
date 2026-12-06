@@ -1808,12 +1808,11 @@ class RealtimeSession(llm.RealtimeSession):
             return False
         if self._avatar_quiet >= _AVATAR_REPLY_GAP:
             return True
-        # right after a reply the stream can still carry its tail, unless a reply was
-        # requested and the last one was not interrupted
-        pending = (
-            self._pending_generation_fut is not None and not self._pending_generation_fut.done()
-        )
-        return pending and (gen is None or self._avatar_interrupted_gen is not gen)
+        # the last generation's audio closes only once every frame received before its turn
+        # ended was dispatched, so speech after that is new; a requested reply can start at
+        # once, while an unrequested one waits for a pause in case the server still renders
+        # the previous turn
+        return self._pending_generation_fut is not None and not self._pending_generation_fut.done()
 
     def _end_avatar_media_turn(self, server_content: types.LiveServerContent) -> None:
         gen = self._current_generation

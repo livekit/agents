@@ -330,7 +330,8 @@ class _AvatarPlayoutOutput(AudioOutput):
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
-        if not is_avatar_frame(frame):
+        if not is_avatar_frame(frame) and not self._avatar._output_detached:
+            # the forwarder keeps sending to a detached sink, which must stay silent
             self._avatar._push_local_audio(frame)
         if self._started_at is None:
             self._avatar._set_audio_muted(False)

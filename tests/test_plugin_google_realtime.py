@@ -2328,7 +2328,7 @@ async def test_media_only_reply_fulfills_generate_reply(monkeypatch: pytest.Monk
         assert received >= 1.5
 
 
-async def test_reply_tail_opens_no_generation_until_the_avatar_was_quiet(
+async def test_unrequested_speech_right_after_a_turn_waits_for_a_pause(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _avatar_session(monkeypatch) as session:
@@ -2336,12 +2336,10 @@ async def test_reply_tail_opens_no_generation_until_the_avatar_was_quiet(
         gen = session._current_generation
         assert gen is not None
         session._on_avatar_audio(_audio(8000))
-        session._avatar_interrupted_gen = gen
         gen._done = True
         gen.audio_ch.close()
-        session._pending_generation_fut = asyncio.get_running_loop().create_future()
 
-        # the interrupted reply's tail
+        # the server can still be rendering the turn that just ended
         session._on_avatar_audio(_audio(8000))
         assert session._current_generation is gen
 
@@ -2349,7 +2347,51 @@ async def test_reply_tail_opens_no_generation_until_the_avatar_was_quiet(
             session._on_avatar_audio(_audio(0))
         session._on_avatar_audio(_audio(8000))
         assert session._current_generation is not gen
-        session._pending_generation_fut = None
+
+
+async def test_requested_reply_right_after_an_interrupted_turn_starts_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent can interrupt a reply and request a replacement at once. Once the interrupted
+    turn's audio is closed, the replacement's first speech must fulfill the request, with no
+    pause before it."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_server_content(types.LiveServerContent(interrupted=True))
+        pending = asyncio.get_running_loop().create_future()
+        session._pending_generation_fut = pending
+
+        # still the interrupted turn: its audio is open
+        session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is gen and not pending.done()
+
+        gen._done = True
+        gen.audio_ch.close()
+        for _ in range(30):
+            session._on_avatar_audio(_audio(0))
+        session._on_avatar_audio(_audio(8000))
+        assert pending.done() and pending.result().user_initiated
+        assert session._current_generation is not gen
+
+
+async def test_scripted_speech_stays_silent_while_the_session_audio_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    output.on_detached()
+    await output.capture_frame(_audio(1000))
+    assert not avatar._local_audio
+
+    output.on_attached()
+    await output.capture_frame(_audio(1000))
+    assert avatar._local_audio
 
 
 async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous_output(
