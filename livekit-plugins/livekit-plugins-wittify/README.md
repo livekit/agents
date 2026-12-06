@@ -1,7 +1,15 @@
 # Wittify plugin for LiveKit Agents
 
-Support for streaming Arabic speech synthesis, dialects included, with
-[Wittify](https://wittify.ai) TTS.
+Support for streaming speech synthesis with [Wittify](https://wittify.ai) TTS,
+built first for Saudi (Najdi) Arabic and also multilingual.
+
+### Languages
+
+- **Saudi Arabic (Najdi dialect)**: the main language
+- Also: Burmese, Chinese, Danish, Dutch, English, Finnish, French, German,
+  Greek, Polish, Portuguese, Russian, Spanish
+
+There is no language setting: write the text in the language you want spoken.
 
 ## Installation
 

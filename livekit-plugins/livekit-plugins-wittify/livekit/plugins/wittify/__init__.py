@@ -14,7 +14,8 @@
 
 """Wittify plugin for LiveKit Agents
 
-Streaming Arabic text-to-speech with [Wittify](https://wittify.ai).
+Streaming text-to-speech with [Wittify](https://wittify.ai), built first for
+Saudi (Najdi) Arabic and also multilingual.
 """
 
 from .tts import TTS, ChunkedStream, SynthesizeStream

@@ -5,12 +5,24 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-wittify"
 dynamic = ["version"]
-description = "Wittify TTS plugin for LiveKit Agents"
+description = "Wittify TTS plugin for LiveKit Agents: Saudi (Najdi) Arabic and multilingual"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
 authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
-keywords = ["webrtc", "realtime", "audio", "video", "livekit", "wittify", "tts", "arabic"]
+keywords = [
+    "webrtc",
+    "realtime",
+    "audio",
+    "video",
+    "livekit",
+    "wittify",
+    "tts",
+    "arabic",
+    "saudi",
+    "najdi",
+    "multilingual",
+]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",

@@ -147,8 +147,10 @@ class TTS(tts.TTS):
     ) -> None:
         """Create a new instance of Wittify TTS.
 
-        Wittify TTS synthesizes Arabic speech, dialects included, over a
-        streaming WebSocket. See https://wittify.ai for more information.
+        Wittify TTS streams speech over a WebSocket. Its main language is
+        Saudi (Najdi) Arabic, and it also speaks Burmese, Chinese, Danish, Dutch, English, Finnish, French, German, Greek, Polish, Portuguese, Russian and Spanish; there is no language
+        setting, the text is spoken in the language it is written in. See
+        https://wittify.ai for more information.
 
         Args:
             voice: The voice to speak with. Left to the server's default voice
