@@ -23,7 +23,7 @@ import httpx2 as httpx
 
 import anthropic
 from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError, llm
-from livekit.agents.llm import ToolChoice
+from livekit.agents.llm import FunctionToolCall, ToolChoice
 from livekit.agents.llm.chat_context import ChatContext
 from livekit.agents.llm.tool_context import Tool
 from livekit.agents.types import (
@@ -319,6 +319,13 @@ class LLM(llm.LLM):
         )
 
 
+# stop reasons that end a reply before the model finished it, with what fixes each
+_TRUNCATION_REMEDY: dict[str, str] = {
+    "max_tokens": "raise max_tokens on anthropic.LLM to let the model finish",
+    "model_context_window_exceeded": "the chat context fills the model's window; shorten it",
+}
+
+
 class LLMStream(llm.LLMStream):
     def __init__(
         self,
@@ -338,6 +345,12 @@ class LLMStream(llm.LLMStream):
         self._tool_call_id: str | None = None
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
+        # a finished tool_use block is held until we know it was not cut off: Anthropic sends
+        # content_block_stop for a block truncated by max_tokens too, and only the
+        # message_delta that follows carries the stop_reason
+        self._pending_tool_call: FunctionToolCall | None = None
+        self._truncated_tool_call: FunctionToolCall | None = None
+        self._stop_reason: str | None = None
 
         self._request_id: str = ""
         self._ignoring_cot = False  # ignore chain of thought
@@ -348,6 +361,10 @@ class LLMStream(llm.LLMStream):
 
     async def _run(self) -> None:
         retryable = True
+        # a held tool call is not sent yet, so a failed attempt can still be retried;
+        # what it held must not leak into the retry
+        self._pending_tool_call = self._truncated_tool_call = None
+        self._stop_reason = None
         try:
             async with await self._create_anthropic_stream() as stream:
                 async for event in stream:
@@ -355,6 +372,10 @@ class LLMStream(llm.LLMStream):
                     if chat_chunk is not None:
                         self._event_ch.send_nowait(chat_chunk)
                         retryable = False
+
+                # a stream that ended without a message_delta has no stop_reason to check
+                if (chat_chunk := self._flush_pending_tool_call()) is not None:
+                    self._event_ch.send_nowait(chat_chunk)
 
                 # https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching#tracking-cache-performance
                 prompt_token = (
@@ -385,6 +406,27 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
 
+        if self._truncated_tool_call is not None:
+            # running a call with half its arguments would be wrong, and dropping it silently
+            # leaves the user waiting on a turn that never answers; a retry hits the same limit
+            raise APIStatusError(
+                f"anthropic llm: the tool call {self._truncated_tool_call.name!r} was cut off "
+                f"(stop_reason={self._stop_reason}) after {self._output_tokens} output tokens; "
+                f"{_TRUNCATION_REMEDY.get(self._stop_reason or '', '')}",
+                request_id=self._request_id or None,
+                retryable=False,
+            )
+
+    def _flush_pending_tool_call(self) -> llm.ChatChunk | None:
+        if self._pending_tool_call is None:
+            return None
+
+        tool_call, self._pending_tool_call = self._pending_tool_call, None
+        return llm.ChatChunk(
+            id=self._request_id,
+            delta=llm.ChoiceDelta(role="assistant", tool_calls=[tool_call]),
+        )
+
     def _parse_event(self, event: anthropic.types.RawMessageStreamEvent) -> llm.ChatChunk | None:
         if event.type == "message_start":
             self._request_id = event.message.id
@@ -404,11 +446,29 @@ class LLMStream(llm.LLMStream):
                 self._cache_creation_tokens = usage.cache_creation_input_tokens
             if usage.cache_read_input_tokens is not None:
                 self._cache_read_tokens = usage.cache_read_input_tokens
+
+            self._stop_reason = event.delta.stop_reason
+            if self._stop_reason in _TRUNCATION_REMEDY:
+                if self._pending_tool_call is not None:
+                    # the last block was a tool_use, so it is the one the limit cut off
+                    self._truncated_tool_call = self._pending_tool_call
+                    self._pending_tool_call = None
+                else:
+                    logger.warning(
+                        f"anthropic llm: the reply was cut off "
+                        f"(stop_reason={self._stop_reason}); "
+                        f"{_TRUNCATION_REMEDY[self._stop_reason]}",
+                        extra={"output_tokens": self._output_tokens},
+                    )
+            return self._flush_pending_tool_call()
         elif event.type == "content_block_start":
+            # a new block means the held tool call ran to its end
+            pending_chunk = self._flush_pending_tool_call()
             if event.content_block.type == "tool_use":
                 self._tool_call_id = event.content_block.id
                 self._fnc_name = event.content_block.name
                 self._fnc_raw_arguments = ""
+            return pending_chunk
         elif event.type == "content_block_delta":
             delta = event.delta
             if delta.type == "text_delta":
@@ -438,20 +498,11 @@ class LLMStream(llm.LLMStream):
                 assert self._fnc_name is not None
                 assert self._fnc_raw_arguments is not None
 
-                chat_chunk = llm.ChatChunk(
-                    id=self._request_id,
-                    delta=llm.ChoiceDelta(
-                        role="assistant",
-                        tool_calls=[
-                            llm.FunctionToolCall(
-                                arguments=self._fnc_raw_arguments or "",
-                                name=self._fnc_name or "",
-                                call_id=self._tool_call_id or "",
-                            )
-                        ],
-                    ),
+                self._pending_tool_call = FunctionToolCall(
+                    arguments=self._fnc_raw_arguments or "",
+                    name=self._fnc_name or "",
+                    call_id=self._tool_call_id or "",
                 )
                 self._tool_call_id = self._fnc_raw_arguments = self._fnc_name = None
-                return chat_chunk
 
         return None
