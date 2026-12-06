@@ -11,6 +11,7 @@ import ssl
 import aiohttp
 import certifi
 import pytest
+from yarl import URL
 
 from livekit.agents import inference
 from livekit.agents.utils import http_context
@@ -239,3 +240,84 @@ async def test_inference_stt_surfaces_real_error_outside_ctx(
         await stream._task
 
     await stream.aclose()
+
+
+async def _record_requests() -> tuple[asyncio.Server, int, list[str]]:
+    seen: list[str] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        seen.append((await reader.readline()).decode().split()[1])
+        while (await reader.readline()) not in (b"\r\n", b""):
+            pass
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1], seen
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    session = aiohttp.ClientSession(
+        proxy=f"http://127.0.0.1:{proxy_port}", request_class=http_context._NoProxyClientRequest
+    )
+    try:
+        # the proxy never dials, so the proxied host only has to be a name outside NO_PROXY
+        for host in ("127.0.0.1", "localhost"):
+            url = f"http://{host}:{origin_port}"
+            async with session.get(url + "/get"):
+                pass
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await session.ws_connect(url.replace("http", "ws") + "/ws")
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert at_origin == ["/get", "/ws"]
+    assert [target.partition(f"//localhost:{origin_port}")[2] for target in at_proxy] == [
+        "/get",
+        "/ws",
+    ]
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+@pytest.mark.parametrize("port_matches", [True, False])
+async def test_no_proxy_port_rules_match_the_request_port(
+    monkeypatch: pytest.MonkeyPatch, port_matches: bool
+) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", f"127.0.0.1:{origin_port if port_matches else origin_port + 1}")
+    session = aiohttp.ClientSession(
+        proxy=f"http://127.0.0.1:{proxy_port}", request_class=http_context._NoProxyClientRequest
+    )
+    try:
+        async with session.get(f"http://127.0.0.1:{origin_port}/get"):
+            pass
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert (at_origin, len(at_proxy)) == ((["/get"], 0) if port_matches else ([], 1))
+
+
+@pytest.mark.parametrize(
+    "no_proxy,bypassed",
+    [("[::1]", True), ("::1", True), ("[::1]:7880", True), ("[::1]:7881", False), ("[::2]", False)],
+)
+def test_no_proxy_ipv6_rules(
+    monkeypatch: pytest.MonkeyPatch, no_proxy: str, bypassed: bool
+) -> None:
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+    assert http_context._bypasses_proxy(URL("ws://[::1]:7880/agent")) is bypassed

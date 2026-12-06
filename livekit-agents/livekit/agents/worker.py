@@ -271,7 +271,8 @@ class ServerOptions:
     http_proxy: NotGivenOr[str | None] = NOT_GIVEN
     """HTTP proxy used to connect to the LiveKit server.
 
-    By default it uses ``HTTP_PROXY`` or ``HTTPS_PROXY`` from environment
+    By default it uses ``HTTP_PROXY`` or ``HTTPS_PROXY`` from environment. Hosts listed in
+    ``NO_PROXY`` are reached directly.
     """
     multiprocessing_context: Literal["spawn", "forkserver"] = (
         "spawn" if not sys.platform.startswith("linux") else "forkserver"
@@ -871,6 +872,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._http_session = aiohttp.ClientSession(
                 proxy=self._http_proxy or None,
                 connector=aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
+                request_class=http_context._NoProxyClientRequest,
             )
             if self._ws_url:
                 self._api = api.LiveKitAPI(
