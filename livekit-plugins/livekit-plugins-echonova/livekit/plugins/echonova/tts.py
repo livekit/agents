@@ -221,7 +221,7 @@ class TTS(tts.TTS):
             max_session_duration=_POOL_IDLE_TIMEOUT,
             mark_refreshed_on_get=True,
         )
-        self._streams = weakref.WeakSet[SynthesizeStream]()
+        self._streams = weakref.WeakSet[ChunkedStream | SynthesizeStream]()
         self._sentence_tokenizer = (
             tokenizer if is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer()
         )
@@ -381,7 +381,9 @@ class TTS(tts.TTS):
             text: The text to speak. Text over 500 characters is split.
             conn_options: Connection and retry options.
         """
-        return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+        stream = ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+        self._streams.add(stream)
+        return stream
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS

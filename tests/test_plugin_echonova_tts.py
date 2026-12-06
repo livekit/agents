@@ -413,6 +413,17 @@ async def test_chunked_synthesis_uses_the_websocket(
     assert fake.connections[0].synthesized() == ["مرحبا بك."]
 
 
+async def test_closing_the_engine_cancels_pending_chunked_synthesis(
+    server: tuple[FakeEchoNova, str], tts: echonova.TTS
+) -> None:
+    fake, _ = server
+    stream = tts.synthesize("مرحبا.", conn_options=CONN)
+    await tts.aclose()
+    await asyncio.sleep(0.05)
+    assert not fake.connections
+    assert [ev async for ev in stream] == []
+
+
 async def test_list_voices(server: tuple[FakeEchoNova, str], tts: echonova.TTS) -> None:
     fake, _ = server
     fake.voices = [
