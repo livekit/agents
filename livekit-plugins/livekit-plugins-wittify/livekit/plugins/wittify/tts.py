@@ -123,8 +123,17 @@ def _ws_url(base_url: str) -> str:
     scheme = parts.scheme.lower()
     scheme = {"http": "ws", "https": "wss"}.get(scheme, scheme)
     if scheme not in ("ws", "wss") or not parts.netloc:
-        raise ValueError(f"base_url must be an absolute ws(s):// or http(s):// URL: {base_url!r}")
+        # Not the URL itself: it can carry a username and password.
+        raise ValueError(
+            f"base_url must be an absolute ws(s):// or http(s):// URL, "
+            f"got scheme {parts.scheme or '(none)'!r} and host {_safe_host(parts.netloc)!r}"
+        )
     return urlunsplit((scheme, parts.netloc, parts.path.rstrip("/"), parts.query, ""))
+
+
+def _safe_host(netloc: str) -> str:
+    """``netloc`` without any ``user:password@`` part, safe to log."""
+    return netloc.rpartition("@")[2]
 
 
 def _is_plaintext_remote(ws_url: str) -> bool:
@@ -242,7 +251,7 @@ class TTS(tts.TTS):
             logger.warning(
                 "Wittify TTS base_url is not encrypted (ws://): the API key and the text "
                 "are sent in plain text to %s. Use wss:// unless the network is trusted.",
-                urlsplit(self._opts.ws_url).netloc,
+                _safe_host(urlsplit(self._opts.ws_url).netloc),
             )
         self._session = http_session
         self._sentence_tokenizer = _sentence_tokenizer()
@@ -778,6 +787,12 @@ class _RequestChunker:
         """
         self._text += text
         sentences = self._tokenizer.tokenize(self._head + self._text)
+        # The tokenizer returns trailing whitespace as a span of its own, which
+        # would read as "the next sentence has started". It hasn't: the next
+        # word may still continue this sentence ("Hello...  then how are you?"),
+        # so a sentence is final only once real text follows it.
+        if len(sentences) > 1 and not sentences[-1].strip():
+            sentences = sentences[:-1]
         if self._opening and len(sentences) < 2:
             return self._cut_opening_clause() if more_coming else []
         # The last sentence may still be growing; everything before it is final.

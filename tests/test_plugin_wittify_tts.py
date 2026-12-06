@@ -295,6 +295,26 @@ def test_an_encrypted_or_local_url_does_not_warn(
     assert "not encrypted" not in caplog.text
 
 
+def test_the_unencrypted_url_warning_hides_url_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.wittify"):
+        _make_tts(base_url="ws://alice:s3cret@tts.example.com:8795/tts")
+    assert "tts.example.com:8795" in caplog.text
+    assert "s3cret" not in caplog.text
+    assert "alice" not in caplog.text
+
+
+def test_an_invalid_url_error_hides_url_credentials() -> None:
+    from livekit.plugins.wittify.tts import _ws_url
+
+    with pytest.raises(ValueError) as exc_info:
+        _ws_url("ftp://alice:s3cret@host.example/tts")
+    assert "s3cret" not in str(exc_info.value)
+    assert "alice" not in str(exc_info.value)
+    assert "host.example" in str(exc_info.value)
+
+
 # ---------------------------------------------------------------- text splitting
 
 
@@ -380,9 +400,46 @@ def test_chunker_sends_a_short_opener_at_once(opener: str) -> None:
     """A greeting shorter than the tokenizer's old 20-character minimum is its
     own first request, sent as soon as the next sentence starts."""
     chunker = _chunker()
-    assert chunker.push(f"{opener} ") == [opener]
-    assert chunker.push("كيف يمكنني مساعدتك") == []
+    assert chunker.push(f"{opener} ") == []  # a space alone doesn't end the sentence
+    assert chunker.push("كيف") == [opener]
+    assert chunker.push(" يمكنني مساعدتك") == []
     assert chunker.flush() == [" كيف يمكنني مساعدتك"]
+
+
+def test_chunker_waits_for_text_after_trailing_spaces() -> None:
+    """Trailing spaces don't show that a new sentence has begun: the next words
+    may continue this one, so nothing is sent until they arrive."""
+    chunker = _chunker()
+    assert chunker.push("Hello...  ") == []
+    assert chunker.push("then how are you?") == []
+    assert chunker.flush() == ["Hello...  then how are you?"]  # one sentence, one request
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello...  then how are you? I can help with that.",
+        "طيب...  خليني أشوف طلبك الآن. لحظة من فضلك.",
+        "Okay!  so the order ships tomorrow. Anything else?",
+        "تمام!  الطلب بيوصل بكرة. تحتاج شي ثاني؟",
+    ],
+)
+@pytest.mark.parametrize("step", [1, 2, 5])
+def test_chunker_cuts_only_where_the_full_text_has_a_boundary(text: str, step: int) -> None:
+    """Streamed in pieces, the first request ends exactly at a sentence boundary
+    the tokenizer finds in the complete text, never at one that only appears
+    while trailing spaces are the newest input."""
+    from livekit.plugins.wittify.tts import _sentence_tokenizer
+
+    boundaries = set()
+    end = 0
+    for sentence in _sentence_tokenizer().tokenize(text):
+        end += len(sentence)
+        boundaries.add(end)
+
+    requests = _feed(_chunker(first=1000), text, step)
+    assert "".join(requests) == text
+    assert len(requests[0]) in boundaries
 
 
 @pytest.mark.parametrize(
