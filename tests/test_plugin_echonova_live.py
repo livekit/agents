@@ -1,8 +1,7 @@
 """Live tests for the EchoNova plugin: text-to-speech audio transcribed back by speech-to-text.
 
-Skipped unless ECHONOVA_API_KEY is set. Dialect voices default to the plugin's default
-voice; set ECHONOVA_TEST_VOICE_EGYPTIAN and ECHONOVA_TEST_VOICE_GULF to test each
-dialect with a native voice.
+Skipped unless ECHONOVA_API_KEY is set. Set ECHONOVA_TEST_VOICE_FUSHA, _EGYPTIAN or _GULF
+to test with other voices.
 
     uv run pytest tests/test_plugin_echonova_live.py --plugin echonova
 """
@@ -28,8 +27,10 @@ pytestmark = [
 ]
 
 FUSHA_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_FUSHA", DEFAULT_VOICE_ID)
-EGYPTIAN_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_EGYPTIAN", DEFAULT_VOICE_ID)
-GULF_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_GULF", DEFAULT_VOICE_ID)
+EGYPTIAN_VOICE = os.environ.get(
+    "ECHONOVA_TEST_VOICE_EGYPTIAN", "6aafc81c4c8eeaac0d388c8d"
+)  # eg_ayman
+GULF_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_GULF", "6aafc81f4c8eeaac0d388c94")  # kw_noor
 
 CASES = [
     pytest.param(

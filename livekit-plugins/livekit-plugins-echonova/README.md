@@ -5,8 +5,8 @@ LiveKit Agents. EchoNova is Arabic-first:
 
 - **Speech-to-text**: real-time recognition of Modern Standard Arabic, Arabic dialects
   and English, including Arabic–English code-switching, with custom terminology.
-- **Text-to-speech**: Arabic dialect voices (Egyptian, Emirati, Saudi, Kuwaiti, Qatari,
-  Omani, Lebanese, Syrian, Iraqi, Fusha) and English voices.
+- **Text-to-speech**: Arabic voices in Egyptian, Emirati, Saudi, Kuwaiti, Jordanian,
+  Lebanese and Syrian dialects and in Fusha, plus English voices.
 
 ## Installation
 
@@ -137,7 +137,7 @@ if __name__ == "__main__":
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `voice` | a Fusha voice | Voice id; the voice sets the dialect. |
+| `voice` | `fu_huda` (Fusha) | Voice id; the voice sets the dialect. |
 | `speed` | `1.0` | Speaking rate, 0.5–2.0. |
 | `cfg` | `2.0` | Guidance strength, 1–5. |
 | `num_steps` | `48` | Synthesis steps: 16, 32, 48, 64 or 128. More is slower and smoother. |

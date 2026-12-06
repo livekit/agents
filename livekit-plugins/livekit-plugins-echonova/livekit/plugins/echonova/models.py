@@ -63,8 +63,8 @@ DEFAULT_TTS_SAMPLE_RATE = 24000
 """The rate the text-to-speech stream currently returns. The plugin always uses the rate
 the server reports in each ``start`` message, so this only seeds ``TTS.sample_rate``."""
 
-# TODO(echonova): replace with the Fusha (MSA) voice id from GET /v1/text-to-speech/voices.
-DEFAULT_VOICE_ID = "66e5ef3a9c1d2b4f8a7e6c01"
+DEFAULT_VOICE_ID = "6aafc81e4c8eeaac0d388c90"
+"""``fu_huda``, a female Fusha (Modern Standard Arabic) voice."""
 
 STT_MODEL = "sada-asr"
 TTS_MODEL = "echonova-tts"
