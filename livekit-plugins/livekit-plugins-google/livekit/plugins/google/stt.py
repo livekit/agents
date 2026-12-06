@@ -1110,25 +1110,28 @@ def _get_end_time(word: cloud_speech_v2.WordInfo | cloud_speech_v1.WordInfo) -> 
 def _recognize_response_to_speech_event(
     resp: cloud_speech_v2.RecognizeResponse | cloud_speech_v1.RecognizeResponse,
 ) -> stt.SpeechEvent:
+    # a result can come back with no alternatives; the streaming path skips those too
+    results = [result for result in resp.results if result.alternatives]
+
     text = ""
     confidence = 0.0
-    for result in resp.results:
+    for result in results:
         text += result.alternatives[0].transcript
         confidence += result.alternatives[0].confidence
 
     alternatives = []
 
     # Google STT may return empty results when spoken_lang != stt_lang
-    if resp.results:
+    if results:
         try:
-            start_time = _get_start_time(resp.results[0].alternatives[0].words[0])
-            end_time = _get_end_time(resp.results[-1].alternatives[0].words[-1])
+            start_time = _get_start_time(results[0].alternatives[0].words[0])
+            end_time = _get_end_time(results[-1].alternatives[0].words[-1])
         except IndexError:
             # When enable_word_time_offsets=False, there are no "words" to access
             start_time = end_time = 0
 
-        confidence /= len(resp.results)
-        lg = LanguageCode(resp.results[0].language_code)
+        confidence /= len(results)
+        lg = LanguageCode(results[0].language_code)
 
         alternatives = [
             stt.SpeechData(
@@ -1143,9 +1146,9 @@ def _recognize_response_to_speech_event(
                         start_time=_get_start_time(word),
                         end_time=_get_end_time(word),
                     )
-                    for word in resp.results[0].alternatives[0].words
+                    for word in results[0].alternatives[0].words
                 ]
-                if resp.results[0].alternatives[0].words
+                if results[0].alternatives[0].words
                 else None,
             )
         ]
