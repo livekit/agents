@@ -825,7 +825,10 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             extra_kwargs (dict, optional): Extra kwargs to pass to the TTS model.
         """
         if is_given(model):
-            self._opts.model = model
+            parsed_model, parsed_voice = _parse_model_string(model)
+            self._opts.model = parsed_model
+            if parsed_voice is not None and not is_given(voice):
+                voice = parsed_voice
         if is_given(voice):
             self._opts.voice = voice
         if is_given(language):
