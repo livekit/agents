@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import os
 import pkgutil
 import sys
 from typing import TYPE_CHECKING
@@ -131,6 +132,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "download-files":
         logging.basicConfig(level=logging.INFO, format="%(message)s")
         return _download_files()
+
+    if args.command == "console" or (args.command == "start" and args.dev):
+        # match the legacy `dev` and `console` commands and agents-js: dev mode
+        # picks development defaults (see utils.is_dev_mode). Set it before the
+        # entrypoint is imported, so module-level code sees it too.
+        os.environ["LIVEKIT_DEV_MODE"] = "1"
 
     _dispatch(_discover_server(args.entrypoint), args)
     return 0

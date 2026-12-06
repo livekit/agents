@@ -26,7 +26,10 @@ from phonic.conversations.socket_client import (
     AsyncConversationsSocketClient,
 )
 from phonic.core import RequestOptions
-from phonic.requests import ResponsesToolDefinitionParams
+from phonic.requests import (
+    ConfigOptionsDataRetentionPolicyParams,
+    ResponsesToolDefinitionParams,
+)
 from phonic.types import (
     AddSystemMessagePayload,
     AudioChunkPayload,
@@ -187,6 +190,8 @@ class _RealtimeOptions:
     configuration_endpoint: NotGivenOr[ConfigurationEndpoint | None]
     additional_params: NotGivenOr[dict[str, typing.Any]]
     external_id: NotGivenOr[str]
+    data_retention_policy: NotGivenOr[ConfigOptionsDataRetentionPolicyParams]
+    external_storage_policy: NotGivenOr[str | None]
     configs_for_tools: NotGivenOr[list[PhonicToolConfig]]
     forbid_speech_after_tool_call: NotGivenOr[list[str]]
     conn_options: APIConnectOptions
@@ -263,8 +268,11 @@ class RealtimeModel(llm.RealtimeModel):
         configuration_endpoint: NotGivenOr[ConfigurationEndpoint | None] = NOT_GIVEN,
         additional_params: NotGivenOr[dict[str, typing.Any]] = NOT_GIVEN,
         external_id: NotGivenOr[str] = NOT_GIVEN,
+        data_retention_policy: NotGivenOr[ConfigOptionsDataRetentionPolicyParams] = NOT_GIVEN,
+        external_storage_policy: NotGivenOr[str | None] = NOT_GIVEN,
         configs_for_tools: NotGivenOr[list[PhonicToolConfig]] = NOT_GIVEN,
         forbid_speech_after_tool_call: NotGivenOr[list[str]] = NOT_GIVEN,
+        modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
@@ -326,6 +334,14 @@ class RealtimeModel(llm.RealtimeModel):
             additional_params: Additional runtime parameters forwarded to Phonic.
             external_id: Your own identifier for the conversation (e.g. a call or session ID),
                 stored on the Phonic conversation so you can look it up later.
+            data_retention_policy: When Phonic deletes the conversation's transcripts and audio:
+                ``{"zero_data_retention": True}`` to retain nothing, or
+                ``{"zero_data_retention": False, "transcripts": {"delete_after_hours": ...},
+                "audio_recordings": {"delete_after_hours": ...}}`` (``None`` hours = never delete).
+                Defaults to the Phonic agent's policy.
+            external_storage_policy: Name of an external storage policy in the project that the
+                conversation's transcripts and audio are delivered to (your own bucket). Requires
+                zero data retention. Pass None to disable. Defaults to the Phonic agent's policy.
             configs_for_tools: Per-tool behavior overrides, one ``PhonicToolConfig`` per tool
                 (keyed by ``name``); omitted fields fall back to the plugin defaults. See the
                 README for the available fields.
@@ -333,15 +349,19 @@ class RealtimeModel(llm.RealtimeModel):
                 ``forbid_speech_after_tool_call`` per tool instead. When set, each listed tool is
                 merged into ``configs_for_tools`` as ``forbid_speech_after_tool_call=True`` (an
                 explicit ``configs_for_tools`` entry for the same tool takes precedence).
+            modalities: ``["text", "audio"]`` (the default) for a voice conversation, or
+                ``["text"]`` for a text conversation: user turns arrive as typed text and the
+                agent replies in text only, with no audio in either direction.
             conn_options: Retry/backoff and connection settings.
         """
+        modalities = modalities if is_given(modalities) else ["text", "audio"]
         super().__init__(
             capabilities=llm.RealtimeCapabilities(
                 message_truncation=False,
                 turn_detection=True,
-                user_transcription=True,
+                user_transcription="audio" in modalities,
                 auto_tool_reply_generation=True,
-                audio_output=True,
+                audio_output="audio" in modalities,
                 manual_function_calls=False,
                 mutable_chat_context=True,
                 mutable_instructions=True,
@@ -409,12 +429,25 @@ class RealtimeModel(llm.RealtimeModel):
             configuration_endpoint=configuration_endpoint,
             additional_params=additional_params,
             external_id=external_id,
+            data_retention_policy=data_retention_policy,
+            external_storage_policy=external_storage_policy,
             configs_for_tools=configs_for_tools,
             forbid_speech_after_tool_call=forbid_speech_after_tool_call,
             conn_options=conn_options,
         )
 
         _check_tool_configs(configs_for_tools)
+        # Phonic rejects this combination at conversation start. A policy inherited from the Phonic
+        # agent is only known server-side, so this catches the case where both are passed here.
+        if (
+            is_given(external_storage_policy)
+            and external_storage_policy is not None
+            and is_given(data_retention_policy)
+            and not data_retention_policy["zero_data_retention"]
+        ):
+            raise ValueError(
+                "external_storage_policy requires data_retention_policy with zero_data_retention=True"
+            )
 
         if is_given(forbid_speech_after_tool_call):
             logger.warning(
@@ -900,7 +933,12 @@ class RealtimeSession(llm.RealtimeSession):
             "configuration_endpoint": self._opts.configuration_endpoint,
             "additional_params": self._opts.additional_params,
             "external_id": self._opts.external_id,
+            "data_retention_policy": self._opts.data_retention_policy,
+            "external_storage_policy": self._opts.external_storage_policy,
         }
+        modality = "speech" if self._realtime_model.capabilities.audio_output else "text"
+        options["input_modality"] = modality
+        options["output_modality"] = modality
         # Filter out NOT_GIVEN values
         return {k: v for k, v in options.items() if v is not NOT_GIVEN}
 
@@ -1050,10 +1088,13 @@ class RealtimeSession(llm.RealtimeSession):
         await self._send_mid_session_reset()
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
+        # Audio pushed before the config is sent waits in _send_ch, which _send_task drains right
+        # after the config. Phonic queues audio that arrives after the config until the conversation
+        # is ready, so nothing the caller says at startup is lost.
         if (
-            self._session_should_close.is_set()
-            or not self._ready_to_start.is_set()
-            or not self._socket
+            not self._realtime_model.capabilities.audio_output
+            or self._session_should_close.is_set()
+            or self._main_atask.done()
         ):
             return
 
@@ -1174,7 +1215,11 @@ class RealtimeSession(llm.RealtimeSession):
             return
 
         system_message = payload.system_message
-        if self._pending_user_text:
+        user_message = None
+        if self._pending_user_text and not self._realtime_model.capabilities.audio_output:
+            user_message = self._pending_user_text
+            self._pending_user_text = None
+        elif self._pending_user_text:
             user_text_instruction = (
                 f'The user sent the following text message: "{self._pending_user_text}". '
                 "Please respond to their message."
@@ -1188,7 +1233,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         if self._socket:
             await self._socket.send_generate_reply(
-                GenerateReplyPayload(system_message=system_message)
+                GenerateReplyPayload(system_message=system_message, user_message=user_message)
             )
 
     def commit_audio(self) -> None:
@@ -1369,9 +1414,13 @@ class RealtimeSession(llm.RealtimeSession):
             response_id=response_id,
             input_id=utils.shortuuid("PI_"),
         )
+        if not self._realtime_model.capabilities.audio_output:
+            self._current_generation.audio_ch.close()
 
         msg_modalities = asyncio.Future[list[Literal["text", "audio"]]]()
-        msg_modalities.set_result(["audio", "text"])
+        msg_modalities.set_result(
+            ["audio", "text"] if self._realtime_model.capabilities.audio_output else ["text"]
+        )
 
         self._current_generation.message_ch.send_nowait(
             llm.MessageGeneration(
@@ -1468,6 +1517,9 @@ class RealtimeSession(llm.RealtimeSession):
             gen.audio_cursor_sec += audio_duration_sec
 
     def _handle_input_text(self, message: InputTextPayload) -> None:
+        if not self._realtime_model.capabilities.audio_output:
+            # A text conversation's only input text echoes a typed message already in the chat context.
+            return
         item_id = utils.shortuuid("PI_")
         transcript = message.text
 

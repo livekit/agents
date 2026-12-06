@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import json
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
@@ -62,10 +63,11 @@ from ..types import (
 from ..utils.deprecation import deprecate_params
 from ..utils.misc import is_given
 from . import io, room_io
+from ._turn_hooks import TurnHooks
 from ._utils import _set_participant_attributes
 from .agent import Agent, AgentTask
 from .agent_activity import AgentActivity, _ReusableResources
-from .amd import AMD
+from .amd import AMD, AMDCompletedEvent, AMDPredictionEvent
 from .events import (
     AgentEvent,
     AgentState,
@@ -94,6 +96,7 @@ from .run_result import RunOutputOptions, RunResult, _RunSuspension
 from .speech_handle import InputDetails, SpeechHandle
 from .tool_executor import ToolHandlingOptions, _resolve_async_tool_options
 from .turn import (
+    CommitUserTurnResult,
     EndpointingOptions,
     InterruptionOptions,
     PreemptiveGenerationOptions,
@@ -177,6 +180,15 @@ _RECORDING_ALL_OFF: RecordingOptions = {
     "transcript": False,
     "redaction": False,
 }
+
+
+def _job_log_file_is_exported(record_is_given: bool, options: RecordingOptions) -> bool:
+    """Whether the job's hosted log file is exported: yes, unless the code turned logs off.
+
+    The server's recording setting does not decide this. LiveKit Cloud decides for the
+    project when it receives the logs, so that it can change without a new SDK.
+    """
+    return not (record_is_given and not options["logs"])
 
 
 def _resolve_recording_options(record: bool | RecordingOptions) -> RecordingOptions:
@@ -534,10 +546,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 within this amount of time after the speech ends. This can happen
                 because STT failed or because audio was intentionally withheld from
                 STT, such as during AEC warmup or uninterruptible agent speech. Use
-                it to prompt the user to repeat themselves. A non-empty final transcript
-                satisfies the timeout for the current turn even if adaptive interruption
-                detection later discards it as part of a backchannel. Requires both VAD
-                and STT. Disabled by default.
+                it to prompt the user to repeat themselves. With
+                ``turn_detection="stt"``, an STT end of speech that arrives before the
+                VAD end of speech also starts the countdown, provided VAD detected
+                speech in the turn. A non-empty final transcript satisfies the timeout
+                for the current turn even if adaptive interruption detection later
+                discards it as part of a backchannel. Requires both VAD and STT.
+                Disabled by default.
             aec_warmup_duration (float, optional): The duration in seconds that the agent
                 will ignore user's audio interruptions after the agent starts speaking.
                 This is useful to prevent the agent from being interrupted by echo before AEC is ready.
@@ -777,11 +792,20 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # ivr and AMD
         self._ivr_activity: IVRActivity | None = None
         self._amd: AMD | None = None
+        self._turn_hooks: TurnHooks | None = None
 
     @property
     def amd(self) -> AMD | None:
         """The Answering Machine Detection (AMD) instance, or ``None`` if AMD is disabled."""
         return self._amd
+
+    def _on_amd_prediction(self, event: AMDPredictionEvent) -> None:
+        if self._session_host is not None:
+            self._session_host._on_amd_prediction(event)
+
+    def _on_amd_completed(self, event: AMDCompletedEvent) -> None:
+        if self._session_host is not None:
+            self._session_host._on_amd_completed(event)
 
     def on(self, event: EventTypes, callback: Callable | None = None) -> Callable:
         if event == "metrics_collected" and callback is not None:
@@ -964,6 +988,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 record = job_ctx.job.enable_recording if job_ctx else False
 
             self._opts.recording_options = _resolve_recording_options(record)  # type: ignore[arg-type]
+            export_job_log_file = _job_log_file_is_exported(
+                record_is_given, self._opts.recording_options
+            )
             if self._text_only:
                 self._opts.recording_options["audio"] = False
 
@@ -985,7 +1012,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                             # auto-disable recording for non-primary sessions when record is not given
                             self._opts.recording_options = _resolve_recording_options(False)
 
-                job_ctx.init_recording(self._opts.recording_options)
+                job_ctx._init_recording(
+                    self._opts.recording_options, export_job_log_file=export_job_log_file
+                )
 
             self._redaction_enabled = bool(
                 self._opts.recording_options["redaction"]
@@ -1396,6 +1425,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         RuntimeError(f"session closed: {error}" if error else "session closed")
                     )
 
+                # every model's usage, final once the teardown has collected the last of it: the
+                # same rows the session report carries
+                close_span.set_attribute(
+                    trace_types.ATTR_SESSION_USAGE,
+                    json.dumps([u.model_dump(mode="json") for u in self.usage.model_usage]),
+                )
                 close_span.end()
                 otel_context.detach(close_token)
                 if self._session_span:
@@ -1414,6 +1449,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._amd is not None:
             await self._amd.aclose()
             self._amd = None
+            self._turn_hooks = None
 
         activity = self._activity
         cancelled = False
@@ -1615,7 +1651,26 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
     ) -> SpeechHandle:
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")
+        if self._turn_hooks and self._turn_hooks.gates_replies:
+            # AMD would hold the speech and play it after detection
+            raise RuntimeError("say() is not supported while AMD is running")
+        return self._say(
+            text,
+            audio=audio,
+            allow_interruptions=allow_interruptions,
+            add_to_chat_ctx=add_to_chat_ctx,
+        )
 
+    def _say(
+        self,
+        text: str | AsyncIterable[str],
+        *,
+        audio: NotGivenOr[AsyncIterable[rtc.AudioFrame]] = NOT_GIVEN,
+        allow_interruptions: NotGivenOr[bool] = NOT_GIVEN,
+        add_to_chat_ctx: bool = True,
+    ) -> SpeechHandle:
+        """say() without the AMD check, for a speech that AMD starts itself."""
+        assert self._activity is not None
         run_state = self._global_run_state
         activity = self._next_activity if self._activity.scheduling_paused else self._activity
 
@@ -1676,7 +1731,32 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         """  # noqa: E501
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")
+        if self._turn_hooks and self._turn_hooks.gates_replies:
+            # AMD would hold the reply and play it after detection
+            raise RuntimeError("generate_reply() is not supported while AMD is running")
+        return self._generate_reply(
+            user_input=user_input,
+            instructions=instructions,
+            tool_choice=tool_choice,
+            tools=tools,
+            allow_interruptions=allow_interruptions,
+            chat_ctx=chat_ctx,
+            input_modality=input_modality,
+        )
 
+    def _generate_reply(
+        self,
+        *,
+        user_input: NotGivenOr[str | llm.ChatMessage] = NOT_GIVEN,
+        instructions: NotGivenOr[str | Instructions] = NOT_GIVEN,
+        tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
+        tools: NotGivenOr[list[str]] = NOT_GIVEN,
+        allow_interruptions: NotGivenOr[bool] = NOT_GIVEN,
+        chat_ctx: NotGivenOr[ChatContext] = NOT_GIVEN,
+        input_modality: Literal["text", "audio"] = "text",
+    ) -> SpeechHandle:
+        """generate_reply() without the AMD check, for a speech that AMD starts itself."""
+        assert self._activity is not None
         user_message = (
             llm.ChatMessage(role="user", content=[user_input])
             if isinstance(user_input, str)
@@ -1782,17 +1862,52 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         self._activity.clear_user_turn()
 
+    @overload
     def commit_user_turn(
         self,
         *,
         transcript_timeout: float = 2.0,
         stt_flush_duration: float = 2.0,
         skip_reply: bool = False,
-    ) -> asyncio.Future[str]:
+        return_handle: Literal[False] = False,
+    ) -> asyncio.Future[str]: ...
+
+    @overload
+    def commit_user_turn(
+        self,
+        *,
+        transcript_timeout: float = 2.0,
+        stt_flush_duration: float = 2.0,
+        skip_reply: bool = False,
+        return_handle: Literal[True],
+    ) -> asyncio.Future[CommitUserTurnResult]: ...
+
+    @overload
+    def commit_user_turn(
+        self,
+        *,
+        transcript_timeout: float = 2.0,
+        stt_flush_duration: float = 2.0,
+        skip_reply: bool = False,
+        return_handle: bool,
+    ) -> asyncio.Future[str] | asyncio.Future[CommitUserTurnResult]: ...
+
+    def commit_user_turn(
+        self,
+        *,
+        transcript_timeout: float = 2.0,
+        stt_flush_duration: float = 2.0,
+        skip_reply: bool = False,
+        return_handle: bool = False,
+    ) -> asyncio.Future[str] | asyncio.Future[CommitUserTurnResult]:
         """Commit the user turn and generate a reply.
 
-        Returns a future that resolves with the user's audio transcript once STT
-        is complete and end-of-turn detection has been triggered.
+        By default, the future resolves with the user's audio transcript once STT
+        is complete and end-of-turn detection has been triggered. With ``return_handle=True``,
+        it waits for turn processing and returns the transcript and the scheduled reply handle.
+        The handle is ``None`` if no reply was scheduled. If ``skip_reply=True`` and the
+        turn is accepted into local chat history, the transcript is added before the result
+        resolves. Await the handle separately for playout.
 
         Args:
             transcript_timeout (float, optional): The timeout for the final transcript
@@ -1803,12 +1918,17 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 detached and STT does not support manual flushing. STT with manual flush
                 support receives a flush request instead. Default ``2.0`` s.
             skip_reply (bool, optional): Whether to skip the reply generation after committing the user turn.
+            return_handle (bool, optional): Whether to return a ``CommitUserTurnResult``.
+                Defaults to ``False``.
 
         Returns:
-            asyncio.Future[str]: A future that resolves with the audio transcript.
+            A future that resolves with the audio transcript or a ``CommitUserTurnResult``.
 
         Raises:
-            RuntimeError: If the AgentSession isn't running.
+            RuntimeError: If the AgentSession isn't running. With a realtime model and
+                ``skip_reply=False``, also if the reply can't be scheduled, for example
+                while the agent is draining. The audio buffer is already committed and
+                the transcript isn't flushed when this happens.
         """
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")
@@ -1817,9 +1937,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             transcript_timeout=transcript_timeout,
             stt_flush_duration=stt_flush_duration,
             skip_reply=skip_reply,
+            return_handle=return_handle,
         )
 
     def update_agent(self, agent: Agent) -> None:
+        if self._turn_hooks and self._turn_hooks.gates_replies:
+            raise RuntimeError("agent handoffs are not supported while AMD is running")
+
         # reject before touching state: a failed handoff would leave turns blocked
         if agent._activity is not None and agent._activity is not self._activity:
             raise RuntimeError("cannot update agent: the agent is already running")
@@ -1917,6 +2041,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         wait_on_enter: bool = True,
     ) -> None:
         async with self._activity_lock:
+            if self._turn_hooks and self._turn_hooks.gates_replies:
+                raise RuntimeError("agent handoffs are not supported while AMD is running")
             if self._closing and new_activity == "start":
                 # checked again after the drain below: closing may start while it's in flight
                 logger.warning(
@@ -2265,7 +2391,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     "agent_speaking", context=otel_context, start_time=start_time_ns
                 )
 
-                if self._room_io:
+                if self._room_io and self._room_io.room.isconnected():
                     _set_participant_attributes(
                         self._agent_speaking_span, self._room_io.room.local_participant
                     )
@@ -2361,7 +2487,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             UserStateChangedEvent(
                 old_state=old_state,
                 new_state=state,
-                created_at=last_speaking_time or time.time(),
+                speech_timestamp=last_speaking_time,
             ),
         )
 
@@ -2369,7 +2495,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         """End user speaking state when audio is disabled by default."""
         if not enabled and self._user_state == "speaking":
             if self._activity is not None:
-                self._activity.on_end_of_speech(None)
+                self._activity.on_end_of_speech(None, speech_end_time=time.time())
             else:
                 self._update_user_state("listening")
 
@@ -2390,6 +2516,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _conversation_item_added(self, message: llm.ChatMessage) -> None:
         self._chat_ctx.insert(message)
+        if message.role == "user" and self._activity is not None:
+            self._activity._unheard_results.on_user_message(message)
         if text := message.raw_text_content:
             logger.debug(
                 "conversation_item_added",
@@ -2401,6 +2529,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         for item in items:
             # a call recorded when its execution started must not be inserted a second time
             self._chat_ctx._upsert_item(item)
+        if self._activity is not None:
+            self._activity._unheard_results.add(items)
 
     def _create_away_timer_hold(self, owner: AgentActivity | None) -> None:
         """Keep the user from going away while work that will speak when it lands runs.

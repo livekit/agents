@@ -575,6 +575,8 @@ class _ToolExecutor:
             chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
         )
         ctx.session.history.insert(items)
+        if (activity := self._owning_activity or ctx.session._activity) is not None:
+            activity._unheard_results.add(items)
 
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
             return
@@ -638,6 +640,12 @@ class _ToolExecutor:
 
                 async with session._activity_lock:
                     pass
+
+        if session._turn_hooks and session._turn_hooks.gates_replies:
+            # AMD owns replies while it runs; its next reply sees the updates in the chat context
+            logger.debug("dropping tool reply while AMD runs")
+            self._pending_updates.clear()
+            return
 
         target_agent = activity.agent
 

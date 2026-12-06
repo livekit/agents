@@ -37,6 +37,10 @@ an inference request. Enforced against the caller-supplied VAD's
 
 DEFAULT_PREDICTION_TIMEOUT = 1.0
 
+PREFIX_PADDING = 0.5
+"""Seconds of audio a turn keeps before the user's onset of speech, the context the model
+expects."""
+
 
 @dataclass
 class TurnDetectorOptions:
@@ -153,6 +157,10 @@ class _BaseStreamingTurnDetectorStream:
         self._request_id: str | None = None
         self._request_fut: asyncio.Future[TurnDetectionEvent] | None = None
 
+        self._agent_speech_started_at: float | None = None  # while the agent speaks
+        self._agent_speech_ended_at: float | None = None
+        self._user_speech_ended_at: float | None = None
+
         self._tasks: set[asyncio.Task[None]] = set()
         self._task = asyncio.create_task(self._main_task())
 
@@ -266,16 +274,46 @@ class _BaseStreamingTurnDetectorStream:
         for resampled_frame in self._resample_audio_frame(frame):
             self._audio_ch.send_nowait(resampled_frame)
 
-    def on_start_of_turn(self, started_at: float) -> None:
-        """The user turn started at ``started_at``; it lasts until the next flush."""
+    def on_start_of_agent_speech(self, started_at: float) -> None:
+        """The agent started speaking."""
+        self._agent_speech_started_at = started_at
+
+    def on_end_of_agent_speech(self, ended_at: float) -> None:
+        """The agent stopped speaking."""
+        self._agent_speech_started_at = None
+        self._agent_speech_ended_at = ended_at
+
+    def on_end_of_user_speech(self, ended_at: float) -> None:
+        """The user stopped speaking at ``ended_at``, which can be before the call."""
+        self._user_speech_ended_at = ended_at
+
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None:
+        """The user started speaking at ``started_at``; ``new_turn`` when it opens the turn.
+
+        A turn starts PREFIX_PADDING before its first onset and lasts until the next flush.
+        Agent speech since the user's last end of speech splits the turn: the turn starts again
+        PREFIX_PADDING before this onset.
+        """
         if self._audio_ch.closed:
+            return
+        if not new_turn and not self._agent_spoke_since_user_speech(started_at):
             return
         # measured now, while the frames queued so far end at the present; the transport may
         # drain them much later, e.g. after a cloud reconnect backlog
-        elapsed = max(0.0, time.time() - started_at)
+        elapsed = max(0.0, time.time() - (started_at - PREFIX_PADDING))
         self._audio_ch.send_nowait(
             _BaseStreamingTurnDetectorStream._StartOfTurnSentinel(elapsed=elapsed)
         )
+
+    def _agent_spoke_since_user_speech(self, onset: float) -> bool:
+        if (user_ended_at := self._user_speech_ended_at) is None:
+            return False
+        # speaking at the onset; a start after it (a late event) doesn't count
+        if (agent_started_at := self._agent_speech_started_at) is not None:
+            if agent_started_at <= onset:
+                return True
+        agent_ended_at = self._agent_speech_ended_at
+        return agent_ended_at is not None and agent_ended_at > user_ended_at
 
     def end_input(self) -> None:
         self.flush()
