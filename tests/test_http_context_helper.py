@@ -239,3 +239,47 @@ async def test_inference_stt_surfaces_real_error_outside_ctx(
         await stream._task
 
     await stream.aclose()
+
+
+async def _record_requests() -> tuple[asyncio.Server, int, list[str]]:
+    seen: list[str] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        seen.append((await reader.readline()).decode().split()[1])
+        while (await reader.readline()) not in (b"\r\n", b""):
+            pass
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1], seen
+
+
+async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    session = aiohttp.ClientSession(
+        proxy=f"http://127.0.0.1:{proxy_port}", request_class=http_context._NoProxyClientRequest
+    )
+    try:
+        # the proxy never dials, so the proxied host only has to be a name outside NO_PROXY
+        for host in ("127.0.0.1", "localhost"):
+            url = f"http://{host}:{origin_port}"
+            async with session.get(url + "/get"):
+                pass
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await session.ws_connect(url.replace("http", "ws") + "/ws")
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert at_origin == ["/get", "/ws"]
+    assert [target.partition(f"//localhost:{origin_port}")[2] for target in at_proxy] == [
+        "/get",
+        "/ws",
+    ]
