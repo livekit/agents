@@ -18,6 +18,8 @@ AVATAR_AUDIO_SAMPLE_RATE = 24000
 AVATAR_AUDIO_CHANNELS = 1
 # the idle stream carries near-silent audio; speech peaks well above this int16 level
 _SPEECH_PEAK = 300
+# marks audio that belongs to the avatar stream, which AvatarSession already publishes
+_AVATAR_FRAME_KEY = "lk.google.avatar_stream"
 
 _FrameT = TypeVar("_FrameT", rtc.VideoFrame, rtc.AudioFrame)
 
@@ -160,3 +162,20 @@ class AvatarStreamDecoder:
 def is_speech(frame: rtc.AudioFrame) -> bool:
     samples = np.frombuffer(frame.data, dtype=np.int16)
     return samples.size > 0 and int(np.abs(samples.astype(np.int32)).max()) > _SPEECH_PEAK
+
+
+def mark_avatar_frame(frame: rtc.AudioFrame) -> None:
+    frame.userdata[_AVATAR_FRAME_KEY] = True
+
+
+def is_avatar_frame(frame: rtc.AudioFrame) -> bool:
+    return bool(frame.userdata.get(_AVATAR_FRAME_KEY))
+
+
+def silent_like(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    return rtc.AudioFrame(
+        data=bytes(len(frame.data) * 2),
+        sample_rate=frame.sample_rate,
+        num_channels=frame.num_channels,
+        samples_per_channel=frame.samples_per_channel,
+    )

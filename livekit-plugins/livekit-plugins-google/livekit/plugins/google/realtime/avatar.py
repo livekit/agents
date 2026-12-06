@@ -5,13 +5,22 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from livekit import rtc
 from livekit.agents import utils
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
 from ..log import logger
-from ._avatar_stream import AVATAR_AUDIO_CHANNELS, AVATAR_AUDIO_SAMPLE_RATE, is_speech
+from ._avatar_stream import (
+    AVATAR_AUDIO_CHANNELS,
+    AVATAR_AUDIO_SAMPLE_RATE,
+    is_avatar_frame,
+    is_speech,
+    silent_like,
+)
 from .realtime_api import RealtimeModel
 
 if TYPE_CHECKING:
@@ -21,6 +30,8 @@ AVATAR_VIDEO_FPS = 24
 _MAX_IDLE_BACKLOG = 4
 _IDLE_LOOP_FRAMES = AVATAR_VIDEO_FPS
 _QUIET_VIDEO_FRAMES = 6
+
+_background_tasks: set[asyncio.Task[None]] = set()
 
 
 class AvatarSession(_BaseAvatarSession[Any]):
@@ -56,7 +67,8 @@ class AvatarSession(_BaseAvatarSession[Any]):
 
         self._model = model
         self._video_queue_size_ms = video_queue_size_ms
-        self._frame_ch = utils.aio.Chan[tuple[rtc.VideoFrame | rtc.AudioFrame, bool]]()
+        # (frame, idle, sequence number)
+        self._frame_ch = utils.aio.Chan[tuple[rtc.VideoFrame | rtc.AudioFrame, bool, int]]()
         self._forward_atask: asyncio.Task[None] | None = None
         self._audio_source: rtc.AudioSource | None = None
         self._video_source: rtc.VideoSource | None = None
@@ -68,6 +80,14 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._idle_frames: deque[rtc.VideoFrame] = deque(maxlen=_IDLE_LOOP_FRAMES)
         self._held_frames: list[rtc.VideoFrame] | None = None
         self._held_index = 0
+        # speech queued before this sequence number was cut off by an interruption or detach
+        self._push_seq = 0
+        self._discard_before = 0
+        self._clear_published = False
+        # speech that did not come from the avatar stream (say() with a TTS model or supplied
+        # audio), as 16-bit mono PCM at the avatar's sample rate, mixed into the published audio
+        self._local_audio = bytearray()
+        self._local_resampler: rtc.AudioResampler | None = None
         self._publications: list[rtc.LocalTrackPublication] = []
         self._playout: _AvatarPlayoutOutput | None = None
         self._previous_audio_tail: AudioOutput | None = None
@@ -115,10 +135,15 @@ class AvatarSession(_BaseAvatarSession[Any]):
             self._forward_atask = None
         if self._playout:
             self._playout._end_segment()
-            output = self._agent_session.output if self._agent_session else None
-            if output and self._previous_audio_tail and _audio_tail(output.audio) is self._playout:
+            agent_session = self._agent_session
+            output = agent_session.output if agent_session else None
+            if output and _audio_tail(output.audio) is self._playout:
                 # the model's speech still reaches the generation, so the session can play it
-                output.replace_audio_tail(self._previous_audio_tail)
+                if self._previous_audio_tail:
+                    output.replace_audio_tail(self._previous_audio_tail)
+                elif agent_session and self._room and self._room.isconnected():
+                    # the session started after the avatar, so it skipped its own room audio
+                    _publish_session_audio(agent_session, output, self._room)
             self._playout = None
         if self._room and self._room.isconnected():
             for publication in self._publications:
@@ -146,12 +171,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
                 self._quiet_frames = 0
                 self._recent_quiet.clear()
             if silenced:
-                frame = rtc.AudioFrame(
-                    data=bytes(len(frame.data) * 2),
-                    sample_rate=frame.sample_rate,
-                    num_channels=frame.num_channels,
-                    samples_per_channel=frame.samples_per_channel,
-                )
+                frame = silent_like(frame)
         else:
             self._quiet_frames += 1
             idle = self._quiet_frames > _QUIET_VIDEO_FRAMES
@@ -167,7 +187,8 @@ class AvatarSession(_BaseAvatarSession[Any]):
                 frame = self._next_held_frame()
             else:
                 self._held_frames = None
-        self._frame_ch.send_nowait((frame, idle))
+        self._frame_ch.send_nowait((frame, idle, self._push_seq))
+        self._push_seq += 1
 
     def _next_held_frame(self) -> rtc.VideoFrame:
         if self._held_frames is None:
@@ -185,19 +206,74 @@ class AvatarSession(_BaseAvatarSession[Any]):
     def _set_output_detached(self, detached: bool) -> None:
         self._output_detached = detached
 
+    def _discard_queued_speech(self) -> None:
+        """Silence the speech that is queued but not yet heard, keeping the idle stream."""
+        self._discard_before = self._push_seq
+        self._local_audio.clear()
+        self._local_resampler = None
+        if self._audio_source:
+            self._audio_source.clear_queue()
+        # the synchronizer's video queue is cleared by the forwarding task
+        self._clear_published = True
+
+    def _push_local_audio(self, frame: rtc.AudioFrame) -> None:
+        if self._frame_ch.closed:
+            return
+        frames = [frame]
+        if frame.sample_rate != AVATAR_AUDIO_SAMPLE_RATE:
+            if self._local_resampler is None:
+                self._local_resampler = rtc.AudioResampler(
+                    input_rate=frame.sample_rate,
+                    output_rate=AVATAR_AUDIO_SAMPLE_RATE,
+                    num_channels=frame.num_channels,
+                )
+            frames = self._local_resampler.push(frame)
+        for f in frames:
+            samples = np.frombuffer(f.data, dtype=np.int16)
+            if f.num_channels > 1:
+                samples = samples.reshape(-1, f.num_channels).mean(axis=1).astype(np.int16)
+            self._local_audio += samples.tobytes()
+
+    def _mix_local_audio(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
+        size = min(len(frame.data) * 2, len(self._local_audio))
+        local = np.frombuffer(bytes(self._local_audio[:size]), dtype=np.int16)
+        del self._local_audio[:size]
+        samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.int32)
+        samples[: local.size] += local
+        return rtc.AudioFrame(
+            data=np.clip(samples, -32768, 32767).astype(np.int16).tobytes(),
+            sample_rate=frame.sample_rate,
+            num_channels=frame.num_channels,
+            samples_per_channel=frame.samples_per_channel,
+        )
+
     @utils.log_exceptions(logger=logger)
     async def _forward_frames(self, room: rtc.Room) -> None:
         try:
-            async for frame, idle in self._frame_ch:
+            async for frame, idle, seq in self._frame_ch:
+                if self._clear_published:
+                    self._clear_published = False
+                    if self._av_sync:
+                        await self._av_sync.clear_queue()
+                if seq < self._discard_before and not idle:
+                    # queued before an interruption or detach, which already ended its playout
+                    if isinstance(frame, rtc.AudioFrame):
+                        frame = silent_like(frame)
+                    elif self._idle_frames:
+                        frame = self._next_held_frame()
+                local_speech = isinstance(frame, rtc.AudioFrame) and bool(self._local_audio)
                 if self._av_sync is None:
                     if not isinstance(frame, rtc.VideoFrame):
                         # nothing is published before the first video frame sets the size
                         continue
                     await self._publish_tracks(room, frame.width, frame.height)
-                elif idle and self._frame_ch.qsize() > _MAX_IDLE_BACKLOG:
+                elif idle and not local_speech and self._frame_ch.qsize() > _MAX_IDLE_BACKLOG:
                     # the synchronizer plays in real time, so a burst (such as the decoder's
                     # probe window) would otherwise remain as a permanent delay
                     continue
+                if local_speech:
+                    assert isinstance(frame, rtc.AudioFrame)
+                    frame = self._mix_local_audio(frame)
                 assert self._av_sync is not None
                 await self._av_sync.push(frame)
         finally:
@@ -234,9 +310,11 @@ class AvatarSession(_BaseAvatarSession[Any]):
 class _AvatarPlayoutOutput(AudioOutput):
     """Tracks playout of the model's speech for the AgentSession.
 
-    The speech is already part of the avatar stream, which `AvatarSession` publishes as it
-    arrives. This output only reports when each segment plays and how far it got, so that
-    transcripts, agent state, and interruptions keep working.
+    The model's speech is already part of the avatar stream, which `AvatarSession` publishes
+    as it arrives. This output reports when each segment plays and how far it got, so that
+    transcripts, agent state, and interruptions keep working. Other speech, such as
+    `session.say()` with a TTS model or supplied audio, is not in the avatar stream, so it is
+    mixed into the avatar's audio track (the avatar does not lip-sync it).
     """
 
     def __init__(self, avatar: AvatarSession) -> None:
@@ -252,6 +330,8 @@ class _AvatarPlayoutOutput(AudioOutput):
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        if not is_avatar_frame(frame):
+            self._avatar._push_local_audio(frame)
         if self._started_at is None:
             self._avatar._set_audio_muted(False)
             self._started_at = time.time()
@@ -271,6 +351,7 @@ class _AvatarPlayoutOutput(AudioOutput):
         # the server keeps rendering the reply until it detects the interruption itself,
         # so silence it locally until the next reply plays
         self._avatar._set_audio_muted(True)
+        self._avatar._discard_queued_speech()
         if self._started_at is None:
             return
         position = min(time.time() - self._started_at, self._pushed_duration)
@@ -283,6 +364,7 @@ class _AvatarPlayoutOutput(AudioOutput):
     def on_detached(self) -> None:
         super().on_detached()
         self._avatar._set_output_detached(True)
+        self._avatar._discard_queued_speech()
 
     def _end_segment(self) -> None:
         if self._started_at is not None:
@@ -302,3 +384,30 @@ def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
     while output is not None and output.next_in_chain is not None:
         output = output.next_in_chain
     return output
+
+
+def _publish_session_audio(agent_session: AgentSession, output: Any, room: rtc.Room) -> None:
+    """Publish the session's audio from the agent participant, as RoomIO would have."""
+    room_audio = _ParticipantAudioOutput(
+        room,
+        sample_rate=AVATAR_AUDIO_SAMPLE_RATE,
+        num_channels=AVATAR_AUDIO_CHANNELS,
+        track_publish_options=rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
+        track_name="roomio_audio",
+    )
+    output.replace_audio_tail(room_audio)
+    # publishing waits until a participant subscribes, so it must not hold up the close
+    start_task = asyncio.create_task(room_audio.start(), name="gemini-avatar-room-audio")
+    _background_tasks.add(start_task)
+    start_task.add_done_callback(_background_tasks.discard)
+
+    async def _close() -> None:
+        await utils.aio.cancel_and_wait(start_task)
+        await room_audio.aclose()
+
+    def _on_session_close(_: object) -> None:
+        task = asyncio.create_task(_close(), name="gemini-avatar-room-audio-close")
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    agent_session.once("close", _on_session_close)

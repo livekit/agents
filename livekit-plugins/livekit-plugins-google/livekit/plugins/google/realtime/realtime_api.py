@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import math
 import os
 import time
 import weakref
@@ -34,7 +35,7 @@ from livekit.plugins.google.realtime.api_proto import ClientEvents, LiveAPIModel
 from ..log import logger
 from ..utils import create_function_response, create_tools_config, get_tool_results_for_realtime
 from ..version import __version__
-from ._avatar_stream import AvatarStreamDecoder, is_speech
+from ._avatar_stream import AvatarStreamDecoder, is_speech, mark_avatar_frame
 
 if TYPE_CHECKING:
     from .avatar import AvatarSession
@@ -43,6 +44,8 @@ INPUT_AUDIO_SAMPLE_RATE = 16000
 INPUT_AUDIO_CHANNELS = 1
 OUTPUT_AUDIO_SAMPLE_RATE = 24000
 OUTPUT_AUDIO_CHANNELS = 1
+# avatar speech that follows this much quiet starts a new reply when nothing else did
+_AVATAR_REPLY_GAP = 0.5
 
 DEFAULT_IMAGE_ENCODE_OPTIONS = images.EncodeOptions(
     format="JPEG",
@@ -669,6 +672,9 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_decoder: AvatarStreamDecoder | None = None
         self._avatar_speaking_gen: _ResponseGeneration | None = None
         self._avatar_interrupted_gen: _ResponseGeneration | None = None
+        # the generation opened by avatar speech alone, for replies made only of media
+        self._avatar_media_gen: _ResponseGeneration | None = None
+        self._avatar_quiet = math.inf
         # indicates if the underlying session should end
         self._session_should_close = asyncio.Event()
         self._response_created_futures: dict[str, asyncio.Future[llm.GenerationCreatedEvent]] = {}
@@ -1769,7 +1775,15 @@ class RealtimeSession(llm.RealtimeSession):
     def _on_avatar_audio(self, frame: rtc.AudioFrame) -> None:
         # the session's audio output tracks playout and transcript timing; the audible
         # audio is published with the video by AvatarSession
+        mark_avatar_frame(frame)
         avatar = self._gemini_model._avatar_session
+        speech = is_speech(frame)
+        if speech and self._avatar_reply_may_start():
+            # with transcription off, a reply can be nothing but avatar media, and the media
+            # never opens a generation in the receive loop
+            self._start_new_generation()
+            self._avatar_media_gen = self._current_generation
+        self._avatar_quiet = 0.0 if speech else self._avatar_quiet + frame.duration
         gen = self._current_generation
         if gen and not gen.audio_ch.closed:
             # the idle stream keeps running until the reply's speech starts; that lead-in
@@ -1777,7 +1791,7 @@ class RealtimeSession(llm.RealtimeSession):
             if (
                 self._avatar_speaking_gen is not gen
                 and self._avatar_interrupted_gen is not gen
-                and is_speech(frame)
+                and speech
             ):
                 self._avatar_speaking_gen = gen
                 if avatar:
@@ -1787,13 +1801,47 @@ class RealtimeSession(llm.RealtimeSession):
         if avatar:
             avatar._push_frame(frame)
 
+    def _avatar_reply_may_start(self) -> bool:
+        gen = self._current_generation
+        if gen and not (gen._done and gen.audio_ch.closed):
+            # the speech belongs to the open generation
+            return False
+        if self._avatar_quiet >= _AVATAR_REPLY_GAP:
+            return True
+        # right after a reply the stream can still carry its tail, unless a reply was
+        # requested and the last one was not interrupted
+        pending = (
+            self._pending_generation_fut is not None and not self._pending_generation_fut.done()
+        )
+        return pending and (gen is None or self._avatar_interrupted_gen is not gen)
+
+    def _end_avatar_media_turn(self, server_content: types.LiveServerContent) -> None:
+        gen = self._current_generation
+        if gen is None or gen is not self._avatar_media_gen or gen._done:
+            return
+        self._handle_server_content(server_content, drained=True)
+
     async def _close_avatar_decoder(self) -> None:
         if self._avatar_decoder:
             decoder, self._avatar_decoder = self._avatar_decoder, None
             await decoder.aclose()
 
-    def _handle_server_content(self, server_content: types.LiveServerContent) -> None:
+    def _handle_server_content(
+        self, server_content: types.LiveServerContent, *, drained: bool = False
+    ) -> None:
+        """`drained` means every avatar frame received before this content was dispatched."""
         current_gen = self._current_generation
+        if (
+            self._avatar_decoder
+            and (not current_gen or current_gen._done)
+            and not self._rejected_tool_calls
+            and (server_content.generation_complete or server_content.turn_complete)
+        ):
+            # a reply made only of avatar media opens its generation once its speech decodes
+            self._avatar_decoder.call_when_drained(
+                functools.partial(self._end_avatar_media_turn, server_content)
+            )
+            return
         if not current_gen:
             if self._rejected_tool_calls:
                 logger.debug(
@@ -1873,7 +1921,7 @@ class RealtimeSession(llm.RealtimeSession):
         # gemini delays turn_complete until it thinks client-side playback finished, so end
         # the output streams on generation_complete instead
         if server_content.generation_complete:
-            if self._avatar_decoder:
+            if self._avatar_decoder and not drained:
                 # the reply's last fragments may still be decoding
                 self._avatar_decoder.call_when_drained(
                     functools.partial(self._close_output_streams, current_gen)
@@ -1888,9 +1936,9 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_input_speech_started()
 
         if server_content.turn_complete:
-            self._mark_current_generation_done()
+            self._mark_current_generation_done(drained=drained)
 
-    def _mark_current_generation_done(self) -> None:
+    def _mark_current_generation_done(self, *, drained: bool = False) -> None:
         if not self._current_generation or self._current_generation._done:
             return
 
@@ -1927,7 +1975,7 @@ class RealtimeSession(llm.RealtimeSession):
                 id=gen.response_id,
             )
 
-        if self._avatar_decoder:
+        if self._avatar_decoder and not drained:
             # the reply's last fragments may still be decoding
             self._avatar_decoder.call_when_drained(
                 functools.partial(self._close_output_streams, gen)
