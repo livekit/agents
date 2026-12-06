@@ -41,6 +41,20 @@ LiveKit's turn detector: when they end the user's turn, the framework flushes th
 STT stream, and the plugin asks EchoNova to transcribe the segment right away.
 Speech longer than 15 seconds is transcribed in parts.
 
+A segment's transcript arrives about 0.6 seconds after the flush. When the user pauses
+mid-sentence, the turn already holds text, and a shorter endpointing delay can commit
+it before the last words are transcribed. Set the minimum delay to about 0.8 seconds:
+
+```python
+session = AgentSession(
+    stt=echonova.STT(language="auto"),
+    # ...
+    turn_handling={"endpointing": {"min_delay": 0.8}},
+)
+```
+
+This rarely adds latency: a turn without a pause already waits for its transcript.
+
 `turn_detection="stt"` is not supported, because the STT emits no end-of-speech
 events of its own.
 
@@ -110,6 +124,7 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=inference.LLM("openai/gpt-4.1-mini"),
         tts=echonova.TTS(voice="<voice id>"),
         vad=silero.VAD.load(),
+        turn_handling={"endpointing": {"min_delay": 0.8}},
     )
 
     await session.start(agent=Assistant(), room=ctx.room)
