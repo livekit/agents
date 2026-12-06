@@ -12,6 +12,7 @@ from livekit.agents.llm import LLM, ChatContext, ChatMessage, CollectedResponse,
 from livekit.agents.stt import STT, RecognizeStream, SpeechEvent, STTCapabilities
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import AudioBuffer
+from livekit.agents.voice import keyterm_detection
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.keyterm_detection import (
     _PENDING_TTL,
@@ -111,6 +112,15 @@ class _RecordingLLM(LLM):
         self.calls += 1
         self.last_chat_ctx = chat_ctx
         return _FakeStream(*result)
+
+
+class _ClosableLLM(_RecordingLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed = 0
+
+    async def aclose(self) -> None:
+        self.closed += 1
 
 
 class _BlockingStream(_FakeStream):
@@ -480,6 +490,93 @@ async def test_aclose_unsubscribes() -> None:
     session.add_user("hi")
     await asyncio.sleep(0)
     assert fake.calls == 0
+
+
+async def test_aclose_closes_owned_detection_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[_ClosableLLM] = []
+
+    def _fake_resolve(configured: Any) -> LLM:
+        llm = _ClosableLLM()
+        created.append(llm)
+        return llm
+
+    monkeypatch.setattr(keyterm_detection, "_resolve_detection_llm", _fake_resolve)
+
+    session = _FakeSession()
+    stt = _RecordingSTT()
+    d = _detector(enabled=True, llm="google/gemini-3.5-flash")
+
+    d.start(session, stt=stt)
+    assert len(created) == 1
+    await d.aclose()
+    await d.aclose()
+    assert created[0].closed == 1
+
+    # re-binding on a subsequent activity creates a fresh owned LLM and closes it on teardown
+    d.start(session, stt=stt)
+    assert len(created) == 2
+    await d.aclose()
+    assert created[1].closed == 1
+
+
+async def test_aclose_does_not_close_caller_provided_llm() -> None:
+    caller_llm = _ClosableLLM()
+    d = _detector(enabled=True, llm=caller_llm)
+    d.start(_FakeSession(), stt=_RecordingSTT())
+    await d.aclose()
+    assert caller_llm.closed == 0
+
+
+async def test_repeated_start_does_not_duplicate_listeners_or_leak_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.metrics import LLMMetrics
+
+    created: list[_ClosableLLM] = []
+
+    def _fake_resolve(configured: Any) -> LLM:
+        llm = _ClosableLLM()
+        created.append(llm)
+        return llm
+
+    monkeypatch.setattr(keyterm_detection, "_resolve_detection_llm", _fake_resolve)
+
+    received: list[LLMMetrics] = []
+    session = _FakeSession()
+    stt = _RecordingSTT()
+    d = _detector(enabled=True, turn_interval=2, llm="google/gemini-3.5-flash")
+    d.on("metrics_collected", received.append)
+
+    d.start(session, stt=stt)
+    d.start(session, stt=stt)
+    assert len(created) == 1
+
+    metrics = LLMMetrics(
+        label=created[0].label,
+        request_id="r1",
+        timestamp=0.0,
+        duration=0.0,
+        ttft=0.0,
+        cancelled=False,
+        completion_tokens=1,
+        prompt_tokens=2,
+        prompt_cached_tokens=0,
+        total_tokens=3,
+        tokens_per_second=0.0,
+    )
+    created[0].emit("metrics_collected", metrics)
+    assert len(received) == 1
+
+    session.add_user("first")
+    await _drain(d)
+    assert created[0].calls == 0
+
+    session.add_user("second")
+    await _drain(d)
+    assert created[0].calls == 1
+
+    await d.aclose()
+    assert created[0].closed == 1
 
 
 async def test_disabled_detection_does_not_trigger() -> None:
