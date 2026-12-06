@@ -223,7 +223,9 @@ class STT(stt.STT):
         terminology: NotGivenOr[dict[str, Any] | None] = NOT_GIVEN
         if is_given(keywords):
             keyword_list = _keyword_list(keywords)
-            # validate the merged list before changing anything
+            # validate the user's list, which merging would truncate, then the merged
+            # list, before changing anything
+            _utils.terminology_payload(keyword_list)
             terminology = _utils.terminology_payload(
                 _utils.merge_keywords(keyword_list, self._session_keyterms)
             )

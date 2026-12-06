@@ -307,10 +307,12 @@ def test_keyword_limits_are_validated(keywords: Any, match: str) -> None:
         echonova.STT(api_key=API_KEY, keywords=keywords)
 
 
-def test_invalid_keywords_update_changes_nothing() -> None:
+@pytest.mark.parametrize("keywords", [["x" * 101], [f"term {i}" for i in range(501)]])
+def test_invalid_keywords_update_changes_nothing(keywords: list[str]) -> None:
     stt = echonova.STT(api_key=API_KEY, keywords=["KYC"])
+    stt._update_session_keyterms(["الرياض"])
     with pytest.raises(ValueError):
-        stt.update_options(keywords=["x" * 101])
+        stt.update_options(keywords=keywords)
     assert stt._opts.keywords == ["KYC"]
 
 
