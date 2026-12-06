@@ -165,8 +165,9 @@ def _warn_vertex_scheduling_unsupported() -> None:
 # response that sets `scheduling`, whatever its value (#8911), and rejects BLOCKING tools.
 MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
 
-_OPEN_INTERACTION_STATUSES: tuple[types.InteractionStatus, ...] = (
-    types.InteractionStatus.IN_PROGRESS,
+# `REQUIRES_ACTION` is marked deprecated in favor of `IDLE` in google-genai.
+_TERMINAL_INTERACTION_STATUSES: tuple[types.InteractionStatus, ...] = (
+    types.InteractionStatus.IDLE,
     types.InteractionStatus.REQUIRES_ACTION,
 )
 
@@ -1067,6 +1068,14 @@ class RealtimeSession(llm.RealtimeSession):
             self._pending_generation_fut = None
             old_fut.cancel("Superseded by new generate_reply call")
 
+        if (
+            self._current_generation
+            and not self._current_generation._done
+            and self._current_generation._awaiting_next_segment
+        ):
+            self._interaction_in_progress = False
+            self._mark_current_generation_done()
+
         fut = asyncio.Future[llm.GenerationCreatedEvent]()
         self._pending_generation_fut = fut
 
@@ -1138,6 +1147,17 @@ class RealtimeSession(llm.RealtimeSession):
             == types.ActivityHandling.NO_INTERRUPTION
         ):
             return
+        if self._manual_activity_detection:
+            # start_user_activity() sends activity_start, which ends the reply on the server
+            # without guaranteeing an `interrupted` event back during a silent gap.
+            # in automatic mode nothing is sent, so leave the flag for server events to clear.
+            self._interaction_in_progress = False
+            if (
+                self._current_generation
+                and not self._current_generation._done
+                and self._current_generation._awaiting_next_segment
+            ):
+                self._mark_current_generation_done()
         self.start_user_activity()
 
     def truncate(
@@ -1168,6 +1188,7 @@ class RealtimeSession(llm.RealtimeSession):
                 fut.set_exception(llm.RealtimeError("Session closed before response created"))
         self._response_created_futures.clear()
 
+        self._interaction_in_progress = False
         if self._current_generation:
             self._mark_current_generation_done()
 
@@ -1205,6 +1226,8 @@ class RealtimeSession(llm.RealtimeSession):
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
+                    if self._session_resumption_handle is None:
+                        self._interaction_in_progress = False
                     logger.info(
                         "connected to Gemini Realtime API",
                         extra={"session_id": self._session_id},
@@ -1533,6 +1556,18 @@ class RealtimeSession(llm.RealtimeSession):
                         self._reject_tool_calls(response.tool_call.function_calls or [])
                         continue
 
+                    if (
+                        self._current_generation
+                        and not self._current_generation._done
+                        and self._current_generation._awaiting_next_segment
+                        and (sc := response.server_content)
+                        and sc.input_transcription
+                        and sc.input_transcription.text
+                    ):
+                        # new user speech during the gap between turns starts a fresh generation
+                        self._interaction_in_progress = False
+                        self._mark_current_generation_done()
+
                     if not self._current_generation or self._current_generation._done:
                         if (sc := response.server_content) and sc.interrupted:
                             # two cases an interrupted event is sent without an active generation
@@ -1553,6 +1588,13 @@ class RealtimeSession(llm.RealtimeSession):
                                     logger.debug("ignoring empty server content")
 
                         if self._is_new_generation(response):
+                            if (
+                                (sc := response.server_content)
+                                and sc.input_transcription
+                                and sc.input_transcription.text
+                            ):
+                                # the user spoke: a new turn, not a continuation of the reply
+                                self._interaction_in_progress = False
                             self._start_new_generation()
                             if lk_google_debug:
                                 logger.debug(f"new generation started: {self._current_generation}")
@@ -1594,7 +1636,6 @@ class RealtimeSession(llm.RealtimeSession):
                 self._session_error = e
                 self._mark_restart_needed(on_error=True)
         finally:
-            self._interaction_in_progress = False
             self._mark_current_generation_done()
 
     def _tools_config(self) -> list[types.Tool]:
@@ -1753,9 +1794,9 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _handle_server_content(self, server_content: types.LiveServerContent) -> None:
         interaction_status = server_content.interaction_status
-        if server_content.interrupted or interaction_status == types.InteractionStatus.IDLE:
+        if server_content.interrupted or interaction_status in _TERMINAL_INTERACTION_STATUSES:
             self._interaction_in_progress = False
-        elif interaction_status in _OPEN_INTERACTION_STATUSES:
+        elif interaction_status == types.InteractionStatus.IN_PROGRESS:
             self._interaction_in_progress = True
 
         current_gen = self._current_generation
@@ -1858,15 +1899,20 @@ class RealtimeSession(llm.RealtimeSession):
             self._close_output_streams(current_gen)
 
         if server_content.interrupted:
+            if current_gen._awaiting_next_segment:
+                self._mark_current_generation_done()
+                if not self._pending_generation_fut:
+                    self._handle_input_speech_started()
+                return
             if not self._pending_generation_fut:
                 # interrupt agent if there is no pending user initiated generation
                 self._handle_input_speech_started()
-            if current_gen._awaiting_next_segment:
-                self._mark_current_generation_done()
-                return
 
         if server_content.turn_complete:
-            if interaction_status in _OPEN_INTERACTION_STATUSES and not server_content.interrupted:
+            if (
+                interaction_status == types.InteractionStatus.IN_PROGRESS
+                and not server_content.interrupted
+            ):
                 # background reasoning spans multiple server turns; close this segment's
                 # output streams but keep the generation open until interaction_status is IDLE
                 self._close_output_streams(current_gen)
@@ -1875,7 +1921,7 @@ class RealtimeSession(llm.RealtimeSession):
                 self._interaction_in_progress = False
                 self._mark_current_generation_done()
         elif (
-            interaction_status == types.InteractionStatus.IDLE
+            interaction_status in _TERMINAL_INTERACTION_STATUSES
             and current_gen._awaiting_next_segment
         ):
             self._mark_current_generation_done()
@@ -2026,6 +2072,8 @@ class RealtimeSession(llm.RealtimeSession):
             extra={"function_call_ids": tool_call_cancellation.ids},
         )
         self._open_call_ids -= set(tool_call_cancellation.ids or ())
+        if not self._open_call_ids:
+            self._interaction_in_progress = False
 
     def _handle_usage_metadata(self, usage_metadata: types.UsageMetadata) -> None:
         current_gen = self._current_generation
