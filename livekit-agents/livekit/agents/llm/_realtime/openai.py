@@ -127,6 +127,9 @@ SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_VOICE = "marin"
+DEFAULT_MODEL = "gpt-realtime-2.1"
+# Azure selects the model by deployment, so preserve its existing session label.
+_AZURE_DEFAULT_MODEL = "gpt-realtime"
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
 
@@ -224,6 +227,10 @@ def _normalize_azure_client_event(event: dict[str, Any]) -> None:
             content_part["type"] = "text"
 
 
+# item ids take only letters, digits, "_" and "-"
+_UNHEARD_RESULTS_NOTE_ID = "lk_unheard_results_note"
+
+
 @dataclass
 class _RealtimeOptions:
     model: str
@@ -264,6 +271,7 @@ class _ResponseGeneration:
     function_ch: utils.aio.Chan[llm.FunctionCall]
 
     messages: dict[str, _MessageGeneration]
+    response_id: str
 
     _done_fut: asyncio.Future[None]
     _created_timestamp: float
@@ -351,7 +359,7 @@ class RealtimeModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
-        model: RealtimeModels | str = "gpt-realtime",
+        model: RealtimeModels | str = "gpt-realtime-2.1",
         voice: str = DEFAULT_VOICE,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         input_audio_transcription: NotGivenOr[
@@ -410,7 +418,7 @@ class RealtimeModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
-        model: str = "gpt-realtime",
+        model: NotGivenOr[str] = NOT_GIVEN,
         voice: str = DEFAULT_VOICE,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN,
@@ -441,7 +449,8 @@ class RealtimeModel(llm.RealtimeModel):
         Initialize a Realtime model client for OpenAI or Azure OpenAI.
 
         Args:
-            model (str): Realtime model name, e.g., "gpt-realtime".
+            model (str): Realtime model name. Defaults to "gpt-realtime-2.1" for OpenAI;
+                Azure keeps "gpt-realtime" because the deployment selects the model.
             voice (str): Voice used for audio responses. Defaults to "marin".
             modalities (list[Literal["text", "audio"]] | NotGiven): Modalities to enable. Defaults to ["text", "audio"] if not provided.
             tool_choice (llm.ToolChoice | None | NotGiven): Tool selection policy for responses.
@@ -452,7 +461,7 @@ class RealtimeModel(llm.RealtimeModel):
             speed (float | NotGiven): Audio playback speed multiplier.
             tracing (Tracing | None | NotGiven): Tracing configuration for OpenAI Realtime.
             truncation (RealtimeTruncation | None | NotGiven): Truncation configuration for OpenAI Realtime.
-            reasoning (RealtimeReasoning | None | NotGiven): Reasoning config for reasoning-capable models (e.g. ``gpt-realtime-2``), e.g. ``RealtimeReasoning(effort="low")``.
+            reasoning (RealtimeReasoning | None | NotGiven): Reasoning config for reasoning-capable models (e.g. ``gpt-realtime-2.1``), e.g. ``RealtimeReasoning(effort="low")``.
             api_key (str | None): OpenAI API key. If None and not using Azure, read from OPENAI_API_KEY.
             http_session (aiohttp.ClientSession | None): Optional shared HTTP session.
             azure_deployment (str | None): Azure deployment name. Presence of any Azure-specific option enables Azure mode.
@@ -521,6 +530,9 @@ class RealtimeModel(llm.RealtimeModel):
         is_azure = (
             api_version is not None or entra_token is not None or azure_deployment is not None
         )
+        resolved_model = (
+            model if is_given(model) else _AZURE_DEFAULT_MODEL if is_azure else DEFAULT_MODEL
+        )
 
         api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if api_key is None and not is_azure:
@@ -544,7 +556,7 @@ class RealtimeModel(llm.RealtimeModel):
                 base_url_val = os.getenv("OPENAI_BASE_URL", OPENAI_BASE_URL)
 
         self._opts = _RealtimeOptions(
-            model=model,
+            model=resolved_model,
             voice=voice,
             tool_choice=tool_choice or None,
             modalities=modalities,
@@ -1296,10 +1308,9 @@ class RealtimeSession(
                         event["delta"] = event["delta"][:10] + "..."
                     logger.exception("failed to handle event", extra={"lk.pii.event": event})
 
-        tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_send_task(), name="_send_task"),
-        ]
+        recv_task = asyncio.create_task(_recv_task(), name="_recv_task")
+        send_task = asyncio.create_task(_send_task(), name="_send_task")
+        tasks: list[asyncio.Task[Any]] = [recv_task, send_task]
         wait_reconnect_task: asyncio.Task | None = None
         if self._opts.max_session_duration is not None:
             wait_reconnect_task = asyncio.create_task(
@@ -1325,7 +1336,20 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        await self._current_generation._done_fut
+                        # a response created during the wait replaces the awaited one, and a
+                        # connection that ends never finishes it, so watch the socket too
+                        while (
+                            isinstance(generation := self._current_generation, _ResponseGeneration)
+                            and not generation._done_fut.done()
+                        ):
+                            await asyncio.wait(
+                                [generation._done_fut, recv_task, send_task],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ended := [task for task in (recv_task, send_task) if task.done()]:
+                                for task in ended:
+                                    task.result()
+                                break
                         closing = True
                     break
 
@@ -1641,6 +1665,17 @@ class RealtimeSession(
 
         return events
 
+    async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
+        # the server deletes items, so a note replaces the one before it instead of piling up
+        for ctx in (chat_ctx, model_ctx):
+            if (idx := ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
+                ctx.items.pop(idx)
+        msg = chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
+
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         async with self._update_fnc_ctx_lock:
             ev = self._create_tools_update_event(tools)
@@ -1870,6 +1905,17 @@ class RealtimeSession(
         self._msg_ch.close()
         await self._main_atask
 
+    def _generation_for(self, response_id: str | None) -> _ResponseGeneration | None:
+        """The current generation, or None for an event of a discarded or replaced response."""
+        generation = self._current_generation
+        if isinstance(generation, _DiscardedGeneration):
+            return None
+        if generation is None:
+            raise RuntimeError(f"event of response {response_id} with no response in progress")
+        if response_id and response_id != generation.response_id:
+            return None
+        return generation
+
     def _close_current_generation(self, reason: str | None = None) -> None:
         """Close all channels and resolve _done_fut for the current generation.
 
@@ -1954,10 +2000,13 @@ class RealtimeSession(
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
 
+        # one response runs at a time: end a previous one whose response.done is still in flight
+        self._close_current_generation("response.created before the previous response.done")
         self._current_generation = _ResponseGeneration(
             message_ch=utils.aio.Chan(),
             function_ch=utils.aio.Chan(),
             messages={},
+            response_id=event.response.id,
             _created_timestamp=time.time(),
             _done_fut=asyncio.Future(),
         )
@@ -1979,9 +2028,8 @@ class RealtimeSession(
         self.emit("generation_created", generation_ev)
 
     def _handle_response_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -1998,7 +2046,7 @@ class RealtimeSession(
                 item_generation.audio_ch.close()
                 item_generation.modalities.set_result(["text"])
 
-            self._current_generation.message_ch.send_nowait(
+            generation.message_ch.send_nowait(
                 llm.MessageGeneration(
                     message_id=item_id,
                     text_stream=item_generation.text_ch,
@@ -2006,12 +2054,11 @@ class RealtimeSession(
                     modalities=item_generation.modalities,
                 )
             )
-            self._current_generation.messages[item_id] = item_generation
+            generation.messages[item_id] = item_generation
 
     def _handle_response_content_part_added(self, event: ResponseContentPartAddedEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item_id
         assert item_id is not None, "item_id is None"
         item_type = event.part.type
@@ -2023,7 +2070,7 @@ class RealtimeSession(
             )
 
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._current_generation.messages[item_id].modalities.set_result(
+            generation.messages[item_id].modalities.set_result(
                 ["text"] if item_type == "text" else ["audio", "text"]
             )
 
@@ -2197,16 +2244,12 @@ class RealtimeSession(
             self.emit("metrics_collected", stt_metrics)
 
     def _handle_response_text_delta(self, event: ResponseTextDeltaEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
-        item_generation = self._current_generation.messages[event.item_id]
-        if (
-            item_generation.audio_ch.closed
-            and self._current_generation._first_token_timestamp is None
-        ):
+        item_generation = generation.messages[event.item_id]
+        if item_generation.audio_ch.closed and generation._first_token_timestamp is None:
             # only if audio is not available
-            self._current_generation._first_token_timestamp = time.time()
+            generation._first_token_timestamp = time.time()
 
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             item_generation.text_ch.send_nowait(event.delta)
@@ -2218,9 +2261,8 @@ class RealtimeSession(
         assert self._current_generation is not None, "current_generation is None"
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.get("response_id"))) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
 
         item_id = event["item_id"]
         delta = event["delta"]
@@ -2228,18 +2270,17 @@ class RealtimeSession(
         if (start_time := event.get("start_time")) is not None:
             delta = io.TimedString(delta, start_time=start_time)
 
-        item_generation = self._current_generation.messages[item_id]
+        item_generation = generation.messages[item_id]
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             item_generation.text_ch.send_nowait(delta)
         item_generation.audio_transcript += delta
 
     def _handle_response_audio_delta(self, event: ResponseAudioDeltaEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
-        item_generation = self._current_generation.messages[event.item_id]
-        if self._current_generation._first_token_timestamp is None:
-            self._current_generation._first_token_timestamp = time.time()
+        item_generation = generation.messages[event.item_id]
+        if generation._first_token_timestamp is None:
+            generation._first_token_timestamp = time.time()
 
         if not item_generation.modalities.done():
             item_generation.modalities.set_result(["audio", "text"])
@@ -2272,9 +2313,8 @@ class RealtimeSession(
         ):
             remote_item.item.arguments = event.item.arguments
 
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -2286,7 +2326,7 @@ class RealtimeSession(
             self._handle_function_call(event.item)
 
         elif item_type == "message":
-            item_generation = self._current_generation.messages[item_id]
+            item_generation = generation.messages[item_id]
             item_generation.text_ch.close()
             item_generation.audio_ch.close()
             if not item_generation.modalities.done():
@@ -2320,27 +2360,29 @@ class RealtimeSession(
         if self._current_generation is None:
             return  # OpenAI has a race condition where we could receive response.done without any previous response.created (This happens generally during interruption)  # noqa: E501
 
-        assert self._current_generation is not None, "current_generation is None"
+        # a response replaced by a newer one was closed when the newer one was created
+        if (generation := self._generation_for(event.response.id)) is None:
+            return
 
-        created_timestamp = self._current_generation._created_timestamp
-        first_token_timestamp = self._current_generation._first_token_timestamp
+        created_timestamp = generation._created_timestamp
+        first_token_timestamp = generation._first_token_timestamp
 
-        for generation in self._current_generation.messages.values():
-            if not generation.modalities.done():
-                generation.modalities.set_result(self._opts.modalities)
+        for message in generation.messages.values():
+            if not message.modalities.done():
+                message.modalities.set_result(self._opts.modalities)
 
-        for item_id, item_generation in self._current_generation.messages.items():
+        for item_id, item_generation in generation.messages.items():
             if (remote_item := self._remote_chat_ctx.get(item_id)) and isinstance(
                 remote_item.item, llm.ChatMessage
             ):
                 remote_item.item.content.append(item_generation.audio_transcript)
 
-        self._current_generation._close()
+        generation._close()
 
         # _done_fut only tells the reconnect branch of _run_ws that the generation ended.
         # _handle_response_done_but_not_complete reports a failed response.
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._current_generation._done_fut.set_result(None)
+            generation._done_fut.set_result(None)
 
         self._current_generation = None
 
