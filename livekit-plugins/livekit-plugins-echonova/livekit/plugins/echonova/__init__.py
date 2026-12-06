@@ -20,16 +20,23 @@ with code-switching) and text-to-speech with Arabic dialect voices, from
 `EchoNova <https://echonova.ai>`_.
 """
 
-from .models import Keyword, STTLanguages, TerminologyKeyword
+from .models import Keyword, STTLanguages, TerminologyKeyword, TTSExpressiveness, TTSNumSteps
 from .stt import STT, SpeechStream
+from .tts import TTS, ChunkedStream, SynthesizeStream, Voice
 from .version import __version__
 
 __all__ = [
     "STT",
     "SpeechStream",
+    "TTS",
+    "ChunkedStream",
+    "SynthesizeStream",
+    "Voice",
     "Keyword",
     "STTLanguages",
     "TerminologyKeyword",
+    "TTSExpressiveness",
+    "TTSNumSteps",
     "__version__",
 ]
 
