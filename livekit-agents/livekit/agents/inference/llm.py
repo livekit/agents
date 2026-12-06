@@ -858,19 +858,27 @@ class LLMStream(llm.LLMStream):
             self._tool_call_id = self._fnc_name = self._fnc_raw_arguments = None
             self._tool_extra = None
 
+        # Extract extra from delta (e.g., Google thought signatures on text
+        # parts), plus the reasoning some OpenAI-compatible providers stream
+        # alongside the reply, in delta.reasoning_content (DeepSeek et al.) or
+        # delta.reasoning (OpenRouter et al.).
+        delta_extra = getattr(delta, "extra_content", None)
+        reasoning_content = getattr(delta, "reasoning_content", None) or getattr(
+            delta, "reasoning", None
+        )
+        if reasoning_content:
+            delta_extra = {**(delta_extra or {}), "reasoning": reasoning_content}
+
         if completed:
             return llm.ChatChunk(
                 id=id,
                 delta=llm.ChoiceDelta(
                     role="assistant",
                     content=delta.content,
-                    extra=getattr(delta, "extra_content", None),
+                    extra=delta_extra,
                     tool_calls=completed,
                 ),
             )
-
-        # Extract extra from delta (e.g., Google thought signatures on text parts)
-        delta_extra = getattr(delta, "extra_content", None)
 
         if not delta.content and not delta_extra:
             return None

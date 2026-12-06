@@ -214,6 +214,39 @@ def test_parallel_calls_without_index_are_split_by_id() -> None:
 
 
 # ---------------------------------------------------------------------------
+# reasoning streamed by OpenAI-compatible providers (issue #8939)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+async def test_streamed_reasoning_is_passed_in_extra(field: str) -> None:
+    body = (
+        _chunk({"role": "assistant", field: "let me think"})
+        + _chunk({"role": "assistant", field: " some more", "content": "hi"})
+        + _STOP
+        + _DONE
+    )
+    model = openai_plugin.LLM(model="m", client=_client(lambda _: _sse_response(body)))
+
+    async with model.chat(chat_ctx=_ctx()) as stream:
+        chunks = [c async for c in stream if c.delta is not None]
+    await model.aclose()
+
+    # a reasoning-only delta must not be dropped, and the text keeps its own chunk
+    assert [c.delta.extra["reasoning"] for c in chunks] == ["let me think", " some more"]
+    assert chunks[-1].delta.content == "hi"
+
+
+def test_reasoning_is_merged_with_extra_content() -> None:
+    delta = ChoiceDelta.model_construct(
+        content="hi", extra_content={"thought_signature": "sig"}, reasoning_content="thinking"
+    )
+    chunk = _stream()._parse_choice("chunk", Choice(index=0, delta=delta), ThinkingTokenFilter())
+    assert chunk is not None
+    assert chunk.delta.extra == {"thought_signature": "sig", "reasoning": "thinking"}
+
+
+# ---------------------------------------------------------------------------
 # usage reporting (shared by the openai plugin's chat-completions stream)
 # ---------------------------------------------------------------------------
 
