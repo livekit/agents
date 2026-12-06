@@ -596,6 +596,86 @@ async def test_swap_mid_capture_segment_finishes_on_new_leaf() -> None:
     assert len(received) == 1
 
 
+@pytest.mark.asyncio
+async def test_a_swap_after_the_last_frame_still_finishes_the_segment() -> None:
+    """A sink swapped in after a segment's last frame gets none of its audio, so it has no
+    segment to report: the flush finishes it where the old sink got to."""
+    leaf_a = FakeAudioOutput()
+    leaf_b = FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    assert leaf_a._started_at is not None
+    leaf_a.on_playback_started(created_at=leaf_a._started_at)
+    with patch("livekit.agents.voice.io.time.time", return_value=leaf_a._started_at + 0.4):
+        proxy.set_next_in_chain(leaf_b)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(0.4)
+
+    # the next segment plays on the new sink as usual
+    await wrapper.capture_frame(_silence(duration_s=0.05))
+    wrapper.flush()
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=1.0)
+    assert ev.interrupted is False
+
+
+@pytest.mark.asyncio
+async def test_two_swaps_after_the_last_frame_keep_where_the_first_sink_got_to() -> None:
+    leaf_a, leaf_b, leaf_c = FakeAudioOutput(), FakeAudioOutput(), FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    assert leaf_a._started_at is not None
+    leaf_a.on_playback_started(created_at=leaf_a._started_at)
+    with patch("livekit.agents.voice.io.time.time", return_value=leaf_a._started_at + 0.4):
+        proxy.set_next_in_chain(leaf_b)
+    proxy.set_next_in_chain(leaf_c)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev.playback_position == pytest.approx(0.4)
+
+
+class _UnsubscribedSink(FakeAudioOutput):
+    """A sink that holds every frame until someone subscribes, like a room track."""
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_frame_the_new_sink_never_took_still_finishes_the_segment() -> None:
+    leaf_a, leaf_b = FakeAudioOutput(), _UnsubscribedSink()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    assert leaf_a._started_at is not None
+    leaf_a.on_playback_started(created_at=leaf_a._started_at)
+    with patch("livekit.agents.voice.io.time.time", return_value=leaf_a._started_at + 0.4):
+        proxy.set_next_in_chain(leaf_b)
+
+    # the next frame waits on the new sink, and the reply is cancelled while it waits
+    capture = asyncio.ensure_future(wrapper.capture_frame(_silence(duration_s=0.05)))
+    await asyncio.sleep(0)
+    capture.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await capture
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(0.4)
+
+
 # ---------- attached state ----------
 
 

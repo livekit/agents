@@ -25,6 +25,7 @@ from .realtime_api import RealtimeModel
 
 if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
+    from livekit.agents.voice.room_io import AudioOutputOptions
 
 AVATAR_VIDEO_FPS = 24
 _MAX_IDLE_BACKLOG = 4
@@ -134,27 +135,38 @@ class AvatarSession(_BaseAvatarSession[Any]):
             await utils.aio.cancel_and_wait(self._forward_atask)
             self._forward_atask = None
         if self._playout:
-            self._playout._end_segment()
+            # a reply in progress is not ended here: the session's audio proxy hands the
+            # rest of it to the next sink, and a playout left in the chain finishes it
             agent_session = self._agent_session
             output = agent_session.output if agent_session else None
             if output and _audio_tail(output.audio) is self._playout:
                 # the model's speech still reaches the generation, so the session can play it
                 if self._previous_audio_tail:
                     output.replace_audio_tail(self._previous_audio_tail)
-                elif agent_session and self._room and self._room.isconnected():
-                    # the session started after the avatar, so it skipped its own room audio
-                    _publish_session_audio(agent_session, output, self._room)
+                elif (
+                    agent_session
+                    and (room_audio := agent_session._yielded_room_audio_output)
+                    and self._room
+                    and self._room.isconnected()
+                ):
+                    # the session started after the avatar, so it skipped the room audio it
+                    # was asked for; without that request, the replies stay unpublished
+                    _publish_session_audio(agent_session, output, self._room, room_audio)
             self._playout = None
         if self._room and self._room.isconnected():
             for publication in self._publications:
                 await self._room.local_participant.unpublish_track(publication.sid)
         self._publications.clear()
-        if self._av_sync:
-            await self._av_sync.aclose()
-        if self._audio_source:
-            await self._audio_source.aclose()
-        if self._video_source:
-            await self._video_source.aclose()
+        # the playout output can stay in the session's chain, so it must not reach these again
+        av_sync, self._av_sync = self._av_sync, None
+        audio_source, self._audio_source = self._audio_source, None
+        video_source, self._video_source = self._video_source, None
+        if av_sync:
+            await av_sync.aclose()
+        if audio_source:
+            await audio_source.aclose()
+        if video_source:
+            await video_source.aclose()
         # the base class removes avatar_identity from the room, which here is the agent itself
         room, self._room = self._room, None
         if room:
@@ -367,11 +379,6 @@ class _AvatarPlayoutOutput(AudioOutput):
         self._avatar._set_output_detached(True)
         self._avatar._discard_queued_speech()
 
-    def _end_segment(self) -> None:
-        if self._started_at is not None:
-            position = min(time.time() - self._started_at, self._pushed_duration)
-            self._finish(position, True)
-
     def _finish(self, position: float, interrupted: bool) -> None:
         if self._finish_handle:
             self._finish_handle.cancel()
@@ -387,14 +394,16 @@ def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
     return output
 
 
-def _publish_session_audio(agent_session: AgentSession, output: Any, room: rtc.Room) -> None:
+def _publish_session_audio(
+    agent_session: AgentSession, output: Any, room: rtc.Room, options: AudioOutputOptions
+) -> None:
     """Publish the session's audio from the agent participant, as RoomIO would have."""
     room_audio = _ParticipantAudioOutput(
         room,
-        sample_rate=AVATAR_AUDIO_SAMPLE_RATE,
-        num_channels=AVATAR_AUDIO_CHANNELS,
-        track_publish_options=rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
-        track_name="roomio_audio",
+        sample_rate=options.sample_rate,
+        num_channels=options.num_channels,
+        track_publish_options=options.track_publish_options,
+        track_name=options.track_name if utils.is_given(options.track_name) else "roomio_audio",
     )
     output.replace_audio_tail(room_audio)
     # publishing waits until a participant subscribes, so it must not hold up the close

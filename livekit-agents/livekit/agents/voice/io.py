@@ -376,6 +376,11 @@ class _AudioSinkProxy(AudioOutput):
         # how far the current sink said it played, None while it has reported nothing
         self._sink_played: float | None = None
         self._sink_started_at: float | None = None
+        # where the segment got to when a swap mid-segment handed it to the current sink, and
+        # how many segments that sink had counted then: until it counts one, it has none of
+        # the segment's audio to report
+        self._handover_position: float | None = None
+        self._handover_sink_segments = 0
 
         self.set_next_in_chain(next_in_chain)
 
@@ -432,6 +437,12 @@ class _AudioSinkProxy(AudioOutput):
                     self._report_run(played)
 
             if self._capturing:
+                if (
+                    self._handover_position is None
+                    or old.captured_playout_segments > self._handover_sink_segments
+                ):
+                    self._handover_position = self._offset_base + played
+                self._handover_sink_segments = new.captured_playout_segments
                 # the new sink counts from its own zero, this far into the segment
                 self._offset_base = self._pushed_duration
                 self._sink_played = None
@@ -497,6 +508,7 @@ class _AudioSinkProxy(AudioOutput):
             self._offset_base = 0.0
             self._sink_played = None
             self._sink_started_at = None
+            self._handover_position = None
 
         await super().capture_frame(frame)
         # counted before the handover, so a swap during it keeps the frame on the old sink
@@ -505,8 +517,22 @@ class _AudioSinkProxy(AudioOutput):
 
     def flush(self) -> None:
         super().flush()
-        self.next_in_chain.flush()
+        ended_at, self._handover_position = self._handover_position, None
+        if (
+            ended_at is None
+            or self.next_in_chain.captured_playout_segments > self._handover_sink_segments
+        ):
+            self.next_in_chain.flush()
+            self._capturing = False
+            return
+
         self._capturing = False
+        # none of the segment's audio reached the current sink (it all went to the old sink,
+        # which was cleared at the swap, or the capture was cancelled before the new sink took
+        # a frame), so it has no segment to report: it ends where the old sink got to
+        self.on_playback_finished(
+            playback_position=ended_at, interrupted=ended_at < self._pushed_duration
+        )
 
     def clear_buffer(self) -> None:
         self.next_in_chain.clear_buffer()

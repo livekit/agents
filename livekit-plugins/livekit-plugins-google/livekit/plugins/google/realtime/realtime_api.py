@@ -35,7 +35,12 @@ from livekit.plugins.google.realtime.api_proto import ClientEvents, LiveAPIModel
 from ..log import logger
 from ..utils import create_function_response, create_tools_config, get_tool_results_for_realtime
 from ..version import __version__
-from ._avatar_stream import AvatarStreamDecoder, is_speech, mark_avatar_frame
+from ._avatar_stream import (
+    AvatarStreamDecoder,
+    avatar_frame_time,
+    is_speech,
+    mark_avatar_frame,
+)
 
 if TYPE_CHECKING:
     from .avatar import AvatarSession
@@ -44,9 +49,6 @@ INPUT_AUDIO_SAMPLE_RATE = 16000
 INPUT_AUDIO_CHANNELS = 1
 OUTPUT_AUDIO_SAMPLE_RATE = 24000
 OUTPUT_AUDIO_CHANNELS = 1
-# avatar speech that follows this much quiet starts a new reply when nothing else did
-_AVATAR_REPLY_GAP = 0.5
-
 DEFAULT_IMAGE_ENCODE_OPTIONS = images.EncodeOptions(
     format="JPEG",
     quality=75,
@@ -674,7 +676,13 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_interrupted_gen: _ResponseGeneration | None = None
         # the generation opened by avatar speech alone, for replies made only of media
         self._avatar_media_gen: _ResponseGeneration | None = None
-        self._avatar_quiet = math.inf
+        # a server turn is open from its first avatar speech until every frame received
+        # before its turn_complete was dispatched; speech in an open turn
+        # belongs to that turn, even after its generation ended or was interrupted locally
+        self._avatar_turn_open = False
+        # where the last closed turn ends in the avatar stream, in seconds: the codec can
+        # still emit that turn's last samples after the turn closed, and they start before
+        self._avatar_turn_end = -math.inf
         # indicates if the underlying session should end
         self._session_should_close = asyncio.Event()
         self._response_created_futures: dict[str, asyncio.Future[llm.GenerationCreatedEvent]] = {}
@@ -1227,6 +1235,8 @@ class RealtimeSession(llm.RealtimeSession):
                         self._avatar_decoder = AvatarStreamDecoder(
                             on_video=self._on_avatar_video, on_audio=self._on_avatar_audio
                         )
+                        self._avatar_turn_open = False
+                        self._avatar_turn_end = -math.inf
                     async with self._session_lock:
                         self._active_session = session
                         if self._session_should_close.is_set():
@@ -1532,7 +1542,10 @@ class RealtimeSession(llm.RealtimeSession):
                         break
 
                 async for response in session.receive():
-                    if self._avatar_decoder and not self._route_avatar_media(response):
+                    # the avatar stream is never audio, even while no decoder takes it
+                    if is_given(self._opts.avatar_config) and not self._route_avatar_media(
+                        response
+                    ):
                         continue
 
                     if lk_google_debug:
@@ -1778,12 +1791,21 @@ class RealtimeSession(llm.RealtimeSession):
         mark_avatar_frame(frame)
         avatar = self._gemini_model._avatar_session
         speech = is_speech(frame)
-        if speech and self._avatar_reply_may_start():
-            # with transcription off, a reply can be nothing but avatar media, and the media
-            # never opens a generation in the receive loop
-            self._start_new_generation()
-            self._avatar_media_gen = self._current_generation
-        self._avatar_quiet = 0.0 if speech else self._avatar_quiet + frame.duration
+        start = avatar_frame_time(frame)
+        if not self._avatar_turn_open and start is not None and start < self._avatar_turn_end:
+            # the end of the turn that closed: it opens no reply and feeds none, and plays
+            # only if that turn was still audible
+            if avatar:
+                avatar._push_frame(frame)
+            return
+        if speech and not self._avatar_turn_open:
+            self._avatar_turn_open = True
+            gen = self._current_generation
+            if not gen or (gen._done and gen.audio_ch.closed):
+                # with transcription off, a reply can be nothing but avatar media, and the
+                # media never opens a generation in the receive loop
+                self._start_new_generation()
+                self._avatar_media_gen = self._current_generation
         gen = self._current_generation
         if gen and not gen.audio_ch.closed:
             # the idle stream keeps running until the reply's speech starts; that lead-in
@@ -1801,18 +1823,9 @@ class RealtimeSession(llm.RealtimeSession):
         if avatar:
             avatar._push_frame(frame)
 
-    def _avatar_reply_may_start(self) -> bool:
-        gen = self._current_generation
-        if gen and not (gen._done and gen.audio_ch.closed):
-            # the speech belongs to the open generation
-            return False
-        if self._avatar_quiet >= _AVATAR_REPLY_GAP:
-            return True
-        # the last generation's audio closes only once every frame received before its turn
-        # ended was dispatched, so speech after that is new; a requested reply can start at
-        # once, while an unrequested one waits for a pause in case the server still renders
-        # the previous turn
-        return self._pending_generation_fut is not None and not self._pending_generation_fut.done()
+    def _close_avatar_turn(self, media_end: float) -> None:
+        self._avatar_turn_open = False
+        self._avatar_turn_end = max(self._avatar_turn_end, media_end)
 
     def _end_avatar_media_turn(self, server_content: types.LiveServerContent) -> None:
         gen = self._current_generation
@@ -1840,6 +1853,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._avatar_decoder.call_when_drained(
                 functools.partial(self._end_avatar_media_turn, server_content)
             )
+            self._end_avatar_turn(server_content, drained=drained)
             return
         if not current_gen:
             if self._rejected_tool_calls:
@@ -1936,6 +1950,18 @@ class RealtimeSession(llm.RealtimeSession):
 
         if server_content.turn_complete:
             self._mark_current_generation_done(drained=drained)
+
+        self._end_avatar_turn(server_content, drained=drained)
+
+    def _end_avatar_turn(self, server_content: types.LiveServerContent, *, drained: bool) -> None:
+        # the server sends nothing more of a turn after turn_complete, so the next avatar
+        # speech starts a new turn, requested or not. An interrupted turn still ends with
+        # turn_complete, and until then the server can still send the speech it rendered before
+        # it stopped. A drained call repeats content already seen
+        if drained or not self._avatar_decoder:
+            return
+        if server_content.turn_complete:
+            self._avatar_decoder.call_with_media_end_when_drained(self._close_avatar_turn)
 
     def _mark_current_generation_done(self, *, drained: bool = False) -> None:
         if not self._current_generation or self._current_generation._done:

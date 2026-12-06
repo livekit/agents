@@ -726,6 +726,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         # used to keep a reference to the room io
         self._room_io: room_io.RoomIO | None = None
+        # the room audio output that start() skipped because output.audio was already set
+        # (by an avatar, for example), so that the sink can hand the audio back to the room
+        self._yielded_room_audio_output: room_io.AudioOutputOptions | None = None
         self._recorder_io: RecorderIO | None = None
         self._session_transport: SessionTransport | None = None
         self._session_transport_audio_input: TcpAudioInput | None = None
@@ -1042,6 +1045,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             self._recorded_events = []
             self._usage_collector = ModelUsageCollector()
             self._room_io = None
+            self._yielded_room_audio_output = None
             self._recorder_io = None
             self._session_host = None
             self._owns_session_host = False
@@ -1108,6 +1112,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         logger.warning(
                             "RoomIO audio output is enabled but output.audio is already set, ignoring.."  # noqa: E501
                         )
+                        self._yielded_room_audio_output = room_options.get_audio_output_options()
                     room_options.audio_output = False
 
                 if self.output.transcription is not None:

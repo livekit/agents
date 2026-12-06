@@ -20,6 +20,8 @@ AVATAR_AUDIO_CHANNELS = 1
 _SPEECH_PEAK = 300
 # marks audio that belongs to the avatar stream, which AvatarSession already publishes
 _AVATAR_FRAME_KEY = "lk.google.avatar_stream"
+# where an avatar audio frame starts in the stream, in seconds
+_AVATAR_TIME_KEY = "lk.google.avatar_stream_time"
 
 _FrameT = TypeVar("_FrameT", rtc.VideoFrame, rtc.AudioFrame)
 
@@ -46,6 +48,8 @@ class AvatarStreamDecoder:
         self._written = 0
         self._read = 0
         self._drain_waiters: list[tuple[int, Callable[[], None]]] = []
+        # how far into the stream, in seconds, the frames decoded so far reach
+        self._media_end = 0.0
         self._closed = False
         self._thread = threading.Thread(
             target=self._decode_loop, name="gemini-avatar-decoder", daemon=True
@@ -66,6 +70,21 @@ class AvatarStreamDecoder:
                 return
         callback()
 
+    def call_with_media_end_when_drained(self, callback: Callable[[float], None]) -> None:
+        """Like `call_when_drained`, passing how far into the stream (in seconds) the frames
+        dispatched by then reach.
+
+        A codec can emit the last samples of what was pushed so far in data pushed later;
+        those frames start before this point in the stream.
+        """
+        waiter = _MediaEndWaiter(callback)
+        with self._lock:
+            if not self._closed:
+                self._drain_waiters.append((self._written, waiter))
+                return
+            waiter.media_end = self._media_end
+        waiter()
+
     async def aclose(self) -> None:
         if self._closed:
             return
@@ -81,13 +100,23 @@ class AvatarStreamDecoder:
         with self._lock:
             self._closed = True
             waiters, self._drain_waiters = self._drain_waiters, []
+            for _, callback in waiters:
+                if isinstance(callback, _MediaEndWaiter):
+                    callback.media_end = self._media_end
         return [callback for _, callback in waiters]
+
+    def _decoded(self, end: float) -> None:
+        with self._lock:
+            self._media_end = max(self._media_end, end)
 
     def read(self, size: int = -1) -> bytes:
         # the demuxer reads again only after it has yielded every packet it already read
         with self._lock:
             ready = [cb for target, cb in self._drain_waiters if target <= self._read]
             self._drain_waiters = [w for w in self._drain_waiters if w[0] > self._read]
+            for callback in ready:
+                if isinstance(callback, _MediaEndWaiter):
+                    callback.media_end = self._media_end
         for callback in ready:
             self._schedule(callback)
         data = self._buffer.read(size)
@@ -129,6 +158,9 @@ class AvatarStreamDecoder:
                     break
                 for frame in packet.decode():
                     if isinstance(frame, av.VideoFrame):
+                        start = float(frame.time or 0.0)
+                        duration = packet.duration * packet.time_base if packet.duration else 0
+                        self._decoded(start + float(duration))
                         self._dispatch(
                             self._on_video,
                             rtc.VideoFrame(
@@ -139,16 +171,17 @@ class AvatarStreamDecoder:
                             ),
                         )
                     elif isinstance(frame, av.AudioFrame):
+                        start = float(frame.time or 0.0)
+                        self._decoded(start + frame.samples / frame.sample_rate)
                         for resampled in resampler.resample(frame):
-                            self._dispatch(
-                                self._on_audio,
-                                rtc.AudioFrame(
-                                    data=resampled.to_ndarray().tobytes(),
-                                    sample_rate=AVATAR_AUDIO_SAMPLE_RATE,
-                                    num_channels=AVATAR_AUDIO_CHANNELS,
-                                    samples_per_channel=resampled.samples,
-                                ),
+                            audio = rtc.AudioFrame(
+                                data=resampled.to_ndarray().tobytes(),
+                                sample_rate=AVATAR_AUDIO_SAMPLE_RATE,
+                                num_channels=AVATAR_AUDIO_CHANNELS,
+                                samples_per_channel=resampled.samples,
                             )
+                            audio.userdata[_AVATAR_TIME_KEY] = start
+                            self._dispatch(self._on_audio, audio)
         except Exception:
             if not self._closed:
                 logger.exception("failed to decode the Gemini avatar stream")
@@ -157,6 +190,21 @@ class AvatarStreamDecoder:
                 container.close()
             for callback in self._take_waiters():
                 self._schedule(callback)
+
+
+class _MediaEndWaiter:
+    def __init__(self, callback: Callable[[float], None]) -> None:
+        self._callback = callback
+        self.media_end = 0.0
+
+    def __call__(self) -> None:
+        self._callback(self.media_end)
+
+
+def avatar_frame_time(frame: rtc.AudioFrame) -> float | None:
+    """Where the avatar audio frame starts in the stream, in seconds."""
+    time = frame.userdata.get(_AVATAR_TIME_KEY)
+    return float(time) if time is not None else None
 
 
 def is_speech(frame: rtc.AudioFrame) -> bool:
