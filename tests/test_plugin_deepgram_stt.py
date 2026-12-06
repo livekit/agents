@@ -1315,6 +1315,14 @@ async def test_v1_batch_hint_survives_an_option_update(caplog):
     assert stt._opts.language_hint == ["en"]
 
 
+async def test_v1_batch_request_carries_filler_words_and_tags():
+    stt, session = _v1_stt_and_http_session(tags=["team-a", "team-b"])
+    await stt.recognize([_frame(160)])
+
+    assert session.last_params()["filler_words"] == ["true"]
+    assert session.last_params()["tag"] == ["team-a", "team-b"]
+
+
 async def test_live_transcription_empty_languages_multilingual() -> None:
     from livekit.plugins.deepgram.stt import live_transcription_to_speech_data
 
