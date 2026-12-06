@@ -1,0 +1,351 @@
+"""Failure and recovery in delegation: desks that crash, stop, stall or lose their lease, a front
+desk that restarts, a call that drops, and models that misbehave for one turn. Every agent is a
+real process the test can kill, restart, pause or shut down; a framework timer of several
+seconds is crossed with a skip of the host clock in every process (`World.skip`). Models and
+desk tools take real time and act only on what the framework shows them
+(`framework/world.py`, `framework/policy.py`). Case IDs are those of `docs/delegation.md`."""
+
+import pytest
+
+from .framework.director import Desk, Task
+from .framework.world import FRONT, Call, Chat, World
+
+BOOK_FLIGHT = "Book a flight to Lisbon"
+FLIGHT_BOOKED = "Your flight to Lisbon is booked."
+HOTEL_BOOKED = "Your hotel in Lisbon is booked."
+DEPART = "Which day do you fly out?"
+CHECK_IN = "Which day do you check in?"
+FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
+TRIP = "Book a flight and a hotel in Lisbon"
+# a lease lives 10 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
+LEASE_TTL = 10.0
+# a request waits 10 s for its answer, tried 4 times 0.1 s, 2 s and 2 s apart
+# (`lk-agents-abi/src/types/connect.rs`, `DEFAULT_API_CONNECT_OPTIONS`)
+SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0
+# a queued message waits a minute for its turn (`lk-agents-abi/src/a2a/options.rs`, `LEASE_WAIT_TIMEOUT`)
+QUEUE_WAIT = 60.0
+CRASH_FAILED = pytest.mark.choice(
+    "A12: no terminal state is named for a crashed desk's task; this scenario expects failed, "
+    "where worker-lost reconciliation could retry it instead"
+)
+
+
+async def flight_on_call(call: Call, flights: Desk) -> Task:
+    await call.say(BOOK_FLIGHT, starts=flights)
+    return await flights.task()
+
+
+async def flight_in_chat(chat: Chat, flights: Desk) -> Task:
+    await chat.send(BOOK_FLIGHT, starts=flights)
+    return await flights.task()
+
+
+@CRASH_FAILED
+async def test_a12_a_desk_that_crashed_mid_task_settles_it_after_its_restart(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(0.5)
+
+        await world.kill(flights)
+        await world.restart(flights)
+        await flight.reached("failed")
+        assert await flight.failure() in await call.hear()
+        assert await flight.received(now=True) == [BOOK_FLIGHT]
+        assert list(flights.tasks.values()) == [flight]
+
+
+@CRASH_FAILED
+async def test_a12_a_live_desk_that_crashed_after_its_progress_settles_the_task(
+    world: World,
+) -> None:
+    flights = world.desk("flights", inbox="live")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        # progress first: a live turn held without it fails worker-lost on its own
+        await flight.update("Searching flights to Lisbon.")
+        assert await call.hear() == "Searching flights to Lisbon."
+
+        await world.kill(flights)
+        await world.restart(flights)
+        await flight.reached("failed")
+        assert await flight.failure() in await call.hear()
+        assert list(flights.tasks.values()) == [flight]
+
+
+@CRASH_FAILED
+async def test_a12_a_lower_desk_crash_reaches_the_person_through_the_middle_desk(
+    world: World,
+) -> None:
+    payments = world.desk("payments")
+    flights = world.desk("flights", calls=[payments])
+    async with world.call() as call:
+        await call.say(BOOK_FLIGHT, starts=flights)
+        flight = await flights.task()
+        await flight.delegate(payments, FLIGHT_CHARGE)
+        charge = await payments.task()
+        await charge.work(0.5)
+
+        await world.kill(payments)
+        await world.restart(payments)
+        await charge.reached("failed")
+        assert await charge.failure() in await call.hear()
+        assert await charge.received(now=True) == [FLIGHT_CHARGE]
+        assert list(payments.tasks.values()) == [charge]
+
+
+async def test_a12_a_desk_shutting_down_finishes_its_running_task(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(0.5)
+
+        world.shut_down(flights)
+        await flight.work(0.5)
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        await world.exited(flights)
+
+
+async def test_a12_a_desk_that_lost_its_lease_stops_its_turn_and_the_person_is_told(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(0.5)
+
+        # frozen past its lease, the holder finds the lease lost when it wakes
+        world.pause(flights)
+        await world.skip(LEASE_TTL + 1)
+        world.resume(flights)
+        await flight.cancelled()
+        await flight.reached("failed")
+        assert await flight.failure() in await call.hear()
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(0.5)
+    await flight.ask(DEPART)
+
+    async with world.call(thread=thread) as call:
+        await call.say("Fly out on Tuesday", changes=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Fly out on Tuesday"]
+        assert list(flights.tasks.values()) == [flight]
+
+
+@pytest.mark.choice(
+    "C1: without a task_id, automatic routing may continue or replace the running task; this "
+    "scenario expects continue"
+)
+async def test_a12_a_front_desk_restart_leaves_the_running_task_continuable(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.chat(thread=thread) as chat:
+        flight = await flight_in_chat(chat, flights)
+        await flight.work(0.5)
+        await world.kill(FRONT)
+    await world.restart(FRONT)
+    # the dead front desk's lease lapses
+    await world.skip(LEASE_TTL)
+    # the closed observer stopped nothing: the desk's tool works on and asks
+    await flight.work(0.5)
+    await flight.ask(DEPART)
+
+    async with world.chat(thread=thread) as chat:
+        await chat.send("Fly out on Tuesday", changes=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Fly out on Tuesday"]
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a7_an_answer_the_desk_admitted_before_the_front_desk_died_is_not_sent_again(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.chat(thread=thread) as chat:
+        flight = await flight_in_chat(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+        await world.kill(FRONT)
+    await world.restart(FRONT)
+    # the dead front desk's lease lapses
+    await world.skip(LEASE_TTL)
+    await flight.ask("Morning or evening?")
+
+    async with world.chat(thread=thread) as chat:
+        await chat.send("Morning, please", changes=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday", "Morning, please"]
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a14_a_stalled_desk_does_not_hold_another_desks_question(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        await call.say(TRIP, starts=(flights, hotels))
+        flight, hotel = await flights.task(), await hotels.task()
+        await flight.work(0.3)
+        world.pause(flights)
+
+        await hotel.ask(CHECK_IN)
+        assert await call.hear() == CHECK_IN
+        await call.say("Friday", answers=hotel)
+        assert await hotel.received() == [TRIP, "Friday"]
+        await hotel.finish(HOTEL_BOOKED)
+        assert await call.hear() == HOTEL_BOOKED
+
+        world.resume(flights)
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+
+
+async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(0.3)
+        await call.say("Book a flight to Porto", starts=flights)
+
+        await world.skip(QUEUE_WAIT + 1)
+        assert "lease-timeout" in await call.hear()
+        assert list(flights.tasks.values()) == [flight]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+
+
+async def test_a_request_to_a_desk_that_never_answers_is_not_sent_after_it_recovers(
+    world: World,
+) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        world.pause(flights)
+        await call.say("Book a flight to Porto", starts=flights)
+        await world.skip(SEND_BUDGET)
+        assert await call.hear()
+        world.resume(flights)
+
+        await call.say("Book a flight to Porto", starts=flights)
+        porto = await flights.task()
+        await porto.work(1.0)
+        assert await porto.received(now=True) == ["Book a flight to Porto"]
+        assert list(flights.tasks.values()) == [porto]
+
+
+async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(world: World) -> None:
+    flights = world.desk("flights")
+    request = {"call": "flights", "arguments": {"request": BOOK_FLIGHT}}
+    world.override(FRONT, request, request)
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.work(1.0)
+        await flight.finish(FLIGHT_BOOKED)
+
+        assert await call.hear() == FLIGHT_BOOKED
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a_desks_failure_is_read(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.chat() as chat:
+        flight = await flight_in_chat(chat, flights)
+        await flight.fail("No seats are left to Lisbon.")
+
+        await flight.reached("failed")
+        assert "No seats are left to Lisbon." in await chat.read()
+
+
+async def test_a1_two_answers_to_one_question_reach_its_task_once(world: World) -> None:
+    flights = world.desk("flights")
+    thread = await world.thread()
+    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+        flight = await flight_on_call(call, flights)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        async with call.speaking("Tuesday", answers=flight):
+            await chat.send("Tuesday", answers=flight)
+        # the window in which a second copy would arrive
+        await flight.work(2.0)
+        assert await flight.received(now=True) == [BOOK_FLIGHT, "Tuesday"]
+        assert list(flights.tasks.values()) == [flight]
+
+
+async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(world: World) -> None:
+    flights = world.desk("flights")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        unknown = {
+            "call": "route_input_response",
+            "arguments": {"candidates": [7], "unclear": False},
+        }
+        world.override(FRONT, unknown, router=True)
+        await call.say("Tuesday", reply="Is that for the flight?")
+        assert await call.hear() == "Is that for the flight?"
+        await call.say("Tuesday for the flight", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday for the flight"]
+
+
+async def test_a4_one_turn_answers_a_question_and_starts_other_work(world: World) -> None:
+    flights, taxis = world.desk("flights"), world.desk("taxis")
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        words = "Tuesday, and book a taxi to the airport"
+        await call.say(words, answers=flight, starts=taxis)
+        assert await flight.received() == [BOOK_FLIGHT, words]
+        ride = await taxis.task()
+        assert await ride.received() == [words]
+
+
+async def test_a9_a_result_withdraws_the_progress_it_overtook(world: World) -> None:
+    flights = world.desk("flights")
+    breakfast = "Breakfast is included every morning, from seven until half past ten."
+    async with world.call() as call:
+        flight = await flight_on_call(call, flights)
+        await call.say("Is breakfast included?", reply=breakfast)
+        speech = await call.hearing()
+
+        await flight.update("Checking availability.")
+        await flight.finish(FLIGHT_BOOKED)
+        await speech.heard(breakfast)
+        assert await call.hear() == FLIGHT_BOOKED
+
+
+@pytest.mark.parametrize("named", ["unknown", "another desk's", "ended"])
+async def test_a11_a_task_id_the_desk_cannot_continue_is_rejected_before_dispatch(
+    world: World, named: str
+) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.chat() as chat:
+        await chat.send("Book a hotel in Lisbon", starts=hotels)
+        hotel = await hotels.task()
+        await hotel.finish(HOTEL_BOOKED)
+        assert await chat.read() == HOTEL_BOOKED
+        flight = await flight_in_chat(chat, flights)
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        task_id = {"unknown": "AST_unknown", "another desk's": flight.id, "ended": hotel.id}[named]
+        words = "Add a late checkout"
+        world.override(
+            FRONT, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
+        )
+        await chat.send(words)
+        assert await chat.read()
+        assert list(hotels.tasks.values()) == [hotel]
+        assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
+        assert await flight.received(now=True) == [BOOK_FLIGHT]

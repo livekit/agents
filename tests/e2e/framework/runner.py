@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+import logging
 import os
 import signal
 import socket
@@ -49,18 +50,34 @@ async def run(module: str, marker: Path, registered: bool) -> None:
     server = application.server
     if not isinstance(server, AgentServer):
         raise TypeError(f"{module}.server must be an AgentServer")
-    stopped = asyncio.Event()
+    # a diagnosis run reads the SDK's debug lines in the application's log
+    if level := os.environ.get("E2E_LOG_LEVEL"):
+        logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
+        logging.getLogger("livekit.agents").setLevel(level.upper())
+    # SIGTERM, the harness's teardown, closes at once; SIGINT drains first, as the CLI does
+    stopped, draining = asyncio.Event(), asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stopped.set)
+
+    def drain() -> None:
+        draining.set()
+        stopped.set()
+
+    loop.add_signal_handler(signal.SIGTERM, stopped.set)
+    loop.add_signal_handler(signal.SIGINT, drain)
+    # a restarted application serves again where its callers already reach it
+    port = int(os.environ.get("E2E_PUBLIC_PORT", "0"))
 
     if not registered:
-        async with serving(server) as url:
+        async with serving(server, port=port) as url:
             write_marker(marker, {"url": url})
             await stopped.wait()
+            if draining.is_set():
+                await server._drain()
         return
 
-    server._update_options(listeners={"health": {"port": 0}}, num_idle_processes=1)
+    server._update_options(
+        listeners={"health": {"port": 0}, "public": {"port": port}}, num_idle_processes=1
+    )
     started = asyncio.Event()
     server._on_started.append(started.set)
     running = asyncio.create_task(server._run(devmode=True))
@@ -74,6 +91,8 @@ async def run(module: str, marker: Path, registered: bool) -> None:
         url = server._config.delegation_url("").rstrip("/") if server._a2a_endpoints else ""
         write_marker(marker, {"url": url})
         await stopped.wait()
+        if draining.is_set():
+            await server._drain()
     finally:
 
         async def close() -> None:

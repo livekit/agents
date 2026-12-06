@@ -1,0 +1,294 @@
+"""Delegation on a call with several desks: two desks side by side, and two desks that both
+call a shared lower desk, each desk in its own process. Models and desk tools take real time
+and act only on what the framework shows them (`framework/world.py`, `framework/policy.py`).
+Case IDs are those of `docs/delegation.md`."""
+
+import pytest
+
+from .framework.director import Desk, Task
+from .framework.world import Call, World
+
+DEPART = "Which day do you fly out?"
+CHECK_IN = "Which day do you check in?"
+PICK_UP = "Which day do you pick up the car?"
+CARD = "Which card should I charge?"
+FLIGHT_BOOKED = "Your flight to Lisbon is booked."
+HOTEL_BOOKED = "Your hotel in Lisbon is booked."
+FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
+CANCELLED = "The task is cancelled; it has stopped."
+TRIP = "Book a flight and a hotel in Lisbon"
+GROUPED = pytest.mark.choice(
+    "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
+    "also allowed"
+)
+
+
+async def trip(call: Call, flights: Desk, hotels: Desk) -> tuple[Task, Task]:
+    """A flight and a hotel, requested in one turn, each on its own desk."""
+    await call.say(TRIP, starts=(flights, hotels))
+    return await flights.task(), await hotels.task()
+
+
+async def two_questions(call: Call, flight: Task, hotel: Task) -> None:
+    """Flights' question, then hotels' after the person's side question; whether the passed
+    question is asked again with it is the application's policy."""
+    await flight.ask(DEPART)
+    assert await call.hear() == DEPART
+    async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
+        await hotel.ask(CHECK_IN)
+    assert await call.hear() == "Breakfast is included."
+    assert (await call.hear()).endswith(CHECK_IN)
+
+
+async def charged_flight(call: Call, flights: Desk, payments: Desk) -> tuple[Task, Task]:
+    """A flight whose desk hands its payment to the lower payments desk."""
+    await call.say("Book a flight to Lisbon", starts=flights)
+    flight = await flights.task()
+    await flight.delegate(payments, FLIGHT_CHARGE)
+    return flight, await payments.task()
+
+
+async def test_a_request_for_two_desks_in_one_turn_reaches_each(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        await hotel.finish(HOTEL_BOOKED)
+        assert await call.hear() == HOTEL_BOOKED
+        assert await flight.received() == [TRIP]
+        assert await hotel.received() == [TRIP]
+
+
+async def test_requests_for_two_desks_in_two_turns_each_return_their_result(
+    world: World,
+) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await call.say("Book a hotel in Lisbon", starts=hotels)
+        hotel = await hotels.task()
+        await hotel.work(1.0)
+        await hotel.finish(HOTEL_BOOKED)
+        assert await call.hear() == HOTEL_BOOKED
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        assert await flight.received() == ["Book a flight to Lisbon"]
+        assert await hotel.received() == ["Book a hotel in Lisbon"]
+
+
+@GROUPED
+async def test_q1_related_questions_from_two_desks_are_asked_together(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
+            await flight.ask(DEPART)
+            await hotel.work(0.3)
+            await hotel.ask(CHECK_IN)
+
+        assert await call.hear() == "Breakfast is included."
+        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        await call.say("Tuesday for both", answers=(flight, hotel))
+        assert await flight.received() == [TRIP, "Tuesday for both"]
+        assert await hotel.received() == [TRIP, "Tuesday for both"]
+
+
+@GROUPED
+async def test_q1_a_third_desks_question_waits_for_the_persons_next_turn(world: World) -> None:
+    flights, hotels, cars = world.desk("flights"), world.desk("hotels"), world.desk("cars")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await call.say("Rent a car in Lisbon", starts=cars)
+        car = await cars.task()
+        async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
+            await flight.ask(DEPART)
+            await hotel.work(0.3)
+            await hotel.ask(CHECK_IN)
+            await car.work(0.3)
+            await car.ask(PICK_UP)
+
+        assert await call.hear() == "Breakfast is included."
+        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        await call.say("Tuesday for both", answers=(flight, hotel))
+        assert await call.hear() == PICK_UP
+        await call.say("Wednesday", answers=car)
+        assert await car.received() == ["Rent a car in Lisbon", "Wednesday"]
+
+
+async def test_q3_an_answer_naming_its_desk_reaches_only_that_desk(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await two_questions(call, flight, hotel)
+
+        await call.say("Tuesday for the flight", answers=flight)
+        assert await flight.received() == [TRIP, "Tuesday for the flight"]
+        assert await hotel.received(now=True) == [TRIP]
+        await call.say("Wednesday for the hotel", answers=hotel)
+        assert await hotel.received() == [TRIP, "Wednesday for the hotel"]
+
+
+async def test_q3_an_answer_that_fits_both_desks_questions_is_clarified(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await two_questions(call, flight, hotel)
+
+        await call.say("Tuesday", unclear=True, reply="For the flight or the hotel?")
+        assert await call.hear() == "For the flight or the hotel?"
+        assert await flight.received(now=True) == [TRIP]
+        assert await hotel.received(now=True) == [TRIP]
+
+
+async def test_q5_another_desks_question_is_not_held_for_the_answered_desks_follow_up(
+    world: World,
+) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        async with call.speaking("Tuesday", answers=flight):
+            await hotel.ask(CHECK_IN)
+        assert await flight.received() == [TRIP, "Tuesday"]
+        speech = await call.hearing(within=2.0)
+        await speech.heard(CHECK_IN)
+
+
+async def test_r2_results_from_two_desks_ready_together_are_presented_together(
+    world: World,
+) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
+            await flight.finish(FLIGHT_BOOKED)
+            await hotel.finish(HOTEL_BOOKED)
+
+        assert await call.hear() == "Breakfast is included."
+        # results ready at the same moment have no order
+        assert await call.hear() in (
+            f"{FLIGHT_BOOKED} {HOTEL_BOOKED}",
+            f"{HOTEL_BOOKED} {FLIGHT_BOOKED}",
+        )
+
+
+async def test_a_result_from_one_desk_while_the_others_question_plays_is_heard_after_it(
+    world: World,
+) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await hotel.ask("Which day would you like to check in to your hotel in Lisbon?")
+        speech = await call.hearing()
+        await flight.finish(FLIGHT_BOOKED)
+
+        await speech.heard("Which day would you like to check in to your hotel in Lisbon?")
+        assert await call.hear() == FLIGHT_BOOKED
+        await call.say("Tuesday", answers=hotel)
+        assert await hotel.received() == [TRIP, "Tuesday"]
+
+
+async def test_c4_a_change_for_one_desks_task_leaves_the_other_desk_working(
+    world: World,
+) -> None:
+    flights, hotels = world.desk("flights", inbox="live"), world.desk("hotels")
+    async with world.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        # progress first: a live turn held without it fails worker-lost on its own
+        await flight.update("Searching flights to Lisbon.")
+        assert await call.hear() == "Searching flights to Lisbon."
+        await call.say("Book a hotel in Lisbon", starts=hotels)
+        hotel = await hotels.task()
+
+        await call.say("Make the flight Wednesday", changes=flight)
+        assert await flight.received() == ["Book a flight to Lisbon", "Make the flight Wednesday"]
+        assert await call.hear() == "Noted: Make the flight Wednesday"
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
+        await hotel.finish(HOTEL_BOOKED)
+        assert await call.hear() == HOTEL_BOOKED
+
+
+async def test_s2_canceling_one_desks_task_leaves_the_other_desk_working(world: World) -> None:
+    flights, hotels = world.desk("flights"), world.desk("hotels")
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await hotel.work(0.5)
+
+        await call.say("Forget the flight", cancels=flight)
+        assert await call.hear() == CANCELLED
+        await flight.reached("canceled")
+        await hotel.finish(HOTEL_BOOKED)
+        assert await call.hear() == HOTEL_BOOKED
+        assert await hotel.received() == [TRIP]
+
+
+async def test_a_lower_desks_question_is_answered_through_the_middle_desk(world: World) -> None:
+    payments = world.desk("payments")
+    flights = world.desk("flights", calls=[payments])
+    async with world.call() as call:
+        flight, charge = await charged_flight(call, flights, payments)
+        await charge.ask(CARD)
+        assert await call.hear() == CARD
+
+        await call.say("The card ending 42", answers=charge)
+        assert await charge.received() == [FLIGHT_CHARGE, "The card ending 42"]
+        await charge.finish("240 euros were charged to the card ending 42.")
+        assert await call.hear() == "240 euros were charged to the card ending 42."
+        assert await flight.received() == ["Book a flight to Lisbon", "The card ending 42"]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_two_desks_using_a_shared_lower_desk_at_once_each_get_their_result(
+    world: World, inbox: str
+) -> None:
+    payments = world.desk("payments", inbox=inbox)
+    flights = world.desk("flights", calls=[payments])
+    hotels = world.desk("hotels", calls=[payments])
+    charged = {
+        FLIGHT_CHARGE: "240 euros were charged for the flight.",
+        "Charge 300 euros for the Lisbon hotel": "300 euros were charged for the hotel.",
+    }
+    async with world.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await flight.delegate(payments, FLIGHT_CHARGE)
+        await hotel.delegate(payments, "Charge 300 euros for the Lisbon hotel")
+        # a queue desk may take the second charge only once the first one's turn ended
+        first = await payments.task()
+        await first.work(1.0)
+        await first.finish(charged[first.messages[0]])
+        second = await payments.task()
+        await second.finish(charged[second.messages[0]])
+
+        heard = {await call.hear(), await call.hear()}
+        assert heard == set(charged.values())
+
+
+async def test_a_lower_desks_failure_reaches_the_person(world: World) -> None:
+    payments = world.desk("payments")
+    flights = world.desk("flights", calls=[payments])
+    async with world.call() as call:
+        _, charge = await charged_flight(call, flights, payments)
+        await charge.fail("The card ending 42 was declined.")
+
+        await charge.reached("failed")
+        assert "The card ending 42 was declined." in await call.hear()
+
+
+async def test_canceling_the_top_task_cancels_its_lower_desks_task(world: World) -> None:
+    payments = world.desk("payments")
+    flights = world.desk("flights", calls=[payments])
+    async with world.call() as call:
+        flight, charge = await charged_flight(call, flights, payments)
+        await charge.work(0.5)
+
+        await call.say("Forget the flight", cancels=flight)
+        await flight.reached("canceled")
+        await charge.reached("canceled")
+        assert await call.hear() == CANCELLED

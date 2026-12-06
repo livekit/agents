@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -49,19 +50,59 @@ class VoiceClient:
                 await asyncio.sleep(0.01)
         return self.heard.tone_at[self._audio_position]
 
+    async def hearing(self) -> Hearing:
+        """The next utterance while it plays, so the person can cut in partway."""
+        _, reader = await next_transcription(self._transcriptions, self.agent.identity)
+        return Hearing(self, reader)
+
     async def hear(self) -> ReceivedSpeech:
         attributes, reader = await next_transcription(self._transcriptions, self.agent.identity)
         text = await reader.read_all()
-        # A transcript alone cannot prove the receiver got audio.
-        async with asyncio.timeout(15):
-            while len(self.heard.tone_at) == self._audio_position:
-                await asyncio.sleep(0.01)
-        position = len(self.heard.tone_at)
-        seconds = (position - self._audio_position) / 100
-        self._audio_position = position
+        seconds = await self._received(reader)
         return ReceivedSpeech(
             text, seconds, time.monotonic(), attributes.get(ATTRIBUTE_TRANSCRIPTION_SEGMENT_ID, "")
         )
+
+    async def _received(self, reader: rtc.TextStreamReader) -> float:
+        """Waits until the person received audio of this utterance, and returns how many seconds."""
+        # a transcript alone proves nothing: audio must arrive after the utterance's stream opened
+        began = reader.info.timestamp / 1000 - (time.time() - time.monotonic())
+        tone_at = self.heard.tone_at
+        async with asyncio.timeout(15):
+            while not tone_at or tone_at[-1] < began:
+                await asyncio.sleep(0.01)
+        self._audio_position = len(tone_at)
+        return (len(tone_at) - bisect.bisect_left(tone_at, began)) / 100
+
+
+class Hearing:
+    """An utterance as it plays: its transcript is paced to the audio the person receives."""
+
+    def __init__(self, client: VoiceClient, reader: rtc.TextStreamReader) -> None:
+        self.client, self.reader = client, reader
+        self.text = ""
+
+    async def heard(self, words: str) -> None:
+        """Returns once the person has heard `words` of it; the next utterance comes after."""
+        async with asyncio.timeout(15):
+            if words not in self.text:
+                async for chunk in self.reader:
+                    self.text += chunk
+                    if words in self.text:
+                        break
+            if words not in self.text:
+                raise AssertionError(f"the utterance ended at {self.text!r} before {words!r}")
+        await self.client._received(self.reader)
+
+    async def is_part_of(self, text: str) -> bool:
+        """Reads it while it could still be `text`: whether all of it was `text` or its start."""
+        async with asyncio.timeout(15):
+            async for chunk in self.reader:
+                self.text += chunk
+                if not text.startswith(self.text.strip()):
+                    break
+        await self.client._received(self.reader)
+        return bool(self.text.strip()) and text.startswith(self.text.strip())
 
 
 @asynccontextmanager

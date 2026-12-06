@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import socket
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -22,6 +23,9 @@ from livekit.agents.storage import SQLiteStorage, Storage
 
 from .drivers import A2ACaller, Workers
 from .framework.app import E2E
+from .framework.director import Latency, PolicyFailure, directing
+from .framework.policy import default
+from .framework.world import World
 from .processes import close_owned_executor
 from .resources import (
     REQUEST_SECONDS,
@@ -51,6 +55,92 @@ async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E
         yield framework
     finally:
         await framework.aclose()
+
+
+CALL_FAILED = pytest.StashKey[bool]()
+# marks the reports of a test that runs a delegation world, for the result table; its value is
+# the contract choice the scenario states, if any
+SCENARIO = "delegation scenario"
+# a doc case ID such as q1, c3 or a12 leads a scenario's name
+CASE = re.compile(r"test_([a-z]\d+)_")
+
+
+@pytest.fixture
+async def world(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[World]:
+    """A fresh delegation world: its own director and agent processes, on the module's SFU. A
+    scripted model that could not act, or an override no request used, fails the test."""
+    async with directing(default, Latency()) as director:
+        try:
+            yield World(e2e, director)
+        finally:
+            # the apps stop before the director whose replies they wait on
+            await e2e.aclose()
+        if request.node.stash.get(CALL_FAILED, False):
+            return
+        if director.failure is not None:
+            raise PolicyFailure(director.failure)
+        unused = [
+            f"{agent} {'router' if router else 'model'}"
+            for (agent, router), replies in director.overrides.items()
+            for _ in replies
+        ]
+        if unused:
+            raise AssertionError(f"an override was never asked for: {', '.join(unused)}")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if report.when == "call":
+        item.stash[CALL_FAILED] = report.failed
+    if "world" in getattr(item, "fixturenames", ()):
+        choice = item.get_closest_marker("choice")
+        report.user_properties.append((SCENARIO, choice.args[0] if choice else ""))
+    world = getattr(item, "funcargs", {}).get("world")
+    if report.when != "setup" and report.failed and isinstance(world, World):
+        report.sections.append(("timeline", world.report()))
+    return report
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """One markdown row per delegation scenario the run included: file, case ID, name, result,
+    and the contract choice it states."""
+    phases: dict[str, dict[str, str]] = {}
+    located: dict[str, tuple[str, int]] = {}
+    choices: dict[str, str] = {}
+    for reports in terminalreporter.stats.values():
+        for report in reports:
+            if not isinstance(report, pytest.TestReport):
+                continue
+            for name, value in report.user_properties:
+                if name == SCENARIO:
+                    phases.setdefault(report.nodeid, {})[report.when] = report.outcome
+                    located[report.nodeid] = (report.location[0], report.location[1] or 0)
+                    choices[report.nodeid] = str(value)
+    if not phases:
+        return
+    terminalreporter.write_sep("=", "delegation scenarios")
+    terminalreporter.write_line("| File | Case | Scenario | Result | Contract |")
+    terminalreporter.write_line("| --- | --- | --- | --- | --- |")
+    for nodeid in sorted(phases, key=lambda nodeid: (located[nodeid], nodeid)):
+        outcomes = phases[nodeid]
+        if outcomes.get("call") == "failed":
+            result = "failed"
+        elif "failed" in outcomes.values():
+            result = "error"  # setup or teardown, such as a scripted model that could not act
+        elif "skipped" in outcomes.values():
+            result = "skipped"
+        else:
+            result = "passed"
+        function, _, parameters = nodeid.split("::")[-1].partition("[")
+        case = match[1] if (match := CASE.match(function)) else ""
+        name = function.removeprefix(f"test_{case}_" if case else "test_").replace("_", " ")
+        scenario = f"{name} [{parameters}" if parameters else name
+        file = Path(located[nodeid][0]).name
+        choice = f"choice: {choices[nodeid]}" if choices[nodeid] else ""
+        terminalreporter.write_line(f"| {file} | {case} | {scenario} | {result} | {choice} |")
 
 
 @pytest.fixture
