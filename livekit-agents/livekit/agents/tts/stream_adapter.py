@@ -186,9 +186,11 @@ class StreamAdapterWrapper(SynthesizeStream):
                         continue
 
                 self._mark_started()
-                async with self._tts._wrapped_tts.synthesize(
+                chunked_stream = self._tts._wrapped_tts.synthesize(
                     text, conn_options=self._wrapped_tts_conn_options
-                ) as tts_stream:
+                )
+                chunked_stream._retry_after_audio = False
+                async with chunked_stream as tts_stream:
                     async for audio in tts_stream:
                         output_emitter.push_frame(audio.frame)
                         duration += audio.frame.duration
