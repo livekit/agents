@@ -1,0 +1,22 @@
+livekit-agents/livekit/agents/telemetry/pii.py
+  s_11c48f0b53516a::t_560a19498b7a03 143-145,152,159
+tests/test_telemetry_redaction.py
+  s_11c48f0b53516a::t_b5b2e20e324457 276-278,293-298
+  s_11c48f0b53516a::t_52e12e94a46e35 274-275,279-292,299-300
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9caad51d81875a7bf5814aaa38b63c6f464af9b3",
+  "prompts": {},
+  "sessions": {
+    "s_11c48f0b53516a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a248ad-dc0d-7573-8eab-9ca52fba47ee",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
