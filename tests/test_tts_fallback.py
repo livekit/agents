@@ -412,6 +412,105 @@ async def test_tts_fallback() -> None:
     await fallback_adapter.aclose()
 
 
+async def _collect_fallback_audio(adapter: FallbackAdapter, route: str) -> list[SynthesizedAudio]:
+    # Inner retries are controlled by max_retry_per_tts, independent of this limit.
+    conn_options = APIConnectOptions(max_retry=0)
+    if route == "chunked":
+        async with adapter.synthesize("Hello world.", conn_options=conn_options) as chunks:
+            events = [event async for event in chunks]
+        assert events
+        final_id = events[-1].request_id
+        return [event for event in events if event.request_id == final_id]
+
+    async with adapter.stream(conn_options=conn_options) as stream:
+        stream.push_text("Hello world.")
+        stream.end_input()
+        return [event async for event in stream]
+
+
+@pytest.mark.parametrize("route", ["chunked", "mixed-stream"])
+@pytest.mark.parametrize("failure", ["healthy", "retry", "pre-audio"])
+async def test_chunked_provider_prefix_is_delivered_once(route: str, failure: str) -> None:
+    prefix = b"\x37\x12" * 16
+    pcm = prefix + bytes(24_000 - len(prefix))  # 0.5 s, mono int16 at 24 kHz
+    primary = _set_non_streaming(
+        FakeTTS(
+            fake_audio_duration=0.0 if failure == "pre-audio" else 0.5,
+            fake_audio_data=pcm,
+            fake_exception=APIConnectionError("connection dropped"),
+            fake_exception_count=int(failure != "healthy"),
+        )
+    )
+    backup = FakeTTS(fake_audio_duration=0.5)
+
+    errors: list[TTSError] = []
+
+    @primary.on("error")
+    def _on_error(event: TTSError) -> None:
+        errors.append(event)
+        if failure == "pre-audio":
+            primary.update_options(fake_audio_duration=0.5)
+
+    adapter = FallbackAdapterTester([primary, backup], max_retry_per_tts=2)
+    try:
+        events = await _collect_fallback_audio(adapter, route)
+
+        assert b"".join(bytes(event.frame.data) for event in events).count(prefix) == 1
+        assert primary.synthesize_ch.recv_nowait().attempt == (2 if failure == "pre-audio" else 1)
+        assert [event.recoverable for event in errors] == (
+            [] if failure == "healthy" else [failure == "pre-audio"]
+        )
+        if failure == "retry":
+            assert not adapter.availability_changed_ch(primary).recv_nowait().available
+        with pytest.raises(ChanEmpty):
+            backup.synthesize_ch.recv_nowait()
+        with pytest.raises(ChanEmpty):
+            backup.stream_ch.recv_nowait()
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize("route", ["chunked", "mixed-stream"])
+async def test_chunked_error_after_an_earlier_segment(route: str) -> None:
+    prefix = b"\x37\x12" * 16
+    failed = asyncio.Event()
+
+    class SegmentedStream(FakeChunkedStream):
+        async def __aenter__(self) -> ChunkedStream:
+            # Let the provider reach its retry decision before the adapter starts iterating.
+            await failed.wait()
+            return self
+
+        async def _run(self, output_emitter: AudioEmitter) -> None:
+            output_emitter.initialize(
+                request_id=utils.shortuuid(),
+                sample_rate=24_000,
+                num_channels=1,
+                mime_type="audio/pcm",
+                stream=True,
+            )
+            output_emitter.start_segment(segment_id="first")
+            output_emitter.push(prefix + bytes(24_000 - len(prefix)))
+            output_emitter.end_segment()
+            output_emitter.start_segment(segment_id="second")
+            output_emitter.end_input()
+            await output_emitter.join()
+            raise APIConnectionError("connection dropped")
+
+    class SegmentedTTS(FakeTTS):
+        def synthesize(
+            self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+        ) -> FakeChunkedStream:
+            return SegmentedStream(tts=self, input_text=text, conn_options=conn_options)
+
+    primary = _set_non_streaming(SegmentedTTS())
+    primary.on("error", lambda _: failed.set())
+    backup = FakeTTS(fake_audio_duration=0.5)
+    async with FallbackAdapter([primary, backup], max_retry_per_tts=1) as adapter:
+        events = await _collect_fallback_audio(adapter, route)
+    assert b"".join(bytes(event.frame.data) for event in events).count(prefix) == 1
+
+
 async def test_no_audio() -> None:
     fake1 = FakeTTS(fake_audio_duration=0.0)
 
