@@ -12,6 +12,7 @@ import pytest
 from livekit import rtc
 from livekit.agents import JobContext
 from livekit.agents.job import JobAcceptArguments, RunningJobInfo
+from livekit.agents.utils.log import log_exceptions
 from livekit.protocol import agent as agent_proto, models
 
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
@@ -61,6 +62,21 @@ async def test_shutdown_callback_accepts_partial() -> None:
 
     # the reason is passed only to the partial with a free positional parameter left
     assert calls == [("a.json",), ("b.json", "room deleted")]
+
+
+async def test_shutdown_callback_accepts_partial_of_forwarding_wrapper() -> None:
+    ctx = _job_ctx()
+    calls: list[tuple[str, str]] = []
+
+    @log_exceptions()
+    async def save_transcript(path: str, reason: str) -> None:
+        calls.append((path, reason))
+
+    ctx.add_shutdown_callback(functools.partial(save_transcript, "a.json"))
+    ctx.add_shutdown_callback(functools.partial(save_transcript, "b.json", "already bound"))
+    await _run_shutdown_callbacks(ctx, "room deleted")
+
+    assert calls == [("a.json", "room deleted"), ("b.json", "already bound")]
 
 
 async def test_shutdown_callback_accepts_callable_object() -> None:
@@ -137,6 +153,9 @@ async def test_participant_entrypoint_accepts_partial() -> None:
 
     ctx.add_participant_entrypoint(functools.partial(greet, greeting="hello"))
     await ctx.connect()
+    assert {task.get_name() for task in ctx._participant_tasks.values()} == {
+        "part-entry-caller-greet"
+    }
     await asyncio.gather(*ctx._participant_tasks.values())
 
     assert greeted == [("hello", "caller")]

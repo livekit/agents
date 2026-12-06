@@ -1018,24 +1018,33 @@ def _takes_positional_arg(fnc: Callable[..., Any]) -> bool:
 
     Read from the signature rather than ``__code__``: a ``functools.partial`` or a
     callable object has no ``__code__``, and the signature already leaves out a bound
-    method's ``self`` and the arguments a partial has filled in. ``__wrapped__`` is not
-    followed: a decorated callback is called with the wrapper's own parameters, which
-    may differ from the function it wraps.
+    method's ``self`` and the arguments a partial has filled in. Prefer an explicit
+    wrapper signature. For a partial of a variadic forwarding wrapper, inspect the
+    wrapped signature with the partial's arguments still bound.
     """
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     try:
         params = inspect.signature(fnc, follow_wrapped=False).parameters.values()
+        if (
+            isinstance(fnc, functools.partial)
+            and hasattr(fnc.func, "__wrapped__")
+            and any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+            and not any(
+                p.kind in positional
+                for p in inspect.signature(fnc.func, follow_wrapped=False).parameters.values()
+            )
+        ):
+            params = inspect.signature(fnc).parameters.values()
     except (TypeError, ValueError):
         return False
-    return any(
-        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        for p in params
-    )
+    return any(p.kind in positional for p in params)
 
 
 def _callable_name(fnc: Callable[..., Any]) -> str:
-    # a functools.partial or a callable object has no __name__
+    if isinstance(fnc, functools.partial):
+        fnc = fnc.func
     name = getattr(fnc, "__name__", None)
-    return name if isinstance(name, str) else type(fnc).__name__
+    return name if isinstance(name, str) else type(fnc).__qualname__
 
 
 def _apply_auto_subscribe_opts(room: rtc.Room, auto_subscribe: AutoSubscribe) -> None:
