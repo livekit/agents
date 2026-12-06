@@ -11,6 +11,7 @@ import ssl
 import aiohttp
 import certifi
 import pytest
+from yarl import URL
 
 from livekit.agents import inference
 from livekit.agents.utils import http_context
@@ -256,6 +257,7 @@ async def _record_requests() -> tuple[asyncio.Server, int, list[str]]:
     return server, server.sockets[0].getsockname()[1], seen
 
 
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
 async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     origin, origin_port, at_origin = await _record_requests()
     proxy, proxy_port, at_proxy = await _record_requests()
@@ -283,3 +285,39 @@ async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyP
         "/get",
         "/ws",
     ]
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+@pytest.mark.parametrize("port_matches", [True, False])
+async def test_no_proxy_port_rules_match_the_request_port(
+    monkeypatch: pytest.MonkeyPatch, port_matches: bool
+) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", f"127.0.0.1:{origin_port if port_matches else origin_port + 1}")
+    session = aiohttp.ClientSession(
+        proxy=f"http://127.0.0.1:{proxy_port}", request_class=http_context._NoProxyClientRequest
+    )
+    try:
+        async with session.get(f"http://127.0.0.1:{origin_port}/get"):
+            pass
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert (at_origin, len(at_proxy)) == ((["/get"], 0) if port_matches else ([], 1))
+
+
+@pytest.mark.parametrize(
+    "no_proxy,bypassed",
+    [("[::1]", True), ("::1", True), ("[::1]:7880", True), ("[::1]:7881", False), ("[::2]", False)],
+)
+def test_no_proxy_ipv6_rules(
+    monkeypatch: pytest.MonkeyPatch, no_proxy: str, bypassed: bool
+) -> None:
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+    assert http_context._bypasses_proxy(URL("ws://[::1]:7880/agent")) is bypassed

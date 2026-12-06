@@ -75,10 +75,17 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
-def _bypasses_proxy(host: str | None) -> bool:
+def _bypasses_proxy(url: URL) -> bool:
     # with NO_PROXY set, proxy_bypass reads only the environment, never the OS proxy settings
     no_proxy = os.environ.get("no_proxy") or os.environ.get("NO_PROXY")
-    return bool(host and no_proxy and urllib.request.proxy_bypass(host))
+    host = url.host
+    if not (no_proxy and host):
+        return False
+    if urllib.request.proxy_bypass(host):
+        return True
+    # rules with a port, and bracketed IPv6 rules, only match a host:port candidate
+    bracketed = f"[{host}]" if ":" in host else host
+    return url.port is not None and bool(urllib.request.proxy_bypass(f"{bracketed}:{url.port}"))
 
 
 class _NoProxyClientRequest(aiohttp.ClientRequest):
@@ -91,7 +98,7 @@ class _NoProxyClientRequest(aiohttp.ClientRequest):
     # the rest is passed through as given, so a change to aiohttp's other parameters can't
     # break requests
     def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
-        if proxy is not None and _bypasses_proxy(self.url.host):
+        if proxy is not None and _bypasses_proxy(self.url):
             proxy = None
         super().update_proxy(proxy, *args, **kwargs)
 
