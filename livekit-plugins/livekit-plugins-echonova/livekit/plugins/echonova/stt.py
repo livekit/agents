@@ -92,6 +92,13 @@ _STOP = json.dumps({"type": "stop"})
 _PING = json.dumps({"type": "ping"})
 
 _SessionEnd = Literal["done", "rotate", "server"]
+
+
+class _SessionBoundary(stt.RecognizeStream._FlushSentinel):
+    """Queued with the input where a language change takes effect: audio before it
+    goes to the current session, audio after it to a session in the new language."""
+
+
 _FAILED_SESSION_REASONS = frozenset(("insufficient_balance", "spending_limit", "upstream_error"))
 
 
@@ -356,6 +363,7 @@ class SpeechStream(stt.SpeechStream):
 
     def _reset_session_state(self) -> None:
         self._session_id = ""
+        self._session_language = self._opts.language
         self._max_session_seconds = 0.0
         self._last_error_code: str | None = None
         self._session_end: _SessionEnd = "server"
@@ -389,7 +397,9 @@ class SpeechStream(stt.SpeechStream):
                 )
         if is_given(language) and language != self._opts.language:
             self._opts.language = language
-            self._rotate_now.set()
+            if not self._input_ch.closed:
+                # in order with the audio, so no frame lands in the wrong session
+                self._input_ch.send_nowait(_SessionBoundary())
 
     async def _run(self) -> None:
         quick_closes = 0
@@ -573,7 +583,10 @@ class SpeechStream(stt.SpeechStream):
 
         async for data in self._input_ch:
             at_boundary = False
-            if isinstance(data, rtc.AudioFrame):
+            if isinstance(data, _SessionBoundary):
+                if self._opts.language != self._session_language:
+                    self._rotate_now.set()
+            elif isinstance(data, rtc.AudioFrame):
                 await send_audio(audio_bstream.write(data.data.tobytes()))
             else:
                 await send_audio(audio_bstream.flush())

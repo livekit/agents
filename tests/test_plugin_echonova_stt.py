@@ -576,11 +576,16 @@ async def test_language_change_drains_the_session_before_reconnecting(
     fake, _ = server
     fake.texts = ["hello", "مرحبا"]
     stt = make_stt(http, server, language="en")
+    first_audio = int(0.3 * BYTES_PER_SECOND)
     async with open_stream(stt) as run:
         push(run.stream, 0.3)
-        await wait_until(lambda: bool(fake.sessions) and len(fake.sessions[0].audio) > 0, "audio")
+        await wait_until(
+            lambda: bool(fake.sessions) and len(fake.sessions[0].audio) == first_audio, "audio"
+        )
+        # switch while the stream is quiet, then speak at once: every new frame is
+        # for the new session
         stt.update_options(language="ar")
-        push(run.stream, 0.3)
+        push(run.stream, 0.2)
         await wait_until(lambda: len(fake.sessions) == 2, "a new session")
         run.stream.end_input()
         await asyncio.wait_for(run.task, 2)
@@ -588,7 +593,8 @@ async def test_language_change_drains_the_session_before_reconnecting(
     first, second = fake.sessions
     assert first.log[-1] == "stop" and first.request.query["language"] == "en"
     assert second.request.query["language"] == "ar"
-    assert len(first.audio) + len(second.audio) == int(0.6 * BYTES_PER_SECOND)
+    assert len(first.audio) == first_audio
+    assert len(second.audio) == int(0.2 * BYTES_PER_SECOND)
     assert run.finals() == ["hello", "مرحبا"]
     assert not run.errors
 
