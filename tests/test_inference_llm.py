@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from contextlib import nullcontext
 from typing import Any
 
 import httpx2 as httpx
@@ -128,11 +129,7 @@ CITIES = ["Paris", "London", "Rome"]
 
 def _stream() -> LLMStream:
     stream = LLMStream.__new__(LLMStream)
-    stream._tool_call_id = None
-    stream._fnc_name = None
-    stream._fnc_raw_arguments = None
-    stream._tool_extra = None
-    stream._tool_index = None
+    stream._pending_tool_calls = {}
     return stream
 
 
@@ -435,6 +432,126 @@ async def test_reasoning_warnings(
 
 
 # ---------------------------------------------------------------------------
+# chat streams that end with buffered tool arguments
+# ---------------------------------------------------------------------------
+
+
+_PARTIAL_TOOL_ARGS = _chunk({"tool_calls": [{"index": 0, "function": {"arguments": '{"q":'}}]})
+
+
+@llm.function_tool(name="lookup")
+async def _lookup(q: str) -> str:
+    """Look up a value."""
+    return q
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_calls"),
+    [
+        pytest.param(
+            _TOOL_NAME + _TOOL_ARGS + _TOOL_DONE + _DONE,
+            [("lookup", '{"q":"x"}')],
+            id="complete",
+        ),
+        pytest.param(_TOOL_NAME + _TOOL_ARGS + _STOP, [("lookup", '{"q":"x"}')], id="stop"),
+        pytest.param(
+            _TOOL_NAME + _PARTIAL_TOOL_ARGS + _chunk({}, finish_reason="length") + _USAGE + _DONE,
+            [],
+            id="length",
+        ),
+        pytest.param(_TOOL_NAME + _PARTIAL_TOOL_ARGS, None, id="cut-in-arguments"),
+        pytest.param(
+            _chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function"}]}),
+            None,
+            id="id-only",
+        ),
+        pytest.param(_TOOL_NAME + _PARTIAL_TOOL_ARGS + _DONE, None, id="done-with-pending-call"),
+    ],
+)
+async def test_chat_stream_finishes_its_last_tool_call(
+    body: bytes, expected_calls: list[tuple[str, str]] | None
+) -> None:
+    options = APIConnectOptions(max_retry=0, timeout=2.0)
+    calls = []
+    async with (
+        _client(lambda _: _sse_response(body)) as client,
+        openai_plugin.LLM(model="m", client=client) as model,
+        model.chat(chat_ctx=_ctx(), tools=[_lookup], conn_options=options) as stream,
+    ):
+        with pytest.raises(APIConnectionError) if expected_calls is None else nullcontext():
+            async for chunk in stream:
+                if chunk.delta:
+                    calls.extend(chunk.delta.tool_calls)
+
+    assert [(call.name, call.arguments) for call in calls] == (expected_calls or [])
+
+
+async def test_stop_on_another_choice_does_not_emit_the_pending_tool_call() -> None:
+    stop = _chunk(choices=[{"index": 1, "delta": {}, "finish_reason": "stop"}])
+    model, _, _ = _retry_llm(lambda _: _TOOL_NAME + _PARTIAL_TOOL_ARGS + stop)
+    async with (
+        model,
+        model.chat(
+            chat_ctx=_ctx(),
+            tools=[_lookup],
+            extra_kwargs={"n": 2},
+            conn_options=APIConnectOptions(max_retry=0),
+        ) as stream,
+    ):
+        with pytest.raises(APIConnectionError) as exc:
+            async for chunk in stream:
+                assert not (chunk.delta and chunk.delta.tool_calls)
+    assert exc.value.retryable
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("body", "expected_attempts", "expected_text", "expected_calls"),
+    [
+        (_METADATA_ONLY + _TOOL_NAME + _PARTIAL_TOOL_ARGS + _USAGE, 2, "hello", []),
+        (_TEXT + _TOOL_NAME + _PARTIAL_TOOL_ARGS, 1, "hello", []),
+        (
+            _TOOL_NAME
+            + _TOOL_ARGS
+            + _chunk({"tool_calls": [{"index": 1, "function": {"arguments": '{"q":'}}]}),
+            1,
+            "",
+            [("call_1", "lookup", '{"q":"x"}')],
+        ),
+    ],
+    ids=["before-output", "after-text", "after-first-call"],
+)
+async def test_chat_stream_retries_an_unfinished_tool_call_only_before_output(
+    body: bytes,
+    expected_attempts: int,
+    expected_text: str,
+    expected_calls: list[tuple[str, str, str]],
+) -> None:
+    model, attempts, _ = _retry_llm(lambda n: body if n == 1 else _TEXT + _DONE)
+    options = APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=2.0)
+    text = ""
+    calls = []
+    async with (
+        model,
+        model.chat(chat_ctx=_ctx(), tools=[_lookup], conn_options=options) as stream,
+    ):
+        error_context = (
+            pytest.raises(APIConnectionError) if expected_attempts == 1 else nullcontext()
+        )
+        with error_context as error:
+            async for chunk in stream:
+                if chunk.delta:
+                    text += chunk.delta.content or ""
+                    calls.extend(chunk.delta.tool_calls)
+
+    if error is not None:
+        assert error.value.retryable is False
+    assert len(attempts) == expected_attempts
+    assert text == expected_text
+    assert [(call.call_id, call.name, call.arguments) for call in calls] == expected_calls
+
+
+# ---------------------------------------------------------------------------
 # retries: a stream that dies having emitted nothing visible must be retried
 # ---------------------------------------------------------------------------
 
@@ -455,7 +572,7 @@ class _Stream(httpx.AsyncByteStream):
 
 
 def _retry_llm(
-    responder: Callable[[int], httpx.AsyncByteStream],
+    responder: Callable[[int], bytes | httpx.AsyncByteStream],
 ) -> tuple[inference.LLM, list[httpx.Request], list[LLMMetrics]]:
     attempts: list[httpx.Request] = []
     metrics: list[LLMMetrics] = []
