@@ -1534,6 +1534,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         if self._ivr_activity is not None:
             await self._ivr_activity.aclose()
+            self._ivr_activity = None
 
         toolsets = [tool for tool in self._tools if isinstance(tool, llm.Toolset)]
         if toolsets:
@@ -1630,7 +1631,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             return
 
         self._ivr_activity = IVRActivity(self)
-        self._tools.extend(self._ivr_activity.tools)
+        for tool in self._ivr_activity.tools:
+            if not any(registered is tool for registered in self._tools):
+                self._tools.append(tool)
         await self._ivr_activity.start()
         if transcript is not None:
             logger.debug(
