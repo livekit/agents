@@ -416,6 +416,30 @@ def test_chunker_waits_for_text_after_trailing_spaces() -> None:
 
 
 @pytest.mark.parametrize(
+    "sentence",
+    [
+        "Thank you for calling our support line, how can I help? ",
+        "شكراً لاتصالك بخدمة العملاء، كيف أقدر أساعدك؟ ",
+    ],
+)
+def test_chunker_does_not_cut_a_complete_first_sentence_at_a_comma(sentence: str) -> None:
+    """A whole first sentence that arrives in one push (as text queued during
+    the handshake does) is sent as one request once the next word arrives."""
+    chunker = _chunker()
+    assert chunker.push(sentence) == []
+    assert chunker.push("Sure") == [sentence.rstrip()]
+    assert chunker.flush() == [" Sure"]
+
+
+def test_chunker_still_cuts_an_unfinished_first_sentence_at_a_comma() -> None:
+    chunker = _chunker()
+    assert chunker.push("Thank you for calling our support line, how ") == [
+        "Thank you for calling our support line,"
+    ]
+    assert chunker.flush() == [" how "]
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "Hello...  then how are you? I can help with that.",

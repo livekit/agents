@@ -791,10 +791,17 @@ class _RequestChunker:
         # would read as "the next sentence has started". It hasn't: the next
         # word may still continue this sentence ("Hello...  then how are you?"),
         # so a sentence is final only once real text follows it.
-        if len(sentences) > 1 and not sentences[-1].strip():
+        trailing_space = len(sentences) > 1 and not sentences[-1].strip()
+        if trailing_space:
             sentences = sentences[:-1]
         if self._opening and len(sentences) < 2:
-            return self._cut_opening_clause() if more_coming else []
+            # The tokenizer only splits whitespace off after a sentence end, so a
+            # trailing space here means the first sentence is already complete:
+            # send it whole once the next word arrives, rather than cutting it at
+            # a comma.
+            if not more_coming or trailing_space:
+                return []
+            return self._cut_opening_clause()
         # The last sentence may still be growing; everything before it is final.
         return self._add_sentences(sentences[:-1])
 
