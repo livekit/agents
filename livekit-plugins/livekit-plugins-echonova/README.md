@@ -152,7 +152,7 @@ if __name__ == "__main__":
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `voice` | `fu_huda` (Fusha) | Voice id; the voice sets the dialect. |
+| `voice` | `fu_ayman` (Fusha) | Voice id; the voice sets the dialect. |
 | `speed` | `1.0` | Speaking rate, 0.5–2.0. |
 | `cfg` | `2.0` | Guidance strength, 1–5. |
 | `num_steps` | `48` | Synthesis steps: 16, 32, 48, 64 or 128. More is slower and smoother. |

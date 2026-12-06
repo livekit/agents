@@ -153,7 +153,7 @@ class TTS(tts.TTS):
 
     Args:
         voice: Voice id. The voice sets the dialect (Egyptian, Gulf, Levantine,
-            Fusha, English, ...); see :meth:`list_voices`. Defaults to ``fu_huda``, a
+            Fusha, English, ...); see :meth:`list_voices`. Defaults to ``fu_ayman``, a
             Fusha voice.
         speed: Speaking rate, 0.5-2.0. Defaults to 1.0.
         cfg: Guidance strength, 1-5. Higher follows the voice more closely.

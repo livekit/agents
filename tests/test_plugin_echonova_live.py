@@ -28,8 +28,8 @@ pytestmark = [
 
 FUSHA_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_FUSHA", DEFAULT_VOICE_ID)
 EGYPTIAN_VOICE = os.environ.get(
-    "ECHONOVA_TEST_VOICE_EGYPTIAN", "6aafc81c4c8eeaac0d388c8d"
-)  # eg_ayman
+    "ECHONOVA_TEST_VOICE_EGYPTIAN", "6aafc81d4c8eeaac0d388c8e"
+)  # eg_huda
 GULF_VOICE = os.environ.get("ECHONOVA_TEST_VOICE_GULF", "6aafc81f4c8eeaac0d388c94")  # kw_noor
 
 CASES = [
