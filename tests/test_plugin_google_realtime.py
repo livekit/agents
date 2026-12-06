@@ -2250,6 +2250,113 @@ async def test_background_reasoning_late_transcript_and_tool_cancel(
             ("assistant", "You are free."),
         ]
 
+    # Genuine follow-up speech after input_transcription.finished=True starts a new turn
+    followup_after_finished_messages = [
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="Check my calendar.", finished=True),
+                output_transcription=types.Transcription(text="Let me check."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IN_PROGRESS,
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="Never mind", finished=True),
+                output_transcription=types.Transcription(text="Okay."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IDLE,
+            )
+        ),
+    ]
+
+    async with _connect_replay_session(
+        monkeypatch,
+        followup_after_finished_messages,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as (session, fake):
+        followup_generations: list[llm.GenerationCreatedEvent] = []
+        followup_events: list[str] = []
+
+        def _on_followup_started(_: llm.InputSpeechStartedEvent) -> None:
+            followup_events.append("started")
+
+        def _on_followup_stopped(_: llm.InputSpeechStoppedEvent) -> None:
+            followup_events.append("stopped")
+
+        session.on("generation_created", followup_generations.append)
+        session.on("input_speech_started", _on_followup_started)
+        session.on("input_speech_stopped", _on_followup_stopped)
+
+        await asyncio.wait_for(fake.replayed.wait(), timeout=5)
+        await asyncio.sleep(0)
+
+        assert len(followup_generations) == 2
+        assert followup_events == ["started", "stopped", "started", "stopped"]
+        assert [(m.role, m.text_content) for m in session.chat_ctx.messages()] == [
+            ("user", "Check my calendar."),
+            ("assistant", "Let me check."),
+            ("user", "Never mind"),
+            ("assistant", "Okay."),
+        ]
+
+    # Same-frame interrupted=True + fresh input_transcription closes old turn before new text
+    interrupted_with_transcript_messages = [
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                input_transcription=types.Transcription(text="Check my calendar."),
+                output_transcription=types.Transcription(text="Let me check."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IN_PROGRESS,
+            )
+        ),
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                interrupted=True,
+                input_transcription=types.Transcription(text="Never mind"),
+                output_transcription=types.Transcription(text="Okay."),
+                generation_complete=True,
+                turn_complete=True,
+                interaction_status=types.InteractionStatus.IDLE,
+            )
+        ),
+    ]
+
+    async with _connect_replay_session(
+        monkeypatch,
+        interrupted_with_transcript_messages,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as (session, fake):
+        int_generations: list[llm.GenerationCreatedEvent] = []
+        int_events: list[str] = []
+
+        def _on_int_started(_: llm.InputSpeechStartedEvent) -> None:
+            int_events.append("started")
+
+        def _on_int_stopped(_: llm.InputSpeechStoppedEvent) -> None:
+            int_events.append("stopped")
+
+        session.on("generation_created", int_generations.append)
+        session.on("input_speech_started", _on_int_started)
+        session.on("input_speech_stopped", _on_int_stopped)
+
+        await asyncio.wait_for(fake.replayed.wait(), timeout=5)
+        await asyncio.sleep(0)
+
+        assert len(int_generations) == 2
+        assert int_events == ["started", "stopped", "started", "stopped"]
+        assert [(m.role, m.text_content) for m in session.chat_ctx.messages()] == [
+            ("user", "Check my calendar."),
+            ("assistant", "Let me check."),
+            ("user", "Never mind"),
+            ("assistant", "Okay."),
+        ]
+
     tool_messages = [
         types.LiveServerMessage(
             server_content=types.LiveServerContent(

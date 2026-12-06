@@ -295,6 +295,8 @@ class _ResponseGeneration:
     """Whether a background-reasoning turn finished while the interaction is still open"""
     _emit_input_speech_stopped: bool = True
     """Whether finishing this generation should emit input_speech_stopped"""
+    _input_transcription_finished: bool = False
+    """Whether the server marked this generation's input transcription as finished"""
 
     def __post_init__(self) -> None:
         if not self.current_message_id:
@@ -1556,6 +1558,26 @@ class RealtimeSession(llm.RealtimeSession):
                         self._reject_tool_calls(response.tool_call.function_calls or [])
                         continue
 
+                    if (
+                        self._current_generation
+                        and not self._current_generation._done
+                        and self._current_generation._awaiting_next_segment
+                        and (sc := response.server_content)
+                        and (
+                            sc.interrupted
+                            or (
+                                self._current_generation._input_transcription_finished
+                                and sc.input_transcription
+                                and sc.input_transcription.text
+                            )
+                        )
+                    ):
+                        # close the waiting generation before handling an interruption or fresh
+                        # user speech after the prior transcript finished so new words aren't
+                        # merged into the previous turn
+                        self._interaction_in_progress = False
+                        self._mark_current_generation_done()
+
                     if not self._current_generation or self._current_generation._done:
                         if (sc := response.server_content) and sc.interrupted:
                             # two cases an interrupted event is sent without an active generation
@@ -1564,9 +1586,6 @@ class RealtimeSession(llm.RealtimeSession):
                             # for both cases, we interrupt the agent if there is no pending generation from `generate_reply`
                             # for the second case, the pending generation will be stopped by `turn_complete` event coming later
                             self._interaction_in_progress = False
-                            if not self._pending_generation_fut:
-                                self._handle_input_speech_started()
-
                             sc.interrupted = None
                             sc_copy = sc.model_dump(exclude_none=True)
                             if not sc_copy:
@@ -1574,6 +1593,11 @@ class RealtimeSession(llm.RealtimeSession):
                                 response.server_content = None
                                 if lk_google_debug:
                                     logger.debug("ignoring empty server content")
+
+                            if not self._pending_generation_fut and not self._is_new_generation(
+                                response
+                            ):
+                                self._handle_input_speech_started()
 
                         if self._is_new_generation(response):
                             if (
@@ -1872,6 +1896,8 @@ class RealtimeSession(llm.RealtimeSession):
                         turn_started_at=current_gen._created_timestamp,
                     ),
                 )
+            if input_transcription.finished:
+                current_gen._input_transcription_finished = True
 
         if output_transcription := server_content.output_transcription:
             text = output_transcription.text
