@@ -8,6 +8,7 @@ FLIGHT_BOOKED = "Your flight to Lisbon is booked."
 QUIET_SECONDS = 5.0
 
 
+# TODO: red on AgentDB: the front desk commits a storage run per streamed event of the result
 async def test_a_call_hears_once_the_result_of_a_desk_in_the_front_desks_worker(
     delegation: Delegation,
 ) -> None:
