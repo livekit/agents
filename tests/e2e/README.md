@@ -43,17 +43,10 @@ an ordinary RemoteAgent tool and resumes its input-required task after frontend 
 The shared `framework/media.py` also supplies the v1 compatibility speech fixtures.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
-An unmodified application, such as an example, runs under a provider mode:
-`start_app(module, path=example_dir, providers=Providers(script, config))` replaces
-`inference.LLM`, `llm="<model>"` strings, `inference.STT` and `inference.TTS` before the module is
-imported, in every process of the app (`framework/provider_site/sitecustomize.py`). The script
-module (`scripts/`) answers each model request from its content and tools and fails on anything
-it was not written for; its models' requests are journaled to the app's `models.jsonl`.
-`Providers(..., live_models=True)` keeps the application's own models and replaces only speech.
-`project=True` runs the app against the configured project (`LIVEKIT_URL`, key and secret)
-instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. An application
-whose voice job delegates to its own endpoints needs it, and a call's dispatch carries its
-thread with `voice_client(app, thread_id=...)`.
+`start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
+key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. An
+application whose voice job delegates to its own endpoints needs it, and a call's dispatch
+carries its thread with `voice_client(app, thread_id=...)`.
 
 The deterministic exact-output journey uses an explicit `ToneTTS` leg to own the requested
 words. Realtime sessions require an explicit TTS leg or registered custom TTS node for
