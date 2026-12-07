@@ -69,20 +69,19 @@ The scenarios are in `test_delegation_call.py` (a call with one desk), `test_del
 
 ### Run
 
-The calls need a `livekit-server` that accepts the `webtransport` setting (built from livekit master; the Homebrew release refuses it) first on `PATH`. If you keep it in `.tools/`:
+The calls need `livekit-server` v1.13.8 or later on `PATH` (the first release with the `webtransport` setting; Homebrew's 1.13.5 refuses it). Four scenarios put a call on an existing conversation and need a server with livekit/livekit #5160 ("Carry agent dispatch thread_id to jobs"), which is in no release up to v1.13.11; with a released server they fail.
 
 ```sh
-export PATH="$PWD/.tools:$PATH"
 # one file
-.venv/bin/python -m pytest tests/e2e/test_delegation_call.py --e2e -q -p no:cacheprovider -n 8
+uv run --no-sync pytest tests/e2e/test_delegation_call.py --e2e
 # one scenario, by name or by case ID
-.venv/bin/python -m pytest tests/e2e/test_delegation_call.py::test_q7_a_cut_off_question_is_asked_again --e2e -q -p no:cacheprovider
-.venv/bin/python -m pytest tests/e2e/test_delegation_call.py --e2e -q -p no:cacheprovider -k q7
+uv run --no-sync pytest tests/e2e/test_delegation_call.py::test_q7_a_cut_off_question_is_asked_again --e2e
+uv run --no-sync pytest tests/e2e/test_delegation_call.py --e2e -k q7
 # everything
-.venv/bin/python -m pytest tests/e2e/test_delegation_{call,desks,text,recovery}.py --e2e -q -p no:cacheprovider -n 8
+uv run --no-sync pytest tests/e2e/test_delegation_{call,desks,text,recovery}.py --e2e
 ```
 
-Each scenario owns its agent processes, ports and directories, and each pytest worker runs its own SFU for each file, so scenarios run in parallel. On a 10-core machine `-n 8` is the ceiling: with more workers, delegations time out while they start. Never run two suite runs at once; together they count as more workers. Add `--basetemp <dir>` to keep every process log in a known place.
+Each scenario owns its agent processes, ports and directories, and each pytest worker runs its own SFU for each file, so scenarios run in parallel. A scenario takes about 13 s on its own (9 to 28 s) and there are 104, so the four files take about 25 minutes one after another; `-n 8` runs them in about 3.5 minutes. On a 10-core machine `-n 8` is the ceiling: with more workers, delegations time out while they start. Never run two suite runs at once; together they count as more workers. Add `--basetemp <dir>` to keep every process log in a known place.
 
 The run ends with one markdown table, `delegation scenarios`: the file, the case ID (empty for a scenario that is not a doc case, such as a race on a real call), the scenario name, the result, and in `Contract` the choice a `choice` scenario states (rule 10). `error` means the setup or teardown failed, for example a scripted model that could not act after the test body ended, or an override no request used.
 
