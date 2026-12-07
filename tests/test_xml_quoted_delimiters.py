@@ -4,8 +4,8 @@ import re
 import pytest
 
 from livekit.agents.tokenize.token_stream import (
-    BufferedTokenStream,
     _XML_TAG_RE,
+    BufferedTokenStream,
     _has_unclosed_xml_tags,
 )
 
@@ -35,11 +35,68 @@ def test_completed_tag_with_quoted_less_than(quote: str) -> None:
     assert _has_unclosed_xml_tags(tag + " Sentence. <expr")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A fragment ends with </>.",
+        "The symbol <α> is Greek.",
+        "</> then <α> and <3.",
+    ],
+)
+def test_literal_angle_brackets_are_not_held_back(text: str) -> None:
+    assert not _has_unclosed_xml_tags(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<expr label="First >5, then <3!',
+        '<expr label="quoted </b> closer',
+        "<expr label='a <b> c",
+        "Hello </",
+    ],
+)
+def test_unfinished_tag_with_quoted_delimiters_is_held_back(text: str) -> None:
+    assert _has_unclosed_xml_tags(text)
+
+
+def _split_sentences(text: str) -> list[tuple[str, int, int]]:
+    return [(m.group().strip(), m.start(), m.end()) for m in re.finditer(r"[^.!]+[.!]", text)]
+
+
+@pytest.mark.asyncio
+async def test_unfinished_label_with_quoted_less_than_is_not_split() -> None:
+    stream = BufferedTokenStream(
+        tokenize_fnc=_split_sentences, min_token_len=1, min_ctx_len=1, xml_aware=True
+    )
+    first = '<expr type="expression" label="First >5, then <3! Then soften'
+    second = '"/> Hello there.'
+    stream.push_text(first)
+    stream.push_text(second + " Next sentence.")
+    try:
+        token = await asyncio.wait_for(anext(stream), timeout=1)
+        assert token.token == first + second
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_literal_fragment_closer_emits_before_flush() -> None:
+    stream = BufferedTokenStream(
+        tokenize_fnc=_split_sentences, min_token_len=1, min_ctx_len=1, xml_aware=True
+    )
+    stream.push_text("A fragment ends with </>. The next element follows it. Another one.")
+    try:
+        token = await asyncio.wait_for(anext(stream), timeout=1)
+        assert token.token == "A fragment ends with </>."
+    finally:
+        await stream.aclose()
+
+
 @pytest.mark.asyncio
 async def test_completed_delivery_tag_emits_before_flush() -> None:
     def tokenize(text: str):
-        return [(m.group().strip(), m.start(), m.end())
-                for m in re.finditer(r"[^.]+\.", text)]
+        return [(m.group().strip(), m.start(), m.end()) for m in re.finditer(r"[^.]+\.", text)]
 
     stream = BufferedTokenStream(
         tokenize_fnc=tokenize, min_token_len=1, min_ctx_len=1, xml_aware=True

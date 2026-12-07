@@ -12,9 +12,14 @@ from .tokenizer import SentenceStream, TokenData, WordStream
 TokenizeCallable = Callable[[str], list[str] | list[tuple[str, int, int]]]
 
 # the tag name must start with a letter so "<5>" / "<3 wins>" are not counted as
-# tags — this keeps the depth counter consistent with the letter-start tail check
-# in _has_unclosed_xml_tags (all TTS markup tags are letter-named)
+# tags — _has_unclosed_xml_tags applies the same name rule to incomplete tags
+# (all TTS markup tags are letter-named)
 _XML_TAG_RE = re.compile(r"""<(/?)([A-Za-z]\w*)(?:[^<>"']|"[^"]*"|'[^']*')*?(/?)\s*>""")
+
+
+def _is_tag_name_start(char: str) -> bool:
+    # same rule as the first character of the name in _XML_TAG_RE
+    return char.isascii() and char.isalpha()
 
 
 def _has_unclosed_xml_tags(text: str) -> bool:
@@ -22,28 +27,54 @@ def _has_unclosed_xml_tags(text: str) -> bool:
     if "<" not in text:
         return False
 
-    # Scan complete tags once. A '<' inside a recognized quoted attribute
-    # is not the start of a second tag.
+    # Scan left to right, tracking the tag opener and the active quote. A "<" or
+    # ">" inside a quoted attribute is not a delimiter, even when the text ends
+    # before the quote closes. Only "<" followed by a tag name ("<b", "</b") is
+    # tag-shaped: "3 < 5", "<3", "</>" and "<α>" are plain text and must not hold
+    # up streaming.
     depth = 0
-    last_tag_end = 0
-    for m in _XML_TAG_RE.finditer(text):
-        last_tag_end = m.end()
-        is_closing = m.group(1) == "/"
-        is_self_closing = m.group(3) == "/"
-        if is_self_closing:
-            continue
-        elif is_closing:
-            depth = max(depth - 1, 0)
-        else:
-            depth += 1
-
-    # Only an incomplete tag in the suffix outside complete tags can
-    # hold back the stream. Preserve the plain-text comparison heuristic.
-    last_open = text.rfind("<", last_tag_end)
-    if last_open != -1:
-        nxt = text[last_open + 1 : last_open + 2]
-        if not nxt or nxt == "/" or nxt.isalpha():
+    size = len(text)
+    i = text.find("<")
+    while i != -1:
+        name_pos = i + 2 if text.startswith("/", i + 1) else i + 1
+        if name_pos >= size:
+            # text ends at "<" or "</": the next chunk resolves it
             return True
+        if not _is_tag_name_start(text[name_pos]):
+            i = text.find("<", i + 1)
+            continue
+
+        quote = ""
+        end = -1
+        restart = -1
+        for j in range(name_pos + 1, size):
+            char = text[j]
+            if quote:
+                if char == quote:
+                    quote = ""
+            elif char in "\"'":
+                quote = char
+            elif char == ">":
+                end = j
+                break
+            elif char == "<":
+                restart = j
+                break
+
+        if restart != -1:
+            # an unquoted "<" means the previous one was plain text
+            i = restart
+            continue
+        if end == -1:
+            return True
+
+        if text[i + 1] == "/":
+            # a closing tag whose opener is not in this text (already emitted, or
+            # never sent) must not cancel out a later opening tag
+            depth = max(depth - 1, 0)
+        elif not text[name_pos:end].rstrip().endswith("/"):
+            depth += 1
+        i = text.find("<", end + 1)
 
     return depth > 0
 
