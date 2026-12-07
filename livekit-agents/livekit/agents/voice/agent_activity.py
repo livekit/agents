@@ -3925,13 +3925,15 @@ class AgentActivity(RecognitionHooks):
 
         # use synchronized transcript when available after interruption
         forwarded_text = text_out.text if text_out else ""
-        if speech_handle.interrupted and audio_output is not None:
+        reply_interrupted: bool = speech_handle.interrupted
+        if audio_output is not None:
             playback_ev = await audio_output.wait_for_playout()
-
             played_own_frame = (
                 audio_out is not None
                 and audio_output.captured_playout_segments > audio_out.captured_segments_before
             )
+            reply_interrupted = reply_interrupted or (played_own_frame and playback_ev.interrupted)
+        if reply_interrupted and audio_output is not None:
             if played_own_frame:
                 # wait_for_playout returns the previous segment's event when this speech
                 # never reached the output
@@ -3946,10 +3948,13 @@ class AgentActivity(RecognitionHooks):
                     or playback_ev.playback_position > 0
                 )
             ):
-                if playback_ev.synchronized_transcript is not None:
+                if playback_ev.interrupted and playback_ev.playback_position <= 0:
+                    forwarded_text = ""
+                elif playback_ev.synchronized_transcript is not None:
                     forwarded_text = playback_ev.synchronized_transcript
             else:
                 forwarded_text = ""
+        current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, reply_interrupted)
         current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
         assistant_metrics: llm.MetricsReport = {}
@@ -3976,7 +3981,7 @@ class AgentActivity(RecognitionHooks):
             spoken_msg = self._agent._chat_ctx.add_message(
                 role="assistant",
                 content=forwarded_text,
-                interrupted=speech_handle.interrupted,
+                interrupted=reply_interrupted,
                 created_at=started_speaking_at if started_speaking_at is not None else time.time(),
                 metrics=assistant_metrics,
             )
@@ -4555,10 +4560,11 @@ class AgentActivity(RecognitionHooks):
                 "`use_tts_aligned_transcript` is enabled but no agent transcript was returned from tts"
             )
 
-        # a reply cut short by a failed TTS reads as interrupted to the LLM
+        # A failed synthesis or interrupted output leaves the reply partially heard.
         reply_interrupted = speech_handle.interrupted or any(
-            out.tts_failed for out in segment_outputs
+            out.tts_failed or out.playback_interrupted for out in segment_outputs
         )
+        current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, reply_interrupted)
         self._unheard_results.on_reply_ended(
             generated_at=newest_output_at,
             text=forwarded_text,
