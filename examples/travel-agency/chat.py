@@ -63,8 +63,12 @@ async def main() -> None:
             if text == "/quit":
                 break
             if text.startswith("/cancel "):
-                update = await client.cancel(text.split()[1], thread_id=thread_id)
-                print(f"  {TaskState.Name(update.state)}")
+                try:
+                    update = await client.cancel(text.split()[1], thread_id=thread_id)
+                    print(f"  {TaskState.Name(update.state)}")
+                except (RuntimeError, ValueError) as e:
+                    # a task that already ended, or an id the thread does not have
+                    print(f"  not canceled: {e}")
                 continue
             if not text:
                 continue
