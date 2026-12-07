@@ -29,7 +29,6 @@ async def run(module: str, marker: Path, registered: bool) -> None:
         return
 
     from livekit.agents import AgentServer
-    from livekit.agents._generated.worker_options import ProcessOptions
 
     from ..resources import finish_cleanup, serving
 
@@ -61,11 +60,8 @@ async def run(module: str, marker: Path, registered: bool) -> None:
                 await server._drain()
         return
 
-    # spawned as job_worker.py's are: the start method is under test in test_preload, not here
     server._update_options(
-        ProcessOptions(multiprocessing_context="spawn"),
-        listeners={"health": {"port": 0}, "public": {"port": port}},
-        num_idle_processes=1,
+        listeners={"health": {"port": 0}, "public": {"port": port}}, num_idle_processes=1
     )
     started = asyncio.Event()
     server._on_started.append(started.set)

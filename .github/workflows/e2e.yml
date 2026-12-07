@@ -18,59 +18,7 @@ jobs:
   e2e:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false
     runs-on: nscloud-ubuntu-24.04-amd64-16x32-with-cache
-    timeout-minutes: ${{ matrix.timeout }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - leg: deleg-serial-b
-            timeout: 45
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py"
-            timeline: ""
-          - leg: deleg-n8-a
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 8"
-            timeline: ""
-          - leg: deleg-n8-b
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 8"
-            timeline: ""
-          - leg: deleg-n12-a
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 12"
-            timeline: ""
-          - leg: deleg-n12-b
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 12"
-            timeline: ""
-          - leg: deleg-n16-a
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
-            timeline: ""
-          - leg: deleg-n16-b
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
-            timeline: ""
-          - leg: deleg-n16-c
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
-            timeline: ""
-          - leg: deleg-n24-a
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 24"
-            timeline: ""
-          - leg: deleg-n24-b
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 24"
-            timeline: ""
-          - leg: all-load-n16
-            timeout: 45
-            args: "tests/e2e -n 16 --dist load"
-            timeline: ""
-          - leg: all-load-n24
-            timeout: 45
-            args: "tests/e2e -n 24 --dist load"
-            timeline: ""
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - uses: ./.github/actions/setup
@@ -88,11 +36,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/livekit-server"
           tar xzf "$RUNNER_TEMP/livekit.tar.gz" -C "$RUNNER_TEMP/livekit-server" livekit-server
           echo "$RUNNER_TEMP/livekit-server" >> "$GITHUB_PATH"
-      - name: Tests
-        env:
+      - env:
           ADK_E2E_PYTHON: ${{ runner.temp }}/adk-peer/bin/python
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
-          E2E_TIMELINE: ${{ matrix.timeline }}
-        run: uv run --no-sync pytest --e2e -v -rfE --durations=0 ${{ matrix.args }}
+        run: uv run --no-sync pytest tests/e2e --e2e
