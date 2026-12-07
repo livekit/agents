@@ -23,37 +23,53 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - leg: deleg-serial
+          - leg: deleg-serial-b
             timeout: 45
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -rP"
-            timeline: "1"
-          - leg: deleg-n4
-            timeout: 30
-            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 4"
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py"
             timeline: ""
-          - leg: deleg-n8
+          - leg: deleg-n8-a
             timeout: 30
             args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 8"
             timeline: ""
-          - leg: deleg-n12
+          - leg: deleg-n8-b
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 8"
+            timeline: ""
+          - leg: deleg-n12-a
             timeout: 30
             args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 12"
             timeline: ""
-          - leg: deleg-n16
+          - leg: deleg-n12-b
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 12"
+            timeline: ""
+          - leg: deleg-n16-a
             timeout: 30
             args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
             timeline: ""
-          - leg: deleg-n24
+          - leg: deleg-n16-b
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
+            timeline: ""
+          - leg: deleg-n16-c
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
+            timeline: ""
+          - leg: deleg-n24-a
             timeout: 30
             args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 24"
             timeline: ""
-          - leg: rest-serial
-            timeout: 45
-            args: "tests/e2e --ignore-glob='*/test_delegation_*.py'"
+          - leg: deleg-n24-b
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 24"
             timeline: ""
-          - leg: rest-n8-loadfile
+          - leg: all-load-n16
             timeout: 45
-            args: "tests/e2e --ignore-glob='*/test_delegation_*.py' -n 8 --dist loadfile"
+            args: "tests/e2e -n 16 --dist load"
+            timeline: ""
+          - leg: all-load-n24
+            timeout: 45
+            args: "tests/e2e -n 24 --dist load"
             timeline: ""
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
