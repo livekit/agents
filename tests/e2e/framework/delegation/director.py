@@ -11,14 +11,13 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, TypeVar
 
 from aiohttp import web
 
 from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
-from livekit.agents.storage import SQLiteStorage
+from livekit.agents.storage import DEFAULT_PARTITION_KEY, Storage
 
 from ...resources import CLOSE_SECONDS, finish_cleanup
 
@@ -158,7 +157,7 @@ class Task:
         return list(self.messages)
 
     async def state(self) -> str:
-        """The task's A2A state in its desk's own store, at this moment."""
+        """The task's A2A state in its desk's store, at this moment."""
         state = await self._stored_state()
         self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
         return state
@@ -174,7 +173,7 @@ class Task:
         self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
 
     async def failure(self) -> str:
-        """The text its desk failed it with, from its desk's own store."""
+        """The text its desk failed it with, from its desk's store."""
         record = await self._stored()
         message = record.data.status_message if record is not None else None
         parts = message.get("parts", []) if isinstance(message, dict) else []
@@ -187,10 +186,12 @@ class Task:
         return "unknown" if record is None else record.status
 
     async def _stored(self) -> TaskRecord | None:
-        storage = SQLiteStorage(directory=self.desk.threads)
+        assert self.desk.storage is not None, f"{self.desk.name} never started"
+        storage = self.desk.storage()
         try:
             thread = await storage.threads.open(self.thread_id)
-            return await thread.task(self.id)
+            tasks = await thread.tasks(self.desk.partition)
+            return next((task for task in tasks if task.task_id == self.id), None)
         finally:
             await storage.aclose()
 
@@ -218,7 +219,8 @@ class Task:
 
 
 class Desk:
-    """A desk of the delegation: a real agent process the test drives through its tasks."""
+    """A desk of the delegation, in its own agent process or in `worker`'s, which the test
+    drives through its tasks."""
 
     def __init__(
         self,
@@ -227,10 +229,14 @@ class Desk:
         inbox: str,
         calls: tuple[Desk, ...],
         finishes_when_cancelled: bool,
+        worker: str | None,
     ) -> None:
         self.director, self.name, self.inbox, self.calls = director, name, inbox, calls
         self.finishes_when_cancelled = finishes_when_cancelled
-        self.threads = Path()  # its process's thread store, once started
+        self.worker = worker
+        self.storage: Callable[[], Storage] | None = None  # opens its process's store, once started
+        # a desk in another agent's process keeps its tasks in a partition of its own
+        self.partition = DEFAULT_PARTITION_KEY if worker is None else name
         self.tasks: dict[str, Task] = {}
         self._new: asyncio.Queue[Task] = asyncio.Queue()
 

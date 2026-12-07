@@ -1,11 +1,12 @@
-"""Delegation on a call with several desks: two desks side by side, and two desks that both
-call a shared lower desk, each desk in its own process. Models and desk tools take real time
-and act only on what the framework shows them (`framework/delegation/__init__.py`,
-`framework/delegation/policy.py`). Case IDs are those of `docs/delegation.md`."""
+"""Delegation with several desks: two desks side by side, two desks that both call a shared
+lower desk, each desk in its own process, and a desk in the front desk's process. Models and desk
+tools take real time and act only on what the framework shows them
+(`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
+`docs/delegation.md`."""
 
 import pytest
 
-from .framework.delegation import Call, Delegation
+from .framework.delegation import FRONT, Call, Delegation
 from .framework.delegation.director import Desk, Task
 
 DEPART = "Which day do you fly out?"
@@ -306,3 +307,37 @@ async def test_canceling_the_top_task_cancels_its_lower_desks_task(delegation: D
         await flight.reached("canceled")
         await charge.reached("canceled")
         assert await call.hear() == CANCELLED
+
+
+async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_on_a_call(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights", worker=FRONT)
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        await call.say("Tuesday", answers=flight)
+        assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await call.hear() == FLIGHT_BOOKED
+        await flight.reached("completed")
+
+
+async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_in_text(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights", worker=FRONT)
+    async with delegation.chat() as chat:
+        await chat.send("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask(DEPART)
+        assert await chat.read() == DEPART
+
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+        await flight.reached("completed")

@@ -6,6 +6,7 @@ desk received."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -17,7 +18,7 @@ from a2a.types.a2a_pb2 import TaskState
 
 from livekit.agents._generated.public_a2a import AgentClient, Reply
 from livekit.agents.a2a import AgentThreadGrant, Credentials
-from livekit.agents.storage import SQLiteStorage
+from livekit.agents.storage import SQLiteStorage, Storage
 
 from ...resources import finish_cleanup
 from ...sfu import KEY, SECRET
@@ -231,13 +232,18 @@ class Delegation:
         inbox: str = "queue",
         calls: Sequence[Desk] = (),
         finishes_when_cancelled: bool = False,
+        worker: str | None = None,
     ) -> Desk:
-        """A desk in its own process; `calls` are the desks it can delegate to. A desk that
-        `finishes_when_cancelled` has a tool that keeps taking its steps through a cancel, as
-        a business step that cannot stop."""
+        """A desk in its own process, or with `worker=FRONT` in the front desk's; `calls` are
+        the desks it can delegate to. A desk that `finishes_when_cancelled` has a tool that keeps
+        taking its steps through a cancel, as a business step that cannot stop."""
         if name in self.director.desks or name == FRONT:
             raise ValueError(f"the delegation already has {name!r}")
-        desk = Desk(self.director, name, inbox, tuple(calls), finishes_when_cancelled)
+        if worker not in (None, FRONT):
+            raise ValueError(f"a desk lives in its own process or in {FRONT}'s, not in {worker}'s")
+        if (worker is not None and calls) or any(desk.worker is not None for desk in calls):
+            raise ValueError(f"a desk in {FRONT}'s process neither calls nor is called by a desk")
+        desk = Desk(self.director, name, inbox, tuple(calls), finishes_when_cancelled, worker)
         self.director.desks[name] = desk
         return desk
 
@@ -253,24 +259,24 @@ class Delegation:
 
     async def kill(self, agent: Desk | str) -> None:
         """Crash `agent`'s process: no cleanup runs."""
-        await self.apps[_named(agent)].kill()
+        await self._process(agent).kill()
         self.director.timeline.add(_named(agent), "killed")
 
     async def restart(self, agent: Desk | str) -> None:
         """Start `agent` again with its data, where its callers reach it; a running one stops
         first."""
-        await self.apps[_named(agent)].restart()
+        await self._process(agent).restart()
         self.director.timeline.add(_named(agent), "restarted")
 
     def shut_down(self, agent: Desk | str) -> None:
         """Begin a clean shutdown of `agent`, as a deployment's stop does."""
-        self.apps[_named(agent)].shut_down()
+        self._process(agent).shut_down()
         self.director.timeline.add(_named(agent), "shutting down")
 
     async def exited(self, agent: Desk | str) -> None:
         """Returns once `agent`'s process ended by itself."""
         try:
-            await self.apps[_named(agent)].exited(WAIT_SECONDS)
+            await self._process(agent).exited(WAIT_SECONDS)
         except TimeoutError:
             raise AssertionError(f"{_named(agent)} never exited") from None
         self.director.timeline.add(_named(agent), "exited")
@@ -278,23 +284,38 @@ class Delegation:
     def pause(self, agent: Desk | str) -> None:
         """Freeze `agent`'s processes, as a hung host: its connections stay open, unanswered,
         and its clock stops until it resumes."""
-        self.apps[_named(agent)].pause()
+        self._process(agent).pause()
         self.director.paused.add(_named(agent))
         self.director.timeline.add(_named(agent), "paused")
 
     def resume(self, agent: Desk | str) -> None:
-        self.apps[_named(agent)].resume()
+        self._process(agent).resume()
         self.director.paused.discard(_named(agent))
         self.director.timeline.add(_named(agent), "resumed")
+
+    def _process(self, agent: Desk | str) -> RunningApp:
+        """`agent`'s own process; a desk in another agent's process has none to kill, restart,
+        pause or shut down."""
+        desk = self.director.desks.get(_named(agent))
+        if desk is not None and desk.worker is not None:
+            raise ValueError(
+                f"{desk.name} lives in {desk.worker}'s process: kill, restart, pause and shut "
+                "down need a desk in its own process"
+            )
+        return self.apps[_named(agent)]
 
     async def thread(self) -> str:
         """A new conversation in the front desk's store, for a call and a chat to share."""
         front = self.apps.get(FRONT) or await self._start()
-        storage = SQLiteStorage(directory=Path(front.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default")
+        storage = self._storage(front)
         try:
             return (await storage.threads.create_thread(scope=SCOPE)).thread_id
         finally:
             await storage.aclose()
+
+    def _storage(self, app: RunningApp) -> Storage:
+        """A client of `app`'s thread store."""
+        return SQLiteStorage(directory=Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default")
 
     @asynccontextmanager
     async def call(self, *, thread: str | None = None) -> AsyncIterator[Call]:
@@ -323,9 +344,10 @@ class Delegation:
             await finish_cleanup(chat.aclose())
 
     async def _start(self) -> RunningApp:
-        """Every desk, callees first, then the front desk with the desks nobody else calls."""
+        """Every desk in its own process, callees first, then the front desk with the desks
+        nobody else calls."""
         started: dict[str, RunningApp] = {}
-        waiting = list(self.director.desks.values())
+        waiting = [desk for desk in self.director.desks.values() if desk.worker is None]
         while waiting:
             ready = [d for d in waiting if all(c.name in started for c in d.calls)]
             apps = await asyncio.gather(
@@ -348,12 +370,26 @@ class Delegation:
         started: dict[str, RunningApp],
     ) -> RunningApp:
         name = desk.name if desk is not None else FRONT
+        hosted = [called for called in calls if called.worker is not None]
         delegation = {
             "name": name,
             "role": role,
             "inbox": inbox,
             "finishes_when_cancelled": desk is not None and desk.finishes_when_cancelled,
-            "calls": {desk.name: started[desk.name].endpoint(desk.name) for desk in calls},
+            "calls": {
+                called.name: started[called.name].endpoint(called.name)
+                for called in calls
+                if called.worker is None
+            },
+            "hosts": [
+                {
+                    "name": called.name,
+                    "inbox": called.inbox,
+                    "finishes_when_cancelled": called.finishes_when_cancelled,
+                    "calls": {},
+                }
+                for called in hosted
+            ],
             "director": self.director.url,
         }
         # the front desk's text door registers over WebTransport, self-signed on the local SFU
@@ -369,8 +405,8 @@ class Delegation:
             self.director.timeline.add(name, f"never registered, starting again: {reason}")
             app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice)
         self.apps[name] = app
-        if desk is not None:
-            desk.threads = Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default"
+        for served in ([] if desk is None else [desk]) + hosted:
+            served.storage = functools.partial(self._storage, app)
         self.director.timeline.add(name, f"started, logs in {app.directory}")
         return app
 

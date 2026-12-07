@@ -1,6 +1,7 @@
-"""One agent of a delegation, built from `E2E_DELEGATION`: the front desk, with a voice and a
-text entry point, or a desk, whose one tool takes its steps from the director. Every model in
-it is a `DirectedLLM`: the director answers each request with real latency."""
+"""One agent process of a delegation, built from `E2E_DELEGATION`: the front desk, with a voice
+and a text entry point and the desks it hosts, or a desk, whose one tool takes its steps from the
+director. Every model in it is a `DirectedLLM`: the director answers each request with real
+latency."""
 
 import asyncio
 import json
@@ -26,8 +27,9 @@ from livekit.agents import (
     llm,
     persisted,
 )
-from livekit.agents.a2a import A2ASessionContext, RemoteAgent
+from livekit.agents.a2a import A2AEndpoint, A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
+from livekit.agents.storage import DEFAULT_PARTITION_KEY
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
 from ..framework.delegation.policy import HAND_OVER, PROPOSE
@@ -65,16 +67,16 @@ async def ask(path: str, body: dict[str, Any]) -> Any:
 
 
 class DirectedLLM(llm.LLM):
-    """A model the director answers; its reply starts after the first-token latency and
-    streams a word at a time."""
+    """`agent`'s model, which the director answers; its reply starts after the first-token
+    latency and streams a word at a time."""
 
-    def __init__(self, role: str) -> None:
+    def __init__(self, agent: str, role: str) -> None:
         super().__init__()
-        self.role = role
+        self.agent, self.role = agent, role
 
     @property
     def model(self) -> str:
-        return f"directed:{NAME}:{self.role}"
+        return f"directed:{self.agent}:{self.role}"
 
     def chat(
         self,
@@ -99,7 +101,7 @@ class _DirectedStream(llm.LLMStream):
         reply = await ask(
             "/model",
             {
-                "agent": NAME,
+                "agent": self._llm.agent,
                 "role": self._llm.role,
                 "tools": tools,
                 "chat_ctx": self._chat_ctx.to_dict(),
@@ -142,70 +144,50 @@ class DirectedPhrases(dict[int, str]):
         return True
 
 
-def remote_tools(desks: dict[str, str]) -> list[Any]:
+def remote_tools(desks: dict[str, A2AEndpoint | str]) -> list[Any]:
+    """A tool for each desk, reached by its endpoint in this process or by its URL."""
     return [
-        RemoteAgent(url, id=name, name=name, description=f"The {name} desk.").as_tool()
-        for name, url in desks.items()
+        RemoteAgent(target, id=name, name=name, description=f"The {name} desk.").as_tool()
+        for name, target in desks.items()
     ]
 
 
-if DELEGATION["role"] == "front":
-    front_desk = Agent(
-        name=NAME,
-        instructions="Help the person; delegate their requests to the desks.",
-        llm=DirectedLLM("front"),
-        tools=remote_tools(DELEGATION["calls"]),
+@dataclass
+class Desk:
+    """What a desk keeps between messages, loaded and saved as an application does."""
+
+    session: SessionState = persisted(default_factory=SessionState)
+
+
+def serve_desk(desk: dict[str, Any], partition_key: str = DEFAULT_PARTITION_KEY) -> A2AEndpoint:
+    """Serve the desk `desk` describes on this process's server, in `partition_key`."""
+    name = desk["name"]
+
+    @server.a2a_session(
+        endpoint=name,
+        description=f"The {name} desk.",
+        inbox=desk["inbox"],
+        partition_key=partition_key,
     )
-
-    @server.rtc_session()
-    async def call(ctx: JobContext) -> None:
-        stt = ToneSTT()
-        stt.phrases = DirectedPhrases()
-        session = VoiceSession(
-            stt=stt,
-            tts=ToneTTS(),
-            vad=None,
-            turn_handling={"turn_detection": "stt"},
-            aec_warmup_duration=0,
-            delegation=DelegationOptions(routing_model=DirectedLLM("router")),
-            context=ctx.store.bind(),
-        )
-        await session.start(agent=front_desk, room=ctx.room)
-
-    @server.a2a_session(endpoint=NAME, description="The front desk.", inbox=DELEGATION["inbox"])
-    async def text(ctx: A2ASessionContext) -> object:
-        return await TextSession(
-            agent=front_desk, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
-        ).run(ctx.message, context=ctx.store.bind())
-
-else:
-
-    @dataclass
-    class Desk:
-        """What a desk keeps between messages, loaded and saved as an application does."""
-
-        session: SessionState = persisted(default_factory=SessionState)
-
-    @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=DELEGATION["inbox"])
-    async def desk(ctx: A2ASessionContext) -> object:
+    async def handle(ctx: A2ASessionContext) -> object:
         task_id = ctx.task_id
         app = Desk()
         await ctx.store.load_context(app)
         await ask(
             "/received",
             {
-                "desk": NAME,
+                "desk": name,
                 "task_id": task_id,
                 "thread_id": ctx.thread.id,
                 "text": ctx.message.text_content,
             },
         )
         agent = Agent(
-            name=NAME,
+            name=name,
             context_type=Desk,
             instructions="Hand each request to work and report what it returns.",
-            llm=DirectedLLM("desk"),
-            tools=remote_tools(DELEGATION["calls"]),
+            llm=DirectedLLM(name, "desk"),
+            tools=remote_tools(desk["calls"]),
         )
 
         failed: list[str] = []
@@ -213,7 +195,7 @@ else:
         async def steps(run: RunContext) -> str | InputRequired | Failed:
             while True:
                 try:
-                    step = await ask("/step", {"desk": NAME, "task_id": task_id})
+                    step = await ask("/step", {"desk": name, "task_id": task_id})
                     if "wait" in step:
                         await asyncio.sleep(step["wait"])
                     elif "update" in step:
@@ -233,8 +215,8 @@ else:
                         failed.append(step["fail"])
                         return Failed(step["fail"])
                 except asyncio.CancelledError:
-                    await ask("/cancelled", {"desk": NAME, "task_id": task_id})
-                    if not DELEGATION["finishes_when_cancelled"]:
+                    await ask("/cancelled", {"desk": name, "task_id": task_id})
+                    if not desk["finishes_when_cancelled"]:
                         raise
 
         @agent.tool
@@ -245,18 +227,56 @@ else:
 
         async def read_back(run: RunContext, action: str) -> str:
             question = f"{action}?"
-            await ask("/asked", {"desk": NAME, "task_id": task_id, "question": question})
+            await ask("/asked", {"desk": name, "task_id": task_id, "question": question})
             return question
 
         @agent.tool(needs_approval=read_back)
         async def act(run: RunContext, action: str) -> str | InputRequired | Failed:
             """Carry out an action work proposed, once the person approved it."""
-            await ask("/acted", {"desk": NAME, "task_id": task_id, "action": action})
+            await ask("/acted", {"desk": name, "task_id": task_id, "action": action})
             return await steps(run)
 
         result = await TextSession(
-            agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
+            agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM(name, "router"))
         ).run(ctx.message, context=ctx.store.bind(app))
         await ctx.store.save_context(app)
         # a failed business step fails the desk's task, whatever its model replied
         return Failed(failed[0]) if failed else result
+
+    return handle
+
+
+if DELEGATION["role"] == "front":
+    # each desk the front desk hosts serves in a partition of its own
+    hosted = {desk["name"]: serve_desk(desk, desk["name"]) for desk in DELEGATION["hosts"]}
+    front_desk = Agent(
+        name=NAME,
+        instructions="Help the person; delegate their requests to the desks.",
+        llm=DirectedLLM(NAME, "front"),
+        tools=remote_tools({**DELEGATION["calls"], **hosted}),
+    )
+
+    @server.rtc_session()
+    async def call(ctx: JobContext) -> None:
+        stt = ToneSTT()
+        stt.phrases = DirectedPhrases()
+        session = VoiceSession(
+            stt=stt,
+            tts=ToneTTS(),
+            vad=None,
+            turn_handling={"turn_detection": "stt"},
+            aec_warmup_duration=0,
+            delegation=DelegationOptions(routing_model=DirectedLLM(NAME, "router")),
+            context=ctx.store.bind(),
+        )
+        await session.start(agent=front_desk, room=ctx.room)
+
+    @server.a2a_session(endpoint=NAME, description="The front desk.", inbox=DELEGATION["inbox"])
+    async def text(ctx: A2ASessionContext) -> object:
+        return await TextSession(
+            agent=front_desk,
+            delegation=DelegationOptions(routing_model=DirectedLLM(NAME, "router")),
+        ).run(ctx.message, context=ctx.store.bind())
+
+else:
+    serve_desk(DELEGATION)
