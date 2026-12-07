@@ -373,16 +373,16 @@ class DecisionGuardrail:
         """The enabled checks on ``hook``, or every check registered with ``handler``."""
         if handler is not None:
             # is, not ==: two handlers that compare equal are still two checks. A bound
-            # method is a new object on every access, so it matches on its two parts
+            # method, built-in ones too, is a new object on every access: its == compares
+            # the object it is bound to by identity
             return [
                 check
                 for check in self._checks
                 if check.handler is handler
                 or (
-                    isinstance(handler, types.MethodType)
-                    and isinstance(check.handler, types.MethodType)
-                    and check.handler.__self__ is handler.__self__
-                    and check.handler.__func__ is handler.__func__
+                    isinstance(handler, (types.MethodType, types.BuiltinMethodType))
+                    and type(check.handler) is type(handler)
+                    and check.handler == handler
                 )
             ]
         return [check for check in self._checks if check.enabled and check.hook == hook]

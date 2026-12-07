@@ -434,6 +434,25 @@ async def test_update_options_finds_a_bound_method() -> None:
         guardrail.update_options(Checks().before_reply, enabled=True)
 
 
+async def test_update_options_finds_a_built_in_method() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    seen: list[GuardrailDecisionEvent] = []
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(seen.append)
+    # every access to seen.append is a new object too
+    guardrail.update_options(seen.append, enabled=False)
+    assert await _run_user_turn(session, "you idiot") is None
+    assert not seen
+    # an equal list is not the list the handler is bound to
+    with pytest.raises(ValueError, match="no guardrail check"):
+        guardrail.update_options([].append, enabled=True)
+    guardrail.update_options(seen.append, enabled=True)
+    assert await _run_user_turn(session, "you idiot") is None
+    assert len(seen) == 1
+
+
 async def test_update_options_leaves_an_equal_handler_alone() -> None:
     session = StubSession()
     model = ScriptedModel(_contains("idiot"))
