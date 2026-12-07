@@ -1,0 +1,19 @@
+livekit-agents/livekit/agents/beta/guardrail.py
+  s_c9fa01ab24948b::t_72c11ada5aeaa9 22,479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5db5f6f6bf2558f37e2438ad2da76458aa61e384",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
