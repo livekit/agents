@@ -1,4 +1,4 @@
-"""One agent of a delegation world, built from `E2E_WORLD`: the front desk, with a voice and a
+"""One agent of a delegation, built from `E2E_DELEGATION`: the front desk, with a voice and a
 text entry point, or a desk, whose one tool takes its steps from the director. Every model in
 it is a `DirectedLLM`: the director answers each request with real latency."""
 
@@ -30,12 +30,12 @@ from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
+from ..framework.delegation.policy import HAND_OVER
 from ..framework.media import ToneSTT, ToneTTS
-from ..framework.policy import HAND_OVER
 
-WORLD: dict[str, Any] = json.loads(os.environ["E2E_WORLD"])
-NAME: str = WORLD["name"]
-DIRECTOR: str = WORLD["director"]
+DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
+NAME: str = DELEGATION["name"]
+DIRECTOR: str = DELEGATION["director"]
 
 server = AgentServer()
 
@@ -149,12 +149,12 @@ def remote_tools(desks: dict[str, str]) -> list[Any]:
     ]
 
 
-if WORLD["role"] == "front":
+if DELEGATION["role"] == "front":
     front_desk = Agent(
         name=NAME,
         instructions="Help the person; delegate their requests to the desks.",
         llm=DirectedLLM("front"),
-        tools=remote_tools(WORLD["calls"]),
+        tools=remote_tools(DELEGATION["calls"]),
     )
 
     @server.rtc_session()
@@ -172,7 +172,7 @@ if WORLD["role"] == "front":
         )
         await session.start(agent=front_desk, room=ctx.room)
 
-    @server.a2a_session(endpoint=NAME, description="The front desk.", inbox=WORLD["inbox"])
+    @server.a2a_session(endpoint=NAME, description="The front desk.", inbox=DELEGATION["inbox"])
     async def text(ctx: A2ASessionContext) -> object:
         return await TextSession(
             agent=front_desk, delegation=DelegationOptions(routing_model=DirectedLLM("router"))
@@ -186,7 +186,7 @@ else:
 
         session: SessionState = persisted(default_factory=SessionState)
 
-    @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=WORLD["inbox"])
+    @server.a2a_session(endpoint=NAME, description=f"The {NAME} desk.", inbox=DELEGATION["inbox"])
     async def desk(ctx: A2ASessionContext) -> object:
         task_id = ctx.task_id
         app = Desk()
@@ -205,7 +205,7 @@ else:
             context_type=Desk,
             instructions="Hand each request to work and report what it returns.",
             llm=DirectedLLM("desk"),
-            tools=remote_tools(WORLD["calls"]),
+            tools=remote_tools(DELEGATION["calls"]),
         )
 
         failed: list[str] = []
@@ -235,7 +235,7 @@ else:
                         return Failed(step["fail"])
                 except asyncio.CancelledError:
                     await ask("/cancelled", {"desk": NAME, "task_id": task_id})
-                    if not WORLD["finishes_when_cancelled"]:
+                    if not DELEGATION["finishes_when_cancelled"]:
                         raise
 
         result = await TextSession(

@@ -1,4 +1,4 @@
-"""What a sensible model does with each request of a delegation world, deciding only from what
+"""What a sensible model does with each request of a delegation, deciding only from what
 the request shows: its chat context and its tools. The test's intent (`Utterance`) supplies only
 the meaning of the person's words; every task ID, question and tool the model uses must be in
 its request, or the policy fails with the reason."""

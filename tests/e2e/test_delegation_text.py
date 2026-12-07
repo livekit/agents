@@ -1,13 +1,14 @@
 """Delegation in text, and a call and text on one conversation: the person writes to the front
 desk's text door, or calls it, on one thread; the front desk delegates to desks in their own
 processes. Models and desk tools take real time and act only on what the framework shows
-them (`framework/world.py`, `framework/policy.py`). Case IDs are those of `docs/delegation.md`.
-The front desk's text door is on its default inbox (`queue`) unless a scenario names one."""
+them (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those
+of `docs/delegation.md`. The front desk's text door is on its default inbox (`queue`) unless a
+scenario names one."""
 
 import pytest
 
-from .framework.director import Desk, Task
-from .framework.world import Chat, World
+from .framework.delegation import Chat, Delegation
+from .framework.delegation.director import Desk, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 BOOK_HOTEL = "Book a hotel in Lisbon"
@@ -28,9 +29,9 @@ async def flight_request(chat: Chat, flights: Desk) -> Task:
     return await flights.task()
 
 
-async def test_a_typed_request_reads_its_desks_result(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_a_typed_request_reads_its_desks_result(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.work(1.5)
         await flight.finish(FLIGHT_BOOKED)
@@ -40,9 +41,9 @@ async def test_a_typed_request_reads_its_desks_result(world: World) -> None:
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_slow_desks_result_is_read(world: World, inbox: str) -> None:
-    flights = world.desk("flights", inbox=inbox)
-    async with world.chat() as chat:
+async def test_a_slow_desks_result_is_read(delegation: Delegation, inbox: str) -> None:
+    flights = delegation.desk("flights", inbox=inbox)
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.work(3.0)
         await flight.finish(FLIGHT_BOOKED)
@@ -52,10 +53,10 @@ async def test_a_slow_desks_result_is_read(world: World, inbox: str) -> None:
 
 
 async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_task(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.update(SEARCHING)
         assert await chat.read() == SEARCHING
@@ -67,9 +68,9 @@ async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_tas
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_a_desks_question_is_answered_in_text(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_a_desks_question_is_answered_in_text(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
@@ -83,10 +84,12 @@ async def test_a_desks_question_is_answered_in_text(world: World) -> None:
 
 @pytest.mark.parametrize("front", ["queue", "batch", "live"])
 @CONTINUED
-async def test_t1_a_burst_of_details_reaches_the_running_task(world: World, front: str) -> None:
-    world.front_inbox = front
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.chat() as chat:
+async def test_t1_a_burst_of_details_reaches_the_running_task(
+    delegation: Delegation, front: str
+) -> None:
+    delegation.front_inbox = front
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.chat() as chat:
         await chat.send("Book dinner on Friday", starts=restaurant)
         table = await restaurant.task()
         await chat.send("Seven people", changes=table)
@@ -100,10 +103,12 @@ async def test_t1_a_burst_of_details_reaches_the_running_task(world: World, fron
 
 
 @pytest.mark.parametrize("front", ["queue", "live"])
-async def test_a_second_request_starts_while_the_first_works(world: World, front: str) -> None:
-    world.front_inbox = front
-    flights, hotels = world.desk("flights"), world.desk("hotels")
-    async with world.chat() as chat:
+async def test_a_second_request_starts_while_the_first_works(
+    delegation: Delegation, front: str
+) -> None:
+    delegation.front_inbox = front
+    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await chat.send(BOOK_HOTEL, starts=hotels)
         hotel = await hotels.task()
@@ -115,10 +120,12 @@ async def test_a_second_request_starts_while_the_first_works(world: World, front
 
 
 @pytest.mark.parametrize("front", ["queue", "live"])
-async def test_a_side_question_is_answered_while_the_desk_works(world: World, front: str) -> None:
-    world.front_inbox = front
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_a_side_question_is_answered_while_the_desk_works(
+    delegation: Delegation, front: str
+) -> None:
+    delegation.front_inbox = front
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.work(0.5)
 
@@ -130,9 +137,9 @@ async def test_a_side_question_is_answered_while_the_desk_works(world: World, fr
 
 
 @CONTINUED
-async def test_c1_a_typed_change_reaches_the_running_task(world: World) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.chat() as chat:
+async def test_c1_a_typed_change_reaches_the_running_task(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.chat() as chat:
         await chat.send("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
         # progress first: a live turn held without it fails worker-lost on its own
@@ -145,10 +152,10 @@ async def test_c1_a_typed_change_reaches_the_running_task(world: World) -> None:
 
 
 async def test_c2_a_typed_change_that_answers_the_open_question_continues_its_task(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.chat() as chat:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.chat() as chat:
         await chat.send("Find a table on Friday", starts=restaurant)
         table = await restaurant.task()
         await table.ask("Friday at seven or at nine?")
@@ -162,10 +169,10 @@ async def test_c2_a_typed_change_that_answers_the_open_question_continues_its_ta
 
 
 async def test_c3_a_correction_typed_after_the_desk_asked_its_next_question_reaches_its_task(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
@@ -179,9 +186,9 @@ async def test_c3_a_correction_typed_after_the_desk_asked_its_next_question_reac
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
@@ -191,9 +198,9 @@ async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(world: World
         assert await chat.read() == CANCELLED
 
 
-async def test_s2_a_typed_cancel_stops_the_running_task(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_s2_a_typed_cancel_stops_the_running_task(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
         await flight.work(0.5)
 
@@ -201,9 +208,9 @@ async def test_s2_a_typed_cancel_stops_the_running_task(world: World) -> None:
         await flight.reached("canceled")
 
 
-async def test_a_typed_request_for_two_desks_reads_both_results(world: World) -> None:
-    flights, hotels = world.desk("flights"), world.desk("hotels")
-    async with world.chat() as chat:
+async def test_a_typed_request_for_two_desks_reads_both_results(delegation: Delegation) -> None:
+    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    async with delegation.chat() as chat:
         await chat.send("Book a flight and a hotel in Lisbon", starts=(flights, hotels))
         flight, hotel = await flights.task(), await hotels.task()
         await hotel.finish(HOTEL_BOOKED)
@@ -215,9 +222,11 @@ async def test_a_typed_request_for_two_desks_reads_both_results(world: World) ->
         )
 
 
-async def test_a14_one_desks_question_is_read_while_the_other_desk_works(world: World) -> None:
-    flights, hotels = world.desk("flights"), world.desk("hotels")
-    async with world.chat() as chat:
+async def test_a14_one_desks_question_is_read_while_the_other_desk_works(
+    delegation: Delegation,
+) -> None:
+    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    async with delegation.chat() as chat:
         await chat.send("Book a flight and a hotel in Lisbon", starts=(flights, hotels))
         flight, hotel = await flights.task(), await hotels.task()
         await flight.ask(DEPART)
@@ -233,10 +242,10 @@ async def test_a14_one_desks_question_is_read_while_the_other_desk_works(world: 
         assert FLIGHT_BOOKED in " ".join(read) and HOTEL_BOOKED in " ".join(read)
 
 
-async def test_t2_a_question_heard_on_the_call_is_answered_in_text(world: World) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+async def test_t2_a_question_heard_on_the_call_is_answered_in_text(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.call(thread=thread) as call, delegation.chat(thread=thread) as chat:
         await call.say(BOOK_FLIGHT, starts=flights)
         flight = await flights.task()
         await flight.ask("What email should the confirmation go to?")
@@ -249,43 +258,45 @@ async def test_t2_a_question_heard_on_the_call_is_answered_in_text(world: World)
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_t2_a_question_read_in_text_is_answered_on_the_call(world: World) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.chat(thread=thread) as chat:
+async def test_t2_a_question_read_in_text_is_answered_on_the_call(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.chat(thread=thread) as chat:
         flight = await flight_request(chat, flights)
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
 
-        async with world.call(thread=thread) as call:
+        async with delegation.call(thread=thread) as call:
             await call.say("Tuesday", answers=flight)
             assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
             assert list(flights.tasks.values()) == [flight]
 
 
 async def test_a_typed_requests_result_is_read_while_the_person_is_on_the_call(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.chat(thread=thread) as chat:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.chat(thread=thread) as chat:
         flight = await flight_request(chat, flights)
-        async with world.call(thread=thread):
+        async with delegation.call(thread=thread):
             await flight.work(1.0)
             await flight.finish(FLIGHT_BOOKED)
             assert await chat.read() == FLIGHT_BOOKED
 
 
-async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(world: World) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.call(thread=thread) as call:
+async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.call(thread=thread) as call:
         await call.say(BOOK_FLIGHT, starts=flights)
         flight = await flights.task()
         await flight.work(0.5)
     await flight.ask(DEPART)
 
-    async with world.chat(thread=thread) as chat:
+    async with delegation.chat(thread=thread) as chat:
         await chat.send("Fly out on Tuesday", changes=flight)
         assert await flight.received() == [BOOK_FLIGHT, "Fly out on Tuesday"]
         await flight.finish(FLIGHT_BOOKED)
@@ -293,10 +304,10 @@ async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(world: Wo
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_t3_speech_and_text_at_once_are_each_answered(world: World) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+async def test_t3_speech_and_text_at_once_are_each_answered(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.call(thread=thread) as call, delegation.chat(thread=thread) as chat:
         await call.say(BOOK_FLIGHT, starts=flights)
         flight = await flights.task()
 
@@ -308,10 +319,12 @@ async def test_t3_speech_and_text_at_once_are_each_answered(world: World) -> Non
         assert await call.hear() == FLIGHT_BOOKED
 
 
-async def test_t4_text_typed_while_the_front_desk_speaks_is_answered(world: World) -> None:
-    flights = world.desk("flights")
-    thread = await world.thread()
-    async with world.call(thread=thread) as call, world.chat(thread=thread) as chat:
+async def test_t4_text_typed_while_the_front_desk_speaks_is_answered(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights")
+    thread = await delegation.thread()
+    async with delegation.call(thread=thread) as call, delegation.chat(thread=thread) as chat:
         await call.say(BOOK_FLIGHT, starts=flights)
         flight = await flights.task()
         await flight.update("I'm searching every flight to Lisbon for the dates you gave me.")

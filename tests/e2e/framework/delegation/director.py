@@ -1,4 +1,4 @@
-"""The director of a delegation world: an HTTP service in the test process that every app
+"""The director of a delegation: an HTTP service in the test process that every app
 process asks for each model reply and each desk tool step. It applies the latency profile,
 keeps one timeline clock and gives the test its desk and task handles."""
 
@@ -20,7 +20,7 @@ from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import SQLiteStorage
 
-from ..resources import CLOSE_SECONDS, finish_cleanup
+from ...resources import CLOSE_SECONDS, finish_cleanup
 
 T = TypeVar("T")
 WAIT_SECONDS = 20.0
@@ -212,7 +212,7 @@ class Task:
 
 
 class Desk:
-    """A desk of the world: a real agent process the test drives through its tasks."""
+    """A desk of the delegation: a real agent process the test drives through its tasks."""
 
     def __init__(
         self,
@@ -293,7 +293,7 @@ Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Any]]
 
 
 class Director:
-    """Answers every model request and tool step of a world; a scripted model that cannot act
+    """Answers every model request and tool step of a delegation; a scripted model that cannot act
     on its request fails the test with the reason."""
 
     def __init__(self, policy: Policy, latency: Latency) -> None:
@@ -455,7 +455,7 @@ class Director:
             spread = max(spread, time.monotonic() - started)
             await asyncio.sleep(SKIP_PAUSE)
         self.timeline.add(
-            "world",
+            "delegation",
             f"skipped {seconds} s in {steps} steps; each step reached every process within "
             f"{spread * 1000:.0f} ms",
         )

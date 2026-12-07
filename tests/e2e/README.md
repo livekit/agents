@@ -11,7 +11,7 @@ uv run --no-sync --env-file project.env pytest tests/e2e --e2e   # with the live
 Each test states its prerequisites, actions, expected outcomes and bounds
 (`docs/internals/testing.md`, "E2E contracts"). Business effects are checked through recorded
 service calls or authoritative state, delivery through what the caller observed; never through
-logs or model text. There are no retries, except a delegation world's start (below); every action
+logs or model text. There are no retries, except a delegation's start (below); every action
 is bounded.
 
 The `e2e` fixture runs ordinary application modules from `apps/` and owns their processes,
@@ -65,7 +65,7 @@ keeps its separate realtime convenience behavior. The correctness journey runs w
 
 The delegation suite checks that a front desk agent can hand work to desk agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and real A2A between them, and a call carries real audio through a local `livekit-server`; only speech (tones) and model output are scripted. Every model reply and every desk tool step takes real time, and a scripted model acts only on what the framework shows it, so a scenario fails at the point where a real model would be stuck.
 
-The scenarios are in `test_delegation_call.py` (a call with one desk), `test_delegation_desks.py` (several desks and chains), `test_delegation_text.py` (text, and a call and text on one conversation) and `test_delegation_recovery.py` (crashes, restarts, stalls and model mistakes). The harness is `framework/world.py` (what a test touches), `framework/director.py` (the service that answers every model request and desk tool step, and keeps the timeline), `framework/policy.py` (what a sensible model does with each request) and `apps/world.py` (the one application every agent process runs). Case IDs such as Q1, C3 or A12 come from `docs/delegation.md`.
+The scenarios are in `test_delegation_call.py` (a call with one desk), `test_delegation_desks.py` (several desks and chains), `test_delegation_text.py` (text, and a call and text on one conversation) and `test_delegation_recovery.py` (crashes, restarts, stalls and model mistakes). The harness is the `framework/delegation/` package: `__init__.py` (what a test touches), `director.py` (the service that answers every model request and desk tool step, and keeps the timeline) and `policy.py` (what a sensible model does with each request); `apps/delegation_agent.py` is the one application every agent process runs. Case IDs such as Q1, C3 or A12 come from `docs/delegation.md`.
 
 ### Run
 
@@ -82,7 +82,7 @@ export PATH="$PWD/.tools:$PATH"
 .venv/bin/python -m pytest tests/e2e/test_delegation_{call,desks,text,recovery}.py --e2e -q -p no:cacheprovider -n 8
 ```
 
-Each scenario owns its agent processes, ports and directories, and each pytest worker runs its own SFU for each file, so scenarios run in parallel. On a 10-core machine `-n 8` is the ceiling: with more workers, worlds time out while they start. Never run two suite runs at once; together they count as more workers. Add `--basetemp <dir>` to keep every process log in a known place.
+Each scenario owns its agent processes, ports and directories, and each pytest worker runs its own SFU for each file, so scenarios run in parallel. On a 10-core machine `-n 8` is the ceiling: with more workers, delegations time out while they start. Never run two suite runs at once; together they count as more workers. Add `--basetemp <dir>` to keep every process log in a known place.
 
 The run ends with one markdown table, `delegation scenarios`: the file, the case ID (empty for a scenario that is not a doc case, such as a race on a real call), the scenario name, the result, and in `Contract` the choice a `choice` scenario states (rule 10). `error` means the setup or teardown failed, for example a scripted model that could not act after the test body ended, or an override no request used.
 
@@ -90,7 +90,7 @@ The run ends with one markdown table, `delegation scenarios`: the file, the case
 
 ### Read a failure
 
-A failed scenario prints a `timeline` section. It holds every event on one clock, in seconds since the world was made: what the person said, heard, typed and read; each model request (`asked:` with the request's last item) and reply; each desk tool step; each message a desk received, with the task's number and ID (`flights#1 (AST_…) received 'Book a flight to Lisbon'`); kills, restarts, pauses and skips. Below it come the last lines each agent process logged, without WebRTC lines.
+A failed scenario prints a `timeline` section. It holds every event on one clock, in seconds since the delegation was made: what the person said, heard, typed and read; each model request (`asked:` with the request's last item) and reply; each desk tool step; each message a desk received, with the task's number and ID (`flights#1 (AST_…) received 'Book a flight to Lisbon'`); kills, restarts, pauses and skips. Below it come the last lines each agent process logged, without WebRTC lines.
 
 Read it from the end. The assertion says what the test waited for (`the person heard nothing within 20.0 s`). A `FAILED:` line from the director means a scripted model could not act on what it was shown, and says why: the framework did not show it a task ID, a question or a tool it needed. That is a finding about the framework, not about the test. Then find the last event that happened as expected and the first one that did not.
 
@@ -100,12 +100,12 @@ Every wait is bounded at 20 s, and stops at once when a scripted model failed.
 
 ### Write a scenario
 
-A scenario is one linear test body that takes the `world` fixture. It declares the desks, starts a call or a chat, says what the person says and what each desk's tool does, and asserts what the person hears or reads and what each desk received.
+A scenario is one linear test body that takes the `delegation` fixture. It declares the desks, starts a call or a chat, says what the person says and what each desk's tool does, and asserts what the person hears or reads and what each desk received.
 
 ```python
-async def test_q7_a_cut_off_question_is_asked_again(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out to Lisbon?")
@@ -121,9 +121,9 @@ async def test_q7_a_cut_off_question_is_asked_again(world: World) -> None:
 ```
 
 ```python
-async def test_a_desks_question_is_answered_in_text(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.chat() as chat:
+async def test_a_desks_question_is_answered_in_text(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.chat() as chat:
         await chat.send("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day do you fly out?")
@@ -137,11 +137,11 @@ async def test_a_desks_question_is_answered_in_text(world: World) -> None:
 
 Name the test `test_<case>_<behavior>` when it covers a doc case (`test_q7_…`, `test_a12_…`), and `test_<behavior>` otherwise. The result table reads the case ID from the name.
 
-`World`:
+`Delegation`:
 
-- `world.desk(name, inbox="queue", calls=())` declares a desk; see the next section. The world starts on the first `call()`, `chat()` or `thread()`, so declare every desk before that.
-- `async with world.call() as call:` puts the person on a call with the front desk. `async with world.chat() as chat:` has the person write to the front desk's text door.
-- `thread = await world.thread()` makes a conversation that `world.call(thread=thread)` and `world.chat(thread=thread)` share, and that a second call can join after the first one hung up.
+- `delegation.desk(name, inbox="queue", calls=())` declares a desk; see the next section. The delegation starts on the first `call()`, `chat()` or `thread()`, so declare every desk before that.
+- `async with delegation.call() as call:` puts the person on a call with the front desk. `async with delegation.chat() as chat:` has the person write to the front desk's text door.
+- `thread = await delegation.thread()` makes a conversation that `delegation.call(thread=thread)` and `delegation.chat(thread=thread)` share, and that a second call can join after the first one hung up.
 
 The person's words carry what they mean, as keyword arguments of `Call.say` and `Chat.send`. The scripted models act on that meaning; the framework still has to show them everything else.
 
@@ -150,7 +150,7 @@ The person's words carry what they mean, as keyword arguments of `Call.say` and 
 - `reply="..."`: the front desk answers with these words and starts nothing.
 - `unclear=True`: the words could answer several open questions, so the router says unclear.
 
-The models tell intents apart by the exact words and how many times the person said them. Use distinct words for distinct intents. A world can use up to 19 distinct spoken phrases (one tone each); typed words need no tone.
+The models tell intents apart by the exact words and how many times the person said them. Use distinct words for distinct intents. A delegation can use up to 19 distinct spoken phrases (one tone each); typed words need no tone.
 
 `Call`:
 
@@ -175,11 +175,11 @@ The models tell intents apart by the exact words and how many times the person s
 
 ### Add a topology
 
-- **A desk**: `flights = world.desk("flights")`. Every desk is its own process. The front desk can call every desk that no other desk calls.
-- **A chain**: `payments = world.desk("payments")`, then `flights = world.desk("flights", calls=[payments])`. Desks start callees first. In the scenario, `await flight.delegate(payments, "Charge 240 euros for the Lisbon flight")` makes the flights desk's model call the payments desk; `charge = await payments.task()` is the lower task. The person can answer the lower task directly (`answers=charge`); the answer travels through the middle desk by the IDs each model was shown.
-- **Inbox modes**: `world.desk("flights", inbox="live")`, or `"queue"` (the default) or `"batch"`. Use `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` to run one scenario on each. A `queue` or `batch` desk takes one turn at a time: a message for one of its tasks arrives only once the tool of the task before it returned (`ask`, `finish` or `fail`), also when that task was canceled.
-- **The front desk's text inbox**: `world.front_inbox = "live"`, set before the world starts. The default is `"queue"`.
-- **A desk tool that cannot stop**: `world.desk("flights", finishes_when_cancelled=True)` keeps taking its steps after a cancel, as a business step that is already under way.
+- **A desk**: `flights = delegation.desk("flights")`. Every desk is its own process. The front desk can call every desk that no other desk calls.
+- **A chain**: `payments = delegation.desk("payments")`, then `flights = delegation.desk("flights", calls=[payments])`. Desks start callees first. In the scenario, `await flight.delegate(payments, "Charge 240 euros for the Lisbon flight")` makes the flights desk's model call the payments desk; `charge = await payments.task()` is the lower task. The person can answer the lower task directly (`answers=charge`); the answer travels through the middle desk by the IDs each model was shown.
+- **Inbox modes**: `delegation.desk("flights", inbox="live")`, or `"queue"` (the default) or `"batch"`. Use `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` to run one scenario on each. A `queue` or `batch` desk takes one turn at a time: a message for one of its tasks arrives only once the tool of the task before it returned (`ask`, `finish` or `fail`), also when that task was canceled.
+- **The front desk's text inbox**: `delegation.front_inbox = "live"`, set before the delegation starts. The default is `"queue"`.
+- **A desk tool that cannot stop**: `delegation.desk("flights", finishes_when_cancelled=True)` keeps taking its steps after a cancel, as a business step that is already under way.
 
 ### Make the model misbehave for one turn
 
@@ -187,17 +187,17 @@ The default policy answers every request as a sensible model would. To make one 
 
 ```python
 request = {"call": "flights", "arguments": {"request": "Book a flight to Lisbon"}}
-world.override(FRONT, request, request)  # the front desk calls the tool twice in one turn
+delegation.override(FRONT, request, request)  # the front desk calls the tool twice in one turn
 ```
 
-A part is either text or `{"call": tool, "arguments": {...}}`. `world.override(FRONT, ..., router=True)` overrides the front desk's router instead, and a desk's name overrides that desk's model. Each override is used once, by the next request of that agent and role, and one no request used fails the test at teardown; the policy answers every other request.
+A part is either text or `{"call": tool, "arguments": {...}}`. `delegation.override(FRONT, ..., router=True)` overrides the front desk's router instead, and a desk's name overrides that desk's model. Each override is used once, by the next request of that agent and role, and one no request used fails the test at teardown; the policy answers every other request.
 
 ### Cross a long timer and inject a failure
 
-- `await world.skip(seconds)` moves the host clock of every agent process forward at once, in 2 s steps, so leases and timeouts expire as they would after that long; storage reads the same clock. Skip only after every process and session the scenario needs is up: a clock created after a skip does not see it. Name the timer you cross with a constant that points at its source.
-- `await world.kill(desk)` crashes the desk's process; `await world.restart(desk)` starts it again with its data, at the same address. Pass `FRONT` (from `framework/world.py`) for the front desk.
-- `world.pause(desk)` freezes its processes, as a hung host: its connections stay open and nothing answers. `world.resume(desk)` wakes them.
-- `world.shut_down(desk)` starts a clean shutdown, as a deployment's stop does; `await world.exited(desk)` waits for its end.
+- `await delegation.skip(seconds)` moves the host clock of every agent process forward at once, in 2 s steps, so leases and timeouts expire as they would after that long; storage reads the same clock. Skip only after every process and session the scenario needs is up: a clock created after a skip does not see it. Name the timer you cross with a constant that points at its source.
+- `await delegation.kill(desk)` crashes the desk's process; `await delegation.restart(desk)` starts it again with its data, at the same address. Pass `FRONT` (from `framework/delegation/__init__.py`) for the front desk.
+- `delegation.pause(desk)` freezes its processes, as a hung host: its connections stay open and nothing answers. `delegation.resume(desk)` wakes them.
+- `delegation.shut_down(desk)` starts a clean shutdown, as a deployment's stop does; `await delegation.exited(desk)` waits for its end.
 
 ### Rules a scenario follows
 
@@ -207,12 +207,12 @@ A part is either text or `{"call": tool, "arguments": {...}}`. `world.override(F
 4. **A model sees only what the framework shows it.** Give the person's intent through `starts=`, `answers=`, `changes=`, `cancels=` and `reply=`. Never hand a model a task ID or a question; if the framework did not show it, the scenario fails there, and that is the finding.
 5. **A desk tool does not help the framework.** A tool reports progress only when the scenario says `task.update(...)`; by default it waits silently, as a slow backend does.
 6. **No xfail.** A scenario that fails is red in the result table; the red rows are the work left.
-7. **One timeline.** Drive everything through `World`, `Call`, `Chat`, `Desk` and `Task`, so each event lands on the timeline a failure prints.
+7. **One timeline.** Drive everything through `Delegation`, `Call`, `Chat`, `Desk` and `Task`, so each event lands on the timeline a failure prints.
 8. **Write what the contract says.** Assert the behavior `docs/delegation.md` requires, through what the person hears or reads, what a desk received and the task state in a desk's store; never through logs or model wording.
 9. **A red stays red.** When a scenario fails for a framework reason, do not weaken its assertion, add a wait or teach the policy a trick to make it pass. Report the cause.
 10. **Do not pin what the contract leaves open.** Where the contract says Unspecified or leaves an order or a wording to the model, accept every allowed outcome or leave it out of the assertion. When a scenario has to state one allowed choice to exercise it, mark it `@pytest.mark.choice("<clause and what it leaves open>")`. A red `choice` row is a question for the contract, not a defect.
 
-Starting a world is the only step that is ever repeated: a front desk whose worker exits before it registers starts once more, and the timeline says so. Nothing after a scenario's first step is retried.
+Starting a delegation is the only step that is ever repeated: a front desk whose worker exits before it registers starts once more, and the timeline says so. Nothing after a scenario's first step is retried.
 
 ## Live conversation evaluations
 
@@ -268,9 +268,9 @@ These are model-quality evaluations, not required correctness CI.
 | `test_framework.py` | Conversation restart, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
 | `test_tool_delivery.py` | Unawaited exact output crosses two A2A hops into received voice audio once; silent Working status and one original business effect/result | Scripted LLM/routing with explicit tone TTS; real app processes, SQLite, HTTP/SSE and isolated SFU |
 | `test_delegation_voice.py` | `examples/delegation-voice` itself: progress, a question, read-back and the exact job ID heard once; small talk while a job works; ambiguous, partial and combined answers across concurrent tasks; corrections; a refused read-back; merged text messages; cancelling one task | The unmodified example under a provider mode (scripted models, tone speech); the configured project's rooms, endpoint routing and AgentDB |
-| `test_delegation_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each desk's tool does step by step, what the person hears and what each desk received; a failure prints the merged timeline (`framework/world.py`, `framework/director.py`, `framework/policy.py`, `apps/world.py`) | Real front desk and desk processes, SQLite, A2A and isolated SFU audio; every model and desk tool step answered by the test's director with real latency, acting only on what each request shows |
+| `test_delegation_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each desk's tool does step by step, what the person hears and what each desk received; a failure prints the merged timeline (`framework/delegation/`, `apps/delegation_agent.py`) | Real front desk and desk processes, SQLite, A2A and isolated SFU audio; every model and desk tool step answered by the test's director with real latency, acting only on what each request shows |
 | `test_delegation_text.py` | The same delegation scenarios over the front desk's text door, and a call and text on one thread: what the person reads from each streamed reply, what each desk received | As `test_delegation_call.py`; the person writes through the public `AgentClient` with a thread grant |
-| `test_delegation_recovery.py` | Delegation through failure and recovery: a desk killed, paused or shut down mid-task, the front desk restarted, a call redialed, a model that names a bad task or calls the tool twice; `World.skip` moves the host clock of every process at once to cross lease, queue and request timers | As `test_delegation_call.py`; a restarted process keeps its address and data, and a paused one is stopped with `SIGSTOP` |
+| `test_delegation_recovery.py` | Delegation through failure and recovery: a desk killed, paused or shut down mid-task, the front desk restarted, a call redialed, a model that names a bad task or calls the tool twice; `Delegation.skip` moves the host clock of every process at once to cross lease, queue and request timers | As `test_delegation_call.py`; a restarted process keeps its address and data, and a paused one is stopped with `SIGSTOP` |
 | `test_stock_a2a.py` | Remote Message replies and input-required continuation after frontend restart | A stock A2A SDK server in a separate process; ordinary frontend, scripted model, real HTTP/SSE and SQLite |
 | `test_adk.py` | The same RemoteAgent frontend runs an ADK agent and its tool | Pinned ADK and A2A SDK in a separate environment/process; scripted inference, real server and HTTP transport |
 | `test_delegation_live_models.py` | Intent routing, grouped remote questions, partial responses and spoken continuation after a side question | Opt-in real frontend and routing models; stock A2A peer processes, real HTTP/SSE and isolated SFU audio |
