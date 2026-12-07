@@ -14,10 +14,19 @@ TokenizeCallable = Callable[[str], list[str] | list[tuple[str, int, int]]]
 # the tag name must start with a letter so "<5>" / "<3 wins>" are not counted as
 # tags — _has_unclosed_xml_tags applies the same name rule to incomplete tags
 # (all TTS markup tags are letter-named)
-_XML_NAME_RE = re.compile(r"[A-Za-z][\w:-]*")
-_XML_ATTR_NAME_RE = re.compile(r"[A-Za-z_:][\w:.-]*")
+# XML 1.0 NameStartChar and NameChar. Element candidates retain the narrower
+# ASCII initial-letter rule so literal speech such as "<α>" still streams.
+_XML_NAME_START = (
+    r":A-Z_a-z\xC0-\xD6\xD8-\xF6\xF8-\u02FF\u0370-\u037D\u037F-\u1FFF"
+    r"\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF"
+    r"\uFDF0-\uFFFD\U00010000-\U000EFFFF"
+)
+_XML_NAME_TAIL = rf"[{_XML_NAME_START}.0-9\xB7\u0300-\u036F\u203F-\u2040-]*"
+_XML_NAME_RE = re.compile(rf"[A-Za-z]{_XML_NAME_TAIL}")
+_XML_ATTR_NAME_RE = re.compile(rf"[{_XML_NAME_START}]{_XML_NAME_TAIL}")
 _XML_TAG_RE = re.compile(
-    r"""<(/?)([A-Za-z][\w:-]*)(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(/?)\s*>"""
+    rf"<(/?)({_XML_NAME_RE.pattern})"
+    rf"""(?:\s+{_XML_ATTR_NAME_RE.pattern}\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(/?)\s*>"""
 )
 
 

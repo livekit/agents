@@ -7,6 +7,7 @@ from livekit.agents.tokenize.token_stream import (
     _XML_TAG_RE,
     BufferedTokenStream,
     _has_unclosed_xml_tags,
+    _xml_wrap_tokenizer,
 )
 
 pytestmark = pytest.mark.unit
@@ -145,3 +146,16 @@ async def test_compact_comparisons_and_delivery_tags_emit_before_flush() -> None
         assert (await asyncio.wait_for(anext(stream), timeout=1)).token == second
     finally:
         await stream.aclose()
+
+
+@pytest.mark.parametrize(
+    ("name", "attribute"),
+    [("voice.style", "label"), ("prosody", "étiquette"), ("voice.style", "a\u0301")],
+)
+def test_xml_wrapper_keeps_sentences_together(name: str, attribute: str) -> None:
+    prefix = f'<{name} {attribute}="calme'
+    opening = prefix + '">'
+    text = f"{opening}First sentence. Second sentence.</{name}>"
+    assert _has_unclosed_xml_tags(prefix)
+    assert _has_unclosed_xml_tags(opening + "First sentence.")
+    assert _xml_wrap_tokenizer(_split_sentences)(text) == [(text, 0, len(text))]
