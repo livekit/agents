@@ -26,6 +26,7 @@ async def test_internal_reconnect_reanchors_audio_clock(monkeypatch):
     ("start", "end", "expected"),
     [(1.0, 1.0, (1.0, 1.0)), (1.0, 1.003, (6.0, 6.003)), (0.997, 0.999, (0.997, 0.999))],
 )
+@pytest.mark.no_concurrent
 async def test_utterance_metadata_stays_on_the_provider_clock(start, end, expected, monkeypatch):
     import time
     from types import SimpleNamespace

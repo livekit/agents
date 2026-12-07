@@ -752,6 +752,8 @@ class SpeechStream(stt.SpeechStream):
                         commits_completed.clear()
                         if self._input_ch.closed and self._input_ch.empty():
                             drain_started.set()
+                        # Counted before the send: the final can arrive while it is awaited.
+                        self._unanswered_commits += 1
                         await ws.send_str(
                             json.dumps(
                                 {
@@ -762,7 +764,6 @@ class SpeechStream(stt.SpeechStream):
                                 }
                             )
                         )
-                        self._unanswered_commits += 1
                         uncommitted_samples = 0
                         has_ended = False
 

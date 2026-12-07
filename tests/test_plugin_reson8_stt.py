@@ -1246,10 +1246,11 @@ async def test_update_options_mid_turn_abandons_that_turn(
         await stream.aclose()
 
 
-async def test_a_reconnect_keeps_audio_that_has_not_been_sent_yet(
-    reson8_server: StartServer, client_session: aiohttp.ClientSession
+@pytest.mark.parametrize("audio_after", [True, False], ids=["next-frame", "flush-only"])
+async def test_a_reconnect_drops_the_partial_chunk_the_old_connection_read(
+    reson8_server: StartServer, client_session: aiohttp.ClientSession, audio_after: bool
 ) -> None:
-    """A partial 100ms chunk already taken off the input must survive the redial."""
+    """Audio is not replayed: the new connection's clock starts at the next frame it reads."""
     server = await reson8_server()
     stream = _stt(server.base_url, client_session).stream(conn_options=NO_RETRY)
 
@@ -1261,13 +1262,14 @@ async def test_a_reconnect_keeps_audio_that_has_not_been_sent_yet(
 
         stream.update_options(language="de")
         await _until(lambda: server.connections == 2)
-        stream.push_frame(_frame(samples=800))
+        if audio_after:
+            stream.push_frame(_frame(samples=800))
         stream.flush()
         await _until(lambda: bool(server.text))
     finally:
         await stream.aclose()
 
-    assert sum(len(chunk) for chunk in server.audio) == 800 * 2 * 2
+    assert sum(len(chunk) for chunk in server.audio) == (800 * 2 if audio_after else 0)
 
 
 async def test_a_dropped_socket_closes_out_the_open_turn(

@@ -325,6 +325,9 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
         drain_started = asyncio.Event()
         close_sent = asyncio.Event()
         recv_ended = False
+        # Under client_flush the server answers each flush with one final. A flush
+        # this socket took but did not answer is answered locally when it ends.
+        unanswered_flushes = 0
 
         async def _send() -> None:
             # LiveKit resamples to SAMPLE_RATE for us; the chunker only re-chunks.
@@ -337,7 +340,11 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             )
 
             async def send_item(item: bytes | None) -> None:
+                nonlocal unanswered_flushes
                 if item is None:
+                    # Counted before the send: the final can arrive while it is awaited.
+                    if self._opts.segmentation_mode == "client_flush":
+                        unanswered_flushes += 1
                     await ws.send_str(json.dumps({"type": "input_audio_buffer.flush"}))
                     return
                 await ws.send_str(
@@ -385,7 +392,7 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             close_sent.set()
 
         async def _recv() -> None:
-            nonlocal recv_ended
+            nonlocal recv_ended, unanswered_flushes
             try:
                 monitor = utils.aio.WebSocketMonitor(
                     ws, liveness_timeout=self._conn_options.liveness_timeout
@@ -440,6 +447,7 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                         # answer its flush, close the turn its partials opened and
                         # keep reading.
                         self._failed_turns += 1
+                        unanswered_flushes = max(unanswered_flushes - 1, 0)
                         logger.warning(
                             "Baseten STT could not transcribe turn %s: %s",
                             event.get("turn_id"),
@@ -470,6 +478,8 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     text = "".join(s.get("text", "") for s in segments).strip()
                     is_final = kind == "transcription.done"
                     self._mark_provider_progress()
+                    if is_final and event.get("ended_by") != "max_turn_length":
+                        unanswered_flushes = max(unanswered_flushes - 1, 0)
                     # Leaving out partial_interval_s is how partials are turned off,
                     # but a deployment may send them anyway; interim_results=False
                     # is a promise to the caller, so it is kept here too.
@@ -526,7 +536,15 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             raise APIConnectionError() from e
         finally:
             await ws.close()
-            # Audio is not replayed, so the next socket cannot continue this turn.
+            # Audio is not replayed, so the next socket cannot answer this socket's
+            # flushes or continue its turn.
+            for _ in range(unanswered_flushes):
+                self._event_ch.send_nowait(
+                    stt_module.SpeechEvent(
+                        type=stt_module.SpeechEventType.FINAL_TRANSCRIPT,
+                        alternatives=[self._speech_data({}, [], "")],
+                    )
+                )
             if self._speaking:
                 self._speaking = False
                 self._event_ch.send_nowait(

@@ -682,7 +682,9 @@ async def test_reconnect_starts_at_unread_audio_and_keeps_session_times(pause_s:
     finals = [
         ev.alternatives[0] for ev in events if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT
     ]
-    assert [f.text for f in finals] == ["hello world", "hello world"]
+    # turn 2's flush, lost with the first socket, is answered with an empty final
+    assert [f.text for f in finals] == ["hello world", "", "hello world"]
+    finals = [f for f in finals if f.text]
     # turn 1 starts at 41 s and turn 3 at 45 s plus the pause, give or take the
     # wakeups with real time; words start 0.5 s into each turn
     turn_starts = [first - session_start, turn_3 - session_start]
@@ -718,6 +720,30 @@ async def test_drop_mid_turn_ends_the_open_turn() -> None:
         stt.SpeechEventType.INTERIM_TRANSCRIPT,
         stt.SpeechEventType.FINAL_TRANSCRIPT,
         stt.SpeechEventType.END_OF_SPEECH,
+    ]
+
+
+async def test_client_flush_drop_answers_the_flush_the_socket_took() -> None:
+    # under client_flush each flush gets one final; the next socket cannot answer a
+    # flush the dropped one took, so it is answered with an empty final
+    server = _FakeStreamingV2Server("partial_then_drop")
+    stream = _v2_stream(server, max_retry=1, segmentation_mode="client_flush")
+    stream.push_frame(_silence(1600))
+    stream.flush()
+    await wait_until(lambda: server.connections == 2)
+    stream.push_frame(_silence(1600))
+    stream.end_input()
+    events = await _collect(stream)
+
+    assert [(ev.type, ev.alternatives[0].text if ev.alternatives else None) for ev in events] == [
+        (stt.SpeechEventType.START_OF_SPEECH, None),
+        (stt.SpeechEventType.INTERIM_TRANSCRIPT, "hel"),
+        (stt.SpeechEventType.FINAL_TRANSCRIPT, ""),
+        (stt.SpeechEventType.END_OF_SPEECH, None),
+        (stt.SpeechEventType.START_OF_SPEECH, None),
+        (stt.SpeechEventType.INTERIM_TRANSCRIPT, "hel"),
+        (stt.SpeechEventType.FINAL_TRANSCRIPT, "hello world"),
+        (stt.SpeechEventType.END_OF_SPEECH, None),
     ]
 
 

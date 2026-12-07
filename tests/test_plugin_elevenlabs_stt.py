@@ -919,6 +919,46 @@ async def test_flush_without_new_audio_is_answered_without_a_commit() -> None:
         await collector
 
 
+async def test_final_received_during_the_commit_send_answers_that_commit() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(ws)
+    events: list[stt.SpeechEvent] = []
+
+    def finals() -> list[str]:
+        return [
+            e.alternatives[0].text for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        ]
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    record_send = ws.send_str
+
+    async def send_str(data: str) -> None:
+        await record_send(data)
+        if json.loads(data)["commit"]:
+            # Scribe answers before the send returns
+            ws.received.put_nowait(_committed_transcript("hello"))
+            ws.received.put_nowait(_committed_transcript("hello", with_timestamps=True))
+            await _wait_until(lambda: finals() == ["hello"])
+
+    ws.send_str = send_str  # type: ignore[method-assign]
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(_MIN_COMMIT_MS))
+        stream.flush()
+        await _wait_until(lambda: finals() == ["hello"])
+
+        # no commit is outstanding, so a flush without new audio is answered at once
+        stream.flush()
+        await _wait_until(lambda: finals() == ["hello", ""])
+        assert sum(msg["commit"] for msg in ws.sent) == 1
+    finally:
+        await stream.aclose()
+        await collector
+
+
 async def test_word_times_leave_out_the_silence_padding_a_short_commit() -> None:
     ws = _FakeWS()
     stream = _live_stream(ws, include_timestamps=True)

@@ -663,8 +663,8 @@ class SpeechStream(stt.RecognizeStream):
         # once the server confirms the turn ended
         self._candidate: SpeechData | None = None
         self._speech_duration = 0.0
-        # outlives a reconnect on purpose: a fresh one would strand the bytes
-        # already taken off _input_ch but not yet big enough to send
+        # cleared on each connection: a partial chunk was read on the old connection's
+        # clock, and audio is not replayed on the next one
         self._audio_bstream = utils.audio.AudioByteStream(
             sample_rate=opts.audio.sample_rate,
             num_channels=opts.audio.num_channels,
@@ -856,6 +856,7 @@ class SpeechStream(stt.RecognizeStream):
             self._candidate = None
             self._turn_ended.clear()
             self._audio_sent = False
+            self._audio_bstream.clear()
 
             try:
                 ws = await self._connect_ws()
