@@ -270,6 +270,23 @@ async def test_gateway_error_is_a_translation_error() -> None:
         await session.aclose()
 
 
+async def test_fatal_gateway_error_still_closes_the_session() -> None:
+    gateway = _Gateway()
+    session, socket = await _connected(gateway)
+    errors: list[TranslationModelError] = []
+    session.on("error", errors.append)
+    socket.reply(
+        "error",
+        error={"type": "insufficient_quota", "code": "insufficient_quota", "message": "quota"},
+    )
+    await _until(lambda: errors)
+    assert not errors[-1].recoverable
+
+    await asyncio.wait_for(session.aclose(), timeout=1.0)
+    with pytest.raises(StopAsyncIteration):
+        await _next(session.audio_stream)
+
+
 def test_model_reports_its_capabilities() -> None:
     model = inference.TranslationModel(
         _MODEL, target_language="es", api_key="key", api_secret="secret"

@@ -163,12 +163,16 @@ class TranslationModelSession(_TranslationModelSession[Any]):
         if self._closing:
             return
         self._closing = True
-        await self._rt.aclose()
-        self._generation_ch.close()
-        # a failure was already logged
-        with contextlib.suppress(Exception):
-            await self._forward_atask
-        self._audio_ch.close()
+        try:
+            # a failure that ended the session was already emitted as an error
+            with contextlib.suppress(Exception):
+                await self._rt.aclose()
+        finally:
+            self._generation_ch.close()
+            # a failure was already logged
+            with contextlib.suppress(Exception):
+                await self._forward_atask
+            self._audio_ch.close()
 
     @utils.log_exceptions(logger=logger)
     async def _forward_generations(self) -> None:
