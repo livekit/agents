@@ -226,9 +226,9 @@ class Delegation:
         self.e2e, self.director = e2e, director
         self.apps: dict[str, RunningApp] = {}
         self.front_inbox = "queue"  # the inbox of the front desk's text door, set before it starts
-        # every agent runs against the configured project and its AgentDB, set before it starts
-        self.project = False
-        self._project_threads: list[str] = []  # deleted at the end
+        # every agent runs on LiveKit Cloud, in the configured project, set before it starts
+        self.cloud = False
+        self._cloud_threads: list[str] = []  # deleted at the end
 
     def desk(
         self,
@@ -317,13 +317,13 @@ class Delegation:
             thread = (await storage.threads.create_thread(scope=SCOPE)).thread_id
         finally:
             await storage.aclose()
-        if self.project:
-            self._project_threads.append(thread)
+        if self.cloud:
+            self._cloud_threads.append(thread)
         return thread
 
     def _storage(self, app: RunningApp) -> Storage:
-        """A client of `app`'s thread store: the project's AgentDB, or its SQLite directory."""
-        if self.project:
+        """A client of `app`'s thread store: AgentDB on LiveKit Cloud, or its SQLite directory."""
+        if self.cloud:
             return AgentDBStorage()
         return SQLiteStorage(directory=Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default")
 
@@ -355,11 +355,11 @@ class Delegation:
 
     async def _start(self) -> RunningApp:
         """Every desk in its own process, callees first, then the front desk with the desks
-        nobody else calls; the project mode skips without the project's variables."""
-        if self.project:
+        nobody else calls; the cloud mode skips without the configured project's variables."""
+        if self.cloud:
             names = ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
             if missing := [name for name in names if not os.environ.get(name)]:
-                pytest.skip(f"the project mode needs {', '.join(missing)}")
+                pytest.skip(f"the cloud mode needs {', '.join(missing)}")
         started: dict[str, RunningApp] = {}
         waiting = [desk for desk in self.director.desks.values() if desk.worker is None]
         while waiting:
@@ -404,27 +404,23 @@ class Delegation:
                 }
                 for called in hosted
             ],
-            "project": self.project,
+            "cloud": self.cloud,
             "director": self.director.url,
         }
         env = {"E2E_DELEGATION": json.dumps(delegation)}
-        if not self.project:
+        if not self.cloud:
             # the front desk's text door registers over WebTransport, self-signed on the local SFU
             env["LIVEKIT_WORKER_INSECURE"] = "1"
         voice = role == "front"
         try:
-            app = await self.e2e.start_app(
-                DELEGATION_APP, env=env, voice=voice, project=self.project
-            )
+            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice, project=self.cloud)
         except RuntimeError as error:
             if not voice:
                 raise
             # a worker that exited before it registered starts once more, before anything happened
             reason = str(error).strip().splitlines()[-1][:300]
             self.director.timeline.add(name, f"never registered, starting again: {reason}")
-            app = await self.e2e.start_app(
-                DELEGATION_APP, env=env, voice=voice, project=self.project
-            )
+            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice, project=self.cloud)
         self.apps[name] = app
         for served in ([] if desk is None else [desk]) + hosted:
             served.storage = functools.partial(self._storage, app)
@@ -432,12 +428,12 @@ class Delegation:
         return app
 
     async def aclose(self) -> None:
-        """Delete the conversations it made in the project's AgentDB."""
-        if not self._project_threads:
+        """Delete the conversations it made in AgentDB on LiveKit Cloud."""
+        if not self._cloud_threads:
             return
         storage = AgentDBStorage()
         try:
-            for thread in self._project_threads:
+            for thread in self._cloud_threads:
                 async with asyncio.timeout(REQUEST_SECONDS):
                     try:
                         await storage.threads.delete_thread(thread)

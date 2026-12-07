@@ -1,5 +1,5 @@
-"""A delegation through the configured project (`LIVEKIT_URL`, key and secret): its rooms,
-endpoint routing and AgentDB. Without the project's variables the test skips."""
+"""A delegation on LiveKit Cloud, through the configured project (`LIVEKIT_URL`, key and
+secret): its rooms, endpoint routing and AgentDB. Without those variables the test skips."""
 
 from .framework.delegation import FRONT, Delegation
 
@@ -11,7 +11,7 @@ QUIET_SECONDS = 5.0
 async def test_a_call_hears_once_the_result_of_a_desk_in_the_front_desks_worker(
     delegation: Delegation,
 ) -> None:
-    delegation.project = True
+    delegation.cloud = True
     flights = delegation.desk("flights", worker=FRONT)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
