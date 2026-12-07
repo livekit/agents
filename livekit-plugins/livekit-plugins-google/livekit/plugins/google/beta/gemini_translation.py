@@ -49,7 +49,7 @@ from livekit.agents.utils import audio as audio_utils, is_given
 from ..log import logger
 from ..version import __version__
 
-GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview"]
+GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview", "gemini-4-live-translate"]
 
 DEFAULT_TRANSLATION_MODEL = "gemini-3.5-live-translate-preview"
 # the model is served from the global endpoint only on Vertex AI
@@ -558,9 +558,13 @@ class GeminiTranslationSession(TranslationModelSession[None]):
                     self._emit_error(e, recoverable=True)
                     retry_interval = self._opts.conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        f"Gemini Live translation connection failed, retrying in {retry_interval}s",
+                        "Gemini Live translation connection failed, retrying",
                         exc_info=e,
-                        extra={"attempt": self._num_retries, "max_retries": max_retries},
+                        extra={
+                            "attempt": self._num_retries,
+                            "max_retries": max_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                     )
                     await asyncio.sleep(retry_interval)
                     self._num_retries += 1

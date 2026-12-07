@@ -4995,9 +4995,8 @@ async def test_model_selection_is_independent_for_each_model(
     finally:
         await session.aclose()
     # the startup log names each model's source, so users know which quotas AMD uses
-    [record] = [r for r in caplog.records if r.getMessage().startswith("amd initialized with")]
-    # a non-default source names the message
-    assert record.getMessage() == "amd initialized with session models"
+    [record] = [r for r in caplog.records if r.getMessage() == "initialized AMD models"]
+    assert record.model_source == "session"
     if inherited == "llm":
         assert (record.llm, record.llm_source) == ("unknown/unknown", "session")
         assert record.stt_source == "default"

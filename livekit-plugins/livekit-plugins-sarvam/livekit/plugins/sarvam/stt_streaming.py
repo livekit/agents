@@ -39,8 +39,10 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.utils.misc import is_given
 
 from ._utils import KEYTERMS_MODELS, PeriodicCollector, merge_keyterms, validate_keyterms
@@ -582,6 +584,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._eos_emitted_for_utterance = False
         self._stream_started_at = time.time()
         self._audio_position = 0.0
+        # (start, duration) of each keepalive silence on Sarvam's audio clock
+        self._keepalive_silence: list[tuple[float, float]] = []
         self._local_audio_duration = 0.0
         self._total_reported_audio_duration = 0.0
         self._server_audio_duration_reported = False
@@ -691,7 +695,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 self._logger.warning(
                     "Sarvam realtime STT switched to manual endpointing without an external VAD; "
                     "turns will not be delimited unless the agent framework flushes the stream. "
-                    "Configure a VAD on the AgentSession to receive end-of-turn boundaries.",
+                    "Configure a VAD on the AgentSession to receive end-of-turn boundaries",
                     extra=self._build_log_context(),
                 )
             self._pending_endpointing = opts.endpointing
@@ -852,29 +856,31 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 # Give the metrics monitor a chance to consume the usage event before
                 # super().aclose() cancels it.
                 await asyncio.sleep(0)
+        finally:
+            await super().aclose()
             if self._ws and not self._ws.closed:
                 await self._ws.close()
-        finally:
             self._ws = None
-            await super().aclose()
 
     async def _run(self) -> None:
         # A single connection attempt: a new connection is a new Sarvam session, which
         # would lose the open utterance and the audio already sent, so the stream never
         # reconnects on its own (`stream()` also forces max_retry=0).
         ws: aiohttp.ClientWebSocketResponse | None = None
+        self._drain_started = asyncio.Event()
+
+        async def receive(socket: aiohttp.ClientWebSocketResponse) -> None:
+            await self._process_messages(socket)
+
         try:
             ws = await self._connect_ws()
             self._ws = ws
             self._last_audio_sent_at = time.monotonic()
-            tasks = [
+            await self._run_connection_tasks(
                 asyncio.create_task(self._process_audio(ws)),
-                asyncio.create_task(self._process_messages(ws)),
-            ]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                await utils.aio.gracefully_cancel(*tasks)
+                asyncio.create_task(receive(ws)),
+                drain_started=self._drain_started,
+            )
         except asyncio.TimeoutError as e:
             raise APITimeoutError("Timed out connecting to Sarvam realtime STT") from e
         except aiohttp.ClientResponseError as e:
@@ -929,37 +935,28 @@ class RealtimeSpeechStream(stt.SpeechStream):
         ws: Any,
         payload: dict[str, Any],
     ) -> bool:
-        """Send a JSON control message, tolerating a peer that already closed.
-
-        Returns:
-            Whether the payload reached the socket.
-        """
-        if ws.closed:
+        if self._session_ended:
             return False
-
         try:
+            if ws.closed:
+                raise APIConnectionError("Sarvam realtime STT connection closed before send")
             await ws.send_str(json.dumps(payload))
-        except (aiohttp.ClientConnectionResetError, ConnectionError):
-            self._logger.debug(
-                "Sarvam realtime STT WebSocket closed before send completed",
-                extra={**self._build_log_context(), "payload": payload},
-            )
-            return False
+        except (aiohttp.ClientError, ConnectionError) as e:
+            raise APIConnectionError("Sarvam realtime STT control write failed") from e
         return True
 
     async def _safe_send_bytes(self, ws: Any, payload: bytes) -> None:
-        if ws.closed:
+        if self._session_ended:
             return
 
         self._last_audio_sent_at = time.monotonic()
 
         try:
+            if ws.closed:
+                raise APIConnectionError("Sarvam realtime STT connection closed before send")
             await ws.send_bytes(payload)
-        except (aiohttp.ClientConnectionResetError, ConnectionError):
-            self._logger.debug(
-                "Sarvam realtime STT WebSocket closed before audio send completed",
-                extra={**self._build_log_context(), "payload_bytes": len(payload)},
-            )
+        except (aiohttp.ClientError, ConnectionError) as e:
+            raise APIConnectionError("Sarvam realtime STT audio write failed") from e
 
     async def _send_pending_config_update(self, ws: Any) -> None:
         payload = self._pending_config_update
@@ -977,38 +974,18 @@ class RealtimeSpeechStream(stt.SpeechStream):
             "User-Agent": USER_AGENT,
         }
         self._logger.debug(
-            "Connecting to Sarvam realtime STT WebSocket", extra=self._build_log_context()
+            "connecting to Sarvam realtime STT WebSocket", extra=self._build_log_context()
         )
         try:
             ws = await asyncio.wait_for(
                 self._session.ws_connect(ws_url, headers=headers, autoping=False),
                 self._conn_options.timeout,
             )
-        except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
-            self._logger.error(
-                "Failed to connect to Sarvam realtime STT WebSocket",
-                extra={**self._build_log_context(), "error": str(e), "lk.pii.url": ws_url},
-                exc_info=True,
-            )
+        except (aiohttp.ClientConnectorError, asyncio.TimeoutError):
             raise
-        except aiohttp.ClientResponseError as e:
-            self._logger.error(
-                "Sarvam realtime STT WebSocket handshake failed",
-                extra={
-                    **self._build_log_context(),
-                    "error": e.message,
-                    "status_code": e.status,
-                    "lk.pii.url": ws_url,
-                },
-                exc_info=True,
-            )
+        except aiohttp.ClientResponseError:
             raise
         except Exception as e:
-            self._logger.error(
-                "Unexpected Sarvam realtime STT WebSocket connection error",
-                extra={**self._build_log_context(), "error": str(e), "lk.pii.url": ws_url},
-                exc_info=True,
-            )
             raise APIConnectionError("failed to connect to Sarvam realtime STT") from e
         self._logger.debug(
             "Sarvam realtime STT WebSocket connected", extra=self._build_log_context()
@@ -1025,14 +1002,29 @@ class RealtimeSpeechStream(stt.SpeechStream):
         metered like any other audio.
         """
         self._logger.debug(
-            "No audio for a while, sending silence to keep the Sarvam stream open",
+            "no audio for a while, sending silence to keep the Sarvam stream open",
             extra=self._build_log_context(),
         )
         chunk = np.zeros(samples_per_channel, dtype=np.int16).tobytes()
         duration = samples_per_channel / self._opts.sample_rate
         self._audio_duration_collector.push(duration)
+        self._keepalive_silence.append((self._audio_position, duration))
         self._audio_position += duration
         await self._safe_send_bytes(ws, _encode_pcm_for_wire(self._opts.encoding, chunk))
+
+    def _input_audio_time(self, audio_time: float) -> float:
+        """Remove keepalive silence from a position on Sarvam's audio clock.
+
+        Sarvam counts keepalive silence as audio, but the caller never sent it, so a
+        position after it is later than in the input by the silence sent before it. A
+        position inside the silence maps to where the silence was sent.
+        """
+        removed = 0.0
+        for start, duration in self._keepalive_silence:
+            if audio_time <= start:
+                break
+            removed += min(audio_time - start, duration)
+        return audio_time - removed
 
     @utils.log_exceptions(logger=logger)
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -1100,6 +1092,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         self._emit_local_usage_fallback()
         if not self._session_ended:
+            self._drain_started.set()
             await self._safe_send_str(ws, {"event": "end"})
 
     @utils.log_exceptions(logger=logger)
@@ -1108,40 +1101,35 @@ class RealtimeSpeechStream(stt.SpeechStream):
             ws, liveness_timeout=self._conn_options.liveness_timeout
         )
         while True:
-            msg = await monitor.receive()
+            try:
+                msg = await monitor.receive()
+            except WebSocketCloseError as e:
+                # the monitor raises for standard close codes; keep Sarvam's meaning for them
+                raise self._error_from_close(e.close_code, e.body) from None
             if msg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     await self._handle_message(json.loads(msg.data))
                 except json.JSONDecodeError as e:
                     if _looks_like_error_text(msg.data):
-                        self._logger.error(
-                            "Sarvam realtime STT non-JSON error message",
-                            extra={**self._build_log_context(), "raw_message": msg.data},
-                        )
                         raise APIStatusError(
                             message=f"Sarvam realtime STT non-JSON error message: {msg.data}",
                             request_id=self._request_id or None,
                             body={"raw_message": msg.data},
                         ) from e
-                    self._logger.warning(
-                        "Invalid JSON received from Sarvam realtime STT",
-                        extra={**self._build_log_context(), "raw_data": msg.data},
+                    self._logger.debug(
+                        "ignored invalid JSON from Sarvam realtime STT",
+                        extra={**self._build_log_context(), "lk.pii.event_payload": msg.data},
+                        exc_info=e,
                     )
                     continue
                 if self._session_ended:
                     break
-            elif msg.type == aiohttp.WSMsgType.ERROR:
-                self._logger.error(
-                    "Sarvam realtime STT WebSocket error",
-                    extra={**self._build_log_context(), "raw_message": msg.data},
-                )
-                raise APIConnectionError(f"Sarvam realtime STT WebSocket error: {msg.data}")
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSED,
                 aiohttp.WSMsgType.CLOSE,
                 aiohttp.WSMsgType.CLOSING,
             ):
-                close_code = ws.close_code if ws.close_code is not None else msg.data
+                close_code = msg.data if isinstance(msg.data, int) else ws.close_code
                 close_reason = msg.extra
                 if self._session_ended and close_code in (1000, 1001, None):
                     self._flush_terminal_utterance()
@@ -1159,17 +1147,17 @@ class RealtimeSpeechStream(stt.SpeechStream):
                         "close_reason": close_reason,
                     },
                 )
-                raise self._status_error_from_close(close_code, close_reason)
+                raise self._error_from_close(close_code, close_reason)
             else:
                 self._logger.debug(
-                    "Unknown Sarvam realtime STT WebSocket message type",
+                    "unknown Sarvam realtime STT WebSocket message type",
                     extra={**self._build_log_context(), "message_type": str(msg.type)},
                 )
 
-    def _status_error_from_close(self, close_code: object, close_reason: object) -> APIStatusError:
-        status_code = int(close_code) if isinstance(close_code, int) else -1
+    def _error_from_close(self, close_code: object, close_reason: object) -> WebSocketCloseError:
+        code = int(close_code) if isinstance(close_code, int) else None
         retryable = close_code == 1013
-        message = f"Sarvam realtime STT WebSocket closed unexpectedly: {close_reason}"
+        message = "Sarvam realtime STT WebSocket closed unexpectedly"
         if close_code == 1003:
             message = "Sarvam realtime STT authentication, quota, or rate limit error"
         elif close_code == 1008:
@@ -1177,18 +1165,12 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif close_code == 1013:
             message = "Sarvam realtime STT backend temporarily unavailable"
         elif close_code == 4000:
-            message = f"Sarvam realtime STT rejected the session: {close_reason}"
+            message = "Sarvam realtime STT rejected the session"
 
-        return APIStatusError(
-            message=message,
-            status_code=status_code,
-            request_id=self._request_id or None,
-            body={
-                "close_code": close_code,
-                "close_reason": close_reason,
-            },
-            retryable=retryable,
-        )
+        error = WebSocketCloseError(code, close_reason if isinstance(close_reason, str) else None)
+        error.message = message
+        error.retryable = retryable
+        return error
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
         event = data.get("event")
@@ -1234,8 +1216,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
             return
         else:
             self._logger.debug(
-                "Unknown Sarvam realtime STT event",
-                extra={**self._build_log_context(), "event": event, "data": data},
+                "unknown Sarvam realtime STT event",
+                extra={**self._build_log_context(), "event_type": event, "lk.pii.event": data},
             )
         if event in ("vad.speech_start", "vad.speech_end") or (
             event in ("transcript.partial", "transcript.final") and self._is_valid_transcript(data)
@@ -1279,7 +1261,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 ]
         elif event == "error":
             extra["error_code"] = data.get("code")
-            extra["error_message"] = data.get("message")
+            extra[ATTR_LK_ERROR] = data.get("message")
             extra["status_code"] = data.get("status_code")
         else:
             return
@@ -1287,14 +1269,17 @@ class RealtimeSpeechStream(stt.SpeechStream):
         if event == "transcript.partial":
             self._logger.debug(
                 "Sarvam realtime STT transcript.partial",
-                extra={**extra, "raw_data": data},
+                extra={**extra, "lk.pii.event_payload": data},
             )
             return
 
-        self._logger.info(f"Sarvam realtime STT {event}", extra=extra)
+        if event == "error":
+            self._logger.debug("received a Sarvam realtime STT error", extra=extra)
+        else:
+            self._logger.info("received a Sarvam realtime STT event", extra=extra)
         self._logger.debug(
             "Sarvam realtime STT raw event",
-            extra={**extra, "raw_data": data},
+            extra={**extra, "lk.pii.event_payload": data},
         )
 
     def _is_valid_transcript(self, data: dict[str, Any]) -> bool:
@@ -1422,6 +1407,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
             and end_time == 0.0
         ):
             end_time = self._audio_position
+        if end_time > 0:
+            start_time = self._input_audio_time(start_time)
+            end_time = self._input_audio_time(end_time)
 
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
@@ -1464,13 +1452,12 @@ class RealtimeSpeechStream(stt.SpeechStream):
     def _handle_error_event(self, data: dict[str, Any]) -> None:
         if not data.get("is_fatal", False):
             self._logger.warning(
-                "Non-fatal Sarvam realtime STT error",
+                "Sarvam realtime STT reported a recoverable error; keeping the stream open",
                 extra={
                     **self._build_log_context(),
                     "error_code": data.get("code"),
-                    "error_message": data.get("message"),
+                    ATTR_LK_ERROR: data.get("message"),
                     "status_code": data.get("status_code"),
-                    "raw_message": data,
                 },
             )
             return
@@ -1479,16 +1466,6 @@ class RealtimeSpeechStream(stt.SpeechStream):
         status_code = data.get("status_code", -1)
         if not isinstance(status_code, int):
             status_code = -1
-        self._logger.error(
-            "Fatal Sarvam realtime STT error",
-            extra={
-                **self._build_log_context(),
-                "error_code": code,
-                "error_message": data.get("message", code),
-                "status_code": status_code,
-                "raw_message": data,
-            },
-        )
         raise APIStatusError(
             message=f"Sarvam realtime STT error: {data.get('message', code)}",
             status_code=status_code,

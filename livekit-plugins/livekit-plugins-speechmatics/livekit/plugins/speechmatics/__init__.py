@@ -65,7 +65,10 @@ def _warn_deprecated(name: str, guidance: str) -> None:
     # A single `from ... import` looks the name up twice.
     if name not in _warned_deprecated:
         _warned_deprecated.add(name)
-        logger.warning(f"`{name}` is deprecated and will be removed after 2026-10-05; {guidance}")
+        logger.warning(
+            "Speechmatics option is deprecated and will be removed after 2026-10-05",
+            extra={"option": name, "migration_guidance": guidance},
+        )
 
 
 def __getattr__(name: str) -> Any:
