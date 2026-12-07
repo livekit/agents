@@ -362,6 +362,8 @@ class AudioArrayBuffer:
         Args:
             size: The size to shift the buffer by.
         """
+        if size < 0:
+            raise ValueError("shift size must be non-negative")
         size = min(size, self._start_idx)
         self._buffer[: self._start_idx - size] = self._buffer[size : self._start_idx].copy()
         self._start_idx -= size
