@@ -73,7 +73,7 @@ uv run --no-sync pytest tests/e2e/test_delegation_call.py --e2e -k q7
 uv run --no-sync pytest tests/e2e/test_delegation_{call,desks,text,recovery}.py --e2e
 ```
 
-Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (9 to 28 s) and there are 108, so the four files take about 26 minutes one after another; `-n 8` runs them in about 3.5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
+Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 110, so the four files take about 26 minutes one after another; `-n 8` runs them in about 3.5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
 
 The run ends with a `delegation scenarios` table of file, case ID, name, result and a `choice` scenario's stated choice; `error` means setup or teardown failed, such as a scripted model that could not act after the test body ended or an unused override.
 
@@ -162,10 +162,12 @@ The models tell intents apart by the exact words and how many times the person s
 
 ### Add a topology
 
-- **A desk**: `flights = delegation.desk("flights")`. Every desk is its own process. The front desk can call every desk that no other desk calls.
+- **A desk**: `flights = delegation.desk("flights")`. The desk is its own process. The front desk can call every desk that no other desk calls.
+- **A desk in the front desk's worker**: `delegation.desk("flights", worker=FRONT)`. The front desk's process serves it on its own `AgentServer`, in a partition named after the desk, and reaches it by its endpoint, as the examples reach their backend; its tasks are read from the front desk's store. It calls no lower desk, no desk calls it, and `kill`, `restart`, `pause` and `shut_down` need a desk in its own process.
 - **A chain**: `payments = delegation.desk("payments")`, then `flights = delegation.desk("flights", calls=[payments])`; desks start callees first. `await flight.delegate(payments, "Charge 240 euros for the Lisbon flight")` makes the flights desk's model call the payments desk, and `charge = await payments.task()` is the lower task. The person can answer it directly (`answers=charge`); the answer travels through the middle desk by the IDs each model was shown.
 - **Inbox modes**: `delegation.desk("flights", inbox="live")`, `"queue"` (the default) or `"batch"`; `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` runs one scenario on each. A `queue` or `batch` desk takes one turn at a time: a message for one of its tasks arrives only once the tool of the task before it returned (`ask`, `finish` or `fail`), also when that task was canceled.
 - **The front desk's text inbox**: `delegation.front_inbox = "live"`, set before the delegation starts. The default is `"queue"`.
+- **The project**: `delegation.project = True`, set before the delegation starts, runs every agent against the configured project (`start_app(..., project=True)`): its rooms, endpoint routing and AgentDB, where the harness also creates the conversation, reads each task and deletes the conversation at the end. Without `LIVEKIT_URL`, `LIVEKIT_API_KEY` or `LIVEKIT_API_SECRET` the scenario skips.
 - **A desk tool that cannot stop**: `delegation.desk("flights", finishes_when_cancelled=True)` keeps taking its steps after a cancel, as a business step already under way.
 
 ### Make the model misbehave for one turn
@@ -251,7 +253,7 @@ These are model-quality evaluations, not required correctness CI.
 | `test_delegation_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each desk's tool does step by step, what the person hears and what each desk received; a failure prints the merged timeline (`framework/delegation/`, `apps/delegation_agent.py`) | Real front desk and desk processes, SQLite, A2A and isolated SFU audio; every model and desk tool step answered by the test's director with real latency, acting only on what each request shows |
 | `test_delegation_text.py` | The same delegation scenarios over the front desk's text door, and a call and text on one thread: what the person reads from each streamed reply, what each desk received | As `test_delegation_call.py`; the person writes through the public `AgentClient` with a thread grant |
 | `test_delegation_recovery.py` | Delegation through failure and recovery: a desk killed, paused or shut down mid-task, the front desk restarted, a call redialed, a model that names a bad task or calls the tool twice, an action's read-back answered with a yes, a no or a side question, or followed by changed arguments; `Delegation.skip` moves the host clock of every process at once to cross lease, queue and request timers | As `test_delegation_call.py`; a restarted process keeps its address and data, and a paused one is stopped with `SIGSTOP` |
-| `test_delegation_cloud.py` | A call's front desk delegates to its backend on the same server through the project's endpoint routing; the caller hears the backend's result once, and the backend's task is completed in AgentDB | Scripted models and tone speech; the configured project's rooms, endpoint routing and AgentDB |
+| `test_delegation_project.py` | A delegation through the project: a call's front desk delegates to a desk in its own worker; the caller hears the desk's result once, and the desk's task is completed in AgentDB | As `test_delegation_call.py`, on the configured project's rooms, endpoint routing and AgentDB; skips without the project |
 | `test_stock_a2a.py` | Remote Message replies and input-required continuation after frontend restart | A stock A2A SDK server in a separate process; ordinary frontend, scripted model, real HTTP/SSE and SQLite |
 | `test_adk.py` | The same RemoteAgent frontend runs an ADK agent and its tool | Pinned ADK and A2A SDK in a separate environment/process; scripted inference, real server and HTTP transport |
 | `test_delegation_live_models.py` | Intent routing, grouped remote questions, partial responses and spoken continuation after a side question | Opt-in real frontend and routing models; stock A2A peer processes, real HTTP/SSE and isolated SFU audio |
