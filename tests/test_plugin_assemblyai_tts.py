@@ -581,9 +581,16 @@ def test_split_request_text() -> None:
 def test_word_texts_are_sliced_from_the_request(
     text: str, units: list[str], expected: list[str]
 ) -> None:
+    from livekit.plugins.assemblyai.tts import _request_separator, _word_texts
+
+    assert _word_texts(text, units, _request_separator(text)) == expected
+
+
+def test_word_texts_end_with_the_separator() -> None:
     from livekit.plugins.assemblyai.tts import _word_texts
 
-    assert _word_texts(text, units) == expected
+    assert _word_texts("你好。", ["你", "好。"], " ") == ["你", "好。 "]
+    assert _word_texts("Hello.", ["Hello."], "\n") == ["Hello.\n"]
 
 
 # --- streaming -------------------------------------------------------------------------
@@ -905,50 +912,195 @@ async def test_cjk_transcript_without_word_timings_is_not_spaced() -> None:
     assert [str(t) for t in timed] == sentences
 
 
-@pytest.mark.parametrize("drop_word_boundaries", [False, True])
-async def test_mixed_script_transcript_spaces_only_between_spaced_sentences(
+@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+@pytest.mark.parametrize(
+    ("language", "text", "transcript"),
+    [
+        # a bilingual reply: the line breaks between its sentences are kept
+        (
+            "zh",
+            "您的订单已经确认。\n明天就会送达。\nYour order is confirmed.\n请留意配送通知。",
+            None,
+        ),
+        # a sentence that starts with a digit or a quote: what the text has between them
+        ("ja", "ご予約ありがとうございます。12時にお越しください。", None),
+        ("zh", "你好。「Your order is confirmed.」好的。", None),
+        ("zh", "你好。 「Your order is confirmed.」 好的。", None),
+        # spacing kept as written; at the end of the input, a space after a spaced
+        # script, as before
+        ("en", "Hi, thanks for calling.  How can I help you today?", "{} "),
+    ],
+    ids=["mixed-lines", "ja-digit", "zh-quote", "zh-quote-spaced", "english"],
+)
+async def test_transcript_keeps_the_input_spacing(
+    language: str, text: str, transcript: str | None, drop_word_boundaries: bool
+) -> None:
+    from livekit.agents import tokenize
+
+    async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
+        tts = _make_tts(
+            srv,
+            language=language,
+            # splits at every sentence end, so each sentence is a request of its own
+            tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1),
+        )
+        _, timed, _ = await _speak(tts, [text])
+        await tts.aclose()
+
+    assert len(srv.frames("Generate")) > 1  # one request per sentence
+    assert "".join(timed) == (transcript or "{}").format(text)
+
+
+@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+async def test_transcript_drops_the_space_the_tokenizer_joins_sentences_with(
     drop_word_boundaries: bool,
 ) -> None:
     from livekit.agents import tokenize
 
-    # a bilingual reply: no space between the Chinese sentences, a space on either side of
-    # the English one
-    sentences = [
-        "您的订单已经确认。",
-        "明天就会送达。",
-        "Your order is confirmed.",
-        "请留意配送通知。",
-    ]
     async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
         tts = _make_tts(
             srv, language="zh", tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1)
         )
-        _, timed, _ = await _speak(tts, ["\n".join(sentences)])
+        # shorter than the tokenizer's context: both sentences come out at the end of the
+        # input, joined with a space
+        _, timed, _ = await _speak(tts, ["你好。世界。"])
         await tts.aclose()
 
-    assert [f["text"] for f in srv.frames("Generate")] == sentences
-    assert "".join(timed) == (
-        "您的订单已经确认。明天就会送达。 Your order is confirmed. 请留意配送通知。"
-    )
+    # the request sent has whitespace the input doesn't (the tokenizer's join)
+    sent = "".join(f["text"] for f in srv.frames("Generate"))
+    assert sent != "你好。世界。" and "".join(sent.split()) == "你好。世界。"
+    assert "".join(timed) == "你好。世界。"
+
+
+class _EagerTokenizer:
+    """A sentence tokenizer that emits a sentence as soon as its end is pushed, before
+    any text after it arrives (LiveKit's own tokenizers wait for the next sentence)."""
+
+    def stream(self, *, language: str | None = None):  # noqa: ANN201
+        from livekit.agents import tokenize
+
+        class _Stream(tokenize.SentenceStream):
+            def __init__(self) -> None:
+                super().__init__()
+                self._buf = ""
+
+            def push_text(self, text: str) -> None:
+                self._buf += text
+                while (m := re.search(r"[.?!。？！]", self._buf)) is not None:
+                    sentence, self._buf = self._buf[: m.end()].strip(), self._buf[m.end() :]
+                    if sentence:
+                        self._event_ch.send_nowait(tokenize.TokenData(token=sentence))
+
+            def flush(self) -> None:
+                if self._buf.strip():
+                    self._event_ch.send_nowait(tokenize.TokenData(token=self._buf.strip()))
+                self._buf = ""
+
+            def end_input(self) -> None:
+                self.flush()
+                self._event_ch.close()
+
+            async def aclose(self) -> None:
+                self._event_ch.close()
+
+        return _Stream()
 
 
 @pytest.mark.parametrize(
-    ("previous", "text", "expected"),
+    ("language", "chunks"),
     [
-        ("", "Hello.", ""),
-        ("Hello.", "World.", ""),  # the space ends the previous request
-        ("Hello.", "你好。", ""),
-        ("你好。", "世界。", ""),
-        ("你好。", "「世界」。", ""),
-        ("你好。", "Hello.", " "),
-        ("你好。", "iPhone15很好。", " "),
-        ("你好。", "", ""),
+        ("zh", ["你好。", " Hello there.", " 世界。"]),
+        ("en", ["Hello there.", "\nHow are you?", "\nFine."]),
     ],
+    ids=["mixed", "english"],
 )
-def test_leading_separator(previous: str, text: str, expected: str) -> None:
-    from livekit.plugins.assemblyai.tts import _leading_separator
+async def test_transcript_spacing_does_not_depend_on_when_text_arrives(
+    language: str, chunks: list[str]
+) -> None:
+    # with word timings, a sentence's transcript is pushed as soon as they arrive, which
+    # here is before the text after it (without them, transcripts wait for the end)
+    async with _FakeServer() as srv:
+        tts = _make_tts(srv, language=language, tokenizer=_EagerTokenizer())
+        timed: list[Any] = []
+        async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5)) as s:
+            events = s.__aiter__()
+            for chunk in chunks[:-1]:
+                s.push_text(chunk)
+                # wait for this sentence's transcript before pushing the text after it
+                pushed = len(timed)
+                while len(timed) == pushed:
+                    ev = await asyncio.wait_for(events.__anext__(), 5)
+                    timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+            s.push_text(chunks[-1])
+            s.end_input()
+            async for ev in events:
+                timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+        await tts.aclose()
 
-    assert _leading_separator(previous, text) == expected
+    from livekit.plugins.assemblyai.tts import _request_separator
+
+    # the whitespace between the sentences as written, whenever it arrived
+    assert "".join(timed) == "".join(chunks) + _request_separator(chunks[-1])
+
+
+@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+async def test_transcript_falls_back_to_the_text_sent_when_the_tokenizer_rewrites_it(
+    drop_word_boundaries: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents import tokenize
+    from livekit.agents.tokenize import blingfire, token_stream
+
+    class _Rewriting(tokenize.SentenceTokenizer):
+        def tokenize(self, text: str, *, language: str | None = None) -> list[str]:
+            raise NotImplementedError
+
+        def stream(self, *, language: str | None = None) -> tokenize.SentenceStream:
+            def split(text: str) -> list[tuple[str, int, int]]:
+                return [
+                    (s.replace("&", "and"), a, b) for s, a, b in blingfire._split_sentences(text, 1)
+                ]
+
+            return token_stream.BufferedSentenceStream(
+                tokenizer=split, min_token_len=1, min_ctx_len=1
+            )
+
+    async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
+        tts = _make_tts(srv, language="zh", tokenizer=_Rewriting())
+        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.assemblyai"):
+            _, timed, _ = await _speak(tts, ["你好。\nTom & Jerry.\n世界。\nBye."])
+        await tts.aclose()
+
+    # the first request keeps the input's spacing; from the rewritten one on, each is its
+    # own text, followed by a space unless it ends in a script written without spaces
+    assert "".join(timed) == "你好。\nTom and Jerry. 世界。Bye. "
+    assert sum("changed the text" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_input_text_locates_requests() -> None:
+    from livekit.plugins.assemblyai.tts import _InputText
+
+    source = _InputText()
+    source.push("Hello  there.\nHow ")
+    source.push("are you?")
+    # whitespace differs, characters match in order
+    assert source.locate("Hello there.") == (0, 13)
+    assert source.separator_after(13) == "\n"
+    assert source.locate("How are you?") == (14, 26)
+    assert source.separator_after(26) is None  # nothing follows yet
+    source.push("  Fine.")
+    assert source.separator_after(26) == "  "
+    assert source.locate("   ") is None  # nothing to locate
+
+
+def test_input_text_gives_up_after_a_mismatch() -> None:
+    from livekit.plugins.assemblyai.tts import _InputText
+
+    source = _InputText()
+    source.push("Hello there. How are you?")
+    # a tokenizer that changes more than whitespace
+    assert source.locate("HELLO there.") is None
+    # it stays off: the position in the input is no longer known
+    assert source.locate("How are you?") is None
 
 
 async def test_socket_closed_while_idle_is_replaced() -> None:

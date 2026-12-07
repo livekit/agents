@@ -162,8 +162,9 @@ class TTS(tts.TTS):
                 44100 or 48000. Defaults to 24000, the service's native rate.
             word_timestamps: Request per-word timings and publish them as an aligned
                 transcript. Defaults to True. In Japanese, Chinese and Cantonese each Han
-                or kana character is timed on its own; the transcript keeps the spacing
-                of the text sent.
+                or kana character is timed on its own. The transcript keeps the text
+                and whitespace pushed into the stream, which the sentence tokenizer
+                normalizes in the text sent.
             api_key: AssemblyAI API key. Defaults to the ``ASSEMBLYAI_API_KEY``
                 environment variable.
             base_url: The Streaming TTS host. Defaults to the US data zone; use
@@ -468,15 +469,28 @@ class SynthesizeStream(tts.SynthesizeStream):
                 sent_stream=sent_stream, audio_emitter=output_emitter
             )
 
+        input_text = _InputText()
+
         async def _input_task() -> None:
             async for data in self._input_ch:
                 if isinstance(data, self._FlushSentinel):
+                    # SynthesizeStream drops text pushed after a flush (one segment each)
+                    input_text.ended = True
                     sent_stream.flush()
                 else:
+                    # before the tokenizer, which may emit a sentence of it right away
+                    input_text.push(data)
                     sent_stream.push_text(data)
+            input_text.ended = True
             sent_stream.end_input()
 
-        run = _StreamRun(conn=conn, listener=conn.attach(), emitter=output_emitter, stream=self)
+        run = _StreamRun(
+            conn=conn,
+            listener=conn.attach(),
+            emitter=output_emitter,
+            stream=self,
+            input_text=input_text,
+        )
         tasks = [
             asyncio.create_task(_input_task()),
             asyncio.create_task(run.run(sent_stream)),
@@ -508,11 +522,70 @@ class SynthesizeStream(tts.SynthesizeStream):
             self._tts._release(conn, discard=discard)
 
 
+class _InputText:
+    """The text pushed into a stream, as written, for the transcript.
+
+    The sentence tokenizer normalizes whitespace: it drops what separates two sentences
+    and joins the sentences it emits together (at a flush) with a space, which Japanese,
+    Chinese and Cantonese text never has. Each request is located in the text as
+    written, so the transcript keeps the input's own whitespace.
+    """
+
+    def __init__(self) -> None:
+        self.text = ""
+        # no more text will be pushed
+        self.ended = False
+        # where the next request's text is looked for
+        self._pos = 0
+        # False once a request is not found: a tokenizer that changes more than
+        # whitespace; the transcript then falls back to the requests' own text
+        self._aligned = True
+
+    def push(self, text: str) -> None:
+        self.text += text
+
+    def locate(self, request_text: str) -> tuple[int, int] | None:
+        """The span of `request_text` in the input: its characters, in order, with the
+        whitespace on both sides ignored. None if they don't match."""
+        if not self._aligned:
+            return None
+        text, pos = self.text, self._pos
+        start: int | None = None
+        for ch in request_text:
+            if ch.isspace():
+                continue
+            pos = _skip_spaces(text, pos)
+            if pos >= len(text) or text[pos] != ch:
+                self._aligned = False
+                logger.debug(
+                    "AssemblyAI TTS: the tokenizer changed the text beyond its whitespace, "
+                    "the transcript keeps the spacing of the text sent for the rest of "
+                    "this stream"
+                )
+                return None
+            if start is None:
+                start = pos
+            pos += 1
+        if start is None:
+            return None
+        self._pos = pos
+        return start, pos
+
+    def separator_after(self, end: int) -> str | None:
+        """The whitespace that follows `end` in the input, or None while no text follows
+        it yet (the end of the input so far)."""
+        next_start = _skip_spaces(self.text, end)
+        return self.text[end:next_start] if next_start < len(self.text) else None
+
+
 @dataclass(eq=False)
 class _Request:
     text: str
-    # put before the text in the transcript, see _leading_separator()
-    leading: str = ""
+    # where the text sits in the stream's input, see _InputText.locate()
+    span: tuple[int, int] | None = None
+    # the input had nothing after the text when its transcript was pushed: the next
+    # request's transcript starts with the whitespace in between
+    separator_deferred: bool = False
     # where this request's audio starts in the stream, set by its first Audio frame
     segment_offset: float | None = None
     duration: float = 0.0
@@ -530,10 +603,12 @@ class _StreamRun:
         listener: _Listener,
         emitter: tts.AudioEmitter,
         stream: SynthesizeStream,
+        input_text: _InputText,
     ) -> None:
         self.conn = conn
         self.listener = listener
         self._emitter = emitter
+        self._input_text = input_text
         self._stream = stream
         self._timeout = stream._conn_options.timeout
         self._bytes_per_second = stream._opts.sample_rate * 2  # pcm_s16le, mono
@@ -565,10 +640,7 @@ class _StreamRun:
                         started = True
                     self.conn.send(json.dumps({"type": "Generate", "text": text}))
                     self.conn.send(_FLUSH_FRAME)
-                    previous = self._requests[-1].text if self._requests else ""
-                    self._requests.append(
-                        _Request(text=text, leading=_leading_separator(previous, text))
-                    )
+                    self._requests.append(_Request(text=text, span=self._input_text.locate(text)))
                     self._stream._mark_started()
                     progress.set()
             input_done = True
@@ -717,9 +789,10 @@ class _StreamRun:
                 continue
             timed.append(word)
 
-        texts = _word_texts(request.text, [word["word"] for word in timed])
+        leading, text, separator = self._transcript_text(request)
+        texts = _word_texts(text, [word["word"] for word in timed], separator)
         if texts:
-            texts[0] = request.leading + texts[0]
+            texts[0] = leading + texts[0]
         words = [
             TimedString(
                 text=text,
@@ -745,13 +818,43 @@ class _StreamRun:
     def _push_text(self, request: _Request) -> None:
         if not self._push_transcript or request.segment_offset is None:
             return
+        leading, text, separator = self._transcript_text(request)
         self._emitter.push_timed_transcript(
             TimedString(
-                text=request.leading + request.text + _request_separator(request.text),
+                text=leading + text + separator,
                 start_time=request.segment_offset,
                 end_time=request.segment_offset + request.duration,
             )
         )
+
+    def _transcript_text(self, request: _Request) -> tuple[str, str, str]:
+        """A request's transcript: what goes before it, its text and what follows it.
+
+        The text and the whitespace around it are the input's. When no text follows the
+        request in the input yet, nothing follows it, and the next request's transcript
+        starts with the whitespace in between once it is known. At the end of the input,
+        and for a request not found in it (see _InputText), the request is followed by a
+        space unless it ends in a script written without spaces.
+        """
+        leading = ""
+        index = self._requests.index(request)
+        if index > 0 and (previous := self._requests[index - 1]).separator_deferred:
+            if previous.span is not None and request.span is not None:
+                leading = self._input_text.text[previous.span[1] : request.span[0]]
+            else:
+                leading = _request_separator(previous.text)
+
+        if request.span is None:
+            return leading, request.text, _request_separator(request.text)
+        start, end = request.span
+        separator = self._input_text.separator_after(end)
+        if separator is None:
+            if self._input_text.ended:
+                separator = _request_separator(request.text)
+            else:
+                request.separator_deferred = True
+                separator = ""
+        return leading, self._input_text.text[start:end], separator
 
 
 class _Listener:
@@ -1024,25 +1127,13 @@ def _split_request_text(text: str) -> list[str]:
 
 
 def _request_separator(text: str) -> str:
-    """What follows a request's text in the transcript.
+    """What follows a request's text in the transcript when the input can't tell.
 
-    Requests are sentences, and the sentence tokenizer drops the whitespace between them:
-    put back a space, except after text written without spaces (Japanese, Chinese,
-    Cantonese).
+    Used when no input follows the request yet (at a flush) or the request was not
+    found in the input: a space, except after text written without spaces (Japanese,
+    Chinese, Cantonese).
     """
     return "" if text and _NO_SPACE_SCRIPT.match(text[-1]) else " "
-
-
-def _leading_separator(previous: str, text: str) -> str:
-    """What goes before a request's text in the transcript.
-
-    _request_separator() leaves the space out after text written without spaces, which
-    is right between two such sentences but not before one in a spaced script (Chinese
-    followed by English): the request after it starts with the space instead.
-    """
-    if not previous or _request_separator(previous) or not text:
-        return ""
-    return "" if _NO_SPACE_SCRIPT.match(text[0]) else " "
 
 
 def _skip_spaces(text: str, pos: int) -> int:
@@ -1051,15 +1142,17 @@ def _skip_spaces(text: str, pos: int) -> int:
     return pos
 
 
-def _word_texts(text: str, units: list[str]) -> list[str]:
-    """The transcript text of each WordBoundaries unit of a request whose text is `text`.
+def _word_texts(text: str, units: list[str], separator: str) -> list[str]:
+    """The transcript text of each WordBoundaries unit of a request.
 
-    The server lists the units of the request's text verbatim and in order, without the
-    whitespace between them. In Japanese, Chinese and Cantonese a unit is a single Han or
-    kana character, or a run of other letters or digits, so units are not words with a
-    space after each. Each unit's text is sliced from `text` instead, with the whitespace
-    that follows it there; the last one ends with _request_separator(). If a unit is not
-    found where expected, it and the units after it are each followed by a space.
+    `text` is the request's text as the input wrote it, which differs from the text sent
+    only in whitespace. The server lists the units of the request's text verbatim and in
+    order, without the whitespace between them. In Japanese, Chinese and Cantonese a
+    unit is a single Han or kana character, or a run of other letters or digits, so
+    units are not words with a space after each. Each unit's text is sliced from `text`
+    instead, with the whitespace that follows it there; the last one ends with
+    `separator`. If a unit is not found where expected, it and the units after it are
+    each followed by a space.
     """
     texts: list[str] = []
     pos = 0
@@ -1073,5 +1166,5 @@ def _word_texts(text: str, units: list[str]) -> list[str]:
         last_start = start
     if texts:
         # anything the units left out of the end stays in the transcript
-        texts[-1] = text[last_start:].rstrip() + _request_separator(text)
+        texts[-1] = text[last_start:].rstrip() + separator
     return texts
