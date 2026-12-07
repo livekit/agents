@@ -581,9 +581,8 @@ def _clear_rpc_count(room: MagicMock) -> int:
 
 
 @pytest.mark.parametrize("wait_playback_start", [True])
-@pytest.mark.parametrize("flushed", [False, True])
 async def test_playback_start_timeout_clears_remote_and_waits_for_avatar_finish(
-    sink: tuple[ds.DataStreamAudioOutput, MagicMock], flushed: bool
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
 ) -> None:
     output, room = sink
     writer = room.local_participant.stream_bytes.return_value
@@ -593,40 +592,28 @@ async def test_playback_start_timeout_clears_remote_and_waits_for_avatar_finish(
     output.on("playback_finished", on_finish)
 
     await output.capture_frame(_frame())
-    await output.capture_frame(_frame())  # same segment: the timer is not restarted
-    if flushed:
-        output.flush()
+    await output.capture_frame(_frame())  # same segment: one flush, one timer
+    await asyncio.sleep(6.0)
+    assert _clear_rpc_count(room) == 0
+    assert output._playback_start_atask is None
+
+    output.flush()
+    await asyncio.sleep(0)
+    assert writer.aclose.await_count == 1
 
     await asyncio.sleep(4.0)
     assert _clear_rpc_count(room) == 0
 
     await asyncio.sleep(1.5)
     assert _clear_rpc_count(room) == 1
-    # a flushed segment was already closed; an open one is closed by its next frame
-    assert writer.aclose.await_count == (1 if flushed else 0)
     # the segment is not finished locally: the avatar answers the clear
     assert output._pending_playback_count == 1
     on_finish.assert_not_called()
-
-    late_capture = None
-    if not flushed:
-        # the rest of the abandoned segment waits for the clear, then is dropped
-        late_capture = asyncio.create_task(output.capture_frame(_frame()))
-        await asyncio.sleep(0)
-        assert not late_capture.done()
 
     _finish(output, interrupted=True)
     event = await asyncio.wait_for(output.wait_for_playout(), timeout=1.0)
     assert event.interrupted
     assert event.playback_position == pytest.approx(0.01)
-
-    if late_capture is not None:
-        await asyncio.wait_for(late_capture, timeout=1.0)
-        await asyncio.sleep(0)
-        assert writer.aclose.await_count == 1
-        output.flush()
-        assert room.local_participant.stream_bytes.await_count == 1
-        assert writer.write.await_count == 2
 
     # no local finish once the clear fallback would have fired
     await asyncio.sleep(5.0)
@@ -716,7 +703,7 @@ async def test_playback_start_timeout_without_clear_timeout(
 
 
 @pytest.mark.parametrize("wait_playback_start", [True])
-async def test_playback_start_timeout_does_not_close_stream_mid_write(
+async def test_blocked_write_does_not_start_playback_start_timeout(
     sink: tuple[ds.DataStreamAudioOutput, MagicMock],
 ) -> None:
     output, room = sink
@@ -729,27 +716,21 @@ async def test_playback_start_timeout_does_not_close_stream_mid_write(
     writer.write.side_effect = write
     capture_task = asyncio.create_task(output.capture_frame(_frame()))
     try:
-        await asyncio.sleep(5.5)
-        assert _clear_rpc_count(room) == 1
+        await asyncio.sleep(6.0)
+        assert _clear_rpc_count(room) == 0
         assert not capture_task.done()
         writer.aclose.assert_not_awaited()
 
         release.set()
         await asyncio.wait_for(capture_task, timeout=1.0)
-        await asyncio.sleep(0)
-        # the timer only marks the segment; the stream stays open until the next frame
-        writer.aclose.assert_not_awaited()
-
-        # the next frame of the same segment closes the stream and is dropped
-        await output.capture_frame(_frame())
-        await asyncio.sleep(0)
+        output.flush()
+        await asyncio.sleep(5.5)
+        assert _clear_rpc_count(room) == 1
         assert writer.aclose.await_count == 1
-        assert writer.write.await_count == 1
     finally:
         release.set()
         await asyncio.gather(capture_task, return_exceptions=True)
         _finish(output, interrupted=True)
-        output.flush()
 
 
 @pytest.mark.parametrize("wait_playback_start", [True])
@@ -790,6 +771,38 @@ async def test_next_segment_waits_for_playback_start_timeout_clear(
     finally:
         response.set()
         await asyncio.gather(capture_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("wait_playback_start", [True])
+async def test_playback_started_before_flush_does_not_arm(
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
+) -> None:
+    output, room = sink
+    await output.capture_frame(_frame())
+    _started(output)
+    output.flush()
+
+    assert output._playback_start_atask is None
+    await asyncio.sleep(6.0)
+    assert _clear_rpc_count(room) == 0
+    _finish(output)
+
+
+@pytest.mark.parametrize("wait_playback_start", [True])
+@pytest.mark.parametrize("clear_buffer_timeout", [2.0, None])
+async def test_clear_before_flush_does_not_arm(
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
+) -> None:
+    output, room = sink
+    await output.capture_frame(_frame())
+    output.clear_buffer()
+    output.flush()
+
+    assert output._playback_start_atask is None
+    await asyncio.sleep(6.0)
+    assert _clear_rpc_count(room) == 1
+    if output._pending_playback_count:
+        _finish(output, interrupted=True)
 
 
 @pytest.mark.parametrize("wait_playback_start", [True])

@@ -75,8 +75,14 @@ class DataStreamAudioOutput(AudioOutput):
         self._clear_buffer_atask: asyncio.Task[None] | None = None
 
         # clear the segment if lk.playback_started doesn't arrive in time (off by default).
+        # The timer starts at flush(), once every wrapper has counted the segment.
         self._playback_start_timeout = playback_start_timeout if wait_playback_start else None
         self._playback_start_atask: asyncio.Task[None] | None = None
+        # lk.playback_started seen for the open segment. Reset when its stream opens.
+        self._playback_start_seen = False
+        # A clear already owns this segment. Covers a clear that ran before flush armed the timer,
+        # including when clear_buffer_timeout is None and the clear task is not stored.
+        self._segment_cleared = False
         # set by the playback start timeout: capture_frame closes the stream and drops the
         # remaining frames of the segment until flush()
         self._discard_segment = False
@@ -175,6 +181,9 @@ class DataStreamAudioOutput(AudioOutput):
             return
 
         if not self._stream_writer:
+            # reset before the await, so a start or clear during stream open still sticks
+            self._playback_start_seen = False
+            self._segment_cleared = False
             self._stream_writer = await self._room.local_participant.stream_bytes(
                 name=utils.shortuuid("AUDIO_"),
                 topic=AUDIO_STREAM_TOPIC,
@@ -189,8 +198,6 @@ class DataStreamAudioOutput(AudioOutput):
                 # approximate the playback_started time; the frame isn't actually playing yet,
                 # used when the remote avatar doesn't send lk.playback_started notifications
                 self.on_playback_started(created_at=time.time())
-            else:
-                self._arm_playback_start_timeout()
 
         await self._stream_writer.write(bytes(frame.data))
         self._pushed_duration += frame.duration
@@ -211,6 +218,7 @@ class DataStreamAudioOutput(AudioOutput):
 
         # close the stream marking the end of the segment
         self._close_stream_writer()
+        self._arm_playback_start_timeout()
 
     def _close_stream_writer(self) -> None:
         if self._stream_writer is None:
@@ -225,6 +233,8 @@ class DataStreamAudioOutput(AudioOutput):
     def clear_buffer(self) -> None:
         if not self._started or not self._pending_playback_count:
             return
+        # set before the in-flight return: flush can still run after this clear
+        self._segment_cleared = True
         if self._clear_buffer_atask is not None and not self._clear_buffer_atask.done():
             return
 
@@ -278,6 +288,10 @@ class DataStreamAudioOutput(AudioOutput):
 
     def _arm_playback_start_timeout(self) -> None:
         if self._playback_start_timeout is None or self._playback_start_atask is not None:
+            return
+        if self._playback_start_seen or self._segment_cleared or not self._pending_playback_count:
+            return
+        if self._clear_buffer_atask is not None and not self._clear_buffer_atask.done():
             return
         self._playback_start_atask = asyncio.create_task(
             self._playback_start_timeout_task(self._playback_start_timeout)
@@ -348,6 +362,7 @@ class DataStreamAudioOutput(AudioOutput):
             )
             return "reject"
 
+        self._playback_start_seen = True
         self._cancel_playback_start_timeout()
         self.on_playback_started(created_at=time.time())
         return "ok"
