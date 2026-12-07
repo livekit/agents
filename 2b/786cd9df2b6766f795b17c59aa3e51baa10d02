@@ -1,0 +1,27 @@
+livekit-agents/livekit/agents/beta/guardrail.py
+  s_c9fa01ab24948b::t_fffa576f54b8bd 6,83-89,191-193,275-278,319-324,368-369,504,526-528,530,537,555-557,561-562,664-670,672
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_c9fa01ab24948b::t_5fab91f555501e 2133-2137,2193,2197,2224-2229,2255-2256,4127-4128,4339-4343,4889-4890
+livekit-agents/livekit/agents/voice/agent_session.py
+  s_c9fa01ab24948b::t_5cac0dbcd9ddb7 1946-1949
+tests/test_guardrail.py
+  s_c9fa01ab24948b::t_9d242672c567e3 161,165,169-170,173-174,188,260-263,267,271-274,278-282,285-286,289-291,410-427,554-591,838-874
+tests/test_guardrail_session.py
+  s_c9fa01ab24948b::t_3b62eb2716a468 26,31,43-44,242-298,382-455
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2b786cd9df2b6766f795b17c59aa3e51baa10d02",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
