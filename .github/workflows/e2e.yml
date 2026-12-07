@@ -29,6 +29,13 @@ jobs:
         run: |
           uv venv --python .venv/bin/python "$RUNNER_TEMP/adk-peer"
           uv pip install --python "$RUNNER_TEMP/adk-peer/bin/python" -r tests/e2e/adk.requirements.txt
+      - name: Install livekit-server
+        run: |
+          curl -LsSf -o "$RUNNER_TEMP/livekit.tar.gz" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+          echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $RUNNER_TEMP/livekit.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/livekit-server"
+          tar xzf "$RUNNER_TEMP/livekit.tar.gz" -C "$RUNNER_TEMP/livekit-server" livekit-server
+          echo "$RUNNER_TEMP/livekit-server" >> "$GITHUB_PATH"
       - env:
           ADK_E2E_PYTHON: ${{ runner.temp }}/adk-peer/bin/python
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}

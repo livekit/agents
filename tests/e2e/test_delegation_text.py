@@ -258,6 +258,7 @@ async def test_t2_a_question_heard_on_the_call_is_answered_in_text(delegation: D
         assert list(flights.tasks.values()) == [flight]
 
 
+# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_t2_a_question_read_in_text_is_answered_on_the_call(delegation: Delegation) -> None:
     flights = delegation.desk("flights")
     thread = await delegation.thread()
@@ -285,6 +286,7 @@ async def test_a_typed_requests_result_is_read_while_the_person_is_on_the_call(
             assert await chat.read() == FLIGHT_BOOKED
 
 
+# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(
     delegation: Delegation,
 ) -> None:
