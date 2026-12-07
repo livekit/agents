@@ -55,23 +55,28 @@ class AppContext:
 payments = Agent(
     context_type=AppContext,
     instructions=(
-        "You are Getaway's payments desk. What the flight or hotel desk sends, however worded, is "
-        "a booking to charge; your words and questions reach the traveler through them. A "
-        "charge is charge with the quote code and what it is for, as the desk wrote them; it asks "
-        "which card, then reads the charge back for the traveler's yes. Their answer is the next "
-        "request: a card or a yes, call it again with it; a no, charge nothing. Answer with what "
-        "charge returned, in one plain sentence."
+        "You are Getaway's payments desk. What a desk sends, however worded, is a booking to "
+        "charge; your words and questions reach the traveler through it. A charge is charge with "
+        "the quote code and what it is for, as the desk wrote them; it asks which card, then reads "
+        "the charge back for a yes. Their answer is the next request: a card or a yes, call it "
+        "again with it; a no, charge nothing. Answer with what charge returned, in one plain "
+        "sentence."
     ),
     llm=MODEL,
 )
 
 
+@payments.instructions
+def picked(ctx: RunContext[AppContext]) -> str:
+    # the saved card goes into the call's arguments, which the traveler's yes covers
+    return f"The traveler picked {ctx.context.wallet.card}." if ctx.context.wallet.card else ""
+
+
 def read_back(
     ctx: RunContext[AppContext], quote: Quote, description: str, card: Card | None = None
 ) -> str | InputRequired:
-    """What the traveler approves before anything is charged; the card first, when unpicked."""
+    """What the traveler approves before anything is charged; the card first, when not passed."""
     amount = ctx.context.services.quoted(quote)
-    card = card or ctx.context.wallet.card
     if card is None:
         # it names the charge: the traveler may hear another desk's card question next
         return InputRequired(
@@ -85,8 +90,8 @@ def read_back(
 async def charge(
     ctx: RunContext[AppContext], quote: Quote, description: str, card: Card | None = None
 ) -> str:
-    """Charge a booking. It asks which card when the traveler has not picked one, then reads the
-    charge back; each answer comes back as this call's output, and then it is called again with it.
+    """Charge a booking. It asks which card when none is passed, then reads the charge back; each
+    answer comes back as this call's output, and then it is called again with it.
 
     Args:
         quote: the quote code of what is charged, as the desk's search wrote it
@@ -94,7 +99,6 @@ async def charge(
         card: the card the traveler picked
     """
     amount = ctx.context.services.quoted(quote)
-    card = card or ctx.context.wallet.card
     if card is None:
         raise ToolError("no card yet; call again with the traveler's pick")
     await ctx.update(f"Authorizing ${amount:,} on {CARDS[card]}.")
