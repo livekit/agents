@@ -227,7 +227,8 @@ class RecognizeStream(stt.RecognizeStream):
                     # SDK 1.9.0 predates the shared connection coordinator.
                     await asyncio.wait_for(final_received.wait(), self._conn_options.timeout)
                 finished = True
-                await ws.close()
+                if not hasattr(self, "_run_connection_tasks"):
+                    await ws.close()
 
             def emit_text(event_type: stt.SpeechEventType, text: str) -> None:
                 nonlocal speaking

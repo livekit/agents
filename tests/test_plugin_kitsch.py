@@ -3,6 +3,7 @@ import base64
 import json
 import wave
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
 from io import BytesIO
@@ -233,10 +234,16 @@ async def test_file_stt_sends_wav_and_transcribes_audio(backend):
     assert result.alternatives[0].language == "ko"
 
 
+@pytest.mark.virtual_time
 async def test_streaming_stt_correlates_late_ack_and_drains_both_turns(backend):
     backend.crossed = True
+    options = (
+        replace(OPTIONS, final_response_timeout=0.1)
+        if hasattr(OPTIONS, "final_response_timeout")
+        else OPTIONS
+    )
     async with STT(api_key="test-key", http_session=backend) as engine:
-        async with engine.stream(conn_options=OPTIONS) as stream:
+        async with engine.stream(conn_options=options) as stream:
             consumer = asyncio.create_task(collect(stream))
             try:
                 stream.push_frame(rtc.AudioFrame(PCM, 24000, 1, 2400))
@@ -248,6 +255,13 @@ async def test_streaming_stt_correlates_late_ack_and_drains_both_turns(backend):
                 await asyncio.sleep(0)
                 socket = backend.sockets[0]
                 assert backend.audio_before_final and not socket.closed
+                close = socket.close
+
+                async def slow_close():
+                    await asyncio.sleep(0.2)
+                    await close()
+
+                socket.close = slow_close
                 socket.emit(socket.late_ack)
                 socket.late_ack = None
                 events = await asyncio.wait_for(consumer, 2)
