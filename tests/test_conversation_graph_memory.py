@@ -35,3 +35,9 @@ def test_capacity_rejects_batch_atomically():
     with pytest.raises(OverflowError):
         store.remember(scope, [second], consent=True, ttl_seconds=10)
     assert store.recall(scope, limit=1) == (first,)
+
+    assert store.recall(scope) == (first,)
+    with pytest.raises(ValueError):
+        store.recall(scope, limit=2)
+    with pytest.raises(ValueError):
+        store.recall(scope, limit=0)

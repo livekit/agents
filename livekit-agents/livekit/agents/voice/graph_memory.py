@@ -87,9 +87,11 @@ class ConversationGraphMemory:
         self._data[scope] = current
 
     def recall(
-        self, scope: MemoryScope, *, entity: str | None = None, limit: int = 16,
+        self, scope: MemoryScope, *, entity: str | None = None, limit: int | None = None,
     ) -> tuple[GraphFact, ...]:
         """Read live facts within the authorized scope in deterministic order."""
+        if limit is None:
+            limit = min(16, self._max_facts)
         if not 1 <= limit <= self._max_facts:
             raise ValueError("invalid recall limit")
         self._prune()
