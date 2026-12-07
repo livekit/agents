@@ -89,3 +89,109 @@ async def test_hydradb_timeout_and_caller_cancellation():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+def _retriever(session, **overrides):
+    args = {
+        "endpoint": "https://example.org",
+        "token": "fake",
+        "namespace": "default",
+        "graph_id": "default",
+        "cell_id": "cell-0",
+    }
+    args.update(overrides)
+    return HydraDBRetriever(session, **args)
+
+
+def test_nested_namespaces_and_dotted_routing_ids_are_accepted():
+    adapter = _retriever(
+        None, namespace="acme/helpdesk", graph_id="knowledge.v2", cell_id="cell.prod"
+    )
+    assert adapter._headers["X-Graph-Namespace"] == "acme/helpdesk"
+    assert adapter._url == "https://example.org/v1/graphs/knowledge.v2/query"
+    assert adapter._cell == "cell.prod"
+    _retriever(None, namespace="/".join("abcdefgh"))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"namespace": "/".join("abcdefghi")},
+        {"namespace": "a//b"},
+        {"namespace": "a/../b"},
+        {"namespace": "a/b\r\nX-Evil: 1"},
+        {"graph_id": ".."},
+        {"graph_id": "."},
+        {"graph_id": "a/b"},
+        {"cell_id": "a/b"},
+        {"cell_id": ""},
+    ],
+)
+def test_unsafe_routing_configuration_is_rejected(overrides):
+    with pytest.raises(ValueError, match="routing"):
+        _retriever(None, **overrides)
+
+
+class _Content:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    async def iter_chunked(self, size):
+        yield self._body
+
+
+class _Response:
+    def __init__(self, status: int, body: bytes = b"") -> None:
+        self.status = status
+        self.content = _Content(body)
+
+
+@pytest.mark.asyncio
+async def test_unsigned_64_bit_entity_ids_are_sent_unchanged():
+    sent = []
+
+    class ResponseContext:
+        async def __aenter__(self):
+            return _Response(200, b'{"columns":["id","text","source_id"],"rows":[]}')
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Session:
+        def post(self, url, **kwargs):
+            sent.append(kwargs["json"]["parameters"])
+            return ResponseContext()
+
+    adapter = _retriever(Session())
+    assert (await adapter.retrieve(2**64 - 1)).status == "empty"
+    assert sent == [{"seed": 2**64 - 1}]
+    with pytest.raises(ValueError, match="unsigned 64-bit"):
+        await adapter.retrieve(2**64)
+    with pytest.raises(ValueError, match="unsigned 64-bit"):
+        await adapter.retrieve(-1)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_wins_when_response_is_released_in_the_same_loop_turn():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class ResponseContext:
+        async def __aenter__(self):
+            entered.set()
+            await release.wait()
+            return _Response(503)
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Session:
+        def post(self, *args, **kwargs):
+            return ResponseContext()
+
+    task = asyncio.create_task(_retriever(Session()).retrieve(1, timeout=10))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    release.set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

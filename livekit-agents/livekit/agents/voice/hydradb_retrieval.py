@@ -5,11 +5,26 @@ import asyncio
 import json
 import math
 import re
+import sys
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
 import aiohttp
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout as _timeout
+else:
+    from async_timeout import timeout as _timeout
+
+# HydraDB scope components: ASCII alphanumerics plus "_", "-" and ".".
+_COMPONENT_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_MAX_NAMESPACE_DEPTH = 8
+
+
+def _is_component(value: str) -> bool:
+    # "." and ".." are refused so URL normalization cannot rewrite the graph path.
+    return _COMPONENT_RE.fullmatch(value) is not None and value not in (".", "..")
 
 
 @dataclass(frozen=True)
@@ -41,8 +56,12 @@ class HydraDBRetriever:
             url.scheme == "http" and local and allow_local_http
         ):
             raise ValueError("HTTPS required outside explicit loopback development")
-        if not token or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v)
-                                for v in (namespace, graph_id, cell_id)):
+        segments = namespace.split("/")
+        if (
+            not token
+            or len(segments) > _MAX_NAMESPACE_DEPTH
+            or not all(_is_component(v) for v in (*segments, graph_id, cell_id))
+        ):
             raise ValueError("invalid routing configuration")
         self._session = session
         self._url = endpoint.rstrip("/") + "/v1/graphs/" + quote(graph_id, safe="") + "/query"
@@ -58,8 +77,8 @@ class HydraDBRetriever:
         timeout: float = 0.2, max_context_bytes: int = 4096,
     ) -> HydraEvidence:
         """Fetch bounded evidence; a failed retrieval never fabricates context."""
-        if type(entity_id) is not int or not 0 <= entity_id < 2**63:
-            raise ValueError("entity ID must be a nonnegative signed 64-bit integer")
+        if type(entity_id) is not int or not 0 <= entity_id < 2**64:
+            raise ValueError("entity ID must be an unsigned 64-bit integer")
         if type(hops) is not int or type(limit) is not int:
             raise ValueError("integer traversal limits required")
         if not 1 <= hops <= 3 or not 1 <= limit <= 64 or max_context_bytes < 2:
@@ -128,7 +147,10 @@ class HydraDBRetriever:
                                  tuple(sorted(sources)), epoch)
 
         try:
-            return await asyncio.wait_for(fetch(), timeout=timeout)
+            # An in-task deadline: wait_for on Python 3.10 runs fetch in a second task
+            # and can return its result instead of propagating caller cancellation.
+            async with _timeout(timeout):
+                return await fetch()
         except (TimeoutError, asyncio.TimeoutError):
             return HydraEvidence("timeout")
         except (aiohttp.ClientError, ValueError, KeyError, TypeError, AttributeError):
