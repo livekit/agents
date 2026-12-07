@@ -1,7 +1,7 @@
 use super::*;
 use crate::StorageError;
-use crate::backends::agentdb::rows::{decode_batch, encode_batch};
-use crate::sql::SqlValue;
+use crate::backends::agentdb::rows::{decode_batch, encode_batch, statement};
+use crate::sql::{Row, SqlValue, Statement, StatementResult};
 use std::sync::atomic::AtomicBool;
 use tokio::net::TcpListener;
 
@@ -138,6 +138,37 @@ pub(crate) fn script(m: &pb::ClientMessage) -> Vec<pb::ServerMessage> {
                 reply(S::Done(pb::Done { tip: 8, total_rows: 2 })),
             ]
         }
+        // Committed at 11, one exec, then the results are cut: timed out, or refused.
+        Some(C::Batch(b))
+            if b.statements[0].sql == "timed out" || b.statements[0].sql == "refused" =>
+        {
+            let cut = match b.statements[0].sql.as_str() {
+                "timed out" => error(ErrorCode::TIMED_OUT, "its client granted no credit"),
+                _ => error(ErrorCode::WRONG_SHARD_SERVER, "moved"),
+            };
+            vec![
+                reply(S::Committed(pb::Committed { tip: 11 })),
+                reply(S::ExecResult(pb::ExecResult {
+                    rows_affected: 1,
+                    last_insert_id: 0,
+                    tip: 11,
+                    statement: 0,
+                })),
+                cut,
+            ]
+        }
+        // Committed at 12, then three row batches of one statement's rows.
+        Some(C::Batch(b)) if b.statements[0].sql == "rows" => {
+            let mut answers = vec![
+                reply(S::Committed(pb::Committed { tip: 12 })),
+                reply(S::Columns(pb::Columns { names: vec!["n".into()], statement: 0 })),
+            ];
+            for n in 0..3 {
+                answers.push(reply(S::ColumnBatch(encode_batch(&[vec![SqlValue::Int(n)]], 1))));
+            }
+            answers.push(reply(S::Done(pb::Done { tip: 12, total_rows: 3 })));
+            answers
+        }
         Some(C::Batch(b)) => {
             // Statement 0: an exec. Statement 1: rows. Statement 2: a RETURNING with no rows,
             // which still sends its Columns. Statement 3: rows again. Statements past the
@@ -261,6 +292,53 @@ async fn a_batch_answers_per_statement_and_an_empty_returning_is_rows() {
         |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
     assert_eq!(sent(&log, all_credits), sent(&log, credits), "every credit is for one batch");
     assert_eq!(sent(&log, credits), vec![sent(&log, is_batch)[0]; 2]);
+}
+
+/// A batch cut after its `Committed` applied: whatever cut its results, it fails `Applied` with
+/// its tip and is never sent again.
+#[tokio::test]
+async fn a_batch_cut_after_its_committed_fails_applied() {
+    let (url, log) = serve(script, false).await;
+    let conn = dial(&url, "DB_1").await.unwrap();
+    for cut in ["timed out", "refused"] {
+        let err = conn.batch(&[st(cut, vec![])], conn.deadline()).await.err().unwrap();
+        assert!(matches!(err, WriteError::Applied { tip: 11, .. }), "{cut}: {err}");
+        assert!(
+            matches!(StorageError::from(err), StorageError::Uncertain(_)),
+            "{cut}: an applied batch is never refused"
+        );
+    }
+    assert_eq!(sent(&log, is_batch).len(), 2, "each batch went out once");
+    assert!(conn.tip() >= 11);
+    conn.close();
+}
+
+/// A batch's row batches are credited as the read loop takes them, not as its caller polls: a
+/// caller not polled for the server's stall bound would have the batch cut after its commit.
+#[tokio::test]
+async fn a_batch_is_credited_while_its_caller_is_not_polled() {
+    let (url, log) = serve(script, false).await;
+    let conn = dial(&url, "DB_1").await.unwrap();
+    let stmts = [st("rows", vec![])];
+    let batch = conn.batch(&stmts, conn.deadline());
+    tokio::pin!(batch);
+    // polled until the server read it, then left alone while its rows arrive
+    let credits =
+        |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
+    while sent(&log, is_batch).is_empty() {
+        assert!((&mut batch).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for _ in 0..200 {
+        if sent(&log, credits).len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent(&log, credits).len(), 3, "one credit per row batch, its caller idle");
+    let out = batch.await.unwrap();
+    assert_eq!(out.results[0].rows().len(), 3);
+    conn.close();
 }
 
 #[tokio::test]
