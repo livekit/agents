@@ -88,9 +88,10 @@ async def optimize(
             winner, best = candidate, score
 
     old = await evaluate(original.copy(), heldout)
-    new = await evaluate(winner.copy(), heldout)
+    new = old if winner == original else await evaluate(winner.copy(), heldout)
     accepted = (
-        new.quality > old.quality
+        winner != original
+        and new.quality > old.quality
         and new.latency_ms <= old.latency_ms * max_latency_ratio
         and new.cost <= old.cost * max_cost_ratio
     )

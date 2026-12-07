@@ -37,3 +37,24 @@ async def test_optimizer_rejects_heldout_latency_regression():
         heldout_cases=["b"], evaluate=evaluate, max_trials=2,
     )
     assert not result.accepted
+
+
+@pytest.mark.asyncio
+async def test_unchanged_configuration_is_not_accepted_on_noisy_holdout():
+    heldout_calls = 0
+
+    async def evaluate(config, cases):
+        nonlocal heldout_calls
+        if cases == ("heldout",):
+            heldout_calls += 1
+            return Evaluation(0.4 if heldout_calls == 1 else 0.9, 10, 1)
+        return Evaluation(0.5, 10, 1)
+
+    report = await optimize(
+        {"endpoint": 0.0}, {"endpoint": (0, 1)},
+        train_cases=["train"], heldout_cases=["heldout"], evaluate=evaluate,
+    )
+    assert report.candidate == report.baseline
+    assert report.candidate_score == report.baseline_score
+    assert not report.accepted
+    assert heldout_calls == 1
