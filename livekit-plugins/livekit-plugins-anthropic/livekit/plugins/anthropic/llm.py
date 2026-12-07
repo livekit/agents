@@ -92,13 +92,13 @@ class LLM(llm.LLM):
         Create a new instance of Anthropic LLM.
 
         ``api_key`` must be set to your Anthropic API key, either using the argument or by setting
-        the ``ANTHROPIC_API_KEY`` environmental variable.
+        the ``ANTHROPIC_API_KEY`` environmental variable, unless you pass a ``client``.
 
         model (str | ChatModels): The model to use. Defaults to "claude-sonnet-4-6".
-        api_key (str, optional): The Anthropic API key. Defaults to the ANTHROPIC_API_KEY environment variable.
+        api_key (str, optional): The Anthropic API key. Defaults to the ANTHROPIC_API_KEY environment variable. Not used when ``client`` is given.
         base_url (str, optional): The base URL for the Anthropic API. Defaults to None.
         user (str, optional): The user for the Anthropic API. Defaults to None.
-        client (anthropic.AsyncClient | None): The Anthropic client to use. Defaults to None.
+        client (anthropic.AsyncClient | None): The Anthropic client to use, with its own credentials. Defaults to None.
         max_retries (int, optional): Vendor client retries. Defaults to 0 because the framework
             owns retries via ``conn_options``.
         timeout (httpx2.Timeout | None): HTTP timeout configuration for the underlying httpx2 client.
@@ -127,27 +127,31 @@ class LLM(llm.LLM):
             max_tokens=max_tokens,
             strict_tool_schema=_strict_tool_schema,
         )
-        anthropic_api_key = api_key if is_given(api_key) else os.environ.get("ANTHROPIC_API_KEY")
-        if not anthropic_api_key:
-            raise ValueError(
-                "Anthropic API key is required, either as argument or set"
-                " ANTHROPIC_API_KEY environment variable"
+        # A caller-supplied client already carries its credentials.
+        if client is None:
+            anthropic_api_key = (
+                api_key if is_given(api_key) else os.environ.get("ANTHROPIC_API_KEY")
             )
-
-        self._client = client or anthropic.AsyncClient(
-            api_key=anthropic_api_key,
-            base_url=base_url if is_given(base_url) else None,
-            max_retries=max_retries if is_given(max_retries) else 0,
-            http_client=httpx.AsyncClient(
-                timeout=timeout or httpx.Timeout(5.0, read=30.0),
-                follow_redirects=True,
-                limits=httpx.Limits(
-                    max_connections=1000,
-                    max_keepalive_connections=100,
-                    keepalive_expiry=120,
+            if not anthropic_api_key:
+                raise ValueError(
+                    "Anthropic API key is required, either as argument or set"
+                    " ANTHROPIC_API_KEY environment variable, or pass a configured client"
+                )
+            client = anthropic.AsyncClient(
+                api_key=anthropic_api_key,
+                base_url=base_url if is_given(base_url) else None,
+                max_retries=max_retries if is_given(max_retries) else 0,
+                http_client=httpx.AsyncClient(
+                    timeout=timeout or httpx.Timeout(5.0, read=30.0),
+                    follow_redirects=True,
+                    limits=httpx.Limits(
+                        max_connections=1000,
+                        max_keepalive_connections=100,
+                        keepalive_expiry=120,
+                    ),
                 ),
-            ),
-        )
+            )
+        self._client = client
 
     async def _prewarm_impl(self) -> None:
         await self._client.models.list(limit=1)
