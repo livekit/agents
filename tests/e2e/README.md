@@ -45,9 +45,9 @@ The shared `framework/media.py` also supplies the v1 compatibility speech fixtur
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
-key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. An
-application whose voice job delegates to its own endpoints needs it, and a call's dispatch
-carries its thread with `voice_client(app, thread_id=...)`.
+key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. A
+voice job that delegates to its own endpoints needs it only to reach them through Cloud's
+routing, and a call's dispatch carries its thread with `voice_client(app, thread_id=...)`.
 
 The deterministic exact-output journey uses an explicit `ToneTTS` leg to own the requested
 words. Realtime sessions require an explicit TTS leg or registered custom TTS node for
@@ -301,8 +301,9 @@ uv run --no-sync pytest tests/e2e/test_text.py --e2e -k text_session_storage
   ```
 
 - Live journeys: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` naming a project with
-  AgentDB. A missing variable fails the selected test instead of skipping it. Against a local
-  development node, also set `LIVEKIT_WORKER_INSECURE=1` for `test_endpoints.py`.
+  AgentDB. A missing variable fails the selected test, except a Cloud case whose row above says
+  it skips, such as the delegation cloud scenario. Against a local development node, also set
+  `LIVEKIT_WORKER_INSECURE=1` for `test_endpoints.py`.
 - Room journeys: `livekit-server` on `PATH`; `sfu.py` runs its own on free ports with private
   keys, so a developer's server on :7880 is never touched.
 - Noise cancellation: `livekit-plugins-noise-cancellation` and `livekit-plugins-ai-coustics` are
