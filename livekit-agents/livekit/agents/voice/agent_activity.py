@@ -1670,30 +1670,32 @@ class AgentActivity(RecognitionHooks):
 
     async def _close_session(self) -> None:
         assert self._lock.locked(), "_close_session should only be used when locked."
+        # cleared before the first await, so a late input change cannot reach a released session
+        rt_session, self._rt_session = self._rt_session, None
 
         if isinstance(self.llm, llm.LLM):
             self.llm.off("metrics_collected", self._on_metrics_collected)
             self.llm.off("error", self._on_error)
 
-        if isinstance(self.llm, llm.RealtimeModel) and self._rt_session is not None:
-            self._rt_session.off("generation_created", self._on_generation_created)
-            self._rt_session.off("input_speech_started", self._on_input_speech_started)
-            self._rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
-            self._rt_session.off(
+        if isinstance(self.llm, llm.RealtimeModel) and rt_session is not None:
+            rt_session.off("generation_created", self._on_generation_created)
+            rt_session.off("input_speech_started", self._on_input_speech_started)
+            rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
+            rt_session.off(
                 "input_audio_transcription_completed",
                 self._on_input_audio_transcription_completed,
             )
-            self._rt_session.off("remote_item_added", self._on_remote_item_added)
-            self._rt_session.off("error", self._on_error)
-            self._rt_session.off("delegation_created", self._on_delegation_created)
+            rt_session.off("remote_item_added", self._on_remote_item_added)
+            rt_session.off("error", self._on_error)
+            rt_session.off("delegation_created", self._on_delegation_created)
             self._session.off("agent_state_changed", self._on_speaking_for_delegation)
             self._session.off("user_state_changed", self._on_speaking_for_delegation)
             self._cancel_delegation_check()
             if self._delegation_detector is not None:
                 self._delegation_detector.off("metrics_collected", self._on_metrics_collected)
                 self._delegation_detector = None
-            if isinstance(self._rt_session, _FallbackRealtimeSession):
-                self._rt_session._agent_session = None
+            if isinstance(rt_session, _FallbackRealtimeSession):
+                rt_session._agent_session = None
 
         if isinstance(self.stt, stt.STT):
             # metrics_collected is removed after the STT stream closes (below), so the
@@ -1721,8 +1723,8 @@ class AgentActivity(RecognitionHooks):
             await utils.aio.cancel_and_wait(self._input_silence_atask)
             self._input_silence_atask = None
 
-        if self._rt_session is not None:
-            rt_session, realtime_spans = self._rt_session, self._realtime_spans
+        if rt_session is not None:
+            realtime_spans = self._realtime_spans
 
             def _on_rt_closed(closed: asyncio.Future[None]) -> None:
                 # after the close, so the final usage reported while closing is still counted
