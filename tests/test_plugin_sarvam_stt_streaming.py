@@ -2264,8 +2264,9 @@ async def test_realtime_stream_keeps_manual_flush_until_it_leaves_manual() -> No
     stream = _manual_stream(stt)
     stream._utterance_in_progress = True  # the caller is mid-turn
 
+    stt._streams.add(stream)
+
     stt.update_options(endpointing="vad")
-    stream.update_options(endpointing="vad")  # what the STT forwards to its open streams
     assert not stt.capabilities.manual_flush  # new streams start in vad
     assert stream._active_endpointing == "manual"
     assert stream.manual_flush
@@ -2281,6 +2282,52 @@ async def test_realtime_stream_keeps_manual_flush_until_it_leaves_manual() -> No
     stream._apply_pending_endpointing()
     assert stream._active_endpointing == "vad"
     assert not stream.manual_flush
+
+
+async def test_realtime_stream_keeps_node_opt_out_until_it_leaves_manual() -> None:
+    # A buffering stt_node flushes the stream itself, so the session must not flush it either
+    # during a mid-turn manual to vad switch, or it can cut off the node's buffered audio.
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="manual")
+    stream = _manual_stream(stt)
+    stream._utterance_in_progress = True
+    stt._streams.add(stream)
+    stt.capabilities.manual_flush = False  # the node's opt-out
+
+    stt.update_options(endpointing="vad")
+    assert stream._active_endpointing == "manual"
+    assert not stream.manual_flush
+
+    await _flush_pending_config_update(stream)
+    stream._handle_config_updated({"applied": ["endpointing=vad"]})
+    assert not stream.manual_flush
+
+    stream._utterance_in_progress = False
+    stream._apply_pending_endpointing()
+    assert stream._active_endpointing == "vad"
+    assert not stream.manual_flush
+
+
+async def test_realtime_stream_in_vad_asks_for_no_flush_until_manual_lands() -> None:
+    # After a mid-turn vad to manual switch the STT already reports manual, but the stream is
+    # still in vad and Sarvam would never answer a flush, so commit_user_turn must not wait.
+    stt = stt_streaming.STTRealtime(api_key="sk_test", endpointing="vad")
+    stream = _make_stream(endpointing="vad")
+    stream._stt = stt
+    stream._realtime_stt = stt
+    stream._utterance_in_progress = True
+    stt._streams.add(stream)
+
+    stt.update_options(endpointing="manual")
+    assert stt.capabilities.manual_flush
+    assert stream._active_endpointing == "vad"
+    assert not stream.manual_flush
+
+    await _flush_pending_config_update(stream)
+    stream._handle_config_updated({"applied": ["endpointing=manual"]})
+    stream._utterance_in_progress = False
+    stream._apply_pending_endpointing()
+    assert stream._active_endpointing == "manual"
+    assert stream.manual_flush
 
 
 def _keepalive_ws() -> tuple[SimpleNamespace, list[bytes], list[str]]:
