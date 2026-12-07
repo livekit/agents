@@ -11,7 +11,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
 from livekit import api, rtc
-from livekit.agents._generated.types import ATTRIBUTE_TRANSCRIPTION_SEGMENT_ID
+from livekit.agents._generated.types import ATTRIBUTE_AGENT_NAME, ATTRIBUTE_TRANSCRIPTION_SEGMENT_ID
 
 from ..resources import finish_cleanup
 from .app import RunningApp
@@ -139,7 +139,9 @@ async def connected_voice(
                 agents := [
                     p
                     for p in room.remote_participants.values()
+                    # a project may dispatch other agents into every room
                     if p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+                    and p.attributes.get(ATTRIBUTE_AGENT_NAME) == app.agent_name
                     and "lk.publish_on_behalf" not in p.attributes
                     and p.state == rtc.ParticipantState.PARTICIPANT_STATE_ACTIVE
                 ]

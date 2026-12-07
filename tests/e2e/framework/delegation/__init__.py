@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypedDict, Unpack
 
+import pytest
 from a2a.types.a2a_pb2 import TaskState
 
 from livekit.agents._generated.public_a2a import AgentClient, Reply
@@ -353,7 +355,11 @@ class Delegation:
 
     async def _start(self) -> RunningApp:
         """Every desk in its own process, callees first, then the front desk with the desks
-        nobody else calls."""
+        nobody else calls; the project mode skips without the project's variables."""
+        if self.project:
+            names = ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
+            if missing := [name for name in names if not os.environ.get(name)]:
+                pytest.skip(f"the project mode needs {', '.join(missing)}")
         started: dict[str, RunningApp] = {}
         waiting = [desk for desk in self.director.desks.values() if desk.worker is None]
         while waiting:
