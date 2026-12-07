@@ -376,6 +376,7 @@ class _AudioSinkProxy(AudioOutput):
         # how far the current sink said it played, None while it has reported nothing
         self._sink_played: float | None = None
         self._sink_started_at: float | None = None
+        self._detached_playback_position: float | None = None
 
         self.set_next_in_chain(next_in_chain)
 
@@ -432,6 +433,8 @@ class _AudioSinkProxy(AudioOutput):
                     self._report_run(played)
 
             if self._capturing:
+                if self._detached_playback_position is None:
+                    self._detached_playback_position = self._offset_base + played
                 # the new sink counts from its own zero, this far into the segment
                 self._offset_base = self._pushed_duration
                 self._sink_played = None
@@ -451,8 +454,11 @@ class _AudioSinkProxy(AudioOutput):
         # a segment already flushed to the old sink will never be reported by the
         # new one; finish it as interrupted so wait_for_playout() doesn't hang
         if old is not None and self._pending_playback_count > 0 and not self._capturing:
+            position = self._detached_playback_position
+            self._detached_playback_position = None
             self.on_playback_finished(
-                playback_position=self._offset_base + played, interrupted=True
+                playback_position=position if position is not None else self._offset_base + played,
+                interrupted=True,
             )
 
     def _report_run(self, duration: float) -> None:
@@ -498,6 +504,7 @@ class _AudioSinkProxy(AudioOutput):
             self._sink_played = None
             self._sink_started_at = None
 
+        self._detached_playback_position = None
         await super().capture_frame(frame)
         # counted before the handover, so a swap during it keeps the frame on the old sink
         self._pushed_duration += frame.duration
@@ -507,6 +514,19 @@ class _AudioSinkProxy(AudioOutput):
         super().flush()
         self.next_in_chain.flush()
         self._capturing = False
+        position = self._detached_playback_position
+        if position is not None and self._pending_playback_count:
+            target = self.captured_playout_segments
+
+            def finish_detached_segment() -> None:
+                finished = self.captured_playout_segments - self._pending_playback_count
+                if finished < target:
+                    if self.captured_playout_segments == target:
+                        self._detached_playback_position = None
+                    self.on_playback_finished(playback_position=position, interrupted=True)
+
+            # Outer wrappers must finish their flush before receiving completion.
+            asyncio.get_running_loop().call_soon(finish_detached_segment)
 
     def clear_buffer(self) -> None:
         self.next_in_chain.clear_buffer()
