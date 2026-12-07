@@ -1556,7 +1556,9 @@ def test_response_done_handles_string_status_details() -> None:
     with patch.object(logger, "debug") as debug:
         session._handle_response_done_but_not_complete(event)  # type: ignore[arg-type]
 
-    assert debug.call_args.args[3:5] == ("incomplete", None)
+    extra = debug.call_args.kwargs["extra"]
+    assert extra["event_response_status_type"] == "incomplete"
+    assert extra["event_response_status_reason"] is None
 
 
 def test_long_call_id_is_shortened_consistently() -> None:

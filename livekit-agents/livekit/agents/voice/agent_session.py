@@ -32,7 +32,6 @@ from livekit import rtc
 from livekit.protocol.agent_pb import agent_session as agent_pb
 
 from .. import cli, inference, llm, stt, tts, utils, vad
-from .._exceptions import APIError
 from ..job import get_job_context
 from ..llm import (
     LLM,
@@ -690,7 +689,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._mcp_servers:
             logger.warning(
                 "passing MCP servers to AgentSession or Agent is deprecated "
-                "and will be removed in a future version. Use `MCPToolset` instead."
+                "and will be removed in a future version. Use `MCPToolset` instead"
             )
         self._tools = tools if is_given(tools) else []
         self._async_tool_options = _resolve_async_tool_options(
@@ -814,7 +813,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             logger.warning(
                 "metrics_collected is deprecated. "
                 "Use session_usage_updated for usage tracking "
-                "and ChatMessage.metrics for per-turn latency."
+                "and ChatMessage.metrics for per-turn latency"
             )
         return super().on(event, callback)
 
@@ -1080,7 +1079,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self.input.audio is not None or self.output.audio is not None:
                     logger.warning(
                         "agent started with the console subcommand, but input.audio/output.audio "
-                        "is already set, overriding..."
+                        "is already set, overriding"
                     )
 
                 c.acquire_io(loop=self._loop, session=self)
@@ -1114,21 +1113,21 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self.input.audio is not None:
                     if room_options.audio_input:
                         logger.warning(
-                            "RoomIO audio input is enabled but input.audio is already set, ignoring.."  # noqa: E501
+                            "kept the configured input.audio instead of using room audio input"
                         )
                     room_options.audio_input = False
 
                 if self.output.audio is not None:
                     if room_options.audio_output:
                         logger.warning(
-                            "RoomIO audio output is enabled but output.audio is already set, ignoring.."  # noqa: E501
+                            "kept the configured output.audio instead of using room audio output"
                         )
                     room_options.audio_output = False
 
                 if self.output.transcription is not None:
                     if room_options.text_output:
                         logger.warning(
-                            "RoomIO transcription output is enabled but output.transcription is already set, ignoring.."  # noqa: E501
+                            "kept the configured output.transcription instead of using room transcription output"
                         )
                     room_options.text_output = False
 
@@ -1287,9 +1286,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             transcript_output = _collect_chain(self.output.transcription)
 
             logger.debug(
-                "using audio io: %s -> `AgentSession` -> %s",
-                " -> ".join([f"`{out.label}`" for out in audio_input]) or "(none)",
-                " -> ".join([f"`{out.label}`" for out in audio_output]) or "(none)",
+                "configured session audio I/O",
+                extra={
+                    "audio_input": [item.label for item in audio_input],
+                    "audio_output": [item.label for item in audio_output],
+                },
             )
             if (
                 self._opts.interruption["resume_false_interruption"]
@@ -1302,15 +1303,17 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 )
 
             logger.debug(
-                "using transcript io: `AgentSession` -> %s",
-                " -> ".join([f"`{out.label}`" for out in transcript_output]) or "(none)",
+                "configured session transcription output",
+                extra={"transcription_output": [item.label for item in transcript_output]},
             )
 
             if video_input or video_output:
                 logger.debug(
-                    "using video io: %s > `AgentSession` > %s",
-                    " -> ".join([f"`{out.label}`" for out in video_input]) or "(none)",
-                    " -> ".join([f"`{out.label}`" for out in video_output]) or "(none)",
+                    "configured session video I/O",
+                    extra={
+                        "video_input": [item.label for item in video_input],
+                        "video_output": [item.label for item in video_output],
+                    },
                 )
 
             if run_state:
@@ -1473,7 +1476,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     self._session_span = None
                 self._root_span_context = None
 
-        logger.debug("session closed", extra={"reason": reason.value, "error": error})
+        logger.debug(
+            "session closed",
+            extra={"reason": reason.value, trace_types.ATTR_LK_ERROR: error},
+        )
 
     async def _teardown_activity(self, *, reason: CloseReason, drain: bool) -> None:
         """Stop the activity and the models; the first step of closing."""
@@ -2080,8 +2086,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 raise RuntimeError("agent handoffs are not supported while AMD is running")
             if self._closing and new_activity == "start":
                 # checked again after the drain below: closing may start while it's in flight
-                logger.warning(
-                    f"session is closing, skipping start activity of agent {agent.id}",
+                logger.debug(
+                    "session is closing; skipping agent start", extra={"agent_id": agent.id}
                 )
                 return
 
@@ -2151,8 +2157,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self._closing and new_activity == "start":
                     # disallow starting a new activity when the session is closing
-                    logger.warning(
-                        f"session is closing, skipping {new_activity} activity of {self._next_activity.agent.id}",
+                    logger.debug(
+                        "session is closing; skipping the next agent activity",
+                        extra={"agent_id": self._next_activity.agent.id},
                     )
                     if reuse_resources is not None:
                         await reuse_resources.cleanup()
@@ -2252,13 +2259,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if self._tts_error_counts <= self.conn_options.max_unrecoverable_errors:
                 return
 
-        if isinstance(error.error, APIError):
-            logger.error(f"AgentSession is closing due to unrecoverable error: {error.error}")
-        else:
-            logger.error(
-                "AgentSession is closing due to unrecoverable error",
-                exc_info=error.error,
-            )
+        logger.error(
+            "AgentSession is closing due to unrecoverable error",
+            exc_info=error.error,
+        )
 
         def on_close_done(_: asyncio.Task[None]) -> None:
             self._closing_task = None
@@ -2448,8 +2452,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 self._aec_warmup_remaining, self._on_aec_warmup_expired
             )
             logger.debug(
-                "aec warmup active, disabling interruptions for %.2fs",
-                self._aec_warmup_remaining,
+                "AEC is warming up; temporarily disabling interruptions",
+                extra={"remaining_s": self._aec_warmup_remaining},
             )
 
         if state == "listening" and self._user_state == "listening":

@@ -18,7 +18,7 @@ from livekit.agents.metrics.base import Metadata
 
 from .._exceptions import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from ..language import LanguageCode
-from ..log import logger
+from ..log import _api_error_log_fields, logger
 from ..metrics import STTMetrics
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -270,12 +270,15 @@ class STT(
                 else:
                     self._emit_error(e, recoverable=True)
                     logger.warning(
-                        f"failed to recognize speech: {e}, retrying in {retry_interval}s",
+                        "failed to recognize speech; retrying",
                         extra={
                             "stt": self._label,
                             "attempt": i + 1,
                             "streamed": False,
+                            "retry_interval_s": retry_interval,
+                            **_api_error_log_fields(e),
                         },
+                        exc_info=e,
                     )
 
                 await asyncio.sleep(retry_interval)
@@ -710,12 +713,15 @@ class RecognizeStream(ABC):
 
                     retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        f"failed to recognize speech: {e}, retrying in {retry_interval}s",
+                        "failed to recognize speech; retrying",
                         extra={
                             "stt": self._stt._label,
                             "attempt": self._num_retries,
                             "streamed": True,
+                            "retry_interval_s": retry_interval,
+                            **_api_error_log_fields(e),
                         },
+                        exc_info=e,
                     )
                     await asyncio.sleep(retry_interval)
 

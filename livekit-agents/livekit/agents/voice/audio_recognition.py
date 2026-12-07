@@ -882,8 +882,8 @@ class AudioRecognition:
                 )[0]
                 if isinstance(result, Exception):
                     logger.warning(
-                        "error while committing the final user turn on close: %s",
-                        type(result).__name__,
+                        "failed to commit the final user turn while closing",
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._stt_pipeline is not None:
@@ -905,8 +905,8 @@ class AudioRecognition:
                 result = (await asyncio.gather(self._end_of_turn_task, return_exceptions=True))[0]
                 if isinstance(result, Exception):
                     logger.warning(
-                        "error while completing the final user turn on close: %s",
-                        type(result).__name__,
+                        "failed to complete the final user turn while closing",
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._turn_detector_stream is not None:
@@ -1673,7 +1673,7 @@ class AudioRecognition:
                 logger.warning(
                     "transcript arrives after turn has been committed. consider raising `min_delay` in the "
                     "endpointing options to accommodate a slow stt. subsequent "
-                    "occurrences will log at debug level.",
+                    "occurrences will log at debug level",
                 )
             else:
                 logger.debug("stt transcript arrived after a turn flush, skipping eot prediction")
@@ -1757,7 +1757,10 @@ class AudioRecognition:
 
             if turn_detector is not None:
                 if not await turn_detector.supports_language(self._last_language):
-                    logger.info("Turn detector does not support language %s", self._last_language)
+                    logger.info(
+                        "turn detector does not support the detected language",
+                        extra={"language": self._last_language},
+                    )
                 else:
                     eou_model_attributes = {
                         trace_types.ATTR_EOU_MODEL: turn_detector.model,
@@ -1813,7 +1816,7 @@ class AudioRecognition:
                                     self._last_language
                                 )
                             except Exception:
-                                logger.exception("Error predicting end of turn")
+                                logger.exception("error predicting end of turn")
 
                         if (
                             end_of_turn_probability is not None

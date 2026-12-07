@@ -312,7 +312,7 @@ class STT(stt.STT):
                 "use language_codes (it accepts a single code directly)"
             )
         if is_given(language_code):
-            logger.warning("'language_code' is deprecated, use 'language_codes' instead.")
+            logger.warning("'language_code' is deprecated, use 'language_codes' instead")
         # An explicit empty value ([] or "") is equivalent to unset at
         # construction — the param is omitted from the connect query either
         # way — so it is not subject to the U3-Pro-family gate below.
@@ -328,12 +328,12 @@ class STT(stt.STT):
         if is_given(agent_context_carryover):
             logger.warning(
                 "'agent_context_carryover' is deprecated, use "
-                "AgentSession(stt_context_options={'forward_chat_context': ...}) instead."
+                "AgentSession(stt_context_options={'forward_chat_context': ...}) instead"
             )
             if agent_context_carryover and not supports_carryover:
                 logger.warning(
-                    "agent_context_carryover is enabled but model %r does not support it; ignoring",
-                    model,
+                    "AssemblyAI model does not support agent_context_carryover; ignoring it",
+                    extra={"model": model},
                 )
         # on by default for supported models; an explicit agent_context_carryover=False opts out
         carryover_enabled = supports_carryover and (
@@ -354,7 +354,7 @@ class STT(stt.STT):
         )
         if model == "u3-pro":
             logger.warning(
-                "'u3-pro' is deprecated, use 'assemblyai-stt-3-7-realtime-agent' instead."
+                "'u3-pro' is deprecated, use 'assemblyai-stt-3-7-realtime-agent' instead"
             )
             model = "assemblyai-stt-3-7-realtime-agent"
 
@@ -402,7 +402,7 @@ class STT(stt.STT):
         if is_given(min_end_of_turn_silence_when_confident):
             logger.warning(
                 "'min_end_of_turn_silence_when_confident' is deprecated, "
-                "use 'min_turn_silence' instead."
+                "use 'min_turn_silence' instead"
             )
             if not is_given(min_turn_silence):
                 min_turn_silence = min_end_of_turn_silence_when_confident
@@ -515,7 +515,7 @@ class STT(stt.STT):
         if is_given(min_end_of_turn_silence_when_confident):
             logger.warning(
                 "'min_end_of_turn_silence_when_confident' is deprecated, "
-                "use 'min_turn_silence' instead."
+                "use 'min_turn_silence' instead"
             )
             if not is_given(min_turn_silence):
                 min_turn_silence = min_end_of_turn_silence_when_confident
@@ -593,9 +593,8 @@ class STT(stt.STT):
                 # Keep the tail: the end of the reply (the question posed to
                 # the user) has the most biasing value for their next utterance.
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to AssemblyAI",
+                    extra={"original_chars": len(text), "limit_chars": _MAX_AGENT_CONTEXT_CHARS},
                 )
                 text = text[-_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(agent_context=text)
@@ -660,7 +659,7 @@ class SpeechStream(stt.SpeechStream):
         if is_given(min_end_of_turn_silence_when_confident):
             logger.warning(
                 "'min_end_of_turn_silence_when_confident' is deprecated, "
-                "use 'min_turn_silence' instead."
+                "use 'min_turn_silence' instead"
             )
             if not is_given(min_turn_silence):
                 min_turn_silence = min_end_of_turn_silence_when_confident
@@ -788,7 +787,10 @@ class SpeechStream(stt.SpeechStream):
                         await ws.send_str(_FORCE_ENDPOINT_MSG)
 
                 drain_started.set()
-                logger.debug("AssemblyAI sending close message session=%s", self._session_id)
+                logger.debug(
+                    "sending AssemblyAI session close message",
+                    extra={"session_id": self._session_id},
+                )
                 await ws.send_str(SpeechStream._CLOSE_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
                 raise APIConnectionError("AssemblyAI connection closed unexpectedly") from e
@@ -807,12 +809,13 @@ class SpeechStream(stt.SpeechStream):
                 ):
                     # Termination ends a session; any close before it is unexpected.
                     logger.warning(
-                        "AssemblyAI WebSocket closed unexpectedly "
-                        "session=%s code=%s data=%s extra=%s",
-                        self._session_id,
-                        ws.close_code,
-                        msg.data,
-                        msg.extra,
+                        "AssemblyAI WebSocket closed unexpectedly",
+                        extra={
+                            "session_id": self._session_id,
+                            "close_code": ws.close_code,
+                            "lk.pii.close_data": msg.data,
+                            "lk.pii.close_reason": msg.extra,
+                        },
                     )
                     raise APIStatusError(
                         "AssemblyAI connection closed unexpectedly",
@@ -821,10 +824,9 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.error(
-                        "unexpected AssemblyAI message type=%s session=%s",
-                        msg.type,
-                        self._session_id,
+                    logger.debug(
+                        "ignored an unexpected AssemblyAI message",
+                        extra={"message_type": msg.type, "session_id": self._session_id},
                     )
                     continue
 
@@ -839,8 +841,8 @@ class SpeechStream(stt.SpeechStream):
                     raise
                 except Exception:
                     logger.exception(
-                        "failed to process AssemblyAI message session=%s",
-                        self._session_id,
+                        "failed to process AssemblyAI message",
+                        extra={"session_id": self._session_id},
                     )
 
         async def send_config_task(ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -956,14 +958,13 @@ class SpeechStream(stt.SpeechStream):
         }
         url = f"{self._base_url}/v3/ws?{urlencode(filtered_config)}"
         logger.debug(
-            "connecting to AssemblyAI model=%s base_url=%s",
-            self._opts.speech_model,
-            self._base_url,
+            "connecting to AssemblyAI",
+            extra={"model": self._opts.speech_model, "base_url": self._base_url},
         )
         ws = await self._session.ws_connect(url, headers=headers, autoping=False)
         logger.debug(
-            "AssemblyAI WebSocket connected status=%s",
-            ws._response.status if ws._response is not None else None,
+            "connected to AssemblyAI",
+            extra={"status_code": ws._response.status if ws._response is not None else None},
         )
         return ws
 
@@ -985,9 +986,8 @@ class SpeechStream(stt.SpeechStream):
             self._session_id = data.get("id")
             self._expires_at = data.get("expires_at")
             logger.info(
-                "AssemblyAI session started id=%s expires_at=%s",
-                self._session_id,
-                self._expires_at,
+                "AssemblyAI session started",
+                extra={"session_id": self._session_id, "expires_at": self._expires_at},
             )
             return
 
@@ -1013,18 +1013,19 @@ class SpeechStream(stt.SpeechStream):
             audio_duration = data.get("audio_duration_seconds")
             session_duration = data.get("session_duration_seconds")
             logger.debug(
-                "AssemblyAI session terminated session=%s audio_duration=%ss session_duration=%ss",
-                self._session_id,
-                audio_duration,
-                session_duration,
+                "AssemblyAI session ended",
+                extra={
+                    "session_id": self._session_id,
+                    "audio_duration_s": audio_duration,
+                    "session_duration_s": session_duration,
+                },
             )
             return
 
         if message_type != "Turn":
             logger.debug(
-                "AssemblyAI unhandled message type=%s session=%s",
-                message_type,
-                self._session_id,
+                "ignored an unhandled AssemblyAI message",
+                extra={"message_type": message_type, "session_id": self._session_id},
             )
             return
         words = data.get("words", [])
@@ -1107,9 +1108,11 @@ class SpeechStream(stt.SpeechStream):
             )
             self._event_ch.send_nowait(interim_event)
             logger.debug(
-                "interim transcript session=%s end_of_turn_confidence=%s",
-                self._session_id,
-                end_of_turn_confidence,
+                "received interim transcript",
+                extra={
+                    "session_id": self._session_id,
+                    "end_of_turn_confidence": end_of_turn_confidence,
+                },
             )
 
         if utterance:
@@ -1144,9 +1147,11 @@ class SpeechStream(stt.SpeechStream):
             )
             self._event_ch.send_nowait(final_event)
             logger.debug(
-                "preflight transcript session=%s end_of_turn_confidence=%s",
-                self._session_id,
-                end_of_turn_confidence,
+                "received preflight transcript",
+                extra={
+                    "session_id": self._session_id,
+                    "end_of_turn_confidence": end_of_turn_confidence,
+                },
             )
             self._last_preflight_start_time = end_time
 
@@ -1170,18 +1175,22 @@ class SpeechStream(stt.SpeechStream):
             )
             self._event_ch.send_nowait(final_event)
             logger.debug(
-                "final transcript session=%s end_of_turn_confidence=%s",
-                self._session_id,
-                end_of_turn_confidence,
+                "received final transcript",
+                extra={
+                    "session_id": self._session_id,
+                    "end_of_turn_confidence": end_of_turn_confidence,
+                },
             )
 
             if words:
                 first_word_start = words[0].get("start", 0)
                 last_word_end = words[-1].get("end", 0)
                 logger.debug(
-                    "turn speech_duration=%.3fs session=%s (from word timestamps)",
-                    (last_word_end - first_word_start) / 1000,
-                    self._session_id,
+                    "computed turn duration from word timestamps",
+                    extra={
+                        "speech_duration_s": (last_word_end - first_word_start) / 1000,
+                        "session_id": self._session_id,
+                    },
                 )
 
             self._event_ch.send_nowait(

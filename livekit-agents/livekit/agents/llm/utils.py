@@ -25,6 +25,7 @@ from pydantic_core import PydanticUndefined, from_json
 from typing_extensions import TypeVar
 
 from livekit import rtc
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 
 from ..log import logger
 from ..utils import images
@@ -198,8 +199,8 @@ def serialize_image(image: ImageContent, *, use_cache: bool = True) -> Serialize
             header_mime = header.split(";")[0].split(":")[1]
             if image.mime_type and image.mime_type != header_mime:
                 logger.warning(
-                    f"""Provided mime_type '{image.mime_type}' does not match data URL mime type
-                    '{header_mime}'. Using provided mime_type."""
+                    "provided image MIME type differs from the data URL; using the provided type",
+                    extra={"provided_mime_type": image.mime_type, "url_mime_type": header_mime},
                 )
                 mime_type = image.mime_type
             else:
@@ -632,7 +633,7 @@ def parse_function_arguments(json_arguments: str) -> dict[str, Any]:
             extra={
                 "lk.pii.raw_arguments": json_arguments[:500],
                 "lk.pii.repaired": cleaned,
-                "lk.pii.error": str(strict_err),
+                ATTR_LK_ERROR: str(strict_err),
             },
         )
         args_dict = cleaned
@@ -697,7 +698,7 @@ def prepare_function_arguments(
             args_dict = parse_function_arguments(json_arguments)
         except ValueError as e:
             logger.error(
-                f"error parsing arguments for `{fnc.info.name}`",
+                "failed to parse tool arguments",
                 extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
             )
             raise ToolError(f"Error parsing arguments for `{fnc.info.name}`: {e}") from e
@@ -716,13 +717,13 @@ def prepare_function_arguments(
         raise
     except (pydantic.ValidationError, ValueError, TypeError) as e:
         logger.error(
-            f"error parsing arguments for `{fnc.info.name}`",
+            "failed to parse tool arguments",
             extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
         )
         raise ToolError(f"Error parsing arguments for `{fnc.info.name}`: {e}") from e
     except Exception:
         logger.exception(
-            f"error parsing arguments for `{fnc.info.name}`",
+            "failed to parse tool arguments",
             extra={"function": fnc.info.name, "lk.pii.arguments": json_arguments},
         )
         raise
@@ -789,8 +790,12 @@ def _prepare_function_arguments(
             context_dict[param_name] = call_ctx
         else:
             logger.error(
-                f"context type mismatch for parameter '{param_name}': "
-                f"expected {expected_type.__name__}, got {type(call_ctx).__name__}"
+                "tool context parameter type did not match",
+                extra={
+                    "parameter": param_name,
+                    "expected_type": expected_type.__name__,
+                    "actual_type": type(call_ctx).__name__,
+                },
             )
 
     bound = signature.bind(**{**raw_fields, **context_dict})
@@ -851,8 +856,9 @@ def _flatten_delta_content(content: Any) -> str | None:
         # no text part at all carries no content, unlike a part that carries an
         # empty string - that one is kept, like a plain "" delta
         return "".join(parts) if parts else None
-    logger.warning(
-        "unexpected streaming delta content type %s; dropping the chunk", type(content).__name__
+    logger.debug(
+        "ignored a streaming delta with an unsupported content type",
+        extra={"content_type": type(content).__name__},
     )
     return None
 
@@ -993,8 +999,8 @@ def make_function_call_output(
 
     if not _is_valid_function_output(output):
         logger.error(
-            f"AI function `{fnc_call.name}` returned an invalid output",
-            extra={"call_id": fnc_call.call_id, "lk.pii.output": output},
+            "tool returned an invalid output",
+            extra={"call_id": fnc_call.call_id, "lk.pii.output": output, "function": fnc_call.name},
         )
         return FunctionCallResult(
             fnc_call=fnc_call,
@@ -1041,7 +1047,7 @@ async def execute_function_call(
 
     function_tool = tool_ctx.function_tools.get(tool_call.name)
     if function_tool is None:
-        logger.warning(f"unknown AI function `{tool_call.name}`")
+        logger.warning("ignoring call to an unknown tool", extra={"function": tool_call.name})
         # Name the available tools so the model can self-correct
         msg = (
             f"Unknown function: {tool_call.name} - available tools: "
@@ -1076,8 +1082,12 @@ async def execute_function_call(
     except Exception as e:
         if not isinstance(e, ToolError):
             logger.exception(
-                f"exception executing AI function `{tool_call.name}`",
-                extra={"call_id": tool_call.call_id, "lk.pii.arguments": tool_call.arguments},
+                "tool execution failed",
+                extra={
+                    "call_id": tool_call.call_id,
+                    "lk.pii.arguments": tool_call.arguments,
+                    "function": tool_call.name,
+                },
             )
         out = make_function_call_output(fnc_call=fnc_call, output=None, exception=e)
 
