@@ -29,7 +29,7 @@ from livekit.agents import (
 )
 from livekit.agents.a2a import A2AEndpoint, A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
-from livekit.agents.storage import DEFAULT_PARTITION_KEY
+from livekit.agents.storage import DEFAULT_PARTITION_KEY, AgentDBStorage
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
 from ..framework.delegation.policy import HAND_OVER, PROPOSE
@@ -39,7 +39,8 @@ DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
 DIRECTOR: str = DELEGATION["director"]
 
-server = AgentServer()
+# with the project, threads are in its AgentDB; without, in local SQLite
+server = AgentServer(storage=AgentDBStorage() if DELEGATION["project"] else None)
 
 
 def follow_clock() -> None:

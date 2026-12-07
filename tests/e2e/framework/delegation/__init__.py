@@ -18,9 +18,9 @@ from a2a.types.a2a_pb2 import TaskState
 
 from livekit.agents._generated.public_a2a import AgentClient, Reply
 from livekit.agents.a2a import AgentThreadGrant, Credentials
-from livekit.agents.storage import SQLiteStorage, Storage
+from livekit.agents.storage import AgentDBStorage, SQLiteStorage, Storage, ThreadNotFound
 
-from ...resources import finish_cleanup
+from ...resources import REQUEST_SECONDS, finish_cleanup
 from ...sfu import KEY, SECRET
 from ..app import E2E, RunningApp
 from ..voice import Hearing, VoiceClient
@@ -224,6 +224,9 @@ class Delegation:
         self.e2e, self.director = e2e, director
         self.apps: dict[str, RunningApp] = {}
         self.front_inbox = "queue"  # the inbox of the front desk's text door, set before it starts
+        # every agent runs against the configured project and its AgentDB, set before it starts
+        self.project = False
+        self._project_threads: list[str] = []  # deleted at the end
 
     def desk(
         self,
@@ -309,12 +312,17 @@ class Delegation:
         front = self.apps.get(FRONT) or await self._start()
         storage = self._storage(front)
         try:
-            return (await storage.threads.create_thread(scope=SCOPE)).thread_id
+            thread = (await storage.threads.create_thread(scope=SCOPE)).thread_id
         finally:
             await storage.aclose()
+        if self.project:
+            self._project_threads.append(thread)
+        return thread
 
     def _storage(self, app: RunningApp) -> Storage:
-        """A client of `app`'s thread store."""
+        """A client of `app`'s thread store: the project's AgentDB, or its SQLite directory."""
+        if self.project:
+            return AgentDBStorage()
         return SQLiteStorage(directory=Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default")
 
     @asynccontextmanager
@@ -390,25 +398,47 @@ class Delegation:
                 }
                 for called in hosted
             ],
+            "project": self.project,
             "director": self.director.url,
         }
-        # the front desk's text door registers over WebTransport, self-signed on the local SFU
-        env = {"E2E_DELEGATION": json.dumps(delegation), "LIVEKIT_WORKER_INSECURE": "1"}
+        env = {"E2E_DELEGATION": json.dumps(delegation)}
+        if not self.project:
+            # the front desk's text door registers over WebTransport, self-signed on the local SFU
+            env["LIVEKIT_WORKER_INSECURE"] = "1"
         voice = role == "front"
         try:
-            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice)
+            app = await self.e2e.start_app(
+                DELEGATION_APP, env=env, voice=voice, project=self.project
+            )
         except RuntimeError as error:
             if not voice:
                 raise
             # a worker that exited before it registered starts once more, before anything happened
             reason = str(error).strip().splitlines()[-1][:300]
             self.director.timeline.add(name, f"never registered, starting again: {reason}")
-            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice)
+            app = await self.e2e.start_app(
+                DELEGATION_APP, env=env, voice=voice, project=self.project
+            )
         self.apps[name] = app
         for served in ([] if desk is None else [desk]) + hosted:
             served.storage = functools.partial(self._storage, app)
         self.director.timeline.add(name, f"started, logs in {app.directory}")
         return app
+
+    async def aclose(self) -> None:
+        """Delete the conversations it made in the project's AgentDB."""
+        if not self._project_threads:
+            return
+        storage = AgentDBStorage()
+        try:
+            for thread in self._project_threads:
+                async with asyncio.timeout(REQUEST_SECONDS):
+                    try:
+                        await storage.threads.delete_thread(thread)
+                    except ThreadNotFound:
+                        pass
+        finally:
+            await storage.aclose()
 
     def report(self) -> str:
         """The timeline, then what each agent process logged besides WebRTC."""
