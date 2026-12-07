@@ -39,8 +39,8 @@ DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
 DIRECTOR: str = DELEGATION["director"]
 
-# with the project, threads are in its AgentDB; without, in local SQLite
-server = AgentServer(storage=AgentDBStorage() if DELEGATION["project"] else None)
+# on LiveKit Cloud, threads are in its AgentDB; without, in local SQLite
+server = AgentServer(storage=AgentDBStorage() if DELEGATION["cloud"] else None)
 
 
 def follow_clock() -> None:
