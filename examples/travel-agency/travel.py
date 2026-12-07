@@ -66,7 +66,8 @@ class Travel:
                 found.append(
                     Flight(
                         airline=airline,
-                        number=100 + n % 900,
+                        # each slot its own numbers, so one search never lists an id twice
+                        number=100 + 450 * slot + n % 450,
                         out=datetime.datetime.combine(leave, datetime.time(first + n % spread)),
                         back=datetime.datetime.combine(
                             back, datetime.time(first + n // 7 % spread)
