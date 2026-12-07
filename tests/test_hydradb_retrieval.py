@@ -60,3 +60,32 @@ async def test_tls_required_and_limits_validated():
         adapter = HydraDBRetriever(session, endpoint="https://example.org", **args)
         with pytest.raises(ValueError):
             await adapter.retrieve(1, hops=4)
+
+
+@pytest.mark.asyncio
+async def test_hydradb_timeout_and_caller_cancellation():
+    entered = asyncio.Event()
+
+    class ResponseContext:
+        async def __aenter__(self):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Session:
+        def post(self, *args, **kwargs):
+            return ResponseContext()
+
+    adapter = HydraDBRetriever(
+        Session(), endpoint="https://example.org", token="fake",
+        namespace="default", graph_id="default", cell_id="cell-0",
+    )
+    assert (await adapter.retrieve(1, timeout=0.01)).status == "timeout"
+    entered.clear()
+    task = asyncio.create_task(adapter.retrieve(1, timeout=10))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

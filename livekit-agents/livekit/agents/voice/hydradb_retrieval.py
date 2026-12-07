@@ -74,59 +74,62 @@ class HydraDBRetriever:
         )
         request = {"cell_id": self._cell, "query": query,
                    "parameters": {"seed": entity_id}, "page_size": limit}
-        try:
-            async with asyncio.timeout(timeout):
-                async with self._session.post(
-                    self._url, headers=self._headers, json=request,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status != 200:
+
+        async def fetch() -> HydraEvidence:
+            async with self._session.post(
+                self._url, headers=self._headers, json=request,
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    return HydraEvidence("unavailable")
+                # Bound decoded response bytes even if transfer is compressed.
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(8192):
+                    body.extend(chunk)
+                    if len(body) > 262144:
                         return HydraEvidence("unavailable")
-                    # Bound decoded response bytes even if transfer is compressed.
-                    body = bytearray()
-                    async for chunk in response.content.iter_chunked(8192):
-                        body.extend(chunk)
-                        if len(body) > 262144:
-                            return HydraEvidence("unavailable")
-                    data = json.loads(body)
-                if data.get("columns") != ["id", "text", "source_id"]:
-                    return HydraEvidence("unavailable")
-                if data.get("next_cursor") is not None:
-                    # Unexpected pagination: don't present a partial snapshot as complete.
-                    return HydraEvidence("unavailable")
-                rows: list[str] = []
-                sources: set[str] = set()
-                size = 2
-                for row in data["rows"][:limit]:
-                    ident, text, source = row
-                    if (ident.get("type") != "vertex_id"
-                            or text.get("type") != "string"
-                            or source.get("type") != "string"):
-                        continue
-                    if not isinstance(text.get("value"), str) or not isinstance(
-                        source.get("value"), str
-                    ):
-                        continue
-                    if not source["value"]:
-                        continue
-                    evidence = json.dumps(
-                        {"id": ident["value"], "text": text["value"],
-                         "source_id": source["value"]},
-                        ensure_ascii=True, separators=(",", ":"),
-                    )
-                    extra = len(evidence.encode()) + bool(rows)
-                    if size + extra > max_context_bytes:
-                        continue
-                    rows.append(evidence)
-                    sources.add(source["value"])
-                    size += extra
-                epoch = data.get("read_epoch")
-                epoch = epoch if type(epoch) is int else None
-                if not rows:
-                    return HydraEvidence("empty", read_epoch=epoch)
-                return HydraEvidence("ok", "[" + ",".join(rows) + "]",
-                                     tuple(sorted(sources)), epoch)
-        except TimeoutError:
+                data = json.loads(body)
+            if data.get("columns") != ["id", "text", "source_id"]:
+                return HydraEvidence("unavailable")
+            if data.get("next_cursor") is not None:
+                # Unexpected pagination: don't present a partial snapshot as complete.
+                return HydraEvidence("unavailable")
+            rows: list[str] = []
+            sources: set[str] = set()
+            size = 2
+            for row in data["rows"][:limit]:
+                ident, text, source = row
+                if (ident.get("type") != "vertex_id"
+                        or text.get("type") != "string"
+                        or source.get("type") != "string"):
+                    continue
+                if not isinstance(text.get("value"), str) or not isinstance(
+                    source.get("value"), str
+                ):
+                    continue
+                if not source["value"]:
+                    continue
+                evidence = json.dumps(
+                    {"id": ident["value"], "text": text["value"],
+                     "source_id": source["value"]},
+                    ensure_ascii=True, separators=(",", ":"),
+                )
+                extra = len(evidence.encode()) + bool(rows)
+                if size + extra > max_context_bytes:
+                    continue
+                rows.append(evidence)
+                sources.add(source["value"])
+                size += extra
+            epoch = data.get("read_epoch")
+            epoch = epoch if type(epoch) is int else None
+            if not rows:
+                return HydraEvidence("empty", read_epoch=epoch)
+            return HydraEvidence("ok", "[" + ",".join(rows) + "]",
+                                 tuple(sorted(sources)), epoch)
+
+        try:
+            return await asyncio.wait_for(fetch(), timeout=timeout)
+        except (TimeoutError, asyncio.TimeoutError):
             return HydraEvidence("timeout")
         except (aiohttp.ClientError, ValueError, KeyError, TypeError, AttributeError):
             return HydraEvidence("unavailable")
