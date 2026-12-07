@@ -137,3 +137,29 @@ async def test_bounded_tee_close_cancels_inflight_read():
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(waiting, 1)
     assert finalized == [True]
+
+
+@pytest.mark.asyncio
+async def test_bounded_tee_reports_cancelled_source_cleanup():
+    released = False
+
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return 1
+
+        async def aclose(self):
+            nonlocal released
+            worker = asyncio.get_running_loop().create_future()
+            worker.cancel()
+            await worker
+            released = True
+
+    with pytest.raises(asyncio.CancelledError):
+        async with BoundedTee(Source(), max_buffered_items=1) as tee:
+            assert await anext(tee[0]) == 1
+    assert not released
+    with pytest.raises(asyncio.CancelledError):
+        await tee.aclose()

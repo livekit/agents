@@ -1,4 +1,5 @@
 """Opt-in lossless fan-out with bounded per-peer buffers."""
+
 from __future__ import annotations
 
 import asyncio
@@ -29,7 +30,7 @@ class BoundedTee(Generic[T]):
         self._closed = False
         self._done = False
         self._error: BaseException | None = None
-        self._close_error: Exception | None = None
+        self._close_error: BaseException | None = None
         self._children = tuple(_Peer(self, i) for i in range(n))
 
     def __getitem__(self, index: int) -> _Peer[T]:
@@ -42,9 +43,11 @@ class BoundedTee(Generic[T]):
         await self.aclose()
 
     def _can_produce(self) -> bool:
-        return bool(self._buffers) and all(
-            len(buffer) < self._limit for buffer in self._buffers.values()
-        ) and any(i in self._buffers and not self._buffers[i] for i in self._waiting)
+        return (
+            bool(self._buffers)
+            and all(len(buffer) < self._limit for buffer in self._buffers.values())
+            and any(i in self._buffers and not self._buffers[i] for i in self._waiting)
+        )
 
     async def _produce(self) -> None:
         # One task owns all reads and source finalization, preserving ContextVars.
@@ -76,10 +79,8 @@ class BoundedTee(Generic[T]):
                 close = getattr(self._source, "aclose", None)
                 if close is not None:
                     await close()
-            except asyncio.CancelledError as exc:
-                if not self._closed and self._error is None:
-                    self._error = exc
-            except Exception as exc:
+            except (asyncio.CancelledError, Exception) as exc:
+                # Cleanup cancellation is not the one used to interrupt anext().
                 self._close_error = exc
                 if self._error is None:
                     self._error = exc
