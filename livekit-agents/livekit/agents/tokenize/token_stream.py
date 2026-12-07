@@ -22,30 +22,28 @@ def _has_unclosed_xml_tags(text: str) -> bool:
     if "<" not in text:
         return False
 
-    # incomplete tag at end: a tag-shaped "<" without a matching ">". Only "<"
-    # followed by a name start ("/" or a letter) is tag-shaped — a bare "<" as in
-    # "3 < 5" or "<3" is plain text and must not hold up streaming. Text ending
-    # exactly at "<" is treated as tag-shaped: the next chunk resolves it.
-    last_open = text.rfind("<")
-    # A greater-than sign inside a quoted attribute is not a tag delimiter.
-    if _XML_TAG_RE.match(text, last_open) is None:
-        nxt = text[last_open + 1 : last_open + 2]
-        if not nxt or nxt == "/" or nxt.isalpha():
-            return True
-
-    # unbalanced open/close pairs
+    # Scan complete tags once. A '<' inside a recognized quoted attribute
+    # is not the start of a second tag.
     depth = 0
+    last_tag_end = 0
     for m in _XML_TAG_RE.finditer(text):
+        last_tag_end = m.end()
         is_closing = m.group(1) == "/"
         is_self_closing = m.group(3) == "/"
         if is_self_closing:
             continue
         elif is_closing:
-            # a closing tag whose opener is not in this text (already emitted, or
-            # never sent) must not cancel out a later opening tag
             depth = max(depth - 1, 0)
         else:
             depth += 1
+
+    # Only an incomplete tag in the suffix outside complete tags can
+    # hold back the stream. Preserve the plain-text comparison heuristic.
+    last_open = text.rfind("<", last_tag_end)
+    if last_open != -1:
+        nxt = text[last_open + 1 : last_open + 2]
+        if not nxt or nxt == "/" or nxt.isalpha():
+            return True
 
     return depth > 0
 
