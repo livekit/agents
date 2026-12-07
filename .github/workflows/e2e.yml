@@ -18,11 +18,43 @@ jobs:
   e2e:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false
     runs-on: nscloud-ubuntu-24.04-amd64-16x32-with-cache
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        leg: [baseline, openblas1, spawn]
+        include:
+          - leg: deleg-serial
+            timeout: 45
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -rP"
+            timeline: "1"
+          - leg: deleg-n4
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 4"
+            timeline: ""
+          - leg: deleg-n8
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 8"
+            timeline: ""
+          - leg: deleg-n12
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 12"
+            timeline: ""
+          - leg: deleg-n16
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 16"
+            timeline: ""
+          - leg: deleg-n24
+            timeout: 30
+            args: "tests/e2e/test_delegation_call.py tests/e2e/test_delegation_cloud.py tests/e2e/test_delegation_desks.py tests/e2e/test_delegation_recovery.py tests/e2e/test_delegation_text.py -n 24"
+            timeline: ""
+          - leg: rest-serial
+            timeout: 45
+            args: "tests/e2e --ignore-glob='*/test_delegation_*.py'"
+            timeline: ""
+          - leg: rest-n8-loadfile
+            timeout: 45
+            args: "tests/e2e --ignore-glob='*/test_delegation_*.py' -n 8 --dist loadfile"
+            timeline: ""
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
       - uses: ./.github/actions/setup
@@ -40,55 +72,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/livekit-server"
           tar xzf "$RUNNER_TEMP/livekit.tar.gz" -C "$RUNNER_TEMP/livekit-server" livekit-server
           echo "$RUNNER_TEMP/livekit-server" >> "$GITHUB_PATH"
-      - name: Probe threads after imports
-        run: |
-          cat > "$RUNNER_TEMP/probe.py" <<'PY'
-          import importlib, os, sys
-          def tasks():
-              names = []
-              for tid in os.listdir("/proc/self/task"):
-                  with open(f"/proc/self/task/{tid}/comm") as f:
-                      names.append(f.read().strip())
-              return names
-          def blas():
-              with open("/proc/self/maps") as f:
-                  return sorted({l.split()[-1].rsplit("/", 1)[-1] for l in f if "blas" in l.lower() or "omp" in l.lower()})
-          print("PROBE nproc", os.cpu_count(), "start", len(tasks()), tasks())
-          for mod in sys.argv[1:]:
-              importlib.import_module(mod)
-              print("PROBE after", mod, len(tasks()), sorted(set(tasks())), blas())
-          try:
-              import threadpoolctl
-              for info in threadpoolctl.threadpool_info():
-                  print("PROBE pool", info.get("internal_api"), info.get("num_threads"), info.get("filepath"))
-          except ImportError:
-              print("PROBE no threadpoolctl")
-          PY
-          for blas in unset 1; do
-            for chain in "numpy" "livekit.agents" "livekit.agents.ipc._preload" "livekit.rtc._ffi_client livekit.agents.ipc._preload"; do
-              echo "PROBE ---- OPENBLAS_NUM_THREADS=$blas chain=$chain"
-              if [ "$blas" = unset ]; then
-                uv run --no-sync python "$RUNNER_TEMP/probe.py" $chain
-              else
-                OPENBLAS_NUM_THREADS=1 uv run --no-sync python "$RUNNER_TEMP/probe.py" $chain
-              fi
-            done
-          done
       - name: Tests
         env:
           ADK_E2E_PYTHON: ${{ runner.temp }}/adk-peer/bin/python
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
-          LEG: ${{ matrix.leg }}
-        run: |
-          if [ "$LEG" = openblas1 ]; then export OPENBLAS_NUM_THREADS=1; fi
-          if [ "$LEG" = spawn ]; then export E2E_SPAWN=1; fi
-          uv run --no-sync pytest tests/e2e/test_preload.py tests/e2e/test_job_regressions.py --e2e -v -rfE --durations=0 || true
-          uv run --no-sync pytest --e2e -v -rfE --durations=0 \
-            tests/e2e/test_delegation_call.py::test_a_desk_result_is_heard \
-            tests/e2e/test_delegation_call.py::test_a_live_desk_result_is_heard_after_its_tool_works_without_reporting \
-            tests/e2e/test_delegation_call.py::test_two_tasks_at_once_on_one_live_desk_are_each_heard \
-            tests/e2e/test_delegation_desks.py::test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_in_text \
-            tests/e2e/test_v1_client_compat.py::test_the_agent_joins_as_the_one_active_participant_of_kind_agent \
-            tests/e2e/test_v1_client_compat.py::test_the_agent_carries_its_registered_name
+          E2E_TIMELINE: ${{ matrix.timeline }}
+        run: uv run --no-sync pytest --e2e -v -rfE --durations=0 ${{ matrix.args }}

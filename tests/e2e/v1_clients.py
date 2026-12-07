@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from typing import Literal, NamedTuple, TypedDict, get_args
@@ -21,6 +20,7 @@ import pytest
 
 from livekit import api, rtc
 from livekit.agents import Agent, AgentServer, VoiceSession, function_tool
+from livekit.agents._generated.worker_options import ProcessOptions
 from livekit.agents.job import JobContext, get_job_context
 from livekit.agents.utils import shortuuid
 from livekit.agents.voice.avatar import (
@@ -169,10 +169,8 @@ async def agent_server(url: str, agent_name: str = AGENT_NAME) -> AsyncIterator[
         num_idle_processes=1,
         listeners={"health": {"port": 0}},
     )
-    if os.environ.get("E2E_SPAWN"):
-        from livekit.agents._generated.worker_options import ProcessOptions
-
-        server._update_options(ProcessOptions(multiprocessing_context="spawn"))
+    # spawned like the harness's other workers: the start method is under test in test_preload
+    server._update_options(ProcessOptions(multiprocessing_context="spawn"))
     server.rtc_session()(compat_agent)
     ready = asyncio.Event()
     server._on_started.append(ready.set)

@@ -104,7 +104,8 @@ def pytest_runtest_makereport(
         choice = item.get_closest_marker("choice")
         report.user_properties.append((SCENARIO, choice.args[0] if choice else ""))
     delegation = getattr(item, "funcargs", {}).get("delegation")
-    if report.when != "setup" and report.failed and isinstance(delegation, Delegation):
+    shown = report.failed or (report.when == "call" and bool(os.environ.get("E2E_TIMELINE")))
+    if report.when != "setup" and shown and isinstance(delegation, Delegation):
         report.sections.append(("timeline", delegation.report()))
     return report
 
