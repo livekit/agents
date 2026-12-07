@@ -1397,25 +1397,34 @@ class SpeechStream(stt.SpeechStream):
             # drain once the utterance open at end of input settles. final_response_timeout
             # fails an utterance still open then, and ends an idle stream cleanly.
             error: APIError | None = None
+            reconnect = False
             try:
-                if await self._run_connection_tasks(
+                reconnect = await self._run_connection_tasks(
                     sender,
                     receiver,
                     reconnect=reconnect_ready,
                     drain_started=self._drain_started,
                     require_completion=self._utterance_open,
-                ):
-                    return True
+                )
             except APIError as e:
                 error = e
 
+            # The tasks have stopped, so no event can open a turn now. Close one still
+            # open, rather than leave it to the fallback timer that the cleanup below
+            # cancels. That includes a turn Sarvam opened after a reconnect's settle step:
+            # the next connection starts with no turn open.
             if (self._speaking or self._pending_eos) and not self._eos_emitted_for_utterance:
-                # the socket is closing, so close the turn rather than leave it to the
-                # fallback timer that the cleanup below cancels
                 self._try_commit_utterance()
                 self._emit_end_of_speech()
+            self._speaking = False
+            self._utterance_settled.set()
+            self._utterance_open.clear()
             if error is not None:
                 raise error
+            if reconnect:
+                # ending the turn may queue keyterms, which the new connection picks up anyway
+                self._reconnect_event.clear()
+                return True
         finally:
             # Clean up tasks
             all_tasks = tasks

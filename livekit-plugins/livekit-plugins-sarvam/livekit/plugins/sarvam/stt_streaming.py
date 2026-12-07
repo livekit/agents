@@ -583,6 +583,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._eos_emitted_for_utterance = False
         self._stream_started_at = time.time()
         self._audio_position = 0.0
+        # (audio position where keepalive silence starts, seconds of silence); the input
+        # has none of it
+        self._keepalive_silence: list[tuple[float, float]] = []
         self._local_audio_duration = 0.0
         self._total_reported_audio_duration = 0.0
         self._server_audio_duration_reported = False
@@ -1016,7 +1019,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         That timeout counts audio only, so pings alone don't keep the stream open. The
         silence is real audio on Sarvam's clock: it advances the audio position and is
-        metered like any other audio.
+        metered like any other audio. It is recorded too, so transcript times leave it out.
         """
         self._logger.debug(
             "No audio for a while, sending silence to keep the Sarvam stream open",
@@ -1025,6 +1028,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         chunk = np.zeros(samples_per_channel, dtype=np.int16).tobytes()
         duration = samples_per_channel / self._opts.sample_rate
         self._audio_duration_collector.push(duration)
+        self._keepalive_silence.append((self._audio_position, duration))
         self._audio_position += duration
         await self._safe_send_bytes(ws, _encode_pcm_for_wire(self._opts.encoding, chunk))
 
@@ -1410,11 +1414,20 @@ class RealtimeSpeechStream(stt.SpeechStream):
         ):
             end_time = self._audio_position
 
+        def input_time(audio_position: float) -> float:
+            # Sarvam also timed the keepalive silence; the input has none
+            shift = 0.0
+            for start, duration in self._keepalive_silence:
+                if audio_position <= start:
+                    break
+                shift += min(duration, audio_position - start)
+            return audio_position - shift
+
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
             text=text,
-            start_time=start_time if end_time > 0 else 0.0,
-            end_time=end_time,
+            start_time=input_time(start_time) if end_time > 0 else 0.0,
+            end_time=input_time(end_time),
             confidence=float(confidence),
             metadata=metadata or None,
         )

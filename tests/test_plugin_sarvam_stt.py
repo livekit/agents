@@ -796,6 +796,39 @@ async def test_reconnect_closes_an_utterance_that_opens_during_the_buffered_writ
 
 
 @pytest.mark.virtual_time
+async def test_reconnect_closes_a_turn_that_opens_after_the_settle_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Speech Sarvam reports after settling ends with the old connection, not the next one."""
+    session, stt = _reconnect_stt(monkeypatch)
+    stream = stt.stream()
+    await _wait_until(lambda: len(session.sockets) == 1)
+    settle = stream._settle_utterance_for_reconnect
+
+    async def speech_starts_after_settling(ws: Any) -> None:
+        await settle(ws)
+        # the old receiver handles START_SPEECH before the connection is torn down
+        await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+
+    stream._settle_utterance_for_reconnect = speech_starts_after_settling  # type: ignore[method-assign]
+    stream.update_options(language="hi-IN", model="saaras:v4")
+    await _wait_until(lambda: len(session.sockets) == 2)
+    assert not stream._speaking
+    assert not stream._utterance_open.is_set()
+
+    await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+    events = [event.type for event in await _next_events(stream, 3)]
+    assert events == [
+        sarvam_stt.stt.SpeechEventType.START_OF_SPEECH,
+        sarvam_stt.stt.SpeechEventType.END_OF_SPEECH,
+        sarvam_stt.stt.SpeechEventType.START_OF_SPEECH,
+    ]
+    assert not session.sockets[1].closed
+    await stream.aclose()
+    await stt.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_reconnect_waits_for_the_flushed_transcript(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
