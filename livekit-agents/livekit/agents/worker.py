@@ -80,6 +80,19 @@ def _default_setup_fnc(proc: JobProcess) -> Any:
     return
 
 
+def _preload_forkserver() -> None:
+    """Import multiprocessing.forkserver before the worker loop starts.
+
+    set_forkserver_preload() imports it lazily; doing that on the worker loop is
+    reported by loop_monitor as a startup block. This cannot live in ipc._preload:
+    that module runs in the forkserver, not in the worker.
+    """
+    try:
+        import multiprocessing.forkserver  # noqa: F401
+    except ImportError:
+        pass
+
+
 async def _default_request_fnc(ctx: JobRequest) -> None:
     await ctx.accept()
 
@@ -386,6 +399,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._prometheus_multiproc_dir = prometheus_multiproc_dir
         self._mp_ctx_str = multiprocessing_context
         self._mp_ctx = mp.get_context(multiprocessing_context)
+        if self._mp_ctx_str == "forkserver":
+            _preload_forkserver()
         self._preload_modules = preload_modules or []
 
         if not is_given(http_proxy):
