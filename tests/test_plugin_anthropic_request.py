@@ -390,3 +390,62 @@ async def test_retry_after_a_dropped_stream_does_not_replay_a_held_tool_call() -
 
     assert not bodies
     assert [c.call_id for c in response.tool_calls] == ["call_1"]
+
+
+async def test_usage_only_delta_before_the_stop_reason_keeps_the_tool_call_held() -> None:
+    # several message_delta events may arrive and stop_reason is optional on each: a delta
+    # carrying only usage must not release a call that the next delta reports as cut off
+    body = _sse(
+        _message_start({"input_tokens": 10, "output_tokens": 1}),
+        *_tool_use_block(0, "call_1", '{"city": "Ro'),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": None, "stop_sequence": None},
+            "usage": {"output_tokens": 1000},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens", "stop_sequence": None},
+            "usage": {"output_tokens": 1024},
+        },
+        {"type": "message_stop"},
+    )
+    stream = _streaming_llm(body).chat(
+        chat_ctx=ChatContext(), tools=[get_weather], conn_options=APIConnectOptions(max_retry=0)
+    )
+
+    tool_calls = []
+    with pytest.raises(APIStatusError, match="stop_reason=max_tokens"):
+        async for chunk in stream:
+            if chunk.delta is not None:
+                tool_calls.extend(chunk.delta.tool_calls)
+
+    assert tool_calls == []
+
+
+async def test_usage_only_delta_before_a_normal_stop_emits_the_tool_call() -> None:
+    body = _sse(
+        _message_start({"input_tokens": 10, "output_tokens": 1}),
+        *_tool_use_block(0, "call_1", '{"city": "Rome"}'),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": None, "stop_sequence": None},
+            "usage": {"output_tokens": 20},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 25},
+        },
+        {"type": "message_stop"},
+    )
+
+    response = (
+        await _streaming_llm(body).chat(chat_ctx=ChatContext(), tools=[get_weather]).collect()
+    )
+
+    assert [(c.call_id, c.arguments) for c in response.tool_calls] == [
+        ("call_1", '{"city": "Rome"}')
+    ]
+    assert response.usage is not None
+    assert response.usage.completion_tokens == 25

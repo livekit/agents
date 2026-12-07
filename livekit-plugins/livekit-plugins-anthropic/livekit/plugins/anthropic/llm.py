@@ -373,7 +373,8 @@ class LLMStream(llm.LLMStream):
                         self._event_ch.send_nowait(chat_chunk)
                         retryable = False
 
-                # a stream that ended without a message_delta has no stop_reason to check
+                # a stream that ended without reporting a stop_reason has nothing to check
+                # the held call against, so it goes out as before this check existed
                 if (chat_chunk := self._flush_pending_tool_call()) is not None:
                     self._event_ch.send_nowait(chat_chunk)
 
@@ -446,6 +447,11 @@ class LLMStream(llm.LLMStream):
                 self._cache_creation_tokens = usage.cache_creation_input_tokens
             if usage.cache_read_input_tokens is not None:
                 self._cache_read_tokens = usage.cache_read_input_tokens
+
+            if event.delta.stop_reason is None:
+                # a message can carry several message_delta events and the stop_reason is
+                # optional on each; one without it says nothing about the held tool call
+                return None
 
             self._stop_reason = event.delta.stop_reason
             if self._stop_reason in _TRUNCATION_REMEDY:
