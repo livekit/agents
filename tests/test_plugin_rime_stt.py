@@ -691,6 +691,79 @@ async def test_catch_up_burst_of_queued_input_is_recognized(setup):
     assert len(streams) == 1
 
 
+async def test_speech_waiting_behind_a_slow_final_is_bounded(setup, monkeypatch, collect_events):
+    owner, detector, streams, _, _, _ = setup
+
+    async def held(self):
+        await self.read_audio()
+        await asyncio.Event().wait()
+        yield  # keep this an async generator
+
+    monkeypatch.setattr(SDKStream, "updates", held)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    detector.utterance()
+    await wait_until(lambda: streams and streams[0].audio)
+    for _ in range(10):  # 10 s of speech waiting for the first final
+        detector.utterance(bytes(32000))
+    await asyncio.sleep(1)
+    assert not reader.done()
+    detector.utterance()
+    with pytest.raises(APIError, match="backlog") as caught:
+        await asyncio.wait_for(reader, 2)
+    assert not caught.value.retryable
+    assert len(streams) == 1
+    assert streams[0].closed
+    assert [e.type for e in observed] == [SpeechEventType.START_OF_SPEECH]
+    assert detector.closed
+
+
+async def test_waiting_utterances_drain_with_a_healthy_sdk(setup, monkeypatch, collect_events):
+    # 10 s of speech arrives at once; each request answers in 0.5 s
+    owner, detector, streams, _, _, _ = setup
+
+    async def answer(self):
+        await self.read_audio()
+        await asyncio.sleep(0.5)
+        yield self.sdk.TranscriptionFinal(text="hello", language="en")
+
+    monkeypatch.setattr(SDKStream, "updates", answer)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    for _ in range(10):
+        detector.utterance(bytes(32000))
+    stream.end_input()
+    await asyncio.wait_for(reader, 10)
+    assert len([e for e in observed if e.type == SpeechEventType.FINAL_TRANSCRIPT]) == 10
+    assert len(streams) == 10
+
+
+async def test_vad_error_during_speech_stops_the_request(setup, collect_events):
+    owner, _, streams, _, _, _ = setup
+
+    class FailingDetector(DetectorStream):
+        def __aiter__(self):
+            return self.fail_after_events()
+
+        async def fail_after_events(self):
+            async for event in self.events:
+                yield event
+            raise RuntimeError("vad failed")
+
+    detector = FailingDetector()
+    owner._vad = SimpleNamespace(stream=lambda: detector)
+    stream = owner.stream()
+    observed, reader = collect_events(stream)
+    detector.send(VADEventType.START_OF_SPEECH, b"aa")
+    await wait_until(lambda: streams and streams[0].audio)
+    detector.events.close()  # the VAD raises after reporting speech
+    with pytest.raises(RuntimeError, match="vad failed"):
+        await asyncio.wait_for(reader, 2)
+    assert streams[0].closed
+    assert detector.closed
+    assert not any(e.type == SpeechEventType.FINAL_TRANSCRIPT for e in observed)
+
+
 async def test_each_queued_request_has_its_own_final_deadline(setup, monkeypatch, collect_events):
     # A flush leaves two utterances to recognize, one after the other. Each final
     # comes 6 s after its audio: the second 12 s after the flush, within its own 10 s.
@@ -843,7 +916,7 @@ async def test_later_utterance_waits_for_the_previous_final(
     stream.end_input()
     for _ in range(5):
         await asyncio.sleep(0)
-    # it stays in the VAD's event stream: no second request, and no audio held here
+    # it waits for the first final: no second request yet
     assert len(streams) == 1
     assert [e.type for e in observed] == [
         SpeechEventType.START_OF_SPEECH,

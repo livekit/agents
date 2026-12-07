@@ -108,7 +108,8 @@ than 10 seconds of utterance audio the SDK has not taken fails the stream. Live
 audio is never
 replayed automatically, regardless of `max_retry`. SDK errors retain the request
 ID without including provider messages. Utterances are transcribed one at a time;
-later utterances wait in the VAD event stream until the previous request finishes.
+later utterances wait until the previous request finishes. More than 10 seconds of
+waiting speech also fails the stream, as does a VAD error.
 Speech boundaries and transcripts are published together in
 utterance order: start, interim updates, final transcript, then end. The end event
 waits for successful transcription; its timestamp still reflects when speech ended.

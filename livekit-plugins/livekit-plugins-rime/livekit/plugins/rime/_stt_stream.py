@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +35,8 @@ from livekit.agents.types import NotGivenOr
 if TYPE_CHECKING:
     from .stt import STT
 
-# Utterance audio queued for the SDK but not yet taken by it: 10 s of 16 kHz PCM16.
+# Speech waiting for its request, and a request's audio the SDK has not taken: each
+# at most 10 s of 16 kHz PCM16.
 _MAX_PENDING_BYTES = 320000
 
 
@@ -43,11 +44,12 @@ class SpeechStream(stt.RecognizeStream):
     """Recognize one utterance at a time, sending its audio as the VAD reports it.
 
     The current utterance's audio is queued for the SDK as the VAD reports it; more
-    than ``_MAX_PENDING_BYTES`` the SDK has not taken fails the stream. An utterance
-    detected before the previous final transcript arrives waits in the VAD's event
-    stream, and its request takes the options in effect when that request starts,
-    not when the VAD detected it. Each request has ``final_response_timeout`` for its
-    final once all of its audio is queued.
+    than ``_MAX_PENDING_BYTES`` the SDK has not taken fails the stream. Speech the VAD
+    reports before the previous final transcript arrives waits here, and more than
+    ``_MAX_PENDING_BYTES`` of it fails the stream too. A waiting utterance's request
+    takes the options in effect when that request starts, not when the VAD detected
+    it. Each request has ``final_response_timeout`` for its final once all of its
+    audio is queued.
 
     Speech bounds are the VAD's own timestamps. A VAD stream counts from its first
     frame, and a flush resets that count without saying when it took effect. Each
@@ -79,6 +81,9 @@ class SpeechStream(stt.RecognizeStream):
         input_ended = False
         recognize_ended = False
         drained = asyncio.Event()  # every request of the segment has its final
+        # Speech events not yet read by recognition, each with the bytes of audio it adds.
+        waiting: asyncio.Queue[tuple[vad.VADEvent, int] | None] = asyncio.Queue()
+        waiting_bytes = 0
 
         async def send() -> None:
             nonlocal input_ended
@@ -100,13 +105,39 @@ class SpeechStream(stt.RecognizeStream):
                     raise
                 # recognition failed; the input left unread stays queued
 
+        async def detect() -> None:
+            # Read the VAD as it reports: speech waiting behind a slow final is bounded
+            # here, not left to grow in the VAD's event stream.
+            nonlocal waiting_bytes
+            speaking = False
+            async for event in detector:
+                if event.type == vad.VADEventType.INFERENCE_DONE and not speaking:
+                    continue  # silence outside an utterance is never sent
+                speaking = event.type != vad.VADEventType.END_OF_SPEECH
+                # END repeats the utterance's audio, which is not sent again.
+                size = sum(frame.data.nbytes for frame in event.frames) if speaking else 0
+                if waiting_bytes + size > _MAX_PENDING_BYTES:
+                    raise APIError(
+                        "Rime streaming audio backlog exceeded 10 seconds", retryable=False
+                    )
+                waiting_bytes += size
+                waiting.put_nowait((event, size))
+            waiting.put_nowait(None)
+
+        async def next_event() -> vad.VADEvent | None:
+            nonlocal waiting_bytes
+            if (item := await waiting.get()) is None:
+                waiting.put_nowait(None)  # later reads see the end too
+                return None
+            waiting_bytes -= item[1]
+            return item[0]
+
         async def recognize() -> None:
             nonlocal recognize_ended
             try:
-                events = aiter(detector)
-                async for event in events:
+                while (event := await next_event()) is not None:
                     if event.type == vad.VADEventType.START_OF_SPEECH:
-                        await self._recognize_utterance(event, events)
+                        await self._recognize_utterance(event, next_event)
                 drained.set()
             finally:
                 # Stop the blocked reader before queued input can wake it.
@@ -115,17 +146,21 @@ class SpeechStream(stt.RecognizeStream):
 
         sender = asyncio.create_task(send())
         try:
+            # A VAD failure in detect() stops the active request and ends the stream.
             await self._run_connection_tasks(
-                sender, asyncio.create_task(recognize()), drain_started=drained
+                sender,
+                asyncio.create_task(recognize()),
+                background=[asyncio.create_task(detect())],
+                drain_started=drained,
             )
             return input_ended
         finally:
             await detector.aclose()
 
     async def _recognize_utterance(
-        self, start: vad.VADEvent, events: AsyncIterator[vad.VADEvent]
+        self, start: vad.VADEvent, next_event: Callable[[], Awaitable[vad.VADEvent | None]]
     ) -> None:
-        """Transcribe the utterance ``start`` opens, reading ``events`` through its end."""
+        """Transcribe the utterance ``start`` opens, reading ``next_event`` through its end."""
         owner = self._owner
         options: dict[str, Any] = {
             "language": self._language if utils.is_given(self._language) else owner._language,
@@ -145,12 +180,12 @@ class SpeechStream(stt.RecognizeStream):
         loop = asyncio.get_running_loop()
         recognizing = asyncio.current_task()
         assert recognizing is not None
-        failure: APIError | None = None
+        failure: Exception | None = None
         final_deadline: asyncio.TimerHandle | None = None
         queued: asyncio.Queue[bytes | None] = asyncio.Queue()
         pending_bytes = 0
 
-        def fail(error: APIError) -> None:
+        def fail(error: Exception) -> None:
             nonlocal failure
             if failure is None:
                 failure = error
@@ -178,7 +213,7 @@ class SpeechStream(stt.RecognizeStream):
             nonlocal speech_end_time, final_deadline
             last = start
             try:
-                async for event in events:
+                while (event := await next_event()) is not None:
                     last = event
                     if event.type == vad.VADEventType.END_OF_SPEECH:
                         # END contains the whole utterance; don't upload it again.
@@ -195,7 +230,8 @@ class SpeechStream(stt.RecognizeStream):
                         if last.speech_duration > 0
                         else last.timestamp
                     )
-            except APIError as error:
+            except Exception as error:
+                # this task is detached: the request must fail with what stopped it
                 fail(error)
                 return
             queued.put_nowait(None)
