@@ -1,0 +1,21 @@
+livekit-agents/livekit/agents/stt/stt.py
+  s_c9fa01ab24948b::t_5ed0d2e2ee33ce 853-855,857-858
+tests/test_plugin_zoom_ai_stt.py
+  s_c9fa01ab24948b::t_fe041ec33ed807 1711-1738
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "65736853f7925a8cf2d472ee0191168419bbc75c",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
