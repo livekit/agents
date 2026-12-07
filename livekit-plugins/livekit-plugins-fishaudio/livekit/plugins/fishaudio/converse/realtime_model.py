@@ -1139,7 +1139,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             if stopped_early:
                 # Fish Audio stopped by itself, so nothing is coming that would resume it
                 if reply.resumed:
-                    self._cut = None
+                    # it is not picked up a second time, so nothing is left to write for
+                    self._drop_cut()
                 else:
                     self._resume_cut()
 

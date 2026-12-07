@@ -730,6 +730,31 @@ async def test_caller_audio_is_never_held_for_long(make_harness):
     assert len(harness.session._input_buf) == 0
 
 
+async def test_resumed_reply_that_stops_early_stops_its_writer(make_harness):
+    harness = make_harness()
+
+    async def _writer() -> Any:
+        yield _ANSWER
+        await asyncio.Future()
+
+    harness.session.say(_writer())
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    first = harness.session._replies[reply_id]
+    harness.event("reply.started", reply_id=reply_id, at_ms=1000)
+    harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="caller")
+    harness.event("turn.dropped", reason="nonuser")
+    resumed_id = harness.frames()[0]["reply_id"]
+
+    # Fish Audio stops the resumed reply by itself: it is not picked up a second time
+    harness.done(resumed_id, " Anything", " else?", status="partial")
+    await _settle()
+
+    assert harness.frames() == []
+    assert first.llm_task is not None
+    assert first.llm_task.cancelled()
+
+
 def _caller_audio(duration_ms: int, sample: int) -> rtc.AudioFrame:
     samples = SAMPLE_RATE * duration_ms // 1000
     data = sample.to_bytes(2, "little", signed=True) * samples
