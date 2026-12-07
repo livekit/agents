@@ -738,7 +738,7 @@ class RealtimeSession(_engine.RealtimeSession):
             or (self._zoom_abort_task and not self._zoom_abort_task.done())
         ):
             return
-        logger.warning(f"{reason}; reconnecting")
+        logger.warning("Zoom connection lost, reconnecting", extra={"lk.pii.reason": reason})
         self._zoom_abort_task = asyncio.create_task(ws.abort(reason))
 
     # ------------------------------------------------------------------ connection
@@ -929,7 +929,9 @@ class RealtimeSession(_engine.RealtimeSession):
         lowered = message.lower()
         if "no active response" in lowered:
             # a response.cancel that crossed the response's own end
-            logger.debug(f"Zoom Voice Agent: {message}")
+            logger.debug(
+                "received a Zoom Voice Agent diagnostic", extra={"lk.pii.message": message}
+            )
             return
         if "active response" in lowered:
             # Our response.create reached the server while a response it started itself was
@@ -974,7 +976,9 @@ class RealtimeSession(_engine.RealtimeSession):
     def _zoom_warn_once(self, key: str, message: str) -> None:
         if key not in self._zoom_warned:
             self._zoom_warned.add(key)
-            logger.warning(message)
+            logger.warning(
+                "received a Zoom Voice Agent diagnostic", extra={"lk.pii.message": message}
+            )
 
 
 class _ZoomSocket:

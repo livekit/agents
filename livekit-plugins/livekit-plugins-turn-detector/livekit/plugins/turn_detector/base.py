@@ -33,9 +33,7 @@ def _download_from_hf_hub(repo_id: str, filename: str, **kwargs: Any) -> str:
         local_path: str = hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
     except (errors.LocalEntryNotFoundError, OSError):
         logger.error(
-            f'Could not find file "{filename}". '
-            "Make sure you have downloaded the model before running the agent. "
-            "Use `python -m livekit.agents download-files` to download the model."
+            "turn detection model file is missing; run `python -m livekit.agents download-files`"
         )
         raise RuntimeError(
             "livekit-plugins-turn-detector initialization failed. "
@@ -143,9 +141,8 @@ class _EUORunnerBase(_InferenceRunner):
 
         except (errors.LocalEntryNotFoundError, OSError):
             logger.error(
-                f"Could not find model {HG_MODEL} with revision {revision}. "
-                "Make sure you have downloaded the model before running the agent. "
-                "Use `python -m livekit.agents download-files` to download the models."
+                "turn detection model is missing; run `python -m livekit.agents download-files`",
+                extra={"model": HG_MODEL, "revision": revision},
             )
             raise RuntimeError(
                 "livekit-plugins-turn-detector initialization failed. "
