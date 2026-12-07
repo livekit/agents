@@ -30,7 +30,7 @@ from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
-from ..framework.delegation.policy import HAND_OVER
+from ..framework.delegation.policy import HAND_OVER, PROPOSE
 from ..framework.media import ToneSTT, ToneTTS
 
 DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
@@ -210,10 +210,7 @@ else:
 
         failed: list[str] = []
 
-        @agent.tool
-        async def work(run: RunContext, request: str) -> str | InputRequired | Failed:
-            """Work on the person's request, or on their answer to this desk's question; the
-            output may hand a request to a lower desk."""
+        async def steps(run: RunContext) -> str | InputRequired | Failed:
             while True:
                 try:
                     step = await ask("/step", {"desk": NAME, "task_id": task_id})
@@ -230,6 +227,8 @@ else:
                     elif "delegate" in step:
                         delegated = step["delegate"]
                         return HAND_OVER.format(delegated["desk"]) + str(delegated["request"])
+                    elif "propose" in step:
+                        return PROPOSE + str(step["propose"])
                     else:
                         failed.append(step["fail"])
                         return Failed(step["fail"])
@@ -237,6 +236,23 @@ else:
                     await ask("/cancelled", {"desk": NAME, "task_id": task_id})
                     if not DELEGATION["finishes_when_cancelled"]:
                         raise
+
+        @agent.tool
+        async def work(run: RunContext, request: str) -> str | InputRequired | Failed:
+            """Work on the person's request, or on their answer to this desk's question; the
+            output may hand a request to a lower desk or propose an action."""
+            return await steps(run)
+
+        async def read_back(run: RunContext, action: str) -> str:
+            question = f"{action}?"
+            await ask("/asked", {"desk": NAME, "task_id": task_id, "question": question})
+            return question
+
+        @agent.tool(needs_approval=read_back)
+        async def act(run: RunContext, action: str) -> str | InputRequired | Failed:
+            """Carry out an action work proposed, once the person approved it."""
+            await ask("/acted", {"desk": NAME, "task_id": task_id, "action": action})
+            return await steps(run)
 
         result = await TextSession(
             agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM("router"))

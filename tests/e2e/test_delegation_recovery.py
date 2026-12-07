@@ -18,6 +18,9 @@ DEPART = "Which day do you fly out?"
 CHECK_IN = "Which day do you check in?"
 FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
 TRIP = "Book a flight and a hotel in Lisbon"
+PAY = "Pay for the flight"
+CHARGE = "Charge 240 euros to the card ending 4242"
+CHARGED = "Charged 240 euros."
 # a lease lives 10 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
 LEASE_TTL = 10.0
 # a request waits 10 s for its answer, tried 4 times 0.1 s, 2 s and 2 s apart
@@ -39,6 +42,15 @@ async def flight_on_call(call: Call, flights: Desk) -> Task:
 async def flight_in_chat(chat: Chat, flights: Desk) -> Task:
     await chat.send(BOOK_FLIGHT, starts=flights)
     return await flights.task()
+
+
+async def proposed_charge(call: Call, payments: Desk) -> Task:
+    """A payment whose desk proposes a charge; the person hears its read-back."""
+    await call.say(PAY, starts=payments)
+    charge = await payments.task()
+    await charge.propose(CHARGE)
+    assert await call.hear() == f"{CHARGE}?"
+    return charge
 
 
 @CRASH_FAILED
@@ -336,6 +348,66 @@ async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delega
         await flight.finish(FLIGHT_BOOKED)
         await speech.heard(breakfast)
         assert await call.hear() == FLIGHT_BOOKED
+
+
+async def test_a10_a_yes_to_the_read_back_runs_the_action_once(delegation: Delegation) -> None:
+    payments = delegation.desk("payments")
+    async with delegation.call() as call:
+        charge = await proposed_charge(call, payments)
+
+        await call.say("Yes", approves=charge)
+        assert await charge.received() == [PAY, "Yes"]
+        await charge.finish(CHARGED)
+        assert await call.hear() == CHARGED
+        assert charge.acted == [CHARGE]
+
+
+async def test_a10_a_no_to_the_read_back_runs_nothing(delegation: Delegation) -> None:
+    payments = delegation.desk("payments")
+    async with delegation.call() as call:
+        charge = await proposed_charge(call, payments)
+
+        await call.say("No", answers=charge)
+        assert await charge.received() == [PAY, "No"]
+        await charge.finish("Nothing was charged.")
+        assert await call.hear() == "Nothing was charged."
+        assert charge.acted == []
+
+
+async def test_a10_a_side_question_leaves_the_read_back_open_and_runs_nothing(
+    delegation: Delegation,
+) -> None:
+    payments = delegation.desk("payments")
+    async with delegation.call() as call:
+        charge = await proposed_charge(call, payments)
+
+        await call.say("Is the fare refundable?", reply="The fare is refundable.")
+        assert await call.hear() == "The fare is refundable."
+        assert await charge.received(now=True) == [PAY]
+        assert charge.acted == []
+        await call.say("Yes", approves=charge)
+        await charge.finish(CHARGED)
+        assert await call.hear() == CHARGED
+        assert charge.acted == [CHARGE]
+
+
+async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
+    delegation: Delegation,
+) -> None:
+    payments = delegation.desk("payments")
+    changed = "Charge 260 euros to the card ending 4242"
+    async with delegation.call() as call:
+        charge = await proposed_charge(call, payments)
+
+        # the desk's model answers the yes with the action at another amount
+        delegation.override("payments", {"call": "act", "arguments": {"action": changed}})
+        await call.say("Yes", approves=charge)
+        assert await call.hear() == f"{changed}?"
+        assert charge.acted == []
+        await call.say("Yes, that's right", approves=charge)
+        await charge.finish("Charged 260 euros.")
+        assert await call.hear() == "Charged 260 euros."
+        assert charge.acted == [changed]
 
 
 @pytest.mark.parametrize("named", ["unknown", "another desk's", "ended"])

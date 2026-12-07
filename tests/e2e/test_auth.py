@@ -1,7 +1,8 @@
 """auth.md through the LiveKit node: a registered worker serves an A2A endpoint and callers reach
 it at the node's /agents/{agent}/{deployment}/ front with the tokens auth.md describes. The node
 verifies the signature and the endpoint call grant; the worker reads the forwarded token and
-authorizes the thread, the method and its flag."""
+authorizes the thread, the method and its flag. On a self-hosted server the worker's own
+listener serves the endpoint and refuses a caller without a grant."""
 
 from __future__ import annotations
 
@@ -23,7 +24,9 @@ from livekit.agents._generated.a2a_auth import AgentThreadGrant
 from livekit.agents.a2a import A2ASessionContext, Credentials
 from livekit.agents.storage import SQLiteStorage
 
+from .framework.app import E2E
 from .resources import REQUEST_SECONDS, STARTUP_SECONDS
+from .sfu import KEY, SECRET
 
 
 @dataclass
@@ -279,3 +282,26 @@ async def test_a_browser_token_in_the_query_is_authorized_the_same_way(
 
     assert status == 200, payload
     assert refused == 403
+
+
+# -- a self-hosted server: the worker's own listener
+
+
+async def test_a_self_hosted_workers_listener_refuses_a_caller_without_a_grant(
+    e2e: E2E, http: aiohttp.ClientSession
+) -> None:
+    """No token is 401 and a token with only a room grant is 403."""
+    # registered with the isolated SFU, whose WebTransport identity is self-signed
+    app = await e2e.start_app(
+        "tests.e2e.apps.conversation", voice=True, env={"LIVEKIT_WORKER_INSECURE": "1"}
+    )
+    base = app.endpoint("desk")
+    local = Door(
+        f"{base}/v1", f"{base}/.well-known/agent-card.json", KEY, SECRET, Credentials(KEY, SECRET)
+    )
+    room_only = local.raw({"video": {"roomJoin": True, "room": "any"}})
+
+    anonymous, _ = await call(http, local, None, "message/send", message("hi"))
+    ungranted, _ = await call(http, local, room_only, "message/send", message("hi"))
+
+    assert (anonymous, ungranted) == (401, 403)
