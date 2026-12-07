@@ -41,4 +41,4 @@ jobs:
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
-        run: uv run --no-sync pytest tests/e2e --e2e
+        run: uv run --no-sync pytest tests/e2e --e2e -v
