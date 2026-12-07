@@ -19,7 +19,6 @@ from livekit.agents.a2a import AgentClient
 
 from ..resources import STARTUP_SECONDS, Child, child_process, finish_cleanup
 from ..sfu import KEY, SECRET
-from .providers import SITE, Providers
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -123,14 +122,11 @@ class E2E:
         env: Mapping[str, str] | None = None,
         voice: bool = False,
         python: str = sys.executable,
-        path: Path | None = None,
-        providers: Providers | None = None,
         project: bool = False,
     ) -> RunningApp:
-        """Run `module` (importable from `path` when given) in its own process. `providers`
-        replaces its inference models and speech before it is imported. `project` runs it
-        against the configured LiveKit project (`LIVEKIT_URL`, key and secret): its rooms,
-        endpoint routing and AgentDB, instead of the isolated SFU and local credentials."""
+        """Run `module` in its own process. `project` runs it against the configured LiveKit
+        project (`LIVEKIT_URL`, key and secret): its rooms, endpoint routing and AgentDB, instead
+        of the isolated SFU and local credentials."""
         self._apps += 1
         directory = self.directory / f"app-{self._apps}"
         directory.mkdir()
@@ -153,12 +149,6 @@ class E2E:
             child_env.pop(name, None)
         name = "e2e-" + uuid.uuid4().hex
         roots = [str(ROOT / "python/livekit-agents"), str(ROOT)]
-        if path is not None:
-            roots.insert(0, str(path))
-            child_env["E2E_APP_MAIN"] = "1"
-        if providers is not None:
-            roots.insert(0, str(SITE))
-            child_env.update(providers.environment())
         if project:
             child_env["LIVEKIT_URL"] = os.environ["LIVEKIT_URL"]
         else:
