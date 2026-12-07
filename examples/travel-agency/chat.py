@@ -1,4 +1,4 @@
-"""A terminal chat with the concierge's text door, printing every frame of every task as it comes.
+"""A terminal chat with the front desk's text door, printing every frame of every task as it comes.
 
     uv run python chat.py            # a new thread
     uv run python chat.py AT_...     # continue a thread

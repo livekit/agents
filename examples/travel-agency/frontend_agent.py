@@ -1,7 +1,7 @@
 import os
 
-import flights_agent
-import hotels_agent
+import flights_backend_agent
+import hotels_backend_agent
 
 from livekit.agents import (
     Agent,
@@ -18,7 +18,7 @@ from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 MODEL = "google/gemma-4-31b-it"
 
 PERSONA = (
-    "You are the concierge of Getaway, a travel agency. You speak English. Warm and brief, never "
+    "You are the front desk of Getaway, a travel agency. You speak English. Warm and brief, never "
     "a script. A flight the traveler wants goes to the flight desk, a hotel to the hotel desk, at "
     "once, with all they said, cities, dates and numbers; a question or a change goes to the desk "
     "it is about, even while it works, never resending what it still works on. Each desk holds "
@@ -29,29 +29,29 @@ PERSONA = (
 )
 
 # two experts, each its own tool (and its own cancel_<name> tool): both can work, and ask, at once
-flight_desk = RemoteAgent(flights_agent.text, name="flights")
-hotel_desk = RemoteAgent(hotels_agent.text, name="hotels")
+flight_desk = RemoteAgent(flights_backend_agent.text, name="flights")
+hotel_desk = RemoteAgent(hotels_backend_agent.text, name="hotels")
 
 # one name for both: the call and the text door can continue one conversation
 chat = Agent(
-    name="concierge",
+    name="front_desk",
     instructions=PERSONA + " By text: one or two plain sentences, no lists.",
     llm=MODEL,
     tools=[flight_desk.as_tool(), hotel_desk.as_tool()],
 )
 
 voice = Agent(
-    name="concierge",
+    name="front_desk",
     instructions=PERSONA + " On the phone: one short sentence at a time, plain speech. Say times "
     "the way a person does, Friday at two, no AM or PM.",
     tools=[flight_desk.as_tool(), hotel_desk.as_tool()],
 )
 
 
-concierge = AgentHandler()
+front_desk = AgentHandler()
 
 
-@concierge.rtc_session()
+@front_desk.rtc_session()
 async def phone(ctx: JobContext) -> None:
     session = VoiceSession(
         stt=inference.STT(model="deepgram/nova-3", language="en"),
@@ -67,11 +67,11 @@ async def phone(ctx: JobContext) -> None:
         await session.generate_reply(instructions="Greet the traveler and offer to plan a trip.")
 
 
-@concierge.a2a_session(
+@front_desk.a2a_session(
     # the call and the text door share one conversation when this names the call's partition
     partition_key=os.environ.get("GETAWAY_TEXT_PARTITION", "frontend"),
     endpoint="frontend",
-    description="Getaway's concierge.",
+    description="Getaway's front desk.",
     # the conversation goes on while the desks work: a desk's progress or question releases
     # the turn, and the next message runs at once
     inbox="live",
