@@ -1,0 +1,37 @@
+examples/voice_agents/decision_guardrail.py
+  s_a32d1e07e19d9d::t_a5970d1316e7c7 20-25,79,105,108-110,112,117-119,125,128,136
+livekit-agents/livekit/agents/beta/__init__.py
+  s_a32d1e07e19d9d::t_b0b7b6d41f7d64 3,8-9,11
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_a32d1e07e19d9d::t_d590d56cfdce80 130,2259,2268,2277-2279,3513,3520,3529,4226,4231,4239,4458,4460,5018,5026,5035
+livekit-agents/livekit/agents/beta/guardrail.py
+  s_105f96d61634d5::t_1f67e20a7a7c5b 38,49,55-56,73-78,95,122-123,125,135,137,201,231,339,473,502,528,530,532-534,551,570,608,620,623,636,705-706,708,710-711,716,726-727,729
+tests/test_guardrail.py
+  s_105f96d61634d5::t_0f11ebe71127f9 11-16,92,105,112-117,126,129-130,132-133,144,154,161,177,181-182,190,193,203,206,215,222,239,277-278,281-282,287,289,299-300,310-311,325,334,349,354,357,370,391,406-407,414,425-426,437,453,481-482,484,486,506,515,518,520,533,544,570,589,607,632,666-667,687,691,706,727,747,750,752,754,768,772,781,799,818,855
+tests/test_guardrail_session.py
+  s_105f96d61634d5::t_abe264376d9878 10-15,92-93,111-114,133-134,152,181-184,225-226,240-241,263-264,286,329-330,353-354,376,425,453
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3d0a9c2069438d48870ebaa2feebae85b96e1892",
+  "prompts": {},
+  "sessions": {
+    "s_105f96d61634d5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "421768d3-ebd6-4c48-b05e-49faceba252d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_a32d1e07e19d9d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2511c-3d55-7c41-b507-0dcd982544c2",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
