@@ -49,39 +49,67 @@ def _session_model(params: dict[str, str]) -> str:
 
 
 _HAN_KANA = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
-# a Han, hiragana or katakana character, a run of other letters or digits, or a mark
-_UNIT_PIECE = re.compile(rf"[{_HAN_KANA}]|(?:(?![{_HAN_KANA}])\w)+|\W")
+# a Han, hiragana or katakana character, or a run of anything else
+_UNIT_PIECE = re.compile(rf"[{_HAN_KANA}]|[^{_HAN_KANA}]+")
+# the marks of a run around its letters or digits: (leading, core, trailing)
+_RUN_PARTS = re.compile(r"(\W*)(.*?\w)?(\W*)$", re.S)
 _OPENING_MARKS = '「『（([{"“‘'
 
 
-def _word_units(text: str, language: str) -> list[str]:
-    """The units of a WordBoundaries frame, as the API reference defines them.
+def _split_opening(marks: str) -> tuple[str, str]:
+    """`marks` as (the rest, the opening marks it ends with)."""
+    end = len(marks)
+    while end and marks[end - 1] in _OPENING_MARKS:
+        end -= 1
+    return marks[:end], marks[end:]
 
-    Whitespace-delimited tokens; in Japanese, Chinese and Cantonese each Han or kana
-    character is a unit, a run of other letters or digits stays whole, and a mark joins a
-    neighbour (an opening bracket or quote the unit after it, any other the unit before).
+
+def _word_units(text: str, language: str) -> list[str]:
+    """The units of a WordBoundaries frame, as the service returns them.
+
+    Whitespace-delimited tokens. In Japanese, Chinese and Cantonese a token is split into
+    its Han and kana characters and the runs between them: a run with letters or digits
+    (``iPhone15``, ``3.5``) is a unit of its own, and a run's marks join a neighbour, the
+    opening marks it ends with the unit after it and the others the unit before it. Live,
+    ``「はい」「……」と`` comes back as ``「は``, ``い」「……」``, ``と``.
     """
     tokens = text.split()
     if language not in ("japanese", "chinese", "cantonese"):
         return tokens
+    return [unit for token in tokens for unit in _token_units(token)]
+
+
+def _token_units(token: str) -> list[str]:
     units: list[str] = []
-    for token in tokens:
-        token_units: list[str] = []
-        prefix = ""
-        for piece in _UNIT_PIECE.findall(token):
-            if piece.isalnum():
-                token_units.append(prefix + piece)
-                prefix = ""
-            elif piece in _OPENING_MARKS or not token_units:
-                prefix += piece
-            else:
-                token_units[-1] += piece
-        if prefix:
-            if token_units:
-                token_units[-1] += prefix
-            else:
-                token_units.append(prefix)
-        units.extend(token_units)
+    carry = ""  # marks waiting for the unit after them
+
+    def attach_before(marks: str) -> str:
+        """Join `marks` to the unit before them; returns what is left to carry."""
+        if units:
+            units[-1] += marks
+            return ""
+        return marks
+
+    for piece in _UNIT_PIECE.findall(token):
+        if re.fullmatch(f"[{_HAN_KANA}]", piece):
+            units.append(carry + piece)
+            carry = ""
+            continue
+        m = _RUN_PARTS.match(piece)
+        assert m is not None
+        leading, core, trailing = m.group(1), m.group(2), m.group(3)
+        before, opening = _split_opening(leading)
+        carry += attach_before(before) + opening
+        if core is None:  # marks only
+            continue
+        close, opening_after = _split_opening(trailing)
+        units.append(carry + core + close)
+        carry = opening_after
+    if carry:
+        if units:
+            units[-1] += carry
+        else:
+            units.append(carry)
     return units
 
 
@@ -125,8 +153,11 @@ class _FakeServer:
         flush_id_model: Literal["live", "documented"] = "live",
         session_seconds: float = 3600,
         word_boundaries_after_cancelled: bool = False,
+        silent_texts: frozenset[str] = frozenset(),
     ) -> None:
         self.frames_per_request = frames_per_request
+        # requests synthesized without any audio (and so without WordBoundaries)
+        self.silent_texts = silent_texts
         self.frame_delay = frame_delay
         self.word_boundaries = word_boundaries
         self.drop_word_boundaries = drop_word_boundaries
@@ -295,7 +326,8 @@ class _FakeServer:
             flush_id = state["flush_id"] if assigned is None else assigned
             state["in_flight"] = flush_id
             audio_start_ms = state["timeline_ms"]
-            frames = [_pcm(FRAME_BYTES, seed=flush_id) for _ in range(self.frames_per_request)]
+            num_frames = 0 if text.strip() in self.silent_texts else self.frames_per_request
+            frames = [_pcm(FRAME_BYTES, seed=flush_id) for _ in range(num_frames)]
             for i, frame in enumerate(frames):
                 if self.frame_delay:
                     await asyncio.sleep(self.frame_delay)
@@ -312,7 +344,7 @@ class _FakeServer:
                     await ws.send_json(late)
                     late = None
             self.audio_by_request.append(b"".join(frames))
-            duration_ms = self.frames_per_request * 80
+            duration_ms = num_frames * 80
             if assigned is None:
                 state["flush_id"] += 1
             self.flush_dones += 1
@@ -325,8 +357,10 @@ class _FakeServer:
                 await ws.close(code=error["error_code"], message=b"See Error message for details")
                 return
             dropped = self.drop_word_boundaries
-            if self.word_boundaries and not (
-                dropped is True or (isinstance(dropped, set) and flush_id in dropped)
+            if (
+                self.word_boundaries
+                and num_frames
+                and not (dropped is True or (isinstance(dropped, set) and flush_id in dropped))
             ):
                 tokens = _word_units(text, language)
                 step = duration_ms // max(len(tokens), 1)
@@ -392,9 +426,20 @@ def test_voice_and_language() -> None:
     assert _voice_id(tts._opts) == AUDREY
     assert tts.model == "unknown"  # until the server names it in Begin
 
+    # Audrey for English, set or not; another language gets the server's default voice
+    for language in ("en", "en-US", "english"):
+        assert _voice_id(TTS(api_key="k", language=language)._opts) == AUDREY
+    assert _voice_id(TTS(api_key="k", language="es")._opts) is None
+    assert _voice_id(TTS(api_key="k", language="ja")._opts) is None
+
+    # None is the same as leaving the option out, as in update_options()
+    tts = TTS(api_key="k", voice=None, language=None, model=None)
+    assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (None, None, None)
+
     # voices pass through; the language is never inferred from one
     tts = TTS(api_key="k", voice=" aai-vera ")
     assert (tts._opts.voice, tts._opts.language) == ("aai-vera", None)
+    assert _voice_id(TTS(api_key="k", voice="aai-vera", language="en")._opts) == "aai-vera"
 
     # any code or English name becomes the name the API takes
     for language in ("spanish", "Spanish", "es", "es-MX", "spa"):
@@ -427,11 +472,22 @@ def test_voice_and_language() -> None:
         ("zh-TW", "chinese"),
         ("zh-Hant", "chinese"),
         ("cmn", "chinese"),
+        ("mandarin", "chinese"),
+        ("Mandarin", "chinese"),
+        # a tag that names the variety wins over the region
+        ("cmn-HK", "chinese"),
+        ("cmn-Hans-HK", "chinese"),
+        ("cmn-Hant-MO", "chinese"),
+        ("zh-cmn-HK", "chinese"),
+        ("zh-yue", "cantonese"),
+        ("zh-yue-HK", "cantonese"),
         # Bokmål, Nynorsk and the macrolanguage are all the API's Norwegian
         ("no", "norwegian"),
         ("nb", "norwegian"),
         ("nb-NO", "norwegian"),
         ("nn", "norwegian"),
+        ("nob", "norwegian"),
+        ("nno", "norwegian"),
         ("norwegian", "norwegian"),
         # the current and the former code for Hebrew
         ("he", "hebrew"),
@@ -574,9 +630,24 @@ def test_split_request_text() -> None:
         ("one two three", ["one", "two"], ["one ", "two three "]),
         # a unit that is not in the text: it and the rest each get a space, as the server sent
         ("one two three", ["one", "too", "three"], ["one ", "too ", "three "]),
+        # ... also right after a unit that ends inside a token
+        (
+            "Hi, thanks for calling.",
+            ["Hi", "thanks", "for", "calling"],
+            ["Hi ", "thanks ", "for ", "calling "],
+        ),
         ("anything", [], []),
     ],
-    ids=["english", "chinese", "japanese", "spacing", "remainder", "mismatch", "no-units"],
+    ids=[
+        "english",
+        "chinese",
+        "japanese",
+        "spacing",
+        "remainder",
+        "mismatch",
+        "mismatch-mid-token",
+        "no-units",
+    ],
 )
 def test_word_texts_are_sliced_from_the_request(
     text: str, units: list[str], expected: list[str]
@@ -591,6 +662,47 @@ def test_word_texts_end_with_the_separator() -> None:
 
     assert _word_texts("你好。", ["你", "好。"], " ") == ["你", "好。 "]
     assert _word_texts("Hello.", ["Hello."], "\n") == ["Hello.\n"]
+
+
+@pytest.mark.parametrize(
+    ("text", "separator"),
+    [
+        ("Hello.", " "),
+        ('He said "hi."', " "),
+        ("你好。", ""),
+        # trailing punctuation doesn't decide, the last letter or digit does
+        ("他说：“好的，我们明天见。”", ""),
+        ("好的……", ""),
+        ("ありがとうございます!また来てね?", ""),
+        # CJK punctuation decides on its own
+        ("我用iPhone15。", ""),
+        ("Hello」", ""),
+        ("...", " "),
+    ],
+)
+def test_request_separator(text: str, separator: str) -> None:
+    from livekit.plugins.assemblyai.tts import _request_separator
+
+    assert _request_separator(text) == separator
+
+
+@pytest.mark.parametrize(
+    ("text", "units"),
+    [
+        # as the service returned them live
+        (
+            "「はい」「……」と彼は言った。",
+            ["「は", "い」「……」", "と", "彼", "は", "言", "っ", "た。"],
+        ),
+        ("気温は3.5度です。", ["気", "温", "は", "3.5", "度", "で", "す。"]),
+        ("我用iPhone15拍照。", ["我", "用", "iPhone15", "拍", "照。"]),
+        ("你好。「Your", ["你", "好。", "「Your"]),
+    ],
+)
+def test_fake_word_units(text: str, units: list[str]) -> None:
+    lang = "japanese" if re.search("[\u3040-\u30ff]", text) else "chinese"
+    assert _word_units(text, lang) == units
+    assert "".join(units) == "".join(text.split())
 
 
 # --- streaming -------------------------------------------------------------------------
@@ -807,17 +919,16 @@ async def test_model_is_left_to_the_server_unless_set() -> None:
         assert tts.model == "assemblyai-tts-1-1"
 
         tts.update_options(language="es", model="assemblyai-tts-1")
-        assert tts.model == "assemblyai-tts-1"  # the model set, until Begin names one
+        # the previous session's model, until a session opens with the new options
+        assert tts.model == "assemblyai-tts-1-1"
         await _speak(tts, ["Hola."])
         assert tts.model == "assemblyai-tts-1"
 
         tts.update_options(model="latest")
-        assert tts.model == "latest"
         await _speak(tts, ["Hola otra vez."])
         assert tts.model == "assemblyai-tts-1-1"  # the alias, as the server resolved it
 
         tts.update_options(model=None)
-        assert tts.model == "unknown"  # not known for the new options until Begin
         await _speak(tts, ["Hola de nuevo."])
         assert tts.model == "assemblyai-tts-1-1"
         await tts.aclose()
@@ -828,6 +939,38 @@ async def test_model_is_left_to_the_server_unless_set() -> None:
         "latest",
         None,
     ]
+
+
+async def test_a_reply_keeps_the_model_of_its_session_after_update_options() -> None:
+    async with _FakeServer(frame_delay=0.05) as srv:
+        tts = _make_tts(srv)
+        models: list[str] = []
+        tts.on("metrics_collected", lambda m: models.append(m.metadata.model_name))
+        async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5)) as s:
+            s.push_text("Hello there.")
+            s.end_input()
+            events = s.__aiter__()
+            await asyncio.wait_for(events.__anext__(), 5)  # speaking
+            # the next session may run another model; this reply finishes on its own
+            tts.update_options(language="es")
+            async for _ in events:
+                pass
+        await asyncio.sleep(0.05)
+        await tts.aclose()
+
+    assert models == [DEFAULT_MODEL]
+
+
+async def test_model_not_taken_from_a_session_opened_before_update_options() -> None:
+    async with _FakeServer(begin_delay=0.5) as srv:
+        tts = _make_tts(srv)
+        tts.prewarm()
+        await asyncio.sleep(0.2)  # still waiting for Begin
+        tts.update_options(model="assemblyai-tts-1")
+        await asyncio.sleep(0.6)
+        # Begin named the server's default, for the options before the update
+        assert tts.model == "assemblyai-tts-1"
+        await tts.aclose()
 
 
 async def test_language_without_voice_gets_the_languages_default_voice() -> None:
@@ -1041,6 +1184,79 @@ async def test_transcript_spacing_does_not_depend_on_when_text_arrives(
 
     # the whitespace between the sentences as written, whenever it arrived
     assert "".join(timed) == "".join(chunks) + _request_separator(chunks[-1])
+
+
+async def _speak_eagerly(
+    tts,  # noqa: ANN001
+    chunks: list[str],
+    *,
+    wait_after: set[int],
+    flush_first: bool = False,
+) -> str:
+    """Push `chunks`, waiting for a transcript after each index in `wait_after`; returns
+    the transcript."""
+    timed: list[Any] = []
+    async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5)) as s:
+        events = s.__aiter__()
+        if flush_first:
+            s.flush()
+        for i, chunk in enumerate(chunks):
+            s.push_text(chunk)
+            if i in wait_after:
+                pushed = len(timed)
+                while len(timed) == pushed:
+                    ev = await asyncio.wait_for(events.__anext__(), 5)
+                    timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+        s.end_input()
+        async for ev in events:
+            timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+    return "".join(timed)
+
+
+async def test_whitespace_after_the_last_request_ends_the_transcript() -> None:
+    async with _FakeServer() as srv:
+        tts = _make_tts(srv, tokenizer=_EagerTokenizer())
+        # the line break arrives after the sentence's transcript, and nothing follows it
+        transcript = await _speak_eagerly(tts, ["Hello there.", "\n"], wait_after={0})
+        await tts.aclose()
+
+    assert transcript == "Hello there. "  # as at the end of the input
+
+
+async def test_whitespace_owed_skips_a_request_without_audio() -> None:
+    async with _FakeServer(silent_texts=frozenset({"."})) as srv:
+        tts = _make_tts(srv, tokenizer=_EagerTokenizer())
+        transcript = await _speak_eagerly(
+            tts, ["Hello there.", " .", " How are you?"], wait_after={0}
+        )
+        await tts.aclose()
+
+    # "." has no audio and so no transcript; the space owed after the first sentence
+    # still goes before the next transcript pushed
+    assert transcript == "Hello there. How are you? "
+
+
+@pytest.mark.parametrize(
+    ("language", "chunks"),
+    [
+        ("zh", ["你好。", " Hello there.", " 世界。"]),
+        ("en", ["Hello there.", "\n\nHow are you?"]),
+    ],
+    ids=["mixed", "english"],
+)
+async def test_flush_before_any_text_does_not_end_the_input(
+    language: str, chunks: list[str]
+) -> None:
+    async with _FakeServer() as srv:
+        tts = _make_tts(srv, language=language, tokenizer=_EagerTokenizer())
+        transcript = await _speak_eagerly(
+            tts, chunks, wait_after=set(range(len(chunks) - 1)), flush_first=True
+        )
+        await tts.aclose()
+
+    from livekit.plugins.assemblyai.tts import _request_separator
+
+    assert transcript == "".join(chunks) + _request_separator(chunks[-1])
 
 
 @pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
@@ -1390,6 +1606,28 @@ async def test_unsupported_voice_error_after_begin() -> None:
 
     assert exc_info.value.status_code == 3006
     assert exc_info.value.retryable is False
+    assert len(srv.sessions) == 1
+
+
+@pytest.mark.parametrize("model", [None, "assemblyai-tts-1-1"])
+async def test_voice_not_paired_names_the_model_to_set(model: str | None) -> None:
+    error = _error(
+        3014,
+        "Voice clone has no ready pairing with model assemblyai-tts-1-1.",
+        error_type="voice_not_paired",
+        retryable=False,
+    )
+    async with _FakeServer(connect_error=error) as srv:
+        tts = _make_tts(srv, voice="clone", model=model)
+        with pytest.raises(APIStatusError) as exc_info:
+            await _speak(tts, ["Hello."], max_retry=2)
+        await tts.aclose()
+
+    assert exc_info.value.status_code == 3014
+    assert exc_info.value.retryable is False
+    # without a model, the session ran the default model, which an older clone isn't
+    # ready on: the error says how to keep the model the plugin used before
+    assert ('model="assemblyai-tts-1"' in str(exc_info.value)) is (model is None)
     assert len(srv.sessions) == 1
 
 

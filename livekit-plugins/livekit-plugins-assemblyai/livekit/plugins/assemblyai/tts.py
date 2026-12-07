@@ -28,7 +28,9 @@ import json
 import os
 import re
 import time
+import unicodedata
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlencode
@@ -53,7 +55,7 @@ from livekit.agents.voice.io import TimedString
 from .log import logger
 
 DEFAULT_BASE_URL = "wss://tts.us.assemblyai.com"
-# used when neither `voice` nor `language` is set
+# used when no `voice` is set and the language is English, or not set
 DEFAULT_VOICE = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # Audrey
 SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
@@ -72,16 +74,20 @@ _NO_SPACE_SCRIPT = re.compile(
     r"\U00020000-\U0003ffff]"
 )
 
-# Codes that LanguageCode has no English name for, or that the API files under another
-# language. Cantonese has a `language` value of its own, so Hong Kong and Macau Chinese
-# are read as Cantonese (send "zh" or "chinese" for Mandarin). The API's Norwegian is
-# Bokmål, the closest it has to Nynorsk as well; "iw" is the former code for Hebrew.
+# Codes and names that LanguageCode has no English name for, or that the API files under
+# another language. Cantonese has a `language` value of its own, so Hong Kong and Macau
+# Chinese are read as Cantonese (send "zh" or "chinese" for Mandarin); the API calls
+# Mandarin "chinese". Its Norwegian is Bokmål, the closest it has to Nynorsk as well;
+# "iw" is the former code for Hebrew.
 _LANGUAGE_ALIASES = {
     "yue": "cantonese",
     "zh-HK": "cantonese",
     "zh-MO": "cantonese",
+    "mandarin": "chinese",
     "nb": "norwegian",
+    "nob": "norwegian",
     "nn": "norwegian",
+    "nno": "norwegian",
     "iw": "hebrew",
 }
 
@@ -95,6 +101,11 @@ _WORD_BOUNDARIES_GRACE = 0.5
 # voice, input sent / audio read at the wrong pace, a custom voice that is gone (3012) or
 # not paired with the model (3014). Retrying unchanged can't help.
 _NON_RETRYABLE_CODES = (1008, 3006, 3010, 3011, 3012, 3014)
+
+_NOT_PAIRED_HINT = (
+    "No `model` was set, so the session ran the server's default model; for a voice "
+    'ready only on assemblyai-tts-1, set model="assemblyai-tts-1"'
+)
 
 _FLUSH_FRAME = json.dumps({"type": "Flush"})
 _CANCEL_FRAME = json.dumps({"type": "Cancel"})
@@ -117,9 +128,9 @@ class TTS(tts.TTS):
     def __init__(
         self,
         *,
-        voice: NotGivenOr[str] = NOT_GIVEN,
-        language: NotGivenOr[str] = NOT_GIVEN,
-        model: NotGivenOr[str] = NOT_GIVEN,
+        voice: NotGivenOr[str | None] = NOT_GIVEN,
+        language: NotGivenOr[str | None] = NOT_GIVEN,
+        model: NotGivenOr[str | None] = NOT_GIVEN,
         sample_rate: int = 24000,
         word_timestamps: bool = True,
         api_key: NotGivenOr[str] = NOT_GIVEN,
@@ -137,10 +148,13 @@ class TTS(tts.TTS):
             voice: The voice, by its catalog ``id`` (a UUID): a voice from the library
                 (see https://www.assemblyai.com/docs/tts/voices) or a custom (cloned)
                 voice. A slug such as ``"aai-linda-3"`` also works, but slugs can change
-                and ids do not. Without a voice, Audrey speaks when ``language`` is not
-                set either; with ``language`` set, the server picks that language's
-                default voice. A custom voice can only be used on a host in the data
-                zone that created it.
+                and ids do not. Without a voice, Audrey speaks in English (and when
+                ``language`` is not set); in another language, the server picks that
+                language's default voice. A custom voice can only be used on a host in
+                the data zone that created it, and only on a model it is ready on: a
+                session on another model is refused (3014 ``voice_not_paired``). Without
+                ``model``, that is the server's default model, so a custom voice ready
+                only on ``assemblyai-tts-1`` needs ``model="assemblyai-tts-1"``.
             language: The language to synthesize, as a code (``"es"``, ``"es-MX"``,
                 ``"ja"``, ``"yue"``) or an English name (``"spanish"``, ``"cantonese"``).
                 ``assemblyai-tts-1-1`` speaks 25 languages: English, Spanish, German,
@@ -148,7 +162,7 @@ class TTS(tts.TTS):
                 Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian,
                 Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans.
                 ``"zh-HK"`` and ``"zh-MO"`` are read as Cantonese and other Chinese codes
-                as Mandarin. Set it to the language of the text you send: the server does
+                as Mandarin, unless they name the variety (``"zh-yue"``, ``"cmn-HK"``). Set it to the language of the text you send: the server does
                 not detect it. Defaults to English; with a voice, to the voice's own
                 language (for a custom voice, that of its reference clip).
             model: The model to synthesize with, by name (``"assemblyai-tts-1"``,
@@ -157,7 +171,9 @@ class TTS(tts.TTS):
                 ``assemblyai-tts-1-1`` in every language, and the ``model`` property
                 reports the model it chose. ``assemblyai-tts-1`` speaks only the first
                 six languages above, and voices recorded in the other 19 don't speak on
-                it.
+                it. Set ``model="assemblyai-tts-1"`` to keep the model the plugin used
+                before ``assemblyai-tts-1-1``, for instance for a custom voice that is
+                ready only on it.
             sample_rate: Output sample rate in Hz, one of 8000, 16000, 22050, 24000,
                 44100 or 48000. Defaults to 24000, the service's native rate.
             word_timestamps: Request per-word timings and publish them as an aligned
@@ -199,9 +215,9 @@ class TTS(tts.TTS):
             )
 
         self._opts = _TTSOptions(
-            voice=_require(voice, "voice") if is_given(voice) else None,
-            language=_language_name(language) if is_given(language) else None,
-            model=_require(model, "model") if is_given(model) else None,
+            voice=_optional(voice, lambda v: _require(v, "voice")),
+            language=_optional(language, _language_name),
+            model=_optional(model, lambda m: _require(m, "model")),
             sample_rate=sample_rate,
             word_timestamps=word_timestamps,
             api_key=assemblyai_api_key,
@@ -233,7 +249,9 @@ class TTS(tts.TTS):
     def model(self) -> str:
         """The model the latest session runs on, as the server reported it in ``Begin``.
 
-        Until a session opens with the current options: the ``model`` set, or
+        After ``update_options()`` it still names the previous session's model, so a reply
+        that finishes on that session is reported with the model that spoke it, until a
+        session opens with the new options. Before any session: the ``model`` set, or
         ``"unknown"`` when none is (the server then runs its default model).
         """
         return self._session_model or self._opts.model or "unknown"
@@ -264,16 +282,15 @@ class TTS(tts.TTS):
         opts = self._opts
         new_voice, new_language, new_model = opts.voice, opts.language, opts.model
         if is_given(voice):
-            new_voice = _require(voice, "voice") if voice is not None else None
+            new_voice = _optional(voice, lambda v: _require(v, "voice"))
         if is_given(language):
-            new_language = _language_name(language) if language is not None else None
+            new_language = _optional(language, _language_name)
         if is_given(model):
-            new_model = _require(model, "model") if model is not None else None
+            new_model = _optional(model, lambda m: _require(m, "model"))
 
         new = (new_voice, new_language, new_model)
         if new != (opts.voice, opts.language, opts.model):
             opts.voice, opts.language, opts.model = new
-            self._session_model = None
             self._pool.invalidate()
 
     def synthesize(
@@ -374,7 +391,12 @@ class TTS(tts.TTS):
                     retryable=True,
                 )
             if begin.get("type") == "Error":
-                error = _error_from_frame(begin, session_id=None)
+                error = _error_from_frame(
+                    begin,
+                    session_id=None,
+                    # a custom voice ready only on the model the plugin used to send
+                    hint=_NOT_PAIRED_HINT if requested[2] is None else "",
+                )
                 self._note_retry_after(error)
                 raise error
             if begin.get("type") != "Begin":
@@ -474,8 +496,10 @@ class SynthesizeStream(tts.SynthesizeStream):
         async def _input_task() -> None:
             async for data in self._input_ch:
                 if isinstance(data, self._FlushSentinel):
-                    # SynthesizeStream drops text pushed after a flush (one segment each)
-                    input_text.ended = True
+                    # SynthesizeStream drops text pushed after a flush that ends a segment
+                    # (one each); a flush before any text ends nothing
+                    if input_text.text:
+                        input_text.ended = True
                     sent_stream.flush()
                 else:
                     # before the tokenizer, which may emit a sentence of it right away
@@ -583,9 +607,6 @@ class _Request:
     text: str
     # where the text sits in the stream's input, see _InputText.locate()
     span: tuple[int, int] | None = None
-    # the input had nothing after the text when its transcript was pushed: the next
-    # request's transcript starts with the whitespace in between
-    separator_deferred: bool = False
     # where this request's audio starts in the stream, set by its first Audio frame
     segment_offset: float | None = None
     duration: float = 0.0
@@ -617,6 +638,9 @@ class _StreamRun:
         # requests in send order: the n-th one gets flush_id `listener.base_flush_id + n`
         self._requests: list[_Request] = []
         self._num_done = 0
+        # the request whose transcript went out before any input followed it: the
+        # whitespace after it goes before the next transcript pushed, or ends the segment
+        self._separator_pending: _Request | None = None
 
     @property
     def has_outstanding(self) -> bool:
@@ -697,6 +721,7 @@ class _StreamRun:
                 self._emitter.flush()
             await self._await_word_boundaries()
             if started:
+                self._push_pending_separator()
                 self._emitter.end_segment()
 
         tasks = [asyncio.create_task(_send_task()), asyncio.create_task(_recv_task())]
@@ -806,7 +831,7 @@ class _StreamRun:
         if words:
             self._emitter.push_timed_transcript(words)
         else:
-            self._push_text(request)
+            self._push_whole(request, leading + text + separator)
 
     def _push_untimed(self, request: _Request) -> None:
         """Push a request's text spanning its whole audio, for when word timings are missing."""
@@ -819,30 +844,50 @@ class _StreamRun:
         if not self._push_transcript or request.segment_offset is None:
             return
         leading, text, separator = self._transcript_text(request)
+        self._push_whole(request, leading + text + separator)
+
+    def _push_whole(self, request: _Request, text: str) -> None:
+        """Push `text` spanning the request's whole audio."""
+        assert request.segment_offset is not None
         self._emitter.push_timed_transcript(
             TimedString(
-                text=leading + text + separator,
+                text=text,
                 start_time=request.segment_offset,
                 end_time=request.segment_offset + request.duration,
             )
         )
 
+    def _push_pending_separator(self) -> None:
+        """End the segment's transcript with the whitespace still owed after the last
+        request pushed, as at the end of the input (see _request_separator)."""
+        request, self._separator_pending = self._separator_pending, None
+        if request is None or request.segment_offset is None or not self._push_transcript:
+            return
+        end = request.segment_offset + request.duration
+        self._emitter.push_timed_transcript(
+            TimedString(text=_request_separator(request.text), start_time=end, end_time=end)
+        )
+
     def _transcript_text(self, request: _Request) -> tuple[str, str, str]:
-        """A request's transcript: what goes before it, its text and what follows it.
+        """A request's transcript, to push now: what goes before it, its text and what
+        follows it.
 
         The text and the whitespace around it are the input's. When no text follows the
-        request in the input yet, nothing follows it, and the next request's transcript
-        starts with the whitespace in between once it is known. At the end of the input,
-        and for a request not found in it (see _InputText), the request is followed by a
-        space unless it ends in a script written without spaces.
+        request in the input yet, nothing follows it, and the next transcript pushed
+        starts with the whitespace after it once it is known (or the segment ends with
+        it). At the end of the input, and for a request not found in it (see
+        _InputText), the request is followed by a space unless it ends in a script
+        written without spaces.
         """
         leading = ""
-        index = self._requests.index(request)
-        if index > 0 and (previous := self._requests[index - 1]).separator_deferred:
-            if previous.span is not None and request.span is not None:
-                leading = self._input_text.text[previous.span[1] : request.span[0]]
-            else:
-                leading = _request_separator(previous.text)
+        if (pending := self._separator_pending) is not None:
+            self._separator_pending = None
+            known = (
+                self._input_text.separator_after(pending.span[1])
+                if pending.span is not None
+                else None
+            )
+            leading = known if known is not None else _request_separator(pending.text)
 
         if request.span is None:
             return leading, request.text, _request_separator(request.text)
@@ -852,7 +897,7 @@ class _StreamRun:
             if self._input_text.ended:
                 separator = _request_separator(request.text)
             else:
-                request.separator_deferred = True
+                self._separator_pending = request
                 separator = ""
         return leading, self._input_text.text[start:end], separator
 
@@ -1063,7 +1108,10 @@ def _parse_frame(msg: aiohttp.WSMessage) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _error_from_frame(data: dict[str, Any], *, session_id: str | None) -> APIStatusError:
+def _error_from_frame(
+    data: dict[str, Any], *, session_id: str | None, hint: str = ""
+) -> APIStatusError:
+    """The error an Error frame reports; `hint` is added to a 3014 (voice not paired)."""
     code = data.get("error_code")
     code = code if isinstance(code, int) else -1
     text = str(data.get("error") or "")
@@ -1073,6 +1121,8 @@ def _error_from_frame(data: dict[str, Any], *, session_id: str | None) -> APISta
         # servers that send only the code and the text
         retryable = code not in _NON_RETRYABLE_CODES
     kind = f" ({error_type})" if isinstance(error_type, str) else ""
+    if hint and code == 3014:
+        text = f"{text} ({hint})"
     return APIStatusError(
         f"AssemblyAI TTS error {code}{kind}: {text}",
         status_code=code,
@@ -1080,6 +1130,11 @@ def _error_from_frame(data: dict[str, Any], *, session_id: str | None) -> APISta
         body=data,
         retryable=retryable,
     )
+
+
+def _optional(value: NotGivenOr[str | None], convert: Callable[[str], str]) -> str | None:
+    """An option's value: None when not given or None, else `value` converted."""
+    return convert(value) if is_given(value) and value is not None else None
 
 
 def _require(value: str, name: str) -> str:
@@ -1092,6 +1147,13 @@ def _require(value: str, name: str) -> str:
 def _language_name(language: str) -> str:
     """The API takes a language's English name (``"spanish"``), not a code."""
     language = _require(language, "language")
+    # A tag that names the variety: "zh-yue" is Cantonese, and "cmn-HK" Mandarin,
+    # whatever the region says (LanguageCode reads "cmn" as "zh", keeping the region).
+    subtags = language.lower().replace("_", "-").split("-")[:2]
+    if "yue" in subtags:
+        return "cantonese"
+    if "cmn" in subtags:
+        return "chinese"
     code = LanguageCode(language)
     return (
         _LANGUAGE_ALIASES.get(code.iso)  # "zh-HK", also from "zh-Hant-HK"
@@ -1104,11 +1166,11 @@ def _language_name(language: str) -> str:
 def _voice_id(opts: _TTSOptions) -> str | None:
     """The `voice_id` to send, or None to let the server pick the language's default voice.
 
-    Without a voice and a language, the session speaks with Audrey.
+    Without a voice, English (also when no language is set) is spoken with Audrey.
     """
     if opts.voice is not None:
         return opts.voice
-    return DEFAULT_VOICE if opts.language is None else None
+    return DEFAULT_VOICE if opts.language in (None, "english") else None
 
 
 def _split_request_text(text: str) -> list[str]:
@@ -1129,11 +1191,18 @@ def _split_request_text(text: str) -> list[str]:
 def _request_separator(text: str) -> str:
     """What follows a request's text in the transcript when the input can't tell.
 
-    Used when no input follows the request yet (at a flush) or the request was not
-    found in the input: a space, except after text written without spaces (Japanese,
-    Chinese, Cantonese).
+    Used at the end of the input and for a request not found in it: a space, except
+    after text written without spaces (Japanese, Chinese, Cantonese). Trailing
+    punctuation and symbols shared with spaced scripts, such as a closing quote, an
+    ellipsis or a half-width ``?``, don't decide: the character before them does. CJK
+    punctuation (``。``, ``」``) does.
     """
-    return "" if text and _NO_SPACE_SCRIPT.match(text[-1]) else " "
+    for ch in reversed(text):
+        if _NO_SPACE_SCRIPT.match(ch):
+            return ""
+        if unicodedata.category(ch)[0] not in "PSZ":
+            return " "
+    return " "
 
 
 def _skip_spaces(text: str, pos: int) -> int:
@@ -1152,7 +1221,7 @@ def _word_texts(text: str, units: list[str], separator: str) -> list[str]:
     units are not words with a space after each. Each unit's text is sliced from `text`
     instead, with the whitespace that follows it there; the last one ends with
     `separator`. If a unit is not found where expected, it and the units after it are
-    each followed by a space.
+    each followed by a space, as is the unit before it.
     """
     texts: list[str] = []
     pos = 0
@@ -1160,6 +1229,8 @@ def _word_texts(text: str, units: list[str], separator: str) -> list[str]:
     for i, unit in enumerate(units):
         start = _skip_spaces(text, pos)
         if not text.startswith(unit, start):
+            if texts and not texts[-1][-1:].isspace():
+                texts[-1] += " "
             return texts + [f"{u} " for u in units[i:]]
         pos = _skip_spaces(text, start + len(unit))
         texts.append(text[start:pos])
