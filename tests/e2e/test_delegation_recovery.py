@@ -128,6 +128,7 @@ async def test_a12_a_desk_that_lost_its_lease_stops_its_turn_and_the_person_is_t
         assert list(flights.tasks.values()) == [flight]
 
 
+# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: Delegation) -> None:
     flights = delegation.desk("flights")
     thread = await delegation.thread()
@@ -272,6 +273,7 @@ async def test_a_desks_failure_is_read(delegation: Delegation) -> None:
         assert "No seats are left to Lisbon." in await chat.read()
 
 
+# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: Delegation) -> None:
     flights = delegation.desk("flights")
     thread = await delegation.thread()
