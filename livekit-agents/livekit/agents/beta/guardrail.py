@@ -19,7 +19,7 @@ from ..llm.decisions import (
     _format_transcript,
     _validate_decisions,
 )
-from ..log import logger
+from ..log import _exception_log_fields, logger
 from ..tokenize.blingfire import SentenceTokenizer
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from ..utils import aio
@@ -476,7 +476,7 @@ class DecisionGuardrail:
         except Exception as e:
             logger.warning(
                 "guardrail check failed",
-                extra={"hook": check.hook, "handler": check.name, "error": repr(e)},
+                extra={"hook": check.hook, "handler": check.name, **_exception_log_fields(e)},
             )
             return failed
 
