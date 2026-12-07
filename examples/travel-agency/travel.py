@@ -61,7 +61,7 @@ class Travel:
     ) -> list[Flight]:
         found: list[Flight] = []
         for airline in AIRLINES:
-            for slot, (first, spread) in enumerate(((6, 4), (13, 6))):
+            for slot, (first, spread) in enumerate(((6, 4), (13, 5))):
                 n = seed(airline, origin, destination, leave, back, slot)
                 found.append(
                     Flight(
@@ -69,8 +69,9 @@ class Travel:
                         # each slot its own numbers, so one search never lists an id twice
                         number=100 + 450 * slot + n % 450,
                         out=datetime.datetime.combine(leave, datetime.time(first + n % spread)),
+                        # the return leaves later in the day than the outbound, even on a day trip
                         back=datetime.datetime.combine(
-                            back, datetime.time(first + n // 7 % spread)
+                            back, datetime.time(first + spread + n // 7 % spread)
                         ),
                         fare=10 * (18 + n // 11 % 45),
                     )

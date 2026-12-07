@@ -85,6 +85,8 @@ async def search_flights(
         raise ToolError("that day is past; check the year")
     if leave is None or back is None:
         return InputRequired("Which days do you fly out and back?")
+    if back < leave:
+        raise ToolError("the day back is before the day out; check the dates")
     if not travelers:
         return InputRequired("How many travelers?")
     await ctx.update(f"Searching {', '.join(AIRLINES)} from {origin} to {destination}.")
