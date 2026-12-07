@@ -127,7 +127,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
-    from ..beta.guardrail import Block, DecisionGuardrail, _EagerEvaluation
+    from ..beta.guardrail import BlockResponse, DecisionGuardrail, _EagerEvaluation
     from ..llm import mcp
     from ._turn_hooks import TurnHooks
     from .agent_session import AgentSession, ExpressiveOptions
@@ -2256,7 +2256,7 @@ class AgentActivity(RecognitionHooks):
                 except Exception:
                     transcript = ""  # checked as a turn without a transcript: on_error applies
                 # imported here: livekit.agents.beta imports the voice package
-                from ..beta.guardrail import Block, Steer
+                from ..beta.guardrail import BlockResponse, SteerResponse
 
                 verdict = await guardrail._run_user_turn_checks(
                     chat_ctx=self._agent.chat_ctx,
@@ -2265,7 +2265,7 @@ class AgentActivity(RecognitionHooks):
                 )
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
-                if isinstance(verdict, Block):
+                if isinstance(verdict, BlockResponse):
                     # the realtime model keeps the committed audio in its own history
                     if verdict.say:
                         self._say_guardrail_replacement(verdict.say)
@@ -2274,7 +2274,9 @@ class AgentActivity(RecognitionHooks):
                     handle = self._session.generate_reply(
                         input_modality="audio",
                         instructions=(
-                            verdict.instructions if isinstance(verdict, Steer) else NOT_GIVEN
+                            verdict.instructions
+                            if isinstance(verdict, SteerResponse)
+                            else NOT_GIVEN
                         ),
                     )
                 except RuntimeError as e:
@@ -3508,14 +3510,14 @@ class AgentActivity(RecognitionHooks):
         reply_instructions: NotGivenOr[str] = NOT_GIVEN
         if (guardrail := self._session._guardrail) is not None:
             # imported here: livekit.agents.beta imports the voice package
-            from ..beta.guardrail import Block, Steer
+            from ..beta.guardrail import BlockResponse, SteerResponse
 
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=temp_mutable_chat_ctx,
                 user_message=user_message,
                 eager=eager_evaluations if eager_evaluations is not None else {},
             )
-            if isinstance(verdict, Block):
+            if isinstance(verdict, BlockResponse):
                 # nothing is generated for this turn, but the turn stays in the history
                 self._cancel_preemptive_generation()
                 if not isinstance(self.llm, llm.RealtimeModel):
@@ -3524,7 +3526,7 @@ class AgentActivity(RecognitionHooks):
                 if verdict.say:
                     self._say_guardrail_replacement(verdict.say)
                 return
-            if isinstance(verdict, Steer):
+            if isinstance(verdict, SteerResponse):
                 if isinstance(self.llm, llm.RealtimeModel):
                     # a realtime reply ignores the chat context: pass the instructions as
                     # generate_reply(instructions=...) does
@@ -4221,12 +4223,12 @@ class AgentActivity(RecognitionHooks):
             and (guardrail := self._session._guardrail) is not None
         ):
             # imported here: livekit.agents.beta imports the voice package
-            from ..beta.guardrail import Block, Steer
+            from ..beta.guardrail import BlockResponse, SteerResponse
 
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=chat_ctx, user_message=new_message, eager={}
             )
-            if isinstance(verdict, Block):
+            if isinstance(verdict, BlockResponse):
                 # nothing is generated for this turn, but the turn stays in the history
                 self._agent._chat_ctx.insert(new_message)
                 self._session._conversation_item_added(new_message)
@@ -4234,7 +4236,7 @@ class AgentActivity(RecognitionHooks):
                 if verdict.say and not speech_handle.interrupted:
                     self._say_guardrail_replacement(verdict.say)
                 return
-            if isinstance(verdict, Steer):
+            if isinstance(verdict, SteerResponse):
                 steer = verdict.instructions
 
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
@@ -4453,9 +4455,9 @@ class AgentActivity(RecognitionHooks):
                 _end_segment()
                 segment_ch.close()
 
-        sentence_block: Block | None = None
+        sentence_block: BlockResponse | None = None
 
-        async def _on_sentence_blocked(block: Block) -> None:
+        async def _on_sentence_blocked(block: BlockResponse) -> None:
             # stop generating: no more text. The sentences already allowed still play, and
             # only they reach the history. Its replacement is said after the playout, below
             # TODO: a tool call the LLM emitted before this verdict still runs, and its
@@ -5013,7 +5015,7 @@ class AgentActivity(RecognitionHooks):
             and (guardrail := self._session._guardrail) is not None
         ):
             # imported here: livekit.agents.beta imports the voice package
-            from ..beta.guardrail import Block, Steer
+            from ..beta.guardrail import BlockResponse, SteerResponse
 
             user_message = llm.ChatMessage(
                 role="user", content=[user_input], extra=user_extra or {}
@@ -5021,7 +5023,7 @@ class AgentActivity(RecognitionHooks):
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=self._agent.chat_ctx, user_message=user_message, eager={}
             )
-            if isinstance(verdict, Block):
+            if isinstance(verdict, BlockResponse):
                 # kept in the local history only: some realtime models start a reply on
                 # any new user message
                 self._agent._chat_ctx.insert(user_message)
@@ -5030,7 +5032,7 @@ class AgentActivity(RecognitionHooks):
                 if verdict.say and not speech_handle.interrupted:
                     self._say_guardrail_replacement(verdict.say)
                 return
-            if isinstance(verdict, Steer):
+            if isinstance(verdict, SteerResponse):
                 # a realtime reply ignores the chat context, like the audio path's steer
                 steer = verdict.instructions
                 instructions = f"{instructions}\n{steer}" if instructions else steer

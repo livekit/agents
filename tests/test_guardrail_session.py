@@ -7,7 +7,12 @@ from typing import Any
 import pytest
 
 from livekit.agents import Agent, ConversationItemAddedEvent
-from livekit.agents.beta import Block, DecisionEvaluated, DecisionGuardrail, Steer
+from livekit.agents.beta import (
+    BlockResponse,
+    DecisionGuardrail,
+    GuardrailDecisionEvent,
+    SteerResponse,
+)
 from livekit.agents.llm import decisions
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions
@@ -84,8 +89,8 @@ async def test_user_turn_block_skips_the_reply_and_says_the_replacement() -> Non
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="I'm going to end the call here.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="I'm going to end the call here.") if ev.get("flag") else None
 
     messages = await _run(actions, setup, keyword="idiot")
     assert messages == [
@@ -103,8 +108,10 @@ async def test_user_turn_steer_adds_instructions_for_the_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="The issue is not resolved.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return (
+                SteerResponse(instructions="The issue is not resolved.") if ev.get("flag") else None
+            )
 
     messages = await _run(actions, setup, keyword="broken")
     assert messages == [
@@ -123,8 +130,8 @@ async def test_agent_sentence_block_keeps_allowed_sentences_and_says_the_replace
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_agent_sentence(decisions=FLAG)
-        def during_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Let me check with a colleague.") if ev.get("flag") else None
+        def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Let me check with a colleague.") if ev.get("flag") else None
 
     messages = await _run(actions, setup, keyword="refund")
     assert messages[0] == ("user", "can I get my money back")
@@ -142,7 +149,7 @@ async def test_agent_turn_sees_each_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_agent_turn(decisions=FLAG)
-        def after_reply(ev: DecisionEvaluated) -> None:
+        def after_reply(ev: GuardrailDecisionEvent) -> None:
             seen.append(ev.input_text)
 
     await _run(actions, setup, keyword="sorry")
@@ -171,8 +178,10 @@ async def test_agent_sentence_replacement_is_part_of_the_run_result() -> None:
             guardrail = DecisionGuardrail(session, model=KeywordModel("refund"))
 
             @guardrail.on_agent_sentence(decisions=FLAG)
-            def during_reply(ev: DecisionEvaluated) -> Block | None:
-                return Block(say="Let me check with a colleague.") if ev.get("flag") else None
+            def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+                return (
+                    BlockResponse(say="Let me check with a colleague.") if ev.get("flag") else None
+                )
 
             await session.start(Agent(instructions="You are a helpful assistant."))
             result = await asyncio.wait_for(
@@ -213,8 +222,8 @@ async def test_typed_user_turn_is_checked() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Please keep it civil.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
 
     responses = [
         FakeLLMResponse(input="you idiot", content="Never generated.", ttft=0.1, duration=0.1)
@@ -228,8 +237,8 @@ async def test_typed_user_turn_steer_reaches_the_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="Stay calm.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(instructions="Stay calm.") if ev.get("flag") else None
 
     responses = [
         FakeLLMResponse(input="you idiot", content="Unsteered reply.", ttft=0.1, duration=0.1),
@@ -251,8 +260,8 @@ async def test_interrupted_typed_turn_skips_the_replacement() -> None:
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot", delay=0.5))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Please keep it civil.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
         handle = session.generate_reply(user_input="you idiot")
@@ -274,7 +283,7 @@ async def test_clear_user_turn_drops_the_text_of_eager_checks() -> None:
         guardrail = DecisionGuardrail(session, model=model)
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
@@ -317,8 +326,8 @@ async def test_blocked_typed_message_stays_local_with_a_realtime_model() -> None
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Please keep it civil.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
         handle = session.generate_reply(user_input="you idiot")
@@ -341,8 +350,8 @@ async def test_typed_steer_reaches_a_realtime_reply() -> None:
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="Stay calm.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(instructions="Stay calm.") if ev.get("flag") else None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
         session.generate_reply(user_input="you idiot")
@@ -364,7 +373,7 @@ async def test_manual_realtime_commit_without_a_transcript_follows_on_error(
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG, on_error=on_error)
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
@@ -413,7 +422,7 @@ async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() 
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG, on_error="block")
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
@@ -441,7 +450,7 @@ async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_sc
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))

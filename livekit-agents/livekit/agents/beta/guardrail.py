@@ -35,7 +35,7 @@ GuardrailOnError = Literal["allow", "block"]
 
 
 @dataclass(frozen=True)
-class Block:
+class BlockResponse:
     """Do not let the reply, or the rest of it, be spoken.
 
     Args:
@@ -46,14 +46,14 @@ class Block:
 
 
 @dataclass(frozen=True)
-class Steer:
+class SteerResponse:
     """Let the reply go ahead with extra instructions for this turn only."""
 
     instructions: str
 
 
-class DecisionEvaluated(BaseModel):
-    type: Literal["decision_evaluated"] = "decision_evaluated"
+class GuardrailDecisionEvent(BaseModel):
+    type: Literal["guardrail_decision"] = "guardrail_decision"
     hook: GuardrailHook
     response: DecisionResponse
     input_text: str
@@ -70,10 +70,12 @@ class DecisionEvaluated(BaseModel):
         return default if result is None else result.value
 
 
-_Verdict = Block | Steer | None
-UserTurnHandler = Callable[[DecisionEvaluated], _Verdict | Awaitable[_Verdict]]
-AgentSentenceHandler = Callable[[DecisionEvaluated], Block | None | Awaitable[Block | None]]
-AgentTurnHandler = Callable[[DecisionEvaluated], None | Awaitable[None]]
+_Verdict = BlockResponse | SteerResponse | None
+UserTurnHandler = Callable[[GuardrailDecisionEvent], _Verdict | Awaitable[_Verdict]]
+AgentSentenceHandler = Callable[
+    [GuardrailDecisionEvent], BlockResponse | None | Awaitable[BlockResponse | None]
+]
+AgentTurnHandler = Callable[[GuardrailDecisionEvent], None | Awaitable[None]]
 
 _UserTurnHandlerT = TypeVar("_UserTurnHandlerT", bound=UserTurnHandler)
 _AgentSentenceHandlerT = TypeVar("_AgentSentenceHandlerT", bound=AgentSentenceHandler)
@@ -90,7 +92,7 @@ _running_check: contextvars.ContextVar[asyncio.Task[Any] | None] = contextvars.C
 @dataclass
 class _Check:
     hook: GuardrailHook
-    handler: Callable[[DecisionEvaluated], Any]
+    handler: Callable[[GuardrailDecisionEvent], Any]
     decisions: Mapping[str, Decision]
     input: GuardrailInput
     timeout: float
@@ -117,10 +119,10 @@ class DecisionGuardrail:
     decorators; each check can evaluate any mix of decisions:
 
     - :meth:`on_user_turn` runs before the agent replies to a user turn. Its handlers can
-      return :class:`Block` (no reply for this turn) or :class:`Steer` (extra instructions
-      for this reply).
+      return :class:`BlockResponse` (no reply for this turn) or :class:`SteerResponse`
+      (extra instructions for this reply).
     - :meth:`on_agent_sentence` runs on each sentence of the agent's reply before it is
-      spoken. Its handlers can return :class:`Block` to stop the reply at that sentence.
+      spoken. Its handlers can return :class:`BlockResponse` to stop the reply at that sentence.
     - :meth:`on_agent_turn` runs on each complete agent message. It can't change anything.
 
     Example::
@@ -130,9 +132,9 @@ class DecisionGuardrail:
         @guardrail.on_user_turn(decisions={
             "abusive": Probability("The user is abusive or threatening."),
         })
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
             if ev.get("abusive", 0.0) > 0.8:
-                return Block(say="I'm going to end the call here.")
+                return BlockResponse(say="I'm going to end the call here.")
             return None
 
     Args:
@@ -196,7 +198,7 @@ class DecisionGuardrail:
             input: ``"turn"`` sends the user's turn; ``"history"`` also sends the
                 conversation before it.
             timeout: Longest the check may delay the reply. Defaults to the guardrail's.
-            on_error: ``"block"`` treats a failed or timed-out check as :class:`Block`;
+            on_error: ``"block"`` treats a failed or timed-out check as :class:`BlockResponse`;
                 ``"allow"`` lets the reply go ahead.
             eager: Re-evaluate on every final transcript so the result is usually ready
                 by the end of the turn.
@@ -226,7 +228,7 @@ class DecisionGuardrail:
             input: ``"turn"`` sends the reply so far; ``"history"`` also sends the
                 conversation before it.
             timeout: Longest one sentence may wait. Defaults to the guardrail's.
-            on_error: ``"block"`` treats a failed or timed-out check as :class:`Block`;
+            on_error: ``"block"`` treats a failed or timed-out check as :class:`BlockResponse`;
                 ``"allow"`` lets the sentence through.
         """
 
@@ -334,7 +336,7 @@ class DecisionGuardrail:
     def _add_check(
         self,
         hook: GuardrailHook,
-        handler: Callable[[DecisionEvaluated], Any],
+        handler: Callable[[GuardrailDecisionEvent], Any],
         decisions: Mapping[str, Decision],
         input: GuardrailInput,
         timeout: NotGivenOr[float],
@@ -468,7 +470,7 @@ class DecisionGuardrail:
         item_id: str | None = None,
         evaluation: asyncio.Task[DecisionResponse] | None = None,
     ) -> _Verdict:
-        failed: _Verdict = Block() if check.on_error == "block" else None
+        failed: _Verdict = BlockResponse() if check.on_error == "block" else None
         if evaluation is None:
             evaluation = asyncio.ensure_future(
                 self._model.evaluate(input=evaluate_input, decisions=check.decisions)
@@ -497,7 +499,7 @@ class DecisionGuardrail:
             )
             return failed
 
-        ev = DecisionEvaluated(
+        ev = GuardrailDecisionEvent(
             hook=check.hook,
             response=response,
             input_text=input_text,
@@ -523,13 +525,13 @@ class DecisionGuardrail:
 
         if verdict is None:
             return None
-        if isinstance(verdict, Block) and check.hook in ("user_turn", "agent_sentence"):
+        if isinstance(verdict, BlockResponse) and check.hook in ("user_turn", "agent_sentence"):
             return verdict
-        if isinstance(verdict, Steer) and check.hook == "user_turn":
+        if isinstance(verdict, SteerResponse) and check.hook == "user_turn":
             return verdict
-        # a handler bug, such as returning the Block class: the check failed, so on_error
-        # applies as it does when the handler raises. Only the type is logged: Block/Steer
-        # carry text that may quote the conversation
+        # a handler bug, such as returning the BlockResponse class: the check failed, so
+        # on_error applies as it does when the handler raises. Only the type is logged:
+        # BlockResponse/SteerResponse carry text that may quote the conversation
         logger.warning(
             "guardrail handler returned a result its hook doesn't support, the check failed",
             extra={
@@ -546,7 +548,7 @@ class DecisionGuardrail:
         chat_ctx: llm.ChatContext,
         user_message: llm.ChatMessage,
         eager: dict[int, _EagerEvaluation],
-    ) -> Block | Steer | None:
+    ) -> BlockResponse | SteerResponse | None:
         """Run every ``on_user_turn`` check and combine their results.
 
         ``eager`` is the turn's state from :meth:`_take_turn`. Evaluations
@@ -565,7 +567,7 @@ class DecisionGuardrail:
                     "on_user_turn guardrail checks got a turn without text, applying "
                     "on_error; a realtime model's turns need an STT in the session to be checked"
                 )
-            return _combine([Block() if c.on_error == "block" else None for c in checks])
+            return _combine([BlockResponse() if c.on_error == "block" else None for c in checks])
         transcript = user_message.text_content or ""
         pending: list[Awaitable[_Verdict]] = []
         for check in checks:
@@ -603,7 +605,7 @@ class DecisionGuardrail:
         *,
         chat_ctx: llm.ChatContext,
         speech_id: str,
-        on_block: Callable[[Block], Awaitable[None]],
+        on_block: Callable[[BlockResponse], Awaitable[None]],
     ) -> AsyncGenerator[str | FlushSentinel, None]:
         """Release the reply text one checked sentence at a time.
 
@@ -615,10 +617,10 @@ class DecisionGuardrail:
         # ones into the next, so a check about the last sentence would skip them
         tokenizer = SentenceTokenizer(min_sentence_len=1, retain_format=True)
         queue = aio.Chan[_SentenceItem]()
-        checks: set[asyncio.Task[Block | None]] = set()
+        checks: set[asyncio.Task[BlockResponse | None]] = set()
         reply = ""
 
-        async def _check(reply_so_far: str) -> Block | None:
+        async def _check(reply_so_far: str) -> BlockResponse | None:
             pending: list[Awaitable[_Verdict]] = []
             for check in self._checks_for("agent_sentence"):
                 evaluate_input: str | llm.ChatContext = reply_so_far
@@ -631,7 +633,7 @@ class DecisionGuardrail:
                     )
                 )
             verdict = _combine(list(await asyncio.gather(*pending)))
-            return verdict if isinstance(verdict, Block) else None
+            return verdict if isinstance(verdict, BlockResponse) else None
 
         def _submit(text: str) -> None:
             nonlocal reply
@@ -700,18 +702,18 @@ class DecisionGuardrail:
     # endregion
 
 
-def _combine(verdicts: list[_Verdict]) -> Block | Steer | None:
-    """The first Block wins; otherwise every Steer applies, in registration order."""
+def _combine(verdicts: list[_Verdict]) -> BlockResponse | SteerResponse | None:
+    """The first BlockResponse wins; otherwise every SteerResponse applies, in order."""
     for verdict in verdicts:
-        if isinstance(verdict, Block):
+        if isinstance(verdict, BlockResponse):
             return verdict
-    steers = [v.instructions for v in verdicts if isinstance(v, Steer)]
-    return Steer(instructions="\n".join(steers)) if steers else None
+    steers = [v.instructions for v in verdicts if isinstance(v, SteerResponse)]
+    return SteerResponse(instructions="\n".join(steers)) if steers else None
 
 
 # a sentence with its pending check (None for whitespace, which isn't checked), or a
 # segment boundary passed through unchanged
-_SentenceItem = tuple[str, "asyncio.Task[Block | None] | None"] | FlushSentinel
+_SentenceItem = tuple[str, "asyncio.Task[BlockResponse | None] | None"] | FlushSentinel
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:
@@ -721,8 +723,8 @@ def _retrieve_exception(task: asyncio.Task[Any]) -> None:
 
 
 __all__ = [
-    "Block",
-    "DecisionEvaluated",
+    "BlockResponse",
+    "GuardrailDecisionEvent",
     "DecisionGuardrail",
-    "Steer",
+    "SteerResponse",
 ]
