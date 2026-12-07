@@ -38,6 +38,7 @@ class Meaning(TypedDict, total=False):
 
     starts: Desk | Sequence[Desk]
     answers: Task | Sequence[Task]
+    approves: Task | Sequence[Task]
     changes: Task | Sequence[Task]
     cancels: Task | Sequence[Task]
     reply: str
@@ -49,10 +50,13 @@ def _utterance(text: str, meaning: Meaning) -> Utterance:
         return (given,) if isinstance(given, Task) else tuple(given)
 
     starts = meaning.get("starts", ())
+    approves = tasks(meaning.get("approves", ()))
     return Utterance(
         text,
         starts=(starts,) if isinstance(starts, Desk) else tuple(starts),
-        answers=tasks(meaning.get("answers", ())),
+        # a yes to a task's read-back answers its question
+        answers=tasks(meaning.get("answers", ())) + approves,
+        approves=approves,
         changes=tasks(meaning.get("changes", ())),
         cancels=tasks(meaning.get("cancels", ())),
         reply=meaning.get("reply"),

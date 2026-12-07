@@ -72,6 +72,7 @@ class Task:
         self.messages: list[str] = []
         self.asked: list[str] = []
         self.updates: list[str] = []  # the progress its tool reported
+        self.acted: list[str] = []  # the actions its desk's protected tool ran
         self.expected = 1  # its opening request, then each utterance the test aims at it
         self.cancel_requested = False  # the person asked to cancel it
         self._cancelled = asyncio.Event()  # its desk tool saw its run cancelled
@@ -118,6 +119,11 @@ class Task:
             Step("delegate", {"desk": desk.name, "request": request}),
             f"{self} delegated {request!r} to {desk.name}",
         )
+
+    async def propose(self, action: str) -> None:
+        """The tool hands its desk's model `action`, which the desk's protected tool runs only
+        once the person approved its read-back."""
+        await self._give(Step("propose", action), f"{self} proposed {action!r}")
 
     async def finish(self, result: str) -> None:
         await self._give(Step("result", result), f"{self} returned {result!r}")
@@ -202,7 +208,7 @@ class Task:
         finally:
             self._stepping -= 1
         self._handed = step
-        if step.kind in ("ask", "result", "fail", "delegate"):
+        if step.kind in ("ask", "result", "fail", "delegate", "propose"):
             step.done.set_result(None)
         return step
 
@@ -246,13 +252,14 @@ class Desk:
 @dataclass
 class Utterance:
     """What the person means by their words, which the scripted models act on: start work on
-    desks, answer, change or cancel tasks, or a reply the front desk gives; `unclear` words
-    could answer several presented questions. A task below another desk's task is reached
-    through the tasks above it."""
+    desks, answer (or approve the read-back of), change or cancel tasks, or a reply the front
+    desk gives; `unclear` words could answer several presented questions. A task below another
+    desk's task is reached through the tasks above it."""
 
     text: str
     starts: tuple[Desk, ...] = ()
     answers: tuple[Task, ...] = ()
+    approves: tuple[Task, ...] = ()  # answered with a yes to their read-back
     changes: tuple[Task, ...] = ()
     cancels: tuple[Task, ...] = ()
     reply: str | None = None
@@ -264,6 +271,7 @@ class Utterance:
         meant = [f"starts {', '.join(desk.name for desk in self.starts)}"] if self.starts else []
         for verb, tasks in (
             ("answers", self.answers),
+            ("approves", self.approves),
             ("changes", self.changes),
             ("cancels", self.cancels),
         ):
@@ -415,6 +423,20 @@ class Director:
         self.timeline.add(task.desk.name, f"{task} ({task.id}) received {body['text']!r}")
         return web.json_response({})
 
+    async def _asked(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task.asked.append(body["question"])
+        self.timeline.add(f"{task.desk.name} tool", f"{task} read back {body['question']!r}")
+        return web.json_response({})
+
+    async def _acted(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task.acted.append(body["action"])
+        self.timeline.add(f"{task.desk.name} tool", f"{task} acted {body['action']!r}")
+        return web.json_response({})
+
     async def _cancelled(self, request: web.Request) -> web.Response:
         body = await request.json()
         task = self.desks[body["desk"]].tasks[body["task_id"]]
@@ -511,6 +533,8 @@ async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]
     app.router.add_post("/model", director._model)
     app.router.add_post("/received", director._received)
     app.router.add_post("/step", director._step)
+    app.router.add_post("/asked", director._asked)
+    app.router.add_post("/acted", director._acted)
     app.router.add_post("/cancelled", director._cancelled)
     app.router.add_get("/phrase/{pitch}", director._phrase)
     app.router.add_get("/clock", director._clock)
