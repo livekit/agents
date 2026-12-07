@@ -4,6 +4,7 @@ import asyncio
 import base64
 import wave
 from io import BytesIO
+from uuid import uuid4
 
 import aiohttp
 
@@ -21,7 +22,7 @@ class STT(stt.STT):
     """Kitsch Labs file and streaming transcription using a workspace API key.
 
     Streaming accepts mono audio, resamples to 24 kHz, and enables replaceable
-    partial transcripts. Use LiveKit VAD or explicit flush calls to commit speech.
+    partial transcripts. Server VAD endpoints speech; flush also commits manually.
     Connections recover according to the caller's retry options.
     """
 
@@ -159,8 +160,8 @@ class RecognizeStream(stt.RecognizeStream):
                             "input": {
                                 "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
                                 "transcription": transcription,
-                                # Commit replies have no origin/correlation field.
-                                "turn_detection": None,
+                                "turn_detection": {"type": "server_vad"},
+                                "include_commit_ack": True,
                             }
                         },
                     },
@@ -168,23 +169,26 @@ class RecognizeStream(stt.RecognizeStream):
             )
             updated = await receive(ws, self._conn_options.timeout)
             settings = updated.get("session", {}).get("audio", {}).get("input", {})
+            turn_detection = settings.get("turn_detection")
             if (
                 updated.get("type") != "session.updated"
                 or settings.get("transcription", {}).get("include_partial") is not True
-                or settings.get("turn_detection", NOT_GIVEN) is not None
+                or settings.get("include_commit_ack") is not True
+                or not isinstance(turn_detection, dict)
+                or turn_detection.get("type") != "server_vad"
             ):
-                raise error("Kitsch Labs STT did not accept transcription settings.")
+                raise error("Kitsch Labs STT requires partial transcripts and commit ACK support.")
 
             final_received = asyncio.Event()
             final_received.set()
-            pending_commits = 0
+            pending_commits: set[str] = set()
             pending_items: set[str] = set()
             completed_items: set[str] = set()
             finished = False
             speaking = False
 
             async def send() -> None:
-                nonlocal pending_commits, finished
+                nonlocal finished
                 audio_sent = False
                 async for part in self._input_ch:
                     if isinstance(part, rtc.AudioFrame):
@@ -201,8 +205,11 @@ class RecognizeStream(stt.RecognizeStream):
                         audio_sent = True
                     elif audio_sent:
                         final_received.clear()
-                        pending_commits += 1
-                        await ws.send_json({"type": "input_audio_buffer.commit"})
+                        commit_id = uuid4().hex
+                        pending_commits.add(commit_id)
+                        await ws.send_json(
+                            {"type": "input_audio_buffer.commit", "event_id": commit_id}
+                        )
                         audio_sent = False
                 await asyncio.wait_for(final_received.wait(), self._conn_options.timeout)
                 finished = True
@@ -229,7 +236,7 @@ class RecognizeStream(stt.RecognizeStream):
                 )
 
             async def read() -> None:
-                nonlocal speaking, pending_commits
+                nonlocal speaking
                 while True:
                     try:
                         data = await receive(ws, 930)
@@ -241,10 +248,7 @@ class RecognizeStream(stt.RecognizeStream):
                     if event_type == "error":
                         code = data.get("error", {}).get("code")
                         if code == "buffer_empty":
-                            # An empty input buffer can still have transcriptions in flight.
-                            pending_commits = max(0, pending_commits - 1)
-                            if not pending_commits and not pending_items:
-                                final_received.set()
+                            # Only a correlated ACK can retire a manual request.
                             continue
                         if code in {
                             "session_time_limit",
@@ -253,14 +257,34 @@ class RecognizeStream(stt.RecognizeStream):
                         }:
                             raise APIConnectionError("Kitsch Labs transcription session ended.")
                         raise error("Kitsch Labs transcription failed.")
+                    if event_type == "input_audio_buffer.commit_ack":
+                        commit_id = data.get("client_event_id")
+                        if not isinstance(commit_id, str) or not commit_id:
+                            raise error("Invalid Kitsch Labs commit ACK.")
+                        if commit_id not in pending_commits:
+                            continue
+                        status = data.get("status")
+                        item_id = data.get("item_id")
+                        if status == "empty":
+                            if item_id is not None:
+                                raise error("Invalid Kitsch Labs commit ACK.")
+                        elif status in ("committed", "already_committed"):
+                            if not isinstance(item_id, str) or not item_id:
+                                raise error("Invalid Kitsch Labs commit ACK.")
+                            if item_id not in completed_items:
+                                pending_items.add(item_id)
+                        else:
+                            raise error("Invalid Kitsch Labs commit ACK.")
+                        pending_commits.remove(commit_id)
+                        if not pending_commits and not pending_items:
+                            final_received.set()
+                        continue
                     item_id = data.get("item_id")
                     if not isinstance(item_id, str) or not item_id or item_id in completed_items:
                         continue
                     if event_type == "input_audio_buffer.committed":
                         pending_items.add(item_id)
                         final_received.clear()
-                        if pending_commits:
-                            pending_commits -= 1
                         continue
                     if event_type == PREFIX + "partial":
                         stable = data.get("stable_text")

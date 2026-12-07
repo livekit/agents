@@ -30,8 +30,10 @@ new stream for the next utterance.
 
 STT keeps accepting audio while a final transcript is pending. end_input() drains
 outstanding finals, while aclose() cancels immediately. Interim transcripts replace
-the previous hypothesis. Use LiveKit VAD or explicit flush() calls to commit speech.
-Server VAD is disabled to avoid overlapping automatic and manual commits.
+the previous hypothesis. Server VAD commits speech automatically; flush() also
+allows manual commits. Streaming requires a server that acknowledges
+include_commit_ack in session.updated. Manual requests are matched by
+client_event_id, and end_input() waits for both their ACKs and outstanding finals.
 
 HTTP TTS respects the caller's retry options. Streaming TTS cannot replay
 incremental input, so it disables retries and logs a warning when overriding
