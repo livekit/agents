@@ -67,14 +67,19 @@ CASE = re.compile(r"test_([a-z]\d+)_")
 
 @pytest.fixture
 async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[Delegation]:
-    """A fresh delegation: its own director and agent processes, on the module's SFU. A
-    scripted model that could not act, or an override no request used, fails the test."""
+    """A fresh delegation: its own director and agent processes, on the module's SFU or the
+    project. A scripted model that could not act, or an override no request used, fails the
+    test."""
     async with directing(default, Latency()) as director:
+        delegation = Delegation(e2e, director)
         try:
-            yield Delegation(e2e, director)
+            yield delegation
         finally:
             # the apps stop before the director whose replies they wait on
-            await e2e.aclose()
+            try:
+                await e2e.aclose()
+            finally:
+                await finish_cleanup(delegation.aclose())
         if request.node.stash.get(CALL_FAILED, False):
             return
         if director.failure is not None:
