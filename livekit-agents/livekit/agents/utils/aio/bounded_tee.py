@@ -23,9 +23,13 @@ class BoundedTee(Generic[T]):
         self._limit = max_buffered_items
         self._buffers = {i: deque[T]() for i in range(n)}
         self._condition = asyncio.Condition()
-        self._pull: asyncio.Task[None] | None = None
+        self._waiting: set[int] = set()
+        self._producer: asyncio.Task[None] | None = None
+        self._reading_source = False
+        self._closed = False
         self._done = False
-        self._error: Exception | None = None
+        self._error: BaseException | None = None
+        self._close_error: Exception | None = None
         self._children = tuple(_Peer(self, i) for i in range(n))
 
     def __getitem__(self, index: int) -> _Peer[T]:
@@ -37,70 +41,102 @@ class BoundedTee(Generic[T]):
     async def __aexit__(self, *args: object) -> None:
         await self.aclose()
 
-    async def _produce_one(self) -> None:
+    def _can_produce(self) -> bool:
+        return bool(self._buffers) and all(
+            len(buffer) < self._limit for buffer in self._buffers.values()
+        ) and any(i in self._buffers and not self._buffers[i] for i in self._waiting)
+
+    async def _produce(self) -> None:
+        # One task owns all reads and source finalization, preserving ContextVars.
         try:
-            value = await anext(self._source)
+            while True:
+                async with self._condition:
+                    await self._condition.wait_for(lambda: self._closed or self._can_produce())
+                    if self._closed:
+                        break
+                    self._reading_source = True
+                try:
+                    value = await anext(self._source)
+                finally:
+                    self._reading_source = False
+                async with self._condition:
+                    if not self._closed:
+                        for buffer in self._buffers.values():
+                            buffer.append(value)
+                        self._condition.notify_all()
         except StopAsyncIteration:
-            async with self._condition:
-                self._done = True
-                self._condition.notify_all()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            async with self._condition:
+            pass
+        except asyncio.CancelledError as exc:
+            if not self._closed:
                 self._error = exc
-                self._done = True
-                self._condition.notify_all()
-        else:
-            async with self._condition:
-                for buffer in self._buffers.values():
-                    buffer.append(value)
-                self._condition.notify_all()
+        except Exception as exc:
+            self._error = exc
         finally:
-            async with self._condition:
-                self._pull = None
-                self._condition.notify_all()
+            try:
+                close = getattr(self._source, "aclose", None)
+                if close is not None:
+                    await close()
+            except asyncio.CancelledError as exc:
+                if not self._closed and self._error is None:
+                    self._error = exc
+            except Exception as exc:
+                self._close_error = exc
+                if self._error is None:
+                    self._error = exc
+            finally:
+                async with self._condition:
+                    self._done = True
+                    self._condition.notify_all()
 
     async def _next(self, index: int) -> T:
         async with self._condition:
-            while index in self._buffers:
-                buffer = self._buffers[index]
-                if buffer:
-                    value = buffer.popleft()
+            try:
+                while index in self._buffers:
+                    buffer = self._buffers[index]
+                    if buffer:
+                        value = buffer.popleft()
+                        self._condition.notify_all()
+                        return value
+                    if self._done:
+                        if self._error is not None:
+                            raise self._error
+                        raise StopAsyncIteration
+                    self._waiting.add(index)
+                    if self._producer is None:
+                        self._producer = asyncio.create_task(self._produce())
                     self._condition.notify_all()
-                    return value
-                if self._done:
-                    if self._error is not None:
-                        raise self._error
-                    raise StopAsyncIteration
-                if self._pull is None and all(
-                    len(b) < self._limit for b in self._buffers.values()
-                ):
-                    self._pull = asyncio.create_task(self._produce_one())
-                await self._condition.wait()
+                    await self._condition.wait()
+            finally:
+                self._waiting.discard(index)
+                self._condition.notify_all()
         raise StopAsyncIteration
 
     async def _close_peer(self, index: int) -> None:
         async with self._condition:
-            self._buffers.pop(index, None)
+            removed = self._buffers.pop(index, None)
+            self._waiting.discard(index)
+            last = removed is not None and not self._buffers
             self._condition.notify_all()
-            last = not self._buffers
         if last:
             await self.aclose()
 
     async def aclose(self) -> None:
-        """Close all peers and wait for the in-flight upstream read to stop."""
+        """Close all peers and await the single upstream cleanup task."""
         async with self._condition:
-            self._buffers.clear()
-            self._done = True
-            task = self._pull
-            self._condition.notify_all()
+            if not self._closed:
+                self._closed = True
+                self._buffers.clear()
+                self._waiting.clear()
+                if self._producer is None:
+                    self._producer = asyncio.create_task(self._produce())
+                elif self._reading_source:
+                    self._producer.cancel()
+                self._condition.notify_all()
+            task = self._producer
         if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        close = getattr(self._source, "aclose", None)
-        if close is not None:
-            await close()
+            await asyncio.shield(task)
+        if self._close_error is not None:
+            raise self._close_error
 
 
 class _Peer(AsyncIterator[T]):
