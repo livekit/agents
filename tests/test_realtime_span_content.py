@@ -166,7 +166,7 @@ async def test_user_turn_start_is_marked_when_the_provider_gives_none(
     assert turn.attributes[trace_types.ATTR_USER_TURN_START_ESTIMATED] is True
 
 
-def _transcribe(model: FakeRealtimeModel, transcript: str, started_at: float) -> None:
+def _transcribe(model: FakeRealtimeModel, transcript: str, started_at: float | None) -> None:
     model.active_session.emit(
         "input_audio_transcription_completed",
         llm.InputTranscriptionCompleted(
@@ -213,7 +213,10 @@ async def test_vad_turn_and_realtime_transcript_share_one_span(
     assert list(_user_turns(span_exporter)) == ["account balance"]
 
 
-async def test_late_transcript_lands_on_its_own_turn(span_exporter: InMemorySpanExporter) -> None:
+@pytest.mark.parametrize("after_next_commit", [False, True])
+async def test_late_transcript_lands_on_its_own_turn(
+    span_exporter: InMemorySpanExporter, after_next_commit: bool
+) -> None:
     model = FakeRealtimeModel()
     async with AgentSession(
         llm=model, vad=FakeVAD(fake_user_speeches=[]), aec_warmup_duration=None
@@ -226,13 +229,63 @@ async def test_late_transcript_lands_on_its_own_turn(span_exporter: InMemorySpan
         await _commit_vad_turn(session)
         recognition._ensure_user_turn_span(start_time=time.time())
 
-        # the first turn's transcript arrives while the second turn is open
+        # the first turn's transcript arrives while the second turn is open, or after it commits
+        if after_next_commit:
+            await _commit_vad_turn(session)
         _transcribe(model, "account balance", first_start + 0.2)
-        await _commit_vad_turn(session)
+        if not after_next_commit:
+            await _commit_vad_turn(session)
 
     turns = _user_turns(span_exporter)
+    assert len([s for s in span_exporter.get_finished_spans() if s.name == "user_turn"]) == 2
     assert sorted(turns) == ["None", "account balance"]
     assert turns["account balance"].start_time == int(first_start * 1_000_000_000)
+
+
+async def test_later_transcript_ends_an_untranscribed_turn(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    model = FakeRealtimeModel()
+    async with AgentSession(
+        llm=model, vad=FakeVAD(fake_user_speeches=[]), aec_warmup_duration=None
+    ) as session:
+        await session.start(Agent(instructions="be concise"))
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        # noise the local VAD committed but the model never transcribes
+        recognition._ensure_user_turn_span(start_time=time.time() - 5.0)
+        await _commit_vad_turn(session)
+        second_start = time.time()
+        recognition._ensure_user_turn_span(start_time=second_start)
+        await _commit_vad_turn(session)
+        _transcribe(model, "account balance", second_start)
+
+        # both turns end before the session closes
+        assert sorted(_user_turns(span_exporter)) == ["None", "account balance"]
+
+
+async def test_transcript_without_turn_start_goes_to_the_newest_turn(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    model = FakeRealtimeModel()
+    async with AgentSession(
+        llm=model, vad=FakeVAD(fake_user_speeches=[]), aec_warmup_duration=None
+    ) as session:
+        await session.start(Agent(instructions="be concise"))
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        # noise the local VAD committed but the model never transcribes
+        recognition._ensure_user_turn_span(start_time=time.time() - 5.0)
+        await _commit_vad_turn(session)
+        second_start = time.time()
+        recognition._ensure_user_turn_span(start_time=second_start)
+        await _commit_vad_turn(session)
+        _transcribe(model, "account balance", None)
+
+        # both turns end before the session closes, the transcript on the second
+        turns = _user_turns(span_exporter)
+        assert sorted(turns) == ["None", "account balance"]
+        assert turns["account balance"].start_time == int(second_start * 1_000_000_000)
 
 
 @pytest.mark.parametrize("before_stop", [True, False])
