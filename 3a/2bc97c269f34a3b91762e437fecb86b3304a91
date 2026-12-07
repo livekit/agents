@@ -1,0 +1,31 @@
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/streaming_v2_stt.py
+  s_c9fa01ab24948b::t_4fa61a18e822df 328-330,343,345-347,395,450,481-482,539-547
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_c9fa01ab24948b::t_745c5f9579ab18 755-756
+livekit-plugins/livekit-plugins-reson8/livekit/plugins/reson8/stt.py
+  s_c9fa01ab24948b::t_f8ad1482de6c4e 666-667,859
+tests/test_plugin_baseten_stt.py
+  s_c9fa01ab24948b::t_d00168bfd06866 685-687,726-749
+tests/test_plugin_elevenlabs_stt.py
+  s_c9fa01ab24948b::t_6109212149b75f 922-961
+tests/test_plugin_reson8_stt.py
+  s_c9fa01ab24948b::t_c31f836fb7638d 1249-1251,1253,1265-1266,1272
+tests/test_plugin_smallestai_stt.py
+  s_c9fa01ab24948b::t_6b76bbe4730fa5 29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a2bc97c269f34a3b91762e437fecb86b3304a91",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

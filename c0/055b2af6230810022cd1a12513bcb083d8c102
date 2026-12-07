@@ -1,0 +1,23 @@
+livekit-plugins/livekit-plugins-rime/README.md
+  s_c9fa01ab24948b::t_2c8dd98fed873f 111-112
+livekit-plugins/livekit-plugins-rime/livekit/plugins/rime/_stt_stream.py
+  s_c9fa01ab24948b::t_0a4efb6827e1b2 19,38-39,47-52,84-86,108-134,138,140,149,151-154,161,163,183,188,216,233-234
+tests/test_plugin_rime_stt.py
+  s_c9fa01ab24948b::t_03f23eebddf35a 694-766,919
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c0055b2af6230810022cd1a12513bcb083d8c102",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
