@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -10,11 +11,21 @@ import jwt
 import pytest
 
 from livekit import api, rtc
+from livekit.agents import JobContext
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
-from livekit.plugins.anam import AnamException, PersonaConfig, avatar
+from livekit.plugins.anam import AnamException, PersonaConfig, SessionOptions, avatar
+from livekit.plugins.anam.api import AnamAPI
 
 pytestmark = pytest.mark.unit
+
+
+def _job_context() -> SimpleNamespace:
+    """A job context whose create_participant_token signs locally, as outside token mode."""
+    ctx = SimpleNamespace(local_participant_identity="agent", _job_token_client=None)
+    ctx.create_participant_token = functools.partial(JobContext.create_participant_token, ctx)
+    return ctx
+
 
 LIVEKIT_API_KEY = "test-key"
 LIVEKIT_API_SECRET = "test-secret-long-enough-for-hs256-signing"
@@ -47,9 +58,7 @@ def output_cls(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     monkeypatch.setattr(BaseAvatarSession, "start", AsyncMock())
     monkeypatch.setattr(avatar, "AnamAPI", _FakeAnamAPI)
     monkeypatch.setattr(avatar, "DataStreamAudioOutput", output_cls)
-    monkeypatch.setattr(
-        avatar, "get_job_context", lambda: SimpleNamespace(local_participant_identity="agent")
-    )
+    monkeypatch.setattr(avatar, "get_job_context", _job_context)
     return output_cls
 
 
@@ -111,6 +120,45 @@ async def test_start_mints_a_publish_on_behalf_token(output_cls: MagicMock) -> N
     assert claims.video.room_join is True
     assert claims.video.room == "room"
     assert claims.attributes == {ATTRIBUTE_PUBLISH_ON_BEHALF: "agent"}
+
+
+async def _session_options_sent(
+    monkeypatch: pytest.MonkeyPatch, session_options: SessionOptions | None
+) -> dict[str, Any] | None:
+    post = AsyncMock(return_value={"sessionId": "session-1"})
+    monkeypatch.setattr(AnamAPI, "_post", post)
+    anam_api = AnamAPI(api_key="anam-key", api_url="https://api.anam.ai")
+    await anam_api.start_session(
+        persona_config=PERSONA,
+        livekit_url="wss://example.livekit.cloud",
+        livekit_token="token",
+        session_options=session_options,
+    )
+    endpoint, payload, _ = post.call_args.args
+    assert endpoint == "/v1/engine/session"
+    session_options_sent: dict[str, Any] | None = payload.get("sessionOptions")
+    return session_options_sent
+
+
+async def test_start_session_forwards_region_and_region_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = await _session_options_sent(
+        monkeypatch,
+        SessionOptions(video_width=1280, video_height=720, region="eu", region_policy="strict"),
+    )
+
+    assert sent == {
+        "videoWidth": 1280,
+        "videoHeight": 720,
+        "region": "eu",
+        "regionPolicy": "strict",
+    }
+
+
+async def test_start_session_omits_unset_session_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert await _session_options_sent(monkeypatch, None) is None
+    assert await _session_options_sent(monkeypatch, SessionOptions()) is None
 
 
 def test_requires_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
