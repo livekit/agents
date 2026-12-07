@@ -91,7 +91,7 @@ async def search_hotels(
     rooms = -(-guests // GUESTS_A_ROOM)
     await ctx.update(f"Checking {len(HOTELS)} hotels in {city} from {spoken(check_in)}.")
     await asyncio.sleep(SEARCH_SECONDS[0])
-    found = ctx.context.services.search_hotels(city, check_in)
+    found = ctx.context.services.search_hotels(city, check_in, nights)
     await ctx.update(f"Rooms at {len(found)}; sorting by price.")
     await asyncio.sleep(SEARCH_SECONDS[1])
     return (
@@ -101,7 +101,7 @@ async def search_hotels(
             f"quote {ctx.context.services.quote(h.nightly * nights * rooms)}"
             for h in found
         )
-        or "every hotel is full that night"
+        or "no hotel is free every night"
     )
 
 
@@ -130,13 +130,13 @@ async def book_hotel(
     found = next(
         (
             h
-            for h in ctx.context.services.search_hotels(city, check_in)
+            for h in ctx.context.services.search_hotels(city, check_in, nights)
             if h.name.lower() == hotel.lower()
         ),
         None,
     )
     if found is None:
-        raise ToolError("that hotel has no room that night; search again")
+        raise ToolError("no room there for those nights; search again")
     rooms = -(-guests // GUESTS_A_ROOM)
     try:
         ctx.context.services.redeem(payment_code, found.nightly * nights * rooms)

@@ -77,12 +77,13 @@ class Travel:
                 )
         return sorted(found, key=lambda f: f.fare)
 
-    def search_hotels(self, city: str, check_in: datetime.date) -> list[Hotel]:
+    def search_hotels(self, city: str, check_in: datetime.date, nights: int) -> list[Hotel]:
         found: list[Hotel] = []
         for name in HOTELS:
+            stay = [check_in + datetime.timedelta(days=night) for night in range(nights)]
+            if any(seed(name, city, night) % 4 == 0 for night in stay):
+                continue  # full one of those nights
             n = seed(name, city, check_in)
-            if n % 4 == 0:
-                continue  # full that night
             found.append(Hotel(name.format(city.title()), 3 + n % 3, 10 * (9 + n // 5 % 26)))
         return sorted(found, key=lambda h: h.nightly)
 
