@@ -5307,8 +5307,6 @@ class AgentActivity(RecognitionHooks):
                     break
                 entry = await _process_one_message(msg)
                 message_outputs.append(entry)
-                if entry.out.played == "partial":
-                    break
 
         process_msg_task = asyncio.create_task(
             _process_messages(), name="AgentActivity.realtime_generation.process_messages"
@@ -5470,6 +5468,7 @@ class AgentActivity(RecognitionHooks):
         for entry in message_outputs:
             if entry.out.played == "skipped":
                 any_skipped = True
+                _remove_by_id(self._agent._chat_ctx, entry.msg.message_id)
                 continue
 
             msg_interrupted = entry.out.played == "partial" or cut_off
@@ -5520,7 +5519,14 @@ class AgentActivity(RecognitionHooks):
         # sync local chat ctx to the realtime server to remove any items the
         # model added but the user never heard (interrupted before we pulled
         # them, or message_outputs entries left in "skipped")
-        if speech_handle.interrupted and any_skipped and self.llm.capabilities.mutable_chat_context:
+        if (
+            any_skipped
+            and self.llm.capabilities.mutable_chat_context
+            and (
+                speech_handle.interrupted
+                or any(entry.out.playback_interrupted for entry in message_outputs)
+            )
+        ):
             try:
                 async with self._rt_chat_ctx_lock:
                     await self._rt_session.update_chat_ctx(self._agent._chat_ctx)

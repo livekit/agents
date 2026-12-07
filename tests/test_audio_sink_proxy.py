@@ -20,7 +20,7 @@ from livekit.agents.voice.transcription.synchronizer import TranscriptSynchroniz
 
 from .fake_io import FakeAudioOutput, FakeTextOutput
 from .fake_llm import FakeLLM
-from .fake_realtime import FakeRealtimeModel
+from .fake_realtime import FakeRealtimeModel, fake_capabilities
 
 pytestmark = pytest.mark.unit
 
@@ -887,6 +887,136 @@ async def test_output_swap_history_contains_only_played_speech(
         last = session.history.items[-1]
         assert last.type == "message"
         assert last.text_content == "Goodbye."
+        assert not last.interrupted
+    finally:
+        await session.aclose()
+        if sync is not None:
+            await sync.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("synchronized", [False, True])
+@pytest.mark.parametrize("played", [0.0, 0.4])
+@pytest.mark.parametrize("ending", ["normal", "swap", "interrupt"])
+@pytest.mark.parametrize("mutable", [False, True])
+async def test_realtime_message_after_output_swap_reaches_replacement(
+    synchronized: bool, played: float, ending: str, mutable: bool
+) -> None:
+    swapped = ending == "swap"
+    model = FakeRealtimeModel(capabilities=fake_capabilities(mutable_chat_context=mutable))
+    session = AgentSession(llm=model)
+    leaf = _ReportingSink(played=played)
+    leaf._started_at = None
+    captured = asyncio.Event()
+    received: list[rtc.AudioFrame] = []
+
+    class CapturingWrapper(_PassthroughWrapper):
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            captured.set()
+
+    class ReplacementSink(FakeAudioOutput):
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            received.append(frame)
+
+    wrapper = CapturingWrapper(next_in_chain=leaf)
+    replacement = ReplacementSink()
+    sync = None
+    if synchronized:
+        sync = TranscriptSynchronizer(
+            next_in_chain_audio=wrapper, next_in_chain_text=FakeTextOutput()
+        )
+        session.output.audio = sync.audio_output
+        session.output.transcription = sync.text_output
+        sync.audio_output.on_attached()
+        sync.text_output.on_attached()
+    else:
+        session.output.audio = wrapper
+
+    async def first_audio() -> AsyncIterator[rtc.AudioFrame]:
+        yield _silence(1.0)
+        await captured.wait()
+        await asyncio.sleep(played)
+        if swapped:
+            session.output.replace_audio_tail(replacement)
+        elif ending == "interrupt":
+            speech.interrupt()
+
+    second_frame = _silence(0.02)
+
+    async def second_audio() -> AsyncIterator[rtc.AudioFrame]:
+        yield second_frame
+
+    await session.start(Agent(instructions="test"), record=False)
+    try:
+        speech = session.generate_reply()
+        for _ in range(500):
+            if model.active_session._reply_futs:
+                break
+            await asyncio.sleep(0)
+        assert model.active_session._reply_futs
+        model.active_session._chat_ctx = model.active_session.chat_ctx.copy()
+        messages = utils.aio.Chan[llm.MessageGeneration]()
+        for message_id, text, audio in (
+            ("first", "Your appointment is at three.", first_audio()),
+            ("second", "Please bring your ID.", second_audio()),
+        ):
+            remote_message = llm.ChatMessage(id=message_id, role="assistant", content=[text])
+            model.active_session._chat_ctx.items.append(remote_message)
+            model.active_session.emit(
+                "remote_item_added",
+                llm.RemoteItemAddedEvent(
+                    previous_item_id=None if message_id == "first" else "first",
+                    item=remote_message,
+                ),
+            )
+            texts = utils.aio.Chan[str]()
+            texts.send_nowait(text)
+            texts.close()
+            modalities = asyncio.Future[list[str]]()
+            modalities.set_result(["audio", "text"])
+            messages.send_nowait(
+                llm.MessageGeneration(
+                    message_id=message_id,
+                    text_stream=texts,
+                    audio_stream=audio,
+                    modalities=modalities,
+                )
+            )
+        messages.close()
+        functions = utils.aio.Chan[llm.FunctionCall]()
+        functions.close()
+        model.active_session._reply_futs[0].set_result(
+            llm.GenerationCreatedEvent(
+                message_stream=messages,
+                function_stream=functions,
+                user_initiated=True,
+            )
+        )
+        await asyncio.wait_for(speech.wait_for_playout(), 2.0)
+        if ending == "interrupt":
+            assert speech.interrupted
+            assert all(item.id != "second" for item in session.history.items)
+            return
+        assert not speech.interrupted
+        if swapped:
+            assert len(received) == 1
+            assert bytes(received[0].data) == bytes(second_frame.data)
+        first = session.current_agent.chat_ctx.get_by_id("first")
+        if swapped and played == 0:
+            assert first is None
+            if mutable:
+                assert model.active_session.chat_ctx.get_by_id("first") is None
+        else:
+            assert first is not None and first.type == "message"
+            assert first.interrupted is swapped
+            if swapped and synchronized:
+                assert first.text_content != "Your appointment is at three."
+        last = session.history.items[-1]
+        assert last.type == "message"
+        assert last.id == "second"
+        assert last.text_content == "Please bring your ID."
         assert not last.interrupted
     finally:
         await session.aclose()
