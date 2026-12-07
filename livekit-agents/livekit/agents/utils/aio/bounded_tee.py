@@ -81,9 +81,10 @@ class BoundedTee(Generic[T]):
                     await close()
             except (asyncio.CancelledError, Exception) as exc:
                 # Cleanup cancellation is not the one used to interrupt anext().
-                self._close_error = exc
+                # An upstream read failure takes precedence over a cleanup failure.
                 if self._error is None:
                     self._error = exc
+                    self._close_error = exc
             finally:
                 async with self._condition:
                     self._done = True

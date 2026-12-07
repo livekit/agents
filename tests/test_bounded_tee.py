@@ -163,3 +163,23 @@ async def test_bounded_tee_reports_cancelled_source_cleanup():
     assert not released
     with pytest.raises(asyncio.CancelledError):
         await tee.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bounded_tee_read_failure_survives_cancelled_cleanup():
+    class Source:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise ValueError("read failed")
+
+        async def aclose(self):
+            worker = asyncio.get_running_loop().create_future()
+            worker.cancel()
+            await worker
+
+    with pytest.raises(ValueError, match="read failed"):
+        async with BoundedTee(Source(), n=1, max_buffered_items=1) as tee:
+            await anext(tee[0])
+    await tee.aclose()
