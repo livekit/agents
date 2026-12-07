@@ -239,7 +239,7 @@ class ThreadJobExecutor:
                     asyncio.shield(self._main_atask), timeout=self._opts.close_timeout
                 )
         except asyncio.TimeoutError:
-            logger.error("job shutdown is taking too much time..", extra=self.logging_extra())
+            logger.error("job shutdown is taking too much time", extra=self.logging_extra())
 
         async with self._lock:
             if self._main_atask:

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import json
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
+from livekit.agents import APIConnectionError, APIConnectOptions
+from livekit.agents._hosted_logs import _redact
+from livekit.agents.cli.log import JsonFormatter
 from livekit.plugins.minimax import TTS
 
 pytestmark = pytest.mark.unit
@@ -61,3 +66,32 @@ def test_update_options_accepts_in_range_values() -> None:
     assert tts._opts.intensity == -100
     assert tts._opts.timbre == 100
     assert tts._opts.emotion == "fluent"
+
+
+@pytest.mark.virtual_time
+async def test_retry_log_keeps_provider_status_from_wrapped_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = MagicMock()
+    response = MagicMock()
+    session.post.return_value.__aenter__.return_value = response
+    response.headers = {"Trace-Id": "request-123"}
+    response.content.__aiter__.return_value = [
+        b'data: {"base_resp": {"status_code": 1002, "status_msg": "private provider detail"}}'
+    ]
+    synthesizer = _tts(http_session=session)
+
+    async with synthesizer.synthesize(
+        "hello", conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
+    ) as stream:
+        with pytest.raises(APIConnectionError):
+            await stream.collect()
+
+    assert session.post.call_count == 2
+    (retry,) = (r for r in caplog.records if r.msg == "failed to synthesize speech; retrying")
+    formatted = JsonFormatter().format(_redact(retry))
+    fields = json.loads(formatted)
+    assert fields["status_code"] == 1002
+    assert fields["request_id"] == "request-123"
+    assert fields["retryable"] is True
+    assert "private provider detail" not in formatted

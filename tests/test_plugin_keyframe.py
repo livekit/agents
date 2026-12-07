@@ -1224,7 +1224,7 @@ async def test_emotion_tts_node_warns_once_when_bracket_tags_reach_the_transcrip
     finally:
         await session.aclose()
 
-    warnings = [r.message for r in caplog.records if "[tag] markers" in r.message]
+    warnings = [r.message for r in caplog.records if "bracketed speech cues appear" in r.message]
     if warning is None:
         assert warnings == []
     else:
