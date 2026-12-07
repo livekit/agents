@@ -1,13 +1,14 @@
 """Delegation on a call: the person talks to the front desk, which delegates to desks in their
 own processes. Models and desk tools take real time and act only on what the framework shows
-them (`framework/world.py`, `framework/policy.py`). Case IDs are those of `docs/delegation.md`."""
+them (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those
+of `docs/delegation.md`."""
 
 import asyncio
 
 import pytest
 
-from .framework.director import Desk, Task
-from .framework.world import Call, World
+from .framework.delegation import Call, Delegation
+from .framework.delegation.director import Desk, Task
 
 FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
@@ -29,9 +30,9 @@ async def dinners(call: Call, restaurant: Desk) -> Task:
     return friday
 
 
-async def test_a_desk_result_is_heard(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_a_desk_result_is_heard(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(1.5)
@@ -42,10 +43,10 @@ async def test_a_desk_result_is_heard(world: World) -> None:
 
 
 async def test_a_live_desk_result_is_heard_after_its_tool_works_without_reporting(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    flights = world.desk("flights", inbox="live")
-    async with world.call() as call:
+    flights = delegation.desk("flights", inbox="live")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(1.5)
@@ -55,9 +56,9 @@ async def test_a_live_desk_result_is_heard_after_its_tool_works_without_reportin
         assert await flight.received() == ["Book a flight to Lisbon"]
 
 
-async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(world: World) -> None:
-    travel = world.desk("travel", inbox="live")
-    async with world.call() as call:
+async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(delegation: Delegation) -> None:
+    travel = delegation.desk("travel", inbox="live")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=travel)
         flight = await travel.task()
         # the tool reports and is released: the desk's model is free when the change arrives
@@ -77,9 +78,11 @@ async def test_two_tasks_at_once_on_one_live_desk_are_each_heard(world: World) -
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
-async def test_two_tasks_on_one_live_desk_each_say_a_receipt_after_their_turn(world: World) -> None:
-    payments = world.desk("payments", inbox="live")
-    async with world.call() as call:
+async def test_two_tasks_on_one_live_desk_each_say_a_receipt_after_their_turn(
+    delegation: Delegation,
+) -> None:
+    payments = delegation.desk("payments", inbox="live")
+    async with delegation.call() as call:
         await call.say("Pay for the flight", starts=payments)
         flight = await payments.task()
         await flight.update("Authorizing the flight.")
@@ -102,9 +105,9 @@ async def test_two_tasks_on_one_live_desk_each_say_a_receipt_after_their_turn(wo
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_slow_desk_result_is_heard(world: World, inbox: str) -> None:
-    flights = world.desk("flights", inbox=inbox)
-    async with world.call() as call:
+async def test_a_slow_desk_result_is_heard(delegation: Delegation, inbox: str) -> None:
+    flights = delegation.desk("flights", inbox=inbox)
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(3.5)
@@ -123,10 +126,10 @@ async def test_a_slow_desk_result_is_heard(world: World, inbox: str) -> None:
     ],
 )
 async def test_a_desk_event_during_the_acknowledgement_is_heard_after_it(
-    world: World, step: str, words: str
+    delegation: Delegation, step: str, words: str
 ) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         acknowledgement = await call.acknowledgement()
@@ -136,9 +139,11 @@ async def test_a_desk_event_during_the_acknowledgement_is_heard_after_it(
         assert await call.hear() == words
 
 
-async def test_a_task_asking_the_same_words_again_asks_a_new_question(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_a_task_asking_the_same_words_again_asks_a_new_question(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         await call.say("Book dinner on Friday", starts=restaurant)
         friday = await restaurant.task()
         await friday.ask("How many people?")
@@ -153,9 +158,9 @@ async def test_a_task_asking_the_same_words_again_asks_a_new_question(world: Wor
 
 
 @GROUPED
-async def test_q1_two_tasks_questions_are_asked_together(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -176,10 +181,10 @@ async def test_q1_two_tasks_questions_are_asked_together(world: World) -> None:
 
 @GROUPED
 async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -199,10 +204,10 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
 
 @GROUPED
 async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await call.say("Book dinner on Sunday", starts=restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
@@ -219,9 +224,9 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
 
 
 @GROUPED
-async def test_six_for_both_answers_both_questions(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_six_for_both_answers_both_questions(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -237,9 +242,9 @@ async def test_six_for_both_answers_both_questions(world: World) -> None:
         assert await saturday.received() == ["Book dinner on Saturday", "Six for both"]
 
 
-async def test_q2_a_side_question_does_not_close_a_pending_question(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_q2_a_side_question_does_not_close_a_pending_question(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out?")
@@ -253,9 +258,9 @@ async def test_q2_a_side_question_does_not_close_a_pending_question(world: World
 
 
 @GROUPED
-async def test_q3_a_bare_six_with_two_open_questions_is_clarified(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -272,9 +277,9 @@ async def test_q3_a_bare_six_with_two_open_questions_is_clarified(world: World) 
         assert await friday.received() == ["Book dinner on Friday", "Friday"]
 
 
-async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.ask("A table for six on Friday at seven, is that right?")
         assert await call.hear() == "A table for six on Friday at seven, is that right?"
@@ -292,10 +297,10 @@ async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(world: World) -> 
 
 
 async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_follow_up(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.ask(FRIDAY)
         assert await call.hear() == FRIDAY
@@ -308,9 +313,9 @@ async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_foll
         await speech.heard(SATURDAY)
 
 
-async def test_q6_canceling_a_task_with_an_open_question_stops_it(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out?")
@@ -322,9 +327,11 @@ async def test_q6_canceling_a_task_with_an_open_question_stops_it(world: World) 
         await call.hears_nothing(3.0)
 
 
-async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out?")
@@ -339,9 +346,9 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(world: Wor
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_q7_a_cut_off_question_is_asked_again(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out to Lisbon?")
@@ -356,9 +363,11 @@ async def test_q7_a_cut_off_question_is_asked_again(world: World) -> None:
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
 
 
-async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -374,10 +383,10 @@ async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(world: Wor
 
 
 async def test_an_answer_before_the_question_finished_playing_reaches_its_task(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.ask("Which day would you like to fly out to Lisbon?")
@@ -391,10 +400,10 @@ async def test_an_answer_before_the_question_finished_playing_reaches_its_task(
 
 
 async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_waits(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.ask(FRIDAY)
         speech = await call.hearing()
@@ -412,9 +421,9 @@ async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_wai
         assert await saturday.received() == ["Book dinner on Saturday", "Four"]
 
 
-async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.call() as call:
+async def test_c1_a_change_reaches_the_running_task(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
         # the tool reports and is released: the desk's model is free when the change arrives
@@ -431,10 +440,10 @@ async def test_c1_a_change_reaches_the_running_task(world: World) -> None:
 
 
 async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_task_ends(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
         # the tool reports nothing: the desk's model is still in it when the change arrives
@@ -454,10 +463,10 @@ async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_t
     "replace the task or be refused; this scenario expects refused"
 )
 async def test_c1_a_change_refused_by_a_queue_desk_leaves_the_running_task_heard(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
         await table.update("Looking for a table on Friday.")
@@ -473,10 +482,10 @@ async def test_c1_a_change_refused_by_a_queue_desk_leaves_the_running_task_heard
 
 
 async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
-    world: World,
+    delegation: Delegation,
 ) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
         table = await restaurant.task()
         await table.ask("Friday at seven or at nine?")
@@ -489,9 +498,11 @@ async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
         assert list(restaurant.tasks.values()) == [table]
 
 
-async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(world: World) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.call() as call:
+async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
         table = await restaurant.task()
         await table.ask("How many people?")
@@ -506,9 +517,9 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(world:
         assert list(restaurant.tasks.values()) == [table]
 
 
-async def test_c4_a_change_for_one_task_reaches_only_that_task(world: World) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.call() as call:
+async def test_c4_a_change_for_one_task_reaches_only_that_task(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.update("Looking for a table on Friday.")
         assert await call.hear() == "Looking for a table on Friday."
@@ -524,9 +535,9 @@ async def test_c4_a_change_for_one_task_reaches_only_that_task(world: World) -> 
         assert await saturday.received(now=True) == ["Book dinner on Saturday"]
 
 
-async def test_c4_a_change_for_both_tasks_reaches_each(world: World) -> None:
-    restaurant = world.desk("restaurant", inbox="live")
-    async with world.call() as call:
+async def test_c4_a_change_for_both_tasks_reaches_each(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant", inbox="live")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.update("Looking for a table on Friday.")
         assert await call.hear() == "Looking for a table on Friday."
@@ -539,9 +550,9 @@ async def test_c4_a_change_for_both_tasks_reaches_each(world: World) -> None:
         assert await saturday.received() == ["Book dinner on Saturday", "Seven for both"]
 
 
-async def test_r1_a_result_waits_for_the_person_to_finish_speaking(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(1.0)
@@ -553,9 +564,9 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(world: World)
         assert call.talked_over() == []
 
 
-async def test_r2_two_results_ready_together_are_presented_together(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_r2_two_results_ready_together_are_presented_together(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.finish("Friday's table is booked.")
@@ -566,9 +577,11 @@ async def test_r2_two_results_ready_together_are_presented_together(world: World
         assert await call.hear() == "Friday's table is booked. Saturday's table is booked."
 
 
-async def test_r2_a_result_arriving_while_another_plays_is_presented_next(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_r2_a_result_arriving_while_another_plays_is_presented_next(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.finish("Your table for Friday evening is booked.")
         speech = await call.hearing()
@@ -579,9 +592,9 @@ async def test_r2_a_result_arriving_while_another_plays_is_presented_next(world:
         assert await call.hear() == "Saturday's table is booked."
 
 
-async def test_r3_a_cut_off_result_is_not_replayed_whole(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.finish("Your flight to Lisbon is booked, reference ABC123.")
@@ -593,9 +606,9 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(world: World) -> None:
         await call.hears_nothing(3.0)
 
 
-async def test_r4_a_desk_keeps_working_after_the_call_ends(world: World) -> None:
-    flights = world.desk("flights")
-    async with world.call() as call:
+async def test_r4_a_desk_keeps_working_after_the_call_ends(delegation: Delegation) -> None:
+    flights = delegation.desk("flights")
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(0.5)
@@ -605,9 +618,11 @@ async def test_r4_a_desk_keeps_working_after_the_call_ends(world: World) -> None
     await flight.reached("completed")
 
 
-async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.ask("How many people for dinner on Friday evening?")
         speech = await call.hearing()
@@ -620,9 +635,11 @@ async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(world:
         assert await friday.received() == ["Book dinner on Friday", "Six"]
 
 
-async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
         table = await restaurant.task()
         await table.update("I'm checking availability for Friday evening.")
@@ -637,9 +654,9 @@ async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(world: Wor
         assert await table.state() != "canceled"
 
 
-async def test_s2_canceling_one_task_leaves_the_other_running(world: World) -> None:
-    restaurant = world.desk("restaurant")
-    async with world.call() as call:
+async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delegation) -> None:
+    restaurant = delegation.desk("restaurant")
+    async with delegation.call() as call:
         friday = await dinners(call, restaurant)
         await friday.ask(FRIDAY)
         assert await call.hear() == FRIDAY
@@ -655,9 +672,11 @@ async def test_s2_canceling_one_task_leaves_the_other_running(world: World) -> N
         assert await friday.state() != "canceled"
 
 
-async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(world: World) -> None:
-    flights = world.desk("flights", finishes_when_cancelled=True)
-    async with world.call() as call:
+async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.desk("flights", finishes_when_cancelled=True)
+    async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
         await flight.work(0.5)

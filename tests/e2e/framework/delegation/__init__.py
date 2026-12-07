@@ -1,4 +1,4 @@
-"""A delegation world: a front desk and its desks, each a real agent process, the director that
+"""A delegation: a front desk and its desks, each a real agent process, the director that
 answers their models and desk tools, and the person on a call. The test says the topology,
 what the person says and what each desk does; it asserts what the person hears and what each
 desk received."""
@@ -19,15 +19,15 @@ from livekit.agents._generated.public_a2a import AgentClient, Reply
 from livekit.agents.a2a import AgentThreadGrant, Credentials
 from livekit.agents.storage import SQLiteStorage
 
-from ..resources import finish_cleanup
-from ..sfu import KEY, SECRET
-from .app import E2E, RunningApp
+from ...resources import finish_cleanup
+from ...sfu import KEY, SECRET
+from ..app import E2E, RunningApp
+from ..voice import Hearing, VoiceClient
 from .director import WAIT_SECONDS, Desk, Director, PolicyFailure, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
-from .voice import Hearing, VoiceClient
 
 FRONT = "front"
-WORLD_APP = "tests.e2e.apps.world"
+DELEGATION_APP = "tests.e2e.apps.delegation_agent"
 SCOPE = "e2e"  # the scope of every conversation the person has with the front desk
 SUBMITTED, WORKING = TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING
 SPEECH_SECONDS = 0.8  # how long the person's tone for any words plays
@@ -214,7 +214,7 @@ class Chat:
         await self.client.aclose()
 
 
-class World:
+class Delegation:
     def __init__(self, e2e: E2E, director: Director) -> None:
         self.e2e, self.director = e2e, director
         self.apps: dict[str, RunningApp] = {}
@@ -232,7 +232,7 @@ class World:
         `finishes_when_cancelled` has a tool that keeps taking its steps through a cancel, as
         a business step that cannot stop."""
         if name in self.director.desks or name == FRONT:
-            raise ValueError(f"the world already has {name!r}")
+            raise ValueError(f"the delegation already has {name!r}")
         desk = Desk(self.director, name, inbox, tuple(calls), finishes_when_cancelled)
         self.director.desks[name] = desk
         return desk
@@ -332,7 +332,7 @@ class World:
         called = {c.name for d in self.director.desks.values() for c in d.calls}
         top = tuple(d for d in self.director.desks.values() if d.name not in called)
         front = await self._app(None, "front", self.front_inbox, top, started)
-        self.director.timeline.add("world", "started")
+        self.director.timeline.add("delegation", "started")
         return front
 
     async def _app(
@@ -344,7 +344,7 @@ class World:
         started: dict[str, RunningApp],
     ) -> RunningApp:
         name = desk.name if desk is not None else FRONT
-        world = {
+        delegation = {
             "name": name,
             "role": role,
             "inbox": inbox,
@@ -353,17 +353,17 @@ class World:
             "director": self.director.url,
         }
         # the front desk's text door registers over WebTransport, self-signed on the local SFU
-        env = {"E2E_WORLD": json.dumps(world), "LIVEKIT_WORKER_INSECURE": "1"}
+        env = {"E2E_DELEGATION": json.dumps(delegation), "LIVEKIT_WORKER_INSECURE": "1"}
         voice = role == "front"
         try:
-            app = await self.e2e.start_app(WORLD_APP, env=env, voice=voice)
+            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice)
         except RuntimeError as error:
             if not voice:
                 raise
             # a worker that exited before it registered starts once more, before anything happened
             reason = str(error).strip().splitlines()[-1][:300]
             self.director.timeline.add(name, f"never registered, starting again: {reason}")
-            app = await self.e2e.start_app(WORLD_APP, env=env, voice=voice)
+            app = await self.e2e.start_app(DELEGATION_APP, env=env, voice=voice)
         self.apps[name] = app
         if desk is not None:
             desk.threads = Path(app.env["LIVEKIT_AGENT_THREADS_DIR"]) / "default"

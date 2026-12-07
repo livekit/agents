@@ -23,9 +23,9 @@ from livekit.agents.storage import SQLiteStorage, Storage
 
 from .drivers import A2ACaller, Workers
 from .framework.app import E2E
-from .framework.director import Latency, PolicyFailure, directing
-from .framework.policy import default
-from .framework.world import World
+from .framework.delegation import Delegation
+from .framework.delegation.director import Latency, PolicyFailure, directing
+from .framework.delegation.policy import default
 from .processes import close_owned_executor
 from .resources import (
     REQUEST_SECONDS,
@@ -58,7 +58,7 @@ async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E
 
 
 CALL_FAILED = pytest.StashKey[bool]()
-# marks the reports of a test that runs a delegation world, for the result table; its value is
+# marks the reports of a test that runs a delegation, for the result table; its value is
 # the contract choice the scenario states, if any
 SCENARIO = "delegation scenario"
 # a doc case ID such as q1, c3 or a12 leads a scenario's name
@@ -66,12 +66,12 @@ CASE = re.compile(r"test_([a-z]\d+)_")
 
 
 @pytest.fixture
-async def world(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[World]:
-    """A fresh delegation world: its own director and agent processes, on the module's SFU. A
+async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[Delegation]:
+    """A fresh delegation: its own director and agent processes, on the module's SFU. A
     scripted model that could not act, or an override no request used, fails the test."""
     async with directing(default, Latency()) as director:
         try:
-            yield World(e2e, director)
+            yield Delegation(e2e, director)
         finally:
             # the apps stop before the director whose replies they wait on
             await e2e.aclose()
@@ -95,12 +95,12 @@ def pytest_runtest_makereport(
     report = yield
     if report.when == "call":
         item.stash[CALL_FAILED] = report.failed
-    if "world" in getattr(item, "fixturenames", ()):
+    if "delegation" in getattr(item, "fixturenames", ()):
         choice = item.get_closest_marker("choice")
         report.user_properties.append((SCENARIO, choice.args[0] if choice else ""))
-    world = getattr(item, "funcargs", {}).get("world")
-    if report.when != "setup" and report.failed and isinstance(world, World):
-        report.sections.append(("timeline", world.report()))
+    delegation = getattr(item, "funcargs", {}).get("delegation")
+    if report.when != "setup" and report.failed and isinstance(delegation, Delegation):
+        report.sections.append(("timeline", delegation.report()))
     return report
 
 
