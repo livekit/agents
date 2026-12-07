@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/streaming_v2_stt.py
+  s_96796d0ae89f1b::t_7b6f93497f082f 360-364
+tests/test_plugin_baseten_stt.py
+  s_96796d0ae89f1b::t_365c9568173200 750-782
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5bb332dc04deddd9368513d07b9c816358c1e0aa",
+  "prompts": {},
+  "sessions": {
+    "s_96796d0ae89f1b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cf1d7d22-3103-4ed8-8841-1a9ae943c425",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
