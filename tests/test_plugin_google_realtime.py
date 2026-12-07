@@ -22,7 +22,6 @@ from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.voice.io import PlaybackFinishedEvent
-from livekit.agents.voice.room_io import AudioOutputOptions
 from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 from livekit.plugins.google.realtime import AvatarSession, _avatar_stream, avatar as avatar_module
 from livekit.plugins.google.realtime._avatar_stream import AvatarStreamDecoder
@@ -2552,12 +2551,12 @@ async def test_scripted_speech_stays_silent_while_the_session_audio_is_off(
 async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous_output(
     monkeypatch: pytest.MonkeyPatch, room_audio: bool
 ) -> None:
-    """Started before the AgentSession, the avatar finds no audio output to restore, and
-    the session skipped the room audio it was asked for. Closing the avatar must publish
-    the session's audio then, and only then."""
+    """Started before the AgentSession, the avatar finds no audio output to restore, as the
+    session skipped its room audio. Closing the avatar publishes the session's audio then,
+    unless it was told the room audio is off."""
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
-    avatar = AvatarSession(model)
+    avatar = AvatarSession(model, room_audio_after_close=room_audio)
     output = _AvatarPlayoutOutput(avatar)
     published: list[str] = []
     on_close: list[Callable[[object], None]] = []
@@ -2595,9 +2594,6 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
 
     class _AgentSession:
         output = _Output()
-        _yielded_room_audio_output: AudioOutputOptions | None = (
-            AudioOutputOptions() if room_audio else None
-        )
 
         def off(self, *_: object) -> None:
             pass
@@ -2626,3 +2622,112 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
 
     on_close[0](None)
     await asyncio.gather(*avatar_module._background_tasks)
+
+
+async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply the avatar is playing ends with it, also when the session cannot interrupt
+    it, so its rest is never handed to the next output mid-way."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model, room_audio_after_close=False)
+    output = _AvatarPlayoutOutput(avatar)
+    finished: list[PlaybackFinishedEvent] = []
+    output.on("playback_finished", finished.append)
+    interrupts: list[bool] = []
+    previous = _AvatarPlayoutOutput(AvatarSession(model))
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    class _AgentSession:
+        output = _Output()
+
+        def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
+            interrupts.append(force)
+            raise RuntimeError("AgentSession isn't running")
+
+        def off(self, *_: object) -> None:
+            pass
+
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._playout = output
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    await output.capture_frame(_audio(4800))
+
+    await avatar.aclose()
+
+    assert interrupts == [True]
+    assert len(finished) == 1 and finished[0].interrupted
+    assert agent_session.output.audio is previous
+
+
+async def test_speech_after_a_tool_call_in_the_same_turn_opens_a_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar can speak, call a tool, then speak again once it has the results, all in
+    one server turn. The agent waits for a new generation after it sends the results, and
+    with transcription off only that speech can open it."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(
+            types.LiveServerToolCall(
+                function_calls=[types.FunctionCall(id="call-1", name="lookup", args={})]
+            )
+        )
+        assert gen._done
+        # every frame received before the call is dispatched, and then the results' reply
+        await _wait_for(lambda: not session._avatar_turn_open)
+        session._on_avatar_audio(_audio(8000))
+        follow_up = session._current_generation
+        assert follow_up is not None and follow_up is not gen and not follow_up._done
+
+        await _end_avatar_turn(session, turn_complete=True)
+        assert follow_up._done
+
+
+async def test_a_drain_requested_while_the_decoder_waits_runs_before_later_frames() -> None:
+    """A turn can end while the decoder waits for data. The turn's drain must run before
+    the frames of what comes next, not after them, or the next reply's start reads as the
+    old turn's."""
+    chunks = _fragmented_mp4_chunks(seconds=8.0)
+    starts: list[float] = []
+    ends: list[tuple[float, int]] = []
+
+    def _on_audio(frame: rtc.AudioFrame) -> None:
+        start = _avatar_stream.avatar_frame_time(frame)
+        assert start is not None
+        starts.append(start)
+
+    decoder = AvatarStreamDecoder(on_video=lambda _: None, on_audio=_on_audio)
+    try:
+        # opening the stream probes a few seconds of it before anything decodes
+        opened = len(chunks) * 3 // 4
+        for chunk in chunks[:opened]:
+            decoder.push(chunk)
+        # let the decoder take in all it has and wait for more
+        await _wait_for(lambda: bool(starts) and max(starts) > 5.5)
+        before = -1
+        while before != len(starts):
+            before = len(starts)
+            await asyncio.to_thread(time.sleep, 0.5)  # the decoder runs on the real clock
+        decoder.call_with_media_end_when_drained(lambda end: ends.append((end, len(starts))))
+        decoder.push(b"".join(chunks[opened:]))
+        await _wait_for(lambda: bool(ends) and max(starts) > 7.5)
+    finally:
+        await decoder.aclose()
+    media_end, dispatched = ends[0]
+    assert dispatched == before
+    assert all(start < media_end for start in starts[:dispatched])
+    assert max(starts) > media_end + 1.0

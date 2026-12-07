@@ -407,28 +407,48 @@ def _tone_times(log: _TrackLog, tone: float) -> list[float]:
 # -- the agent --
 
 _Order = Literal["avatar_first", "session_first"]
+# room audio left at its default (on), asked for in another format than the avatar's
+# (48 kHz stereo), or turned off
+_RoomAudio = Literal["default_room_audio", "mono_48k_room_audio", "no_room_audio"]
 
 
 @dataclass(frozen=True)
 class _Setup:
     order: _Order
-    room_audio: bool
+    room_audio: _RoomAudio
     transcription: bool
 
     def __str__(self) -> str:
         return "-".join(
-            (
-                self.order,
-                "room_audio" if self.room_audio else "no_room_audio",
-                "transcript" if self.transcription else "media_only",
-            )
+            (self.order, self.room_audio, "transcript" if self.transcription else "media_only")
         )
 
+    def room_options(self) -> room_io.RoomOptions:
+        if self.room_audio == "default_room_audio":
+            return room_io.RoomOptions(audio_input=False)
+        if self.room_audio == "mono_48k_room_audio":
+            audio = room_io.AudioOutputOptions(sample_rate=48000, num_channels=1)
+            return room_io.RoomOptions(audio_input=False, audio_output=audio)
+        return room_io.RoomOptions(audio_input=False, audio_output=False)
 
-_ORDERS: tuple[Literal["avatar_first", "session_first"], ...] = ("avatar_first", "session_first")
+    def room_audio_after_close(self) -> room_io.AudioOutputOptions | bool:
+        """What the avatar is told to publish after it closes, matching the room options."""
+        if self.room_audio == "default_room_audio":
+            return True
+        if self.room_audio == "mono_48k_room_audio":
+            return room_io.AudioOutputOptions(sample_rate=48000, num_channels=1)
+        return False
+
+
+_ORDERS: tuple[_Order, ...] = ("avatar_first", "session_first")
+_ROOM_AUDIO: tuple[_RoomAudio, ...] = (
+    "default_room_audio",
+    "mono_48k_room_audio",
+    "no_room_audio",
+)
 _SETUPS = [
     _Setup(order, room_audio, transcription)
-    for order, room_audio, transcription in itertools.product(_ORDERS, (True, False), (True, False))
+    for order, room_audio, transcription in itertools.product(_ORDERS, _ROOM_AUDIO, (True, False))
 ]
 
 
@@ -467,7 +487,7 @@ class _Harness:
 
     def expected_after_close(self) -> str | None:
         """The track that plays replies once the avatar is gone, if any."""
-        return "roomio_audio" if self.setup.room_audio else None
+        return None if self.setup.room_audio == "no_room_audio" else "roomio_audio"
 
 
 _CHECKED_LOGGERS = ("livekit.agents", "livekit.plugins")
@@ -528,8 +548,8 @@ async def _agent(
             sample_rate=16000,
         )
         session: AgentSession[None] = AgentSession(llm=model, tts=tts)
-        avatar = AvatarSession(model)
-        room_options = room_io.RoomOptions(audio_input=False, audio_output=setup.room_audio)
+        room_options = setup.room_options()
+        avatar = AvatarSession(model, room_audio_after_close=setup.room_audio_after_close())
         if setup.order == "avatar_first":
             await avatar.start(session, room=agent_room)
             await session.start(
@@ -731,8 +751,9 @@ async def test_muted_output_silences_replies_and_scripted_speech(
 async def test_replies_after_the_avatar_closes(
     setup: _Setup, when: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Closing the avatar must not silence the agent: its speech, the reply in progress
-    included, moves to the room audio the session was given, and nowhere without one."""
+    """Closing the avatar must not silence the agent: its next reply plays on the room audio
+    the session was given, and nowhere without one. A reply the avatar is playing ends there,
+    as interrupted, and none of its rest is heard anywhere."""
     first, second = _REPLY_TONES[:2]
     async with _agent(setup, monkeypatch, reply_seconds=3.0) as h:
         handle: SpeechHandle | None = None
@@ -760,12 +781,17 @@ async def test_replies_after_the_avatar_closes(
         )
         assert not after.interrupted
         if handle:
-            # the rest of the reply in progress is not lost when the room can play it
-            late = h.listener.heard(first, after=closed_at + _LATENCY)
-            assert late == ([expected] if expected else [])
-        assert not h.listener.heard(first, after=closed_at + _LATENCY, before=float("inf")) or (
-            "avatar_audio" not in h.listener.heard(first, after=closed_at + _LATENCY)
-        )
+            assert handle.interrupted
+            # the reply was cut off with the avatar, so none of its rest plays on the room
+            late = {
+                name: [
+                    round(t - closed_at, 2)
+                    for t in _tone_times(log, first)
+                    if t >= closed_at + _LATENCY
+                ]
+                for name, log in h.listener.tracks.items()
+            }
+            assert not h.listener.heard(first, after=closed_at + _LATENCY), late
         # the avatar's tracks are gone
         published = {
             p.name

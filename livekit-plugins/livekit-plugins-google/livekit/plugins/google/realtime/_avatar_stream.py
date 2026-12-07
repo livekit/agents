@@ -45,6 +45,8 @@ class AvatarStreamDecoder:
         self._loop = asyncio.get_running_loop()
         self._buffer = StreamBuffer()
         self._lock = threading.Lock()
+        # signalled when data is pushed, a drain is requested or the decoder closes
+        self._wakeup = threading.Condition(self._lock)
         self._written = 0
         self._read = 0
         self._drain_waiters: list[tuple[int, Callable[[], None]]] = []
@@ -58,15 +60,17 @@ class AvatarStreamDecoder:
 
     def push(self, data: bytes) -> None:
         if not self._closed:
-            with self._lock:
+            with self._wakeup:
+                self._buffer.write(data)
                 self._written += len(data)
-            self._buffer.write(data)
+                self._wakeup.notify_all()
 
     def call_when_drained(self, callback: Callable[[], None]) -> None:
         """Run `callback` on the event loop once every frame pushed so far is dispatched."""
-        with self._lock:
+        with self._wakeup:
             if not self._closed:
                 self._drain_waiters.append((self._written, callback))
+                self._wakeup.notify_all()
                 return
         callback()
 
@@ -78,9 +82,10 @@ class AvatarStreamDecoder:
         those frames start before this point in the stream.
         """
         waiter = _MediaEndWaiter(callback)
-        with self._lock:
+        with self._wakeup:
             if not self._closed:
                 self._drain_waiters.append((self._written, waiter))
+                self._wakeup.notify_all()
                 return
             waiter.media_end = self._media_end
         waiter()
@@ -88,7 +93,9 @@ class AvatarStreamDecoder:
     async def aclose(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        with self._wakeup:
+            self._closed = True
+            self._wakeup.notify_all()
         self._buffer.close()
         try:
             await asyncio.to_thread(self._thread.join)
@@ -110,19 +117,37 @@ class AvatarStreamDecoder:
             self._media_end = max(self._media_end, end)
 
     def read(self, size: int = -1) -> bytes:
-        # the demuxer reads again only after it has yielded every packet it already read
-        with self._lock:
-            ready = [cb for target, cb in self._drain_waiters if target <= self._read]
-            self._drain_waiters = [w for w in self._drain_waiters if w[0] > self._read]
-            for callback in ready:
-                if isinstance(callback, _MediaEndWaiter):
-                    callback.media_end = self._media_end
-        for callback in ready:
-            self._schedule(callback)
-        data = self._buffer.read(size)
+        # the demuxer reads again only after it has yielded every packet it already read, so
+        # a drain requested up to here is due. A read never crosses a pending drain, and one
+        # requested while the reader waits runs before the data pushed after it is read
+        with self._wakeup:
+            while True:
+                self._run_due_waiters()
+                if self._closed:
+                    return b""
+                if self._written > self._read:
+                    break
+                self._wakeup.wait()
+            limit = min(
+                (target for target, _ in self._drain_waiters if target > self._read),
+                default=self._written,
+            )
+            count = limit - self._read if size < 0 else min(size, limit - self._read)
+        data = self._buffer.read(count)
         with self._lock:
             self._read += len(data)
         return data
+
+    def _run_due_waiters(self) -> None:
+        # called with the lock held
+        ready = [cb for target, cb in self._drain_waiters if target <= self._read]
+        if not ready:
+            return
+        self._drain_waiters = [w for w in self._drain_waiters if w[0] > self._read]
+        for callback in ready:
+            if isinstance(callback, _MediaEndWaiter):
+                callback.media_end = self._media_end
+            self._schedule(callback)
 
     def _schedule(self, callback: Callable[[], None]) -> None:
         try:
@@ -156,6 +181,10 @@ class AvatarStreamDecoder:
             for packet in container.demux(*streams):
                 if self._closed:
                     break
+                if packet.pts is not None and packet.duration:
+                    # a codec can hold a packet's samples until the next packet, which may be
+                    # read only after a drain point; the packet still counts as before it
+                    self._decoded(float((packet.pts + packet.duration) * packet.time_base))
                 for frame in packet.decode():
                     if isinstance(frame, av.VideoFrame):
                         start = float(frame.time or 0.0)

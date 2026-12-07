@@ -2091,6 +2091,11 @@ class RealtimeSession(llm.RealtimeSession):
                 )
             )
         self._mark_current_generation_done()
+        if self._avatar_decoder:
+            # the server goes on in the same turn once it has the tool results, and with
+            # transcription off only the avatar's speech can open that reply's generation, so
+            # the speech rendered before the call ends here like a turn
+            self._avatar_decoder.call_with_media_end_when_drained(self._close_avatar_turn)
 
         # mirror the server history, after the turn's messages added above, so the
         # tool results the framework appends to `chat_ctx` keep their calls

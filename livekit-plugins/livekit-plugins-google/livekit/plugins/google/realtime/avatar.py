@@ -11,6 +11,7 @@ from livekit import rtc
 from livekit.agents import utils
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+from livekit.agents.voice.room_io import AudioOutputOptions
 from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
 from ..log import logger
@@ -25,12 +26,12 @@ from .realtime_api import RealtimeModel
 
 if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
-    from livekit.agents.voice.room_io import AudioOutputOptions
 
 AVATAR_VIDEO_FPS = 24
 _MAX_IDLE_BACKLOG = 4
 _IDLE_LOOP_FRAMES = AVATAR_VIDEO_FPS
 _QUIET_VIDEO_FRAMES = 6
+_INTERRUPT_TIMEOUT = 5.0
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
@@ -56,11 +57,24 @@ class AvatarSession(_BaseAvatarSession[Any]):
         ```
     """
 
-    def __init__(self, model: RealtimeModel, *, video_queue_size_ms: int = 100) -> None:
+    def __init__(
+        self,
+        model: RealtimeModel,
+        *,
+        video_queue_size_ms: int = 100,
+        room_audio_after_close: AudioOutputOptions | bool = True,
+    ) -> None:
         """
         Args:
             model: The realtime model whose avatar to publish. It must have `avatar_config` set.
             video_queue_size_ms: Size of the video queue of the audio/video synchronizer.
+            room_audio_after_close: How the agent's speech reaches the room after the avatar
+                closes while the session keeps running, when the avatar was started before
+                `AgentSession.start()`. The session then skips its own room audio output, so
+                the avatar publishes one in its place: `True` with RoomIO's default format,
+                `AudioOutputOptions` with these options, and `False` publishes none, for a
+                session whose room audio output is off. When the avatar starts after the
+                session, the session's own audio output takes over again instead.
         """
         super().__init__()
         if not utils.is_given(model._opts.avatar_config):
@@ -68,6 +82,13 @@ class AvatarSession(_BaseAvatarSession[Any]):
 
         self._model = model
         self._video_queue_size_ms = video_queue_size_ms
+        self._room_audio_after_close: AudioOutputOptions | None = (
+            room_audio_after_close
+            if isinstance(room_audio_after_close, AudioOutputOptions)
+            else AudioOutputOptions()
+            if room_audio_after_close
+            else None
+        )
         # (frame, idle, sequence number)
         self._frame_ch = utils.aio.Chan[tuple[rtc.VideoFrame | rtc.AudioFrame, bool, int]]()
         self._forward_atask: asyncio.Task[None] | None = None
@@ -135,23 +156,26 @@ class AvatarSession(_BaseAvatarSession[Any]):
             await utils.aio.cancel_and_wait(self._forward_atask)
             self._forward_atask = None
         if self._playout:
-            # a reply in progress is not ended here: the session's audio proxy hands the
-            # rest of it to the next sink, and a playout left in the chain finishes it
             agent_session = self._agent_session
             output = agent_session.output if agent_session else None
             if output and _audio_tail(output.audio) is self._playout:
+                if agent_session and self._playout._started_at is not None:
+                    # a reply the avatar is playing ends with it, like an interruption, so
+                    # the next output only ever starts at a new reply
+                    await self._interrupt_reply(agent_session)
                 # the model's speech still reaches the generation, so the session can play it
                 if self._previous_audio_tail:
                     output.replace_audio_tail(self._previous_audio_tail)
                 elif (
                     agent_session
-                    and (room_audio := agent_session._yielded_room_audio_output)
+                    and self._room_audio_after_close
                     and self._room
                     and self._room.isconnected()
                 ):
-                    # the session started after the avatar, so it skipped the room audio it
-                    # was asked for; without that request, the replies stay unpublished
-                    _publish_session_audio(agent_session, output, self._room, room_audio)
+                    # the session started after the avatar, so it published no room audio
+                    _publish_session_audio(
+                        agent_session, output, self._room, self._room_audio_after_close
+                    )
             self._playout = None
         if self._room and self._room.isconnected():
             for publication in self._publications:
@@ -172,6 +196,21 @@ class AvatarSession(_BaseAvatarSession[Any]):
         if room:
             room.off("connection_state_changed", self._on_connection_state_changed)
         await super().aclose()
+
+    async def _interrupt_reply(self, agent_session: AgentSession) -> None:
+        playout = self._playout
+        try:
+            done = agent_session.interrupt(force=True)
+        except RuntimeError:
+            done = None
+        if done is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(done), _INTERRUPT_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("the reply did not stop in time while closing the avatar")
+        if playout and playout._started_at is not None:
+            # no speech to interrupt, or it did not stop in time: end the playout here
+            playout.clear_buffer()
 
     def _push_frame(self, frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
         if self._frame_ch.closed:
