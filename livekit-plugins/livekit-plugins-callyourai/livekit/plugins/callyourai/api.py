@@ -191,7 +191,7 @@ class CallyouraiAPI:
                 error = e
             logger.warning(
                 "callyour.ai API request failed, retrying",
-                extra={"path": path, "attempt": attempt + 1, "error": str(error)},
+                extra={"path": path, "attempt": attempt + 1, "lk.pii.error": str(error)},
             )
             await asyncio.sleep(self._conn_options.retry_interval)
         raise APIConnectionError("callyour.ai API request failed")  # not reached

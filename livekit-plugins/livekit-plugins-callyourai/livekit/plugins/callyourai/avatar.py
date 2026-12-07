@@ -276,7 +276,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 except Exception as e:
                     logger.warning(
                         "could not end the avatar session",
-                        extra={"session_id": session_id, "error": str(e)},
+                        extra={"session_id": session_id, "lk.pii.error": str(e)},
                     )
         self._upgrade_session_id = self._session_id = None
         await super().aclose()
@@ -334,7 +334,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 {ACTIVE_AVATAR_ATTRIBUTE: self._identity}
             )
         except Exception as e:  # only a hint for frontends
-            logger.debug("could not set the active avatar attribute", extra={"error": str(e)})
+            logger.debug("could not set the active avatar attribute", extra={"lk.pii.error": str(e)})
 
     async def _wait_until_started(
         self, session_id: str | None, wait_seconds: int, *, live: bool = False
@@ -407,7 +407,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
         except asyncio.CancelledError:
             raise
         except Exception as e:  # the call goes on voice-only
-            logger.error("waiting for the avatar failed", extra={"error": str(e)})
+            logger.error("waiting for the avatar failed", extra={"lk.pii.error": str(e)})
             self.emit("avatar_unavailable")
 
     async def _upgrade(self) -> None:
@@ -442,7 +442,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
         except Exception as e:  # the call goes on with the normal avatar
             logger.warning(
                 "upgrade to Live HD failed; staying on the normal avatar",
-                extra={"session_id": old_id, "error": str(e)},
+                extra={"session_id": old_id, "lk.pii.error": str(e)},
             )
             if self._upgrade_session_id is not None:
                 with contextlib.suppress(Exception):
@@ -467,7 +467,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
             except Exception as e:  # it is billed no further either way
                 logger.warning(
                     "could not end the replaced session",
-                    extra={"session_id": old_id, "error": str(e)},
+                    extra={"session_id": old_id, "lk.pii.error": str(e)},
                 )
         self.emit("avatar_upgraded")
 
@@ -512,7 +512,7 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                     continue
                 logger.error(
                     "avatar could not be recovered",
-                    extra={"session_id": self._session_id, "error": str(e)},
+                    extra={"session_id": self._session_id, "lk.pii.error": str(e)},
                 )
                 self.emit("avatar_recovery_failed", e)
                 return
