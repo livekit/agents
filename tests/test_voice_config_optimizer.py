@@ -106,3 +106,27 @@ async def test_zero_baseline_metric_only_admits_zero():
         max_cost_ratio=5,
     )
     assert not report.accepted
+
+
+@pytest.mark.parametrize(
+    ("old_cost", "new_cost", "accepted"),
+    [(True, False, True), (False, False, True), (False, True, False), (True, True, True)],
+)
+@pytest.mark.asyncio
+async def test_boolean_cost_scores_are_numeric(old_cost, new_cost, accepted):
+    async def evaluate(config, cases):
+        if config["endpoint"] == 0:
+            return Evaluation(0.1, True, old_cost)
+        return Evaluation(0.9, True, new_cost)
+
+    report = await optimize(
+        {"endpoint": 0.0},
+        {"endpoint": (0, 1)},
+        train_cases=["train"],
+        heldout_cases=["heldout"],
+        evaluate=evaluate,
+        max_trials=1,
+    )
+    assert report.accepted is accepted
+    assert report.baseline_score.cost is old_cost
+    assert report.candidate_score.cost is new_cost
