@@ -61,14 +61,20 @@ async def test_unchanged_configuration_is_not_accepted_on_noisy_holdout():
 
 
 @pytest.mark.parametrize(
-    ("latency_ms", "cost", "accepted"),
-    [(115, 3, True), (115.001, 3, False), (115, 3.001, False)],
+    ("baseline_ms", "latency_ms", "cost", "accepted"),
+    [
+        (100, 115, 3, True),
+        (100, 115.001, 3, False),
+        (100, 115, 3.001, False),
+        (56.6, 65.09, 3, True),
+        (56.6, 65.0901, 3, False),
+    ],
 )
 @pytest.mark.asyncio
-async def test_ratio_caps_are_inclusive(latency_ms, cost, accepted):
+async def test_ratio_caps_are_inclusive(baseline_ms, latency_ms, cost, accepted):
     async def evaluate(config, cases):
         if config["endpoint"] == 0:
-            return Evaluation(0.1, 100, 3)
+            return Evaluation(0.1, baseline_ms, 3)
         return Evaluation(0.9, latency_ms, cost)
 
     report = await optimize(

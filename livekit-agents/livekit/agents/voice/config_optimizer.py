@@ -5,6 +5,7 @@ import math
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 
 Config = Mapping[str, float]
 
@@ -38,10 +39,10 @@ class CandidateReport:
 
 
 def _within_ratio(value: float, baseline: float, max_ratio: float) -> bool:
-    # Compare the measured ratio: baseline * max_ratio can round below an exact cap.
-    if baseline == 0:
-        return value == 0
-    return value / baseline <= max_ratio
+    # Caps are decimal: 65.09 is within 1.15x of 56.6. Binary float products and
+    # quotients round either way at the boundary, so compare the shortest decimal
+    # representations exactly. A zero baseline only admits a zero value.
+    return Fraction(str(value)) <= Fraction(str(baseline)) * Fraction(str(max_ratio))
 
 
 Evaluator = Callable[[Config, Sequence[str]], Awaitable[Evaluation]]
