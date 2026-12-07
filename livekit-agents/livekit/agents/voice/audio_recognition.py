@@ -594,6 +594,8 @@ class AudioRecognition:
         self._agent_speaking = True
         self._agent_speech_started_at = started_at
         self._endpointing.on_start_of_agent_speech(started_at=started_at)
+        if self._turn_detector_stream is not None:
+            self._turn_detector_stream.on_start_of_agent_speech(started_at)
 
         # reset user turn tracker when agent starts speaking
         self._turn_tracker = _UserTurnTracker()
@@ -623,6 +625,9 @@ class AudioRecognition:
 
         if agent_was_speaking:
             self._endpointing.on_end_of_agent_speech(ended_at=ended_at)
+            if self._turn_detector_stream is not None:
+                self._turn_detector_stream.on_end_of_agent_speech(ended_at)
+
         # Replayed STT events must observe the post-playout state.
         self._agent_speaking = False
 
@@ -1094,6 +1099,9 @@ class AudioRecognition:
         """
         stream, self._turn_detector_stream = self._turn_detector_stream, None
         self._turn_detector_prediction_fut = None
+        # the adopting recognition never sees this agent speech end
+        if stream is not None and self._agent_speaking:
+            stream.on_end_of_agent_speech(time.time())
         return stream
 
     def _clear_user_turn(self) -> None:
@@ -1156,8 +1164,10 @@ class AudioRecognition:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
 
-        # Turn hooks may use transcripts from a separate STT stream.
-        if (not self._stt and self._session._turn_hooks is None) or self._closing.is_set():
+        # Turn hooks that gate replies may use transcripts from a separate STT stream.
+        turn_hooks = self._session._turn_hooks
+        gated = turn_hooks and turn_hooks.gates_replies
+        if (not self._stt and not gated) or self._closing.is_set():
             fut.set_result("")
             return fut
 
@@ -1491,6 +1501,22 @@ class AudioRecognition:
                         },
                     )
 
+                    # the flush drops the VAD EOS that would arm the transcription timeout,
+                    # so arm it here: VAD saw speech in this turn and the STT ended it.
+                    # STT events can't be matched to VAD segments: a VAD segment cut by the
+                    # flush counts as speech up to the flush, and the STT end time only
+                    # times a repeated STT EOS, which restarts the countdown.
+                    flushed_speech_duration = 0.0
+                    countdown_delay = max(0.0, now - speech_end_time)
+                    if self._active_vad_speech_started_at is not None:
+                        flushed_speech_duration = now - self._active_vad_speech_started_at
+                        countdown_delay = 0.0
+                        self._active_vad_speech_started_at = None
+                    if self._stt_pipeline is not None:
+                        self._arm_transcription_timeout(
+                            flushed_speech_duration, delay=countdown_delay
+                        )
+
             self._speaking = False
             self._user_turn_committed = True
             self._stt_turn_ended = True
@@ -1536,8 +1562,15 @@ class AudioRecognition:
             self._cancel_transcription_timeout()
             self._end_eou_wait_span("user_resumed", end_time=speech_start_time)
 
+            # read before _ensure_user_turn_span, which opens the turn
+            resumes_turn = self._user_turn_start is not None
             with tracer.use_span(self._ensure_user_turn_span(start_time=speech_start_time)):
                 self._hooks.on_start_of_speech(ev, speech_start_time=speech_start_time)
+
+            if resumes_turn and self._turn_detector_stream is not None:
+                self._turn_detector_stream.on_start_of_user_speech(
+                    speech_start_time, new_turn=False
+                )
 
             self._speaking = True
 
@@ -1574,6 +1607,8 @@ class AudioRecognition:
 
         elif ev.type == vad.VADEventType.END_OF_SPEECH:
             vad_speech_started = self._vad_speech_started
+            # an STT EOS flush already counted this segment if its EOS was queued before the flush
+            vad_segment_counted = self._active_vad_speech_started_at is None
             speech_end_time = time.time() - ev.silence_duration - ev.inference_duration
             with tracer.use_span(self._ensure_user_turn_span()):
                 self._hooks.on_end_of_speech(ev, speech_end_time=speech_end_time)
@@ -1583,10 +1618,13 @@ class AudioRecognition:
             self._speaking = False
             self._last_speaking_time = speech_end_time
 
+            if self._turn_detector_stream is not None:
+                self._turn_detector_stream.on_end_of_user_speech(speech_end_time)
+
             # A committed turn clears _vad_speech_started before its late VAD EOS arrives.
             if self._stt_pipeline is not None and vad_speech_started:
                 self._arm_transcription_timeout(
-                    ev.speech_duration,
+                    0.0 if vad_segment_counted else ev.speech_duration,
                     delay=ev.silence_duration + ev.inference_duration,
                 )
 
@@ -2438,12 +2476,11 @@ class AudioRecognition:
             held.span.end(end_time=int(end_time * 1_000_000_000))
 
     def _start_user_turn(self, start_time: float) -> None:
-        """Record when the user turn started, once per turn; the turn detector counts from it."""
         if self._user_turn_start is not None:
             return
         self._user_turn_start = start_time
         if self._turn_detector_stream is not None:
-            self._turn_detector_stream.on_start_of_turn(start_time)
+            self._turn_detector_stream.on_start_of_user_speech(start_time, new_turn=True)
 
     def _end_user_turn_span(self) -> None:
         # a wait still open here never reached a decision (teardown, clear_user_turn, ...)
