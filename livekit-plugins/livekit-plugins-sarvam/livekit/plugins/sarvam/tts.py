@@ -46,6 +46,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .models import (
@@ -173,14 +174,20 @@ class ConnectionState(enum.Enum):
 def validate_model_speaker_compatibility(model: str, speaker: str) -> bool:
     """Validate that the speaker is compatible with the model version."""
     if model not in MODEL_SPEAKER_COMPATIBILITY:
-        logger.warning(f"Unknown model '{model}', skipping compatibility check")
+        logger.warning(
+            "skipped compatibility check for an unknown Sarvam model", extra={"model": model}
+        )
         return True
 
     compatible_speakers = MODEL_SPEAKER_COMPATIBILITY[model]["all"]
     if speaker.lower() not in compatible_speakers:
         logger.error(
-            f"Speaker '{speaker}' is not compatible with model '{model}'. "
-            f"Compatible speakers for {model}: {', '.join(compatible_speakers)}"
+            "Sarvam model may reject this speaker; select a supported speaker",
+            extra={
+                "speaker": speaker,
+                "model": model,
+                "supported_speakers": ", ".join(compatible_speakers),
+            },
         )
         return False
     return True
@@ -222,12 +229,8 @@ def _clamp_pitch(model: str, pitch: float) -> float:
     low, high = bounds
     if not low <= pitch <= high:
         logger.warning(
-            "pitch value %.2f is outside the Sarvam API accepted range [%s, %s] for %s; "
-            "clamping to nearest bound. Please update your code.",
-            pitch,
-            low,
-            high,
-            model,
+            "clamped pitch to the range accepted by the Sarvam API",
+            extra={"pitch": pitch, "min_pitch": low, "max_pitch": high, "model": model},
         )
         return max(low, min(high, pitch))
     return pitch
@@ -250,7 +253,7 @@ def _check_deprecated_args(kwargs: dict[str, Any], *, caller: str) -> None:
     """Warn about arguments no remaining model reads, and raise on unknown ones."""
     for name, reason in _DEPRECATED_ARGS.items():
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and no longer used ({reason})")
+            logger.warning("ignoring a deprecated option", extra={"option": name, "reason": reason})
 
     unknown = set(kwargs) - _DEPRECATED_ARGS.keys()
     if unknown:
@@ -262,7 +265,10 @@ def _check_deprecated_args(kwargs: dict[str, Any], *, caller: str) -> None:
 def _warn_if_removed(model: str) -> None:
     replacement = _REMOVED_MODELS.get(model)
     if replacement is not None:
-        logger.warning(f"'{model}' is deprecated, upgrade to '{replacement}'")
+        logger.warning(
+            "Sarvam model is deprecated; use the replacement model",
+            extra={"model": model, "replacement_model": replacement},
+        )
 
 
 def _warn_ignored_v4_flash_args(model: str, **args: object) -> None:
@@ -272,7 +278,8 @@ def _warn_ignored_v4_flash_args(model: str, **args: object) -> None:
     for name, value in args.items():
         if value is not None:
             logger.warning(
-                f"`{name}` is only supported by bulbul:v4-flash and is ignored for '{model}'"
+                "ignoring an option that requires the bulbul:v4-flash model",
+                extra={"option": name, "model": model},
             )
 
 
@@ -565,7 +572,7 @@ class TTS(tts.TTS):
         # Add model parameter to URL like the client does
         ws_url = _websocket_url(self._opts)
 
-        logger.info("Connecting to Sarvam TTS WebSocket")
+        logger.info("connecting to Sarvam TTS WebSocket")
 
         try:
             ws = await asyncio.wait_for(
@@ -583,11 +590,6 @@ class TTS(tts.TTS):
                 timeout,
             )
         except Exception as e:
-            logger.error(
-                "Failed to connect to Sarvam TTS WebSocket",
-                extra={"error": str(e), "url": ws_url},
-                exc_info=True,
-            )
             raise APIConnectionError(f"WebSocket connection failed: {e}") from e
 
         self._start_keepalive(ws)
@@ -661,7 +663,7 @@ class TTS(tts.TTS):
                     except Exception as e:
                         logger.debug(
                             "Sarvam TTS keepalive ping failed; evicting connection from pool",
-                            extra={"error": str(e)},
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
                         with contextlib.suppress(Exception):
                             self._pool.remove(ws)
@@ -900,7 +902,6 @@ class ChunkedStream(tts.ChunkedStream):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error(f"Sarvam TTS API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Sarvam TTS API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -1022,7 +1023,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         output_emitter.start_segment(segment_id=segment_id)
 
         logger.info(
-            "Starting TTS WebSocket session",
+            "starting TTS WebSocket session",
             extra={**self._build_log_context(), "user-agent": USER_AGENT},
         )
 
@@ -1044,7 +1045,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 data.update(_model_extra_fields(self._opts))
                 config_msg = {"type": "config", "data": data}
                 logger.debug(
-                    "Sending TTS config",
+                    "sending TTS config",
                     # carries speaker and dict_id, so it is tagged for redaction
                     extra={**self._build_log_context(), "lk.pii.config": config_msg},
                 )
@@ -1081,14 +1082,8 @@ class SynthesizeStream(tts.SynthesizeStream):
                     raise APIConnectionError(
                         "Sarvam TTS WebSocket transport closed before send completed"
                     ) from e
-                logger.error(
-                    f"Error in send task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             except Exception as e:
-                logger.error(
-                    f"Error in send task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             finally:
                 input_sent_event.set()
@@ -1145,12 +1140,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                             break
 
                     elif msg.type == aiohttp.WSMsgType.ERROR:
-                        error_msg = f"WebSocket error: {msg.data}"
-                        logger.error(error_msg, extra=self._build_log_context())
-                        raise APIConnectionError(error_msg)
+                        raise APIConnectionError(f"WebSocket error: {msg.data}")
 
             except asyncio.TimeoutError as e:
-                logger.error("WebSocket received timeout", extra=self._build_log_context())
                 raise APITimeoutError("WebSocket receive timeout") from e
             except (APIStatusError, APIConnectionError, APITimeoutError):
                 raise
@@ -1170,14 +1162,6 @@ class SynthesizeStream(tts.SynthesizeStream):
                     raise APIConnectionError(
                         "Sarvam TTS WebSocket transport closed during receive"
                     ) from e
-                logger.error(
-                    f"Error in receive task: {e}", extra=self._build_log_context(), exc_info=True
-                )
-                raise
-            except Exception as e:
-                logger.error(
-                    f"Error in receive task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise
 
         try:
@@ -1234,18 +1218,12 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             self._connection_state = ConnectionState.FAILED
-            logger.error(f"Connection failed: {e}", extra=self._build_log_context())
             raise APIConnectionError(f"Failed to connect to TTS WebSocket: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             self._connection_state = ConnectionState.FAILED
             raise
         except Exception as e:
             self._connection_state = ConnectionState.FAILED
-            logger.error(
-                f"Unexpected error in WebSocket session: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIStatusError(f"TTS WebSocket session failed: {e}") from e
         finally:
             self._connection_state = ConnectionState.DISCONNECTED
@@ -1271,7 +1249,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
             if not msg_type:
                 logger.warning(
-                    "Received message without type field",
+                    "received message without type field",
                     extra={**self._build_log_context(), "lk.pii.data": resp},
                 )
                 return True
@@ -1286,24 +1264,23 @@ class SynthesizeStream(tts.SynthesizeStream):
             elif msg_type == "event":
                 return await self._handle_event_message(resp, output_emitter)
             else:
-                logger.debug(f"Unknown message type: {msg_type}", extra=self._build_log_context())
+                logger.debug(
+                    "ignored an unknown Sarvam message",
+                    extra={**self._build_log_context(), "message_type": msg_type},
+                )
                 return True
 
         except json.JSONDecodeError as e:
             logger.warning(
-                f"Invalid JSON in WebSocket message: {e}",
+                "invalid JSON in WebSocket message",
                 extra={**self._build_log_context(), "lk.pii.raw_data": msg_data[:200]},
+                exc_info=e,
             )
             return True  # Continue processing
         except (APIStatusError, APIConnectionError):
             # Preserve provider-originated status/body/retry metadata.
             raise
         except Exception as e:
-            logger.error(
-                f"Error processing WebSocket message: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIStatusError(
                 message=f"Message processing error: {e}. Raw server message: {msg_data}",
                 body={"raw_message": msg_data},
@@ -1314,7 +1291,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         try:
             audio_data = resp.get("data", {}).get("audio", "")
             if not audio_data:
-                logger.debug("Received empty audio data", extra=self._build_log_context())
+                logger.debug("received empty audio data", extra=self._build_log_context())
                 return True
 
             audio_bytes = base64.b64decode(audio_data)
@@ -1325,7 +1302,11 @@ class SynthesizeStream(tts.SynthesizeStream):
             return True
 
         except Exception as e:  # base64 decode error
-            logger.error(f"Invalid base64 audio data: {e}", extra=self._build_log_context())
+            logger.debug(
+                "failed to decode Sarvam audio chunk; skipping it",
+                extra=self._build_log_context(),
+                exc_info=e,
+            )
             # Don't stop processing for audio decode errors
             return True
 
@@ -1369,11 +1350,14 @@ class SynthesizeStream(tts.SynthesizeStream):
         self._maybe_set_server_request_id(event_data)
 
         if event_type == "final":
-            logger.debug("Generation complete event received", extra=self._build_log_context())
+            logger.debug("generation complete event received", extra=self._build_log_context())
             output_emitter.end_input()
             return False  # Stop processing
         else:
-            logger.debug(f"Unknown event type: {event_type}", extra=self._build_log_context())
+            logger.debug(
+                "ignored an unknown Sarvam event",
+                extra={**self._build_log_context(), "event_type": event_type},
+            )
             return True
 
     def _build_log_context(self) -> dict:

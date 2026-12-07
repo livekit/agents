@@ -44,9 +44,12 @@ def _step(name: str, fnc: Callable[[], Any]) -> None:
         if fnc() is False:
             return
     except Exception:
-        logger.debug("could not preload %s", name, exc_info=True)
+        logger.debug("failed to preload module", exc_info=True, extra={"module_name": name})
         return
-    logger.debug("preloaded %s", name, extra={"elapsed": round(time.perf_counter() - started, 3)})
+    logger.debug(
+        "preloaded module",
+        extra={"module_name": name, "duration_s": round(time.perf_counter() - started, 3)},
+    )
 
 
 def _av() -> None:
@@ -64,7 +67,7 @@ def _local_inference_models() -> bool:
 
     li.init_vad()
 
-    # the EOT weights cost ~244 MB: a process without a multiprocessing parent (the forkserver,
+    # the EOT weights cost ~450 MB: a process without a multiprocessing parent (the forkserver,
     # a thread executor's worker) shares them across jobs, a spawned job process would not
     if value is not None or multiprocessing.parent_process() is None:
         li.init_eot()

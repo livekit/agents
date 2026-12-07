@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,16 +26,33 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from yarl import URL
 
-from livekit.agents import Agent, AgentSession, APIStatusError, function_tool, llm, utils
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIStatusError,
+    ToolResult,
+    function_tool,
+    llm,
+    utils,
+)
+from livekit.agents.log import _exception_log_fields
 from livekit.agents.telemetry import pii, trace_types, utils as telemetry_utils
 from livekit.agents.telemetry.traces import (
     _DynamicTracer,
     _install_pii_redaction,
     _TraceLevelLoggingHandler,
 )
-from livekit.agents.types import ATTRIBUTE_REDACTION_ENABLED, NOT_GIVEN, NotGivenOr
+from livekit.agents.types import (
+    ATTRIBUTE_REDACTION_ENABLED,
+    ATTRIBUTE_SIMULATION_ENABLED,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 
 from .fake_llm import FakeLLM, FakeLLMResponse
+from .fake_realtime import FakeRealtimeModel, run_realtime_tool_turn
 
 pytestmark = pytest.mark.unit
 
@@ -64,7 +82,11 @@ _SAFE_ATTRS = {
 
 
 def _emit(
-    *, redaction: bool = False, exporter_first: bool = False, allow_pii: bool | None = None
+    *,
+    redaction: bool = False,
+    simulation: bool = False,
+    exporter_first: bool = False,
+    allow_pii: bool | None = None,
 ) -> InMemorySpanExporter:
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
@@ -78,6 +100,8 @@ def _emit(
     with provider.get_tracer(__name__).start_as_current_span("llm_request") as span:
         if redaction:
             span.set_attribute(ATTRIBUTE_REDACTION_ENABLED, True)
+        if simulation:
+            span.set_attribute(ATTRIBUTE_SIMULATION_ENABLED, True)
         span.set_attributes({**_PII_ATTRS, **_SAFE_ATTRS})
         span.add_event(trace_types.EVENT_GEN_AI_USER_MESSAGE, {"content": "my pin is 1234"})
         span.add_event("llm_started", {trace_types.ATTR_INSTRUCTIONS: "be brief", "n": 1})
@@ -129,6 +153,27 @@ def test_the_project_flag_withholds_pii_from_every_destination() -> None:
     assert pii.restore_pii(stripped) is stripped
 
 
+@pytest.mark.parametrize("allow_pii", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_simulation_content_follows_session_redaction(
+    allow_pii: bool,
+    redaction: bool,
+) -> None:
+    span = _emit(allow_pii=allow_pii, redaction=redaction, simulation=True).get_finished_spans()[0]
+    restored = pii.restore_pii(span)
+
+    if redaction:
+        assert not set(_PII_ATTRS) & set(restored.attributes or {})
+        assert trace_types.EVENT_GEN_AI_USER_MESSAGE not in {e.name for e in restored.events}
+        return
+
+    for key, value in _PII_ATTRS.items():
+        assert (restored.attributes or {})[key] == value
+    assert trace_types.EVENT_GEN_AI_USER_MESSAGE in {e.name for e in restored.events}
+    if not allow_pii:
+        assert not set(_PII_ATTRS) & set(span.attributes or {})
+
+
 def test_redaction_runs_ahead_of_an_exporter_attached_first() -> None:
     # an integrator attaches their Datadog/Langfuse exporter, then hands us the provider
     span = _emit(allow_pii=False, exporter_first=True).get_finished_spans()[0]
@@ -174,6 +219,30 @@ def test_logs_are_filtered_for_every_destination_when_redaction_is_enabled(
     }
 
 
+@pytest.mark.parametrize("redaction", [False, True])
+def test_simulation_logs_follow_resolved_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    redaction: bool,
+) -> None:
+    ctx = SimpleNamespace(_redaction_enabled=redaction, simulation_context=lambda: object())
+    monkeypatch.setattr("livekit.agents.job.get_job_context", lambda **_: ctx)
+    record = logging.makeLogRecord(
+        {
+            "msg": "user transcript",
+            "levelno": logging.INFO,
+            trace_types.ATTR_USER_TRANSCRIPT: "my pin is 1234",
+        }
+    )
+
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    pii._PIIFilteringLogProcessor().on_emit(SimpleNamespace(log_record=translated))  # type: ignore[arg-type]
+
+    if redaction:
+        assert trace_types.ATTR_USER_TRANSCRIPT not in translated.attributes
+    else:
+        assert translated.attributes[trace_types.ATTR_USER_TRANSCRIPT] == "my pin is 1234"
+
+
 def test_exception_details_are_withheld_from_third_party_exporters() -> None:
     """With redaction off the real message is recorded, but only LiveKit Cloud receives it."""
     provider = TracerProvider()
@@ -206,6 +275,33 @@ def test_exception_details_are_withheld_from_third_party_exporters() -> None:
     assert any("my pin is 1234" in str(dict(e.attributes or {})) for e in restored.events)
 
 
+@pytest.mark.parametrize("allow_pii", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_error_status_description_follows_export_redaction(
+    allow_pii: bool, redaction: bool
+) -> None:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    _install_pii_redaction(provider, allow_pii=allow_pii)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    message = "request failed for user@example.com"
+    redacted_message = telemetry_utils.REDACTED_EXCEPTION_MESSAGE
+    with provider.get_tracer(__name__).start_as_current_span("llm_request") as span:
+        if redaction:
+            span.set_attribute(ATTRIBUTE_REDACTION_ENABLED, True)
+        telemetry_utils.record_exception(span, RuntimeError(message), record_event=False)
+
+    exported = exporter.get_finished_spans()[0]
+    assert exported.status.status_code is trace.StatusCode.ERROR
+    assert exported.status.description == (
+        message if allow_pii and not redaction else redacted_message
+    )
+    assert pii.restore_pii(exported).status.description == (
+        redacted_message if redaction else message
+    )
+
+
 # -- every trace_types key is classified --
 
 # a key's value carries a `pii` segment, is in pii.GEN_AI_PII_ATTRIBUTES, or is listed safe below
@@ -236,6 +332,7 @@ SAFE_KEYS = frozenset(
         "lk.agent_label",
         "lk.retry_count",
         "lk.provider_request_ids",
+        "lk.delegation_id",
         "lk.participant_id",
         "lk.participant_kind",
         "lk.job_id",
@@ -263,12 +360,15 @@ SAFE_KEYS = frozenset(
         "lk.tts.streaming",
         "lk.tts.label",
         "lk.response.ttfb",
-        # eou detection (numeric / enum only)
+        # eou detection (model identifiers / numeric / enum)
+        "lk.eou.model",
+        "lk.eou.provider",
         "lk.eou.probability",
         "lk.eou.unlikely_threshold",
         "lk.eou.endpointing_delay",
         "lk.eou.language",
         "lk.transcript_confidence",
+        "lk.user_turn.start_estimated",
         "lk.stt.events",
         "lk.transcription_delay",
         "lk.end_of_turn_delay",
@@ -279,6 +379,7 @@ SAFE_KEYS = frozenset(
         "lk.llm_metrics",
         "lk.tts_metrics",
         "lk.realtime_model_metrics",
+        "lk.session_usage",
         "lk.e2e_latency",
         # OTEL GenAI semconv (message content rides on event attributes
         # `content`/`tool_calls`, which the collector strips by name)
@@ -621,14 +722,25 @@ def test_record_exception_omits_details_when_redacted() -> None:
     assert span.status.description == telemetry_utils.REDACTED_EXCEPTION_MESSAGE
 
 
-def test_record_exception_uses_resolved_redaction_state(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("redaction", [False, True])
+def test_record_exception_uses_resolved_redaction_state(
+    monkeypatch: pytest.MonkeyPatch, redaction: bool
+) -> None:
     span = _FakeSpan()
 
     def get_job_context(*, required: bool = True) -> SimpleNamespace:
-        return SimpleNamespace(_redaction_enabled=True)
+        return SimpleNamespace(
+            _redaction_enabled=redaction,
+            simulation_context=lambda: object(),
+        )
 
     monkeypatch.setattr("livekit.agents.job.get_job_context", get_job_context)
     _capture_exception(span, redacted=NOT_GIVEN)
+
+    if not redaction:
+        assert span.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == "secret transcript"
+        assert "secret transcript" in span.attributes[trace_types.ATTR_EXCEPTION_TRACE]
+        return
 
     assert span.recorded_exceptions == []
     assert span.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == (
@@ -765,10 +877,24 @@ async def test_dynamic_tracer_decorator_preserves_logging_and_cancellation(
             trace.StatusCode.UNSET if cancelled else trace.StatusCode.ERROR
         )
         if not cancelled:
-            assert logs[0].getMessage() == "Error in failing_task"
+            assert logs[0].getMessage() == "task failed"
+            assert logs[0].function_name == "failing_task"
             assert logs[0].exc_info[1] is failure
     finally:
         provider.shutdown()
+
+
+def test_log_exceptions_accepts_a_partial_without_a_name(caplog: pytest.LogCaptureFixture) -> None:
+    decorate = utils.log_exceptions(logger=logging.getLogger("test.exception-decorator"))
+    assert decorate(partial(int, "42"))() == 42
+
+    with pytest.raises(ValueError):
+        decorate(partial(int, "invalid"))()
+
+    (record,) = caplog.records
+    assert record.function_name == "partial"
+    assert record.exc_info is not None
+    assert record.exc_info[0] is ValueError
 
 
 @pytest.mark.parametrize("redaction_enabled", [False, True])
@@ -802,6 +928,139 @@ def test_logging_handler_omits_automatic_exception_details_when_redacted(
     else:
         assert translated.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == "secret transcript"
         assert "secret transcript" in translated.attributes[trace_types.ATTR_EXCEPTION_TRACE]
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+async def test_llm_retry_keeps_exception_details_out_of_log_body(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
+) -> None:
+    secret = "provider rejected the request: canary@example.com"
+
+    class RetryStream(llm.LLMStream):
+        attempts = 0
+
+        async def _run(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise APIConnectionError(secret)
+
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider()
+    provider.add_log_record_processor(pii._PIIFilteringLogProcessor())
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    handler = _TraceLevelLoggingHandler(logger_provider=provider)
+    logger = logging.getLogger("livekit.agents")
+    logger.addHandler(handler)
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    try:
+        async with RetryStream(
+            FakeLLM(),
+            chat_ctx=llm.ChatContext.empty(),
+            tools=[],
+            conn_options=APIConnectOptions(max_retry=1),
+        ) as stream:
+            async for _ in stream:
+                pass
+        assert stream.attempts == 2
+        [exported] = exporter.get_finished_logs()
+        record = exported.log_record
+        assert secret not in str(record.body)
+        assert record.attributes is not None
+        assert record.attributes[trace_types.ATTR_EXCEPTION_TYPE] == "APIConnectionError"
+        assert record.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == (
+            telemetry_utils.REDACTED_EXCEPTION_MESSAGE if redaction_enabled else secret
+        )
+        encoded = encode_logs([exported]).SerializeToString()
+        assert (secret.encode() in encoded) is not redaction_enabled
+    finally:
+        logger.removeHandler(handler)
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+def test_exception_text_in_pii_extra_is_redacted(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
+) -> None:
+    secret = "provider rejected canary@example.com"
+    failure = ValueError(secret)
+    logger = logging.getLogger("livekit.agents.test")
+    record = logger.makeRecord(
+        logger.name,
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        None,
+        extra=_exception_log_fields(failure),
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    assert secret not in str(translated.body)
+    attributes = dict(translated.attributes or {})
+    assert attributes[trace_types.ATTR_ERROR_TYPE] == "ValueError"
+    if redaction_enabled:
+        assert "lk.pii.error" not in attributes
+    else:
+        assert attributes["lk.pii.error"] == secret
+
+
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_selected_framework_diagnostics_survive_a_sensitive_exception(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool, wrapped: bool
+) -> None:
+    secret = "provider body contains canary@example.com"
+    # The SDK owns this message; __str__ also includes an untrusted response body.
+    failure = APIStatusError(
+        "Server returned an error", status_code=503, request_id="request-123", body=secret
+    )
+    try:
+        if wrapped:
+            raise APIConnectionError("request failed") from failure
+        raise failure
+    except (APIStatusError, APIConnectionError):
+        exc_info = sys.exc_info()
+    logger = logging.getLogger("livekit.agents.test")
+    record = logger.makeRecord(
+        logger.name,
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        exc_info,
+        extra={"error_message": failure.message, "code": failure.status_code},
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    attributes = dict(translated.attributes or {})
+    assert attributes["error_message"] == "Server returned an error"
+    assert attributes["code"] == attributes["status_code"] == 503
+    assert attributes["request_id"] == "request-123"
+    assert attributes["retryable"] is True
+    assert (secret in str(attributes)) is not redaction_enabled
+
+
+def test_provider_message_is_not_trusted_by_exception_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure = APIStatusError("provider rejected canary@example.com", status_code=429)
+    record = logging.LogRecord(
+        "livekit.agents.test",
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        (type(failure), failure, None),
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: True)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    attributes = dict(translated.attributes or {})
+    assert attributes["status_code"] == 429
+    assert "canary@example.com" not in str(attributes)
 
 
 def test_redacted_exception_log_can_be_otlp_encoded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -968,3 +1227,75 @@ async def test_xai_tts_redacts_api_key_from_handshake_error() -> None:
         await tts._connect_ws(timeout=5.0, opts=tts._opts)
 
     _assert_redacted(exc_info.value)
+
+
+# realtime failures attach the provider's error as exc_info and keep it out of the log body:
+# redaction drops exception details from exported logs but cannot redact a body
+
+_PRIVATE_REALTIME_ERROR = "private provider response with credentials"
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("context_error", [None, llm.RealtimeError, RuntimeError])
+async def test_realtime_reply_failure_logs_the_error_outside_the_body(
+    caplog: pytest.LogCaptureFixture, context_error: type[Exception] | None
+) -> None:
+    model = FakeRealtimeModel()
+    error = (context_error or llm.RealtimeError)(_PRIVATE_REALTIME_ERROR)
+    async with AgentSession(llm=model) as session:
+        await session.start(Agent(instructions="Test"))
+        rt = model.active_session
+        if context_error is not None:
+            rt.update_error = error
+        handle = session.generate_reply(user_input="hello")
+
+        async def wait_for_reply() -> None:
+            while not handle.done() and not rt._reply_futs:
+                await asyncio.sleep(0)
+            if rt._reply_futs:
+                rt._reply_futs[-1].set_exception(error)
+            await handle
+
+        await asyncio.wait_for(wait_for_reply(), 2)
+        assert handle.exception() is error
+
+    records = [record for record in caplog.records if "failed to" in record.getMessage()]
+    assert len(records) == (2 if context_error is llm.RealtimeError else 1)
+    for record in records:
+        assert record.exc_info is not None and record.exc_info[1] is error
+        assert _PRIVATE_REALTIME_ERROR not in record.getMessage()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_realtime_tool_sync_failure_logs_the_error_outside_the_body(
+    caplog: pytest.LogCaptureFixture, interrupted: bool
+) -> None:
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="Test")
+            self.tool_executed = asyncio.Event()
+
+        @function_tool
+        async def lookup(self) -> ToolResult:
+            """Look something up."""
+            self.session._activity._rt_session.update_error = llm.RealtimeError(
+                _PRIVATE_REALTIME_ERROR
+            )
+            self.tool_executed.set()
+            return ToolResult("ok", reply_required=False)
+
+    agent = ToolAgent()
+    await run_realtime_tool_turn(agent, tool_executed=agent.tool_executed, interrupt=interrupted)
+    records = [record for record in caplog.records if "failed to" in record.getMessage()]
+    assert len(records) == 1
+    assert records[0].getMessage() == (
+        "failed to sync the tool results of an interrupted generation"
+        if interrupted
+        else "failed to update chat context before generating the function calls results"
+    )
+    exc_info = records[0].exc_info
+    assert exc_info is not None and isinstance(exc_info[1], llm.RealtimeError)
+    assert str(exc_info[1]) == _PRIVATE_REALTIME_ERROR
