@@ -58,3 +58,45 @@ async def test_unchanged_configuration_is_not_accepted_on_noisy_holdout():
     assert report.candidate_score == report.baseline_score
     assert not report.accepted
     assert heldout_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("latency_ms", "cost", "accepted"),
+    [(115, 3, True), (115.001, 3, False), (115, 3.001, False)],
+)
+@pytest.mark.asyncio
+async def test_ratio_caps_are_inclusive(latency_ms, cost, accepted):
+    async def evaluate(config, cases):
+        if config["endpoint"] == 0:
+            return Evaluation(0.1, 100, 3)
+        return Evaluation(0.9, latency_ms, cost)
+
+    report = await optimize(
+        {"endpoint": 0.0},
+        {"endpoint": (0, 1)},
+        train_cases=["train"],
+        heldout_cases=["heldout"],
+        evaluate=evaluate,
+        max_trials=1,
+        max_latency_ratio=1.15,
+    )
+    assert report.accepted is accepted
+
+
+@pytest.mark.asyncio
+async def test_zero_baseline_metric_only_admits_zero():
+    async def evaluate(config, cases):
+        if config["endpoint"] == 0:
+            return Evaluation(0.1, 100, 0)
+        return Evaluation(0.9, 100, 0.01)
+
+    report = await optimize(
+        {"endpoint": 0.0},
+        {"endpoint": (0, 1)},
+        train_cases=["train"],
+        heldout_cases=["heldout"],
+        evaluate=evaluate,
+        max_trials=1,
+        max_cost_ratio=5,
+    )
+    assert not report.accepted

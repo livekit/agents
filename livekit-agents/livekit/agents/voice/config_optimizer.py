@@ -37,6 +37,13 @@ class CandidateReport:
     trials: int
 
 
+def _within_ratio(value: float, baseline: float, max_ratio: float) -> bool:
+    # Compare the measured ratio: baseline * max_ratio can round below an exact cap.
+    if baseline == 0:
+        return value == 0
+    return value / baseline <= max_ratio
+
+
 Evaluator = Callable[[Config, Sequence[str]], Awaitable[Evaluation]]
 
 
@@ -92,8 +99,8 @@ async def optimize(
     accepted = (
         winner != original
         and new.quality > old.quality
-        and new.latency_ms <= old.latency_ms * max_latency_ratio
-        and new.cost <= old.cost * max_cost_ratio
+        and _within_ratio(new.latency_ms, old.latency_ms, max_latency_ratio)
+        and _within_ratio(new.cost, old.cost, max_cost_ratio)
     )
     return CandidateReport(
         version, tuple(sorted(original.items())), tuple(sorted(winner.items())),
