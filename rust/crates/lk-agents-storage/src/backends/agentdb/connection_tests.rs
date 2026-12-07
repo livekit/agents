@@ -1,7 +1,7 @@
 use super::*;
 use crate::StorageError;
-use crate::backends::agentdb::rows::{decode_batch, encode_batch};
-use crate::sql::SqlValue;
+use crate::backends::agentdb::rows::{decode_batch, encode_batch, statement};
+use crate::sql::{Row, SqlValue, Statement, StatementResult};
 use std::sync::atomic::AtomicBool;
 use tokio::net::TcpListener;
 
@@ -138,6 +138,16 @@ pub(crate) fn script(m: &pb::ClientMessage) -> Vec<pb::ServerMessage> {
                 reply(S::Done(pb::Done { tip: 8, total_rows: 2 })),
             ]
         }
+        // Three row batches of one statement's rows.
+        Some(C::Batch(b)) if b.statements[0].sql == "rows" => {
+            let mut answers =
+                vec![reply(S::Columns(pb::Columns { names: vec!["n".into()], statement: 0 }))];
+            for n in 0..3 {
+                answers.push(reply(S::ColumnBatch(encode_batch(&[vec![SqlValue::Int(n)]], 1))));
+            }
+            answers.push(reply(S::Done(pb::Done { tip: 12, total_rows: 3 })));
+            answers
+        }
         Some(C::Batch(b)) => {
             // Statement 0: an exec. Statement 1: rows. Statement 2: a RETURNING with no rows,
             // which still sends its Columns. Statement 3: rows again. Statements past the
@@ -261,6 +271,34 @@ async fn a_batch_answers_per_statement_and_an_empty_returning_is_rows() {
         |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
     assert_eq!(sent(&log, all_credits), sent(&log, credits), "every credit is for one batch");
     assert_eq!(sent(&log, credits), vec![sent(&log, is_batch)[0]; 2]);
+}
+
+/// A batch's row batches are credited as the read loop takes them, not as its caller polls: a
+/// caller not polled would keep the batch waiting in the server until its deadline.
+#[tokio::test]
+async fn a_batch_is_credited_while_its_caller_is_not_polled() {
+    let (url, log) = serve(script, false).await;
+    let conn = dial(&url, "DB_1").await.unwrap();
+    let stmts = [st("rows", vec![])];
+    let batch = conn.batch(&stmts, conn.deadline());
+    tokio::pin!(batch);
+    // polled until the server read it, then left alone while its rows arrive
+    let credits =
+        |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
+    while sent(&log, is_batch).is_empty() {
+        assert!((&mut batch).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for _ in 0..200 {
+        if sent(&log, credits).len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent(&log, credits).len(), 3, "one credit per row batch, its caller idle");
+    let out = batch.await.unwrap();
+    assert_eq!(out.results[0].rows().len(), 3);
+    conn.close();
 }
 
 #[tokio::test]
