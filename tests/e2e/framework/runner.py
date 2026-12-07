@@ -60,8 +60,11 @@ async def run(module: str, marker: Path, registered: bool) -> None:
                 await server._drain()
         return
 
+    from livekit.agents._generated.worker_options import ProcessOptions
+
+    process = ProcessOptions(multiprocessing_context="spawn") if os.environ.get("E2E_SPAWN") else ProcessOptions()
     server._update_options(
-        listeners={"health": {"port": 0}, "public": {"port": port}}, num_idle_processes=1
+        process, listeners={"health": {"port": 0}, "public": {"port": port}}, num_idle_processes=1
     )
     started = asyncio.Event()
     server._on_started.append(started.set)
