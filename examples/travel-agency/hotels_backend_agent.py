@@ -4,7 +4,7 @@ import asyncio
 import datetime
 from dataclasses import dataclass
 
-import payments_agent
+import payments_backend_agent
 from travel import HOTELS, PaymentMissing, Travel, spoken, travel
 
 from livekit.agents import (
@@ -41,7 +41,7 @@ class AppContext:
 hotels = Agent(
     context_type=AppContext,
     instructions=(
-        "You are Getaway's hotel desk. What you say reaches the traveler through the concierge. "
+        "You are Getaway's hotel desk. What you say reaches the traveler through the front desk. "
         "Answer in English, from your tools, in one or two plain sentences, and never name a "
         "hotel or a price a tool did not list. Every hotel: check-in at 15:00, check-out at 11:00, "
         "breakfast included. A new request starts with search_hotels, once, with only what the "
@@ -54,7 +54,7 @@ hotels = Agent(
     ),
     llm=MODEL,
     # the same payments desk the flight desk charges through
-    tools=[RemoteAgent(payments_agent.text).as_tool()],
+    tools=[RemoteAgent(payments_backend_agent.text).as_tool()],
 )
 
 
