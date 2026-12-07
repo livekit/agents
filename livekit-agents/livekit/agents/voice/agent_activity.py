@@ -108,6 +108,7 @@ from .generation import (
     update_expressive_instructions,
     update_instructions,
 )
+from .room_io.types import AudioInputOptions
 from .speech_handle import DEFAULT_INPUT_DETAILS, InputDetails, InterruptionSource, SpeechHandle
 from .tool_executor import (
     _reply_tool_choice,
@@ -367,6 +368,7 @@ class AgentActivity(RecognitionHooks):
     def __init__(self, agent: Agent, sess: AgentSession) -> None:
         self._agent, self._session = agent, sess
         self._rt_session: llm.RealtimeSession | None = None
+        self._input_silence_atask: asyncio.Task[None] | None = None
         # a turn the model did not delegate waits to be judged until the agent has stopped speaking
         # for the grace period; the options are read per turn, since a fallback swap changes them
         # the detector whose usage this activity reports, since it is what calls it
@@ -1224,6 +1226,7 @@ class AgentActivity(RecognitionHooks):
                         self._rt_session._agent_session = None
                     resources.rt_session = self._rt_session
                     self._rt_session = None  # prevent _close_session from closing it
+                    self._on_input_audio_changed()
                     resources.delegation_spans, self._delegation_spans = self._delegation_spans, {}
 
         except Exception:
@@ -1358,6 +1361,7 @@ class AgentActivity(RecognitionHooks):
             # the fallback adapter's session needs the AgentSession to drive interrupt/generate_reply on swap
             if isinstance(self._rt_session, _FallbackRealtimeSession):
                 self._rt_session._agent_session = self._session
+            self._on_input_audio_changed()
 
             remove_instructions(self._agent._chat_ctx)
 
@@ -1670,30 +1674,32 @@ class AgentActivity(RecognitionHooks):
 
     async def _close_session(self) -> None:
         assert self._lock.locked(), "_close_session should only be used when locked."
+        # cleared before the first await, so a late input change cannot reach a released session
+        rt_session, self._rt_session = self._rt_session, None
 
         if isinstance(self.llm, llm.LLM):
             self.llm.off("metrics_collected", self._on_metrics_collected)
             self.llm.off("error", self._on_error)
 
-        if isinstance(self.llm, llm.RealtimeModel) and self._rt_session is not None:
-            self._rt_session.off("generation_created", self._on_generation_created)
-            self._rt_session.off("input_speech_started", self._on_input_speech_started)
-            self._rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
-            self._rt_session.off(
+        if isinstance(self.llm, llm.RealtimeModel) and rt_session is not None:
+            rt_session.off("generation_created", self._on_generation_created)
+            rt_session.off("input_speech_started", self._on_input_speech_started)
+            rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
+            rt_session.off(
                 "input_audio_transcription_completed",
                 self._on_input_audio_transcription_completed,
             )
-            self._rt_session.off("remote_item_added", self._on_remote_item_added)
-            self._rt_session.off("error", self._on_error)
-            self._rt_session.off("delegation_created", self._on_delegation_created)
+            rt_session.off("remote_item_added", self._on_remote_item_added)
+            rt_session.off("error", self._on_error)
+            rt_session.off("delegation_created", self._on_delegation_created)
             self._session.off("agent_state_changed", self._on_speaking_for_delegation)
             self._session.off("user_state_changed", self._on_speaking_for_delegation)
             self._cancel_delegation_check()
             if self._delegation_detector is not None:
                 self._delegation_detector.off("metrics_collected", self._on_metrics_collected)
                 self._delegation_detector = None
-            if isinstance(self._rt_session, _FallbackRealtimeSession):
-                self._rt_session._agent_session = None
+            if isinstance(rt_session, _FallbackRealtimeSession):
+                rt_session._agent_session = None
 
         if isinstance(self.stt, stt.STT):
             # metrics_collected is removed after the STT stream closes (below), so the
@@ -1717,8 +1723,12 @@ class AgentActivity(RecognitionHooks):
 
         self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
 
-        if self._rt_session is not None:
-            rt_session, realtime_spans = self._rt_session, self._realtime_spans
+        if self._input_silence_atask is not None:
+            await utils.aio.cancel_and_wait(self._input_silence_atask)
+            self._input_silence_atask = None
+
+        if rt_session is not None:
+            realtime_spans = self._realtime_spans
 
             def _on_rt_closed(closed: asyncio.Future[None]) -> None:
                 # after the close, so the final usage reported while closing is still counted
@@ -1835,6 +1845,40 @@ class AgentActivity(RecognitionHooks):
 
         if self._audio_recognition is not None:
             self._audio_recognition._push_audio(frame, stt_frame=stt_frame)
+
+    def _on_input_audio_changed(self) -> None:
+        """Feed a duplex model silence while the user's audio input is disabled."""
+        agent_input = self._session.input
+        if (
+            isinstance(self.llm, llm.DuplexRealtimeAdapter)
+            and self._rt_session is not None
+            and agent_input.audio is not None
+            and not agent_input.audio_enabled
+        ):
+            if self._input_silence_atask is not None:
+                return
+
+            # a duplex model speaks only as its input advances; the silence takes the user's rate
+            # so the plugin keeps its resampler, or RoomIO's default before the first frame
+            sample_rate = self._session._input_sample_rate or AudioInputOptions.sample_rate
+            silence = utils.audio.silence_frame(0.1, sample_rate)
+
+            @utils.log_exceptions(logger=logger)
+            async def _push_silence(rt_session: llm.RealtimeSession) -> None:
+                loop = asyncio.get_running_loop()
+                next_push = loop.time()
+                while True:
+                    rt_session.push_audio(silence)
+                    # a loop that fell behind resumes from now instead of sending a backlog
+                    next_push = max(next_push + silence.duration, loop.time())
+                    await asyncio.sleep(next_push - loop.time())
+
+            self._input_silence_atask = asyncio.create_task(
+                _push_silence(self._rt_session), name="AgentActivity._push_silence"
+            )
+        elif self._input_silence_atask is not None:
+            self._input_silence_atask.cancel()
+            self._input_silence_atask = None
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
         if not self._started:

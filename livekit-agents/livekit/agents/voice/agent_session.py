@@ -719,6 +719,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         )
 
         self._forward_audio_atask: asyncio.Task[None] | None = None
+        # the user's audio rate, which input silence matches; known once a frame arrives
+        self._input_sample_rate: int | None = None
         self._forward_video_atask: asyncio.Task[None] | None = None
         self._update_activity_atask: asyncio.Task[None] | None = None
         self._activity_lock = asyncio.Lock()
@@ -2273,7 +2275,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             return
 
         async for frame in audio_input:
-            if self._activity is not None:
+            self._input_sample_rate = frame.sample_rate
+            # a disabled input is dropped here too, for an input that ignores on_detached
+            if self._activity is not None and self.input.audio_enabled:
                 self._activity.push_audio(frame)
 
     @utils.log_exceptions(logger=logger)
@@ -2526,6 +2530,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _on_audio_enabled_changed(self, enabled: bool) -> None:
         """End user speaking state when audio is disabled by default."""
+        if self._activity is not None:
+            self._activity._on_input_audio_changed()
+
         if not enabled and self._user_state == "speaking":
             if self._activity is not None:
                 self._activity.on_end_of_speech(None, speech_end_time=time.time())
@@ -2639,6 +2646,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         )
 
     def _on_audio_input_changed(self) -> None:
+        # the activity checks its own session, so an input set in the first on_enter is seen
+        if self._activity is not None:
+            self._activity._on_input_audio_changed()
+
         if not self._started:
             return
 
