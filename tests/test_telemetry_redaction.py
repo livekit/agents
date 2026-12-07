@@ -271,6 +271,33 @@ def test_exception_details_are_withheld_from_third_party_exporters() -> None:
     assert any("my pin is 1234" in str(dict(e.attributes or {})) for e in restored.events)
 
 
+@pytest.mark.parametrize("allow_pii", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_error_status_description_follows_export_redaction(
+    allow_pii: bool, redaction: bool
+) -> None:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    _install_pii_redaction(provider, allow_pii=allow_pii)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    message = "request failed for user@example.com"
+    redacted_message = telemetry_utils.REDACTED_EXCEPTION_MESSAGE
+    with provider.get_tracer(__name__).start_as_current_span("llm_request") as span:
+        if redaction:
+            span.set_attribute(ATTRIBUTE_REDACTION_ENABLED, True)
+        telemetry_utils.record_exception(span, RuntimeError(message), record_event=False)
+
+    exported = exporter.get_finished_spans()[0]
+    assert exported.status.status_code is trace.StatusCode.ERROR
+    assert exported.status.description == (
+        message if allow_pii and not redaction else redacted_message
+    )
+    assert pii.restore_pii(exported).status.description == (
+        redacted_message if redaction else message
+    )
+
+
 # -- every trace_types key is classified --
 
 # a key's value carries a `pii` segment, is in pii.GEN_AI_PII_ATTRIBUTES, or is listed safe below
@@ -337,6 +364,7 @@ SAFE_KEYS = frozenset(
         "lk.eou.endpointing_delay",
         "lk.eou.language",
         "lk.transcript_confidence",
+        "lk.user_turn.start_estimated",
         "lk.stt.events",
         "lk.transcription_delay",
         "lk.end_of_turn_delay",
