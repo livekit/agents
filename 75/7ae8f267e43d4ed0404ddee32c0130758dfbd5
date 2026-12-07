@@ -1,0 +1,21 @@
+livekit-agents/livekit/agents/stt/clock.py
+  s_c9fa01ab24948b::t_08217585a1bcdb 188-189,249-255,267-271,273-274,287-288,297,300,302-311,368,384,441-444,486-491
+tests/test_stt_base.py
+  s_c9fa01ab24948b::t_aa862f063c99ea 619-620,732,744-746,749-752,755-765,767,1192-1262,1401-1424
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "757ae8f267e43d4ed0404ddee32c0130758dfbd5",
+  "prompts": {},
+  "sessions": {
+    "s_c9fa01ab24948b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "16d4b070-3315-410b-8e32-1f2ab17907a1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
