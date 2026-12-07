@@ -61,7 +61,7 @@ The delegation suite checks that a front desk agent can hand work to desk agents
 
 ### Run
 
-The calls need `livekit-server` v1.13.8 or later on `PATH`. Four scenarios that put a call on an existing conversation also need livekit/livekit #5160, which is in no release up to v1.13.11.
+The calls need `livekit-server` v1.13.8 or later on `PATH`. Five scenarios also need livekit/livekit #5160, which is in no release up to v1.13.11: four put a call on an existing conversation, and one delegates on a call to a desk in the front desk's worker, which refuses a call without a thread.
 
 ```sh
 # one file
