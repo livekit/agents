@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -119,11 +119,19 @@ class Client:
             raise APIConnectionError("Kitsch Labs WebSocket connection failed.") from None
 
 
-async def receive(ws: aiohttp.ClientWebSocketResponse, timeout: float) -> dict[str, Any]:
+class MessageReceiver(Protocol):
+    async def receive(self) -> aiohttp.WSMessage: ...
+
+
+async def receive(ws: MessageReceiver, timeout: float) -> dict[str, Any]:
     try:
-        message = await ws.receive(timeout=timeout)
+        message = await asyncio.wait_for(ws.receive(), timeout)
     except asyncio.TimeoutError:
         raise APITimeoutError("Kitsch Labs stream response timed out.") from None
+    except APIConnectionError as exc:
+        raise APIConnectionError(
+            "Kitsch Labs stream connection failed.", retryable=exc.retryable
+        ) from None
     if message.type != aiohttp.WSMsgType.TEXT:
         raise APIConnectionError("Kitsch Labs stream closed before completion.")
     try:

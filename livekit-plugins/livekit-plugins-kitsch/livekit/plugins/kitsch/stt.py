@@ -9,7 +9,7 @@ from uuid import uuid4
 import aiohttp
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIError, LanguageCode, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIError, LanguageCode, stt, utils
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
@@ -139,10 +139,18 @@ class RecognizeStream(stt.RecognizeStream):
             raise
 
     async def _run_session(self) -> None:
+        monitor_type = getattr(utils.aio, "WebSocketMonitor", None)
         async with self._stt._client.websocket(
-            "/v1/speech-to-text/stream", self._conn_options
+            "/v1/speech-to-text/stream", self._conn_options, autoping=monitor_type is None
         ) as ws:
-            created = await receive(ws, self._conn_options.timeout)
+            receiver = (
+                monitor_type(
+                    ws, liveness_timeout=getattr(self._conn_options, "liveness_timeout", 930)
+                )
+                if monitor_type is not None
+                else ws
+            )
+            created = await receive(receiver, self._conn_options.timeout)
             if created.get("type") != "session.created":
                 raise error("Kitsch Labs STT did not create a session.")
             request_id = created.get("session", {}).get("id", "")
@@ -167,7 +175,7 @@ class RecognizeStream(stt.RecognizeStream):
                     },
                 }
             )
-            updated = await receive(ws, self._conn_options.timeout)
+            updated = await receive(receiver, self._conn_options.timeout)
             settings = updated.get("session", {}).get("audio", {}).get("input", {})
             turn_detection = settings.get("turn_detection")
             if (
@@ -186,6 +194,7 @@ class RecognizeStream(stt.RecognizeStream):
             completed_items: set[str] = set()
             finished = False
             speaking = False
+            drain_started = asyncio.Event()
 
             async def send() -> None:
                 nonlocal finished
@@ -211,7 +220,12 @@ class RecognizeStream(stt.RecognizeStream):
                             {"type": "input_audio_buffer.commit", "event_id": commit_id}
                         )
                         audio_sent = False
-                await asyncio.wait_for(final_received.wait(), self._conn_options.timeout)
+                drain_started.set()
+                if hasattr(self, "_run_connection_tasks"):
+                    await final_received.wait()
+                else:
+                    # SDK 1.9.0 predates the shared connection coordinator.
+                    await asyncio.wait_for(final_received.wait(), self._conn_options.timeout)
                 finished = True
                 await ws.close()
 
@@ -239,7 +253,7 @@ class RecognizeStream(stt.RecognizeStream):
                 nonlocal speaking
                 while True:
                     try:
-                        data = await receive(ws, 930)
+                        data = await receive(receiver, 930)
                     except APIError:
                         if finished:
                             return
@@ -319,4 +333,12 @@ class RecognizeStream(stt.RecognizeStream):
                                 )
                             )
 
-            await duplex(send(), read())
+            if hasattr(self, "_run_connection_tasks"):
+                await self._run_connection_tasks(
+                    asyncio.create_task(send()),
+                    asyncio.create_task(read()),
+                    drain_started=drain_started,
+                    sender_waits_for_completion=True,
+                )
+            else:
+                await duplex(send(), read())

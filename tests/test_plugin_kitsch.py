@@ -31,6 +31,7 @@ def backend():
             self.events = asyncio.Queue()
             self.sent = []
             self.closed = False
+            self.close_code = None
             self._response = SimpleNamespace(history=())
             self.late_ack = None
             self.commits = 0
@@ -60,9 +61,10 @@ def backend():
 
         async def close(self):
             self.closed = True
+            self.close_code = 1000
             self.emit(None)
 
-        async def receive(self, *, timeout):
+        async def receive(self, *, timeout=None):
             if self.events.empty() and (
                 (self.late_ack is not None and self.commits == 2)
                 or (self.owner.hold_final and self.commits == 1)
@@ -70,7 +72,7 @@ def backend():
                 self.owner.drained.set()
             event = await self.events.get()
             if event is None:
-                return SimpleNamespace(type=aiohttp.WSMsgType.CLOSED)
+                return SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=1000, extra="")
             if isinstance(event, Exception):
                 raise event
             return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))

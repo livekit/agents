@@ -49,3 +49,19 @@ aiohttp.ClientSession using http_session and manage that session lifetime.
 
 API keys, customer text, audio, and provider error bodies are excluded from plugin
 logs. Recording and telemetry settings are controlled by the application.
+
+## Streaming STT protocol
+
+Connect to /v1/speech-to-text/stream with a Bearer API key. Configure mono PCM16
+at 24 kHz with server_vad, include_partial, and include_commit_ack before sending
+base64 audio in input_audio_buffer.append events. Verify the settings in
+session.updated. A manual input_audio_buffer.commit carries a unique event_id.
+
+input_audio_buffer.committed identifies a committed item, including automatic
+commits. A separate input_audio_buffer.commit_ack matches client_event_id to the
+manual request: committed and already_committed identify an item_id, while empty
+has a null item_id. ACKs do not complete transcription. Partial events carry
+stable_text and provisional_text; completed events carry the final transcript.
+Both use conversation.item.input_audio_transcription and an item_id. Item finals
+can precede their manual ACKs. Wait for all requested ACKs and item finals before
+closing the connection; there is no separate end-of-input event.
