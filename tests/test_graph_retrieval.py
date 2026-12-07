@@ -35,3 +35,12 @@ async def test_deadline_and_cancellation():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_asyncio_timeout_is_classified_on_supported_python_versions():
+    class DeadlineProvider:
+        async def retrieve(self, query, **kwargs):
+            raise asyncio.TimeoutError()
+
+    assert (await retrieve_context(DeadlineProvider(), "test")).status == "timeout"

@@ -107,7 +107,7 @@ async def retrieve_context(
             provider.retrieve(query, max_hops=max_hops, max_edges=max_edges),
             timeout=timeout,
         )
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         return RetrievalResult("timeout", "", ())
     except Exception:
         return RetrievalResult("unavailable", "", ())
