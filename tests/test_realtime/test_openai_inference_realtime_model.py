@@ -40,8 +40,12 @@ def test_provider_pinning_warns_only_when_explicitly_passed(
 
     if kwargs:
         assert len(caplog.messages) == 1
-        assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-        assert "Omit this argument" in caplog.text
+        assert any(
+            getattr(record, "options", None) == "provider"
+            and "March 1, 2027" in record.removal
+            and "Omit this argument" in record.hint
+            for record in caplog.records
+        )
     else:
         assert not caplog.messages
 
@@ -120,7 +124,10 @@ def test_deprecated_models_still_connect_and_name_their_replacement(
         resolved = RealtimeModel(model, api_key="key", api_secret="secret")
 
     assert resolved.model == model
-    assert f"{model} is deprecated, use {replacement} instead" in caplog.text
+    assert any(
+        getattr(r, "model", None) == model and getattr(r, "replacement_model", None) == replacement
+        for r in caplog.records
+    )
 
 
 def test_inference_class_warns_that_it_has_no_effect(caplog: pytest.LogCaptureFixture) -> None:

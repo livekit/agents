@@ -149,7 +149,7 @@ class STTv2(stt.STT):
 
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
 
@@ -267,7 +267,7 @@ class STTv2(stt.STT):
             self._opts.eot_timeout_ms = eot_timeout_ms
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -380,7 +380,7 @@ class SpeechStreamv2(stt.SpeechStream):
             self._opts.eot_timeout_ms = eot_timeout_ms
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -489,8 +489,8 @@ class SpeechStreamv2(stt.SpeechStream):
                         has_ended = True
 
                     for frame in frames:
-                        self._audio_duration_collector.push(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
+                        self._audio_duration_collector.push(frame.duration)
 
                     if has_ended:
                         self._audio_duration_collector.flush()
@@ -519,7 +519,9 @@ class SpeechStreamv2(stt.SpeechStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected deepgram message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Deepgram message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
@@ -559,6 +561,9 @@ class SpeechStreamv2(stt.SpeechStream):
                 if self._reconfigure_atask is not None:
                     await utils.aio.gracefully_cancel(self._reconfigure_atask)
                     self._reconfigure_atask = None
+                # report audio sent since the last periodic report: a close without
+                # end_input (e.g. the caller hanging up) skips the send loop's flush
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
 
@@ -571,10 +576,8 @@ class SpeechStreamv2(stt.SpeechStream):
         if not self._language_hint_warned:
             self._language_hint_warned = True
             logger.warning(
-                "not sending `language_hint` for model '%s': Deepgram applies a hint only on "
-                "`flux-general-multi`. The hint stays set, and is sent again if the model "
-                "switches back",
-                self._opts.model,
+                "Deepgram language_hint requires flux-general-multi; omitting it for this stream",
+                extra={"model": self._opts.model},
             )
         return False
 
@@ -652,12 +655,9 @@ class SpeechStreamv2(stt.SpeechStream):
                 f"failed to connect to deepgram ({type(e).__name__})"
             ) from None
 
-        ws_headers = {
-            k: v for k, v in ws._response.headers.items() if k.startswith("dg-") or k == "Date"
-        }
         logger.debug(
-            "Established new Deepgram STT WebSocket connection:",
-            extra={"headers": ws_headers},
+            "connected to the Deepgram STT WebSocket",
+            extra={"request_id": ws._response.headers.get("dg-request-id")},
         )
         return ws
 

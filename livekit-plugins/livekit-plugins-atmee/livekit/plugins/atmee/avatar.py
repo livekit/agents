@@ -30,6 +30,7 @@ from livekit.agents import (
     NotGivenOr,
     get_job_context,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -438,16 +439,22 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
                     # side: nothing left to end, retrying would not help.
                     self._ended = True
                 logger.warning(
-                    "failed to end atmee avatar session; the worker's own report or the "
-                    "session ceiling will settle it",
-                    extra={"session_id": self.session_id, "error": str(e)},
+                    "failed to end atmee avatar session; the worker's own report or the session ceiling will settle it",
+                    extra={
+                        "session_id": self.session_id,
+                        "lk.pii.error": str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 return
             except Exception as e:  # never let a billing hint break teardown
                 logger.warning(
-                    "failed to end atmee avatar session; the worker's own report or the "
-                    "session ceiling will settle it",
-                    extra={"session_id": self.session_id, "error": str(e)},
+                    "failed to end atmee avatar session; the worker's own report or the session ceiling will settle it",
+                    extra={
+                        "session_id": self.session_id,
+                        "lk.pii.error": str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 return
             self._ended = True
