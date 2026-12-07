@@ -82,26 +82,27 @@ def _tag_end(text: str, name_pos: int) -> int | None:
     return -1
 
 
-def _has_unclosed_xml_tags(text: str) -> bool:
-    """Return True if *text* contains an incomplete or unclosed XML tag."""
+def _has_unclosed_xml_tags(text: str, start: int = 0, stop: int | None = None) -> bool:
+    """Check markup in [start, stop), using following text to disambiguate prose."""
     depth = 0
     size = len(text)
-    i = text.find("<")
+    boundary = size if stop is None else stop
+    i = text.find("<", start, boundary)
     while i != -1:
         name_pos = i + 2 if text.startswith("/", i + 1) else i + 1
         if name_pos >= size:
             # text ends at "<" or "</": the next chunk resolves it
             return True
         if not _is_tag_name_start(text[name_pos]):
-            i = text.find("<", i + 1)
+            i = text.find("<", i + 1, boundary)
             continue
 
         end = _tag_end(text, name_pos)
         if end is None:
             # A malformed tag candidate is prose, e.g. "x<y, that's true".
-            i = text.find("<", i + 1)
+            i = text.find("<", i + 1, boundary)
             continue
-        if end == -1:
+        if end == -1 or end >= boundary:
             return True
 
         if text[i + 1] == "/":
@@ -110,7 +111,7 @@ def _has_unclosed_xml_tags(text: str) -> bool:
             depth = max(depth - 1, 0)
         elif not text[name_pos:end].rstrip().endswith("/"):
             depth += 1
-        i = text.find("<", end + 1)
+        i = text.find("<", end + 1, boundary)
 
     return depth > 0
 
@@ -201,8 +202,8 @@ def _xml_wrap_tokenizer(
         if result:
             merged: list[tuple[str, int, int]] = [result[0]]
             for sent_text, s_start, s_end in result[1:]:
-                prev_text, prev_start, _ = merged[-1]
-                if _has_unclosed_xml_tags(prev_text) or _is_xml_only(prev_text):
+                prev_text, prev_start, prev_end = merged[-1]
+                if _has_unclosed_xml_tags(text, prev_start, prev_end) or _is_xml_only(prev_text):
                     merged[-1] = (text[prev_start:s_end].strip(), prev_start, s_end)
                 else:
                     merged.append((sent_text, s_start, s_end))
@@ -263,7 +264,11 @@ class BufferedTokenStream:
             tok_text = tok[0] if isinstance(tok, tuple) else tok
 
             # don't emit a token that would split an XML tag
-            if self._xml_aware and _has_unclosed_xml_tags(tok_text):
+            if isinstance(tok, tuple):
+                token_end = tok[2]
+            else:
+                token_end = max(self._in_buf.find(tok_text), 0) + len(tok_text)
+            if self._xml_aware and _has_unclosed_xml_tags(self._in_buf, stop=token_end):
                 break
 
             tokens.pop(0)
@@ -291,10 +296,9 @@ class BufferedTokenStream:
                 self._out_buf = ""
 
             if isinstance(tok, tuple):
-                self._in_buf = self._in_buf[tok[2] :]
+                self._in_buf = self._in_buf[token_end:]
             else:
-                tok_i = max(self._in_buf.find(tok), 0)
-                self._in_buf = self._in_buf[tok_i + len(tok) :].lstrip()
+                self._in_buf = self._in_buf[token_end:].lstrip()
 
     @typing.no_type_check
     def flush(self) -> None:

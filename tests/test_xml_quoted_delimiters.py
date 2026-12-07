@@ -159,3 +159,37 @@ def test_xml_wrapper_keeps_sentences_together(name: str, attribute: str) -> None
     assert _has_unclosed_xml_tags(prefix)
     assert _has_unclosed_xml_tags(opening + "First sentence.")
     assert _xml_wrap_tokenizer(_split_sentences)(text) == [(text, 0, len(text))]
+
+
+@pytest.mark.parametrize("punctuation", [".", "।"])
+@pytest.mark.parametrize("following_tag", ["", '<expr label="calm"/> '])
+@pytest.mark.asyncio
+async def test_sentence_final_comparison_emits_before_flush(punctuation, following_tag):
+    def tokenize(text: str):
+        return [(m.group().strip(), m.start(), m.end()) for m in re.finditer(r"[^.।]+[.।]", text)]
+
+    stream = BufferedTokenStream(
+        tokenize_fnc=tokenize, min_token_len=1, min_ctx_len=1, xml_aware=True
+    )
+    first = f"The condition is true for x<y{punctuation}"
+    try:
+        stream.push_text(first)
+        stream.push_text(f" {following_tag}The next step is substitution. Try another example.")
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).token == first
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_fragmented_dotted_tag_is_preserved_before_flush():
+    stream = BufferedTokenStream(
+        tokenize_fnc=_split_sentences, min_token_len=1, min_ctx_len=1, xml_aware=True
+    )
+    try:
+        stream.push_text("<voice.")
+        stream.push_text('style label="calm"/> First sentence. Next sentence.')
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).token == (
+            '<voice.style label="calm"/> First sentence.'
+        )
+    finally:
+        await stream.aclose()
