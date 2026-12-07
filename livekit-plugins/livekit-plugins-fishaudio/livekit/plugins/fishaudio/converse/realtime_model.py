@@ -183,6 +183,10 @@ class RealtimeModel(llm.RealtimeModel):
         Fish Audio handles interruptions itself. It tells a real interruption from a
         backchannel or noise, stops its own speech, and reports the text the user heard.
 
+        Fish Audio also decides when the user's turn ends, and that cannot be turned off:
+        push-to-talk and other manual turn-taking are not supported, so
+        ``commit_user_turn()`` and ``clear_user_turn()`` have no effect on the turn.
+
         Args:
             llm (llm.LLM | str): The LLM that writes the replies. A string names a LiveKit
                 Inference model, such as ``"google/gemma-4-31b-it"``.
@@ -506,6 +510,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         pass  # caller audio is consumed continuously, there is no buffer to commit
 
     def clear_audio(self) -> None:
+        # only audio not sent yet: Fish Audio has no way to discard a turn it is hearing
         self._input_buf.clear()
 
     def interrupt(self) -> None:
