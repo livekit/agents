@@ -334,7 +334,9 @@ class AvatarSession(BaseAvatarSession[EventTypes]):
                 {ACTIVE_AVATAR_ATTRIBUTE: self._identity}
             )
         except Exception as e:  # only a hint for frontends
-            logger.debug("could not set the active avatar attribute", extra={"lk.pii.error": str(e)})
+            logger.debug(
+                "could not set the active avatar attribute", extra={"lk.pii.error": str(e)}
+            )
 
     async def _wait_until_started(
         self, session_id: str | None, wait_seconds: int, *, live: bool = False
