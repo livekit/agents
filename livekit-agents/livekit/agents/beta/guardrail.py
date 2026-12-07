@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -77,6 +78,13 @@ AgentTurnHandler = Callable[[DecisionEvaluated], None | Awaitable[None]]
 _UserTurnHandlerT = TypeVar("_UserTurnHandlerT", bound=UserTurnHandler)
 _AgentSentenceHandlerT = TypeVar("_AgentSentenceHandlerT", bound=AgentSentenceHandler)
 _AgentTurnHandlerT = TypeVar("_AgentTurnHandlerT", bound=AgentTurnHandler)
+
+
+# the check whose handler runs in this context: a handler that closes the guardrail or
+# the session must not wait for its own check
+_running_check: contextvars.ContextVar[asyncio.Task[Any] | None] = contextvars.ContextVar(
+    "lk_guardrail_running_check", default=None
+)
 
 
 @dataclass
@@ -180,6 +188,9 @@ class DecisionGuardrail:
     ) -> Callable[[_UserTurnHandlerT], _UserTurnHandlerT]:
         """Check each user turn before the agent replies.
 
+        Spoken turns and typed ones are checked: any ``generate_reply(user_input=...)``
+        or ``run(user_input=...)`` counts as a user turn, whoever wrote the text.
+
         Args:
             decisions: Evaluated together in one request.
             input: ``"turn"`` sends the user's turn; ``"history"`` also sends the
@@ -261,8 +272,10 @@ class DecisionGuardrail:
         """Change a registered check. Options left out keep their current value.
 
         Can be called from any handler, including the check's own, for example to stop
-        asking about something already settled. Evaluations already running keep their
-        options; the new ones apply from the next evaluation.
+        asking about something already settled. A request already sent keeps its
+        ``decisions`` and ``input``; the new ones apply from the next evaluation.
+        ``timeout`` and ``on_error`` are read when a check starts waiting for its result,
+        so they also apply to an eager request that a turn reuses.
 
         Args:
             handler: The function the check was registered with.
@@ -303,7 +316,12 @@ class DecisionGuardrail:
             self._session._guardrail = None
         for eager in self._take_turn().values():
             eager.task.cancel()
-        await aio.cancel_and_wait(*self._tasks)
+        # on_agent_turn checks of the last replies still report: each one ends within its
+        # timeout, so the close waits for them rather than cancelling them
+        own = _running_check.get()
+        if pending := [task for task in self._tasks if task is not own]:
+            # asyncio.wait, unlike gather, leaves them running if this close is cancelled
+            await asyncio.wait(pending)
         if self._owns_model:
             await self._model.aclose()
 
@@ -347,7 +365,8 @@ class DecisionGuardrail:
     ) -> list[_Check]:
         """The enabled checks on ``hook``, or every check registered with ``handler``."""
         if handler is not None:
-            return [check for check in self._checks if check.handler is handler]
+            # ==, not is: every access to a bound method makes a new object
+            return [check for check in self._checks if check.handler == handler]
         return [check for check in self._checks if check.enabled and check.hook == hook]
 
     def _take_turn(self) -> dict[int, _EagerEvaluation]:
@@ -482,6 +501,7 @@ class DecisionGuardrail:
             item_id=item_id,
         )
         try:
+            _running_check.set(asyncio.current_task())
             verdict = check.handler(ev)
             if inspect.isawaitable(verdict):
                 remaining = max(0.0, deadline - asyncio.get_running_loop().time())
@@ -503,16 +523,18 @@ class DecisionGuardrail:
             return verdict
         if isinstance(verdict, Steer) and check.hook == "user_turn":
             return verdict
-        # only the type: Block/Steer carry text that may quote the conversation
+        # a handler bug, such as returning the Block class: the check failed, so on_error
+        # applies as it does when the handler raises. Only the type is logged: Block/Steer
+        # carry text that may quote the conversation
         logger.warning(
-            "guardrail handler returned a result its hook doesn't support, ignoring it",
+            "guardrail handler returned a result its hook doesn't support, the check failed",
             extra={
                 "hook": check.hook,
                 "handler": check.name,
                 "result_type": type(verdict).__name__,
             },
         )
-        return None
+        return failed
 
     async def _run_user_turn_checks(
         self,
@@ -530,13 +552,14 @@ class DecisionGuardrail:
         if not checks:
             return None
         if not (user_message.text_content or "").strip():
-            # nothing to check, e.g. a realtime model without an STT, which transcribes the
-            # turn itself after replying. Classifying empty text would pass anything
+            # nothing to check: a realtime model without an STT, which transcribes the turn
+            # itself after replying, or a typed message with no text, such as an image.
+            # Classifying empty text would pass anything
             if not self._warned_empty_turn:
                 self._warned_empty_turn = True
                 logger.warning(
-                    "on_user_turn guardrail checks got a turn without a transcript, applying "
-                    "on_error; add an STT to the session to check realtime turns"
+                    "on_user_turn guardrail checks got a turn without text, applying "
+                    "on_error; a realtime model's turns need an STT in the session to be checked"
                 )
             return _combine([Block() if c.on_error == "block" else None for c in checks])
         transcript = user_message.text_content or ""
@@ -638,17 +661,15 @@ class DecisionGuardrail:
                     # boundary after a "." is only final once the next sentence has a second
                     # word: "Okay. U" splits, but "Okay. U.S. refunds" is one sentence. Other
                     # boundaries ("!", "?", "。") are final, which keeps unspaced text flowing
-                    if (
-                        len(sentences) > 1
-                        and "".join(sentences) == pending
-                        and (
-                            not sentences[-2].rstrip().endswith(".")
-                            or len(sentences[-1].split()) > 1
-                        )
-                    ):
-                        for sentence in sentences[:-1]:
+                    if len(sentences) > 1 and "".join(sentences) == pending:
+                        # while the last boundary isn't final, the sentence before it is
+                        # held back too; the ones before that are complete either way
+                        held = 1
+                        if sentences[-2].rstrip().endswith(".") and len(sentences[-1].split()) <= 1:
+                            held = 2
+                        for sentence in sentences[:-held]:
                             _submit(sentence)
-                        pending = sentences[-1]
+                        pending = "".join(sentences[-held:])
                 if pending:
                     _submit_all(pending)
             finally:

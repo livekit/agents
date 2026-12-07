@@ -1943,7 +1943,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             RuntimeError: If the AgentSession isn't running. With a realtime model and
                 ``skip_reply=False``, also if the reply can't be scheduled, for example
                 while the agent is draining. The audio buffer is already committed and
-                the transcript isn't flushed when this happens.
+                the transcript isn't flushed when this happens. With a guardrail's
+                ``on_user_turn`` checks, the reply is scheduled after the transcript is
+                flushed and checked: the returned future then raises this error with
+                ``return_handle=True``, and it is logged otherwise.
         """
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")

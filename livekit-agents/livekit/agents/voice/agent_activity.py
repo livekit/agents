@@ -2130,6 +2130,11 @@ class AgentActivity(RecognitionHooks):
             self._session._unanswered_user_metrics = {"stopped_speaking_at": last_speaking_time}
         if recognition is not None:
             recognition._clear_user_turn()
+        if not manual_commit_pending and (guardrail := self._session._guardrail) is not None:
+            # the discarded speech must not reach the next turn's eager checks. A pending
+            # manual commit keeps its own: the end of its turn takes them
+            for eager in guardrail._take_turn().values():
+                eager.task.cancel()
 
         if self._rt_session is not None:
             self._rt_session.clear_audio()
@@ -2185,9 +2190,11 @@ class AgentActivity(RecognitionHooks):
         )
 
         reply_task: asyncio.Task[None] | None = None
+        reply_error: RuntimeError | None = None
         if reply_after_check and guardrail is not None:
 
             async def _reply_after_check(guardrail: DecisionGuardrail) -> None:
+                nonlocal reply_error
                 try:
                     transcript = await transcript_fut
                 except Exception:
@@ -2214,9 +2221,12 @@ class AgentActivity(RecognitionHooks):
                             verdict.instructions if isinstance(verdict, Steer) else NOT_GIVEN
                         ),
                     )
-                except RuntimeError:
-                    # the unguarded branch raises this to the caller, which has returned by now
-                    logger.warning("skipping reply to the committed user turn", exc_info=True)
+                except RuntimeError as e:
+                    # the unguarded branch raises this to the caller, which has returned by
+                    # now: with return_handle the result raises it instead
+                    if completion is None:
+                        logger.warning("skipping reply to the committed user turn", exc_info=True)
+                    reply_error = e
                     return
                 if completion is not None:
                     completion.speech_handle = handle
@@ -2242,6 +2252,8 @@ class AgentActivity(RecognitionHooks):
                 )
             if reply_task is not None:
                 await asyncio.shield(asyncio.gather(reply_task, return_exceptions=True))
+            if reply_error is not None:
+                raise reply_error
             handle = completion.speech_handle
             return CommitUserTurnResult(transcript, handle if handle and handle.scheduled else None)
 
@@ -4112,7 +4124,8 @@ class AgentActivity(RecognitionHooks):
                 # nothing is generated for this turn, but the turn stays in the history
                 self._agent._chat_ctx.insert(new_message)
                 self._session._conversation_item_added(new_message)
-                if verdict.say:
+                # skipped if the user cut in during the check: the agent answers them instead
+                if verdict.say and not speech_handle.interrupted:
                     self._say_guardrail_replacement(verdict.say)
                 return
             if isinstance(verdict, Steer):
@@ -4323,9 +4336,11 @@ class AgentActivity(RecognitionHooks):
         sentence_block: Block | None = None
 
         async def _on_sentence_blocked(block: Block) -> None:
-            # stop generating: no more text, and no tool calls after the blocked sentence.
-            # the sentences already allowed still play, and only they reach the history.
-            # its replacement is said after the playout, below
+            # stop generating: no more text. The sentences already allowed still play, and
+            # only they reach the history. Its replacement is said after the playout, below
+            # TODO: a tool call the LLM emitted before this verdict still runs, and its
+            # output starts a follow-up reply. Hold tool calls until the sentences before
+            # them are released, and drop them on a block
             nonlocal sentence_block
             sentence_block = block
             llm_task.cancel()
@@ -4871,7 +4886,8 @@ class AgentActivity(RecognitionHooks):
                 # any new user message
                 self._agent._chat_ctx.insert(user_message)
                 self._session._conversation_item_added(user_message)
-                if verdict.say:
+                # skipped if the user cut in during the check: the agent answers them instead
+                if verdict.say and not speech_handle.interrupted:
                     self._say_guardrail_replacement(verdict.say)
                 return
             if isinstance(verdict, Steer):

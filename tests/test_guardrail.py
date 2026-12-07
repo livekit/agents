@@ -158,15 +158,20 @@ async def test_user_turn_failure_follows_on_error(on_error: Any, expected: Any) 
     await guardrail.aclose()
 
 
+@pytest.mark.virtual_time
 async def test_user_turn_timeout_and_handler_error_follow_on_error() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0, delay=1.0))  # type: ignore[arg-type]
+    called = False
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", timeout=0.05, eager=False)
     def slow(ev: DecisionEvaluated) -> None:
-        raise AssertionError("not reached")
+        nonlocal called
+        called = True
 
     assert await _run_user_turn(session, "hello") == Block()
+    # checked here: an assert in the handler would be caught and also end in a Block
+    assert not called
     await guardrail.aclose()
 
     session = StubSession()
@@ -180,6 +185,7 @@ async def test_user_turn_timeout_and_handler_error_follow_on_error() -> None:
     await guardrail.aclose()
 
 
+@pytest.mark.virtual_time
 async def test_slow_async_handler_counts_against_the_timeout() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
@@ -251,24 +257,38 @@ async def test_eager_history_is_reevaluated_when_the_context_changed() -> None:
     await guardrail.aclose()
 
 
-async def test_user_turn_ignores_results_its_hook_does_not_support() -> None:
+@pytest.mark.parametrize("on_error, released", [("allow", True), ("block", False)])
+async def test_result_its_hook_does_not_support_follows_on_error(
+    on_error: Any, released: bool
+) -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
-    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY, on_error=on_error)
     def sentence(ev: DecisionEvaluated) -> Any:
         return Steer(instructions="not allowed here")
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
+    def before_reply(ev: DecisionEvaluated) -> Any:
+        return Block  # the class, not an instance
 
     async def text() -> AsyncIterator[str | FlushSentinel]:
         yield "This is the first sentence of the reply."
 
+    blocked: list[Block] = []
+
+    async def on_block(block: Block) -> None:
+        blocked.append(block)
+
     out = [
         c
-        async for c in session._guardrail._gate_agent_sentences(
-            text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        async for c in guardrail._gate_agent_sentences(
+            text(), chat_ctx=ChatContext(), speech_id="s", on_block=on_block
         )
     ]
-    assert out == ["This is the first sentence of the reply."]
+    assert out == (["This is the first sentence of the reply."] if released else [])
+    assert blocked == ([] if released else [Block()])
+    assert await _run_user_turn(session, "hello") == (None if released else Block())
     await guardrail.aclose()
 
 
@@ -385,6 +405,24 @@ async def test_update_options_disables_and_changes_a_check() -> None:
     assert await _run_user_turn(session, "you idiot") == Block()
     # the history input sends the conversation as a transcript, not the bare turn
     assert model.inputs and model.inputs[-1] != "you idiot"
+
+
+async def test_update_options_finds_a_bound_method() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    class Checks:
+        def before_reply(self, ev: DecisionEvaluated) -> Block | None:
+            return Block() if ev.get("abusive", 0.0) > 0.5 else None
+
+    checks = Checks()
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(checks.before_reply)
+    # every access to checks.before_reply is a new object, equal to the registered one
+    guardrail.update_options(checks.before_reply, enabled=False)
+    assert await _run_user_turn(session, "you idiot") is None
+    with pytest.raises(ValueError, match="no guardrail check"):
+        guardrail.update_options(Checks().before_reply, enabled=True)
 
 
 async def _no_block(block: Block) -> None:
@@ -511,6 +549,44 @@ async def test_agent_turn_runs_on_assistant_messages() -> None:
     await asyncio.wait_for(done.wait(), timeout=1.0)
     assert seen == [("Sorry for the wait.", 1.0)]
     await guardrail.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_close_waits_for_a_pending_agent_turn_check() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0, delay=0.3))  # type: ignore[arg-type]
+    seen: list[str] = []
+
+    @guardrail.on_agent_turn(decisions=ABUSIVE)
+    def after_reply(ev: DecisionEvaluated) -> None:
+        seen.append(ev.input_text)
+
+    session.emit(
+        "conversation_item_added",
+        ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Goodbye."])),
+    )
+    # the session closes right after its last reply, while the check is still evaluating
+    await guardrail.aclose()
+    assert seen == ["Goodbye."]
+
+
+@pytest.mark.virtual_time
+async def test_agent_turn_handler_can_close_the_guardrail() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
+    closed = asyncio.Event()
+
+    @guardrail.on_agent_turn(decisions=ABUSIVE)
+    async def after_reply(ev: DecisionEvaluated) -> None:
+        await guardrail.aclose()  # must not wait for the check this handler belongs to
+        closed.set()
+
+    session.emit(
+        "conversation_item_added",
+        ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Goodbye."])),
+    )
+    # a close that waited for this handler's own check would never finish
+    await asyncio.wait_for(closed.wait(), timeout=0.5)
 
 
 def test_a_check_needs_decisions() -> None:
@@ -758,4 +834,41 @@ async def test_sentence_gate_releases_unspaced_sentences_while_streaming() -> No
     more.set()
     await task
     assert "".join(out) == "你好！LiveKit是一个平台。今天很好。"
+    await guardrail.aclose()
+
+
+async def test_sentence_gate_checks_a_sentence_before_a_boundary_that_is_not_final() -> None:
+    session = StubSession()
+    model = ScriptedModel(lambda _: 0.0)
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: DecisionEvaluated) -> None:
+        return None
+
+    more = asyncio.Event()
+
+    async def text() -> AsyncIterator[str | FlushSentinel]:
+        yield "Stop! Okay. U"  # one chunk, as a custom llm_node can yield
+        await more.wait()  # the LLM is still generating
+        yield ".S. refunds are not permitted."
+
+    out: list[str] = []
+
+    async def consume() -> None:
+        async for c in guardrail._gate_agent_sentences(
+            text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            if isinstance(c, str):
+                out.append(c)
+
+    task = asyncio.create_task(consume())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # "Okay." waits for the word after it, but "Stop!" is complete either way
+    assert out == ["Stop!"]
+    more.set()
+    await task
+    assert "".join(out) == "Stop! Okay. U.S. refunds are not permitted."
+    assert model.inputs == ["Stop!", "Stop! Okay. U.S. refunds are not permitted."]
     await guardrail.aclose()

@@ -23,11 +23,12 @@ SESSION_TIMEOUT = 60.0
 class KeywordModel(decisions.DecisionModel):
     """Scores every decision 1.0 when the input contains ``keyword``, else 0.0."""
 
-    def __init__(self, keyword: str) -> None:
+    def __init__(self, keyword: str, *, delay: float = 0.0) -> None:
         super().__init__(
             capabilities=decisions.DecisionCapabilities(decision_kinds=["probability"])
         )
         self._keyword = keyword
+        self._delay = delay
         self.inputs: list[str] = []
 
     async def _evaluate_impl(
@@ -39,6 +40,8 @@ class KeywordModel(decisions.DecisionModel):
         extra_headers: Mapping[str, str],
     ) -> DecisionResponse:
         self.inputs.append(input)
+        if self._delay:
+            await asyncio.sleep(self._delay)
         value = 1.0 if self._keyword in input.lower() else 0.0
         return DecisionResponse(
             results={name: ProbabilityResult(value=value) for name in decisions}
@@ -236,6 +239,63 @@ async def test_typed_user_turn_steer_reaches_the_reply() -> None:
     assert await _run_typed(setup, responses, "you idiot") == ["assistant: Let's sort this out."]
 
 
+async def test_interrupted_typed_turn_skips_the_replacement() -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    responses = [
+        FakeLLMResponse(input="you idiot", content="Never generated.", ttft=0.1, duration=0.1)
+    ]
+    async with AgentSession(llm=FakeLLM(fake_responses=responses)) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot", delay=0.5))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: DecisionEvaluated) -> Block | None:
+            return Block(say="Please keep it civil.") if ev.get("flag") else None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        handle = session.generate_reply(user_input="you idiot")
+        await asyncio.sleep(0.1)  # the check is still evaluating
+        handle.interrupt()
+        await asyncio.wait_for(handle, timeout=5.0)
+        await asyncio.sleep(1.0)
+        # the turn stays in the history, but nothing is said to a user who cut in
+        assert [m.text_content for m in session.history.messages()] == ["you idiot"]
+
+
+async def test_clear_user_turn_drops_the_text_of_eager_checks() -> None:
+    from livekit.agents import AgentSession, UserInputTranscribedEvent
+
+    from .fake_llm import FakeLLM
+
+    async with AgentSession(llm=FakeLLM(fake_responses=[])) as session:
+        model = KeywordModel("idiot", delay=0.5)
+        guardrail = DecisionGuardrail(session, model=model)
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: DecisionEvaluated) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        session.emit(
+            "user_input_transcribed",
+            UserInputTranscribedEvent(transcript="discard this", is_final=True),
+        )
+        await asyncio.sleep(0)
+        (discarded,) = guardrail._eager.values()
+        session.clear_user_turn()
+        await asyncio.sleep(0)
+        assert discarded.task.cancelled()
+        session.emit(
+            "user_input_transcribed",
+            UserInputTranscribedEvent(transcript="new turn", is_final=True),
+        )
+        await asyncio.sleep(0)
+        # the decision model doesn't get the discarded speech with the next turn
+        assert model.inputs == ["discard this", "new turn"]
+
+
 async def _wait_until(condition: Callable[[], bool]) -> None:
     for _ in range(500):
         if condition():
@@ -319,3 +379,77 @@ async def test_manual_realtime_commit_without_a_transcript_follows_on_error(
             for _ in range(50):
                 await asyncio.sleep(0)
             assert rt_session.generate_reply_calls == 0
+
+
+async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel
+
+    committed: list[str] = []
+
+    class ObservingHooks:
+        reply_instructions = None
+        gates_replies = False
+
+        def on_user_turn_committed(self, transcript: str, end_of_turn_delay: float | None) -> Any:
+            committed.append(transcript)
+            return self
+
+        def on_user_turn_completed(self) -> None:
+            pass
+
+        def on_reply_generation(self, tools: list[Any]) -> list[Any]:
+            return tools
+
+        async def should_reply(self, chat_ctx: Any) -> bool:
+            return True
+
+        def on_agent_turn_committed(self, handle: Any) -> None:
+            pass
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG, on_error="block")
+        def before_reply(ev: DecisionEvaluated) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        session._turn_hooks = ObservingHooks()  # type: ignore[assignment]
+        rt_session = model.active_session
+        assert await asyncio.wait_for(session.commit_user_turn(), timeout=5.0) == ""
+        for _ in range(50):
+            await asyncio.sleep(0)
+        # hooks that only observe (AMD) still get the turn, and the guardrail still holds
+        # the reply: without a transcript, on_error="block" applies
+        assert committed == [""]
+        assert rt_session.committed
+        assert rt_session.generate_reply_calls == 0
+
+
+async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: DecisionEvaluated) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+
+        def refuse(**kwargs: Any) -> None:
+            raise RuntimeError("the agent is draining")
+
+        monkeypatch.setattr(session, "generate_reply", refuse)
+        # the reply is scheduled after the check, so the error arrives with the result
+        with pytest.raises(RuntimeError, match="draining"):
+            await asyncio.wait_for(session.commit_user_turn(return_handle=True), timeout=5.0)
