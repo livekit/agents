@@ -1259,6 +1259,13 @@ async def test_audio_before_the_input_history_has_unknown_times() -> None:
         word = retained.alternatives[0].words[0]
         assert (word.start_time, word.end_time) == pytest.approx((10.2, 400.5))
 
+        # an end at the oldest retained run's start belonged to the pruned run before it
+        boundary = translate(event(0.5, 1.0))
+        assert (boundary.speech_start_time, boundary.speech_end_time) == (None, None)
+        # a start there is the retained run's first frame
+        at_start = translate(event(1.0, 1.5))
+        assert (at_start.speech_start_time, at_start.speech_end_time) == pytest.approx((10.0, 10.5))
+
 
 @pytest.mark.parametrize("pause", [0.0, 1.0])
 async def test_silence_pushed_in_a_burst_keeps_the_place_of_earlier_speech(pause: float) -> None:

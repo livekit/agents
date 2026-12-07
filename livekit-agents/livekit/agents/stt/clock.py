@@ -121,6 +121,9 @@ class _SessionClock:
         self._start_time_offset = 0.0
 
         self._runs: deque[_InputRun] = deque()
+        # Whether a run was pruned: the oldest retained run then follows audio that no
+        # retained run maps.
+        self._pruned = False
         self._enqueued_duration = start_position
         self._dequeued_duration = start_position
 
@@ -263,14 +266,21 @@ class _SessionClock:
                     start_position, after_gap=True
                 )
             self._runs.popleft()
+            self._pruned = True
 
     def _stream_to_session_timestamp(self, position: float, *, after_gap: bool) -> float | None:
         """Session timestamp of a stream position; requires a session start and audio.
 
-        ``None`` when the position's run was pruned: no retained run maps it.
+        ``None`` when the position's run was pruned: no retained run maps it. An end at
+        the oldest retained run's start belongs to the pruned run before it.
         """
         assert self._session_start is not None
-        if position < self._runs[0].pushed_duration - _INPUT_RUN_BOUNDARY_TOLERANCE:
+        history_start = self._runs[0].pushed_duration
+        if position < history_start - _INPUT_RUN_BOUNDARY_TOLERANCE or (
+            self._pruned
+            and not after_gap
+            and position <= history_start + _INPUT_RUN_BOUNDARY_TOLERANCE
+        ):
             return None
         return (
             self._stream_to_monotonic_timestamp(position, after_gap=after_gap)
