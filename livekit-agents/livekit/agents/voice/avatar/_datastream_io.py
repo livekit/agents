@@ -48,6 +48,7 @@ class DataStreamAudioOutput(AudioOutput):
         wait_remote_track: rtc.TrackKind.ValueType | None = None,
         clear_buffer_timeout: float | None = 2.0,
         wait_playback_start: bool = False,
+        playback_start_timeout: float | None = None,
     ):
         super().__init__(
             label="DataStreamIO",
@@ -72,6 +73,13 @@ class DataStreamAudioOutput(AudioOutput):
         self._clear_buffer_timeout = clear_buffer_timeout
         # Also includes completion of captures canceled behind the clear.
         self._clear_buffer_atask: asyncio.Task[None] | None = None
+
+        # clear the segment if lk.playback_started doesn't arrive in time (off by default).
+        self._playback_start_timeout = playback_start_timeout if wait_playback_start else None
+        self._playback_start_atask: asyncio.Task[None] | None = None
+        # set by the playback start timeout: capture_frame closes the stream and drops the
+        # remaining frames of the segment until flush()
+        self._discard_segment = False
 
         def _on_room_connected(fut: asyncio.Future[None]) -> None:
             if not self._start_atask and not fut.cancelled() and not fut.exception():
@@ -162,6 +170,10 @@ class DataStreamAudioOutput(AudioOutput):
 
         await super().capture_frame(frame)
 
+        if self._discard_segment:
+            self._close_stream_writer()
+            return
+
         if not self._stream_writer:
             self._stream_writer = await self._room.local_participant.stream_bytes(
                 name=utils.shortuuid("AUDIO_"),
@@ -177,6 +189,8 @@ class DataStreamAudioOutput(AudioOutput):
                 # approximate the playback_started time; the frame isn't actually playing yet,
                 # used when the remote avatar doesn't send lk.playback_started notifications
                 self.on_playback_started(created_at=time.time())
+            else:
+                self._arm_playback_start_timeout()
 
         await self._stream_writer.write(bytes(frame.data))
         self._pushed_duration += frame.duration
@@ -191,10 +205,17 @@ class DataStreamAudioOutput(AudioOutput):
     def flush(self) -> None:
         """Mark end of current audio segment"""
         super().flush()
+        self._discard_segment = False
         if self._stream_writer is None or not self._started:
             return
 
         # close the stream marking the end of the segment
+        self._close_stream_writer()
+
+    def _close_stream_writer(self) -> None:
+        if self._stream_writer is None:
+            return
+
         task = asyncio.create_task(self._stream_writer.aclose())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -207,14 +228,8 @@ class DataStreamAudioOutput(AudioOutput):
         if self._clear_buffer_atask is not None and not self._clear_buffer_atask.done():
             return
 
-        task = asyncio.create_task(
-            self._clear_buffer_task(self._pushed_duration, self.captured_playout_segments)
-        )
-        # With no fallback, later captures must not wait for remote completion.
-        if self._clear_buffer_timeout is not None:
-            self._clear_buffer_atask = task
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._cancel_playback_start_timeout()
+        self._start_clear(self._pushed_duration)
 
     def resume(self) -> None:
         super().resume()
@@ -223,8 +238,18 @@ class DataStreamAudioOutput(AudioOutput):
         super().pause()
         logger.warning(
             "pause is not supported by DataStreamAudioOutput, "
-            "disable `AgentSession.resume_false_interruption` if you are using an avatar plugin"
+            "disable `AgentSession.resume_false_interruption` if you are using an avatar plugin."
         )
+
+    def _start_clear(self, pushed_duration: float) -> None:
+        task = asyncio.create_task(
+            self._clear_buffer_task(pushed_duration, self.captured_playout_segments)
+        )
+        # With no fallback, later captures must not wait for remote completion.
+        if self._clear_buffer_timeout is not None:
+            self._clear_buffer_atask = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _clear_buffer_task(self, pushed_duration: float, captured_segments: int) -> None:
         timeout = self._clear_buffer_timeout
@@ -251,6 +276,41 @@ class DataStreamAudioOutput(AudioOutput):
             for _ in range(captured_segments - finished_segments):
                 self.on_playback_finished(playback_position=pushed_duration, interrupted=True)
 
+    def _arm_playback_start_timeout(self) -> None:
+        if self._playback_start_timeout is None or self._playback_start_atask is not None:
+            return
+        self._playback_start_atask = asyncio.create_task(
+            self._playback_start_timeout_task(self._playback_start_timeout)
+        )
+
+    def _cancel_playback_start_timeout(self) -> None:
+        if self._playback_start_atask is not None:
+            self._playback_start_atask.cancel()
+            self._playback_start_atask = None
+
+    @utils.log_exceptions(logger=logger)
+    async def _playback_start_timeout_task(self, timeout: float) -> None:
+        await asyncio.sleep(timeout)
+        self._playback_start_atask = None
+
+        if not self._pending_playback_count:
+            return
+        if self._clear_buffer_atask is not None and not self._clear_buffer_atask.done():
+            # a clear is already in flight and owns finishing the pending segments
+            return
+
+        logger.error(
+            "didn't receive lk.playback_started in time, clearing the avatar buffer",
+            extra={"identity": self._destination_identity, "timeout": timeout},
+        )
+
+        if self._stream_writer is not None:
+            # stop streaming this segment: the next capture_frame (or flush) closes the stream
+            self._discard_segment = True
+
+        # clear the avatar and wait for its finish, as an interrupt does
+        self._start_clear(0.0)
+
     def _handle_playback_finished(self, data: rtc.RpcInvocationData) -> str:
         if data.caller_identity != self._destination_identity:
             logger.warning(
@@ -266,6 +326,9 @@ class DataStreamAudioOutput(AudioOutput):
             "playback finished event received",
             extra={"caller_identity": data.caller_identity},
         )
+
+        # the segment is over; its start can no longer arrive
+        self._cancel_playback_start_timeout()
 
         event = PlaybackFinishedEvent(**json.loads(data.payload))
         self.on_playback_finished(
@@ -285,6 +348,7 @@ class DataStreamAudioOutput(AudioOutput):
             )
             return "reject"
 
+        self._cancel_playback_start_timeout()
         self.on_playback_started(created_at=time.time())
         return "ok"
 
@@ -493,7 +557,7 @@ class DataStreamAudioReceiver(AudioReceiver):
 
             retry_count = 0  # TODO: use retry logic in rust
             while retry_count < self._rpc_max_retries:
-                logger.debug("sending avatar playback notification", extra={"rpc_method": method})
+                logger.debug(f"notifying {method}", extra={"payload": payload})
                 try:
                     await self._room.local_participant.perform_rpc(
                         destination_identity=self._remote_participant.identity,
@@ -511,17 +575,13 @@ class DataStreamAudioReceiver(AudioReceiver):
                             break
 
                     if retry_count == self._rpc_max_retries - 1:
+                        logger.error(
+                            f"failed to call {method} after {retry_count + 1} retries",
+                            exc_info=e,
+                        )
                         raise
                     retry_count += 1
-                    logger.warning(
-                        "failed to send avatar playback notification; retrying",
-                        extra={
-                            "rpc_method": method,
-                            "attempt": retry_count,
-                            "max_attempts": self._rpc_max_retries,
-                        },
-                        exc_info=e,
-                    )
+                    logger.warning(f"failed to call {method}, retrying...")
                     await asyncio.sleep(0.1)
 
     @utils.log_exceptions(logger=logger)
@@ -619,8 +679,9 @@ class DataStreamAudioReceiver(AudioReceiver):
                     else (f"idle for {STREAM_IDLE_TIMEOUT:g}s")
                 )
                 logger.warning(
-                    "audio stream ended before its trailer arrived",
-                    extra={"stream_id": reader.info.stream_id, "reason": reason},
+                    "audio stream ended before its trailer arrived (%s)",
+                    reason,
+                    extra={"stream_id": reader.info.stream_id},
                 )
                 return
         finally:
