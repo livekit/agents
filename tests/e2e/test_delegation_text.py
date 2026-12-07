@@ -2,7 +2,7 @@
 desk's text door, or calls it, on one thread; the front desk delegates to desks in their own
 processes. Models and desk tools take real time and act only on what the framework shows
 them (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those
-of `docs/delegation.md`. The front desk's text door is on its default inbox (`queue`) unless a
+of the delegation contract. The front desk's text door is on its default inbox (`queue`) unless a
 scenario names one."""
 
 import pytest

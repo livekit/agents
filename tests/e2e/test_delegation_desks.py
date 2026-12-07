@@ -2,7 +2,7 @@
 lower desk, each desk in its own process, and a desk in the front desk's process. Models and desk
 tools take real time and act only on what the framework shows them
 (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
-`docs/delegation.md`."""
+the delegation contract."""
 
 import pytest
 

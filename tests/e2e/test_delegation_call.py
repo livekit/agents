@@ -1,7 +1,7 @@
 """Delegation on a call: the person talks to the front desk, which delegates to desks in their
 own processes. Models and desk tools take real time and act only on what the framework shows
 them (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those
-of `docs/delegation.md`."""
+of the delegation contract."""
 
 import asyncio
 

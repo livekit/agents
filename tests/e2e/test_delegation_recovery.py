@@ -4,7 +4,7 @@ real process the test can kill, restart, pause or shut down; a framework timer o
 seconds is crossed with a skip of the host clock in every process (`Delegation.skip`). Models
 and desk tools take real time and act only on what the framework shows them
 (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
-`docs/delegation.md`."""
+the delegation contract."""
 
 import pytest
 
