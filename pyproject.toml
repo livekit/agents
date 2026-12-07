@@ -86,6 +86,7 @@ livekit-plugins-speechmatics = { workspace = true }
 livekit-plugins-spatialreal-ai = { workspace = true }
 livekit-plugins-spatius = { workspace = true }
 livekit-plugins-spitch = { workspace = true }
+livekit-plugins-stork = { workspace = true }
 livekit-plugins-synthesia = { workspace = true }
 livekit-plugins-tavus = { workspace = true }
 livekit-plugins-telnyx = { workspace = true }
