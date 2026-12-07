@@ -424,7 +424,8 @@ def test_voice_and_language() -> None:
     tts = TTS(api_key="k")
     assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (None, None, None)
     assert _voice_id(tts._opts) == AUDREY
-    assert tts.model == "unknown"  # until the server names it in Begin
+    # the server's default model, until a session's Begin names the model it runs
+    assert tts.model == "assemblyai-tts-1-1"
 
     # Audrey for English, set or not; another language gets the server's default voice
     for language in ("en", "en-US", "english"):
@@ -541,7 +542,7 @@ def test_update_options() -> None:
     tts.update_options(language=None)  # back to the server's default
     assert (tts._opts.voice, tts._opts.language) == ("clone", None)
     tts.update_options(voice=None, model=None)  # back to the defaults
-    assert (tts._opts.voice, tts._opts.model, tts.model) == (None, None, "unknown")
+    assert (tts._opts.voice, tts._opts.model, tts.model) == (None, None, "assemblyai-tts-1-1")
     with pytest.raises(ValueError, match="voice"):
         tts.update_options(voice=" ")
     with pytest.raises(ValueError, match="model"):
@@ -913,7 +914,7 @@ async def test_voice_and_model_are_sent_at_connect() -> None:
 async def test_model_is_left_to_the_server_unless_set() -> None:
     async with _FakeServer() as srv:
         tts = _make_tts(srv, language="ja")
-        assert tts.model == "unknown"
+        assert tts.model == "assemblyai-tts-1-1"  # the default, before any Begin
         await _speak(tts, ["こんにちは。"])
         # the server ran its default model and named it in Begin
         assert tts.model == "assemblyai-tts-1-1"

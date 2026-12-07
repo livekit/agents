@@ -57,6 +57,9 @@ from .log import logger
 DEFAULT_BASE_URL = "wss://tts.us.assemblyai.com"
 # used when no `voice` is set and the language is English, or not set
 DEFAULT_VOICE = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # Audrey
+# The model the server runs without `model_id`, in every language. Never sent: only
+# reported by `TTS.model` until a session's Begin names the model it runs.
+DEFAULT_MODEL = "assemblyai-tts-1-1"
 SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
 # Generate's limit, in code points. A longer sentence becomes several requests rather
@@ -162,9 +165,10 @@ class TTS(tts.TTS):
                 Swedish, Dutch, Russian, Danish, Hindi, Arabic, Norwegian, Romanian,
                 Finnish, Korean, Urdu, Catalan, Hebrew, Turkish, Cantonese and Afrikaans.
                 ``"zh-HK"`` and ``"zh-MO"`` are read as Cantonese and other Chinese codes
-                as Mandarin, unless they name the variety (``"zh-yue"``, ``"cmn-HK"``). Set it to the language of the text you send: the server does
-                not detect it. Defaults to English; with a voice, to the voice's own
-                language (for a custom voice, that of its reference clip).
+                as Mandarin, unless they name the variety (``"zh-yue"``, ``"cmn-HK"``).
+                Set it to the language of the text you send: the server does not detect
+                it. Defaults to English; with a voice, to the voice's own language (for a
+                custom voice, that of its reference clip).
             model: The model to synthesize with, by name (``"assemblyai-tts-1"``,
                 ``"assemblyai-tts-1-1"``) or alias (``"latest"``). Leave it out unless
                 you need a particular model: the server then runs its default model,
@@ -252,9 +256,9 @@ class TTS(tts.TTS):
         After ``update_options()`` it still names the previous session's model, so a reply
         that finishes on that session is reported with the model that spoke it, until a
         session opens with the new options. Before any session: the ``model`` set, or
-        ``"unknown"`` when none is (the server then runs its default model).
+        the server's default model (``assemblyai-tts-1-1``) when none is.
         """
-        return self._session_model or self._opts.model or "unknown"
+        return self._session_model or self._opts.model or DEFAULT_MODEL
 
     @property
     def provider(self) -> str:
