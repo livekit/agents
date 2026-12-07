@@ -552,3 +552,34 @@ async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() ->
     (synced,) = session.update_chat_ctx.call_args.args
     assert [i.id for i in synced.items][0] == caller_turn.id
     assert synced.items[-1].text_content == "note"
+
+
+async def test_with_inference_net_defaults_and_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_API_KEY", "inf_env_key")
+    llm = LLM.with_inference_net()
+    try:
+        assert llm.model == "deepseek-v4.1-flash-1017"
+        assert str(llm._client.base_url).rstrip("/") == "https://api.inference.net/v1"
+        assert llm._client.api_key == "inf_env_key"
+    finally:
+        await llm.aclose()
+
+
+async def test_with_inference_net_explicit_args() -> None:
+    llm = LLM.with_inference_net(
+        model="moonshotai/kimi-k3.1-pro",
+        api_key="inf_explicit_key",
+        base_url="https://api.inference.net/v1",
+    )
+    try:
+        assert llm.model == "moonshotai/kimi-k3.1-pro"
+        assert llm._client.api_key == "inf_explicit_key"
+        assert str(llm._client.base_url).rstrip("/") == "https://api.inference.net/v1"
+    finally:
+        await llm.aclose()
+
+
+def test_with_inference_net_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="INFERENCE_API_KEY"):
+        LLM.with_inference_net()

@@ -107,6 +107,15 @@ NebiusChatModels = Literal[
     "google/gemma-2-2b-it",
 ]
 
+InferenceNetChatModels = Literal[
+    "moonshotai/kimi-k3.1-pro",
+    "kimi-k3.1-pro-cyber",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1017-cyber",
+    "glm-5.3",
+    "glm-5.3-flash",
+]
+
 CerebrasChatModels = Literal[
     "gpt-oss-120b",
     "qwen-3.8-27b",
