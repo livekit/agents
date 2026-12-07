@@ -106,10 +106,10 @@ impl Conn {
         let batch = pb::client_message::Message::Batch(pb::Batch { statements });
         let (mut frame, mut moved) =
             (pb::ClientMessage { request_id: 0, message: Some(batch) }, false);
-        // its whole result, credited as the read loop takes it: its `Committed`, one `Columns` or
-        // `ExecResult` per statement and its `Done` or error, and its row batches, each at least
-        // a byte of the most the server holds of a batch's result
-        let answers = 2 * n + 2 + MAX_BATCH_RESULT_BYTES;
+        // its whole result, credited as the read loop takes it: one `Columns` or `ExecResult` per
+        // statement and its `Done` or error, and its row batches, each at least a byte of the
+        // most the server holds of a batch's result
+        let answers = 2 * n + 1 + MAX_BATCH_RESULT_BYTES;
         let started = self.0.clock.now();
         let out = loop {
             let mut req = match self.send(&mut frame, deadline, answers, &mut moved).await {
@@ -117,43 +117,23 @@ impl Conn {
                 Err(error) => break Err(WriteError::NotSent(error)),
             };
             match self.batch_answer(&mut req, n).await {
-                Err(WriteError::Sent(WsdbError::Drained)) if self.again(&mut moved) => {}
-                answer => break answer,
+                Err(WsdbError::Drained) if self.again(&mut moved) => {}
+                answer => break answer.map_err(WriteError::Sent),
             }
         };
         self.measure(StorageOp::Batch, started, out.as_ref().err().map(WriteError::error));
         out
     }
 
-    /// The batch's answers, its row batches credited by the read loop. Once its `Committed`
-    /// came, it applied: a cut after it fails `Applied`.
+    /// The batch's answers to its `Done`, its row batches credited by the read loop.
     async fn batch_answer(
         &self,
         req: &mut Request<'_>,
         n: usize,
-    ) -> Result<BatchResult, WriteError> {
-        let mut committed = None;
-        let out = self.batch_results(req, n, &mut committed).await;
-        out.map_err(|cut| match committed {
-            Some(tip) => WriteError::Applied { tip, cut },
-            None => WriteError::Sent(cut),
-        })
-    }
-
-    /// Reads the batch's answers to its `Done`, noting its `Committed` tip in `committed`.
-    async fn batch_results(
-        &self,
-        req: &mut Request<'_>,
-        n: usize,
-        committed: &mut Option<i64>,
     ) -> Result<BatchResult, WsdbError> {
         let mut results = Results::new(n);
         loop {
             match req.next().await?.message {
-                Some(pb::server_message::Message::Committed(c)) => {
-                    *committed = Some(c.tip);
-                    self.observe_tip(c.tip);
-                }
                 Some(pb::server_message::Message::Columns(columns)) => results.columns(columns)?,
                 Some(pb::server_message::Message::ColumnBatch(batch)) => results.batch(batch)?,
                 Some(pb::server_message::Message::ExecResult(result)) => results.exec(result)?,

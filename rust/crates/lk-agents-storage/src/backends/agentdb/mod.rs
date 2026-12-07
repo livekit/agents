@@ -127,7 +127,7 @@ impl WsdbError {
 impl WriteError {
     /// What failed, sent or not.
     pub(crate) fn error(&self) -> &WsdbError {
-        let (Self::NotSent(error) | Self::Sent(error) | Self::Applied { cut: error, .. }) = self;
+        let (Self::NotSent(error) | Self::Sent(error)) = self;
         error
     }
 }
@@ -156,9 +156,7 @@ impl From<WsdbError> for StorageError {
 /// notice says it applied nothing), is refused, as an unsent one is; one
 /// answered with a code that may have applied, or never answered (a dropped or closed socket, a
 /// timeout, a malformed answer, a server going away), may have committed: `Uncertain`. Only a
-/// sent write can be. A batch that applied with its results cut is `Uncertain` too, which its
-/// write's identity resolves as applied: storage has no outcome for a write in with its results
-/// lost.
+/// sent write can be.
 impl From<WriteError> for StorageError {
     fn from(e: WriteError) -> Self {
         match e {
@@ -167,7 +165,6 @@ impl From<WriteError> for StorageError {
                 e.into()
             }
             WriteError::Sent(e) => StorageError::Uncertain(Unacknowledged::sent(e)),
-            e @ WriteError::Applied { .. } => StorageError::Uncertain(Unacknowledged::sent(e)),
         }
     }
 }
@@ -558,11 +555,7 @@ impl ThreadDbConnection for Pooled {
         let read = || async {
             match self.conn.batch(&statements, self.conn.deadline()).await {
                 Ok(result) => Ok(result),
-                Err(
-                    WriteError::NotSent(e)
-                    | WriteError::Sent(e)
-                    | WriteError::Applied { cut: e, .. },
-                ) => Err(e),
+                Err(WriteError::NotSent(e) | WriteError::Sent(e)) => Err(e),
             }
         };
         self.read(read).await

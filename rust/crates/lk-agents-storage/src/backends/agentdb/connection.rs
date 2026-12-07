@@ -91,10 +91,6 @@ pub enum WriteError {
     NotSent(WsdbError),
     #[error(transparent)]
     Sent(WsdbError),
-    /// A batch the server said committed at `tip` (`Committed`), whose results `cut` cut short
-    /// after: it applied, and is never sent again.
-    #[error("agentdb client: applied at tip {tip}, results incomplete: {cut}")]
-    Applied { tip: i64, cut: WsdbError },
 }
 
 impl WsdbError {
