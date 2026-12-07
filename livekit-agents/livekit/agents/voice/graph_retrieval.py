@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import re
+import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -30,6 +31,13 @@ class RetrievalResult:
     source_ids: tuple[str, ...]
 
 
+_SEED_CHECKS_PER_YIELD = 256
+
+
+def _words(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"\w+", text.casefold()))
+
+
 class GraphProvider(Protocol):
     async def retrieve(
         self, query: str, *, max_hops: int, max_edges: int
@@ -41,8 +49,9 @@ class GraphProvider(Protocol):
 class LocalGraph:
     """Small deterministic graph for local/offline applications.
 
-    Entity lookup uses exact normalized word matching; outgoing edges are
-    traversed breadth first. This is not an embedding or database adapter.
+    Entity lookup matches each normalized subject as a contiguous, ordered word
+    sequence in the query; outgoing edges are traversed breadth first. This is
+    not an embedding or database adapter.
     """
 
     def __init__(self, edges: Iterable[Edge]) -> None:
@@ -51,6 +60,25 @@ class LocalGraph:
             e.subject, e.relation, e.target, e.source_id
         )):
             self._adj[edge.subject].append(edge)
+        # Normalize subjects once so a turn never tokenizes or sorts the graph.
+        self._subjects: dict[str, list[tuple[tuple[str, ...], str]]] = defaultdict(list)
+        for name in sorted(self._adj):
+            words = _words(name)
+            if words:
+                self._subjects[words[0]].append((words, name))
+
+    async def _seeds(self, query: str) -> list[str]:
+        tokens = _words(query)
+        found: set[str] = set()
+        checked = 0
+        for start, token in enumerate(tokens):
+            for words, name in self._subjects.get(token, ()):
+                if tokens[start : start + len(words)] == words:
+                    found.add(name)
+                checked += 1
+                if checked % _SEED_CHECKS_PER_YIELD == 0:
+                    await asyncio.sleep(0)
+        return sorted(found)
 
     async def retrieve(
         self, query: str, *, max_hops: int, max_edges: int
@@ -58,11 +86,7 @@ class LocalGraph:
         """Return unique reachable edges in deterministic breadth-first order."""
         if not 1 <= max_hops <= 8 or not 1 <= max_edges <= 256:
             raise ValueError("invalid traversal limits")
-        tokens = set(re.findall(r"\w+", query.casefold()))
-        seeds = [
-            name for name in sorted(self._adj)
-            if (words := set(re.findall(r"\w+", name.casefold()))) and words <= tokens
-        ]
+        seeds = await self._seeds(query)
         queue = deque((name, 0) for name in seeds)
         visited = set(seeds)
         result: list[Edge] = []
@@ -102,6 +126,7 @@ async def retrieve_context(
         raise ValueError("timeout must be finite and positive")
     if not 1 <= max_hops <= 8 or not 1 <= max_edges <= 256 or max_bytes < 2:
         raise ValueError("invalid retrieval limits")
+    deadline = time.monotonic() + timeout
     try:
         edges = await asyncio.wait_for(
             provider.retrieve(query, max_hops=max_hops, max_edges=max_edges),
@@ -111,6 +136,9 @@ async def retrieve_context(
         return RetrievalResult("timeout", "", ())
     except Exception:
         return RetrievalResult("unavailable", "", ())
+    if time.monotonic() > deadline:
+        # A provider that finished without yielding cannot be interrupted by the timer.
+        return RetrievalResult("timeout", "", ())
 
     rows: list[str] = []
     sources: set[str] = set()
