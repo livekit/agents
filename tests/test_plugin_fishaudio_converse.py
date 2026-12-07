@@ -13,6 +13,7 @@ from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.converse import RealtimeModel, RealtimeSession
 from livekit.plugins.fishaudio.converse.realtime_model import (
+    _FRAME_BYTES,
     _MAX_UNSENT_AUDIO_FRAMES,
     SAMPLE_RATE,
     _split_utf8,
@@ -87,7 +88,7 @@ def _response(input: str, content: str, **kwargs: Any) -> FakeLLMResponse:
 
 
 @pytest.fixture
-def make_harness(monkeypatch: pytest.MonkeyPatch):
+async def make_harness(monkeypatch: pytest.MonkeyPatch):
     async def _no_connection(self: RealtimeSession) -> None:
         return None
 
@@ -103,7 +104,10 @@ def make_harness(monkeypatch: pytest.MonkeyPatch):
         sessions.append(session)
         return _Harness(session)
 
-    return _make
+    yield _make
+
+    for session in sessions:
+        await session.aclose()
 
 
 async def _settle() -> None:
@@ -321,7 +325,7 @@ async def test_reply_cut_by_a_real_turn_is_not_picked_up_again(make_harness):
     assert _reply_text(harness.frames()) == "Sure."
 
 
-async def test_cut_reply_does_not_resume_over_a_real_turn(make_harness):
+async def test_real_turn_stops_a_reply_that_was_picked_up_again(make_harness):
     harness = make_harness(
         # still writing when the caller cuts it
         FakeLLMResponse(input=_QUESTION, content=_ANSWER, ttft=0.0, duration=2.0),
@@ -331,16 +335,61 @@ async def test_cut_reply_does_not_resume_over_a_real_turn(make_harness):
     harness.eager()
     await _settle()
     reply_id = harness.frames()[0]["reply_id"]
+    first = harness.session._replies[reply_id]
     harness.committed()
     harness.event("reply.started", reply_id=reply_id, at_ms=1000)
     harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="caller")
     harness.event("turn.dropped", reason="nonuser")
+    resumed_id = harness.frames()[0]["reply_id"]
 
     # before the old reply finished writing, the caller takes a real turn
     harness.committed("Stop.", approved_eager_id=None, turn_id="t1")
     await asyncio.sleep(5)
 
-    assert _reply_text(harness.frames()) == "Sure."
+    frames = harness.frames()
+    assert frames[0] == {"type": "reply.cancel", "reply_id": resumed_id}
+    assert _reply_text(frames) == "Sure."
+    assert first.llm_task is not None
+    assert first.llm_task.cancelled()
+
+
+async def test_cut_reply_is_picked_up_before_the_llm_finishes_writing(make_harness):
+    harness = make_harness()
+    more_text: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def _writer() -> Any:
+        yield _ANSWER
+        while True:
+            text = await more_text.get()
+            if text is None:
+                return
+            yield text
+
+    harness.session.say(_writer())
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    harness.event("reply.started", reply_id=reply_id, at_ms=1000)
+    harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="caller")
+
+    # the sound was not a turn: the unheard text is said without waiting for the writer
+    harness.event("turn.dropped", reason="nonuser")
+    frames = harness.frames()
+    resumed_id = frames[0]["reply_id"]
+    assert resumed_id != reply_id
+    assert _reply_text(frames) == _UNHEARD
+    assert "last" not in frames[-1]
+
+    # what is written after that follows under the same reply
+    more_text.put_nowait(" We close at five.")
+    await _settle()
+    frames = harness.frames()
+    assert _reply_text(frames) == " We close at five."
+    assert frames[0]["reply_id"] == resumed_id
+
+    more_text.put_nowait(None)
+    await _settle()
+    frames = harness.frames()
+    assert frames == [{"type": "reply.text", "reply_id": resumed_id, "text": "", "last": True}]
 
 
 async def test_new_turn_cancels_a_reply_not_yet_spoken(make_harness):
@@ -679,6 +728,61 @@ async def test_caller_audio_is_never_held_for_long(make_harness):
 
     harness.event("session.started", session_id="s1", limits={}, text_rules={})
     assert len(harness.session._input_buf) == 0
+
+
+def _caller_audio(duration_ms: int, sample: int) -> rtc.AudioFrame:
+    samples = SAMPLE_RATE * duration_ms // 1000
+    data = sample.to_bytes(2, "little", signed=True) * samples
+    return rtc.AudioFrame(
+        data=data, sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=samples
+    )
+
+
+async def test_late_caller_audio_does_not_delay_the_caller_for_good(make_harness):
+    harness = make_harness()
+    session = harness.session
+    silence = bytes(_FRAME_BYTES)
+
+    # three frames arrive late, so three ticks send silence and the audio waits behind them
+    for _ in range(3):
+        assert session._take_caller_audio() == [silence]
+    session.push_audio(_caller_audio(60, 1))
+
+    sent = 0
+    for _ in range(100):
+        session.push_audio(_caller_audio(20, 1))
+        sent += len(session._take_caller_audio())
+
+    # extra frames were sent until only the cushion was left waiting
+    assert sent == 102
+    assert len(session._input_buf) == _FRAME_BYTES
+
+
+async def test_caller_audio_in_large_frames_is_sent_without_gaps(make_harness):
+    harness = make_harness()
+    session = harness.session
+    silence = bytes(_FRAME_BYTES)
+
+    # a room delivers 50 ms frames: five ticks send what two frames brought
+    gaps = 0
+    for tick in range(500):
+        if tick % 5 in (0, 3):
+            session.push_audio(_caller_audio(50, 1))
+        for frame in session._take_caller_audio():
+            if frame == silence and tick >= 5:
+                gaps += 1
+
+    assert gaps == 0
+    assert len(session._input_buf) <= 3 * _FRAME_BYTES
+
+
+async def test_commit_audio_warns_that_it_does_nothing(make_harness, caplog):
+    harness = make_harness()
+
+    with caplog.at_level("WARNING"):
+        harness.session.commit_audio()
+
+    assert "commit_user_turn() has no effect" in caplog.text
 
 
 # ---------------------------------------------------------------------------

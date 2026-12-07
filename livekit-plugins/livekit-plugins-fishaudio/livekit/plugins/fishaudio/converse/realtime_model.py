@@ -47,6 +47,10 @@ _MAX_INPUT_BUFFER_MS = 300
 _MAX_INPUT_BUFFER_BYTES = SAMPLE_RATE * 2 * _MAX_INPUT_BUFFER_MS // 1000
 # The same limit for audio waiting on a slow connection, so it cannot pile up behind a write.
 _MAX_UNSENT_AUDIO_FRAMES = _MAX_INPUT_BUFFER_MS // _FRAME_MS
+# Caller audio that arrived late leaves the audio after it waiting. When this much has been
+# waiting at every tick of a window, one more frame is sent to catch up.
+_INPUT_CUSHION_BYTES = 2 * _FRAME_BYTES
+_INPUT_CATCH_UP_TICKS = 10
 # Fish streams speech at playback pace in bursts, so playout starts behind this much silence.
 _JITTER_BUFFER_MS = 200
 # After this long without a forwarded frame the playout queue has drained.
@@ -118,6 +122,9 @@ class _Reply:
     """No more text may be sent under this ``reply_id``."""
     unsent_tail: str = ""
     """Text the LLM wrote after the wire stopped, kept in case the reply is resumed."""
+    continued_by: _Reply | None = None
+    """The reply that says the rest of this one after a cut. What the LLM writes from then
+    on goes to it."""
     message_sent: bool = False
     started: bool = False
     done: bool = False
@@ -350,6 +357,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._last_error = ""
 
         self._input_buf = bytearray()
+        # the least caller audio left waiting after a tick, over the ticks counted so far
+        self._input_floor_bytes = _MAX_INPUT_BUFFER_BYTES
+        self._input_floor_ticks = 0
         self._input_resampler: rtc.AudioResampler | None = None
         self._input_rate = SAMPLE_RATE
 
@@ -364,9 +374,6 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._conn_tag = utils.shortuuid("")
         self._turn_started_at: dict[str, float] = {}
         self._cut: _Cut | None = None
-        # the cut being picked up again, while its LLM finishes writing
-        self._resuming: _Cut | None = None
-        self._resume_atask: asyncio.Task[None] | None = None
         self._held_asides: list[tuple[str, float]] = []
         self._last_backchannel = ""
         self._caller_heard_at: float | None = None
@@ -507,7 +514,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         return fut
 
     def commit_audio(self) -> None:
-        pass  # caller audio is consumed continuously, there is no buffer to commit
+        # caller audio is consumed continuously, there is no buffer to commit
+        logger.warning(
+            "Fish Audio decides when the user's turn ends, commit_user_turn() has no effect"
+        )
 
     def clear_audio(self) -> None:
         # only audio not sent yet: Fish Audio has no way to discard a turn it is hearing
@@ -600,19 +610,15 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
         async def _pump_task() -> None:
             nonlocal unsent_audio_frames
-            silence = bytes(_FRAME_BYTES)
             loop = asyncio.get_running_loop()
             next_at = loop.time()
             while True:
                 # while the connection is not taking writes the audio stays in the input
                 # buffer, which keeps only the newest of it
                 if self._connected and unsent_audio_frames < _MAX_UNSENT_AUDIO_FRAMES:
-                    chunk = silence
-                    if len(self._input_buf) >= _FRAME_BYTES:
-                        chunk = bytes(self._input_buf[:_FRAME_BYTES])
-                        del self._input_buf[:_FRAME_BYTES]
-                    unsent_audio_frames += 1
-                    send_ch.send_nowait({"type": "audio", "data": chunk})
+                    for chunk in self._take_caller_audio():
+                        unsent_audio_frames += 1
+                        send_ch.send_nowait({"type": "audio", "data": chunk})
 
                 next_at += _FRAME_MS / 1000
                 delay = next_at - loop.time()
@@ -733,6 +739,34 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             frame["voice"] = {"reference_id": self._opts.voice}
         if is_given(self._opts.language):
             frame["language"] = self._opts.language
+        return frame
+
+    def _take_caller_audio(self) -> list[bytes]:
+        """The caller audio to send on one 20 ms tick."""
+        if len(self._input_buf) < _FRAME_BYTES:
+            # the caller's audio is late: silence keeps the session clock, and the audio
+            # that comes next is sent one frame behind
+            self._input_floor_bytes = _MAX_INPUT_BUFFER_BYTES
+            self._input_floor_ticks = 0
+            return [bytes(_FRAME_BYTES)]
+
+        frames = [self._take_caller_frame()]
+        self._input_floor_bytes = min(self._input_floor_bytes, len(self._input_buf))
+        self._input_floor_ticks += 1
+        if self._input_floor_ticks < _INPUT_CATCH_UP_TICKS:
+            return frames
+
+        if self._input_floor_bytes >= _INPUT_CUSHION_BYTES:
+            # more audio than the cushion waited through the whole window, so Fish Audio
+            # is hearing the caller late: an extra frame brings it back
+            frames.append(self._take_caller_frame())
+        self._input_floor_bytes = _MAX_INPUT_BUFFER_BYTES
+        self._input_floor_ticks = 0
+        return frames
+
+    def _take_caller_frame(self) -> bytes:
+        frame = bytes(self._input_buf[:_FRAME_BYTES])
+        del self._input_buf[:_FRAME_BYTES]
         return frame
 
     def _send(self, frame: dict[str, Any]) -> None:
@@ -1344,9 +1378,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             # one reply failed; the session itself still works
             self._emit_error(e, recoverable=True)
 
-        reply.llm_done = True
-        self._end_reply_text(reply)
-        self._maybe_close(reply)
+        self._finish_writing(reply)
 
     @utils.log_exceptions(logger=logger)
     async def _say_task(self, reply: _Reply, text: str | AsyncIterable[str]) -> None:
@@ -1362,11 +1394,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             # what was written so far is still said
             self._emit_error(e, recoverable=True)
 
-        reply.llm_done = True
-        self._end_reply_text(reply)
-        self._maybe_close(reply)
+        self._finish_writing(reply)
+
+    def _finish_writing(self, reply: _Reply) -> None:
+        writing: _Reply | None = reply
+        while writing is not None:
+            # a reply that was cut and picked up again ends with the reply that continues it
+            writing.llm_done = True
+            self._end_reply_text(writing)
+            self._maybe_close(writing)
+            writing = writing.continued_by
 
     def _on_tool_call(self, reply: _Reply, tool_call: llm.FunctionToolCall) -> None:
+        if reply.continued_by is not None:
+            self._on_tool_call(reply.continued_by, tool_call)
+            return
+
         call = llm.FunctionCall(
             call_id=tool_call.call_id,
             name=tool_call.name,
@@ -1385,6 +1428,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
     def _send_reply_text(self, reply: _Reply, text: str) -> None:
         if not text:
+            return
+        if reply.continued_by is not None:
+            self._send_reply_text(reply.continued_by, text)
             return
         if reply.wire_stopped:
             reply.unsent_tail += text
@@ -1455,6 +1501,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._chat_ctx.items.insert(index, message)
 
     def _resume_cut(self) -> None:
+        """Say the rest of the reply the caller cut, under a new reply."""
         cut = self._cut
         self._cut = None
         if cut is None or self._closing:
@@ -1462,49 +1509,15 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         if time.time() - cut.created_at > _CUT_RESUME_WINDOW:
             self._stop_writing(cut)
             return
-        previous = self._resuming
-        if previous is not None:
-            self._stop_writing(previous)
-        if self._resume_atask is not None:
-            self._resume_atask.cancel()
-        self._resuming = cut
-        self._resume_atask = self._create_task(self._resume_task(cut))
 
-    def _drop_cut(self) -> None:
-        """Forget the reply the caller cut: it is not picked up again."""
-        cut = self._cut
-        self._cut = None
-        if cut is not None:
-            self._stop_writing(cut)
-
-        resuming = self._resuming
-        self._resuming = None
-        if resuming is not None:
-            self._stop_writing(resuming)
-        if self._resume_atask is not None:
-            self._resume_atask.cancel()
-            self._resume_atask = None
-
-    def _stop_writing(self, cut: _Cut) -> None:
-        # the LLM kept writing in case the reply resumed
-        if cut.reply.llm_task is not None:
-            cut.reply.llm_task.cancel()
-
-    @utils.log_exceptions(logger=logger)
-    async def _resume_task(self, cut: _Cut) -> None:
-        llm_task = cut.reply.llm_task
-        if llm_task is not None and not llm_task.done():
-            # the LLM kept writing after the cut: what it adds belongs to the same reply
-            await asyncio.wait([llm_task])
-
-        if self._resuming is not cut or self._closing:
-            return
-        self._resuming = None
-
-        text = cut.unheard_text + cut.reply.unsent_tail
-        calls = cut.reply.held_calls
-        cut.reply.held_calls = []
-        if not text.strip() and not calls:
+        cut_reply = cut.reply
+        llm_task = cut_reply.llm_task
+        still_writing = llm_task is not None and not llm_task.done()
+        text = cut.unheard_text + cut_reply.unsent_tail
+        calls = cut_reply.held_calls
+        cut_reply.unsent_tail = ""
+        cut_reply.held_calls = []
+        if not still_writing and not text.strip() and not calls:
             return
 
         reply = self._new_reply(user_initiated=False)
@@ -1513,9 +1526,25 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._send_reply_text(reply, text)
         for call in calls:
             self._deliver_call(reply, call)
-        reply.llm_done = True
-        self._end_reply_text(reply)
-        self._maybe_close(reply)
+
+        if still_writing:
+            # the unheard text is said right away, and what the LLM adds follows it
+            cut_reply.continued_by = reply
+            reply.llm_task = llm_task
+            return
+        self._finish_writing(reply)
+
+    def _drop_cut(self) -> None:
+        """Forget the reply the caller cut: it is not picked up again."""
+        cut = self._cut
+        self._cut = None
+        if cut is not None:
+            self._stop_writing(cut)
+
+    def _stop_writing(self, cut: _Cut) -> None:
+        # the LLM kept writing in case the reply resumed
+        if cut.reply.llm_task is not None:
+            cut.reply.llm_task.cancel()
 
     def _take_held_asides(self) -> None:
         held = self._held_asides
