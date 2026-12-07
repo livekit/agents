@@ -296,6 +296,18 @@ def test_timestamp_options_are_sent_only_on_the_websocket_when_enabled():
     assert "use_normalized_timestamps" not in rest
 
 
+@pytest.mark.parametrize("language", ["ja", "tr", "hi"])
+def test_word_timestamps_stay_on_for_languages_beyond_en_de_es_fr(language, caplog):
+    from livekit.plugins.cartesia import TTS
+    from livekit.plugins.cartesia.tts import _to_cartesia_options
+
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-3", language=language)
+
+    assert tts.capabilities.aligned_transcript is True
+    assert _to_cartesia_options(tts._opts, streaming=True)["add_timestamps"] is True
+    assert not [r for r in caplog.records if "word_timestamps" in r.getMessage()]
+
+
 @pytest.mark.asyncio
 async def test_update_options_sets_timestamp_options():
     from livekit.plugins.cartesia import TTS

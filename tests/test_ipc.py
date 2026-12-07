@@ -337,7 +337,7 @@ async def test_proc_pool():
     jobs_to_start = 1
 
     for _ in range(jobs_to_start):
-        await pool.launch_job(_generate_fake_job())
+        await pool.launch_job(_generate_fake_job()).wait_for_launch()
 
     await _wait_for_elements(created_q, jobs_to_start)
     await _wait_for_elements(start_q, jobs_to_start)
@@ -417,6 +417,37 @@ async def test_slow_initialization():
         assert exitcode != 0, "process should have been killed"
 
 
+async def test_cancel_job_launch_before_task_starts():
+    pool = ipc.proc_pool.ProcPool(
+        job_executor_type=job.JobExecutorType.PROCESS,
+        initialize_process_fnc=_initialize_proc,
+        job_entrypoint_fnc=_job_entrypoint,
+        session_end_fnc=None,
+        simulation_end_fnc=None,
+        num_idle_processes=0,
+        initialize_timeout=10.0,
+        close_timeout=20.0,
+        session_end_timeout=300.0,
+        inference_executor=None,
+        memory_warn_mb=0,
+        memory_limit_mb=0,
+        http_proxy=None,
+        mp_ctx=mp.get_context("spawn"),
+        loop=asyncio.get_running_loop(),
+    )
+    proc = MagicMock(launch_job=AsyncMock())
+    pool.processes.append(proc)
+    pool._warmed_proc_queue.put_nowait(proc)
+
+    handle = pool.launch_job(_generate_fake_job())
+    assert handle.cancel()
+    await handle.wait_for_launch()
+
+    proc.launch_job.assert_not_awaited()
+    assert pool._warmed_proc_queue.get_nowait() is proc
+    assert not handle.cancel()
+
+
 async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
     """launch_job raises instead of hanging when every spawn fails to initialize."""
     mp_ctx = mp.get_context("spawn")
@@ -442,9 +473,9 @@ async def test_proc_pool_launch_job_raises_when_all_spawns_fail():
 
     try:
         with pytest.raises(RuntimeError, match="no process became available"):
-            await pool.launch_job(_generate_fake_job())
+            await pool.launch_job(_generate_fake_job()).wait_for_launch()
 
-        assert pool._jobs_waiting_for_process == 0
+        assert not pool._jobs_waiting_for_process
         assert len(pool.processes) == 0
     finally:
         await pool.aclose()
@@ -508,7 +539,7 @@ async def test_proc_pool_replaces_dead_idle_process():
         await _poll_until(_replenished, timeout=20.0)
         replacements = list(pool._warmed_proc_queue._queue)
 
-        await pool.launch_job(_generate_fake_job())
+        await pool.launch_job(_generate_fake_job()).wait_for_launch()
         assert len(launched) == 1
         assert launched[0] in replacements
     finally:
@@ -605,6 +636,59 @@ async def test_shutdown_callback_runs(
 
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert start_args.shutdown_counter.value == 1
+
+
+async def _job_entrypoint_failing_shutdown_callback(job_ctx: JobContext) -> None:
+    """One shutdown callback raises while another is still running."""
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _failing_shutdown() -> None:
+        raise RuntimeError("simulated shutdown callback failure")
+
+    async def _slow_shutdown() -> None:
+        await asyncio.sleep(0.5)
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_failing_shutdown)
+    job_ctx.add_shutdown_callback(_slow_shutdown)
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("trigger shutdown callbacks with one failing")
+
+
+@pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
+async def test_failing_shutdown_callback_does_not_cut_off_others(
+    executor_type: job.JobExecutorType,
+):
+    """Every shutdown callback runs to completion even when another one raises."""
+    if executor_type == job.JobExecutorType.PROCESS:
+        proc, start_args = _create_proc(
+            close_timeout=10.0,
+            mp_ctx=mp.get_context("spawn"),
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+    else:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(_generate_fake_job())
+        await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+        await asyncio.wait_for(proc.join(), timeout=30.0)
+
+        assert start_args.shutdown_counter.value == 1, (
+            "the healthy callback was cut off by a sibling callback raising"
+        )
+        assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    finally:
+        await proc.aclose()
 
 
 @pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
@@ -732,6 +816,22 @@ async def test_thread_shutdown_no_job():
 
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert start_args.shutdown_counter.value == 0, "shutdown_cb isn't called when there is no job"
+
+
+async def test_thread_launch_send_failure_clears_the_running_job():
+    proc, _ = _create_thread_proc(close_timeout=10.0)
+    proc._initialize_fut.set_result(None)
+
+    with (
+        patch.object(proc, "_pch", create=True),
+        patch.object(ipc.channel, "asend_message", side_effect=duplex_unix.DuplexClosed),
+        pytest.raises(duplex_unix.DuplexClosed),
+    ):
+        await proc.launch_job(_generate_fake_job())
+
+    assert proc.running_job is None
+    with pytest.raises(RuntimeError, match="job status not available"):
+        _ = proc.status
 
 
 async def test_thread_shutdown_no_job_join_before_ack_is_read():

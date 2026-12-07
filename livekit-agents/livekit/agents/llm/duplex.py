@@ -222,6 +222,12 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
         """Ask the model to speak now; its next speech is taken as the reply."""
         raise RealtimeError(f"{type(self).__name__} decides for itself when to speak")
 
+    def _send_unheard_results_note(self, note: str) -> None:
+        """Tell the model about results the user did not hear in full, to say when it next speaks.
+
+        The adapter calls this; a model without a channel for it ignores it.
+        """
+
     async def _update_session(
         self,
         *,

@@ -50,7 +50,7 @@ from .job import (
     JobRequest,
     RunningJobInfo,
 )
-from .log import DEV_LEVEL, logger
+from .log import DEV_LEVEL, _exception_log_fields, logger
 from .plugin import Plugin
 from .simulation import SimulationContext
 from .types import ATTRIBUTE_AGENT_NAME, NOT_GIVEN, NotGivenOr
@@ -297,7 +297,8 @@ class ServerOptions:
         load_threshold = ServerEnvOption.getvalue(self.load_threshold, devmode)
         if load_threshold > 1 and not devmode:
             logger.warning(
-                f"load_threshold in prod env must be less than 1, current value: {load_threshold}"
+                "load_threshold is invalid for production",
+                extra={"actual_threshold": load_threshold, "hint": "set load_threshold below 1"},
             )
 
 
@@ -419,6 +420,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._disconnected_at: float | None = None
         # set while the worker is registered on a connection
         self._registered = asyncio.Event()
+        self._job_launch_handles: dict[str, ipc.proc_pool.JobLaunchHandle] = {}
+        self._pending_reload_jobs: set[str] = set()
         self._http_server: http_server.HttpServer | None = None
 
         self._lock = asyncio.Lock()
@@ -778,7 +781,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         if os.path.isfile(file_path):
                             os.unlink(file_path)
                     except Exception as e:
-                        logger.warning(f"failed to remove {file_path}", exc_info=e)
+                        logger.debug(
+                            "failed to remove worker file",
+                            exc_info=e,
+                            extra={"path": str(file_path)},
+                        )
 
             if self._ws_url:
                 os.environ["LIVEKIT_URL"] = self._ws_url
@@ -849,15 +856,18 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if self._http_server is not None:
                 await self._http_server.start()
                 logger.info(
-                    f"HTTP server listening on {self._http_server.host}:{self._http_server.port}"
+                    "HTTP server listening",
+                    extra={"host": self._http_server.host, "port": self._http_server.port},
                 )
 
             if self._prometheus_server:
                 await self._prometheus_server.start()
                 logger.info(
-                    "Prometheus metrics exposed at http://%s:%s/metrics",
-                    self._prometheus_server.host,
-                    self._prometheus_server.port,
+                    "Prometheus metrics server listening",
+                    extra={
+                        "host": self._prometheus_server.host,
+                        "port": self._prometheus_server.port,
+                    },
                 )
 
             self._proc_pool.on("process_started", _update_job_status)
@@ -1098,7 +1108,16 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 fake_job=fake_job,
             )
 
-            await self._proc_pool.launch_job(running_info)
+            await self._launch_job(running_info)
+
+    async def _launch_job(self, info: RunningJobInfo) -> None:
+        job_id = info.job.id
+        handle = self._proc_pool.launch_job(info)
+        self._job_launch_handles[job_id] = handle
+        try:
+            await handle.wait_for_launch()
+        finally:
+            self._job_launch_handles.pop(job_id, None)
 
     async def aclose(self) -> None:
         async with self._lock:
@@ -1291,8 +1310,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 retry_count += 1
 
                 logger.warning(
-                    f"failed to connect to livekit, retrying in {retry_delay}s",
-                    extra={"retry_count": retry_count, "max_retry": self._max_retry, "error": e},
+                    "failed to connect to LiveKit; retrying",
+                    extra={
+                        "retry_count": retry_count,
+                        "max_retry": self._max_retry,
+                        **_exception_log_fields(e),
+                        "retry_delay_s": retry_delay,
+                    },
                 )
                 await asyncio.sleep(retry_delay)
             finally:
@@ -1366,13 +1390,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     ws_data = str(msg.data)
                     if len(ws_data) > 128:
                         ws_data = ws_data[:128] + f"...(+{len(ws_data) - 128} more)"
-                    logger.warning(
-                        "unexpected message type: %s",
-                        msg.type,
-                        extra={
-                            "type": msg.type.name,
-                            "ws_data": ws_data,
-                        },
+                    logger.debug(
+                        "ignored an unexpected worker message",
+                        extra={"message_type": msg.type.name},
                     )
                     continue
 
@@ -1391,12 +1411,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 elif which == "pong" and server_msg.pong.last_timestamp == ping_timestamp:
                     pong_received.set()
                 elif which == "termination":
-                    user_task = self._loop.create_task(
-                        self._handle_termination(server_msg.termination),
-                        name="agent_job_termination",
-                    )
-                    self._job_lifecycle_tasks.add(user_task)
-                    user_task.add_done_callback(self._job_lifecycle_tasks.discard)
+                    self._handle_termination(server_msg.termination)
 
         tasks = [
             asyncio.create_task(_ping_task()),
@@ -1457,48 +1472,64 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         # the server creates tokens only for jobs it knows run on this worker: tell it, in
         # MigrateJobRequest.jobs, on the connection the token requests use
         await self._registered.wait()
-        await self._report_active_jobs(jobs)
+        # Termination can arrive as soon as the server sees the migration.
+        job_ids = {aj.job.id for aj in jobs}
+        self._pending_reload_jobs.update(job_ids)
+        try:
+            await self._report_active_jobs(jobs)
+            for aj in jobs:
+                job_id = aj.job.id
+                if job_id not in self._pending_reload_jobs:
+                    continue
 
-        for aj in jobs:
-            logger.log(
-                DEV_LEVEL,
-                "reloading job",
-                extra={"job_id": aj.job.id, "agent_name": aj.job.agent_name},
-            )
-
-            # no secret to extend the original join token with: ask the server for a new
-            # one with the same claims. The server refuses video.agent, and the claims it
-            # does not know (iss, exp, ...) it drops.
-            claims = jwt.decode(aj.token, options={"verify_signature": False})
-            if sub := claims.pop("sub", ""):
-                claims.setdefault("identity", sub)
-            if isinstance(video := claims.get("video"), dict):
-                video.pop("agent", None)
-
-            try:
-                resp = await self._create_job_token(aj.job.id, json.dumps(claims))
-            except _JobTokenRefusedError as e:
-                # a self-hosted LiveKit server does not keep a job across a restart of its
-                # worker, so it has no token for it
-                logger.warning(
-                    "job ended on reload. reload is only supported when LiveKit API key "
-                    "and secret are defined",
-                    extra={"job_id": aj.job.id, "error": str(e)},
+                logger.log(
+                    DEV_LEVEL,
+                    "reloading job",
+                    extra={"job_id": job_id, "agent_name": aj.job.agent_name},
                 )
-                continue
-            except RuntimeError as e:
-                logger.warning(f"job ended on reload: {e}", extra={"job_id": aj.job.id})
-                continue
 
-            running_info = RunningJobInfo(
-                accept_arguments=aj.accept_arguments,
-                job=aj.job,
-                url=self._ws_url,
-                token=resp.token,
-                worker_id=aj.worker_id,
-                fake_job=aj.fake_job,
-            )
-            await self._proc_pool.launch_job(running_info)
+                # no secret to extend the original join token with: ask the server for a new
+                # one with the same claims. The server refuses video.agent, and the claims it
+                # does not know (iss, exp, ...) it drops.
+                claims = jwt.decode(aj.token, options={"verify_signature": False})
+                if sub := claims.pop("sub", ""):
+                    claims.setdefault("identity", sub)
+                if isinstance(video := claims.get("video"), dict):
+                    video.pop("agent", None)
+
+                try:
+                    resp = await self._create_job_token(job_id, json.dumps(claims))
+                except _JobTokenRefusedError as e:
+                    # a self-hosted LiveKit server does not keep a job across a restart of its
+                    # worker, so it has no token for it
+                    logger.warning(
+                        "job ended on reload. reload is only supported when LiveKit API key "
+                        "and secret are defined",
+                        extra={"job_id": job_id},
+                        exc_info=e,
+                    )
+                    continue
+                except RuntimeError as e:
+                    logger.warning("job ended on reload", extra={"job_id": job_id}, exc_info=e)
+                    continue
+                finally:
+                    pending = job_id in self._pending_reload_jobs
+                    self._pending_reload_jobs.discard(job_id)
+
+                if not pending:
+                    continue
+
+                running_info = RunningJobInfo(
+                    accept_arguments=aj.accept_arguments,
+                    job=aj.job,
+                    url=self._ws_url,
+                    token=resp.token,
+                    worker_id=aj.worker_id,
+                    fake_job=aj.fake_job,
+                )
+                await self._launch_job(running_info)
+        finally:
+            self._pending_reload_jobs.difference_update(job_ids)
 
     async def _reload_jobs(self, jobs: list[RunningJobInfo]) -> None:
         if self._token_mode:
@@ -1528,7 +1559,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 worker_id=aj.worker_id,
                 fake_job=aj.fake_job,
             )
-            await self._proc_pool.launch_job(running_info)
+            await self._launch_job(running_info)
 
     def _handle_register(self, reg: agent.RegisterWorkerResponse) -> None:
         self._id = reg.worker_id
@@ -1538,7 +1569,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "agent_name": self._agent_name,
                 "deployment": self._deployment,
                 "id": reg.worker_id,
-                "url": self._ws_url,
                 "region": reg.server_info.region,
                 "protocol": reg.server_info.protocol,
             },
@@ -1661,20 +1691,23 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
             wait_assignment = asyncio.Future[agent.JobAssignment]()
             self._pending_assignments[job_req.id] = wait_assignment
-            await self._queue_msg(availability_resp)
 
             # the job was accepted by the user, wait for the server assignment
             try:
-                await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
+                await self._queue_msg(availability_resp)
+                job_assign = await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
             except asyncio.TimeoutError:
-                self._pending_assignments.pop(job_req.id, None)
                 logger.warning(
-                    f"assignment for job {job_req.id} timed out",
-                    extra={"job_request": job_req, "agent_name": self._agent_name},
+                    "job assignment timed out; skipping the job",
+                    extra={"agent_name": self._agent_name, "job_id": job_req.id},
                 )
                 raise AssignmentTimeoutError() from None
+            finally:
+                pending = self._pending_assignments.pop(job_req.id, None)
 
-            job_assign = wait_assignment.result()
+            if pending is None:
+                return
+
             running_info = RunningJobInfo(
                 accept_arguments=args,
                 job=msg.job,
@@ -1690,7 +1723,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 assigned_mono=time.monotonic(),
             )
 
-            await self._proc_pool.launch_job(running_info)
+            try:
+                await self._launch_job(running_info)
+            except Exception:
+                update = agent.UpdateJobStatus(job_id=job_req.id, status=agent.JobStatus.JS_FAILED)
+                with contextlib.suppress(utils.aio.ChanClosed):
+                    await self._queue_msg(agent.WorkerMessage(update_job=update))
+                raise
 
         job_req = JobRequest(job=msg.job, on_reject=_on_reject, on_accept=_on_accept)
 
@@ -1745,22 +1784,32 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "enable_recording": assignment.job.enable_recording,
             },
         )
-        if assignment.job.id in self._pending_assignments:
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut = self._pending_assignments.pop(assignment.job.id)
-                fut.set_result(assignment)
+        pending = self._pending_assignments.get(assignment.job.id)
+        if pending is not None and not pending.done():
+            pending.set_result(assignment)
         else:
             logger.warning(
                 "received assignment for an unknown job",
                 extra={"job": MessageToDict(assignment.job), "agent_name": self._agent_name},
             )
 
-    async def _handle_termination(self, msg: agent.JobTermination) -> None:
-        proc = self._proc_pool.get_by_job_id(msg.job_id)
-        if not proc:
-            # safe to ignore
+    def _handle_termination(self, msg: agent.JobTermination) -> None:
+        self._pending_reload_jobs.discard(msg.job_id)
+        pending = self._pending_assignments.get(msg.job_id)
+        if pending is not None and pending.done() and not pending.cancelled():
+            # Assignment arrived, but the job request task has yet to hand it to the pool.
+            self._pending_assignments.pop(msg.job_id)
             return
-        await proc.aclose()
+
+        handle = self._job_launch_handles.get(msg.job_id)
+        if handle is not None and handle.cancel():
+            return
+
+        proc = self._proc_pool.get_by_job_id(msg.job_id)
+        if proc is not None:
+            task = self._loop.create_task(proc.aclose(), name="agent_job_termination")
+            self._job_lifecycle_tasks.add(task)
+            task.add_done_callback(self._job_lifecycle_tasks.discard)
 
     async def _update_worker_status(self) -> None:
         job_cnt = len(self.active_jobs)

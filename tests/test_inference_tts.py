@@ -311,6 +311,84 @@ def test_session_create_maps_fallback_models_exactly(
     }
 
 
+@pytest.mark.parametrize(
+    "model", ["google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts"]
+)
+def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
+    tts = _make_tts(model, voice="Kore", extra_kwargs={"style": "calm and warm"})
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["model"] == model
+    assert payload["voice"] == "Kore"
+    assert payload["extra"] == {"style": "calm and warm"}
+
+
+def test_session_create_sends_rime_custom_lexicon_as_extra() -> None:
+    extra = {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]}
+    tts = _make_tts(
+        "rime/coda",
+        extra_kwargs=extra,
+        fallback=FallbackModel(model="rime/coda", voice="", extra_kwargs=extra),
+    )
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["extra"] == extra
+    assert payload["fallback"]["models"][0]["extra"] == extra
+
+
+@pytest.mark.parametrize(
+    ("model", "key"),
+    [
+        ("google/gemini-3.8-flash-tts", "gemini"),
+        ("google/gemini-3.8-flash-lite-tts", "gemini"),
+        ("google/some-future-tts", ""),
+    ],
+)
+def test_gemini_models_use_the_gemini_markup(model: str, key: str) -> None:
+    assert _make_tts(model).markup._provider_key() == key
+
+
+async def test_gemini_expression_markers_ride_each_transcripts_style() -> None:
+    tts = _make_tts("google/gemini-3.8-flash-tts", extra_kwargs={"style": "warm"})
+    tts._set_expressive(True)
+    websocket = _FakeWebSocket(
+        [{"type": "session.created", "session_id": "s"}, _AUDIO, {"type": "done"}]
+    )
+    tts._pool = _FakePool(websocket)  # type: ignore[assignment]
+
+    async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=1.0)) as stream:
+        stream.push_text(
+            '<expr type="expression" label="thoughtful"/> <expr type="sound" label="chuckle"/>'
+            " Sienna? Okay. Let me check. "
+            '<expr type="expression" label="wistful"/> What is on your mind?'
+        )
+        stream.end_input()
+        _ = [event async for event in stream]
+
+    packets = [p for p in websocket.sent if p["type"] == "input_transcript"]
+    # the marker leaves the words; the inline sound stays, lowered to Gemini's tag
+    assert [(p["transcript"], p["extra"]) for p in packets] == [
+        ("<chuckle> Sienna? Okay. Let me check. ", {"style": "warm, thoughtful"}),
+        ("What is on your mind? ", {"style": "warm, wistful"}),
+    ]
+
+
+def test_gemini_packets_clear_the_style_on_an_unmarked_span() -> None:
+    packets = inference_tts._gemini_packets('Hi. <expr type="expression" label="sad"/> Sorry.', {})
+    # the gateway keeps the last style sent, so the span without a marker names it empty
+    assert packets == [("Hi.", {"style": ""}), ("Sorry.", {"style": "sad"})]
+
+
+def test_gemini_packets_keep_the_base_style_when_a_marker_would_overflow() -> None:
+    base = "x" * 995
+    packets = inference_tts._gemini_packets(
+        '<expr type="expression" label="cheerful"/> Hello.', {"style": base}
+    )
+    assert packets == [("Hello.", {"style": base})]
+
+
 def _fallback_notice(**overrides: Any) -> dict[str, Any]:
     return {
         "type": "fallback_activated",
@@ -492,6 +570,41 @@ async def test_inference_tts_streams_words_for_plain_gradium_speech(
         expected = (
             ["Hello, ", "how ", "are ", "you? "] if stream_words else ["Hello, how are you? "]
         )
+        assert packets == expected
+    finally:
+        await tts.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # "1 234,56 €" groups the digits with U+202F and keeps the currency attached with
+        # U+00A0; the first chunk ends right after a no-break space
+        (
+            ["Votre solde est de 1\u202f", "234,56\u00a0€."],
+            ["Votre ", "solde ", "est ", "de ", "1\u202f234,56\u00a0€. "],
+        ),
+        # a CJK reply has no spaces between words, so it streams by clause
+        (["你好，", "世界。"], ["你好， ", "世界。 "]),
+    ],
+)
+async def test_inference_tts_streams_gradium_words_as_written(
+    chunks: list[str], expected: list[str]
+) -> None:
+    gateway = _Gateway()
+    tts = _make_tts("gradium/default", http_session=gateway)
+    try:
+        async with tts.stream() as stream:
+            for chunk in chunks:
+                stream.push_text(chunk)
+            stream.end_input()
+            _ = [event async for event in stream]
+        packets = [
+            event["transcript"]
+            for event in gateway.sockets[0].sent
+            if event["type"] == "input_transcript"
+        ]
         assert packets == expected
     finally:
         await tts.aclose()

@@ -262,7 +262,9 @@ class TcpSessionTransport(SessionTransport):
 
         length = struct.unpack(">I", header)[0]
         if length > _TCP_MAX_MESSAGE_SIZE:
-            logger.error("TCP message too large: %d bytes", length)
+            logger.error(
+                "TCP session message exceeded its size limit", extra={"message_bytes": length}
+            )
             raise StopAsyncIteration
 
         try:

@@ -51,6 +51,7 @@ from pydantic import BaseModel
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIError, llm, utils
 from livekit.agents.llm._realtime.openai_utils import _ItemIdMap
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -761,9 +762,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             return
         self._unsupported_tool_type_warned = True
         logger.warning(
-            "%d tool(s) were dropped from the Boson realtime session: only function tools "
-            "are supported on the wire. The model will not see them.",
-            dropped,
+            "dropped tools unsupported by the Boson realtime model",
+            extra={"dropped_tool_count": dropped},
         )
 
     def _warn_unsupported_item_role_once(self) -> None:
@@ -773,7 +773,7 @@ class RealtimeSession(openai_rt.RealtimeSession):
         logger.warning(
             "Boson realtime API only stores assistant/user conversation items; "
             "system/developer chat items are dropped from update_chat_ctx() syncing. "
-            "Use session-level instructions for persistent directives."
+            "Use session-level instructions for persistent directives"
         )
 
     def _create_update_chat_ctx_events(
@@ -894,11 +894,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             # the model's view entirely, and the remote mirror with it, until a
             # later sync gives it text again.
             logger.warning(
-                "%d item(s) the server was holding are being deleted rather than updated; "
-                "their new content has no text this client can send. Each returns on a "
-                "later sync once it has text again",
-                len(unrecreatable_updates),
-                extra={"item_ids": unrecreatable_updates},
+                "deleting Boson conversation items that cannot be updated",
+                extra={"item_ids": unrecreatable_updates, "item_count": len(unrecreatable_updates)},
             )
         return events
 
@@ -949,11 +946,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             previous_item_id = item.id
         if unrecreatable:
             logger.warning(
-                "reordering the conversation dropped %d item(s) the server was holding "
-                "that this client cannot resend; each returns on a later sync once its "
-                "transcript arrives",
-                len(unrecreatable),
-                extra={"item_ids": unrecreatable},
+                "reordered the Boson conversation; items that cannot be resent may be missing",
+                extra={"item_ids": unrecreatable, "dropped_item_count": len(unrecreatable)},
             )
         return events
 
@@ -1209,7 +1203,7 @@ class RealtimeSession(openai_rt.RealtimeSession):
         logger.warning(
             "Boson realtime API does not apply per-response tools/tool_choice; "
             "they are ignored by generate_reply(). Use update_tools() / "
-            "update_options(tool_choice=...) to scope them yourself."
+            "update_options(tool_choice=...) to scope them yourself"
         )
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
@@ -1223,7 +1217,7 @@ class RealtimeSession(openai_rt.RealtimeSession):
         """
         if not self._video_unsupported_warned:
             self._video_unsupported_warned = True
-            logger.warning("Boson RealtimeModel does not support video input; frames are ignored.")
+            logger.warning("Boson RealtimeModel does not support video input; frames are ignored")
 
     def interrupt(self) -> None:
         """Stop the reply in progress.
@@ -1236,7 +1230,7 @@ class RealtimeSession(openai_rt.RealtimeSession):
             return
         if self._suppress_next_response_cancel:
             self._suppress_next_response_cancel = False
-            logger.debug("Skipping duplicate response.cancel after server-side VAD interruption.")
+            logger.debug("skipping duplicate response.cancel after server-side VAD interruption")
             return
         event: dict[str, Any] = {
             "type": "response.cancel",
@@ -1455,8 +1449,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             # always None here, because Boson's lives in _boson_opts and is sent
             # separately. Reading the base's copy would silently never match.
             logger.debug(
-                "Ignoring empty commit; server VAD had already committed the turn",
-                extra={"lk.pii.error": error, "event_id": event_id},
+                "ignoring empty commit; server VAD had already committed the turn",
+                extra={ATTR_LK_ERROR: error, "event_id": event_id},
             )
             return
 
@@ -1471,8 +1465,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             # fallback below, never blanket-fail every pending future for an
             # error that cannot be correlated to one.
             logger.debug(
-                "Ignoring non-fatal Boson realtime error",
-                extra={"lk.pii.error": error, "event_id": event_id},
+                "ignoring non-fatal Boson realtime error",
+                extra={ATTR_LK_ERROR: error, "event_id": event_id},
             )
             if event_id and event_id in self._response_created_futures:
                 self._fail_response_created_futures(
@@ -1491,10 +1485,10 @@ class RealtimeSession(openai_rt.RealtimeSession):
                 rejected_item_id = error.get("item_id")
                 if not rejected_item_id:
                     logger.warning(
-                        "Could not determine which conversation item an "
+                        "could not determine which conversation item an "
                         "invalid_previous_item_id error refers to; "
-                        "update_chat_ctx() will report it as a timeout instead.",
-                        extra={"lk.pii.error": error},
+                        "update_chat_ctx() will report it as a timeout instead",
+                        extra={ATTR_LK_ERROR: error},
                     )
                     return
                 fut = self._item_create_future.get(rejected_item_id)
@@ -1516,9 +1510,8 @@ class RealtimeSession(openai_rt.RealtimeSession):
             # announce a recovery in the window before the close contradicts it.
             # A refusal sent without a close is handled by the same branch.
             logger.error(
-                "%s refused service",
-                self._realtime_model._provider_label,
-                extra={"lk.pii.error": error},
+                "realtime provider refused service",
+                extra={ATTR_LK_ERROR: error, "provider": self._realtime_model._provider_label},
             )
             raise APIError(message=message, body=error, retryable=False)
 

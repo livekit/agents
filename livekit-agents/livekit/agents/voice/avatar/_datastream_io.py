@@ -223,7 +223,7 @@ class DataStreamAudioOutput(AudioOutput):
         super().pause()
         logger.warning(
             "pause is not supported by DataStreamAudioOutput, "
-            "disable `AgentSession.resume_false_interruption` if you are using an avatar plugin."
+            "disable `AgentSession.resume_false_interruption` if you are using an avatar plugin"
         )
 
     async def _clear_buffer_task(self, pushed_duration: float, captured_segments: int) -> None:
@@ -493,7 +493,7 @@ class DataStreamAudioReceiver(AudioReceiver):
 
             retry_count = 0  # TODO: use retry logic in rust
             while retry_count < self._rpc_max_retries:
-                logger.debug(f"notifying {method}", extra={"payload": payload})
+                logger.debug("sending avatar playback notification", extra={"rpc_method": method})
                 try:
                     await self._room.local_participant.perform_rpc(
                         destination_identity=self._remote_participant.identity,
@@ -511,13 +511,17 @@ class DataStreamAudioReceiver(AudioReceiver):
                             break
 
                     if retry_count == self._rpc_max_retries - 1:
-                        logger.error(
-                            f"failed to call {method} after {retry_count + 1} retries",
-                            exc_info=e,
-                        )
                         raise
                     retry_count += 1
-                    logger.warning(f"failed to call {method}, retrying...")
+                    logger.warning(
+                        "failed to send avatar playback notification; retrying",
+                        extra={
+                            "rpc_method": method,
+                            "attempt": retry_count,
+                            "max_attempts": self._rpc_max_retries,
+                        },
+                        exc_info=e,
+                    )
                     await asyncio.sleep(0.1)
 
     @utils.log_exceptions(logger=logger)
@@ -615,9 +619,8 @@ class DataStreamAudioReceiver(AudioReceiver):
                     else (f"idle for {STREAM_IDLE_TIMEOUT:g}s")
                 )
                 logger.warning(
-                    "audio stream ended before its trailer arrived (%s)",
-                    reason,
-                    extra={"stream_id": reader.info.stream_id},
+                    "audio stream ended before its trailer arrived",
+                    extra={"stream_id": reader.info.stream_id, "reason": reason},
                 )
                 return
         finally:
