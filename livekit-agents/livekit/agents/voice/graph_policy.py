@@ -92,9 +92,9 @@ async def improve_policy(
                 and score.quality > best.quality):
             winner, best = policy, score
     old = await evaluate(baseline, heldout)
-    new = await evaluate(winner, heldout)
+    new = old if winner == baseline else await evaluate(winner, heldout)
     accepted = (
-        new.quality > old.quality and new.coverage >= old.coverage
+        winner != baseline and new.quality > old.quality and new.coverage >= old.coverage
         and new.p95_ms <= min(old.p95_ms, latency_budget_ms)
     )
     return Recommendation(version, baseline, winner, old, new, accepted, evaluated)

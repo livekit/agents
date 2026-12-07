@@ -41,3 +41,24 @@ async def test_heldout_regression_is_rejected():
         await improve_policy(
             baseline, train_cases=["a"], heldout_cases=["a"], evaluate=evaluate,
         )
+
+
+@pytest.mark.asyncio
+async def test_unchanged_policy_cannot_pass_noisy_holdout():
+    baseline = RetrievalPolicy(2, 16, 0.5)
+    heldout_calls = 0
+
+    async def evaluate(policy, cases):
+        nonlocal heldout_calls
+        if cases == ("b",):
+            heldout_calls += 1
+            return Score(0.4 if heldout_calls == 1 else 0.9, 1, 50)
+        return Score(0.5, 1, 50)
+
+    report = await improve_policy(
+        baseline, train_cases=["a"], heldout_cases=["b"], evaluate=evaluate,
+    )
+    assert report.candidate == baseline
+    assert report.candidate_score == report.baseline_score
+    assert not report.accepted
+    assert heldout_calls == 1
