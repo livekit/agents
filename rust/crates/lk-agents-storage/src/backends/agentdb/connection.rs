@@ -46,8 +46,9 @@ use lk_agents_abi::storage::thread::{RETRY_MAX_BACKOFF, RETRY_MIN_BACKOFF};
 // which no pool takes back. The read loop never waits on a caller: each request's answers queue
 // in a channel sized for every answer its window allows, and a request whose answers overrun it
 // is cancelled. A batch's window is its whole result, which the read loop credits as it queues
-// it: a batch that wrote says it committed before its results, so a cut in them leaves it applied. Outgoing frames queue for the socket's writer, which sends them in order; a
-// request's caller waits until its own frame is sent, a credit or cancel is queued and forgotten.
+// it, so a caller slow to read never stalls the server. Outgoing frames queue for the socket's
+// writer, which sends them in order; a request's caller waits until its own frame is sent, a
+// credit or cancel is queued and forgotten.
 
 type WsRead = futures_util::stream::SplitStream<RawWebSocket>;
 type WsSink = futures_util::stream::SplitSink<RawWebSocket, Message>;
