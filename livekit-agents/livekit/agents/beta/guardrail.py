@@ -245,6 +245,10 @@ class DecisionGuardrail:
     ) -> Callable[[_AgentTurnHandlerT], _AgentTurnHandlerT]:
         """Check each complete agent message, after it was spoken.
 
+        A closing session waits for the checks still running, so a handler must not
+        await ``session.aclose()``: the close would wait for that handler until the
+        check times out.
+
         Args:
             decisions: Evaluated together in one request per message.
             input: ``"turn"`` sends the message; ``"history"`` sends the conversation
