@@ -309,6 +309,7 @@ async def test_canceling_the_top_task_cancels_its_lower_desks_task(delegation: D
         assert await call.hear() == CANCELLED
 
 
+# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_on_a_call(
     delegation: Delegation,
 ) -> None:
