@@ -325,6 +325,38 @@ async def test_aws_transcript_after_idle_restart_uses_new_audio_offset(
         await provider.aclose()
 
 
+@pytest.mark.virtual_time
+async def test_aws_stream_accepts_audio_after_repeated_idle_timeouts(monkeypatch):
+    provider, stream, transport = _make_stream(monkeypatch, max_retry=1)
+    errors = []
+    provider.on("error", errors.append)
+    original_anext = _FakeOutputStream.__anext__
+    frame = _frame(100)
+
+    async def receive(output):
+        if len(transport.configs) <= 2:
+            await asyncio.sleep(15)
+            raise aws_stt.BadRequestException(
+                "Your request timed out because no new audio was received for 15 seconds."
+            )
+        stream.push_frame(frame)
+        stream.end_input()
+        return await original_anext(output)
+
+    monkeypatch.setattr(_FakeOutputStream, "__anext__", receive)
+    try:
+        events = [event async for event in stream]
+        assert any(event.type == stt.SpeechEventType.RECOGNITION_USAGE for event in events)
+        assert [event.value.audio_chunk for event in transport.input_stream.events] == [
+            frame.data.tobytes(),
+            b"",
+        ]
+        assert not errors
+    finally:
+        await stream.aclose()
+        await provider.aclose()
+
+
 @pytest.mark.parametrize("processing", [False, True])
 async def test_idle_timeouts_obey_retry_limit(monkeypatch, processing):
     provider, stream, transport = _make_stream(monkeypatch, max_retry=2)
@@ -343,6 +375,30 @@ async def test_idle_timeouts_obey_retry_limit(monkeypatch, processing):
         with pytest.raises(APIConnectionError):
             await asyncio.wait_for(stream._task, 1)
         assert len(transport.configs) == (3 if processing else 1)
+    finally:
+        await stream.aclose()
+        await provider.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_aws_stream_times_out_when_recently_sent_audio_is_not_received(monkeypatch):
+    provider, stream, transport = _make_stream(monkeypatch)
+
+    async def receive(output):
+        await asyncio.sleep(14)
+        stream.push_frame(_frame(100))
+        await transport.input_stream.event_sent.wait()
+        await asyncio.sleep(1)
+        raise aws_stt.BadRequestException(
+            "Your request timed out because no new audio was received for 15 seconds."
+        )
+
+    monkeypatch.setattr(_FakeOutputStream, "__anext__", receive)
+    try:
+        with pytest.raises(APIConnectionError, match="AWS Transcribe stream timed out"):
+            async for _ in stream:
+                pass
+        assert len(transport.configs) == 1
     finally:
         await stream.aclose()
         await provider.aclose()
