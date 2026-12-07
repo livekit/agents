@@ -15,7 +15,7 @@ async def test_bolt_contract_consent_and_scope():
     driver.session.return_value.__aenter__.return_value = session
     result = AsyncMock()
     session.run.return_value = result
-    memory = HydraDBMemory(driver, graph_id="memory-test")
+    memory = HydraDBMemory(driver, graph_id="memory-test", cypher_engine="legacy")
     fact = DurableFact(200, "prefers", "email", "approved-1", int(time.time()) + 100)
     with pytest.raises(PermissionError):
         await memory.remember(100, fact, consent=False)
@@ -40,3 +40,22 @@ async def test_bolt_contract_consent_and_scope():
     assert "DETACH DELETE f" in session.run.call_args.args[0]
     assert session.run.call_args.kwargs == {"scope": 100, "fact": 200}
     driver.session.assert_called_with(database="memory-test")
+
+
+@pytest.mark.parametrize("engine", ["datafusion", "experimental", "unknown", ""])
+def test_hydradb_memory_rejects_unverified_engines(engine):
+    driver = MagicMock()
+    with pytest.raises(ValueError, match="legacy Cypher engine"):
+        HydraDBMemory(driver, graph_id="memory-test", cypher_engine=engine)
+    driver.session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_forget_surfaces_server_deletion_failure():
+    driver = MagicMock()
+    session = AsyncMock()
+    driver.session.return_value.__aenter__.return_value = session
+    session.run.side_effect = RuntimeError("DETACH DELETE unsupported")
+    memory = HydraDBMemory(driver, graph_id="memory-test", cypher_engine="legacy")
+    with pytest.raises(RuntimeError, match="DETACH DELETE unsupported"):
+        await memory.forget(100, 200)

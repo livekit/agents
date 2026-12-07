@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -31,9 +31,18 @@ class HydraDBMemory:
     authorize scope and fact ownership and never reuse IDs for different data.
     Expiry controls recall, not physical retention. The app owns deletion
     policy and credentials. No automatic conversation recording.
+
+    The operator must confirm that every serving node uses the legacy Cypher
+    engine and run the documented disposable-graph deletion smoke test before
+    deployment. DataFusion does not support DETACH DELETE. The Bolt client
+    cannot attest the server's actual engine; recheck after configuration changes.
     """
 
-    def __init__(self, driver: Any, *, graph_id: str) -> None:
+    def __init__(
+        self, driver: Any, *, graph_id: str, cypher_engine: Literal["legacy"]
+    ) -> None:
+        if cypher_engine != "legacy":
+            raise ValueError("HydraDB memory requires the legacy Cypher engine")
         if not graph_id:
             raise ValueError("graph ID required")
         self._driver = driver
@@ -92,6 +101,7 @@ class HydraDBMemory:
 
         Requires exclusive fact ownership (no shared fact nodes). Deleting
         an unknown ID is a no-op. External backups/retention are not erased.
+        A server that rejects deletion raises; callers must not report success.
         """
         _identity(scope_id)
         _identity(fact_id)
