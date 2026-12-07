@@ -105,6 +105,11 @@ def test_assemblyai_claims_aligned_transcript_unless_turned_off(
     assert tts.capabilities.aligned_transcript is expected
 
 
+@pytest.mark.parametrize("model", ["rime", "rime/coda", "rime/mistv3"])
+def test_rime_claims_aligned_transcript(model: str) -> None:
+    assert _make_tts(model).capabilities.aligned_transcript is True
+
+
 class _FakeWebSocket:
     def __init__(self, messages: list[dict[str, Any]]) -> None:
         self._messages = deque(messages)
@@ -162,6 +167,8 @@ async def _synthesize(tts: TTS, messages: list[dict[str, Any]], text: str) -> li
         ("cartesia/sonic-3", {"add_timestamps": True}, ["hello", "world."]),
         # the gateway already appends assemblyai's separator, so words pass through verbatim
         ("assemblyai/assemblyai-tts-1", {"word_timestamps": True}, ["hello ", "world. "]),
+        # and rime's
+        ("rime/coda", {}, ["hello ", "world. "]),
     ],
 )
 async def test_alignment_words_keep_one_separator(
