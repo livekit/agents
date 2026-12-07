@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import types
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -371,8 +372,19 @@ class DecisionGuardrail:
     ) -> list[_Check]:
         """The enabled checks on ``hook``, or every check registered with ``handler``."""
         if handler is not None:
-            # ==, not is: every access to a bound method makes a new object
-            return [check for check in self._checks if check.handler == handler]
+            # is, not ==: two handlers that compare equal are still two checks. A bound
+            # method is a new object on every access, so it matches on its two parts
+            return [
+                check
+                for check in self._checks
+                if check.handler is handler
+                or (
+                    isinstance(handler, types.MethodType)
+                    and isinstance(check.handler, types.MethodType)
+                    and check.handler.__self__ is handler.__self__
+                    and check.handler.__func__ is handler.__func__
+                )
+            ]
         return [check for check in self._checks if check.enabled and check.hook == hook]
 
     def _take_turn(self) -> dict[int, _EagerEvaluation]:

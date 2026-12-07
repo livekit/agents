@@ -390,32 +390,36 @@ async def test_manual_realtime_commit_without_a_transcript_follows_on_error(
             assert rt_session.generate_reply_calls == 0
 
 
+class ObservingHooks:
+    """Turn hooks that only observe the turns, as AMD's do once it has a verdict."""
+
+    reply_instructions = None
+    gates_replies = False
+
+    def __init__(self) -> None:
+        self.committed: list[str] = []
+
+    def on_user_turn_committed(self, transcript: str, end_of_turn_delay: float | None) -> Any:
+        self.committed.append(transcript)
+        return self
+
+    def on_user_turn_completed(self) -> None:
+        pass
+
+    def on_reply_generation(self, tools: list[Any]) -> list[Any]:
+        return tools
+
+    async def should_reply(self, chat_ctx: Any) -> bool:
+        return True
+
+    def on_agent_turn_committed(self, handle: Any) -> None:
+        pass
+
+
 async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() -> None:
     from livekit.agents import AgentSession
 
     from .fake_realtime import FakeRealtimeModel
-
-    committed: list[str] = []
-
-    class ObservingHooks:
-        reply_instructions = None
-        gates_replies = False
-
-        def on_user_turn_committed(self, transcript: str, end_of_turn_delay: float | None) -> Any:
-            committed.append(transcript)
-            return self
-
-        def on_user_turn_completed(self) -> None:
-            pass
-
-        def on_reply_generation(self, tools: list[Any]) -> list[Any]:
-            return tools
-
-        async def should_reply(self, chat_ctx: Any) -> bool:
-            return True
-
-        def on_agent_turn_committed(self, handle: Any) -> None:
-            pass
 
     model = FakeRealtimeModel()
     async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
@@ -426,16 +430,60 @@ async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() 
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
-        session._turn_hooks = ObservingHooks()  # type: ignore[assignment]
+        hooks = ObservingHooks()
+        session._turn_hooks = hooks  # type: ignore[assignment]
         rt_session = model.active_session
         assert await asyncio.wait_for(session.commit_user_turn(), timeout=5.0) == ""
         for _ in range(50):
             await asyncio.sleep(0)
         # hooks that only observe (AMD) still get the turn, and the guardrail still holds
         # the reply: without a transcript, on_error="block" applies
-        assert committed == [""]
+        assert hooks.committed == [""]
         assert rt_session.committed
         assert rt_session.generate_reply_calls == 0
+
+
+@pytest.mark.parametrize("transcript, replies", [("hello there", 1), ("you idiot", 0)])
+async def test_manual_realtime_commit_with_an_stt_is_checked_when_turn_hooks_only_observe(
+    transcript: str, replies: int
+) -> None:
+    from livekit.agents import AgentSession, LanguageCode, stt
+
+    from .fake_realtime import FakeRealtimeModel, fake_capabilities
+    from .fake_stt import FakeSTT
+    from .fake_vad import FakeVAD
+
+    model = FakeRealtimeModel(
+        capabilities=fake_capabilities(turn_detection=False, user_transcription=False)
+    )
+    async with AgentSession(
+        llm=model, stt=FakeSTT(), vad=FakeVAD(), turn_handling={"turn_detection": "manual"}
+    ) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse() if ev.get("flag") else None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        hooks = ObservingHooks()
+        session._turn_hooks = hooks  # type: ignore[assignment]
+        rt_session = model.active_session
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        await recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(text=transcript, language=LanguageCode("en"))],
+            )
+        )
+        assert await asyncio.wait_for(session.commit_user_turn(), timeout=5.0) == transcript
+        await asyncio.sleep(2.0)  # virtual time: past the endpointing delay
+        # with an STT the end of the turn hands the transcript to the hooks, and the
+        # guardrail checks that transcript before the realtime model may reply
+        assert hooks.committed == [transcript]
+        assert rt_session.committed
+        assert rt_session.generate_reply_calls == replies
 
 
 async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_scheduled(

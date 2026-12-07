@@ -434,6 +434,32 @@ async def test_update_options_finds_a_bound_method() -> None:
         guardrail.update_options(Checks().before_reply, enabled=True)
 
 
+async def test_update_options_leaves_an_equal_handler_alone() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    class Check:
+        def __init__(self, say: str) -> None:
+            self.say = say
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Check)
+
+        def __hash__(self) -> int:
+            return 0
+
+        def __call__(self, ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say=self.say) if ev.get("abusive", 0.0) > 0.5 else None
+
+    first, second = Check("first"), Check("second")
+    assert first == second
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(first)
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(second)
+    guardrail.update_options(first, enabled=False)
+    assert await _run_user_turn(session, "you idiot") == BlockResponse(say="second")
+
+
 async def _no_block(block: BlockResponse) -> None:
     raise AssertionError("unexpected block")
 
