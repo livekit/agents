@@ -108,3 +108,40 @@ async def test_completed_delivery_tag_emits_before_flush() -> None:
         assert token.token == first
     finally:
         await stream.aclose()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "If x<y, that's only possible here.",
+        "If x<y, that's only possible here when x<3.",
+        "If x<y that's possible.",
+        'If x<y, "yes" is the answer.',
+    ],
+)
+def test_compact_comparisons_with_prose_quotes_are_not_markup(text: str) -> None:
+    assert not _has_unclosed_xml_tags(text)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_whitespace_around_attribute_assignment_preserves_delimiters(quote: str) -> None:
+    partial = f"<expr label = {quote}First >5, then <b>"
+    complete = f"{partial}{quote}/>"
+    assert _has_unclosed_xml_tags(partial)
+    assert not _has_unclosed_xml_tags(complete)
+    assert _XML_TAG_RE.fullmatch(complete) is not None
+
+
+@pytest.mark.asyncio
+async def test_compact_comparisons_and_delivery_tags_emit_before_flush() -> None:
+    stream = BufferedTokenStream(
+        tokenize_fnc=_split_sentences, min_token_len=1, min_ctx_len=1, xml_aware=True
+    )
+    first = "If x<y, that's only possible here when x<3."
+    second = '<expr type="expression" label="Calm"/> The next step is substitution.'
+    try:
+        stream.push_text(first + " " + second + " Try it now.")
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).token == first
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).token == second
+    finally:
+        await stream.aclose()
