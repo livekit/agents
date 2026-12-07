@@ -185,7 +185,8 @@ class _SessionClock:
         before it, such as a resampler's tail released on flush: it continues that
         audio's run however late it is enqueued.
 
-        Save the current connection's first-frame timestamp before pruning its run.
+        A run is pruned only once all of its audio has been dequeued. Save the current
+        connection's first-frame timestamp before pruning its run.
         """
         position = self._enqueued_duration
         self._enqueued_duration += duration
@@ -245,7 +246,13 @@ class _SessionClock:
         self._runs.append(
             _InputRun(pushed_duration=position, started_at=started_at, settled=settled)
         )
-        while len(self._runs) > 1 and self._runs[1].started_at < started_at - _INPUT_RUN_HISTORY:
+        while (
+            len(self._runs) > 1
+            and self._runs[1].started_at < started_at - _INPUT_RUN_HISTORY
+            # keep a run until all of its audio has been dequeued
+            and self._runs[1].pushed_duration - self._dequeued_duration
+            <= _INPUT_RUN_BOUNDARY_TOLERANCE
+        ):
             start_position = connection_clock._start_position
             if (
                 connection_clock._first_frame_at is None
@@ -257,9 +264,14 @@ class _SessionClock:
                 )
             self._runs.popleft()
 
-    def _stream_to_session_timestamp(self, position: float, *, after_gap: bool) -> float:
-        """Session timestamp of a stream position; requires a session start and audio."""
+    def _stream_to_session_timestamp(self, position: float, *, after_gap: bool) -> float | None:
+        """Session timestamp of a stream position; requires a session start and audio.
+
+        ``None`` when the position's run was pruned: no retained run maps it.
+        """
         assert self._session_start is not None
+        if position < self._runs[0].pushed_duration - _INPUT_RUN_BOUNDARY_TOLERANCE:
+            return None
         return (
             self._stream_to_monotonic_timestamp(position, after_gap=after_gap)
             - self._session_start.monotonic_timestamp
@@ -272,7 +284,8 @@ class _SessionClock:
 
         ``None`` means an unknown bound. At a gap, starts belong to the following
         audio and ends to the preceding audio; see ``_ConnectionClock`` for examples.
-        Before audio can be placed, positions count from the declared session offset.
+        Positions before the retained input history are unknown. Before audio can be
+        placed, positions count from the declared session offset.
         """
         if self._session_start is None or not self._runs:
             offset = self._start_time_offset
@@ -281,12 +294,21 @@ class _SessionClock:
                 None if end is None else offset + end,
             )
         has_length = start is None or end is None or end - start > _INPUT_RUN_BOUNDARY_TOLERANCE
-        return (
+        start_time = (
             None
             if start is None
-            else self._stream_to_session_timestamp(start, after_gap=has_length),
-            None if end is None else self._stream_to_session_timestamp(end, after_gap=False),
+            else self._stream_to_session_timestamp(start, after_gap=has_length)
         )
+        end_time = None if end is None else self._stream_to_session_timestamp(end, after_gap=False)
+        if (
+            start is not None
+            and start_time is not None
+            and end_time is not None
+            and end_time < start_time
+        ):
+            # both bounds are within the tolerance of a gap: place both before it
+            start_time = self._stream_to_session_timestamp(start, after_gap=False)
+        return start_time, end_time
 
     def stream_to_session_timestamps(self, speech_data: SpeechData) -> SpeechData:
         """Copy segment and word bounds from stream positions to the session timeline."""
@@ -343,8 +365,7 @@ class _SessionClock:
 
         A gap has two timestamps at the same stream position; ``after_gap`` selects
         the later timestamp. The tolerance covers floating-point error in summed
-        audio durations. Using the newest run fixes its start time unless
-        ``settle`` is false.
+        audio durations. Using a run fixes its start time unless ``settle`` is false.
         """
         runs = self._runs
         index = max(0, bisect_right(runs, position, key=lambda run: run.pushed_duration) - 1)
@@ -360,7 +381,7 @@ class _SessionClock:
             index -= 1
 
         run = runs[index]
-        if settle and index == len(runs) - 1:
+        if settle:
             run.settled = True
         timestamp = run.started_at + (position - run.pushed_duration)
         return timestamp if run.ended_at is None else min(timestamp, run.ended_at)
@@ -417,8 +438,10 @@ class _ConnectionClock:
         ``None`` means an unknown bound.
 
         At a gap, starts belong to the following audio and ends to the preceding
-        audio. A zero-length span uses the preceding side for both bounds. A lone
-        start uses the following side; a lone end uses the preceding side.
+        audio. A zero-length span, or one whose bounds both fall within the boundary
+        tolerance of a gap, uses the preceding side for both bounds. A lone start uses
+        the following side; a lone end uses the preceding side. Positions before the
+        retained input history are unknown.
 
         Example:
             | Timeline   | Audio before gap | Input gap | Audio after gap |
@@ -460,7 +483,12 @@ class _ConnectionClock:
                 start_position + connection_time, after_gap=after_gap
             )
 
-        return place(start, after_gap=has_length), place(end, after_gap=False)
+        start_time = place(start, after_gap=has_length)
+        end_time = place(end, after_gap=False)
+        if start_time is not None and end_time is not None and end_time < start_time:
+            # both bounds are within the tolerance of a gap: place both before it
+            start_time = place(start, after_gap=False)
+        return start_time, end_time
 
     def connection_to_session_timestamps(self, speech_data: SpeechData) -> SpeechData:
         """Copy segment and word bounds from the connection timeline to the session timeline."""

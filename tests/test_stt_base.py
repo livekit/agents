@@ -616,6 +616,8 @@ async def test_event_channel_places_the_edge_of_an_input_gap_by_what_happens_the
         (0.998, 1.002): (30.998, 36.002),  # across the gap
         (0.9, 1.0): (30.9, 31.0),  # ends with the audio before the gap
         (1.0, 1.0): (31.0, 31.0),  # no length: one side for both bounds
+        # both bounds within the gap's tolerance: one side for both, end after start
+        (0.9999992, 1.0000008): (31.0, 31.0),
     }
     for (start, end), expected in spans.items():
         word = TimedString("hello", start_time=start, end_time=end)
@@ -727,6 +729,7 @@ async def test_stream_positions_map_to_the_same_session_times_across_input_gaps(
         (0.5, 1.0, (30.5, 31.0)),  # ends at a gap
         (1.0, 1.5, (36.0, 36.5)),  # starts at a gap
         (1.0, 1.0, (31.0, 31.0)),  # zero length at a gap
+        (0.9999992, 1.0000008, (31.0, 31.0)),  # both bounds within the gap's tolerance
     ):
         data = SpeechData(language="en", text="hello", start_time=start, end_time=end)
         direct = connection_clock.connection_to_session_timestamps(data)
@@ -738,15 +741,30 @@ async def test_stream_positions_map_to_the_same_session_times_across_input_gaps(
     await stream.aclose()
 
 
-async def test_connection_start_after_a_gap_stays_after_it_through_stream_positions() -> None:
+async def test_connection_start_after_a_gap_stays_after_it_through_stream_positions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A bound at connection time 0 belongs to the first frame after an input gap, through
     stream positions as it does directly."""
+    # capture times are set by hand: with `--real-time` the event loop sleeps on the real clock
+    now = 1000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
     stream = _ProviderAudioStream(stt=_DummySTT())
     stream.start_time_offset = 30.0
-    await _push_live_audio(stream, 1.0)
-    await asyncio.sleep(5.0)
+    frame = silence_frame(0.02, 16000)
+
+    async def push_one_second() -> None:
+        nonlocal now
+        for _ in range(50):
+            now += frame.duration  # each frame is pushed when its capture ends
+            stream.push_frame(frame)
+        await _wait_until_read(stream)
+
+    await push_one_second()
+    now += 5.0
     stream._restart_connection_clock()
-    await _push_live_audio(stream, 1.0)
+    await push_one_second()
     connection_clock, session_clock = stream._connection_clock, stream._session_clock
 
     event = SpeechEvent(
@@ -1171,6 +1189,77 @@ async def test_event_channel_keeps_a_bounded_history_of_input_gaps() -> None:
     await stream.aclose()
 
 
+async def test_input_history_keeps_audio_that_has_not_been_read() -> None:
+    """Audio still queued keeps the run that places it, however old the run is."""
+    session_clock = _SessionClock()
+    session_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
+    first_clock = _ConnectionClock(session_clock, 0.0)
+    for pushed_at in (1.0, 11.0, 401.0):  # 1 s frames queued before the first read
+        session_clock.on_audio_enqueued(1.0, pushed_at, first_clock)
+    clock = session_clock.start_connection()
+    session_clock.on_audio_dequeued(1.0)
+
+    def times(start: float, end: float) -> tuple[float, float]:
+        data = clock.connection_to_session_timestamps(
+            SpeechData(language="en", text="hello", start_time=start, end_time=end)
+        )
+        return data.start_time, data.end_time
+
+    assert times(0.2, 0.5) == pytest.approx((0.2, 0.5))
+
+    # once the queue has passed the first run, the age limit drops it
+    session_clock.on_audio_dequeued(2.0)
+    session_clock.on_audio_enqueued(1.0, 410.0, clock)
+    assert session_clock._runs[0].pushed_duration == pytest.approx(1.0)
+    assert times(0.0, 1.5) == pytest.approx((0.0, 10.5))
+
+
+async def test_audio_before_the_input_history_has_unknown_times() -> None:
+    """Positions whose run was dropped are unknown, not placed through a later run."""
+    session_clock = _SessionClock()
+    session_clock.session_start = _SessionStart(monotonic_timestamp=0.0, wall_timestamp=0.0)
+    clock = _ConnectionClock(session_clock, 0.0)
+    for pushed_at in (1.0, 11.0, 401.0):  # each 1 s frame is read as it arrives
+        session_clock.on_audio_enqueued(1.0, pushed_at, clock)
+        session_clock.on_audio_dequeued(1.0)
+    assert session_clock._runs[0].pushed_duration == pytest.approx(1.0)
+
+    def event(start: float, end: float) -> SpeechEvent:
+        return SpeechEvent(
+            type=SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[
+                SpeechData(
+                    language="en",
+                    text="hi",
+                    start_time=start,
+                    end_time=end,
+                    words=[TimedString("hi", start_time=start, end_time=end)],
+                )
+            ],
+            speech_start_time=start,
+            speech_end_time=end,
+        )
+
+    for translate in (
+        clock.translate_event_timestamps,
+        lambda ev: session_clock.translate_event_timestamps(
+            clock.translate_event_to_stream_positions(ev)
+        ),
+    ):
+        dropped = translate(event(0.2, 0.5))
+        assert (dropped.speech_start_time, dropped.speech_end_time) == (None, None)
+        assert (dropped.alternatives[0].start_time, dropped.alternatives[0].end_time) == (0, 0)
+        word = dropped.alternatives[0].words[0]
+        assert not is_given(word.start_time) and not is_given(word.end_time)
+
+        retained = translate(event(1.2, 2.5))
+        assert (retained.speech_start_time, retained.speech_end_time) == pytest.approx(
+            (10.2, 400.5)
+        )
+        word = retained.alternatives[0].words[0]
+        assert (word.start_time, word.end_time) == pytest.approx((10.2, 400.5))
+
+
 @pytest.mark.parametrize("pause", [0.0, 1.0])
 async def test_silence_pushed_in_a_burst_keeps_the_place_of_earlier_speech(pause: float) -> None:
     """Silence pushed at once to flush a turn is ahead of real time. It must not move
@@ -1307,6 +1396,30 @@ async def test_catch_up_audio_does_not_move_a_run_that_placed_an_event() -> None
     assert len(stream._session_clock._runs) == 1
     assert await _end(stream, 0.8) == pytest.approx(30.8)
     await stream.aclose()
+
+
+async def test_catch_up_audio_does_not_move_an_older_run_that_placed_an_event() -> None:
+    """A delayed result fixes the older run it uses: catch-up audio that later merges
+    the newest run into it does not move what was already placed."""
+    session_clock = _SessionClock()
+    session_clock.session_start = _SessionStart(monotonic_timestamp=-10.0, wall_timestamp=-10.0)
+    clock = _ConnectionClock(session_clock, 0.0)
+
+    def times(start: float, end: float) -> tuple[float, float]:
+        data = clock.connection_to_session_timestamps(
+            SpeechData(language="en", text="hello", start_time=start, end_time=end)
+        )
+        return data.start_time, data.end_time
+
+    session_clock.on_audio_enqueued(1.0, 1.0, clock)
+    session_clock.on_audio_enqueued(1.0, 7.1, clock)  # opens a second run
+    assert times(0.2, 0.8) == pytest.approx((10.2, 10.8))
+
+    # six more seconds pushed at once reach back past the end of the first run
+    for _ in range(6):
+        session_clock.on_audio_enqueued(1.0, 7.1, clock)
+    assert len(session_clock._runs) == 1
+    assert times(0.2, 0.8) == pytest.approx((10.2, 10.8))
 
 
 async def test_buffered_audio_after_an_input_gap_is_placed_where_it_was_captured() -> None:
