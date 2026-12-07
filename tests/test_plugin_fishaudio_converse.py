@@ -4,6 +4,8 @@ import asyncio
 from typing import Any
 from unittest.mock import MagicMock
 
+import aiohttp
+import msgpack
 import pytest
 
 from livekit import rtc
@@ -11,6 +13,7 @@ from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.converse import RealtimeModel, RealtimeSession
 from livekit.plugins.fishaudio.converse.realtime_model import (
+    _MAX_UNSENT_AUDIO_FRAMES,
     SAMPLE_RATE,
     _split_utf8,
     _text_rules_prompt,
@@ -769,6 +772,24 @@ async def test_update_chat_ctx_that_replaces_the_conversation_keeps_nothing(make
     assert items[0].text_content == "You are through to billing."
 
 
+async def test_agent_starting_on_the_session_does_not_inherit_the_first_turn(make_harness):
+    harness = make_harness(_response(_QUESTION, _ANSWER))
+
+    # the first turn of the call: the framework has not sent a context back yet
+    harness.eager()
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    harness.committed()
+    harness.done(reply_id, _ANSWER)
+    await _settle()
+    assert len(harness.session.chat_ctx.items) == 2
+
+    # a handoff moments later to an agent with an empty context
+    await harness.session._update_session(chat_ctx=llm.ChatContext.empty())
+
+    assert harness.session.chat_ctx.items == []
+
+
 async def test_update_chat_ctx_can_drop_old_turns(make_harness):
     harness = make_harness(_response(_QUESTION, _ANSWER))
 
@@ -894,6 +915,66 @@ def _connecting_session(monkeypatch: pytest.MonkeyPatch, run_connection: Any) ->
         llm=FakeLLM(), api_key="test-key", http_session=MagicMock(), conn_options=conn_options
     )
     return model.session()
+
+
+class _StalledWebSocket:
+    """A connection that starts the session and then stops taking writes."""
+
+    close_code = None
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.stalled = asyncio.Event()
+        self._started = False
+
+    async def send_bytes(self, data: bytes) -> None:
+        frame = msgpack.unpackb(data)
+        if frame["type"] == "audio":
+            self.stalled.set()
+            await asyncio.Future()
+        self.sent.append(frame)
+
+    async def receive(self) -> Any:
+        if self._started:
+            await asyncio.Future()
+        self._started = True
+        message = MagicMock()
+        message.type = aiohttp.WSMsgType.BINARY
+        message.data = msgpack.packb({"type": "session.started", "session_id": "s1"})
+        return message
+
+    async def close(self) -> None:
+        return None
+
+
+async def test_caller_audio_does_not_pile_up_behind_a_stalled_connection(monkeypatch):
+    ws = _StalledWebSocket()
+
+    async def _connect_ws(self: RealtimeSession) -> Any:
+        return ws
+
+    monkeypatch.setattr(RealtimeSession, "_connect_ws", _connect_ws)
+    model = RealtimeModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+
+    await ws.stalled.wait()
+    # two seconds of the caller talking while nothing can be written
+    await asyncio.sleep(2)
+
+    send_ch = session._send_ch
+    assert send_ch is not None
+    waiting = 0
+    while True:
+        try:
+            frame = send_ch.recv_nowait()
+        except ChanEmpty:
+            break
+        if frame["type"] == "audio":
+            waiting += 1
+    # 300 ms of audio at most, one frame of it already handed to the connection
+    assert waiting == _MAX_UNSENT_AUDIO_FRAMES - 1
+
+    await session.aclose()
 
 
 async def test_session_survives_any_number_of_dropped_connections(monkeypatch):

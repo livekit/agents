@@ -43,7 +43,10 @@ _DUPLEX_PATH = "/v1/duplex/converse"
 _FRAME_MS = 20
 _FRAME_BYTES = SAMPLE_RATE * 2 * _FRAME_MS // 1000
 # Old caller audio is worse than dropped caller audio: Fish Audio hears the caller this late.
-_MAX_INPUT_BUFFER_BYTES = SAMPLE_RATE * 2 * 300 // 1000
+_MAX_INPUT_BUFFER_MS = 300
+_MAX_INPUT_BUFFER_BYTES = SAMPLE_RATE * 2 * _MAX_INPUT_BUFFER_MS // 1000
+# The same limit for audio waiting on a slow connection, so it cannot pile up behind a write.
+_MAX_UNSENT_AUDIO_FRAMES = _MAX_INPUT_BUFFER_MS // _FRAME_MS
 # Fish streams speech at playback pace in bursts, so playout starts behind this much silence.
 _JITTER_BUFFER_MS = 200
 # After this long without a forwarded frame the playout queue has drained.
@@ -388,6 +391,19 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         # a reply being written for an uncommitted turn used the old instructions
         self._cancel_speculative()
 
+    async def _update_session(
+        self,
+        *,
+        instructions: NotGivenOr[str] = NOT_GIVEN,
+        chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
+        tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
+    ) -> None:
+        if is_given(chat_ctx):
+            # an agent is starting on this session, and its context replaces the conversation:
+            # turns the last agent's context never caught up with are not carried over
+            self._unacked_items.clear()
+        await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
+
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         incoming = chat_ctx.copy(
             exclude_empty_message=True,
@@ -568,20 +584,29 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._send_ch = send_ch
         send_ch.send_nowait(self._session_start_frame())
 
+        unsent_audio_frames = 0
+
         async def _send_task() -> None:
+            nonlocal unsent_audio_frames
             async for frame in send_ch:
                 await ws.send_bytes(msgpack.packb(frame))
+                if frame["type"] == "audio":
+                    unsent_audio_frames -= 1
 
         async def _pump_task() -> None:
+            nonlocal unsent_audio_frames
             silence = bytes(_FRAME_BYTES)
             loop = asyncio.get_running_loop()
             next_at = loop.time()
             while True:
-                if self._connected:
+                # while the connection is not taking writes the audio stays in the input
+                # buffer, which keeps only the newest of it
+                if self._connected and unsent_audio_frames < _MAX_UNSENT_AUDIO_FRAMES:
                     chunk = silence
                     if len(self._input_buf) >= _FRAME_BYTES:
                         chunk = bytes(self._input_buf[:_FRAME_BYTES])
                         del self._input_buf[:_FRAME_BYTES]
+                    unsent_audio_frames += 1
                     send_ch.send_nowait({"type": "audio", "data": chunk})
 
                 next_at += _FRAME_MS / 1000
