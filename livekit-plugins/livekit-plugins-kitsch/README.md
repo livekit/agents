@@ -30,7 +30,12 @@ new stream for the next utterance.
 
 STT keeps accepting audio while a final transcript is pending. end_input() drains
 outstanding finals, while aclose() cancels immediately. Interim transcripts replace
-the previous hypothesis. Use your existing VAD for interruption handling.
+the previous hypothesis. Use LiveKit VAD or explicit flush() calls to commit speech.
+Server VAD is disabled to avoid overlapping automatic and manual commits.
+
+HTTP TTS respects the caller's retry options. Streaming TTS cannot replay
+incremental input, so it disables retries and logs a warning when overriding
+max_retry.
 
 STT respects APIConnectOptions, including retries. After a connection failure,
 recovery opens a fresh session for subsequent audio. Use max_retry=0 to disable

@@ -61,12 +61,14 @@ class TTS(tts.TTS):
         if len(text) > MAX_TEXT_LENGTH:
             logger.warning("Kitsch Labs TTS input exceeded 5000 characters and was truncated.")
             text = text[:MAX_TEXT_LENGTH]
-        return ChunkedStream(
-            tts=self, input_text=text, conn_options=replace(conn_options, max_retry=0)
-        )
+        return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
     def stream(self, *, conn_options: APIConnectOptions = DEFAULT_OPTIONS) -> SynthesizeStream:
         """Accept incremental text; flush/end_input completes this utterance."""
+        if conn_options.max_retry:
+            logger.warning(
+                "Kitsch Labs streaming TTS cannot replay incremental input; max_retry is set to 0."
+            )
         return SynthesizeStream(self, replace(conn_options, max_retry=0))
 
 

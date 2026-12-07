@@ -120,7 +120,10 @@ class Client:
 
 
 async def receive(ws: aiohttp.ClientWebSocketResponse, timeout: float) -> dict[str, Any]:
-    message = await ws.receive(timeout=timeout)
+    try:
+        message = await ws.receive(timeout=timeout)
+    except asyncio.TimeoutError:
+        raise APITimeoutError("Kitsch Labs stream response timed out.") from None
     if message.type != aiohttp.WSMsgType.TEXT:
         raise APIConnectionError("Kitsch Labs stream closed before completion.")
     try:

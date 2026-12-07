@@ -21,7 +21,7 @@ class STT(stt.STT):
     """Kitsch Labs file and streaming transcription using a workspace API key.
 
     Streaming accepts mono audio, resamples to 24 kHz, and enables replaceable
-    partial transcripts. Server VAD endpoints speech; flush also commits manually.
+    partial transcripts. Use LiveKit VAD or explicit flush calls to commit speech.
     Connections recover according to the caller's retry options.
     """
 
@@ -159,22 +159,21 @@ class RecognizeStream(stt.RecognizeStream):
                             "input": {
                                 "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
                                 "transcription": transcription,
-                                "turn_detection": {"type": "server_vad"},
+                                # Commit replies have no origin/correlation field.
+                                "turn_detection": None,
                             }
                         },
                     },
                 }
             )
             updated = await receive(ws, self._conn_options.timeout)
-            if updated.get("type") != "session.updated" or (
-                updated.get("session", {})
-                .get("audio", {})
-                .get("input", {})
-                .get("transcription", {})
-                .get("include_partial")
-                is not True
+            settings = updated.get("session", {}).get("audio", {}).get("input", {})
+            if (
+                updated.get("type") != "session.updated"
+                or settings.get("transcription", {}).get("include_partial") is not True
+                or settings.get("turn_detection", NOT_GIVEN) is not None
             ):
-                raise error("Kitsch Labs STT did not enable partial transcripts.")
+                raise error("Kitsch Labs STT did not accept transcription settings.")
 
             final_received = asyncio.Event()
             final_received.set()
@@ -241,9 +240,9 @@ class RecognizeStream(stt.RecognizeStream):
                     event_type = data.get("type")
                     if event_type == "error":
                         code = data.get("error", {}).get("code")
-                        if pending_commits and code == "buffer_empty":
+                        if code == "buffer_empty":
                             # An empty input buffer can still have transcriptions in flight.
-                            pending_commits -= 1
+                            pending_commits = max(0, pending_commits - 1)
                             if not pending_commits and not pending_items:
                                 final_received.set()
                             continue
