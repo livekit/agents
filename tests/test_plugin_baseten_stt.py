@@ -747,6 +747,39 @@ async def test_client_flush_drop_answers_the_flush_the_socket_took() -> None:
     ]
 
 
+async def test_client_flush_drop_during_its_buffered_audio_answers_the_flush() -> None:
+    # the socket takes the flush, then drops while it sends the audio the chunker held
+    # for it; the flush is never sent, so it is answered with an empty final
+    server = _FakeStreamingV2Server("reply")
+    connect = server.ws_connect
+
+    def ws_connect(*args: Any, **kwargs: Any) -> _V2Socket:
+        ws = connect(*args, **kwargs)
+        if ws.connection == 1:
+            send_str = ws.send_str
+
+            async def send_or_drop(data: str) -> None:
+                if json.loads(data)["type"] == "input_audio_buffer.append":
+                    ws.drop(1001)
+                    raise ConnectionResetError("socket dropped")
+                await send_str(data)
+
+            ws.send_str = send_or_drop  # type: ignore[method-assign]
+        return ws
+
+    server.ws_connect = ws_connect  # type: ignore[method-assign]
+    stream = _v2_stream(server, max_retry=1, segmentation_mode="client_flush")
+    stream.push_frame(_silence(800))  # less than a chunk: held until the flush
+    stream.flush()
+    await wait_until(lambda: server.connections == 2)
+    stream.push_frame(_silence(1600))
+    stream.end_input()
+    events = await _collect(stream)
+
+    finals = [ev for ev in events if ev.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert [ev.alternatives[0].text for ev in finals] == ["", "hello world"]
+
+
 async def test_partial_chunk_read_by_a_dropped_socket_is_not_sent_again() -> None:
     # 2400 samples go in: one 1600-sample chunk is sent, and the socket drops on
     # it with the other 800 still in its chunker. They were read on that socket's

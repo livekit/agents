@@ -340,11 +340,7 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             )
 
             async def send_item(item: bytes | None) -> None:
-                nonlocal unanswered_flushes
                 if item is None:
-                    # Counted before the send: the final can arrive while it is awaited.
-                    if self._opts.segmentation_mode == "client_flush":
-                        unanswered_flushes += 1
                     await ws.send_str(json.dumps({"type": "input_audio_buffer.flush"}))
                     return
                 await ws.send_str(
@@ -361,6 +357,11 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     await send_item(frame.data.tobytes())
 
             async def flush() -> None:
+                nonlocal unanswered_flushes
+                # Counted once this socket takes the flush: the socket can drop while the
+                # buffered audio is sent, and the final can arrive during the flush send.
+                if self._opts.segmentation_mode == "client_flush":
+                    unanswered_flushes += 1
                 await append(chunker.flush())
                 if self._input_ch.closed and self._input_ch.empty():
                     drain_started.set()
