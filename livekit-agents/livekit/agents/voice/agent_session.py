@@ -1068,6 +1068,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
             tasks: list[asyncio.Task[None]] = []
 
+            # the I/O a failed start puts back: the caller's, and the console's once acquired
+            kept_io = (
+                self.input.audio,
+                self.input.video,
+                self.output.audio,
+                self.output.transcription,
+            )
             c = cli.AgentsConsole.get_instance()
             if c.enabled and not c.io_acquired:
                 if self.input.audio is not None or self.output.audio is not None:
@@ -1077,6 +1084,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     )
 
                 c.acquire_io(loop=self._loop, session=self)
+                kept_io = (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                )
 
                 if (tcp_transport := c._tcp_transport) is not None:
                     self._attach_session_host(
@@ -1208,6 +1221,26 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await self._session_host.start()
             except Exception as e:
                 trace_utils.record_exception(session_start_span, e)
+                # aclose skips a session that never started, so a failed start closes what it
+                # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                ) = kept_io
+                if self._activity is not None:
+                    await self._activity.aclose()
+                    self._activity = None
+                if self._session_host is not None:
+                    if self._session_host.session is self:
+                        self._session_host.unregister_session()
+                    if self._owns_session_host:
+                        await self._session_host.aclose()
+                    self._session_host = None
+                if self._room_io is not None:
+                    await self._room_io.aclose()
+                    self._room_io = None
                 raise
             finally:
                 session_start_span.end()
@@ -2523,6 +2556,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _conversation_item_added(self, message: llm.ChatMessage) -> None:
         self._chat_ctx.insert(message)
+        if message.role == "user" and self._activity is not None:
+            self._activity._unheard_results.on_user_message(message)
         if text := message.raw_text_content:
             logger.debug(
                 "conversation_item_added",
@@ -2534,6 +2569,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         for item in items:
             # a call recorded when its execution started must not be inserted a second time
             self._chat_ctx._upsert_item(item)
+        if self._activity is not None:
+            self._activity._unheard_results.add(items)
 
     def _create_away_timer_hold(self, owner: AgentActivity | None) -> None:
         """Keep the user from going away while work that will speak when it lands runs.
