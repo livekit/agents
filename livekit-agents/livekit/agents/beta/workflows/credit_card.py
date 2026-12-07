@@ -223,7 +223,12 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
         return update_card_number
 
     async def _update_card_number_impl(self, context: RunContext, card_number: str) -> str | None:
-        card_number = "".join([d for d in card_number if d.isascii() and d.isdigit()])
+        if any(d.isdigit() and not d.isascii() for d in card_number):
+            return (
+                "The card number is not valid, "
+                "ask the user if they made a mistake or to provide another card."
+            )
+        card_number = "".join([d for d in card_number if d.isdigit()])
         if len(card_number) < 13 or len(card_number) > 19:
             return (
                 "The length of the card number is invalid, "
@@ -270,9 +275,10 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
                     "ask the user to confirm the updated card number."
                 )
 
-            repeated_card_number = "".join(
-                [d for d in repeated_card_number if d.isascii() and d.isdigit()]
-            )
+            if any(d.isdigit() and not d.isascii() for d in repeated_card_number):
+                return "The repeated card number does not match, ask the user to try again."
+
+            repeated_card_number = "".join([d for d in repeated_card_number if d.isdigit()])
             if repeated_card_number != card_number:
                 return "The repeated card number does not match, ask the user to try again."
 

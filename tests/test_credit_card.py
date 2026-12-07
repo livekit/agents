@@ -89,7 +89,15 @@ async def test_stale_confirm_expiration_date_rejected() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ["411111111111111\u00b2", "\u0664" + "\u0661" * 15])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "411111111111111\u00b2",
+        "\u0664" + "\u0661" * 15,
+        # Dropping the trailing fullwidth digit leaves 424242424242424, which is 15 digits and Luhn-valid.
+        "424242424242424\uff12",
+    ],
+)
 async def test_card_number_rejects_non_ascii_digits(raw: str) -> None:
     task = GetCardNumberTask(require_confirmation=False)
 
@@ -98,6 +106,31 @@ async def test_card_number_rejects_non_ascii_digits(raw: str) -> None:
     msg = await task._update_card_number_impl(None, raw)  # type: ignore[arg-type]
     assert msg is not None
     assert not task.done()
+
+
+@pytest.mark.asyncio
+async def test_card_number_confirmation_rejects_non_ascii_digits() -> None:
+    task = GetCardNumberTask(require_confirmation=True)
+    completed = _record_completions(task)
+
+    # Mixed ASCII + fullwidth input must be rejected before confirmation is installed.
+    msg = await task._update_card_number_impl(None, "424242424242424\uff12")  # type: ignore[arg-type]
+    assert msg is not None
+    assert not any(t.id == "confirm_card_number" for t in task.tools)
+    assert not task.done()
+
+    # Valid ASCII card number followed by mixed-script confirmation must not confirm.
+    await task._update_card_number_impl(None, "424242424242424")  # type: ignore[arg-type]
+    confirm_tool: Any = next(t for t in task.tools if t.id == "confirm_card_number")
+    confirm_msg = await confirm_tool("424242424242424\uff12")
+    assert confirm_msg is not None and "does not match" in confirm_msg
+    assert not task.done()
+    assert completed == []
+
+    # Formatting separators (spaces and dashes) remain accepted.
+    assert await confirm_tool("4242-4242 4242-424") is None
+    assert task.done()
+    assert len(completed) == 1 and completed[0].card_number == "424242424242424"
 
 
 @pytest.mark.asyncio
