@@ -14,7 +14,11 @@ TokenizeCallable = Callable[[str], list[str] | list[tuple[str, int, int]]]
 # the tag name must start with a letter so "<5>" / "<3 wins>" are not counted as
 # tags — _has_unclosed_xml_tags applies the same name rule to incomplete tags
 # (all TTS markup tags are letter-named)
-_XML_TAG_RE = re.compile(r"""<(/?)([A-Za-z]\w*)(?:[^<>"']|"[^"]*"|'[^']*')*?(/?)\s*>""")
+_XML_NAME_RE = re.compile(r"[A-Za-z][\w:-]*")
+_XML_ATTR_NAME_RE = re.compile(r"[A-Za-z_:][\w:.-]*")
+_XML_TAG_RE = re.compile(
+    r"""<(/?)([A-Za-z][\w:-]*)(?:\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(/?)\s*>"""
+)
 
 
 def _is_tag_name_start(char: str) -> bool:
@@ -22,16 +26,55 @@ def _is_tag_name_start(char: str) -> bool:
     return char.isascii() and char.isalpha()
 
 
+def _tag_end(text: str, name_pos: int) -> int | None:
+    """Return the tag's closing index, -1 for a valid incomplete prefix, or None for prose."""
+    size = len(text)
+    name = _XML_NAME_RE.match(text, name_pos)
+    if name is None:
+        return None
+    pos = name.end()
+    while pos < size:
+        before_space = pos
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        if text[pos] == ">":
+            return pos
+        if text[pos] == "/":
+            pos += 1
+            while pos < size and text[pos].isspace():
+                pos += 1
+            return -1 if pos == size else pos if text[pos] == ">" else None
+        if pos == before_space:
+            return None
+        attr = _XML_ATTR_NAME_RE.match(text, pos)
+        if attr is None:
+            return None
+        pos = attr.end()
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        if text[pos] != "=":
+            return None
+        pos += 1
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        # A quote can only begin an attribute value after an assignment.
+        if text[pos] not in "\"'":
+            return None
+        closing_quote = text.find(text[pos], pos + 1)
+        if closing_quote == -1:
+            return -1
+        pos = closing_quote + 1
+    return -1
+
+
 def _has_unclosed_xml_tags(text: str) -> bool:
     """Return True if *text* contains an incomplete or unclosed XML tag."""
-    if "<" not in text:
-        return False
-
-    # Scan left to right, tracking the tag opener and the active quote. A "<" or
-    # ">" inside a quoted attribute is not a delimiter, even when the text ends
-    # before the quote closes. Only "<" followed by a tag name ("<b", "</b") is
-    # tag-shaped: "3 < 5", "<3", "</>" and "<α>" are plain text and must not hold
-    # up streaming.
     depth = 0
     size = len(text)
     i = text.find("<")
@@ -44,26 +87,10 @@ def _has_unclosed_xml_tags(text: str) -> bool:
             i = text.find("<", i + 1)
             continue
 
-        quote = ""
-        end = -1
-        restart = -1
-        for j in range(name_pos + 1, size):
-            char = text[j]
-            if quote:
-                if char == quote:
-                    quote = ""
-            elif char in "\"'":
-                quote = char
-            elif char == ">":
-                end = j
-                break
-            elif char == "<":
-                restart = j
-                break
-
-        if restart != -1:
-            # an unquoted "<" means the previous one was plain text
-            i = restart
+        end = _tag_end(text, name_pos)
+        if end is None:
+            # A malformed tag candidate is prose, e.g. "x<y, that's true".
+            i = text.find("<", i + 1)
             continue
         if end == -1:
             return True
