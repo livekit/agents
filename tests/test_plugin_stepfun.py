@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -14,7 +13,7 @@ import numpy as np
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, stt
 from livekit.plugins import stepfun
 from livekit.plugins.stepfun import _utils
 from livekit.plugins.stepfun.tts import (
@@ -51,6 +50,7 @@ class _FakeWebSocket:
         self.sent: list[dict[str, Any]] = []
         self.closed = False
         self.close_code: int | None = None
+        self._exception: BaseException | None = None
         self._incoming: asyncio.Queue[_FakeWSMessage] = asyncio.Queue()
         self.reply_to_pings = True
         self.pings = 0
@@ -67,7 +67,13 @@ class _FakeWebSocket:
         self.closed = True
 
     async def receive(self) -> _FakeWSMessage:
-        return await self._incoming.get()
+        message = await self._incoming.get()
+        if message.type == aiohttp.WSMsgType.ERROR:
+            self._exception = message.data
+        return message
+
+    def exception(self) -> BaseException | None:
+        return self._exception
 
     def queue_server_event(self, event: dict[str, Any]) -> None:
         self._incoming.put_nowait(_FakeWSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event)))
@@ -399,36 +405,8 @@ async def test_stash_delta_only_emits_interim_transcript() -> None:
     assert _texts(events, stt.SpeechEventType.INTERIM_TRANSCRIPT) == ["hello world"]
 
 
-async def test_server_vad_turn_settles_without_a_final() -> None:
-    """A missing final ends the stream without fabricating a transcript."""
-    stream = stepfun.STT().stream(conn_options=APIConnectOptions(timeout=0.01))
-    stream._input_done = True
-    stream._input_finished_at = 0.0
-    stream._last_event_at = 0.0
-    stream._consumed_audio = True
-    stream._open_items.add("transcription-item")
-    stream._interim_texts["transcription-item"] = "partial"
-    receiver = asyncio.create_task(asyncio.Event().wait())
-    try:
-        await stream._await_finalization(receiver)
-        assert not receiver.done()
-    finally:
-        receiver.cancel()
-        await asyncio.gather(receiver, return_exceptions=True)
-        await stream.aclose()
-
-
 @pytest.mark.parametrize("result", ["final", "interim", "textless"])
-async def test_scripted_stream_drains_without_synthetic_results(
-    result: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from livekit.plugins.stepfun import stt as stt_impl
-
-    # Drive idle deadlines with the virtual loop, not real wall time.
-    monkeypatch.setattr(
-        stt_impl, "time", SimpleNamespace(monotonic=asyncio.get_running_loop().time)
-    )
+async def test_scripted_stream_drains_without_synthetic_results(result: str) -> None:
     events = [
         _SESSION_READY,
         {"type": "input_audio_buffer.speech_started", "item_id": "vad"},
@@ -455,7 +433,7 @@ async def test_scripted_stream_drains_without_synthetic_results(
 )
 async def test_untranscribed_pending_turn_does_not_succeed(case: str) -> None:
     engine = stepfun.STT()
-    stream = engine.stream(conn_options=APIConnectOptions(timeout=0.01))
+    stream = engine.stream()
     stream._input_done = True
     stream._consumed_audio = True
     stream._open_items.add("pending")
@@ -469,13 +447,9 @@ async def test_untranscribed_pending_turn_does_not_succeed(case: str) -> None:
         stream._interim_texts["pending"] = "hello"
         stream._speech_active = case == "active"
         stream._anonymous_open = case == "anonymous"
-    receiver = asyncio.create_task(asyncio.Event().wait())
     try:
-        with pytest.raises(APIConnectionError, match="timed out waiting for final"):
-            await stream._await_finalization(receiver)
+        assert not stream._can_settle_interim()
     finally:
-        receiver.cancel()
-        await asyncio.gather(receiver, return_exceptions=True)
         await engine.aclose()
 
 
@@ -563,13 +537,7 @@ class _ReadyPeer(_FakeWebSocket):
 async def test_later_vad_turn_waits_for_transcription(
     overlap: bool,
     result: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from livekit.plugins.stepfun import stt as stt_impl
-
-    loop = asyncio.get_running_loop()
-    monkeypatch.setattr(stt_impl, "time", SimpleNamespace(monotonic=loop.time))
-
     class Peer(_ReadyPeer):
         async def send_str(self, data: str) -> None:
             await super().send_str(data)
@@ -611,7 +579,7 @@ async def test_later_vad_turn_waits_for_transcription(
     engine = stepfun.STT()
     peer = Peer()
     engine._pool = _FakeConnectionPool(peer)  # type: ignore[assignment]
-    stream = engine.stream(conn_options=APIConnectOptions(timeout=3, max_retry=0))
+    stream = engine.stream(conn_options=APIConnectOptions(final_response_timeout=3, max_retry=0))
     stream.push_frame(_frame())
     stream.end_input()
     try:
@@ -752,11 +720,38 @@ async def test_stream_send_error_without_a_pending_turn_is_retryable() -> None:
     try:
         with pytest.raises(APIConnectionError) as excinfo:
             await asyncio.wait_for(anext(stream), 1)
-        assert excinfo.value.message == "stepfun stt stream: upload failed"
+        assert isinstance(excinfo.value.__cause__, aiohttp.ClientConnectionError)
+        assert str(excinfo.value.__cause__) == "upload failed"
         assert excinfo.value.retryable
         assert ws.closed
     finally:
         await s.aclose()
+
+
+async def test_blocked_end_of_input_commit_uses_final_response_timeout() -> None:
+    commit_started = asyncio.Event()
+
+    class Peer(_ReadyPeer):
+        async def send_str(self, data: str) -> None:
+            await super().send_str(data)
+            if self.sent[-1]["type"] == "input_audio_buffer.commit":
+                commit_started.set()
+                await asyncio.Future()
+
+    peer = Peer()
+    engine = stepfun.STT(server_vad=False)
+    engine._pool = _FakeConnectionPool(peer)  # type: ignore[assignment]
+    stream = engine.stream(conn_options=APIConnectOptions(timeout=10, final_response_timeout=0.2))
+    stream.push_frame(_frame())
+    stream.end_input()
+    try:
+        await asyncio.wait_for(commit_started.wait(), 1)
+        with pytest.raises(APITimeoutError, match="final response timed out") as excinfo:
+            await asyncio.wait_for(_collect(stream), 1)
+        assert not excinfo.value.retryable
+        assert peer.closed
+    finally:
+        await engine.aclose()
 
 
 @pytest.mark.parametrize(

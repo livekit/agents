@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
@@ -17,6 +16,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    APITimeoutError,
     LanguageCode,
     stt,
     utils,
@@ -545,8 +545,13 @@ class SpeechStream(stt.RecognizeStream):
             translated = _utils.translate_exception(exc, context="stepfun stt stream")
             if isinstance(translated, APIError) and translated.retryable:
                 if self._final_pending() or self._manual_commit_pending():
-                    raise APIConnectionError(
-                        "stepfun stt: connection lost before final transcription; "
+                    error_type = (
+                        APITimeoutError
+                        if isinstance(translated, APITimeoutError)
+                        else APIConnectionError
+                    )
+                    raise error_type(
+                        f"stepfun stt: {translated}; "
                         "in-flight speech cannot be recovered by a retry",
                         retryable=False,
                     ) from translated
@@ -602,38 +607,41 @@ class SpeechStream(stt.RecognizeStream):
                 await ws.close()
                 raise
 
-            tasks = [
-                asyncio.create_task(self._send_task(ws), name="stepfun_stt_send"),
-                asyncio.create_task(self._recv_task(ws, monitor), name="stepfun_stt_recv"),
-            ]
+            drain_started = asyncio.Event()
+            recv_task = asyncio.create_task(self._recv_task(ws, monitor), name="stepfun_stt_recv")
+            send_task = asyncio.create_task(
+                self._send_task(ws, recv_task, drain_started), name="stepfun_stt_send"
+            )
             options_task = asyncio.create_task(
                 self._update_session_options(ws), name="stepfun_stt_update_options"
             )
             try:
-                await asyncio.wait([*tasks, options_task], return_when=asyncio.FIRST_COMPLETED)
-                if options_task.done():
-                    options_task.result()
-
-                send_task, recv_task = tasks
-                if send_task.done() and not recv_task.done():
-                    # Surface a failed upload immediately instead of waiting for a final.
-                    send_task.result()
-                    await self._await_finalization(recv_task)
-                    if not recv_task.done():
-                        # Finished without a closing event: settle usage here,
-                        # since the receiver is about to be cancelled.
-                        self._report_usage()
+                await self._run_connection_tasks(
+                    send_task,
+                    recv_task,
+                    background=(options_task,),
+                    drain_started=drain_started,
+                    sender_waits_for_completion=True,
+                )
+            except APITimeoutError:
+                # The coordinator cancelled both tasks on its deadline. Do not
+                # treat a timeout raised by the receiver or a write as success.
+                if not (
+                    self._input_done
+                    and send_task.cancelled()
+                    and recv_task.cancelled()
+                    and options_task.cancelled()
+                ):
+                    raise
+                if self._unconfirmed():
+                    if not self._can_settle_interim():
+                        raise
+                    logger.warning("stepfun stt: no final transcription before the drain deadline")
             finally:
-                await utils.aio.cancel_and_wait(*tasks, options_task)
-
                 # Discarding a pooled connection does not close it immediately.
                 await ws.close()
                 self._stt_impl._pool.remove(ws)
-                self._stt_impl._pool.prewarm()
-
-            for task in tasks:
-                if not task.cancelled():
-                    task.result()
+            self._report_usage()
 
     def _session_update_message(self) -> dict[str, Any]:
         """Build the complete session configuration required by StepFun."""
@@ -753,7 +761,9 @@ class SpeechStream(stt.RecognizeStream):
 
     # -- upstream ----------------------------------------------------------
 
-    async def _send_task(self, ws: _WebSocket) -> None:
+    async def _send_task(
+        self, ws: _WebSocket, recv_task: asyncio.Task[None], drain_started: asyncio.Event
+    ) -> None:
         self._uncommitted_audio = False
         samples_per_frame = self._opts.sample_rate * STT_FRAME_MS // 1000
         bstream = utils.audio.AudioByteStream(
@@ -763,9 +773,17 @@ class SpeechStream(stt.RecognizeStream):
         )
 
         async for data in self._input_ch:
+            if (
+                isinstance(data, self._FlushSentinel)
+                and self._input_ch.closed
+                and self._input_ch.empty()
+            ):
+                drain_started.set()
             await self._send_item(ws, bstream, data)
 
+        drain_started.set()
         await self._finish_input(ws, samples_per_frame)
+        await self._await_finalization(recv_task)
 
     async def _send_item(
         self,
@@ -826,7 +844,7 @@ class SpeechStream(stt.RecognizeStream):
             self._uncommitted_audio = False
 
         await self._maybe_commit(ws)
-        self._input_finished_at = time.monotonic()
+        self._input_finished_at = asyncio.get_running_loop().time()
         self._last_event_at = self._input_finished_at
         self._input_done = True
         self._progress.set()
@@ -862,7 +880,10 @@ class SpeechStream(stt.RecognizeStream):
 
     def _manual_commit_pending(self) -> bool:
         """Whether an acknowledged commit is still waiting for its transcription item."""
-        return self._expected_finals > 0 and time.monotonic() < self._end_input_grace_deadline()
+        return (
+            self._expected_finals > 0
+            and asyncio.get_running_loop().time() < self._end_input_grace_deadline()
+        )
 
     def _unconfirmed(self) -> bool:
         """Whether ending now could lose a transcript the server still owes."""
@@ -873,6 +894,20 @@ class SpeechStream(stt.RecognizeStream):
             return self._consumed_audio and not self._finals_received
         return self._manual_commit_pending()
 
+    def _can_settle_interim(self) -> bool:
+        # A different item's interim cannot cover a textless turn.
+        return bool(
+            self._input_done
+            and self._opts.server_vad
+            and not self._speech_active
+            and not self._unassigned_speech
+            and self._interim_texts
+            and all(text.strip() for text in self._interim_texts.values())
+            and all(item_id in self._interim_texts for item_id in self._open_items)
+            and (not self._anonymous_open or self._interim_texts.get("", "").strip())
+            and not any(commit.acknowledged_at is None for commit in self._commits)
+        )
+
     async def _await_finalization(self, recv_task: asyncio.Task[None]) -> None:
         """Drain provider results after input ends, with bounded idle waits.
 
@@ -881,68 +916,36 @@ class SpeechStream(stt.RecognizeStream):
         textless pending turns remain errors. A manual commit whose item window
         elapsed inside the deadline completes without a transcript.
         """
-        timeout_at = self._input_finished_at + self._conn_options.timeout
         if not self._consumed_audio and not self._final_pending():
             return
         while not recv_task.done():
             self._progress.clear()
-            now = time.monotonic()
+            now = asyncio.get_running_loop().time()
             if self._final_pending():
-                # A slow turn is still alive as long as events keep arriving,
-                # so the limit is idle time rather than time since input ended.
-                idle_at = self._last_event_at + self._conn_options.timeout
-                if now >= idle_at:
-                    if (
-                        self._input_done
-                        and self._opts.server_vad
-                        and not self._speech_active
-                        and not self._unassigned_speech
-                        and self._interim_texts
-                        and all(text.strip() for text in self._interim_texts.values())
-                        and all(item_id in self._interim_texts for item_id in self._open_items)
-                        and (not self._anonymous_open or self._interim_texts.get("", "").strip())
-                        and not any(commit.acknowledged_at is None for commit in self._commits)
-                    ):
-                        # Preserve interim-only results only when every pending
-                        # transcription item has usable text and speech stopped.
-                        # A different item's interim cannot cover a textless turn.
-                        logger.warning(
-                            "stepfun stt: no final transcription arrived after the turn went idle"
-                        )
-                        return
-                    raise APIConnectionError(
-                        "stepfun stt: timed out waiting for final transcription"
-                    )
-                wake_at = idle_at
+                # The coordinator owns the deadline for a known pending turn.
+                wake_at = None
             elif self._opts.server_vad:
                 if self._finals_received:
-                    wake_at = min(self._last_event_at + _QUIET_SETTLE, timeout_at)
+                    wake_at = self._last_event_at + _QUIET_SETTLE
                     if now >= wake_at:
                         return
                 else:
-                    unconfirmed_at = min(
-                        timeout_at, self._input_finished_at + _NO_EVIDENCE_DEADLINE
-                    )
+                    unconfirmed_at = self._input_finished_at + _NO_EVIDENCE_DEADLINE
                     if now >= unconfirmed_at:
                         raise APIConnectionError(
                             "stepfun stt: cannot confirm the sent audio was transcribed"
                         )
                     wake_at = unconfirmed_at
             else:
-                grace_at = self._end_input_grace_deadline()
-                if now >= timeout_at and grace_at > timeout_at:
-                    raise APIConnectionError(
-                        "stepfun stt: cannot confirm the sent audio was transcribed"
-                    )
-                if now >= grace_at:
+                wake_at = self._end_input_grace_deadline()
+                if now >= wake_at:
                     return
-                wake_at = min(grace_at, timeout_at)
 
             progress = asyncio.create_task(self._progress.wait())
             try:
                 await asyncio.wait(
                     [recv_task, progress],
-                    timeout=max(0.0, wake_at - now),
+                    timeout=None if wake_at is None else max(0.0, wake_at - now),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
@@ -959,7 +962,7 @@ class SpeechStream(stt.RecognizeStream):
         if self._opts.server_vad or not self._uncommitted_audio:
             return
 
-        now = time.monotonic()
+        now = asyncio.get_running_loop().time()
         self._commits = [
             pending
             for pending in self._commits
@@ -1022,7 +1025,7 @@ class SpeechStream(stt.RecognizeStream):
                 continue
 
             self._handle_event(event)
-            self._last_event_at = time.monotonic()
+            self._last_event_at = asyncio.get_running_loop().time()
             self._progress.set()
 
     def _handle_event(self, event: dict[str, Any]) -> None:
@@ -1063,7 +1066,7 @@ class SpeechStream(stt.RecognizeStream):
         if etype == _EV_COMMITTED:
             for commit in self._commits:
                 if commit.acknowledged_at is None:
-                    commit.acknowledged_at = time.monotonic()
+                    commit.acknowledged_at = asyncio.get_running_loop().time()
                     self._expected_finals += 1
                     break
             return
@@ -1143,6 +1146,7 @@ class SpeechStream(stt.RecognizeStream):
         self._open_items.discard(item_id)
         self._expected_finals = max(0, self._expected_finals - 1)
         self._finals_received += 1
+        self._mark_provider_progress()
         # A final closes any unidentified report too: the server finalizes
         # utterances in order, and an id-less start belongs to this one.
         self._anonymous_open = False
