@@ -14,7 +14,7 @@ TokenizeCallable = Callable[[str], list[str] | list[tuple[str, int, int]]]
 # the tag name must start with a letter so "<5>" / "<3 wins>" are not counted as
 # tags — this keeps the depth counter consistent with the letter-start tail check
 # in _has_unclosed_xml_tags (all TTS markup tags are letter-named)
-_XML_TAG_RE = re.compile(r"<(/?)([A-Za-z]\w*)[^>]*?(/?)\s*>")
+_XML_TAG_RE = re.compile(r"""<(/?)([A-Za-z]\w*)(?:[^<>"']|"[^"]*"|'[^']*')*?(/?)\s*>""")
 
 
 def _has_unclosed_xml_tags(text: str) -> bool:
@@ -27,8 +27,8 @@ def _has_unclosed_xml_tags(text: str) -> bool:
     # "3 < 5" or "<3" is plain text and must not hold up streaming. Text ending
     # exactly at "<" is treated as tag-shaped: the next chunk resolves it.
     last_open = text.rfind("<")
-    last_close = text.rfind(">")
-    if last_open > last_close:
+    # A greater-than sign inside a quoted attribute is not a tag delimiter.
+    if _XML_TAG_RE.match(text, last_open) is None:
         nxt = text[last_open + 1 : last_open + 2]
         if not nxt or nxt == "/" or nxt.isalpha():
             return True
