@@ -42,7 +42,11 @@ def _within_ratio(value: float, baseline: float, max_ratio: float) -> bool:
     # Caps are decimal: 65.09 is within 1.15x of 56.6. Binary float products and
     # quotients round either way at the boundary, so compare the shortest decimal
     # representations exactly. A zero baseline only admits a zero value.
-    return Fraction(str(value)) <= Fraction(str(baseline)) * Fraction(str(max_ratio))
+    def exact(number: float) -> Fraction:
+        # bool is an int, and Evaluation already accepts it as a numeric score.
+        return Fraction(number) if isinstance(number, int) else Fraction(str(number))
+
+    return exact(value) <= exact(baseline) * exact(max_ratio)
 
 
 Evaluator = Callable[[Config, Sequence[str]], Awaitable[Evaluation]]
