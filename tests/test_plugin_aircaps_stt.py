@@ -360,6 +360,45 @@ async def test_a_keyterm_change_opens_a_new_session_after_the_turn() -> None:
     assert ("final_transcript", "Book a") in _summary(events)
 
 
+async def test_a_new_session_keeps_what_the_old_one_heard() -> None:
+    first, second = _FakeServer(), _FakeServer()
+    http = _FakeHttp(first, second)
+    provider = _stt(http)
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: first.audio)
+    first.text = "My code"  # heard, before any transcript was sent
+    provider.update_options(language="es")
+    await _wait_for(lambda: second.ready)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: second.audio)
+    second.transcript("es 1234", is_final=True)
+    stream.end_input()
+    events = await _events(stream)
+
+    # the old session transcribed what it heard and closed, then the new one opened in Spanish
+    assert first.sent("finalize") and first.closed
+    assert [lookup["params"]["language"] for lookup in http.lookups] == ["en", "es"]
+    assert second.sent("start")[0]["language"] == "es"
+    finals = [
+        (e.alternatives[0].text, e.alternatives[0].language)
+        for e in events
+        if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT and e.alternatives[0].text
+    ]
+    assert finals == [("My code", "en"), ("es 1234", "es")]
+
+
+async def test_smart_format_is_refused_while_a_stream_is_not_english() -> None:
+    provider = _stt(_FakeHttp(_FakeServer()))
+    stream = provider.stream(language="es", conn_options=_OPTIONS)
+    with pytest.raises(ValueError, match="English only"):
+        provider.update_options(smart_format=True)
+    assert not provider._opts.smart_format and not stream._opts.smart_format
+    await stream.aclose()
+    provider.update_options(smart_format=True)  # a closed stream does not hold it back
+    await provider.aclose()
+
+
 @pytest.mark.parametrize(
     "options, problem",
     [

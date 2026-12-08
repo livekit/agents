@@ -70,6 +70,10 @@ _MAX_BACKLOG_S = 1.25
 # The server closes a session that receives nothing for 45 s.
 _KEEPALIVE_INTERVAL_S = 20.0
 
+# New start settings open a new session. The open one first transcribes the audio it has heard:
+# it answers `finalize` with a final, usually within a quarter of a second, waited for up to this.
+_SWITCH_FINAL_WAIT_S = 1.0
+
 # The model may punctuate the end of the previous turn once it hears more ("evening"
 # becomes "evening. Actually ..."): that punctuation belongs to the previous turn.
 _LEADING_PUNCTUATION = " .,!?;:\u3002\uff01\uff1f\u3001\uff0c\uff1b\uff1a\uff0e\u0964\u0965"
@@ -406,10 +410,14 @@ class STT(stt.STT):
         if is_given(keyterms):
             user_keyterms = clean_keyterms(keyterms)
             session["keyterms"] = self._merged_keyterms(user_keyterms, self._session_keyterms)
-        _check_smart_format(
-            session.get("smart_format", self._opts.smart_format),
-            session.get("language", self._opts.language),
-        )
+        # new streams and every open one (a stream can have its own language) must take the
+        # change: check them all before changing any
+        open_streams = [stream for stream in self._streams if not stream._task.done()]
+        for opts in (self._opts, *(stream._opts for stream in open_streams)):
+            _check_smart_format(
+                session.get("smart_format", opts.smart_format),
+                session.get("language", opts.language),
+            )
         if is_given(keyterms):
             self._user_keyterms = user_keyterms
         if session:
@@ -476,7 +484,9 @@ class SpeechStream(stt.SpeechStream):
         http_session: aiohttp.ClientSession,
     ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=SAMPLE_RATE)
+        # the settings for the next session, and those the open session started with
         self._opts = opts
+        self._session_opts = opts
         self._api_key = api_key
         self._base_url = base_url
         self._session = http_session
@@ -495,7 +505,11 @@ class SpeechStream(stt.SpeechStream):
         self._languages: list[str] = []
 
     def _update_session(self, changes: dict[str, Any]) -> None:
-        """Start settings changed: they need a new session, opened between turns."""
+        """Start settings changed: they need a new session, opened between turns.
+
+        The open session keeps its settings until it ends: it finishes transcribing the
+        audio it has heard, and the new session takes the audio that follows.
+        """
         self._opts = dataclasses.replace(self._opts, **changes)
         if self._in_turn:
             self._session_pending = True
@@ -516,16 +530,22 @@ class SpeechStream(stt.SpeechStream):
 
     async def _run_session(self) -> bool:
         """Run one AirCaps Live 1 session; True when a new one is wanted."""
-        # this session starts with the settings as they are now; a change from here on
-        # asks for the next one
+        # this session starts with the settings as they are now, for its lookup, its start
+        # message and its transcripts; a change from here on asks for the next session
         self._reconnect_event.clear()
+        opts = self._opts
+        if opts.language != self._session_opts.language:
+            self._languages = []
+        self._session_opts = opts
         # control messages queued before this session opened are covered by its start message
         while not self._control_ch.empty():
             self._control_ch.recv_nowait()
-        ws, monitor = await self._connect()
+        ws, monitor = await self._connect(opts)
         self._text, self._final_length, self._last_interim = "", 0, ""
         closing = False  # `finish` sent: the session ends with `finished`
         drain_started = asyncio.Event()
+        final_received = asyncio.Event()
+        switched = asyncio.Event()  # the next session, with the new start settings, opens now
 
         async def send_task() -> None:
             nonlocal closing
@@ -536,15 +556,30 @@ class SpeechStream(stt.SpeechStream):
                 sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=_CHUNK_SAMPLES
             )
             backlog = self._take_backlog()
+            switch = asyncio.ensure_future(self._reconnect_event.wait())
+            recv: asyncio.Future[Any] | None = None
             try:
                 while True:
                     if backlog:
                         data = backlog.pop(0)
+                    elif self._reconnect_event.is_set():
+                        break
                     else:
-                        try:
-                            data = await self._input_ch.recv()
-                        except utils.aio.ChanClosed:
+                        # the next audio, unless the start settings change first: audio not
+                        # taken yet stays queued for the next session
+                        recv = asyncio.ensure_future(self._input_ch.recv())
+                        await asyncio.wait((recv, switch), return_when=asyncio.FIRST_COMPLETED)
+                        if not recv.done():
+                            await utils.aio.cancel_and_wait(recv)
                             break
+                        try:
+                            data = recv.result()
+                        except utils.aio.ChanClosed:
+                            # the end of the input: the session transcribes the rest and ends
+                            closing = True
+                            drain_started.set()
+                            await ws.send_str(json.dumps({"type": "finish"}))
+                            return
                     if isinstance(data, self._FlushSentinel):
                         frames = audio_bstream.flush()
                     else:
@@ -559,11 +594,20 @@ class SpeechStream(stt.SpeechStream):
                     if isinstance(data, self._FlushSentinel):
                         await ws.send_str(json.dumps({"type": "finalize"}))
 
-                closing = True
-                drain_started.set()
-                await ws.send_str(json.dumps({"type": "finish"}))
+                # new start settings: the session first transcribes the audio it has heard, then
+                # the framework closes it and the next session takes the audio queued since
+                final_received.clear()
+                await ws.send_str(json.dumps({"type": "finalize"}))
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(final_received.wait(), _SWITCH_FINAL_WAIT_S)
+                switched.set()
             except (aiohttp.ClientError, ConnectionError) as e:
                 raise APIConnectionError("AirCaps AI connection closed unexpectedly") from e
+            finally:
+                # a receive left waiting would take the next session's audio
+                for future in (switch, recv):
+                    if future is not None:
+                        future.cancel()
 
         # a failed send of these ends nothing: the receive side reports the closed connection
         async def control_task() -> None:
@@ -606,6 +650,8 @@ class SpeechStream(stt.SpeechStream):
                 if kind == "transcript":
                     self._mark_provider_progress()
                     self._on_transcript(data)
+                    if data.get("is_final"):
+                        final_received.set()
                 elif kind == "finished":
                     return
                 elif kind == "error":
@@ -618,11 +664,12 @@ class SpeechStream(stt.SpeechStream):
                     )
 
         try:
-            # the session is over when the receive side sees `finished` after `finish`
-            reconnect = await self._run_connection_tasks(
+            # the session is over when the receive side sees `finished` after `finish`, or
+            # when it has transcribed what it heard before new start settings
+            switching = await self._run_connection_tasks(
                 asyncio.create_task(send_task(), name="AirCaps.send"),
                 asyncio.create_task(recv_task(), name="AirCaps.recv"),
-                reconnect=self._reconnect_event,
+                reconnect=switched,
                 background=(
                     asyncio.create_task(control_task(), name="AirCaps.control"),
                     asyncio.create_task(keepalive_task(), name="AirCaps.keepalive"),
@@ -633,10 +680,10 @@ class SpeechStream(stt.SpeechStream):
             await ws.close()
             # a turn lives in one session: one cut short ends with its text so far
             self._end_turn(self._turn_text())
-        return reconnect
+        return switching
 
     async def _connect(
-        self,
+        self, opts: STTOptions
     ) -> tuple[aiohttp.ClientWebSocketResponse, utils.aio.WebSocketMonitor]:
         """Look up the session address, open the WebSocket and wait until the session is ready.
 
@@ -648,7 +695,7 @@ class SpeechStream(stt.SpeechStream):
             async with self._session.get(
                 f"{self._base_url}/v1/realtime/endpoint",
                 # the lookup and the session name the same language: it picks the engine
-                params={"model": self._opts.model, "language": self._opts.language},
+                params={"model": opts.model, "language": opts.language},
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self._conn_options.timeout),
             ) as resp:
@@ -679,14 +726,14 @@ class SpeechStream(stt.SpeechStream):
 
         start = {
             "type": "start",
-            "model": self._opts.model,
+            "model": opts.model,
             "encoding": "pcm_s16le",
             "sample_rate": SAMPLE_RATE,
             "channels": 1,
-            **self._opts.session_fields(),
+            **opts.session_fields(),
         }
-        if self._opts.end_of_turn:
-            start.update(self._opts.end_of_turn_fields())
+        if opts.end_of_turn:
+            start.update(opts.end_of_turn_fields())
         monitor = utils.aio.WebSocketMonitor(
             ws, liveness_timeout=self._conn_options.liveness_timeout
         )
@@ -765,7 +812,7 @@ class SpeechStream(stt.SpeechStream):
         # each event carries the session's whole transcript; the characters before the last
         # final never change, so the current turn is the rest
         self._text = str(data.get("text") or "")
-        if data.get("is_final") and self._opts.language == "auto":
+        if data.get("is_final") and self._session_opts.language == "auto":
             self._languages = (
                 _token_language_ranking(data.get("token_languages")) or self._languages
             )
@@ -822,8 +869,8 @@ class SpeechStream(stt.SpeechStream):
     def _speech_data(self, text: str, *, final: bool = False) -> stt.SpeechData:
         """The session's language; with "auto", the latest final's most common language
         (English until a final says), and on finals every detected language."""
-        if self._opts.language != "auto":
-            return stt.SpeechData(language=LanguageCode(self._opts.language), text=text)
+        if self._session_opts.language != "auto":
+            return stt.SpeechData(language=LanguageCode(self._session_opts.language), text=text)
         languages = [LanguageCode(code) for code in self._languages]
         return stt.SpeechData(
             language=languages[0] if languages else LanguageCode("en"),
