@@ -207,6 +207,29 @@ fn detached_tool_updates_get_distinct_provider_safe_call_ids() {
     assert!(calls.iter().all(|id| provider_safe(id)), "{calls:?}");
 }
 
+/// A tool that updated and then returns nothing leaves its end on the record, so the record stops
+/// saying that it still runs, and asks for no reply.
+#[test]
+fn a_silent_return_after_an_update_is_recorded() {
+    for silent in [ToolOutcome::Nothing, ToolOutcome::StopResponse] {
+        let mut driver = crate::agent_session::tests::driver();
+        let mut tool = running("run", 1);
+        tool.updates = 1;
+        driver.activity.tools.running.push(tool);
+        let end = ToolUpdate::Final { report: silent.into() };
+        driver.on_tool_update(Ts::ZERO, "run".into(), 1, "reused".into(), end);
+
+        let output = driver.session.chat_ctx.items().find_map(|item| match item {
+            lk_agents_abi::ChatItem::FunctionCallOutput(output) => Some(output.clone()),
+            _ => None,
+        });
+        let output = output.expect("the tool's end is on the record");
+        assert_eq!(output.output, "");
+        assert!(!output.reply_required);
+        assert!(driver.activity.tools.pending.is_empty());
+    }
+}
+
 #[test]
 fn queued_progress_and_final_reports_cannot_target_a_reused_call_id() {
     let mut driver = crate::agent_session::tests::driver();

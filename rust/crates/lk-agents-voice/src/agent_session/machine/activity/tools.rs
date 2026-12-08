@@ -562,7 +562,16 @@ impl VoiceDriver {
                         return self.try_deliver_tool_reply();
                     }
                     ToolOutcome::Nothing | ToolOutcome::StopResponse => {
-                        self.publish_event(tool_ended(id, call_id, None, ToolEndStatus::Done));
+                        self.publish_event(tool_ended(
+                            id.clone(),
+                            call_id,
+                            None,
+                            ToolEndStatus::Done,
+                        ));
+                        // the record stops saying the tool still runs; its empty output asks no reply
+                        let pair =
+                            pair_for(&running, &id, report, wall, || self.session.ids.mint("item"));
+                        self.commit_pair(&running, id, pair);
                         return self.try_deliver_tool_reply();
                     }
                     _ => {}
