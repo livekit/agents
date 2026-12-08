@@ -143,6 +143,26 @@ async def test_user_sent_as_metadata_user_id() -> None:
     assert metadata == {"user_id": "caller", "trace_id": "abc"}
 
 
+async def test_effort_sent_as_output_config() -> None:
+    assert "output_config" not in await _request()
+
+    request = await _request(llm_kwargs={"effort": "low"})
+    assert request["output_config"] == {"effort": "low"}
+
+    # an output_config passed to chat() is kept, and its own effort wins
+    output_config = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+    request = await _request(
+        llm_kwargs={"effort": "low"}, extra_kwargs={"output_config": output_config}
+    )
+    assert request["output_config"] == {"effort": "low", **output_config}
+    assert "effort" not in output_config
+
+    request = await _request(
+        llm_kwargs={"effort": "low"}, extra_kwargs={"output_config": {"effort": "high"}}
+    )
+    assert request["output_config"] == {"effort": "high"}
+
+
 async def test_sampling_params_in_extra_kwargs_sent_in_the_body() -> None:
     # messages.create() takes no temperature/top_p/top_k since anthropic 1.0, and the evals
     # judges pass temperature=0.0 through extra_kwargs. claude-sonnet-4-6 accepts them.
