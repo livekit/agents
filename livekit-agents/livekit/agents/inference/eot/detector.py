@@ -8,6 +8,7 @@ from typing import Any
 import aiohttp
 
 from ... import utils
+from ..._token_mode import token_mode_token
 from ...language import LanguageCode
 from ...log import logger
 from ...types import (
@@ -49,9 +50,10 @@ class TurnDetector(_BaseStreamingTurnDetector):
         """
         Args:
             local_fallback: Whether a ``v1`` detector may degrade to the local
-                ``v1-mini`` model when the gateway fails. False keeps it cloud-only,
-                so the mini weights (~108MB, resident for the process' life) are never
-                loaded and turns commit on the endpointing delay instead.
+                ``v1-mini`` model when the gateway fails. False keeps it cloud-only, and
+                turns commit on the endpointing delay instead. The worker still preloads
+                the mini weights (~450MB RSS) under ``forkserver`` unless
+                ``LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE=0`` is set.
         """
         auto = not is_given(version)
         resolved_version: TurnDetectorVersions = (
@@ -83,16 +85,15 @@ class TurnDetector(_BaseStreamingTurnDetector):
             missing: list[str] = []
             if not lk_base_url:
                 missing.append("LIVEKIT_INFERENCE_URL")
-            if not lk_api_key:
+            if not lk_api_key and token_mode_token() is None:
                 missing.append("LIVEKIT_API_KEY")
-            if not lk_api_secret:
+            if not lk_api_secret and token_mode_token() is None:
                 missing.append("LIVEKIT_API_SECRET")
             if missing:
                 if auto:
                     logger.warning(
-                        "LIVEKIT_INFERENCE_URL is set but %s missing; "
-                        "falling back to the turn-detector-v1-mini model",
-                        ", ".join(missing),
+                        "using the local turn detector because inference credentials are missing",
+                        extra={"missing_credentials": missing},
                     )
                     resolved_model = "turn-detector-v1-mini"
                 else:
@@ -121,8 +122,8 @@ class TurnDetector(_BaseStreamingTurnDetector):
 
         if not local_fallback and resolved_model == "turn-detector-v1-mini":
             logger.warning(
-                "local_fallback=False has no effect on the %s model, which runs locally by design",
-                resolved_model,
+                "local_fallback=False has no effect on a model that runs locally",
+                extra={"model": resolved_model},
             )
 
         self._warn_threshold_override()
@@ -152,17 +153,19 @@ class TurnDetector(_BaseStreamingTurnDetector):
         thresholds = self._opts.thresholds
         if is_given(overrides := thresholds.overrides):
             logger.warning(
-                "a non-default turn detection threshold was provided "
-                "(unlikely_threshold=%s); the server provides calibrated defaults and "
-                "overriding them may be suboptimal",
-                overrides,
+                "non-default turn detection threshold may be suboptimal",
+                extra={
+                    "unlikely_threshold": overrides,
+                    "hint": "omit the override to use the calibrated server threshold",
+                },
             )
         if is_given(bc_overrides := thresholds.backchannel_overrides):
             logger.warning(
-                "a non-default backchannel threshold was provided "
-                "(backchannel_threshold=%s); the server provides calibrated defaults and "
-                "overriding them may be suboptimal",
-                bc_overrides,
+                "non-default backchannel threshold may be suboptimal",
+                extra={
+                    "backchannel_threshold": bc_overrides,
+                    "hint": "omit the override to use the calibrated server threshold",
+                },
             )
 
     def update_options(

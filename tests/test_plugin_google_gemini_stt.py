@@ -1,14 +1,88 @@
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from livekit import rtc
-from livekit.agents import stt
+from livekit.agents import APIConnectionError, stt
 from livekit.plugins.google.beta.gemini_stt import STT
 
-pytestmark = pytest.mark.plugin("google")
+pytestmark = [pytest.mark.plugin("google"), pytest.mark.virtual_time]
+
+
+@pytest.mark.usefixtures("job_process")
+@pytest.mark.real_time
+async def test_earlier_turn_complete_cannot_replace_the_last_transcript(monkeypatch):
+    from dataclasses import replace
+
+    from .stt_harness.discovery import provider_by_name
+    from .stt_harness.drivers import make_audio_segments, open_stream, push_audio
+    from .stt_harness.server import json_message
+
+    provider = provider_by_name("gemini")
+
+    class EarlierTurn(provider.protocol):
+        async def receive(self, message):
+            data = json_message(message)
+            realtime = data.get("realtimeInput", data.get("realtime_input", {}))
+            if realtime.get("audioStreamEnd", realtime.get("audio_stream_end")):
+                await self.connection.acknowledge({"serverContent": {"turnComplete": True}})
+            await super().receive(message)
+
+    provider = replace(provider, protocol=EarlierTurn)
+    async with open_stream(provider, monkeypatch) as (stream, collector, server, events, errors):
+        server.release_results.clear()
+        for segment in make_audio_segments(provider):
+            push_audio(stream, provider, segment)
+        stream.end_input()
+        await asyncio.wait_for(server.final_requested.wait(), 1)
+        await asyncio.sleep(0.05)
+        assert not collector.done()
+        server.release_results.set()
+        await asyncio.wait_for(collector, 1)
+        assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["first tail"]
+        assert not errors
+
+
+@pytest.mark.usefixtures("job_process")
+@pytest.mark.real_time
+async def test_unanswered_active_turn_is_a_timeout(monkeypatch):
+    from livekit.agents import APITimeoutError
+
+    from .stt_harness.discovery import provider_by_name
+    from .stt_harness.drivers import make_audio_segments, open_stream, push_audio
+    from .stt_harness.protocol import Transcript
+    from .stt_harness.server import STTServer
+
+    provider = provider_by_name("gemini")
+    first = make_audio_segments(provider)[0]
+    server = STTServer(provider, segments=(first,))
+    server.processing_stalled = True
+    server.release_results.clear()
+    async with open_stream(provider, monkeypatch, server=server) as (
+        stream,
+        collector,
+        _,
+        events,
+        _,
+    ):
+        push_audio(stream, provider, first)
+        await asyncio.wait_for(server.wait_for_audio(len(first.audio)), 1)
+        # a partial opens a turn, so the drain must wait for its final
+        await server.connections[0].protocol.send_transcript(
+            Transcript(first.text, False, 0, 0.4, 0)
+        )
+
+        async def wait_for_partial():
+            while not any(event.alternatives for event in events):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_partial(), 1)
+        stream.end_input()
+        with pytest.raises(APITimeoutError):
+            await asyncio.wait_for(collector, provider.final_response_timeout + 1)
 
 
 class _Transcription:
@@ -53,7 +127,7 @@ def _frame() -> rtc.AudioFrame:
     )
 
 
-async def _drain(messages: list[_Message]) -> list[stt.SpeechEvent]:
+async def _drain(messages: list[_Message], *, complete: bool = True) -> list[stt.SpeechEvent]:
     """Run a stream against a scripted set of Live API messages."""
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         mock_client = MagicMock()
@@ -61,10 +135,20 @@ async def _drain(messages: list[_Message]) -> list[stt.SpeechEvent]:
 
         mock_session = AsyncMock()
         mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+        remaining = iter(messages)
+        completion_sent = False
 
         async def receive():  # type: ignore[no-untyped-def]
-            for message in messages:
+            nonlocal completion_sent
+            for message in remaining:
                 yield message
+                if message.server_content.turn_complete:
+                    return
+            if complete and not completion_sent:
+                completion_sent = True
+                yield _Message(_ServerContent(turn_complete=True))
+            elif complete:
+                await asyncio.Future()
 
         mock_session.receive = MagicMock(side_effect=receive)
 
@@ -200,6 +284,14 @@ async def test_completion_without_any_transcript_emits_nothing() -> None:
     assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == []
 
 
+async def test_interim_followed_by_close_is_not_successful_completion() -> None:
+    with pytest.raises(APIConnectionError):
+        await _drain(
+            [_Message(_ServerContent(interim_input_transcription=_Transcription("unfinished")))],
+            complete=False,
+        )
+
+
 @pytest.mark.asyncio
 async def test_detected_language_is_reported() -> None:
     events = await _drain(
@@ -249,3 +341,21 @@ def test_session_duration_close_is_classified(error: Exception, expected: bool) 
     from livekit.plugins.google.beta.gemini_stt import _is_session_duration_close
 
     assert _is_session_duration_close(error) is expected
+
+
+@pytest.mark.parametrize("turn_complete, expected_retries", [(False, 2), (True, 0)])
+async def test_provider_progress_resets_retries_without_transcript(turn_complete, expected_retries):
+    from types import SimpleNamespace
+
+    from livekit.plugins.google.beta.gemini_stt import RecognizeStream
+
+    class Session:
+        async def receive(self):
+            yield _Message(_ServerContent(turn_complete=turn_complete))
+
+    stream = RecognizeStream.__new__(RecognizeStream)
+    stream._opts = SimpleNamespace(language="en-US")
+    stream._on_provider_progress = None
+    stream._num_retries = 2
+    await stream._receive_loop(Session())
+    assert stream._num_retries == expected_retries

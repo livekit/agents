@@ -224,7 +224,10 @@ class _LegacyWebSocketSynthesizeStream(tts.SynthesizeStream):
                 if message.type == aiohttp.WSMsgType.ERROR:
                     raise APIConnectionError("Rime WebSocket transport error")
                 if message.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Rime ws message type %s", message.type)
+                    logger.debug(
+                        "ignored an unexpected Rime WebSocket message",
+                        extra={"message_type": message.type},
+                    )
                     continue
                 data = json.loads(message.data)
                 message_type = data.get("type")

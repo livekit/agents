@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import datetime
 import inspect
+import json
 import math
 import multiprocessing as mp
 import os
@@ -38,7 +39,7 @@ from google.protobuf.json_format import MessageToDict, MessageToJson
 from livekit import api, rtc
 from livekit.protocol import agent, agent_worker, models
 
-from . import ipc, telemetry, utils
+from . import _hosted_logs, ipc, telemetry, utils
 from ._exceptions import APIStatusError, AssignmentTimeoutError
 from .inference_runner import _InferenceRunner
 from .job import (
@@ -49,7 +50,7 @@ from .job import (
     JobRequest,
     RunningJobInfo,
 )
-from .log import DEV_LEVEL, logger
+from .log import DEV_LEVEL, _exception_log_fields, logger
 from .plugin import Plugin
 from .simulation import SimulationContext
 from .types import ATTRIBUTE_AGENT_NAME, NOT_GIVEN, NotGivenOr
@@ -58,11 +59,21 @@ from .utils.hw import get_cpu_monitor
 from .version import __version__
 
 ASSIGNMENT_TIMEOUT = 7.5
-UPDATE_STATUS_INTERVAL = 2.5
+UPDATE_STATUS_INTERVAL = 1.5
 UPDATE_LOAD_INTERVAL = 0.5
 HEARTBEAT_INTERVAL = 30
+WORKER_PING_INTERVAL = 1.0
+WORKER_PONG_TIMEOUT = 2.0
+WORKER_REGISTRATION_TIMEOUT = 10.0
+# how long a previously registered worker may stay disconnected (e.g. while it
+# reconnects after a websocket interruption) before the health check reports 503
+HEALTH_RECONNECT_GRACE_PERIOD = 30.0
 WORKER_PROTOCOL_VERSION = 1
 DRAIN_TIMEOUT = 3600  # 1hr
+CREATE_JOB_TOKEN_TIMEOUT = 5.0
+# the first ServerInfo.agent_protocol that handles CreateJobTokenRequest; an older server
+# closes the worker connection on it
+JOB_TOKEN_AGENT_PROTOCOL = 2
 
 
 def _default_setup_fnc(proc: JobProcess) -> Any:
@@ -237,6 +248,11 @@ class ServerOptions:
     """API secret to authenticate with LiveKit.
 
     By default it uses ``LIVEKIT_API_SECRET`` from environment"""
+    token: str | None = field(repr=False, default=None)
+    """Worker token to authenticate with LiveKit, in place of an API key and secret.
+
+    Used only when no API key and secret are set. Jobs then ask the server for the
+    tokens they need. By default it uses ``LIVEKIT_TOKEN`` from environment"""
 
     log_level: str | ServerEnvOption[str] = _default_log_level
     """Log level for the worker.
@@ -264,6 +280,8 @@ class ServerOptions:
 
     By default it uses "spawn" on all platforms, but "forkserver" on Linux.
     """
+    preload_modules: list[str] | None = None
+    """Modules imported once in the forkserver and shared by job processes. No-op under spawn."""
     prometheus_port: NotGivenOr[int] = NOT_GIVEN
     """When enabled, will expose prometheus metrics on :{prometheus_port}/metrics"""
     prometheus_multiproc_dir: str | None = None
@@ -279,7 +297,8 @@ class ServerOptions:
         load_threshold = ServerEnvOption.getvalue(self.load_threshold, devmode)
         if load_threshold > 1 and not devmode:
             logger.warning(
-                f"load_threshold in prod env must be less than 1, current value: {load_threshold}"
+                "load_threshold is invalid for production",
+                extra={"actual_threshold": load_threshold, "hint": "set load_threshold below 1"},
             )
 
 
@@ -293,6 +312,14 @@ class WorkerInfo:
 
 
 EventTypes = Literal["worker_started", "worker_registered"]
+
+
+class _TokenModeUnsupportedError(RuntimeError):
+    """The server cannot create job tokens, which token mode needs."""
+
+
+class _JobTokenRefusedError(RuntimeError):
+    """The server answered a job token request with an error."""
 
 
 class AgentServer(utils.EventEmitter[EventTypes]):
@@ -318,6 +345,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         ws_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
+        token: str | None = None,
         host: str = "",  # default to all interfaces
         port: int | ServerEnvOption[int] = _default_port,
         http_proxy: NotGivenOr[str | None] = NOT_GIVEN,
@@ -326,6 +354,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         ),
         setup_fnc: Callable[[JobProcess], Any] | None = None,
         load_fnc: Callable[[AgentServer], float] | Callable[[], float] | None = None,
+        preload_modules: list[str] | None = None,
         prometheus_port: int | None = None,
         prometheus_multiproc_dir: str | None = None,
         log_level: str | ServerEnvOption[str] = _default_log_level,
@@ -334,6 +363,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._ws_url = ws_url or os.environ.get("LIVEKIT_URL") or ""
         self._api_key = api_key or os.environ.get("LIVEKIT_API_KEY") or ""
         self._api_secret = api_secret or os.environ.get("LIVEKIT_API_SECRET") or ""
+        # token mode: a worker token in place of the key and secret, see _token_mode
+        self._token = token or os.environ.get("LIVEKIT_TOKEN") or ""
 
         self._worker_token = os.environ.get("LIVEKIT_WORKER_TOKEN") or ""  # hosted agents
         self._deployment = os.environ.get("LIVEKIT_AGENT_DEPLOYMENT") or ""  # hosted agents
@@ -355,6 +386,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._prometheus_multiproc_dir = prometheus_multiproc_dir
         self._mp_ctx_str = multiprocessing_context
         self._mp_ctx = mp.get_context(multiprocessing_context)
+        self._preload_modules = preload_modules or []
 
         if not is_given(http_proxy):
             http_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
@@ -384,6 +416,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             False,
             False,
         )
+        # monotonic time when a registered connection was lost, cleared on re-register
+        self._disconnected_at: float | None = None
+        # set while the worker is registered on a connection
+        self._registered = asyncio.Event()
+        self._job_launch_handles: dict[str, ipc.proc_pool.JobLaunchHandle] = {}
+        self._pending_reload_jobs: set[str] = set()
         self._http_server: http_server.HttpServer | None = None
 
         self._lock = asyncio.Lock()
@@ -429,6 +467,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             ws_url=options.ws_url,
             api_key=options.api_key,
             api_secret=options.api_secret,
+            token=options.token,
             host=options.host,
             port=options.port,
             http_proxy=options.http_proxy,
@@ -437,6 +476,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             prometheus_multiproc_dir=options.prometheus_multiproc_dir,
             setup_fnc=options.prewarm_fnc,
             load_fnc=options.load_fnc,
+            preload_modules=options.preload_modules,
             log_level=options.log_level,
         )
         server.rtc_session(
@@ -528,6 +568,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         return decorator
 
     @property
+    def _token_mode(self) -> bool:
+        """The worker holds a worker token and no API key or secret: it registers with
+        the token and its jobs ask the server for theirs (CreateJobTokenRequest)."""
+        return bool(self._token) and not self._api_key and not self._api_secret
+
+    @property
     def worker_info(self) -> WorkerInfo:
         return WorkerInfo(
             http_port=self._http_server.port if self._http_server else 0,
@@ -577,6 +623,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if self._load_fnc is None:
                 self._load_fnc = _DefaultLoadCalc.get_load
 
+            if self._job_executor_type == JobExecutorType.THREAD and _hosted_logs.logs_handed_off():
+                _hosted_logs.install_thread_router()
+
             if self.worker_info.cloud_agents:
                 if self._load_fnc != _DefaultLoadCalc.get_load:
                     logger.warning(
@@ -596,6 +645,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._devmode = devmode
             self._job_lifecycle_tasks = set[asyncio.Task[Any]]()
             self._pending_assignments: dict[str, asyncio.Future[agent.JobAssignment]] = {}
+            self._job_token_requests: dict[str, asyncio.Future[agent.CreateJobTokenResponse]] = {}
             self._close_future: asyncio.Future[None] | None = None
             self._msg_chan = utils.aio.Chan[agent.WorkerMessage](128, loop=self._loop)
 
@@ -633,6 +683,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 memory_warn_mb=self._job_memory_warn_mb,
                 memory_limit_mb=self._job_memory_limit_mb,
                 http_proxy=self._http_proxy or None,
+                create_job_token=self._create_job_token,
             )
 
             self._previous_status = agent.WorkerStatus.WS_AVAILABLE
@@ -655,6 +706,21 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
                     if self._connection_failed:
                         return web.Response(status=503, text="failed to connect to livekit")
+
+                    # 503 until the first RegisterWorkerResponse (docs / Node SDK).
+                    # unregistered=True workers never connect; keep / as a liveness probe.
+                    if not unregistered:
+                        if self._id == "unregistered":
+                            return web.Response(status=503, text="not connected to livekit")
+
+                        # a short reconnect after a websocket interruption is expected;
+                        # only report unhealthy once it has lasted longer than the grace period
+                        disconnected_at = self._disconnected_at
+                        if (
+                            disconnected_at is not None
+                            and time.monotonic() - disconnected_at > HEALTH_RECONNECT_GRACE_PERIOD
+                        ):
+                            return web.Response(status=503, text="not connected to livekit")
 
                     return web.Response(text="OK")
 
@@ -680,12 +746,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 if not self._ws_url:
                     raise ValueError("ws_url is required, or set LIVEKIT_URL environment variable")
 
-                if not self._api_key:
+                if not self._api_key and not self._token_mode:
                     raise ValueError(
                         "api_key is required, or set LIVEKIT_API_KEY environment variable"
                     )
 
-                if not self._api_secret:
+                if not self._api_secret and not self._token_mode:
                     raise ValueError(
                         "api_secret is required, or set LIVEKIT_API_SECRET environment variable"
                     )
@@ -715,7 +781,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         if os.path.isfile(file_path):
                             os.unlink(file_path)
                     except Exception as e:
-                        logger.warning(f"failed to remove {file_path}", exc_info=e)
+                        logger.debug(
+                            "failed to remove worker file",
+                            exc_info=e,
+                            extra={"path": str(file_path)},
+                        )
 
             if self._ws_url:
                 os.environ["LIVEKIT_URL"] = self._ws_url
@@ -723,6 +793,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 os.environ["LIVEKIT_API_KEY"] = self._api_key
             if self._api_secret:
                 os.environ["LIVEKIT_API_SECRET"] = self._api_secret
+            if self._token_mode:
+                os.environ["LIVEKIT_TOKEN"] = self._token
             if self._worker_token:
                 os.environ["LIVEKIT_WORKER_TOKEN"] = self._worker_token
             if self._deployment:
@@ -748,7 +820,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if self._mp_ctx_str == "forkserver":
                 # the framework's warm-up runs once in the forkserver and is inherited via
                 # COW; under `spawn` each job process imports it itself (see ipc._preload)
-                plugin_packages = [p.package for p in Plugin.registered_plugins] + [
+                plugin_packages = list(
+                    dict.fromkeys(
+                        [p.package for p in Plugin.registered_plugins] + self._preload_modules
+                    )
+                ) + [
                     "livekit.agents.ipc._preload",
                     # Must remain last; it freezes objects imported by earlier preloads.
                     "livekit.agents.ipc._preload_freeze",
@@ -756,35 +832,48 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 logger.info("preloading plugins", extra={"packages": plugin_packages})
                 self._mp_ctx.set_forkserver_preload(plugin_packages)
 
+            # create before starting resources so aclose() can clean up a failed startup
+            self._closed = False
+            self._close_future = asyncio.Future(loop=self._loop)
+
             if self._inference_executor is not None:
                 logger.info("starting inference executor")
                 await self._inference_executor.start()
                 await self._inference_executor.initialize()
-
-            self._closed = False
 
             def _update_job_status(proc: ipc.job_executor.JobExecutor) -> None:
                 t = self._loop.create_task(self._update_job_status(proc))
                 self._job_lifecycle_tasks.add(t)
                 t.add_done_callback(self._job_lifecycle_tasks.discard)
 
+            def _send_join_timing(
+                proc: ipc.job_executor.JobExecutor, timing: agent.JobJoinTiming
+            ) -> None:
+                t = self._loop.create_task(self._update_job_status(proc, join_timing=timing))
+                self._job_lifecycle_tasks.add(t)
+                t.add_done_callback(self._job_lifecycle_tasks.discard)
+
             if self._http_server is not None:
                 await self._http_server.start()
                 logger.info(
-                    f"HTTP server listening on {self._http_server.host}:{self._http_server.port}"
+                    "HTTP server listening",
+                    extra={"host": self._http_server.host, "port": self._http_server.port},
                 )
 
             if self._prometheus_server:
                 await self._prometheus_server.start()
                 logger.info(
-                    "Prometheus metrics exposed at http://%s:%s/metrics",
-                    self._prometheus_server.host,
-                    self._prometheus_server.port,
+                    "Prometheus metrics server listening",
+                    extra={
+                        "host": self._prometheus_server.host,
+                        "port": self._prometheus_server.port,
+                    },
                 )
 
             self._proc_pool.on("process_started", _update_job_status)
             self._proc_pool.on("process_closed", _update_job_status)
             self._proc_pool.on("process_job_launched", _update_job_status)
+            self._proc_pool.on("process_job_connected", _send_join_timing)
             await self._proc_pool.start()
 
             self._http_session = aiohttp.ClientSession(
@@ -795,7 +884,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 self._api = api.LiveKitAPI(
                     self._ws_url, self._api_key, self._api_secret, session=self._http_session
                 )
-            self._close_future = asyncio.Future(loop=self._loop)
 
             @utils.log_exceptions(logger=logger)
             async def _load_task() -> None:
@@ -860,6 +948,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         ws_url: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         api_secret: NotGivenOr[str] = NOT_GIVEN,
+        token: NotGivenOr[str] = NOT_GIVEN,
         max_retry: NotGivenOr[int] = NOT_GIVEN,
         job_executor_type: NotGivenOr[JobExecutorType] = NOT_GIVEN,
         load_threshold: NotGivenOr[float] = NOT_GIVEN,
@@ -882,6 +971,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
         if is_given(api_secret):
             self._api_secret = api_secret
+
+        if is_given(token):
+            self._token = token
 
         if is_given(max_retry):
             self._max_retry = max_retry
@@ -994,6 +1086,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if not token:
                 if fake_job and (not self._api_key or not self._api_secret):
                     token = ""
+                elif self._token_mode:
+                    raise RuntimeError(
+                        "simulate_job needs a token, or an API key and secret to sign one; "
+                        "token mode (LIVEKIT_TOKEN) cannot sign it"
+                    )
                 else:
                     token = (
                         api.AccessToken(self._api_key, self._api_secret)
@@ -1011,7 +1108,16 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 fake_job=fake_job,
             )
 
-            await self._proc_pool.launch_job(running_info)
+            await self._launch_job(running_info)
+
+    async def _launch_job(self, info: RunningJobInfo) -> None:
+        job_id = info.job.id
+        handle = self._proc_pool.launch_job(info)
+        self._job_launch_handles[job_id] = handle
+        try:
+            await handle.wait_for_launch()
+        finally:
+            self._job_launch_handles.pop(job_id, None)
 
     async def aclose(self) -> None:
         async with self._lock:
@@ -1024,15 +1130,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
             self._closed = True
 
-            # Worker never fully started (e.g. interrupted during init, or
-            # running unregistered without a LiveKit connection)
-            if self._close_future is None:
-                return
-
             logger.info("shutting down worker", extra={"id": self.id})
-
-            if self._conn_task is not None:
-                await utils.aio.cancel_and_wait(self._conn_task)
 
             if self._load_task is not None:
                 await utils.aio.cancel_and_wait(self._load_task)
@@ -1041,7 +1139,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             # before closing the proc pool (they accepted before shutdown)
             await asyncio.gather(*self._job_lifecycle_tasks, return_exceptions=True)
 
+            # the connection stays up while the jobs shut down: in token mode their
+            # shutdown callbacks get tokens for API calls through it
             await self._proc_pool.aclose()
+
+            if self._conn_task is not None:
+                await utils.aio.cancel_and_wait(self._conn_task)
 
             if self._inference_executor is not None:
                 await self._inference_executor.aclose()
@@ -1061,7 +1164,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             # await asyncio.sleep(0.25)  # see https://github.com/aio-libs/aiohttp/issues/1925
             self._msg_chan.close()
 
-            if not self._close_future.done():
+            if self._close_future is not None and not self._close_future.done():
                 self._close_future.set_result(None)
 
     async def _queue_msg(self, msg: agent.WorkerMessage) -> None:
@@ -1080,15 +1183,18 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         assert self._http_session is not None
 
         retry_count = 0
-        ws: aiohttp.ClientWebSocketResponse | None = None
         while not self._closed:
+            ws: aiohttp.ClientWebSocketResponse | None = None
             try:
                 self._connecting = True
-                join_jwt = (
-                    api.AccessToken(self._api_key, self._api_secret)
-                    .with_grants(api.VideoGrants(agent=True))
-                    .to_jwt()
-                )
+                if self._token_mode:
+                    join_jwt = self._token
+                else:
+                    join_jwt = (
+                        api.AccessToken(self._api_key, self._api_secret)
+                        .with_grants(api.VideoGrants(agent=True))
+                        .to_jwt()
+                    )
 
                 headers = {"Authorization": f"Bearer {join_jwt}"}
 
@@ -1113,8 +1219,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     heartbeat=HEARTBEAT_INTERVAL,
                 )
 
-                retry_count = 0
-
                 # register the worker
                 req = agent.WorkerMessage()
                 req.register.type = self._server_type.value
@@ -1135,23 +1239,66 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 await ws.send_bytes(req.SerializeToString())
 
                 # wait for the register response before running this connection
-                first_msg_b = await ws.receive_bytes()
+                try:
+                    first_msg_b = await asyncio.wait_for(
+                        ws.receive_bytes(), timeout=WORKER_REGISTRATION_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    raise asyncio.TimeoutError("worker registration timed out") from None
                 msg = agent.ServerMessage()
                 msg.ParseFromString(first_msg_b)
 
                 if not msg.HasField("register"):
                     raise Exception("expected register response as first message")
 
+                agent_protocol = msg.register.server_info.agent_protocol
+                if self._token_mode and agent_protocol < JOB_TOKEN_AGENT_PROTOCOL:
+                    raise _TokenModeUnsupportedError(
+                        f"the LiveKit server does not support token mode (LIVEKIT_TOKEN): it "
+                        f"reports agent protocol {agent_protocol}, token mode needs "
+                        f"{JOB_TOKEN_AGENT_PROTOCOL}. Upgrade the server, or set "
+                        "LIVEKIT_API_KEY and LIVEKIT_API_SECRET in place of LIVEKIT_TOKEN"
+                    )
+
+                # Reattach jobs before sending queued messages. The queue may be full
+                # from the previous connection, and its sender has not started yet.
+                await self._report_active_jobs(ws=ws)
+
+                retry_count = 0
                 self._handle_register(msg.register)
                 self._connecting = False
+                self._disconnected_at = None
+                self._registered.set()
 
-                # report all active jobs to the server after registration
-                await self._report_active_jobs()
-
-                await self._run_ws(ws)
+                try:
+                    await self._run_ws(ws)
+                finally:
+                    # registered connection lost: start the health check grace period
+                    if self._disconnected_at is None:
+                        self._disconnected_at = time.monotonic()
+                    self._registered.clear()
+                    # their responses, if any, would come on this connection only
+                    for fut in self._job_token_requests.values():
+                        if not fut.done():
+                            fut.set_exception(
+                                ConnectionError(
+                                    "the connection to the LiveKit server was lost before it "
+                                    "answered the job token request"
+                                )
+                            )
+            except _TokenModeUnsupportedError:
+                # retrying would get the same answer
+                self._connection_failed = True
+                raise
             except Exception as e:
                 if self._closed:
                     break
+
+                if isinstance(e, asyncio.TimeoutError) and ws is not None:
+                    # A dead connection may never complete the close handshake.
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(ws.close(), timeout=1.0)
+                    ws = None
 
                 if retry_count >= self._max_retry:
                     self._connection_failed = True
@@ -1163,8 +1310,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 retry_count += 1
 
                 logger.warning(
-                    f"failed to connect to livekit, retrying in {retry_delay}s",
-                    extra={"retry_count": retry_count, "max_retry": self._max_retry, "error": e},
+                    "failed to connect to LiveKit; retrying",
+                    extra={
+                        "retry_count": retry_count,
+                        "max_retry": self._max_retry,
+                        **_exception_log_fields(e),
+                        "retry_delay_s": retry_delay,
+                    },
                 )
                 await asyncio.sleep(retry_delay)
             finally:
@@ -1173,6 +1325,27 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
     async def _run_ws(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         closing_ws = False
+        ping_timestamp = 0
+        pong_received = asyncio.Event()
+
+        async def _send_ping() -> None:
+            ping = agent.WorkerMessage(ping=agent.WorkerPing(timestamp=ping_timestamp))
+            await ws.send_bytes(ping.SerializeToString())
+            await pong_received.wait()
+
+        async def _ping_task() -> None:
+            nonlocal ping_timestamp
+            interval = utils.aio.interval(WORKER_PING_INTERVAL)
+            while True:
+                await interval.tick()
+                ping_timestamp = time.time_ns() // 1_000_000
+                pong_received.clear()
+                try:
+                    await asyncio.wait_for(_send_ping(), timeout=WORKER_PONG_TIMEOUT)
+                except asyncio.TimeoutError:
+                    raise asyncio.TimeoutError(
+                        "worker ping timed out waiting for LiveKit pong"
+                    ) from None
 
         async def _load_task() -> None:
             """periodically update worker status"""
@@ -1186,6 +1359,10 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             while True:
                 try:
                     msg = await self._msg_chan.recv()
+                    if msg.HasField("create_job_token"):
+                        fut = self._job_token_requests.get(msg.create_job_token.request_id)
+                        if fut is None or fut.done():
+                            continue
                     await ws.send_bytes(msg.SerializeToString())
                 except utils.aio.ChanClosed:
                     closing_ws = True
@@ -1213,13 +1390,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     ws_data = str(msg.data)
                     if len(ws_data) > 128:
                         ws_data = ws_data[:128] + f"...(+{len(ws_data) - 128} more)"
-                    logger.warning(
-                        "unexpected message type: %s",
-                        msg.type,
-                        extra={
-                            "type": msg.type.name,
-                            "ws_data": ws_data,
-                        },
+                    logger.debug(
+                        "ignored an unexpected worker message",
+                        extra={"message_type": msg.type.name},
                     )
                     continue
 
@@ -1231,15 +1404,17 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     self._handle_availability(server_msg.availability)
                 elif which == "assignment":
                     self._handle_assignment(server_msg.assignment)
+                elif which == "create_job_token":
+                    fut = self._job_token_requests.get(server_msg.create_job_token.request_id)
+                    if fut is not None and not fut.done():
+                        fut.set_result(server_msg.create_job_token)
+                elif which == "pong" and server_msg.pong.last_timestamp == ping_timestamp:
+                    pong_received.set()
                 elif which == "termination":
-                    user_task = self._loop.create_task(
-                        self._handle_termination(server_msg.termination),
-                        name="agent_job_termination",
-                    )
-                    self._job_lifecycle_tasks.add(user_task)
-                    user_task.add_done_callback(self._job_lifecycle_tasks.discard)
+                    self._handle_termination(server_msg.termination)
 
         tasks = [
+            asyncio.create_task(_ping_task()),
             asyncio.create_task(_load_task()),
             asyncio.create_task(_send_task()),
             asyncio.create_task(_recv_task()),
@@ -1249,7 +1424,118 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         finally:
             await utils.aio.cancel_and_wait(*tasks)
 
+    async def _create_job_token(self, job_id: str, claims: str) -> agent.CreateJobTokenResponse:
+        """Asks the server for a token with ``claims`` (JSON) for job ``job_id``, which
+        must run on this worker. Raises when the server refuses it or does not answer."""
+        if not self._registered.is_set():
+            raise ConnectionError(
+                "cannot request a job token: the worker is not connected to the LiveKit server"
+            )
+
+        request_id = utils.shortuuid("job_token_")
+        fut = asyncio.Future[agent.CreateJobTokenResponse]()
+        self._job_token_requests[request_id] = fut
+        try:
+            req = agent.CreateJobTokenRequest(request_id=request_id, job_id=job_id, claims=claims)
+            await self._queue_msg(agent.WorkerMessage(create_job_token=req))
+            resp = await asyncio.wait_for(fut, CREATE_JOB_TOKEN_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"the LiveKit server did not answer the job token request within "
+                f"{CREATE_JOB_TOKEN_TIMEOUT}s"
+            ) from None
+        finally:
+            self._job_token_requests.pop(request_id, None)
+
+        if resp.error:
+            raise _JobTokenRefusedError(f"the LiveKit server refused the job token: {resp.error}")
+
+        # The claims are not secret. The token is, so it is not logged.
+        logger.debug(
+            "token mode: got a job token from the LiveKit server",
+            extra={
+                "job_id": job_id,
+                "claims": claims,
+                "valid_for": f"{resp.expires_at - time.time():.0f}s",
+            },
+        )
+        return resp
+
+    async def _update_token(self, token: str) -> None:
+        """Replaces the worker token (token mode): the next connection registers with it."""
+        self._token = token
+        # jobs do not use the token, only that it is set: the processes started from here
+        # on run in token mode
+        os.environ["LIVEKIT_TOKEN"] = token
+
+    async def _reload_jobs_token_mode(self, jobs: list[RunningJobInfo]) -> None:
+        # the server creates tokens only for jobs it knows run on this worker: tell it, in
+        # MigrateJobRequest.jobs, on the connection the token requests use
+        await self._registered.wait()
+        # Termination can arrive as soon as the server sees the migration.
+        job_ids = {aj.job.id for aj in jobs}
+        self._pending_reload_jobs.update(job_ids)
+        try:
+            await self._report_active_jobs(jobs)
+            for aj in jobs:
+                job_id = aj.job.id
+                if job_id not in self._pending_reload_jobs:
+                    continue
+
+                logger.log(
+                    DEV_LEVEL,
+                    "reloading job",
+                    extra={"job_id": job_id, "agent_name": aj.job.agent_name},
+                )
+
+                # no secret to extend the original join token with: ask the server for a new
+                # one with the same claims. The server refuses video.agent, and the claims it
+                # does not know (iss, exp, ...) it drops.
+                claims = jwt.decode(aj.token, options={"verify_signature": False})
+                if sub := claims.pop("sub", ""):
+                    claims.setdefault("identity", sub)
+                if isinstance(video := claims.get("video"), dict):
+                    video.pop("agent", None)
+
+                try:
+                    resp = await self._create_job_token(job_id, json.dumps(claims))
+                except _JobTokenRefusedError as e:
+                    # a self-hosted LiveKit server does not keep a job across a restart of its
+                    # worker, so it has no token for it
+                    logger.warning(
+                        "job ended on reload. reload is only supported when LiveKit API key "
+                        "and secret are defined",
+                        extra={"job_id": job_id},
+                        exc_info=e,
+                    )
+                    continue
+                except RuntimeError as e:
+                    logger.warning("job ended on reload", extra={"job_id": job_id}, exc_info=e)
+                    continue
+                finally:
+                    pending = job_id in self._pending_reload_jobs
+                    self._pending_reload_jobs.discard(job_id)
+
+                if not pending:
+                    continue
+
+                running_info = RunningJobInfo(
+                    accept_arguments=aj.accept_arguments,
+                    job=aj.job,
+                    url=self._ws_url,
+                    token=resp.token,
+                    worker_id=aj.worker_id,
+                    fake_job=aj.fake_job,
+                )
+                await self._launch_job(running_info)
+        finally:
+            self._pending_reload_jobs.difference_update(job_ids)
+
     async def _reload_jobs(self, jobs: list[RunningJobInfo]) -> None:
+        if self._token_mode:
+            await self._reload_jobs_token_mode(jobs)
+            return
+
         if not self._api_secret:
             raise RuntimeError("api_secret is required to reload jobs")
 
@@ -1273,7 +1559,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 worker_id=aj.worker_id,
                 fake_job=aj.fake_job,
             )
-            await self._proc_pool.launch_job(running_info)
+            await self._launch_job(running_info)
 
     def _handle_register(self, reg: agent.RegisterWorkerResponse) -> None:
         self._id = reg.worker_id
@@ -1283,7 +1569,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "agent_name": self._agent_name,
                 "deployment": self._deployment,
                 "id": reg.worker_id,
-                "url": self._ws_url,
                 "region": reg.server_info.region,
                 "protocol": reg.server_info.protocol,
             },
@@ -1292,7 +1577,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
     def _handle_availability(self, msg: agent.AvailabilityRequest) -> None:
         # receipt is now, not when the task gets to run: that delay is dispatch latency
-        task = self._loop.create_task(self._answer_availability(msg, received_at=time.time()))
+        task = self._loop.create_task(
+            self._answer_availability(msg, received_at=time.time(), received_mono=time.monotonic())
+        )
         self._job_lifecycle_tasks.add(task)
         task.add_done_callback(self._job_lifecycle_tasks.discard)
 
@@ -1333,7 +1620,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         return self._worker_load + self._reserved_slots * job_load_estimate
 
     def _is_available(self) -> bool:
-        if self._draining:
+        if self._draining or self._closed:
             return False
 
         if self._simulation:
@@ -1348,13 +1635,19 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         return self._get_effective_load() < load_threshold
 
     async def _answer_availability(
-        self, msg: agent.AvailabilityRequest, *, received_at: float | None = None
+        self,
+        msg: agent.AvailabilityRequest,
+        *,
+        received_at: float | None = None,
+        received_mono: float | None = None,
     ) -> None:
         """Ask the user if they want to accept this job and forward the answer to the server.
         If we get the job assigned, we start a new process."""
 
         if received_at is None:
             received_at = time.time()
+        if received_mono is None:
+            received_mono = time.monotonic()
         await self._refresh_worker_load()
         if not self._is_available():
             availability_resp = agent.WorkerMessage()
@@ -1382,6 +1675,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             nonlocal answered
             answered = True
             accepted_at = time.time()
+            accepted_mono = time.monotonic()
 
             availability_resp = agent.WorkerMessage()
             availability_resp.availability.job_id = msg.job.id
@@ -1397,20 +1691,23 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
             wait_assignment = asyncio.Future[agent.JobAssignment]()
             self._pending_assignments[job_req.id] = wait_assignment
-            await self._queue_msg(availability_resp)
 
             # the job was accepted by the user, wait for the server assignment
             try:
-                await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
+                await self._queue_msg(availability_resp)
+                job_assign = await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
             except asyncio.TimeoutError:
-                self._pending_assignments.pop(job_req.id, None)
                 logger.warning(
-                    f"assignment for job {job_req.id} timed out",
-                    extra={"job_request": job_req, "agent_name": self._agent_name},
+                    "job assignment timed out; skipping the job",
+                    extra={"agent_name": self._agent_name, "job_id": job_req.id},
                 )
                 raise AssignmentTimeoutError() from None
+            finally:
+                pending = self._pending_assignments.pop(job_req.id, None)
 
-            job_assign = wait_assignment.result()
+            if pending is None:
+                return
+
             running_info = RunningJobInfo(
                 accept_arguments=args,
                 job=msg.job,
@@ -1421,9 +1718,18 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 received_at=received_at,
                 accepted_at=accepted_at,
                 assigned_at=time.time(),
+                received_mono=received_mono,
+                accepted_mono=accepted_mono,
+                assigned_mono=time.monotonic(),
             )
 
-            await self._proc_pool.launch_job(running_info)
+            try:
+                await self._launch_job(running_info)
+            except Exception:
+                update = agent.UpdateJobStatus(job_id=job_req.id, status=agent.JobStatus.JS_FAILED)
+                with contextlib.suppress(utils.aio.ChanClosed):
+                    await self._queue_msg(agent.WorkerMessage(update_job=update))
+                raise
 
         job_req = JobRequest(job=msg.job, on_reject=_on_reject, on_accept=_on_accept)
 
@@ -1478,22 +1784,32 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "enable_recording": assignment.job.enable_recording,
             },
         )
-        if assignment.job.id in self._pending_assignments:
-            with contextlib.suppress(asyncio.InvalidStateError):
-                fut = self._pending_assignments.pop(assignment.job.id)
-                fut.set_result(assignment)
+        pending = self._pending_assignments.get(assignment.job.id)
+        if pending is not None and not pending.done():
+            pending.set_result(assignment)
         else:
             logger.warning(
                 "received assignment for an unknown job",
                 extra={"job": MessageToDict(assignment.job), "agent_name": self._agent_name},
             )
 
-    async def _handle_termination(self, msg: agent.JobTermination) -> None:
-        proc = self._proc_pool.get_by_job_id(msg.job_id)
-        if not proc:
-            # safe to ignore
+    def _handle_termination(self, msg: agent.JobTermination) -> None:
+        self._pending_reload_jobs.discard(msg.job_id)
+        pending = self._pending_assignments.get(msg.job_id)
+        if pending is not None and pending.done() and not pending.cancelled():
+            # Assignment arrived, but the job request task has yet to hand it to the pool.
+            self._pending_assignments.pop(msg.job_id)
             return
-        await proc.aclose()
+
+        handle = self._job_launch_handles.get(msg.job_id)
+        if handle is not None and handle.cancel():
+            return
+
+        proc = self._proc_pool.get_by_job_id(msg.job_id)
+        if proc is not None:
+            task = self._loop.create_task(proc.aclose(), name="agent_job_termination")
+            self._job_lifecycle_tasks.add(task)
+            task.add_done_callback(self._job_lifecycle_tasks.discard)
 
     async def _update_worker_status(self) -> None:
         job_cnt = len(self.active_jobs)
@@ -1528,7 +1844,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         with contextlib.suppress(utils.aio.ChanClosed):
             await self._queue_msg(msg)
 
-    async def _update_job_status(self, proc: ipc.job_executor.JobExecutor) -> None:
+    async def _update_job_status(
+        self,
+        proc: ipc.job_executor.JobExecutor,
+        *,
+        join_timing: agent.JobJoinTiming | None = None,
+    ) -> None:
         job_info = proc.running_job
         if job_info is None:
             return
@@ -1541,19 +1862,39 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         elif proc.status == ipc.job_executor.JobStatus.RUNNING:
             status = agent.JobStatus.JS_RUNNING
 
-        update = agent.UpdateJobStatus(job_id=job_info.job.id, status=status, error="")
+        update = agent.UpdateJobStatus(
+            job_id=job_info.job.id, status=status, error="", join_timing=join_timing
+        )
         msg = agent.WorkerMessage(update_job=update)
         await self._queue_msg(msg)
 
-    async def _report_active_jobs(self) -> None:
-        active_jobs = self.active_jobs
+    async def _report_active_jobs(
+        self,
+        active_jobs: list[RunningJobInfo] | None = None,
+        *,
+        ws: aiohttp.ClientWebSocketResponse | None = None,
+    ) -> None:
+        active_jobs = self.active_jobs if active_jobs is None else active_jobs
         if not active_jobs:
             return
 
-        job_ids = [job_info.job.id for job_info in active_jobs]
-        migrate_req = agent.MigrateJobRequest(job_ids=job_ids)
+        # the jobs as they were assigned, so the server tracks them again
+        jobs = []
+        for job_info in active_jobs:
+            job = agent.Job()
+            job.CopyFrom(job_info.job)
+            job.state.participant_identity = job_info.accept_arguments.identity
+            jobs.append(job)
+
+        job_ids = [job.id for job in jobs]
+        migrate_req = agent.MigrateJobRequest(job_ids=job_ids, jobs=jobs)
         msg = agent.WorkerMessage(migrate_job=migrate_req)
-        await self._queue_msg(msg)
+        if ws is None:
+            await self._queue_msg(msg)
+        else:
+            await asyncio.wait_for(
+                ws.send_bytes(msg.SerializeToString()), timeout=WORKER_REGISTRATION_TIMEOUT
+            )
 
         logger.debug(
             "reported active jobs after registration",

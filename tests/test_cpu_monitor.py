@@ -66,7 +66,7 @@ def test_negative_delta_holds_previous_sample(
     with caplog.at_level(logging.WARNING, logger="livekit.agents"):
         pct = sample(monitor, monkeypatch, *TORN_READS[0])
     assert pct == good
-    assert "impossible" in caplog.text
+    assert "discarded a cgroup CPU usage delta above its ceiling" in caplog.text
 
 
 def test_over_ceiling_delta_holds_previous_sample(
@@ -77,7 +77,7 @@ def test_over_ceiling_delta_holds_previous_sample(
         pct = sample(monitor, monkeypatch, *TORN_READS[1])
     assert pct == good
     assert pct != 1.0
-    assert "impossible" in caplog.text
+    assert "discarded a cgroup CPU usage delta above its ceiling" in caplog.text
 
 
 def test_first_discarded_sample_reads_idle(

@@ -240,7 +240,9 @@ class SonicEventBuilder:
     ):
         self.prompt_name = prompt_name
         self.audio_content_name = audio_content_name
-        self._nova_sonic_2 = "nova-2-sonic" in model
+        # Sonic 1 uses the legacy flat endpointingSensitivity field; Sonic 2 and
+        # later require the nested turnDetectionConfiguration in sessionStart.
+        self._uses_turn_detection_configuration = "amazon.nova-sonic-v1" not in model
 
     @classmethod
     def get_event_type(cls, json_data: dict) -> str:
@@ -355,7 +357,7 @@ class SonicEventBuilder:
             # Nova Sonic rejects history that starts with ASSISTANT.
             # Strip leading assistant messages (e.g. orphaned greetings from handoff).
             if merged and merged[0][0] == "ASSISTANT":
-                logger.debug("Stripping leading ASSISTANT message from history events")
+                logger.debug("stripping leading ASSISTANT message from history events")
                 merged.pop(0)
 
             for role, text in merged:
@@ -380,7 +382,7 @@ class SonicEventBuilder:
         inference = InferenceConfiguration(
             maxTokens=max_tokens, topP=top_p, temperature=temperature
         )
-        if self._nova_sonic_2:
+        if self._uses_turn_detection_configuration:
             session_start = SessionStart(
                 inferenceConfiguration=inference,
                 turnDetectionConfiguration=TurnDetectionConfiguration(
@@ -562,7 +564,10 @@ class SonicEventBuilder:
             tool_configuration = ToolConfiguration.model_validate(tool_configuration)
 
         for tool in tool_configuration.tools:
-            logger.debug(f"TOOL JSON SCHEMA: {tool.toolSpec.inputSchema}")
+            logger.debug(
+                "prepared Nova Sonic tool schema",
+                extra={"lk.pii.tool_schema": tool.toolSpec.inputSchema},
+            )
 
         tool_objects = list(tool_configuration.tools)
         event = Event(

@@ -240,17 +240,14 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         self._request_id = ""
         self._speaking = False
         self._speech_duration: float = 0.0
-        self._closing_ws = False
+        self._drain_started = asyncio.Event()
         # cumulative transcript for the current turn; used to re-emit on turn.resume
         self._current_transcript = ""
 
     async def _run(self) -> None:
-        if self._input_ch.closed:
-            return
-
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             try:
-                while not self._closing_ws:
+                while not self._drain_started.is_set():
                     await ws.ping()
                     await asyncio.sleep(30)
             except Exception:
@@ -274,18 +271,16 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                     elif isinstance(data, self._FlushSentinel):
                         if not self._input_ch.closed:
                             logger.warning(
-                                "Cartesia STT stream.flush() was ignored. See https://docs.cartesia.ai/use-the-api/compare-stt-endpoints for details."
+                                "Cartesia STT stream.flush() was ignored. See https://docs.cartesia.ai/use-the-api/compare-stt-endpoints for details"
                             )
 
                 for frame in audio_bstream.flush():
                     self._speech_duration += frame.duration
                     await ws.send_bytes(frame.data.tobytes())
 
-                self._closing_ws = True
+                self._drain_started.set()
                 await ws.send_str('{"type":"close"}')
             except (aiohttp.ClientError, ConnectionError) as e:
-                if self._closing_ws or self._session.closed:
-                    return
                 raise APIConnectionError(
                     message="Cartesia STT connection closed unexpectedly",
                     retryable=True,
@@ -293,26 +288,23 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                msg = await monitor.receive()
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    if self._closing_ws or self._session.closed:
-                        return
-                    raise APIConnectionError(
-                        message=(
-                            "Cartesia STT connection closed unexpectedly "
-                            f"(close_code={ws.close_code}, "
-                            f"data={msg.data!r}, extra={msg.extra!r})"
-                        ),
-                        retryable=True,
-                    )
+                    return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Cartesia STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Cartesia STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -321,34 +313,38 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                     logger.exception("failed to parse Cartesia STT message")
                 else:
                     self._process_stream_event(data)
+                    if data["type"] in (
+                        "turn.start",
+                        "turn.update",
+                        "turn.eager_end",
+                        "turn.resume",
+                        "turn.end",
+                    ):
+                        self._mark_provider_progress()
 
         # Reset per-connection state so a transport-error retry (a new _run
         # invocation by the base class) starts fresh. Without this, stale
         # `_speaking=True` silently drops the next turn.start,
         # `_current_transcript` can leak into turn.eager_end / turn.end
-        # transcript fallbacks, and a stale `_closing_ws=True` makes recv_task
-        # suppress legitimate unexpected-close failures on the new connection.
+        # transcript fallbacks, and a stale `_drain_started` event stops the keepalive
+        # and hides an early close on the new connection from the coordinator.
         self._speaking = False
         self._current_transcript = ""
         self._speech_duration = 0.0
-        self._closing_ws = False
+        self._drain_started.clear()
 
         ws: aiohttp.ClientWebSocketResponse | None = None
 
         try:
             ws = await self._connect_ws()
-            send = asyncio.create_task(send_task(ws))
-            recv = asyncio.create_task(recv_task(ws))
-            keepalive = asyncio.create_task(keepalive_task(ws))
-            tasks = [send, recv, keepalive]
             try:
-                # Only wait on send/recv. keepalive_task sleeps up to 30s
-                # between pings, so awaiting it here would keep gather() (and
-                # the teardown/finalization below) blocked for up to 30s after
-                # send/recv have already finished.
-                await asyncio.gather(send, recv)
+                await self._run_connection_tasks(
+                    asyncio.create_task(send_task(ws)),
+                    asyncio.create_task(recv_task(ws)),
+                    background=[asyncio.create_task(keepalive_task(ws))],
+                    drain_started=self._drain_started,
+                )
             finally:
-                await utils.aio.gracefully_cancel(*tasks)
                 self._send_recognition_usage_event()
                 # If the websocket dropped mid-turn, flush the partial
                 # transcript as a FINAL_TRANSCRIPT so the consumer can finalize
@@ -398,12 +394,13 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                         API_AUTH_HEADER: self._api_key,
                         "User-Agent": USER_AGENT,
                     },
+                    autoping=False,
                 ),
                 self._conn_options.timeout,
             )
             c_request_id = ws._response.headers.get(REQUEST_ID_HEADER)
             logger.debug(
-                "Established new Cartesia STT WebSocket connection",
+                "established new Cartesia STT WebSocket connection",
                 extra={"cartesia_request_id": c_request_id},
             )
         except asyncio.TimeoutError:
@@ -494,7 +491,8 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
 
         if data["type"] == "turn.resume":
             # turn.resume has no transcript; re-emit the most recent cumulative
-            # transcript as an interim so the pipeline cancels the preflight.
+            # transcript as an interim. it matches the preflight, so the pipeline keeps the
+            # preemptive generation until a turn.update moves the transcript past it.
             if not self._speaking or not self._current_transcript:
                 return
             self._send_transcript_event(
@@ -544,5 +542,5 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
 
         # not changing the model and reconnecting since that is likely unexpected behavior
         logger.warning(
-            f"Cartesia STT model={self._model} does not currently support update_options()."
+            "Cartesia STT model does not support live option updates", extra={"model": self._model}
         )

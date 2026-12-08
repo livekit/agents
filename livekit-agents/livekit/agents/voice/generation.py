@@ -22,9 +22,10 @@ from ..llm import (
     ToolError,
     utils as llm_utils,
 )
-from ..llm.chat_context import Instructions
-from ..log import logger
-from ..telemetry import gen_ai as gen_ai_telemetry, otel_metrics, trace_types, tracer
+from ..llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
+from ..llm.delegation import _DelegatedResponse
+from ..log import _exception_log_fields, logger
+from ..telemetry import gen_ai as gen_ai_telemetry, input_delta, otel_metrics, trace_types, tracer
 from ..types import (
     USERDATA_TIMED_TRANSCRIPT,
     USERDATA_TTS_STARTED_TIME,
@@ -35,7 +36,7 @@ from ..utils import aio
 from ..utils.aio import itertools
 from . import io
 from .speech_handle import SpeechHandle
-from .tool_executor import _build_executor_map
+from .tool_executor import _build_executor_map, _RunningTasks
 from .transcription.text_transforms import _apply_text_transforms
 
 if TYPE_CHECKING:
@@ -68,6 +69,13 @@ class _LLMGenerationData:
 _RUNNING_TOOL_PLACEHOLDER = "The tool call is still in progress."
 # extra flag marking an injected pair so it can be stripped before the ctx is forwarded.
 _RUNNING_PLACEHOLDER_KEY = "__lk_running_placeholder__"
+# first update of a tool an interrupted turn stopped waiting for; a model that can still call
+# tools, such as GPT-Live's backend, otherwise calls the tool again
+_RELEASED_TOOL_TEMPLATE = (
+    "{message} It keeps running in the background, and its result will be delivered to you "
+    "automatically when it finishes. Do not call `{function_name}` again, and do not guess its "
+    "result."
+)
 
 
 def _inject_running_tool_calls(
@@ -88,14 +96,20 @@ def _inject_running_tool_calls(
         if fnc_call.call_id in existing:
             continue
         existing.add(fnc_call.call_id)
-        # copy so the executor's live FunctionCall stays unflagged
+        # copy so the executor's live FunctionCall stays unflagged. The pair gets ids of its
+        # own, stable across turns: telemetry tells items apart by id, so the pair matches
+        # itself while the tool runs and is never mistaken for the real call once it ends
         call = fnc_call.model_copy(
-            update={"extra": {**fnc_call.extra, _RUNNING_PLACEHOLDER_KEY: True}}
+            update={
+                "id": f"{fnc_call.id}_running",
+                "extra": {**fnc_call.extra, _RUNNING_PLACEHOLDER_KEY: True},
+            }
         )
         chat_ctx.insert(
             [
                 call,
                 llm.FunctionCallOutput(
+                    id=f"{fnc_call.id}_running_output",
                     call_id=fnc_call.call_id,
                     name=fnc_call.name,
                     output=placeholder,
@@ -192,10 +206,14 @@ async def _llm_inference_task(
     text_ch, function_ch = data.text_ch, data.function_ch
     tools = tool_ctx.flatten()
 
+    # the input as this span records it: the full context, or only what was added since
+    # the last committed generation when the session records with `input_delta`
+    delta = input_delta.compute(input_delta.LLM_NODE, chat_ctx, current_span)
+
     if current_span.is_recording():
         attrs: dict[str, Any] = {
             trace_types.ATTR_CHAT_CTX: json.dumps(
-                chat_ctx.to_dict(
+                delta.chat_ctx.to_dict(
                     exclude_audio=True,
                     exclude_image=True,
                     exclude_timestamp=True,
@@ -209,6 +227,7 @@ async def _llm_inference_task(
             trace_types.ATTR_TOOL_SETS: [type(tool_set).__name__ for tool_set in tool_ctx.toolsets],
         }
         current_span.set_attributes(attrs)
+        input_delta.set_attributes(current_span, delta)
 
     # the GenAI inference attributes belong to the nested `llm_request` span, which is the
     # provider call the convention describes — setting them here as well would make a
@@ -235,7 +254,7 @@ async def _llm_inference_task(
         _record_uninstrumented_inference(
             current_span,
             inference_recorded,
-            chat_ctx,
+            delta,
             tools,
             data,
             streaming=False,
@@ -298,8 +317,9 @@ async def _llm_inference_task(
                 text_ch.send_nowait(chunk)
                 content = None
             else:
-                logger.warning(
-                    f"LLM node returned an unexpected type: {type(chunk)}",
+                logger.debug(
+                    "ignored an unsupported LLM chunk",
+                    extra={"chunk_type": type(chunk).__name__},
                 )
                 content = None
 
@@ -317,7 +337,7 @@ async def _llm_inference_task(
     except BaseException as exc:
         # a node that raises still made a request; without this it leaves no inference span
         _record_uninstrumented_inference(
-            current_span, inference_recorded, chat_ctx, tools, data, error=exc
+            current_span, inference_recorded, delta, tools, data, error=exc
         )
         raise
     finally:
@@ -341,7 +361,7 @@ async def _llm_inference_task(
     if data.ttft is not None:
         current_span.set_attribute(trace_types.ATTR_RESPONSE_TTFT, data.ttft)
     _record_uninstrumented_inference(
-        current_span, inference_recorded, chat_ctx, tools, data, usage=usage
+        current_span, inference_recorded, delta, tools, data, usage=usage
     )
     return True
 
@@ -349,7 +369,7 @@ async def _llm_inference_task(
 def _record_uninstrumented_inference(
     span: trace.Span,
     inference_recorded: list[bool],
-    chat_ctx: ChatContext,
+    delta: input_delta.InputDelta,
     tools: list[llm.Tool],
     data: _LLMGenerationData,
     *,
@@ -386,8 +406,8 @@ def _record_uninstrumented_inference(
     if span.is_recording() and gen_ai_telemetry.capture_content_enabled():
         gen_ai_telemetry.set_content_attributes(
             span,
-            system_instructions=gen_ai_telemetry.to_system_instructions(chat_ctx),
-            input_messages=gen_ai_telemetry.to_input_messages(chat_ctx),
+            system_instructions=delta.system_instructions(),
+            input_messages=delta.input_messages(),
             tool_definitions=gen_ai_telemetry.to_tool_definitions(tools),
             output_messages=gen_ai_telemetry.to_output_messages(
                 text=data.generated_text,
@@ -407,6 +427,8 @@ class _TTSGenerationData:
     # perf_counter when the first text of this segment reached the TTS provider, as stamped
     # by the TTS stream itself; None when a custom tts_node publishes no stamp
     synthesis_started_at: float | None = None
+    # the exception that ended the inference, e.g. a TTS that failed after its retries
+    error: BaseException | None = None
 
 
 def _time_to_first_sentence(
@@ -434,7 +456,11 @@ def perform_tts_inference(
         _tts_inference_task(node, input, model_settings, data, text_transforms, model, provider)
     )
 
-    def _inference_done(_: asyncio.Task[bool]) -> None:
+    def _inference_done(task: asyncio.Task[bool]) -> None:
+        if not task.cancelled():
+            # set before the audio channel closes, so the forwarder sees why it ended
+            data.error = task.exception()
+
         if timed_texts_fut.done() and (timed_text_ch := timed_texts_fut.result()):
             timed_text_ch.close()
 
@@ -544,11 +570,15 @@ async def _text_forwarding_task(
     # expression as the segment's lk.expression attribute) — see TranscriptMarkupStripper.
     try:
         async for delta in source:
+            if not delta:
+                continue
+            if text_output is not None:
+                await text_output.capture_text(delta)
+            # out.text and first_text_fut only count text the output has accepted, as audio
+            # only counts what has played
             out.text += delta
             if not out.first_text_fut.done():
                 out.first_text_fut.set_result(None)
-            if text_output is not None and delta:
-                await text_output.capture_text(delta)
     finally:
         if isinstance(source, _ACloseable):
             await source.aclose()
@@ -580,6 +610,7 @@ def perform_audio_forwarding(
     audio_output: io.AudioOutput,
     tts_output: AsyncIterable[rtc.AudioFrame],
     reconcile_playout_pause: Callable[[], None],
+    tts_data: _TTSGenerationData | None = None,
 ) -> tuple[asyncio.Task[None], _AudioOutput]:
     out = _AudioOutput(
         first_frame_fut=asyncio.Future(),
@@ -601,6 +632,7 @@ def perform_audio_forwarding(
             tts_output,
             out,
             reconcile_playout_pause=reconcile_playout_pause,
+            tts_data=tts_data,
         )
     )
     return task, out
@@ -613,6 +645,7 @@ async def _audio_forwarding_task(
     out: _AudioOutput,
     *,
     reconcile_playout_pause: Callable[[], None],
+    tts_data: _TTSGenerationData | None,
 ) -> None:
     resampler: rtc.AudioResampler | None = None
 
@@ -657,8 +690,10 @@ async def _audio_forwarding_task(
             try:
                 await tts_output.aclose()
             except Exception as e:
-                logger.warning("error while closing tts output: %s", e)
+                logger.warning("error while closing tts output", exc_info=e)
 
+        if not cancelled and tts_data is not None and tts_data.error is not None:
+            audio_output._mark_input_truncated()
         audio_output.flush()
         if cancelled:
             audio_output.clear_buffer()
@@ -673,6 +708,8 @@ class _ForwardOutput:
     played: Literal["full", "partial", "skipped"] = "skipped"
     playback_position: float = 0.0
     synchronized_transcript: str | None = None
+    tts_failed: bool = False
+    """The segment's TTS failed; whatever audio it made still played out."""
 
     @property
     def forwarded_text(self) -> str:
@@ -693,13 +730,15 @@ async def forward_generation(
     text_source: AsyncIterable[str] | None,
     on_first_frame: Callable[[asyncio.Future[Any], _AudioOutput | None], None],
     reconcile_playout_pause: Callable[[], None],
+    tts_data: _TTSGenerationData | None = None,
 ) -> _ForwardOutput:
     """Forward one segment's audio/text to the outputs, then wait for its playout.
 
     Returns when the segment has fully played, been interrupted, or never started
-    (e.g. interrupted before the first frame). Callers resolve the audio/text sources
-    and own message creation; this is the shared core between the pipeline and realtime
-    generation paths.
+    (e.g. interrupted before the first frame). A segment whose ``tts_data`` failed ends as
+    ``"partial"``, or ``"skipped"`` if none of its audio played. Callers resolve the
+    audio/text sources and own message creation; this is the shared core between the
+    pipeline and realtime generation paths.
     """
     out = _ForwardOutput()
     forward_tasks: list[asyncio.Task[Any]] = []
@@ -710,6 +749,7 @@ async def forward_generation(
                 audio_output=audio_output,
                 tts_output=audio_source,
                 reconcile_playout_pause=reconcile_playout_pause,
+                tts_data=tts_data,
             )
             forward_tasks.append(forward_audio_task)
             audio_out.first_frame_fut.add_done_callback(lambda fut: on_first_frame(fut, audio_out))
@@ -762,8 +802,12 @@ async def forward_generation(
 
         if audio_output is not None:
             assert playout_fut is not None
+            out.tts_failed = tts_data is not None and tts_data.error is not None
+            if out.tts_failed and (audio_out is None or not audio_out.has_captured_own_frame):
+                # none of its audio played, so the playout event belongs to an earlier segment
+                return out
             playback_ev = playout_fut.result()
-            out.played = "full"
+            out.played = "partial" if out.tts_failed else "full"
             out.playback_position = playback_ev.playback_position
             out.synchronized_transcript = playback_ev.synchronized_transcript
         elif text_out is not None and text_out.text:
@@ -864,11 +908,8 @@ async def _execute_tools_task(
 
             if (function_tool := tool_ctx.function_tools.get(fnc_call.name)) is None:
                 logger.warning(
-                    f"unknown AI function `{fnc_call.name}`",
-                    extra={
-                        "function": fnc_call.name,
-                        "speech_id": speech_handle.id,
-                    },
+                    "ignoring call to an unknown tool",
+                    extra={"function": fnc_call.name, "speech_id": speech_handle.id},
                 )
                 _tool_completed(
                     make_tool_output(
@@ -885,10 +926,11 @@ async def _execute_tools_task(
 
             if not isinstance(function_tool, llm.FunctionTool | llm.RawFunctionTool):
                 logger.error(
-                    f"unknown tool type: {type(function_tool)}",
+                    "received an unsupported tool type",
                     extra={
                         "function": fnc_call.name,
                         "speech_id": speech_handle.id,
+                        "tool_type": type(function_tool).__name__,
                     },
                 )
                 _tool_completed(
@@ -909,12 +951,12 @@ async def _execute_tools_task(
                 raw_args = llm_utils.parse_function_arguments(json_args)
             except ValueError as e:
                 logger.warning(
-                    f"invalid arguments for AI function `{fnc_call.name}`",
+                    "invalid tool arguments",
                     extra={
                         "function": fnc_call.name,
                         "lk.pii.arguments": fnc_call.arguments,
-                        "lk.pii.error": str(e),
                         "speech_id": speech_handle.id,
+                        **_exception_log_fields(e),
                     },
                 )
                 _tool_completed(
@@ -926,11 +968,9 @@ async def _execute_tools_task(
                 )
                 continue
 
-            # write canonical JSON back so subsequent LLM turns see valid JSON
-            # even if the original was repaired
-            canonical = json.dumps(raw_args, default=str)
-            if canonical != json_args:
-                fnc_call.arguments = canonical
+            # write repaired arguments back so subsequent LLM turns see valid JSON
+            if repaired := llm_utils._repaired_arguments_json(json_args, raw_args):
+                fnc_call.arguments = repaired
 
             if not tool_output.first_tool_started_fut.done():
                 tool_output.first_tool_started_fut.set_result(None)
@@ -954,9 +994,10 @@ async def _execute_tools_task(
                 )
 
                 logger.debug(
-                    "executing mock tool" if mocked else "executing tool",
+                    "executing tool",
                     extra={
                         "function": fnc_call.name,
+                        "mocked": mocked,
                         "lk.pii.arguments": fnc_call.arguments,
                         "speech_id": speech_handle.id,
                     },
@@ -977,6 +1018,7 @@ async def _execute_tools_task(
                     fnc_call: llm.FunctionCall,
                     tool_description: str | None,
                     agent_label: str,
+                    run_ctx: RunContext,
                 ) -> None:
                     current_span = trace.get_current_span()
                     current_span.set_attributes(
@@ -999,14 +1041,23 @@ async def _execute_tools_task(
                     try:
                         val = await function_callable()
                         output = make_tool_output(fnc_call=fnc_call, output=val, exception=None)
+                        if run_ctx._suppress_reply:
+                            # a silent update() keeps the output item but asks for no speech
+                            output.fnc_call_out.reply_required = False
+                        # set only when the tool released through update(): the step that
+                        # answers a report is bound by what the report asked for
+                        output.reply_tool_choice = run_ctx._reply_tool_choice
                     except BaseException as e:
                         if isinstance(e, ToolError):
+                            # Keep detail out of the message body so redaction can
+                            # drop it (a log body cannot be redacted). Same pattern
+                            # as the invalid-arguments warning above.
                             logger.warning(
-                                "ToolError while executing tool: %s",
-                                e.message,
+                                "ToolError while executing tool",
                                 extra={
                                     "function": fnc_call.name,
                                     "speech_id": speech_handle.id,
+                                    trace_types.ATTR_LK_ERROR: e.message,
                                 },
                             )
                         elif not isinstance(e, StopResponse):
@@ -1043,6 +1094,7 @@ async def _execute_tools_task(
                         fnc_call,
                         _tool_description(function_tool),
                         activity.agent.label,
+                        run_ctx,
                     ),
                     name=f"func_exec_{fnc_call.name}",  # task name is used for logging when the task is cancelled
                 )
@@ -1118,6 +1170,8 @@ class ToolExecutionOutput:
     agent_task: Agent | None
     raw_output: Any
     raw_exception: BaseException | None
+    reply_tool_choice: llm.ToolChoice | None = None
+    """Tool choice of the reply to this output: ``"none"`` for a report from ``update()``"""
 
 
 def make_tool_output(
@@ -1153,8 +1207,12 @@ def make_tool_output(
         other_outputs = [item for item in output if not isinstance(item, Agent)]
         if len(agent_tasks) > 1:
             logger.error(
-                f"AI function `{fnc_call.name}` returned multiple AgentTask instances, ignoring the output",  # noqa: E501
-                extra={"call_id": fnc_call.call_id, "lk.pii.output": output},
+                "tool returned more than one agent; ignoring its output",
+                extra={
+                    "call_id": fnc_call.call_id,
+                    "lk.pii.output": output,
+                    "function": fnc_call.name,
+                },
             )
             return ToolExecutionOutput(
                 fnc_call=fnc_call.model_copy(),
@@ -1214,10 +1272,38 @@ def _interrupted_tool_output(out: ToolExecutionOutput) -> llm.FunctionCallOutput
     return fnc_call_out
 
 
+async def _release_running_tools(
+    session: AgentSession, started_calls: list[llm.FunctionCall], speech_handle: SpeechHandle
+) -> None:
+    """Hand the tools an interrupted turn stopped waiting for to their executor.
+
+    Each one answers with the running placeholder as its first ``ctx.update()``, so its final
+    result arrives later as a deferred reply, like any async tool's.
+    """
+    running = _RunningTasks.get(session, {})
+    released: list[str] = []
+    for fnc_call in started_calls:
+        task = running.get(fnc_call.call_id)
+        if task is None or task.ctx._first_update_fut is None or task.ctx._first_update_fut.done():
+            continue
+        await task.ctx.update(_RUNNING_TOOL_PLACEHOLDER, template=_RELEASED_TOOL_TEMPLATE)
+        released.append(fnc_call.name)
+
+    if released:
+        logger.warning(
+            "tools still running when the interrupted speech timed out, their results will "
+            "arrive as a deferred reply; a long-running tool should call `ctx.update()`",
+            extra={"functions": released, "speech_id": speech_handle.id},
+        )
+
+
 INSTRUCTIONS_MESSAGE_ID = "lk.agent_task.instructions"  #  value must not change
 """
 The ID of the instructions message in the chat context. (only for stateless LLMs)
 """
+
+# DYNAMIC_INSTRUCTIONS_MESSAGE_ID lives in llm.chat_context: the provider formatters that
+# take one system text fold that message back into the preamble, and truncate() keeps it
 
 
 def update_instructions(
@@ -1230,41 +1316,238 @@ def update_instructions(
     """
     Update the instruction message in the chat context or insert a new one if missing.
 
-    Instructions are resolved to a plain string using the given modality before storage.
+    Instructions are rendered for the given modality before storage. A ``dynamic`` section
+    becomes its own system message right after the instructions message, so the
+    instructions message stays identical across calls and can end a cached prompt prefix.
+    Inside one system message the per-call text would defeat the cache: with tools in the
+    request, a cache breakpoint partway through a system message is not matched.
     """
-    text = (
-        instructions.render(modality=modality)
-        if isinstance(instructions, Instructions)
-        else instructions
-    )
+    if isinstance(instructions, Instructions):
+        text = instructions.render_static(modality=modality)
+        dynamic = instructions.dynamic or None
+    else:
+        text, dynamic = instructions, None
 
-    idx = chat_ctx.index_by_id(INSTRUCTIONS_MESSAGE_ID)
-    if idx is not None:
-        if chat_ctx.items[idx].type == "message":
-            chat_ctx.items[idx] = llm.ChatMessage(
-                id=INSTRUCTIONS_MESSAGE_ID,
-                role="system",
-                content=[text],
-                created_at=chat_ctx.items[idx].created_at,
-            )
-        else:
-            raise ValueError(
-                "expected the instructions inside the chat_ctx to be of type 'message'"
-            )
-    elif add_if_missing:
+    _remove_by_id(chat_ctx, DYNAMIC_INSTRUCTIONS_MESSAGE_ID)
+    idx = _update_instructions_message(chat_ctx, text=text, add_if_missing=add_if_missing)
+    if idx is not None and dynamic:
         chat_ctx.items.insert(
-            0,
-            llm.ChatMessage(id=INSTRUCTIONS_MESSAGE_ID, role="system", content=[text]),
+            idx + 1,
+            llm.ChatMessage(id=DYNAMIC_INSTRUCTIONS_MESSAGE_ID, role="system", content=[dynamic]),
         )
 
 
+def _update_instructions_message(
+    chat_ctx: ChatContext, *, text: str, add_if_missing: bool
+) -> int | None:
+    idx = chat_ctx.index_by_id(INSTRUCTIONS_MESSAGE_ID)
+    if idx is not None:
+        if chat_ctx.items[idx].type != "message":
+            raise ValueError(
+                "expected the instructions inside the chat_ctx to be of type 'message'"
+            )
+        chat_ctx.items[idx] = llm.ChatMessage(
+            id=INSTRUCTIONS_MESSAGE_ID,
+            role="system",
+            content=[text],
+            created_at=chat_ctx.items[idx].created_at,
+        )
+        return idx
+    if add_if_missing:
+        chat_ctx.items.insert(
+            0, llm.ChatMessage(id=INSTRUCTIONS_MESSAGE_ID, role="system", content=[text])
+        )
+        return 0
+    return None
+
+
+def mark_instructions_cache_boundary(chat_ctx: ChatContext) -> None:
+    """End the instructions message with a :class:`llm.CacheBreakpoint`.
+
+    Run on a turn's working copy, never on the stored history. ``ChatContext.copy()``
+    shares message objects, so the message is replaced rather than edited in place.
+    """
+    idx = chat_ctx.index_by_id(INSTRUCTIONS_MESSAGE_ID)
+    if idx is None:
+        return
+    msg = chat_ctx.items[idx]
+    if msg.type != "message" or (msg.content and isinstance(msg.content[-1], llm.CacheBreakpoint)):
+        return
+    chat_ctx.items[idx] = msg.model_copy(update={"content": [*msg.content, llm.CacheBreakpoint()]})
+
+
 def remove_instructions(chat_ctx: ChatContext) -> None:
+    _remove_by_id(chat_ctx, INSTRUCTIONS_MESSAGE_ID)
+    _remove_by_id(chat_ctx, DYNAMIC_INSTRUCTIONS_MESSAGE_ID)
+
+
+def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
     # loop in case there are items with the same id (shouldn't happen!)
-    while True:
-        if msg := chat_ctx.get_by_id(INSTRUCTIONS_MESSAGE_ID):
-            chat_ctx.items.remove(msg)
+    while (msg := chat_ctx.get_by_id(item_id)) is not None:
+        chat_ctx.items.remove(msg)
+
+
+# follows a reply that left results unheard, so the next reply tells the user what they missed
+_UNHEARD_RESULTS_NOTE = (
+    "Your last reply may not have told the user these results:\n{results}\n{heard}\n"
+    "If that already told them a result, don't repeat it. In your next reply, tell them the "
+    "rest in your own words. The calls behind these results are done, so don't make them again."
+)
+# the note quotes at most this tail of each heard reply
+_UNHEARD_RESULTS_HEARD_MAX_CHARS = 200
+# id of the pipeline's per-request note, so it is stripped before the request is forwarded
+_UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
+# user turns results are kept for at most, so the user can move on from them
+_UNHEARD_RESULTS_TURNS = 3
+
+
+class _UnheardResults:
+    """Results the user must hear, kept until a reply after them plays out.
+
+    A tool output that asks for a reply is one, unless a delegation made its call, since then the
+    delegation's final response is what the model speaks. A reply
+    the user cut off leaves them unheard, and so does a ``duplex`` model's reply after the user
+    spoke, since a model that takes its own turns answers the user first.
+    """
+
+    def __init__(self) -> None:
+        self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
+        # calls each running delegation made, whose outputs only its final response tells
+        self._delegated_tool_calls: dict[str | None, set[str]] = {}
+        # what the user heard of the replies that left the results, None until a reply does
+        self._heard: tuple[str, ...] | None = None
+        # duplex replies that were playing when a result arrived, which may have told it
+        self._said_as_results_arrived: list[str] = []
+        # when the note last went out; a reply generated after it had the note
+        self._noted_at: float | None = None
+        self._user_spoke_at: float | None = None
+        self._turns = 0
+        self._in_user_turn = False
+
+    def __bool__(self) -> bool:
+        return bool(self._results)
+
+    def add(self, items: Iterable[llm.ChatItem | _DelegatedResponse]) -> None:
+        for item in items:
+            if isinstance(item, _DelegatedResponse):
+                calls = self._delegated_tool_calls.setdefault(item.delegation_id, set())
+                calls.update(c.call_id for c in item.function_calls)
+                # an output can land before the response that made its call ends
+                self._results = [
+                    r
+                    for r in self._results
+                    if not (isinstance(r, llm.FunctionCallOutput) and r.call_id in calls)
+                ]
+                if not item.final:
+                    continue
+                del self._delegated_tool_calls[item.delegation_id]
+                if not item.text:
+                    continue
+            # an output is recorded again when its call is
+            elif (
+                item.type != "function_call_output"
+                or not item.reply_required
+                or any(item.call_id in c for c in self._delegated_tool_calls.values())
+                or any(
+                    isinstance(r, llm.FunctionCallOutput) and r.id == item.id for r in self._results
+                )
+            ):
+                continue
+            self._results.append(item)
+            self._turns = 0
+
+    def on_user_message(self, msg: llm.ChatMessage) -> None:
+        # what the user said before the results arrived is not about them
+        if (
+            not self._results
+            or not msg.text_content
+            or msg.created_at < _arrived_at(self._results[0])
+        ):
+            return
+        if self._user_spoke_at is None:
+            self._user_spoke_at = msg.created_at
+        # user messages with no reply between them are one turn
+        if not self._in_user_turn:
+            self._in_user_turn = True
+            self._turns += 1
+            if self._turns > _UNHEARD_RESULTS_TURNS:
+                self._results, self._heard, self._noted_at, self._user_spoke_at = (
+                    [],
+                    None,
+                    None,
+                    None,
+                )
+                self._said_as_results_arrived = []
+
+    def on_reply_ended(
+        self, *, generated_at: float, text: str, interrupted: bool, duplex: bool
+    ) -> str | None:
+        """Take a reply that ended, and return the note to send when it left the results unheard.
+
+        A reply can tell only the results that arrived before it was generated. The note goes again
+        when a reply generated after it, which had it, is cut off too.
+        """
+        self._in_user_turn = False
+        # a duplex model speaks a result as soon as it arrives, even in a reply already playing
+        if duplex and text and any(_arrived_at(r) > generated_at for r in self._results):
+            self._said_as_results_arrived.append(text.strip())
+        # the note quotes those replies too, so the model can tell whether they told the results
+        said = tuple(dict.fromkeys([*self._said_as_results_arrived, text.strip()]))
+        # the results the model had when it generated this reply
+        results_in_context = {id(r) for r in self._results if _arrived_at(r) <= generated_at}
+        if not results_in_context:
+            return None
+        heard = self._heard
+        if interrupted:
+            # a reply cut off before a word adds nothing to what the user heard
+            if text or heard is None:
+                self._heard = said
+        elif not text:
+            return None
+        elif (
+            duplex
+            and heard is None
+            and self._user_spoke_at is not None
+            and self._user_spoke_at < generated_at
+        ):
+            # a duplex model may answer the user first, so the results are still to tell
+            self._heard = said
         else:
-            break
+            self._results = [r for r in self._results if id(r) not in results_in_context]
+            self._heard = self._noted_at = self._user_spoke_at = None
+            # the results left arrived while this reply played, so only it may have told them
+            self._said_as_results_arrived = [text.strip()] if duplex and self._results else []
+            return None
+        # a note goes out when what the user heard changed, or when this reply had the last note
+        # and still left the results unheard
+        had_note = self._noted_at is not None and generated_at >= self._noted_at
+        if self._heard == heard and not had_note:
+            return None
+        self._noted_at = time.time()
+        return self.note()
+
+    def note(self) -> str | None:
+        """The note for the next reply, while a reply left the results unheard."""
+        if self._heard is None:
+            return None
+        tail = " ... ".join(
+            t
+            if len(t) <= _UNHEARD_RESULTS_HEARD_MAX_CHARS
+            else f"...{t[-_UNHEARD_RESULTS_HEARD_MAX_CHARS:]}"
+            for t in self._heard
+            if t
+        )
+        return _UNHEARD_RESULTS_NOTE.format(
+            results="\n".join(
+                f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
+                for i, r in enumerate(self._results, 1)
+            ),
+            heard=f'They heard up to: "{tail}"' if tail else "They heard none of that reply.",
+        )
+
+
+def _arrived_at(result: llm.FunctionCallOutput | _DelegatedResponse) -> float:
+    return result.ended_at if isinstance(result, _DelegatedResponse) else result.created_at
 
 
 EXPRESSIVE_INSTRUCTIONS_MESSAGE_ID = "lk.expressive.instructions"  #  value must not change

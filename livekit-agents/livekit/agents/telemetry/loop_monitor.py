@@ -51,6 +51,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import itertools
 import math
 import os
 import sys
@@ -58,8 +59,9 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from types import FrameType
 from typing import Any
 
 from opentelemetry import context as otel_context, trace
@@ -112,11 +114,8 @@ class LoopMonitorThresholds:
             return None
         if error < warn:
             logger.warning(
-                "%s (%.0fms) is below %s (%.0fms); using the warn threshold for both",
-                ENV_ERROR_THRESHOLD_MS,
-                error * 1000,
-                ENV_WARN_THRESHOLD_MS,
-                warn * 1000,
+                "event loop error threshold is below the warning threshold; using the warning threshold for both",
+                extra={"error_threshold_ms": error * 1000, "warn_threshold_ms": warn * 1000},
             )
             error = warn
         return cls(warn=warn, error=error)
@@ -130,12 +129,24 @@ def _env_seconds(name: str, default: float) -> float:
         value_ms = float(raw)
     except ValueError:
         logger.warning(
-            "invalid %s=%r, expected milliseconds; using %.0fms", name, raw, default * 1000
+            "invalid event loop monitor threshold; using the default",
+            extra={
+                "option": name,
+                "actual_value": raw,
+                "default_ms": default * 1000,
+                "hint": "use a number of milliseconds",
+            },
         )
         return default
     if not math.isfinite(value_ms) or value_ms < 0:
         logger.warning(
-            "invalid %s=%r, must be finite and >= 0; using %.0fms", name, raw, default * 1000
+            "invalid event loop monitor threshold; using the default",
+            extra={
+                "option": name,
+                "actual_value": raw,
+                "default_ms": default * 1000,
+                "hint": "use a finite, non-negative number of milliseconds",
+            },
         )
         return default
     return value_ms / 1000.0
@@ -462,38 +473,30 @@ class EventLoopMonitor:
         span.end(end_time=end_ns)
 
     def _emit_log(self, report: BlockedReport) -> None:
-        location = _innermost_location(report.stacks[-1]) if report.stacks else None
         extra: dict[str, Any] = {
-            "duration": round(report.duration, 4),
-            "threshold": report.warn_threshold,
-            "gc_time": round(report.gc_time, 4),
-            "cpu_time": round(report.cpu_time, 4),
+            "duration_ms": round(report.duration * 1000, 1),
+            "threshold_ms": report.warn_threshold * 1000,
+            "gc_time_ms": round(report.gc_time * 1000, 1),
+            "cpu_time_ms": round(report.cpu_time * 1000, 1),
         }
         if report.task_name:
             extra["task"] = report.task_name
-        if report.stacks:
-            extra["stack"] = report.stacks[-1]
         if report.importing:
-            extra["import"] = report.importing
-        where = f" at {location}" if location else ""
-        if report.importing:
-            # a lazy import on the loop: name the module, so it can be preloaded
             logger.warning(
-                "event loop blocked for %.0fms importing %s%s; import it at process "
-                "warm-up (prewarm) instead of on first use",
-                report.duration * 1000,
-                report.importing,
-                where,
+                "event loop blocked during import; preload the module in prewarm",
+                extra={**extra, "module_name": report.importing},
+            )
+        else:
+            logger.warning(
+                "event loop blocked; move synchronous work to a thread or use an async client",
                 extra=extra,
             )
-            return
-        logger.warning(
-            "event loop blocked for %.0fms%s; synchronous work on the agent loop delays "
-            "audio and turn handling, move it to a thread or an async client",
-            report.duration * 1000,
-            where,
-            extra=extra,
-        )
+        if report.stacks:
+            stack = report.stacks[-1]
+            logger.debug(
+                "sampled the blocked event loop stack",
+                extra={"stack": stack, "location": _innermost_location(stack)},
+            )
 
     # -- watchdog thread --
 
@@ -502,15 +505,15 @@ class EventLoopMonitor:
 
         Two sources, since the two threads race when a descheduled process resumes: the
         watchdog's recorded late wake-up if it fell inside the window (an older one belongs to
-        a stall already reported), and the time since its last run if it has not run since
-        before the window opened."""
+        a stall already reported), and the time since its last run. The watchdog wakes every
+        tick, so any wait past one tick since its last wake is starvation, wherever in the
+        window that wake fell: a watchdog that ran early in the window and then waited for the
+        GIL has not yet recorded a late wake-up."""
         late, self._watchdog_late = self._watchdog_late, None
         gap = 0.0
         if late is not None and late[0] >= window_start:
             gap = late[1]
-        if self._watchdog_last_wake < window_start:
-            gap = max(gap, now - self._watchdog_last_wake - self._tick)
-        return max(gap, 0.0)
+        return max(gap, now - self._watchdog_last_wake - self._tick, 0.0)
 
     def _watchdog_main(self) -> None:
         while True:
@@ -567,6 +570,9 @@ class EventLoopMonitor:
 
         frames: list[traceback.FrameSummary] = []
         current_frames = sys._current_frames()
+        # the entry for this thread is this function's own frame, which holds the dict in a
+        # local: the cycle would keep every thread's frame and locals alive until a gc pass
+        current_frames.pop(threading.get_ident(), None)
         frame = current_frames.get(self._loop_thread_ident) if self._loop_thread_ident else None
         if frame is None and task is not None:
             # the loop moved to another thread since the heartbeat was armed: find the thread
@@ -584,10 +590,19 @@ class EventLoopMonitor:
         if frame is not None:
             importing = _module_being_imported(frame)
             # no source lookup here: the watchdog holds the GIL while it samples, and the loop
-            # thread is what it is taking it from. Lines load lazily when a report is formatted.
-            frames = list(
-                traceback.StackSummary.extract(traceback.walk_stack(frame), lookup_lines=False)
-            )
+            # thread is what it is taking it from. Its wake-ups also measure host starvation,
+            # so it must never wait on a file. StackSummary.extract() is not used: even with
+            # lookup_lines=False it adds a linecache entry per file and stats cached files.
+            walked: Iterator[tuple[FrameType, int]] = traceback.walk_stack(frame)
+            limit = getattr(sys, "tracebacklimit", None)
+            if limit is not None:
+                walked = itertools.islice(walked, max(limit, 0))
+            frames = [
+                traceback.FrameSummary(
+                    f.f_code.co_filename, lineno, f.f_code.co_name, lookup_line=False
+                )
+                for f, lineno in walked
+            ]
             frames.reverse()  # outermost first, like extract_stack
         return _StackSample(
             lag=lag,
@@ -677,7 +692,9 @@ def _format_frames(frames: list[traceback.FrameSummary], *, importing: str | Non
         if run:
             entries.append(_import_run_line(run, importing))
             run = 0
-        entries.append("".join(traceback.format_list([f])))
+        # file, line and function, like faulthandler: the source text would be read from the
+        # file here, on the loop thread that just unblocked
+        entries.append(f'  File "{f.filename}", line {f.lineno}, in {f.name}\n')
     if run:
         entries.append(_import_run_line(run, importing))
     return "".join(entries[-MAX_STACK_FRAMES:]).rstrip()
@@ -735,9 +752,11 @@ def start_monitoring(
         return None
     if thresholds.warn < _MIN_TICK_INTERVAL:
         logger.warning(
-            "loop monitor warn threshold %.0fms raised to %.0fms, the smallest it measures",
-            thresholds.warn * 1000,
-            _MIN_TICK_INTERVAL * 1000,
+            "raised event loop monitor warning threshold to the minimum",
+            extra={
+                "actual_threshold_ms": thresholds.warn * 1000,
+                "minimum_threshold_ms": _MIN_TICK_INTERVAL * 1000,
+            },
         )
         thresholds = LoopMonitorThresholds(
             warn=_MIN_TICK_INTERVAL, error=max(thresholds.error, _MIN_TICK_INTERVAL)

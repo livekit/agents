@@ -19,11 +19,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-import httpx
+import httpx2 as httpx
 
 import anthropic
 from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError, llm
-from livekit.agents.llm import ToolChoice
+from livekit.agents.llm import FunctionToolCall, ToolChoice
 from livekit.agents.llm.chat_context import ChatContext
 from livekit.agents.llm.tool_context import Tool
 from livekit.agents.types import (
@@ -34,6 +34,7 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import is_given
 
+from .log import logger
 from .models import ChatModels
 from .utils import CACHE_CONTROL_EPHEMERAL
 
@@ -44,6 +45,14 @@ _NO_PREFILL_PATTERNS = ("claude-sonnet-4-6", "claude-opus-4-6")
 def _model_disables_prefill(model: str) -> bool:
     """Return True if the model does not support assistant message prefilling."""
     return any(model.startswith(p) for p in _NO_PREFILL_PATTERNS)
+
+
+_NO_FORCED_TOOL_CHOICE_PATTERNS = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+)
 
 
 @dataclass
@@ -92,11 +101,11 @@ class LLM(llm.LLM):
         client (anthropic.AsyncClient | None): The Anthropic client to use. Defaults to None.
         max_retries (int, optional): Vendor client retries. Defaults to 0 because the framework
             owns retries via ``conn_options``.
-        timeout (httpx.Timeout | None): HTTP timeout configuration for the underlying httpx client.
-            Defaults to ``httpx.Timeout(5.0, read=30.0)``, which keeps a tight connect timeout
+        timeout (httpx2.Timeout | None): HTTP timeout configuration for the underlying httpx2 client.
+            Defaults to ``httpx2.Timeout(5.0, read=30.0)``, which keeps a tight connect timeout
             while allowing up to 30 s between streamed chunks — long enough for Claude's
             adaptive-thinking phases without masking genuine network stalls.
-            Pass a custom ``httpx.Timeout`` to override (e.g. ``httpx.Timeout(5.0, read=60.0)``
+            Pass a custom ``httpx2.Timeout`` to override (e.g. ``httpx2.Timeout(5.0, read=60.0)``
             for very large contexts or extended thinking budgets).
         temperature (float, optional): The temperature for the Anthropic API. Defaults to None.
         parallel_tool_calls (bool, optional): Whether to parallelize tool calls. Defaults to None.
@@ -106,6 +115,7 @@ class LLM(llm.LLM):
 
         super().__init__()
 
+        self._forced_tool_choice_warned = False
         self._opts = _LLMOptions(
             model=model,
             user=user,
@@ -166,13 +176,24 @@ class LLM(llm.LLM):
             extra.update(extra_kwargs)
 
         if is_given(self._opts.user):
-            extra["user"] = self._opts.user
+            extra["metadata"] = {**(extra.get("metadata") or {}), "user_id": self._opts.user}
 
+        # SDK 1.x dropped temperature/top_p/top_k from messages.create(). Older models
+        # still honor them when they are merged into the request JSON.
+        sampling: dict[str, Any] = {}
         if is_given(self._opts.temperature):
-            extra["temperature"] = self._opts.temperature
-
+            sampling["temperature"] = self._opts.temperature
         if is_given(self._opts.top_k):
-            extra["top_k"] = self._opts.top_k
+            sampling["top_k"] = self._opts.top_k
+        # the same applies to extra_kwargs (the evals judges pass temperature there),
+        # which override the options above
+        for param in ("temperature", "top_p", "top_k"):
+            if param in extra:
+                sampling[param] = extra.pop(param)
+        if sampling:
+            extra_body = dict(extra.get("extra_body") or {})
+            extra_body.update(sampling)
+            extra["extra_body"] = extra_body
 
         extra["max_tokens"] = self._opts.max_tokens if is_given(self._opts.max_tokens) else 1024
 
@@ -194,8 +215,14 @@ class LLM(llm.LLM):
             extra["tools"] = tool_schemas
 
             tool_choice = tool_choice if is_given(tool_choice) else self._opts.tool_choice
+            parallel_tool_calls = (
+                parallel_tool_calls
+                if is_given(parallel_tool_calls)
+                else self._opts.parallel_tool_calls
+            )
+            anthropic_tool_choice: dict[str, Any] | None = None
             if is_given(tool_choice):
-                anthropic_tool_choice: dict[str, Any] | None = {"type": "auto"}
+                anthropic_tool_choice = {"type": "auto"}
                 if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
                     anthropic_tool_choice = {
                         "type": "tool",
@@ -207,15 +234,25 @@ class LLM(llm.LLM):
                     elif tool_choice == "none":
                         extra["tools"] = []
                         anthropic_tool_choice = None
-                if anthropic_tool_choice is not None:
-                    parallel_tool_calls = (
-                        parallel_tool_calls
-                        if is_given(parallel_tool_calls)
-                        else self._opts.parallel_tool_calls
-                    )
-                    if is_given(parallel_tool_calls):
-                        anthropic_tool_choice["disable_parallel_tool_use"] = not parallel_tool_calls
-                    extra["tool_choice"] = anthropic_tool_choice
+            elif is_given(parallel_tool_calls):
+                # Anthropic carries disable_parallel_tool_use on the tool_choice
+                # object, so send the default "auto" choice to pass it along.
+                anthropic_tool_choice = {"type": "auto"}
+
+            if anthropic_tool_choice is not None:
+                forced = anthropic_tool_choice["type"] in ("any", "tool")
+                if forced and self._opts.model.startswith(_NO_FORCED_TOOL_CHOICE_PATTERNS):
+                    if not self._forced_tool_choice_warned:
+                        logger.warning(
+                            "anthropic llm: this model does not support a forced "
+                            "tool_choice; sending 'auto' instead",
+                            extra={"lk.pii.model": self._opts.model},
+                        )
+                        self._forced_tool_choice_warned = True
+                    anthropic_tool_choice = {"type": "auto"}
+                if is_given(parallel_tool_calls):
+                    anthropic_tool_choice["disable_parallel_tool_use"] = not parallel_tool_calls
+                extra["tool_choice"] = anthropic_tool_choice
 
         # Claude 4.6+ does not support prefilling (trailing assistant messages).
         inject_trailing = _model_disables_prefill(self._opts.model)
@@ -282,6 +319,13 @@ class LLM(llm.LLM):
         )
 
 
+# stop reasons that end a reply before the model finished it, with what fixes each
+_TRUNCATION_REMEDY: dict[str, str] = {
+    "max_tokens": "raise max_tokens on anthropic.LLM to let the model finish",
+    "model_context_window_exceeded": "the chat context fills the model's window; shorten it",
+}
+
+
 class LLMStream(llm.LLMStream):
     def __init__(
         self,
@@ -301,6 +345,12 @@ class LLMStream(llm.LLMStream):
         self._tool_call_id: str | None = None
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
+        # a finished tool_use block is held until we know it was not cut off: Anthropic sends
+        # content_block_stop for a block truncated by max_tokens too, and only the
+        # message_delta that follows carries the stop_reason
+        self._pending_tool_call: FunctionToolCall | None = None
+        self._truncated_tool_call: FunctionToolCall | None = None
+        self._stop_reason: str | None = None
 
         self._request_id: str = ""
         self._ignoring_cot = False  # ignore chain of thought
@@ -311,6 +361,10 @@ class LLMStream(llm.LLMStream):
 
     async def _run(self) -> None:
         retryable = True
+        # a held tool call is not sent yet, so a failed attempt can still be retried;
+        # what it held must not leak into the retry
+        self._pending_tool_call = self._truncated_tool_call = None
+        self._stop_reason = None
         try:
             async with await self._create_anthropic_stream() as stream:
                 async for event in stream:
@@ -318,6 +372,11 @@ class LLMStream(llm.LLMStream):
                     if chat_chunk is not None:
                         self._event_ch.send_nowait(chat_chunk)
                         retryable = False
+
+                # a stream that ended without reporting a stop_reason has nothing to check
+                # the held call against, so it goes out as before this check existed
+                if (chat_chunk := self._flush_pending_tool_call()) is not None:
+                    self._event_ch.send_nowait(chat_chunk)
 
                 # https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching#tracking-cache-performance
                 prompt_token = (
@@ -348,6 +407,27 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
 
+        if self._truncated_tool_call is not None:
+            # running a call with half its arguments would be wrong, and dropping it silently
+            # leaves the user waiting on a turn that never answers; a retry hits the same limit
+            raise APIStatusError(
+                f"anthropic llm: the tool call {self._truncated_tool_call.name!r} was cut off "
+                f"(stop_reason={self._stop_reason}) after {self._output_tokens} output tokens; "
+                f"{_TRUNCATION_REMEDY.get(self._stop_reason or '', '')}",
+                request_id=self._request_id or None,
+                retryable=False,
+            )
+
+    def _flush_pending_tool_call(self) -> llm.ChatChunk | None:
+        if self._pending_tool_call is None:
+            return None
+
+        tool_call, self._pending_tool_call = self._pending_tool_call, None
+        return llm.ChatChunk(
+            id=self._request_id,
+            delta=llm.ChoiceDelta(role="assistant", tool_calls=[tool_call]),
+        )
+
     def _parse_event(self, event: anthropic.types.RawMessageStreamEvent) -> llm.ChatChunk | None:
         if event.type == "message_start":
             self._request_id = event.message.id
@@ -358,12 +438,43 @@ class LLMStream(llm.LLMStream):
             if event.message.usage.cache_read_input_tokens:
                 self._cache_read_tokens = event.message.usage.cache_read_input_tokens
         elif event.type == "message_delta":
-            self._output_tokens += event.usage.output_tokens
+            # usage on message_delta is cumulative: it replaces the message_start counts
+            usage = event.usage
+            self._output_tokens = usage.output_tokens
+            if usage.input_tokens is not None:
+                self._input_tokens = usage.input_tokens
+            if usage.cache_creation_input_tokens is not None:
+                self._cache_creation_tokens = usage.cache_creation_input_tokens
+            if usage.cache_read_input_tokens is not None:
+                self._cache_read_tokens = usage.cache_read_input_tokens
+
+            if event.delta.stop_reason is None:
+                # a message can carry several message_delta events and the stop_reason is
+                # optional on each; one without it says nothing about the held tool call
+                return None
+
+            self._stop_reason = event.delta.stop_reason
+            if self._stop_reason in _TRUNCATION_REMEDY:
+                if self._pending_tool_call is not None:
+                    # the last block was a tool_use, so it is the one the limit cut off
+                    self._truncated_tool_call = self._pending_tool_call
+                    self._pending_tool_call = None
+                else:
+                    logger.warning(
+                        f"anthropic llm: the reply was cut off "
+                        f"(stop_reason={self._stop_reason}); "
+                        f"{_TRUNCATION_REMEDY[self._stop_reason]}",
+                        extra={"output_tokens": self._output_tokens},
+                    )
+            return self._flush_pending_tool_call()
         elif event.type == "content_block_start":
+            # a new block means the held tool call ran to its end
+            pending_chunk = self._flush_pending_tool_call()
             if event.content_block.type == "tool_use":
                 self._tool_call_id = event.content_block.id
                 self._fnc_name = event.content_block.name
                 self._fnc_raw_arguments = ""
+            return pending_chunk
         elif event.type == "content_block_delta":
             delta = event.delta
             if delta.type == "text_delta":
@@ -393,20 +504,11 @@ class LLMStream(llm.LLMStream):
                 assert self._fnc_name is not None
                 assert self._fnc_raw_arguments is not None
 
-                chat_chunk = llm.ChatChunk(
-                    id=self._request_id,
-                    delta=llm.ChoiceDelta(
-                        role="assistant",
-                        tool_calls=[
-                            llm.FunctionToolCall(
-                                arguments=self._fnc_raw_arguments or "",
-                                name=self._fnc_name or "",
-                                call_id=self._tool_call_id or "",
-                            )
-                        ],
-                    ),
+                self._pending_tool_call = FunctionToolCall(
+                    arguments=self._fnc_raw_arguments or "",
+                    name=self._fnc_name or "",
+                    call_id=self._tool_call_id or "",
                 )
                 self._tool_call_id = self._fnc_raw_arguments = self._fnc_name = None
-                return chat_chunk
 
         return None

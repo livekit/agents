@@ -27,6 +27,7 @@ from .tool_context import Tool, ToolChoice, ToolContext
 
 if TYPE_CHECKING:
     from ..voice.agent_session import AgentSession
+    from .delegation import DelegationDetectionOptions
 
 
 @dataclass
@@ -48,6 +49,7 @@ _SOFT_CAPABILITIES = (
     "user_transcription",
     "manual_function_calls",
     "auto_tool_reply_generation",
+    "eager_tool_outputs",
     "mutable_chat_context",
     "mutable_instructions",
     "mutable_tools",
@@ -387,11 +389,15 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             # a swap is a reconnect from the caller's perspective
             self.emit("session_reconnected", RealtimeSessionReconnectedEvent())
 
-            # re-issue the interrupted reply on the new session
+            # re-issue the interrupted reply on the new session; AMD rejects direct replies,
+            # so its next turn decides the reply instead
             if (
                 was_speaking
                 and self._adapter._regenerate_on_swap
                 and self._agent_session is not None
+                and not (
+                    (turn_hooks := self._agent_session._turn_hooks) and turn_hooks.gates_replies
+                )
             ):
                 self._agent_session.generate_reply()
 
@@ -408,6 +414,10 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
     def tools(self) -> ToolContext:
         return self._active.tools
 
+    @property
+    def background_work_running(self) -> bool:
+        return self._active.background_work_running
+
     async def update_instructions(self, instructions: str) -> None:
         self._instructions = instructions
         await self._active.update_instructions(instructions)
@@ -421,6 +431,9 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
     async def update_tools(self, tools: list[Tool]) -> None:
         self._tools = tools
         await self._active.update_tools(tools)
+
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        await self._active._send_unheard_results_note(chat_ctx, note)
 
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None:
         self._tool_choice = tool_choice
@@ -462,6 +475,13 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
 
     def say(self, text: str | AsyncIterable[str]) -> asyncio.Future[GenerationCreatedEvent]:
         return self._active.say(text)
+
+    def delegate(self, instructions: str | None = None) -> None:
+        self._active.delegate(instructions)
+
+    @property
+    def _delegation_detection(self) -> DelegationDetectionOptions | None:
+        return self._active._delegation_detection
 
     def truncate(
         self,

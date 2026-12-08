@@ -19,7 +19,7 @@ import json
 import os
 import weakref
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import aiohttp
@@ -54,6 +54,7 @@ class STTOptions:
     sample_rate: int
     keyterm: str | Sequence[str]
     endpoint_url: str
+    audio_chunk_duration_ms: int = 50
     language: str = "en"
     eager_eot_threshold: NotGivenOr[float] = NOT_GIVEN
     eot_threshold: NotGivenOr[float] = NOT_GIVEN
@@ -72,6 +73,7 @@ class STTv2(stt.STT):
         *,
         model: V2Models | str = "flux-general-en",
         sample_rate: int = 16000,
+        audio_chunk_duration_ms: int = 50,
         eager_eot_threshold: NotGivenOr[float] = NOT_GIVEN,
         eot_threshold: NotGivenOr[float] = NOT_GIVEN,
         eot_timeout_ms: NotGivenOr[int] = NOT_GIVEN,
@@ -93,6 +95,10 @@ class STTv2(stt.STT):
         Args:
             model: The Deepgram model to use for speech recognition. Defaults to "flux-general-en".
             sample_rate: The sample rate of the audio in Hz. Defaults to 16000.
+            audio_chunk_duration_ms: Duration of outgoing PCM audio chunks in milliseconds. Defaults to 50.
+                Deepgram recommends 80 ms for Flux. This controls WebSocket audio batching,
+                independently of incoming RTC frame size and endpointing delay. Set at creation time.
+                See https://developers.deepgram.com/docs/flux/quickstart.
             eager_eot_threshold: The threshold for eager end of turn to enable preemptive generation. Disabled by default. Set to 0.3-0.9 to enable preemptive generation.
             eot_threshold: The threshold for end of speech detection, ranges 0.5-0.9. Defaults to 0.7. If using eager_eot_threshold, set this higher to allow a higher eager value.
             eot_timeout_ms: The timeout for end of speech detection. Defaults to 3000.
@@ -108,7 +114,8 @@ class STTv2(stt.STT):
             redact: Redact numbers from the transcription, "numbers" or "aggressive_numbers". Flux does not support entity redaction (pci, pii, ...). Applied at connection time. Defaults to NOT_GIVEN.
 
         Raises:
-            ValueError: If no API key is provided or found in environment variables.
+            ValueError: If no API key is provided or found in environment variables, or
+                audio_chunk_duration_ms is not a positive integer that yields at least one audio sample.
 
         Note:
             The api_key must be set either through the constructor argument or by setting
@@ -125,6 +132,16 @@ class STTv2(stt.STT):
             )
         )
 
+        if (
+            isinstance(audio_chunk_duration_ms, bool)
+            or not isinstance(audio_chunk_duration_ms, int)
+            or audio_chunk_duration_ms <= 0
+            or sample_rate * audio_chunk_duration_ms // 1000 < 1
+        ):
+            raise ValueError(
+                "audio_chunk_duration_ms must be a positive integer yielding at least one sample"
+            )
+
         deepgram_api_key = api_key if is_given(api_key) else os.environ.get("DEEPGRAM_API_KEY")
         if not deepgram_api_key:
             raise ValueError("Deepgram API key is required")
@@ -132,7 +149,7 @@ class STTv2(stt.STT):
 
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
 
@@ -143,15 +160,10 @@ class STTv2(stt.STT):
                     f"eager_eot_threshold ({eager_eot_threshold}) must be less than or equal to eot_threshold "
                     f"({effective_eot}); increase eot_threshold (max 0.9) to use a higher eager value"
                 )
-        if language_hint and model != "flux-general-multi":
-            logger.warning(
-                "`language_hint` is only supported by `flux-general-multi` and will be ignored for model '%s'",
-                model,
-            )
-
         self._opts = STTOptions(
             model=model,
             sample_rate=sample_rate,
+            audio_chunk_duration_ms=audio_chunk_duration_ms,
             keyterm=([keyterm] if isinstance(keyterm, str) else list(keyterm))
             if is_given(keyterm)
             else [],
@@ -255,7 +267,7 @@ class STTv2(stt.STT):
             self._opts.eot_timeout_ms = eot_timeout_ms
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -274,11 +286,6 @@ class STTv2(stt.STT):
             self._opts.tags = _validate_tags(tags)
         if is_given(language_hint):
             self._opts.language_hint = language_hint
-            if language_hint and self._opts.model != "flux-general-multi":
-                logger.warning(
-                    "`language_hint` is only supported by `flux-general-multi` and will be ignored for model '%s'",
-                    self._opts.model,
-                )
         if is_given(endpoint_url):
             self._opts.endpoint_url = endpoint_url
         if is_given(eager_eot_threshold):
@@ -341,6 +348,8 @@ class SpeechStreamv2(stt.SpeechStream):
         # active connection for in-band Configure updates; None while disconnected
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._reconfigure_atask: asyncio.Task[None] | None = None
+        # one warning per stream: a reconnect rebuilds the config and must not re-warn
+        self._language_hint_warned = False
 
     def update_options(
         self,
@@ -371,7 +380,7 @@ class SpeechStreamv2(stt.SpeechStream):
             self._opts.eot_timeout_ms = eot_timeout_ms
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -430,7 +439,7 @@ class SpeechStreamv2(stt.SpeechStream):
         if is_given(keyterm):
             # keyterms replaces the whole list, so send the full effective set
             changed_options["keyterms"] = self._opts.keyterm
-        if is_given(language_hint):
+        if is_given(language_hint) and self._configure_language_hint():
             changed_options["language_hints"] = self._opts.language_hint
 
         if changed_options:
@@ -456,18 +465,17 @@ class SpeechStreamv2(stt.SpeechStream):
             logger.debug("failed to send Configure to deepgram")
 
     async def _run(self) -> None:
-        closing_ws = False
+        drain_started = asyncio.Event()
 
         @utils.log_exceptions(logger=logger)
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
 
-            # forward audio to deepgram in chunks of 50ms
-            samples_50ms = self._opts.sample_rate // 20
+            # Repack incoming frames into the configured outgoing PCM chunk duration.
+            chunk_samples = self._opts.sample_rate * self._opts.audio_chunk_duration_ms // 1000
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
                 num_channels=1,
-                samples_per_channel=samples_50ms,
+                samples_per_channel=chunk_samples,
             )
 
             has_ended = False
@@ -481,62 +489,52 @@ class SpeechStreamv2(stt.SpeechStream):
                         has_ended = True
 
                     for frame in frames:
-                        self._audio_duration_collector.push(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
+                        self._audio_duration_collector.push(frame.duration)
 
                     if has_ended:
                         self._audio_duration_collector.flush()
                         has_ended = False
 
                 # tell deepgram we are done sending audio/inputs
-                closing_ws = True
+                drain_started.set()
                 await ws.send_str(SpeechStreamv2._CLOSE_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
                 # a mid-write socket drop surfaces here as a raw connection error.
-                # if the close is expected (aclose or the http session closing) just
-                # return; otherwise re-raise as a retryable APIError so _main_task
-                # reconnects, symmetric with recv_task.
-                if closing_ws or self._session.closed:
-                    return
+                # report it as a retryable APIError, like recv_task.
                 raise APIConnectionError("deepgram connection closed unexpectedly") from e
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                msg = await monitor.receive()
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    # close is expected, see SpeechStream.aclose
-                    # or when the agent session ends, the http session is closed
-                    if closing_ws or self._session.closed:
-                        return
-
-                    # this will trigger a reconnection, see the _run loop
-                    raise APIStatusError(
-                        message="deepgram connection closed unexpectedly",
-                        status_code=ws.close_code or -1,
-                        body=f"{msg.data=} {msg.extra=}",
-                    )
-
-                if msg.type == aiohttp.WSMsgType.ERROR:
-                    if closing_ws or self._session.closed:
-                        return
-
-                    # the heartbeat closes the socket when a ping goes unanswered,
-                    # and that surfaces here rather than as a close frame.
-                    # ws.exception() is the only place the reason survives.
-                    raise APIConnectionError("deepgram connection lost") from ws.exception()
+                    return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected deepgram message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Deepgram message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
-                    self._process_stream_event(json.loads(msg.data))
+                    data = json.loads(msg.data)
+                    self._process_stream_event(data)
+                    if data.get("type") == "TurnInfo" and data.get("event") in (
+                        "StartOfTurn",
+                        "Update",
+                        "EagerEndOfTurn",
+                        "TurnResumed",
+                        "EndOfTurn",
+                    ):
+                        self._mark_provider_progress()
                 except Exception:
                     logger.exception("failed to process deepgram message")
 
@@ -545,40 +543,55 @@ class SpeechStreamv2(stt.SpeechStream):
         while True:
             try:
                 ws = await self._connect_ws()
+                drain_started.clear()
+                self._input_ch.restart_provider_clock()
                 # expose the connection for in-band Configure updates
                 self._ws = ws
-                tasks = [
+                reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
-                ]
-                tasks_group = asyncio.gather(*tasks)
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        (tasks_group, wait_reconnect_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-
-                    # propagate exceptions from completed tasks
-                    for task in done:
-                        if task != wait_reconnect_task:
-                            task.result()
-
-                    if wait_reconnect_task not in done:
-                        break
-
-                    self._reconnect_event.clear()
-                finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect_task)
-                    tasks_group.cancel()
-                    tasks_group.exception()  # retrieve the exception
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
+                )
+                if not reconnect:
+                    break
+                self._reconnect_event.clear()
             finally:
                 self._ws = None
                 if self._reconfigure_atask is not None:
                     await utils.aio.gracefully_cancel(self._reconfigure_atask)
                     self._reconfigure_atask = None
+                # report audio sent since the last periodic report: a close without
+                # end_input (e.g. the caller hanging up) skips the send loop's flush
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
+
+    def _sends_language_hint(self) -> bool:
+        """Whether this connection carries the hint, warning once per stream when it cannot."""
+        if not self._opts.language_hint:
+            return False
+        if _language_hint_applies(self._opts.model):
+            return True
+        if not self._language_hint_warned:
+            self._language_hint_warned = True
+            logger.warning(
+                "Deepgram language_hint requires flux-general-multi; omitting it for this stream",
+                extra={"model": self._opts.model},
+            )
+        return False
+
+    def _configure_language_hint(self) -> bool:
+        """Whether the hint belongs on a Configure frame.
+
+        Flux keeps omitted fields, so an explicit clear has to be sent as an empty
+        array — which Deepgram reads as "clear all" — or the connection's previous
+        language bias survives until it reconnects. A non-empty hint follows the
+        connect-time rule, warning once per stream when the model cannot take it.
+        """
+        if not self._opts.language_hint:
+            return _language_hint_applies(self._opts.model)
+        return self._sends_language_hint()
 
     def _live_config(self) -> dict[str, Any]:
         live_config: dict[str, Any] = {
@@ -603,7 +616,7 @@ class SpeechStreamv2(stt.SpeechStream):
         if self._opts.tags:
             live_config["tag"] = self._opts.tags
 
-        if self._opts.language_hint:
+        if self._sends_language_hint():
             live_config["language_hint"] = self._opts.language_hint
 
         if self._opts.numerals:
@@ -625,7 +638,7 @@ class SpeechStreamv2(stt.SpeechStream):
                 self._session.ws_connect(
                     _to_deepgram_url(live_config, base_url=self._opts.endpoint_url, websocket=True),
                     headers={"Authorization": f"Token {self._api_key}"},
-                    heartbeat=30.0,
+                    autoping=False,
                 ),
                 self._conn_options.timeout,
             )
@@ -642,12 +655,9 @@ class SpeechStreamv2(stt.SpeechStream):
                 f"failed to connect to deepgram ({type(e).__name__})"
             ) from None
 
-        ws_headers = {
-            k: v for k, v in ws._response.headers.items() if k.startswith("dg-") or k == "Date"
-        }
         logger.debug(
-            "Established new Deepgram STT WebSocket connection:",
-            extra={"headers": ws_headers},
+            "connected to the Deepgram STT WebSocket",
+            extra={"request_id": ws._response.headers.get("dg-request-id")},
         )
         return ws
 
@@ -660,7 +670,9 @@ class SpeechStreamv2(stt.SpeechStream):
         )
         self._event_ch.send_nowait(usage_event)
 
-    def _send_transcript_event(self, event_type: stt.SpeechEventType, data: dict) -> None:
+    def _send_transcript_event(
+        self, event_type: stt.SpeechEventType, data: dict
+    ) -> list[stt.SpeechData]:
         alts = _parse_transcription(self._opts.language, data, self.start_time_offset)
         if alts:
             event = stt.SpeechEvent(
@@ -669,6 +681,7 @@ class SpeechStreamv2(stt.SpeechStream):
                 alternatives=alts,
             )
             self._event_ch.send_nowait(event)
+        return alts
 
     def _process_stream_event(self, data: dict) -> None:
         assert self._opts.language is not None
@@ -705,7 +718,8 @@ class SpeechStreamv2(stt.SpeechStream):
                 self._send_transcript_event(stt.SpeechEventType.PREFLIGHT_TRANSCRIPT, data)
 
             elif event_type == "TurnResumed":
-                # sending interim transcript will abort eager end of turn
+                # the interim stops the preemptive generation started for the eager end of turn
+                # once the transcript has moved past it
                 self._send_transcript_event(stt.SpeechEventType.INTERIM_TRANSCRIPT, data)
 
             elif event_type == "EndOfTurn":
@@ -714,9 +728,19 @@ class SpeechStreamv2(stt.SpeechStream):
 
                 self._speaking = False
 
-                self._send_transcript_event(stt.SpeechEventType.FINAL_TRANSCRIPT, data)
+                alts = self._send_transcript_event(stt.SpeechEventType.FINAL_TRANSCRIPT, data)
+                words = data.get("words") or []
+                last_word_end = words[-1].get("end", 0) if words else 0
 
-                end_event = stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+                end_event = stt.SpeechEvent(
+                    type=stt.SpeechEventType.END_OF_SPEECH,
+                    alternatives=[
+                        replace(alt, end_time=self.start_time_offset + last_word_end)
+                        for alt in alts
+                    ]
+                    if last_word_end > 0
+                    else [],
+                )
                 self._event_ch.send_nowait(end_event)
 
         elif data["type"] == "ConfigureSuccess":
@@ -765,6 +789,16 @@ def _parse_transcription(
         ],
     )
     return [sd]
+
+
+def _language_hint_applies(model: V2Models | str) -> bool:
+    """Whether `language_hint` reaches the wire for this model.
+
+    Deepgram applies a hint only on `flux-general-multi`, its multilingual model, and
+    answers any other model with a 400. The hint stays on the options regardless, so a
+    model switch back to the multilingual one sends it again.
+    """
+    return model == "flux-general-multi"
 
 
 def _validate_tags(tags: list[str]) -> list[str]:

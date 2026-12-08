@@ -26,6 +26,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
@@ -101,7 +102,7 @@ class BitHumanException(Exception):
 
 
 class AvatarSession(BaseAvatarSession):
-    """A Beyond Presence avatar session"""
+    """A bitHuman avatar session"""
 
     def __init__(
         self,
@@ -119,60 +120,77 @@ class AvatarSession(BaseAvatarSession):
         avatar_participant_name: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         """
-        Initialize a BitHuman avatar session.
+        Initialize a bitHuman avatar session.
 
         Args:
-            api_url: The BitHuman API URL.
-            api_secret: The BitHuman API secret.
-            api_token: The BitHuman API token.
-            model: The BitHuman model to use.
-            model_path: The path to the BitHuman model.
-            runtime: The BitHuman runtime to use.
-            avatar_image: The avatar image to use.
-            avatar_id: The avatar ID to use.
-            conn_options: The connection options to use.
+            api_url: The bitHuman API URL. Defaults to ``BITHUMAN_API_URL``, then to
+                ``https://auth.api.bithuman.ai/v1/runtime-tokens/request``.
+            api_secret: The bitHuman API secret. Defaults to ``BITHUMAN_API_SECRET``.
+                In cloud mode this value is sent to the avatar in the avatar
+                participant's attributes, which every participant in the room can
+                read: pass a one-hour token minted with
+                ``POST https://api.bithuman.ai/v1/runtime-tokens/mint``
+                (``"scope": "livekit-cloud"``) instead of your account secret.
+            api_token: A bitHuman runtime token. Defaults to ``BITHUMAN_API_TOKEN``.
+                Local mode accepts it in place of ``api_secret``; the default cloud
+                endpoint does not use it.
+            model: The model to pin a cloud session to (see Model Types). Not used in
+                local mode, where the ``.imx`` file determines the model.
+            model_path: Path to a bitHuman ``.imx`` model file, for local mode.
+                Defaults to ``BITHUMAN_MODEL_PATH``.
+            runtime: An existing ``AsyncBithuman`` runtime to reuse in local mode.
+            avatar_image: A portrait for a cloud photo session (Expression 1 only): a
+                PIL image, a local file path, an ``http(s)`` URL or base64-encoded
+                image data.
+            avatar_id: The code of a bitHuman agent to render in cloud mode.
+            conn_options: Retry and timeout options for the cloud session request.
             avatar_participant_identity: The avatar participant identity to use.
             avatar_participant_name: The avatar participant name to use.
 
         Model Types:
-            BitHuman has two model families, each in two generations. The name is sent to
-            BitHuman with the session, so the model you name is the model that renders:
+            bitHuman has two model families, Essence and Expression, each in two
+            generations. In cloud mode the name is sent to bitHuman with the session, so
+            the model you name is the model that renders:
 
-            - **expression** / **expression-2**: dynamic real-time facial expressions and
-              emotional responses, generated live from the content and context.
+            - **essence-2** (Essence 2): a photoreal person, created from one portrait.
 
-            - **essence** / **essence-2**: predefined actions and expressions — consistent,
-              predictable avatar behavior with pre-configured gestures.
+            - **expression-2** (Expression 2): any character, including people, animals
+              and cartoons, created from one portrait.
 
-            The unsuffixed names are the first generation and keep working unchanged.
-            ``expression-2`` and ``essence-2`` are the current generation.
+            - **essence** / **expression**: the first generation, Essence 1 and
+              Expression 1. They keep working unchanged; Expression 1 runs in the
+              bitHuman cloud only.
 
             Naming a model is OPTIONAL and it is a pin, not a hint: an avatar has to have
-            been prepared for the model you ask for, and BitHuman refuses the session
+            been prepared for the model you ask for, and bitHuman refuses the session
             (naming the models that avatar can be served as) if it has not. Leave ``model``
-            unset and nothing is sent, so BitHuman resolves the avatar exactly as it did
+            unset and nothing is sent, so bitHuman resolves the avatar exactly as it did
             before this parameter existed — which is why adding it changes nothing for
             sessions that do not use it.
 
         Parameter Combinations:
             The following parameter combinations determine the avatar mode and behavior:
 
-            1. **Local Mode (model_path provided)**:
-               - `model_path`: Loads the BitHuman SDK locally for processing
-               - Works with both expression and essence models
+            1. **Local Mode (neither avatar_image nor avatar_id provided)**:
+               - `model_path`: an Essence 2, Expression 2 or Essence 1 ``.imx`` file,
+                 rendered inside this process by the bitHuman SDK, with no GPU
+                 required. Expression 2 files need ``pip install "bithuman[expression-2]"``.
+               - `model` is not used: the file determines the model
                - Requires BITHUMAN_API_SECRET or BITHUMAN_API_TOKEN
 
             2. **Cloud Mode with avatar_image**:
-               - `avatar_image`: Custom avatar image for personalization
-               - `model`: name an expression model for dynamic emotional expressions
-               - Provides real-time expression generation based on the custom image
+               - `avatar_image`: a portrait animated with no agent, on Expression 1 only;
+                 bitHuman refuses a photo session on any other model. To use Essence 2
+                 or Expression 2, create an agent from the photo and pass `avatar_id`.
 
             3. **Cloud Mode with avatar_id**:
-               - `avatar_id`: Pre-configured avatar identifier
+               - `avatar_id`: the code of an existing bitHuman agent
                - `model`: optional. Name any of the four models above to pin the
-                 session to it; leave it unset and BitHuman picks the model the
+                 session to it; leave it unset and bitHuman picks the model the
                  avatar is prepared for, exactly as before this parameter existed.
-               - Allows flexibility in choosing the interaction style
+
+            Cloud mode also needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET (or
+            the matching ``start()`` arguments) to create the avatar's room token.
         """
         super().__init__()
         self._api_url = (
@@ -288,9 +306,14 @@ class AvatarSession(BaseAvatarSession):
 
         if self._runtime:
             runtime = self._runtime
-            logger.debug("previous transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "recorded previous bitHuman transaction",
+                extra={"transaction_id": runtime.transaction_id},
+            )
             runtime._regenerate_transaction_id()
-            logger.debug("new transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "started new bitHuman transaction", extra={"transaction_id": runtime.transaction_id}
+            )
             await runtime._initialize_token()
         else:
             runtime = await AsyncBithuman.create(
@@ -339,11 +362,8 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise BitHumanException(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
+        if not livekit_url:
+            raise BitHumanException("livekit_url must be set by arguments or environment variables")
 
         job_ctx = get_job_context()
         local_participant_identity = job_ctx.local_participant_identity
@@ -365,15 +385,15 @@ class AvatarSession(BaseAvatarSession):
         # if utils.is_given(self._avatar_image) and self._avatar_image is not None:
         #     attributes["image"] = self._avatar_image
 
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=room.name))
+        livekit_token = await job_ctx.create_participant_token(
+            kind="agent",
+            identity=self._avatar_participant_identity,
+            name=self._avatar_participant_name,
+            grants=api.VideoGrants(room_join=True, room=room.name),
             # allow the avatar agent to publish audio and video on behalf of your local agent
-            .with_attributes(attributes)
-            .to_jwt()
+            attributes=attributes,
+            api_key=livekit_api_key or None,
+            api_secret=livekit_api_secret or None,
         )
 
         logger.debug("starting avatar session")
@@ -627,9 +647,11 @@ class AvatarSession(BaseAvatarSession):
             form_data: FormData payload (mutually exclusive with json_data)
 
         Raises:
+            APIStatusError: If bitHuman returns a non-retryable error, or a retryable one
+                persists after all retries
             APIConnectionError: If all retry attempts fail
         """
-        for i in range(self._conn_options.max_retry):
+        for attempt in range(self._conn_options.max_retry + 1):
             try:
                 async with self._ensure_http_session().post(
                     self._api_url,
@@ -645,14 +667,36 @@ class AvatarSession(BaseAvatarSession):
                         )
                     return
 
-            except Exception as e:
-                if isinstance(e, APIConnectionError):
-                    logger.warning("failed to call bithuman avatar api", extra={"error": str(e)})
-                else:
-                    logger.exception("failed to call bithuman avatar api")
-
-                if i < self._conn_options.max_retry - 1:
-                    await asyncio.sleep(self._conn_options.retry_interval)
+            except APIStatusError as e:
+                # A 4xx such as a bad API secret will fail the same way every time.
+                if not e.retryable:
+                    raise
+                logger.warning(
+                    "failed to call bithuman avatar api",
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise
+                await asyncio.sleep(self._conn_options.retry_interval)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logger.warning(
+                    "failed to call bithuman avatar api",
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise APIConnectionError(
+                        "Failed to start Bithuman Avatar Session after all retries"
+                    ) from e
+                await asyncio.sleep(self._conn_options.retry_interval)
 
         raise APIConnectionError("Failed to start Bithuman Avatar Session after all retries")
 
