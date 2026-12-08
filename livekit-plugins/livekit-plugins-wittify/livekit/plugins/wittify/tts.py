@@ -47,6 +47,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -563,7 +564,13 @@ class TTS(tts.TTS):
             async with self._connection(timeout=10):
                 pass
         except Exception as e:
-            logger.warning("Wittify TTS prewarm failed, will connect on demand: %s", e)
+            # The error text goes in a structured field, where log redaction
+            # can reach it; only the exception's type is in the message.
+            logger.warning(
+                "Wittify TTS prewarm failed (%s), will connect on demand",
+                type(e).__name__,
+                extra={ATTR_LK_ERROR: str(e)},
+            )
             return
         self._check_voice()
 
