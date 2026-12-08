@@ -22,15 +22,15 @@ from livekit.agents._generated.public_a2a import AgentClient, Reply
 from livekit.agents.a2a import AgentThreadGrant, Credentials
 from livekit.agents.storage import AgentDBStorage, SQLiteStorage, Storage, ThreadNotFound
 
-from ...resources import REQUEST_SECONDS, finish_cleanup
-from ...sfu import KEY, SECRET
-from ..app import E2E, RunningApp
-from ..voice import Hearing, VoiceClient
+from ..framework.app import E2E, RunningApp
+from ..framework.voice import Hearing, VoiceClient
+from ..resources import REQUEST_SECONDS, finish_cleanup
+from ..sfu import KEY, SECRET
 from .director import WAIT_SECONDS, Backend, Director, PolicyFailure, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
 
 FRONTEND = "frontend"
-DELEGATION_APP = "tests.e2e.apps.delegation_agent"
+DELEGATION_APP = "tests.e2e.delegation.agent"
 SCOPE = "e2e"  # the scope of every conversation the person has with the frontend
 SUBMITTED, WORKING = TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING
 SPEECH_SECONDS = 0.8  # how long the person's tone for any words plays

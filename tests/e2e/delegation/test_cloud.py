@@ -1,7 +1,7 @@
 """A delegation on LiveKit Cloud, through the configured project (`LIVEKIT_URL`, key and
 secret): its rooms, endpoint routing and AgentDB. Without those variables the test skips."""
 
-from .framework.delegation import FRONTEND, Delegation
+from . import FRONTEND, Delegation
 
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
 # how long the call stays quiet after the result, in which a second copy would be heard

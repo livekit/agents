@@ -1,14 +1,14 @@
 """Delegation on a call: the person talks to the frontend, which delegates to backends in their
 own processes. Models and backend tools take real time and act only on what the framework shows
-them (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those
+them (`__init__.py`, `policy.py`). Case IDs are those
 of the delegation contract."""
 
 import asyncio
 
 import pytest
 
-from .framework.delegation import Call, Delegation
-from .framework.delegation.director import Backend, Task
+from . import Call, Delegation
+from .director import Backend, Task
 
 FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"

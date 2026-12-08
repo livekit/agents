@@ -3,13 +3,13 @@ frontend that restarts, a call that drops, and models that misbehave for one tur
 real process the test can kill, restart, pause or shut down; a framework timer of several
 seconds is crossed with a skip of the host clock in every process (`Delegation.skip`). Models
 and backend tools take real time and act only on what the framework shows them
-(`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
+(`__init__.py`, `policy.py`). Case IDs are those of
 the delegation contract."""
 
 import pytest
 
-from .framework.delegation import FRONTEND, Call, Chat, Delegation
-from .framework.delegation.director import Backend, Task
+from . import FRONTEND, Call, Chat, Delegation
+from .director import Backend, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."

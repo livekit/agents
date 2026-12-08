@@ -1,13 +1,13 @@
 """Delegation with several backends: two backends side by side, two backends that both call a shared
 nested backend, each backend in its own process, and a backend in the frontend's process. Models and
 backend tools take real time and act only on what the framework shows them
-(`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
+(`__init__.py`, `policy.py`). Case IDs are those of
 the delegation contract."""
 
 import pytest
 
-from .framework.delegation import FRONTEND, Call, Delegation
-from .framework.delegation.director import Backend, Task
+from . import FRONTEND, Call, Delegation
+from .director import Backend, Task
 
 DEPART = "Which day do you fly out?"
 CHECK_IN = "Which day do you check in?"

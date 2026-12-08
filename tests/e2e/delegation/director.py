@@ -19,7 +19,7 @@ from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, Storage
 
-from ...resources import CLOSE_SECONDS, finish_cleanup
+from ..resources import CLOSE_SECONDS, finish_cleanup
 
 T = TypeVar("T")
 WAIT_SECONDS = 20.0

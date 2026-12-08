@@ -32,8 +32,8 @@ from livekit.agents.job import JobContext
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, AgentDBStorage
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
-from ..framework.delegation.policy import HAND_OVER, PROPOSE
 from ..framework.media import ToneSTT, ToneTTS
+from .policy import HAND_OVER, PROPOSE
 
 DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
