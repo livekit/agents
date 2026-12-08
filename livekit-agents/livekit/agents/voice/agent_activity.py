@@ -4086,8 +4086,9 @@ class AgentActivity(RecognitionHooks):
             # Scrub every reply only if an earlier turn ran with expressive on, or the
             # history holds its guide (restored from an expressive session). Otherwise
             # scrub only replies flagged as generated in an expressive turn (e.g. a
-            # restored history without the guide): other tags are the developer's own,
-            # such as a TTS's native tags their prompt asks for, and must stay.
+            # restored history without the guide) and, in the rest, the <expr/> markers
+            # of a reply saved before the flag existed: other tags are the developer's
+            # own, such as a TTS's native tags their prompt asks for, and must stay.
             only_flagged = not (
                 self._session._expressive_turn_ran or _has_expressive_guide(chat_ctx)
             )

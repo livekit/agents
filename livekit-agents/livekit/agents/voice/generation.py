@@ -147,22 +147,23 @@ def _strip_assistant_markup(chat_ctx: ChatContext, *, only_flagged: bool = False
     the style examples instead).
 
     With ``only_flagged`` (expressive never ran in this session), only replies flagged
-    as generated in an expressive turn are scrubbed, so other assistant messages keep
-    a developer's own tags. Scrubbing a reply drops its flag: its markup is gone, so
-    later turns have nothing to scrub.
+    as generated in an expressive turn are scrubbed of every tag. Other assistant
+    messages lose just the ``<expr/>`` markers, which only expressive mode teaches (a
+    reply saved before replies were flagged still carries them), and keep a developer's
+    own tags. Scrubbing a reply drops its flag: its markup is gone, so later turns have
+    nothing to scrub.
     """
-    from ..tts._provider_format import strip_all_markup
+    from ..tts._provider_format import strip_all_markup, strip_expr_markup
 
     for item in chat_ctx.items:
         if item.type != "message" or item.role != "assistant":
             continue
         flagged = item.extra.pop(_EXPRESSIVE_MARKUP_KEY, None) is True
-        if only_flagged and not flagged:
-            continue
-        # markup is XML-only here: strip_all_markup leaves square-bracket spans alone
+        strip = strip_expr_markup if only_flagged and not flagged else strip_all_markup
+        # markup is XML-only here: both strippers leave square-bracket spans alone
         if not any(isinstance(c, str) and "<" in c for c in item.content):
             continue
-        item.content = [strip_all_markup(c) if isinstance(c, str) else c for c in item.content]
+        item.content = [strip(c) if isinstance(c, str) else c for c in item.content]
 
 
 def _strip_running_tool_calls(chat_ctx: ChatContext) -> None:

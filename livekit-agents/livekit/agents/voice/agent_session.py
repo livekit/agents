@@ -1574,7 +1574,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 session value. When a turn runs with expressive off after an earlier turn
                 ran with it on, markup left in past assistant messages is stripped from the
                 chat history so the LLM doesn't imitate tags nothing downstream converts.
-                Tags in a session that never ran expressive are left alone.
+                A session that never ran expressive keeps its tags, except ``<expr/>``
+                markers and replies restored from an expressive session.
             min_endpointing_delay: Deprecated, use ``endpointing_opts`` instead.
             max_endpointing_delay: Deprecated, use ``endpointing_opts`` instead.
         """

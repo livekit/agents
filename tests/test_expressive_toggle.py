@@ -316,6 +316,36 @@ async def test_restored_expressive_history_keeps_developer_markup(
     assert not any(_is_flagged(item) for item in agent.chat_ctx.items)
 
 
+async def test_restored_unflagged_expressive_history_loses_expr_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """History saved before expressive replies were flagged carries neither the flag nor
+    the guide. Restored into a session that never ran expressive, its ``<expr/>`` markers
+    are still scrubbed, while a developer's own tags stay."""
+    saved = await _saved_expressive_history(monkeypatch)
+    for item in saved["items"]:
+        item.get("extra", {}).pop(_EXPRESSIVE_MARKUP_KEY, None)
+    seeded = ChatContext.empty()
+    seeded.add_message(role="assistant", content=NATIVE_TAGS)
+    seeded.items.extend(ChatContext.from_dict(saved).items)
+    assert not any(_is_flagged(item) for item in seeded.items)
+
+    agent = Agent(instructions="You are a helpful assistant.", chat_ctx=seeded)
+    session = create_session(_one_turn_actions())
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+    # raw_text_content: text_content hides <expr/> markers on its own
+    assistant_texts = [
+        item.raw_text_content or ""
+        for item in agent.chat_ctx.items
+        if item.type == "message" and item.role == "assistant"
+    ]
+
+    assert NATIVE_TAGS in assistant_texts
+    assert not any("<expr" in t for t in assistant_texts)
+    assert any("Welcome back!" in t for t in assistant_texts)
+    assert any("I'm doing well" in t for t in assistant_texts)
+
+
 def test_expressive_needs_a_tts_the_framework_can_lower_for() -> None:
     """Declaring a dialect is not enough — something has to lower the markers."""
 
