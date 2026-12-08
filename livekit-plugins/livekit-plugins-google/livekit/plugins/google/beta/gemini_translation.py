@@ -18,6 +18,8 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from websockets.exceptions import InvalidStatus
+
 import google.auth.credentials
 import google.auth.exceptions
 from google.auth._default_async import default_async
@@ -47,11 +49,15 @@ from livekit.agents.utils import audio as audio_utils, is_given
 from ..log import logger
 from ..version import __version__
 
-GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview"]
+GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview", "gemini-4-live-translate"]
 
 DEFAULT_TRANSLATION_MODEL = "gemini-3.5-live-translate-preview"
 # the model is served from the global endpoint only on Vertex AI
 DEFAULT_VERTEX_LOCATION = "global"
+# on the Gemini API the translate models are served on v1beta (and v1alpha), not on the v1
+# that google-genai uses when no version is given, where the handshake fails with a bare 404.
+# Only a fallback: a version from http_options or GOOGLE_GENAI_API_VERSION still wins.
+DEFAULT_GEMINI_API_VERSION = "v1beta"
 # a transcript the server does not mark finished ends once its pieces have been quiet this long
 DEFAULT_TRANSCRIPT_SEGMENT_TIMEOUT = 1.0
 
@@ -78,6 +84,11 @@ def _is_setup_error(e: Exception) -> bool:
         return e.code not in _RETRYABLE_CLIENT_CODES
     if isinstance(e, APIError):
         return e.code in _SETUP_REJECTED_CLOSE_CODES
+    if isinstance(e, InvalidStatus):
+        # an HTTP refusal of the websocket upgrade, e.g. a 404 for a model or version the
+        # endpoint does not serve
+        status = e.response.status_code
+        return 400 <= status < 500 and status not in _RETRYABLE_CLIENT_CODES
     if isinstance(e, google.auth.exceptions.GoogleAuthError):
         # bad credentials stay bad, but a refresh lost on the network is worth another try
         transient = (
@@ -391,9 +402,19 @@ class GeminiTranslationSession(TranslationModelSession[None]):
             loop=self._loop,
         )
 
-        http_options = self._opts.http_options or types.HttpOptions(
-            timeout=int(self._opts.conn_options.timeout * 1000)
+        http_options = (
+            self._opts.http_options.model_copy()
+            if self._opts.http_options
+            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
         )
+        if not self._opts.vertexai and not http_options.api_version:
+            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
+            # version (ephemeral tokens need v1alpha), and lets any value that isn't None
+            # override it, a blank one included. So a blank version counts as none: leave
+            # the variable to the SDK when it is set, and fall back to v1beta when it isn't.
+            http_options.api_version = (
+                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
+            )
         if not http_options.headers:
             http_options.headers = {}
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
@@ -537,9 +558,13 @@ class GeminiTranslationSession(TranslationModelSession[None]):
                     self._emit_error(e, recoverable=True)
                     retry_interval = self._opts.conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        f"Gemini Live translation connection failed, retrying in {retry_interval}s",
+                        "Gemini Live translation connection failed, retrying",
                         exc_info=e,
-                        extra={"attempt": self._num_retries, "max_retries": max_retries},
+                        extra={
+                            "attempt": self._num_retries,
+                            "max_retries": max_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                     )
                     await asyncio.sleep(retry_interval)
                     self._num_retries += 1
