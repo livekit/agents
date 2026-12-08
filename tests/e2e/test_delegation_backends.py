@@ -1,13 +1,13 @@
-"""Delegation with several desks: two desks side by side, two desks that both call a shared
-lower desk, each desk in its own process, and a desk in the front desk's process. Models and desk
-tools take real time and act only on what the framework shows them
+"""Delegation with several backends: two backends side by side, two backends that both call a shared
+nested backend, each backend in its own process, and a backend in the frontend's process. Models and
+backend tools take real time and act only on what the framework shows them
 (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
 the delegation contract."""
 
 import pytest
 
-from .framework.delegation import FRONT, Call, Delegation
-from .framework.delegation.director import Desk, Task
+from .framework.delegation import FRONTEND, Call, Delegation
+from .framework.delegation.director import Backend, Task
 
 DEPART = "Which day do you fly out?"
 CHECK_IN = "Which day do you check in?"
@@ -24,8 +24,8 @@ GROUPED = pytest.mark.choice(
 )
 
 
-async def trip(call: Call, flights: Desk, hotels: Desk) -> tuple[Task, Task]:
-    """A flight and a hotel, requested in one turn, each on its own desk."""
+async def trip(call: Call, flights: Backend, hotels: Backend) -> tuple[Task, Task]:
+    """A flight and a hotel, requested in one turn, each on its own backend."""
     await call.say(TRIP, starts=(flights, hotels))
     return await flights.task(), await hotels.task()
 
@@ -41,16 +41,16 @@ async def two_questions(call: Call, flight: Task, hotel: Task) -> None:
     assert (await call.hear()).endswith(CHECK_IN)
 
 
-async def charged_flight(call: Call, flights: Desk, payments: Desk) -> tuple[Task, Task]:
-    """A flight whose desk hands its payment to the lower payments desk."""
+async def charged_flight(call: Call, flights: Backend, payments: Backend) -> tuple[Task, Task]:
+    """A flight whose backend hands its payment to the nested payments backend."""
     await call.say("Book a flight to Lisbon", starts=flights)
     flight = await flights.task()
     await flight.delegate(payments, FLIGHT_CHARGE)
     return flight, await payments.task()
 
 
-async def test_a_request_for_two_desks_in_one_turn_reaches_each(delegation: Delegation) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+async def test_a_request_for_two_backends_in_one_turn_reaches_each(delegation: Delegation) -> None:
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await flight.finish(FLIGHT_BOOKED)
@@ -61,10 +61,10 @@ async def test_a_request_for_two_desks_in_one_turn_reaches_each(delegation: Dele
         assert await hotel.received() == [TRIP]
 
 
-async def test_requests_for_two_desks_in_two_turns_each_return_their_result(
+async def test_requests_for_two_backends_in_two_turns_each_return_their_result(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
@@ -80,10 +80,10 @@ async def test_requests_for_two_desks_in_two_turns_each_return_their_result(
 
 
 @GROUPED
-async def test_q1_related_questions_from_two_desks_are_asked_together(
+async def test_q1_related_questions_from_two_backends_are_asked_together(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
@@ -99,13 +99,13 @@ async def test_q1_related_questions_from_two_desks_are_asked_together(
 
 
 @GROUPED
-async def test_q1_a_third_desks_question_waits_for_the_persons_next_turn(
+async def test_q1_a_third_backends_question_waits_for_the_persons_next_turn(
     delegation: Delegation,
 ) -> None:
     flights, hotels, cars = (
-        delegation.desk("flights"),
-        delegation.desk("hotels"),
-        delegation.desk("cars"),
+        delegation.backend("flights"),
+        delegation.backend("hotels"),
+        delegation.backend("cars"),
     )
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -126,8 +126,10 @@ async def test_q1_a_third_desks_question_waits_for_the_persons_next_turn(
         assert await car.received() == ["Rent a car in Lisbon", "Wednesday"]
 
 
-async def test_q3_an_answer_naming_its_desk_reaches_only_that_desk(delegation: Delegation) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+async def test_q3_an_answer_naming_its_backend_reaches_only_that_backend(
+    delegation: Delegation,
+) -> None:
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await two_questions(call, flight, hotel)
@@ -139,10 +141,10 @@ async def test_q3_an_answer_naming_its_desk_reaches_only_that_desk(delegation: D
         assert await hotel.received() == [TRIP, "Wednesday for the hotel"]
 
 
-async def test_q3_an_answer_that_fits_both_desks_questions_is_clarified(
+async def test_q3_an_answer_that_fits_both_backends_questions_is_clarified(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await two_questions(call, flight, hotel)
@@ -153,10 +155,10 @@ async def test_q3_an_answer_that_fits_both_desks_questions_is_clarified(
         assert await hotel.received(now=True) == [TRIP]
 
 
-async def test_q5_another_desks_question_is_not_held_for_the_answered_desks_follow_up(
+async def test_q5_another_backends_question_is_not_held_for_the_answered_backends_follow_up(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await flight.ask(DEPART)
@@ -169,10 +171,10 @@ async def test_q5_another_desks_question_is_not_held_for_the_answered_desks_foll
         await speech.heard(CHECK_IN)
 
 
-async def test_r2_results_from_two_desks_ready_together_are_presented_together(
+async def test_r2_results_from_two_backends_ready_together_are_presented_together(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
@@ -187,10 +189,10 @@ async def test_r2_results_from_two_desks_ready_together_are_presented_together(
         )
 
 
-async def test_a_result_from_one_desk_while_the_others_question_plays_is_heard_after_it(
+async def test_a_result_from_one_backend_while_the_others_question_plays_is_heard_after_it(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await hotel.ask("Which day would you like to check in to your hotel in Lisbon?")
@@ -203,10 +205,10 @@ async def test_a_result_from_one_desk_while_the_others_question_plays_is_heard_a
         assert await hotel.received() == [TRIP, "Tuesday"]
 
 
-async def test_c4_a_change_for_one_desks_task_leaves_the_other_desk_working(
+async def test_c4_a_change_for_one_backends_task_leaves_the_other_backend_working(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights", inbox="live"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights", inbox="live"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
@@ -226,10 +228,10 @@ async def test_c4_a_change_for_one_desks_task_leaves_the_other_desk_working(
         assert await call.hear() == HOTEL_BOOKED
 
 
-async def test_s2_canceling_one_desks_task_leaves_the_other_desk_working(
+async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
         await hotel.work(0.5)
@@ -242,11 +244,11 @@ async def test_s2_canceling_one_desks_task_leaves_the_other_desk_working(
         assert await hotel.received() == [TRIP]
 
 
-async def test_a_lower_desks_question_is_answered_through_the_middle_desk(
+async def test_a_nested_backends_question_is_answered_through_the_middle_backend(
     delegation: Delegation,
 ) -> None:
-    payments = delegation.desk("payments")
-    flights = delegation.desk("flights", calls=[payments])
+    payments = delegation.backend("payments")
+    flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
         flight, charge = await charged_flight(call, flights, payments)
         await charge.ask(CARD)
@@ -260,12 +262,12 @@ async def test_a_lower_desks_question_is_answered_through_the_middle_desk(
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_two_desks_using_a_shared_lower_desk_at_once_each_get_their_result(
+async def test_two_backends_using_a_shared_nested_backend_at_once_each_get_their_result(
     delegation: Delegation, inbox: str
 ) -> None:
-    payments = delegation.desk("payments", inbox=inbox)
-    flights = delegation.desk("flights", calls=[payments])
-    hotels = delegation.desk("hotels", calls=[payments])
+    payments = delegation.backend("payments", inbox=inbox)
+    flights = delegation.backend("flights", calls=[payments])
+    hotels = delegation.backend("hotels", calls=[payments])
     charged = {
         FLIGHT_CHARGE: "240 euros were charged for the flight.",
         "Charge 300 euros for the Lisbon hotel": "300 euros were charged for the hotel.",
@@ -274,7 +276,7 @@ async def test_two_desks_using_a_shared_lower_desk_at_once_each_get_their_result
         flight, hotel = await trip(call, flights, hotels)
         await flight.delegate(payments, FLIGHT_CHARGE)
         await hotel.delegate(payments, "Charge 300 euros for the Lisbon hotel")
-        # a queue desk may take the second charge only once the first one's turn ended
+        # a queue backend may take the second charge only once the first one's turn ended
         first = await payments.task()
         await first.work(1.0)
         await first.finish(charged[first.messages[0]])
@@ -285,9 +287,9 @@ async def test_two_desks_using_a_shared_lower_desk_at_once_each_get_their_result
         assert heard == set(charged.values())
 
 
-async def test_a_lower_desks_failure_reaches_the_person(delegation: Delegation) -> None:
-    payments = delegation.desk("payments")
-    flights = delegation.desk("flights", calls=[payments])
+async def test_a_nested_backends_failure_reaches_the_person(delegation: Delegation) -> None:
+    payments = delegation.backend("payments")
+    flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
         _, charge = await charged_flight(call, flights, payments)
         await charge.fail("The card ending 42 was declined.")
@@ -296,9 +298,11 @@ async def test_a_lower_desks_failure_reaches_the_person(delegation: Delegation) 
         assert "The card ending 42 was declined." in await call.hear()
 
 
-async def test_canceling_the_top_task_cancels_its_lower_desks_task(delegation: Delegation) -> None:
-    payments = delegation.desk("payments")
-    flights = delegation.desk("flights", calls=[payments])
+async def test_canceling_the_top_task_cancels_its_nested_backends_task(
+    delegation: Delegation,
+) -> None:
+    payments = delegation.backend("payments")
+    flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
         flight, charge = await charged_flight(call, flights, payments)
         await charge.work(0.5)
@@ -310,10 +314,10 @@ async def test_canceling_the_top_task_cancels_its_lower_desks_task(delegation: D
 
 
 # TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
-async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_on_a_call(
+async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_on_a_call(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights", worker=FRONT)
+    flights = delegation.backend("flights", worker=FRONTEND)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
@@ -327,10 +331,10 @@ async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_on_
         await flight.reached("completed")
 
 
-async def test_a_desk_in_the_front_desks_process_asks_and_returns_its_result_in_text(
+async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_in_text(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights", worker=FRONT)
+    flights = delegation.backend("flights", worker=FRONTEND)
     async with delegation.chat() as chat:
         await chat.send("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()

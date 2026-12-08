@@ -1,6 +1,6 @@
 """The director of a delegation: an HTTP service in the test process that every app
-process asks for each model reply and each desk tool step. It applies the latency profile,
-keeps one timeline clock and gives the test its desk and task handles."""
+process asks for each model reply and each backend tool step. It applies the latency profile,
+keeps one timeline clock and gives the test its backend and task handles."""
 
 from __future__ import annotations
 
@@ -32,16 +32,16 @@ SKIP_PAUSE = 0.2  # real time between steps for lease renewals to land
 class Latency:
     """Real model timing, sized to cross the framework timers a scenario needs and no more."""
 
-    front_first_token: float = 0.4
+    frontend_first_token: float = 0.4
     router_first_token: float = 0.3
-    desk_first_token: float = 0.3
+    backend_first_token: float = 0.3
     seconds_per_token: float = 0.02
 
     def first_token(self, role: str) -> float:
         return {
-            "front": self.front_first_token,
+            "frontend": self.frontend_first_token,
             "router": self.router_first_token,
-            "desk": self.desk_first_token,
+            "backend": self.backend_first_token,
         }[role]
 
 
@@ -59,29 +59,29 @@ class Step:
 
 
 class Task:
-    """One task a desk received: what reached it, what its tool asked, and the steps the test
+    """One task a backend received: what reached it, what its tool asked, and the steps the test
     gives its tool."""
 
     def __init__(
-        self, director: Director, desk: Desk, number: int, task_id: str, thread_id: str
+        self, director: Director, backend: Backend, number: int, task_id: str, thread_id: str
     ) -> None:
-        self.director, self.desk, self.number, self.id = director, desk, number, task_id
+        self.director, self.backend, self.number, self.id = director, backend, number, task_id
         self.thread_id = thread_id
-        self.parent: Task | None = None  # the task whose desk delegated this one
+        self.parent: Task | None = None  # the task whose backend delegated this one
         self.messages: list[str] = []
         self.asked: list[str] = []
         self.updates: list[str] = []  # the progress its tool reported
-        self.acted: list[str] = []  # the actions its desk's protected tool ran
+        self.acted: list[str] = []  # the actions its backend's protected tool ran
         self.expected = 1  # its opening request, then each utterance the test aims at it
         self.cancel_requested = False  # the person asked to cancel it
-        self._cancelled = asyncio.Event()  # its desk tool saw its run cancelled
+        self._cancelled = asyncio.Event()  # its backend tool saw its run cancelled
         self._steps: asyncio.Queue[Step] = asyncio.Queue()
         self._handed: Step | None = None
         self._stepping = 0  # tool calls waiting for their next step
         self._arrived = asyncio.Event()
 
     def __repr__(self) -> str:
-        return f"{self.desk.name}#{self.number}"
+        return f"{self.backend.name}#{self.number}"
 
     @property
     def idle(self) -> bool:
@@ -91,7 +91,7 @@ class Task:
 
     @property
     def lineage(self) -> list[Task]:
-        """This task, then each task above it up to the one the front desk started."""
+        """This task, then each task above it up to the one the frontend started."""
         return [self] + (self.parent.lineage if self.parent is not None else [])
 
     async def work(self, seconds: float) -> None:
@@ -110,17 +110,17 @@ class Task:
         self.asked.append(question)
         await self._give(Step("ask", question), f"{self} asked {question!r}")
 
-    async def delegate(self, desk: Desk, request: str) -> None:
-        """The tool hands `request` to its desk's model for the lower `desk`; the task that
-        desk receives for it is this one's child."""
-        self.director.delegated[desk.name, request] = self
+    async def delegate(self, backend: Backend, request: str) -> None:
+        """The tool hands `request` to its backend's model for the nested `backend`; the task that
+        backend receives for it is this one's child."""
+        self.director.delegated[backend.name, request] = self
         await self._give(
-            Step("delegate", {"desk": desk.name, "request": request}),
-            f"{self} delegated {request!r} to {desk.name}",
+            Step("delegate", {"backend": backend.name, "request": request}),
+            f"{self} delegated {request!r} to {backend.name}",
         )
 
     async def propose(self, action: str) -> None:
-        """The tool hands its desk's model `action`, which the desk's protected tool runs only
+        """The tool hands its backend's model `action`, which the backend's protected tool runs only
         once the person approved its read-back."""
         await self._give(Step("propose", action), f"{self} proposed {action!r}")
 
@@ -128,11 +128,11 @@ class Task:
         await self._give(Step("result", result), f"{self} returned {result!r}")
 
     async def fail(self, reason: str) -> None:
-        """A business step fails: the tool returns `Failed` and the desk's task fails."""
+        """A business step fails: the tool returns `Failed` and the backend's task fails."""
         await self._give(Step("fail", reason), f"{self} failed {reason!r}")
 
     async def cancelled(self) -> None:
-        """Returns once its desk tool saw its run cancelled."""
+        """Returns once its backend tool saw its run cancelled."""
         await self.director.bounded(self._cancelled.wait(), f"{self}'s tool was never cancelled")
 
     async def received(self, *, now: bool = False) -> list[str]:
@@ -157,28 +157,28 @@ class Task:
         return list(self.messages)
 
     async def state(self) -> str:
-        """The task's A2A state in its desk's store, at this moment."""
+        """The task's A2A state in its backend's store, at this moment."""
         state = await self._stored_state()
-        self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
+        self.director.timeline.add("test", f"{self} is {state} on {self.backend.name}")
         return state
 
     async def reached(self, state: str) -> None:
-        """Returns once the desk's store shows this task in `state`, such as "canceled"."""
+        """Returns once the backend's store shows this task in `state`, such as "canceled"."""
 
         async def polled() -> None:
             while await self._stored_state() != state:
                 await asyncio.sleep(0.2)
 
-        await self.director.bounded(polled(), f"{self} was never {state} on its desk")
-        self.director.timeline.add("test", f"{self} is {state} on {self.desk.name}")
+        await self.director.bounded(polled(), f"{self} was never {state} on its backend")
+        self.director.timeline.add("test", f"{self} is {state} on {self.backend.name}")
 
     async def failure(self) -> str:
-        """The text its desk failed it with, from its desk's store."""
+        """The text its backend failed it with, from its backend's store."""
         record = await self._stored()
         message = record.data.status_message if record is not None else None
         parts = message.get("parts", []) if isinstance(message, dict) else []
         text = "".join(str(part.get("text", "")) for part in parts)
-        self.director.timeline.add("test", f"{self} failed with {text!r} on {self.desk.name}")
+        self.director.timeline.add("test", f"{self} failed with {text!r} on {self.backend.name}")
         return text
 
     async def _stored_state(self) -> str:
@@ -186,11 +186,11 @@ class Task:
         return "unknown" if record is None else record.status
 
     async def _stored(self) -> TaskRecord | None:
-        assert self.desk.storage is not None, f"{self.desk.name} never started"
-        storage = self.desk.storage()
+        assert self.backend.storage is not None, f"{self.backend.name} never started"
+        storage = self.backend.storage()
         try:
             thread = await storage.threads.open(self.thread_id)
-            tasks = await thread.tasks(self.desk.partition)
+            tasks = await thread.tasks(self.backend.partition)
             return next((task for task in tasks if task.task_id == self.id), None)
         finally:
             await storage.aclose()
@@ -218,8 +218,8 @@ class Task:
         self._arrived.set()
 
 
-class Desk:
-    """A desk of the delegation, in its own agent process or in `worker`'s, which the test
+class Backend:
+    """A backend of the delegation, in its own agent process or in `worker`'s, which the test
     drives through its tasks."""
 
     def __init__(
@@ -227,7 +227,7 @@ class Desk:
         director: Director,
         name: str,
         inbox: str,
-        calls: tuple[Desk, ...],
+        calls: tuple[Backend, ...],
         finishes_when_cancelled: bool,
         worker: str | None,
     ) -> None:
@@ -235,13 +235,13 @@ class Desk:
         self.finishes_when_cancelled = finishes_when_cancelled
         self.worker = worker
         self.storage: Callable[[], Storage] | None = None  # opens its process's store, once started
-        # a desk in another agent's process keeps its tasks in a partition of its own
+        # a backend in another agent's process keeps its tasks in a partition of its own
         self.partition = DEFAULT_PARTITION_KEY if worker is None else name
         self.tasks: dict[str, Task] = {}
         self._new: asyncio.Queue[Task] = asyncio.Queue()
 
     async def task(self) -> Task:
-        """The next task this desk received, in arrival order."""
+        """The next task this backend received, in arrival order."""
         return await self.director.bounded(self._new.get(), f"{self.name} never received a task")
 
     def arrived(self, task_id: str, thread_id: str, text: str) -> Task:
@@ -258,23 +258,25 @@ class Desk:
 @dataclass
 class Utterance:
     """What the person means by their words, which the scripted models act on: start work on
-    desks, answer (or approve the read-back of), change or cancel tasks, or a reply the front
-    desk gives; `unclear` words could answer several presented questions. A task below another
-    desk's task is reached through the tasks above it."""
+    backends, answer (or approve the read-back of), change or cancel tasks, or a reply the frontend
+    gives; `unclear` words could answer several presented questions. A task below another
+    backend's task is reached through the tasks above it."""
 
     text: str
-    starts: tuple[Desk, ...] = ()
+    starts: tuple[Backend, ...] = ()
     answers: tuple[Task, ...] = ()
     approves: tuple[Task, ...] = ()  # answered with a yes to their read-back
     changes: tuple[Task, ...] = ()
     cancels: tuple[Task, ...] = ()
     reply: str | None = None
     unclear: bool = False
-    # a front desk model request showed these words as the latest human message
+    # a frontend model request showed these words as the latest human message
     taken: asyncio.Event = field(default_factory=asyncio.Event, compare=False)
 
     def __str__(self) -> str:
-        meant = [f"starts {', '.join(desk.name for desk in self.starts)}"] if self.starts else []
+        meant = (
+            [f"starts {', '.join(backend.name for backend in self.starts)}"] if self.starts else []
+        )
         for verb, tasks in (
             ("answers", self.answers),
             ("approves", self.approves),
@@ -314,13 +316,13 @@ class Director:
         self.policy, self.latency = policy, latency
         self.url = ""
         self.timeline = Timeline()
-        self.desks: dict[str, Desk] = {}
+        self.backends: dict[str, Backend] = {}
         # the person's words, each time they said them
         self.utterances: dict[str, list[Utterance]] = {}
         self.phrases: dict[int, str] = {}
         # an agent's next model or router replies, by agent and whether it is the router
         self.overrides: dict[tuple[str, bool], list[Any]] = {}
-        # a lower desk and the request a task's tool handed it, until that desk receives it
+        # a nested backend and the request a task's tool handed it, until that backend receives it
         self.delegated: dict[tuple[str, str], Task] = {}
         self.failure: str | None = None
         self._failed = asyncio.Event()
@@ -359,7 +361,7 @@ class Director:
 
     def say(self, utterance: Utterance, *, typed: bool = False) -> Utterance:
         """Record what the person means by their words; spoken words get a tone of their own,
-        which the person's microphone and the front desk's recognizer share."""
+        which the person's microphone and the frontend's recognizer share."""
         self.utterances.setdefault(utterance.text, []).append(utterance)
         if not typed and utterance.text not in self.phrases.values():
             used = set(self.phrases)
@@ -389,7 +391,7 @@ class Director:
         actor = f"{agent} {'router' if role == 'router' else 'model'}"
         chat_ctx = ChatContext.from_dict(body["chat_ctx"])
         self.timeline.add(actor, "asked: " + _summary(chat_ctx))
-        if role == "front":
+        if role == "frontend":
             said = [
                 item.text_content or ""
                 for item in chat_ctx.items
@@ -425,37 +427,39 @@ class Director:
 
     async def _received(self, request: web.Request) -> web.Response:
         body = await request.json()
-        task = self.desks[body["desk"]].arrived(body["task_id"], body["thread_id"], body["text"])
-        self.timeline.add(task.desk.name, f"{task} ({task.id}) received {body['text']!r}")
+        task = self.backends[body["backend"]].arrived(
+            body["task_id"], body["thread_id"], body["text"]
+        )
+        self.timeline.add(task.backend.name, f"{task} ({task.id}) received {body['text']!r}")
         return web.json_response({})
 
     async def _asked(self, request: web.Request) -> web.Response:
         body = await request.json()
-        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task = self.backends[body["backend"]].tasks[body["task_id"]]
         task.asked.append(body["question"])
-        self.timeline.add(f"{task.desk.name} tool", f"{task} read back {body['question']!r}")
+        self.timeline.add(f"{task.backend.name} tool", f"{task} read back {body['question']!r}")
         return web.json_response({})
 
     async def _acted(self, request: web.Request) -> web.Response:
         body = await request.json()
-        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task = self.backends[body["backend"]].tasks[body["task_id"]]
         task.acted.append(body["action"])
-        self.timeline.add(f"{task.desk.name} tool", f"{task} acted {body['action']!r}")
+        self.timeline.add(f"{task.backend.name} tool", f"{task} acted {body['action']!r}")
         return web.json_response({})
 
     async def _cancelled(self, request: web.Request) -> web.Response:
         body = await request.json()
-        task = self.desks[body["desk"]].tasks[body["task_id"]]
+        task = self.backends[body["backend"]].tasks[body["task_id"]]
         task._cancelled.set()
-        self.timeline.add(f"{task.desk.name} tool", f"{task} was cancelled")
+        self.timeline.add(f"{task.backend.name} tool", f"{task} was cancelled")
         return web.json_response({})
 
     async def _step(self, request: web.Request) -> web.Response:
         body = await request.json()
-        desk = self.desks[body["desk"]]
-        task = desk.tasks[body["task_id"]]
+        backend = self.backends[body["backend"]]
+        task = backend.tasks[body["task_id"]]
         step = await task.next_step()
-        self.timeline.add(f"{desk.name} tool", f"{task} {step.kind} {step.value!r}")
+        self.timeline.add(f"{backend.name} tool", f"{task} {step.kind} {step.value!r}")
         return web.json_response({step.kind: step.value})
 
     async def skip(self, seconds: float) -> None:
@@ -514,7 +518,7 @@ class Director:
     async def _phrase(self, request: web.Request) -> web.Response:
         text = self.phrases.get(int(request.match_info["pitch"]))
         if text is not None:
-            self.timeline.add("front stt", f"hears the tone of {text!r}")
+            self.timeline.add("frontend stt", f"hears the tone of {text!r}")
         return web.json_response({"text": text})
 
 

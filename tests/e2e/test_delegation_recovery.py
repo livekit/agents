@@ -1,15 +1,15 @@
-"""Failure and recovery in delegation: desks that crash, stop, stall or lose their lease, a front
-desk that restarts, a call that drops, and models that misbehave for one turn. Every agent is a
+"""Failure and recovery in delegation: backends that crash, stop, stall or lose their lease, a
+frontend that restarts, a call that drops, and models that misbehave for one turn. Every agent is a
 real process the test can kill, restart, pause or shut down; a framework timer of several
 seconds is crossed with a skip of the host clock in every process (`Delegation.skip`). Models
-and desk tools take real time and act only on what the framework shows them
+and backend tools take real time and act only on what the framework shows them
 (`framework/delegation/__init__.py`, `framework/delegation/policy.py`). Case IDs are those of
 the delegation contract."""
 
 import pytest
 
-from .framework.delegation import FRONT, Call, Chat, Delegation
-from .framework.delegation.director import Desk, Task
+from .framework.delegation import FRONTEND, Call, Chat, Delegation
+from .framework.delegation.director import Backend, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
@@ -29,23 +29,23 @@ SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0
 # a queued message waits a minute for its turn (`lk-agents-abi/src/a2a/options.rs`, `LEASE_WAIT_TIMEOUT`)
 QUEUE_WAIT = 60.0
 CRASH_FAILED = pytest.mark.choice(
-    "A12: no terminal state is named for a crashed desk's task; this scenario expects failed, "
+    "A12: no terminal state is named for a crashed backend's task; this scenario expects failed, "
     "where worker-lost reconciliation could retry it instead"
 )
 
 
-async def flight_on_call(call: Call, flights: Desk) -> Task:
+async def flight_on_call(call: Call, flights: Backend) -> Task:
     await call.say(BOOK_FLIGHT, starts=flights)
     return await flights.task()
 
 
-async def flight_in_chat(chat: Chat, flights: Desk) -> Task:
+async def flight_in_chat(chat: Chat, flights: Backend) -> Task:
     await chat.send(BOOK_FLIGHT, starts=flights)
     return await flights.task()
 
 
-async def proposed_charge(call: Call, payments: Desk) -> Task:
-    """A payment whose desk proposes a charge; the person hears its read-back."""
+async def proposed_charge(call: Call, payments: Backend) -> Task:
+    """A payment whose backend proposes a charge; the person hears its read-back."""
     await call.say(PAY, starts=payments)
     charge = await payments.task()
     await charge.propose(CHARGE)
@@ -54,10 +54,10 @@ async def proposed_charge(call: Call, payments: Desk) -> Task:
 
 
 @CRASH_FAILED
-async def test_a12_a_desk_that_crashed_mid_task_settles_it_after_its_restart(
+async def test_a12_a_backend_that_crashed_mid_task_settles_it_after_its_restart(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.work(0.5)
@@ -71,10 +71,10 @@ async def test_a12_a_desk_that_crashed_mid_task_settles_it_after_its_restart(
 
 
 @CRASH_FAILED
-async def test_a12_a_live_desk_that_crashed_after_its_progress_settles_the_task(
+async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_task(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights", inbox="live")
+    flights = delegation.backend("flights", inbox="live")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         # progress first: a live turn held without it fails worker-lost on its own
@@ -89,11 +89,11 @@ async def test_a12_a_live_desk_that_crashed_after_its_progress_settles_the_task(
 
 
 @CRASH_FAILED
-async def test_a12_a_lower_desk_crash_reaches_the_person_through_the_middle_desk(
+async def test_a12_a_nested_backend_crash_reaches_the_person_through_the_middle_backend(
     delegation: Delegation,
 ) -> None:
-    payments = delegation.desk("payments")
-    flights = delegation.desk("flights", calls=[payments])
+    payments = delegation.backend("payments")
+    flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
         await call.say(BOOK_FLIGHT, starts=flights)
         flight = await flights.task()
@@ -109,8 +109,10 @@ async def test_a12_a_lower_desk_crash_reaches_the_person_through_the_middle_desk
         assert list(payments.tasks.values()) == [charge]
 
 
-async def test_a12_a_desk_shutting_down_finishes_its_running_task(delegation: Delegation) -> None:
-    flights = delegation.desk("flights")
+async def test_a12_a_backend_shutting_down_finishes_its_running_task(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.work(0.5)
@@ -122,10 +124,10 @@ async def test_a12_a_desk_shutting_down_finishes_its_running_task(delegation: De
         await delegation.exited(flights)
 
 
-async def test_a12_a_desk_that_lost_its_lease_stops_its_turn_and_the_person_is_told(
+async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_person_is_told(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.work(0.5)
@@ -142,7 +144,7 @@ async def test_a12_a_desk_that_lost_its_lease_stops_its_turn_and_the_person_is_t
 
 # TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: Delegation) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.call(thread=thread) as call:
         flight = await flight_on_call(call, flights)
@@ -159,19 +161,19 @@ async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: 
     "C1: without a task_id, automatic routing may continue or replace the running task; this "
     "scenario expects continue"
 )
-async def test_a12_a_front_desk_restart_leaves_the_running_task_continuable(
+async def test_a12_a_frontend_restart_leaves_the_running_task_continuable(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.chat(thread=thread) as chat:
         flight = await flight_in_chat(chat, flights)
         await flight.work(0.5)
-        await delegation.kill(FRONT)
-    await delegation.restart(FRONT)
-    # the dead front desk's lease lapses
+        await delegation.kill(FRONTEND)
+    await delegation.restart(FRONTEND)
+    # the dead frontend's lease lapses
     await delegation.skip(LEASE_TTL)
-    # the closed observer stopped nothing: the desk's tool works on and asks
+    # the closed observer stopped nothing: the backend's tool works on and asks
     await flight.work(0.5)
     await flight.ask(DEPART)
 
@@ -181,10 +183,10 @@ async def test_a12_a_front_desk_restart_leaves_the_running_task_continuable(
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_a7_an_answer_the_desk_admitted_before_the_front_desk_died_is_not_sent_again(
+async def test_a7_an_answer_the_backend_admitted_before_the_frontend_died_is_not_sent_again(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.chat(thread=thread) as chat:
         flight = await flight_in_chat(chat, flights)
@@ -192,9 +194,9 @@ async def test_a7_an_answer_the_desk_admitted_before_the_front_desk_died_is_not_
         assert await chat.read() == DEPART
         await chat.send("Tuesday", answers=flight)
         assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
-        await delegation.kill(FRONT)
-    await delegation.restart(FRONT)
-    # the dead front desk's lease lapses
+        await delegation.kill(FRONTEND)
+    await delegation.restart(FRONTEND)
+    # the dead frontend's lease lapses
     await delegation.skip(LEASE_TTL)
     await flight.ask("Morning or evening?")
 
@@ -204,10 +206,10 @@ async def test_a7_an_answer_the_desk_admitted_before_the_front_desk_died_is_not_
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_a14_a_stalled_desk_does_not_hold_another_desks_question(
+async def test_a14_a_stalled_backend_does_not_hold_another_backends_question(
     delegation: Delegation,
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say(TRIP, starts=(flights, hotels))
         flight, hotel = await flights.task(), await hotels.task()
@@ -229,7 +231,7 @@ async def test_a14_a_stalled_desk_does_not_hold_another_desks_question(
 async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.work(0.3)
@@ -242,10 +244,10 @@ async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
         assert await call.hear() == FLIGHT_BOOKED
 
 
-async def test_a_request_to_a_desk_that_never_answers_is_not_sent_after_it_recovers(
+async def test_a_request_to_a_backend_that_never_answers_is_not_sent_after_it_recovers(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         delegation.pause(flights)
         await call.say("Book a flight to Porto", starts=flights)
@@ -263,9 +265,9 @@ async def test_a_request_to_a_desk_that_never_answers_is_not_sent_after_it_recov
 async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     request = {"call": "flights", "arguments": {"request": BOOK_FLIGHT}}
-    delegation.override(FRONT, request, request)
+    delegation.override(FRONTEND, request, request)
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.work(1.0)
@@ -275,8 +277,8 @@ async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
         assert list(flights.tasks.values()) == [flight]
 
 
-async def test_a_desks_failure_is_read(delegation: Delegation) -> None:
-    flights = delegation.desk("flights")
+async def test_a_backends_failure_is_read(delegation: Delegation) -> None:
+    flights = delegation.backend("flights")
     async with delegation.chat() as chat:
         flight = await flight_in_chat(chat, flights)
         await flight.fail("No seats are left to Lisbon.")
@@ -287,7 +289,7 @@ async def test_a_desks_failure_is_read(delegation: Delegation) -> None:
 
 # TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: Delegation) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.call(thread=thread) as call, delegation.chat(thread=thread) as chat:
         flight = await flight_on_call(call, flights)
@@ -305,7 +307,7 @@ async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: De
 async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
     delegation: Delegation,
 ) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.ask(DEPART)
@@ -315,7 +317,7 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
             "call": "route_input_response",
             "arguments": {"candidates": [7], "unclear": False},
         }
-        delegation.override(FRONT, unknown, router=True)
+        delegation.override(FRONTEND, unknown, router=True)
         await call.say("Tuesday", reply="Is that for the flight?")
         assert await call.hear() == "Is that for the flight?"
         await call.say("Tuesday for the flight", answers=flight)
@@ -323,7 +325,7 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
 
 
 async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: Delegation) -> None:
-    flights, taxis = delegation.desk("flights"), delegation.desk("taxis")
+    flights, taxis = delegation.backend("flights"), delegation.backend("taxis")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
         await flight.ask(DEPART)
@@ -337,7 +339,7 @@ async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: 
 
 
 async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delegation) -> None:
-    flights = delegation.desk("flights")
+    flights = delegation.backend("flights")
     breakfast = "Breakfast is included every morning, from seven until half past ten."
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -351,7 +353,7 @@ async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delega
 
 
 async def test_a10_a_yes_to_the_read_back_runs_the_action_once(delegation: Delegation) -> None:
-    payments = delegation.desk("payments")
+    payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
 
@@ -363,7 +365,7 @@ async def test_a10_a_yes_to_the_read_back_runs_the_action_once(delegation: Deleg
 
 
 async def test_a10_a_no_to_the_read_back_runs_nothing(delegation: Delegation) -> None:
-    payments = delegation.desk("payments")
+    payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
 
@@ -377,7 +379,7 @@ async def test_a10_a_no_to_the_read_back_runs_nothing(delegation: Delegation) ->
 async def test_a10_a_side_question_leaves_the_read_back_open_and_runs_nothing(
     delegation: Delegation,
 ) -> None:
-    payments = delegation.desk("payments")
+    payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
 
@@ -394,12 +396,12 @@ async def test_a10_a_side_question_leaves_the_read_back_open_and_runs_nothing(
 async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
     delegation: Delegation,
 ) -> None:
-    payments = delegation.desk("payments")
+    payments = delegation.backend("payments")
     changed = "Charge 260 euros to the card ending 4242"
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
 
-        # the desk's model answers the yes with the action at another amount
+        # the backend's model answers the yes with the action at another amount
         delegation.override("payments", {"call": "act", "arguments": {"action": changed}})
         await call.say("Yes", approves=charge)
         assert await call.hear() == f"{changed}?"
@@ -410,11 +412,11 @@ async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
         assert charge.acted == [changed]
 
 
-@pytest.mark.parametrize("named", ["unknown", "another desk's", "ended"])
-async def test_a11_a_task_id_the_desk_cannot_continue_is_rejected_before_dispatch(
+@pytest.mark.parametrize("named", ["unknown", "another backend's", "ended"])
+async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_dispatch(
     delegation: Delegation, named: str
 ) -> None:
-    flights, hotels = delegation.desk("flights"), delegation.desk("hotels")
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.chat() as chat:
         await chat.send("Book a hotel in Lisbon", starts=hotels)
         hotel = await hotels.task()
@@ -424,10 +426,12 @@ async def test_a11_a_task_id_the_desk_cannot_continue_is_rejected_before_dispatc
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
 
-        task_id = {"unknown": "AST_unknown", "another desk's": flight.id, "ended": hotel.id}[named]
+        task_id = {"unknown": "AST_unknown", "another backend's": flight.id, "ended": hotel.id}[
+            named
+        ]
         words = "Add a late checkout"
         delegation.override(
-            FRONT, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
+            FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
         )
         await chat.send(words)
         assert await chat.read()
