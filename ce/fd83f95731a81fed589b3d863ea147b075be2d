@@ -1,0 +1,21 @@
+tests/fake_realtime.py
+  s_d1fc7a6360479c::t_f9ef202dc87ab4 63,117
+tests/test_guardrail_session.py
+  s_d1fc7a6360479c::t_0d2ca0885a90f4 1017-1057
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cefd83f95731a81fed589b3d863ea147b075be2d",
+  "prompts": {},
+  "sessions": {
+    "s_d1fc7a6360479c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_d1fc7a6360479c",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
