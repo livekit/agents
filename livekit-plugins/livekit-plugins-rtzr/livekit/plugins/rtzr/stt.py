@@ -218,19 +218,20 @@ class SpeechStream(stt.RecognizeStream):
                 timeout=self._conn_options.timeout,
             )
             logger.debug(
-                "RTZR STT WS connected (model=%s, sr=%s, enc=%s, domain=%s, epd=%.2fs, "
-                "noise=%.2f, active=%.2f, itn=%s, disfluency=%s, profanity=%s, punct=%s)",
-                self._opts.model_name,
-                self._opts.sample_rate,
-                self._opts.encoding,
-                self._opts.domain,
-                self._opts.epd_time,
-                self._opts.noise_threshold,
-                self._opts.active_threshold,
-                self._opts.use_itn,
-                self._opts.use_disfluency_filter,
-                self._opts.use_profanity_filter,
-                self._opts.use_punctuation,
+                "connected to RTZR STT WebSocket",
+                extra={
+                    "model": self._opts.model_name,
+                    "sample_rate_hz": self._opts.sample_rate,
+                    "encoding": self._opts.encoding,
+                    "domain": self._opts.domain,
+                    "endpoint_duration_s": self._opts.epd_time,
+                    "noise_threshold": self._opts.noise_threshold,
+                    "active_threshold": self._opts.active_threshold,
+                    "use_itn": self._opts.use_itn,
+                    "use_disfluency_filter": self._opts.use_disfluency_filter,
+                    "use_profanity_filter": self._opts.use_profanity_filter,
+                    "use_punctuation": self._opts.use_punctuation,
+                },
             )
             return ws
         except asyncio.TimeoutError:

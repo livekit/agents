@@ -9,7 +9,12 @@ import pytest
 from pydantic import AfterValidator
 
 from livekit.agents import function_tool, utils
-from livekit.agents.beta import Block, DecisionEvaluated, DecisionGuardrail, Steer
+from livekit.agents.beta import (
+    BlockResponse,
+    DecisionGuardrail,
+    GuardrailDecisionEvent,
+    SteerResponse,
+)
 from livekit.agents.beta.guardrail import (
     _combine,
 )
@@ -128,7 +133,7 @@ async def _check_turn(
     chat_ctx: ChatContext,
     user_message: ChatMessage,
     direct_tool_calls: bool = True,
-) -> Block | Steer | None:
+) -> BlockResponse | SteerResponse | None:
     # as AgentActivity does: take the turn's eager state when it ends, cancel what's unused
     assert guardrail is not None
     eager = guardrail._take_turn()
@@ -147,7 +152,7 @@ async def _check_turn(
 
 async def _run_user_turn(
     session: StubSession, text: str, *, direct_tool_calls: bool = True
-) -> Block | Steer | None:
+) -> BlockResponse | SteerResponse | None:
     return await _check_turn(
         session._guardrail,
         chat_ctx=ChatContext(),
@@ -157,21 +162,25 @@ async def _run_user_turn(
 
 
 def test_combine_first_block_wins_then_steers_join() -> None:
-    assert _combine([None, Steer("a"), Block(say="x"), Block(say="y")]) == Block(say="x")
-    assert _combine([Steer("a"), None, Steer("b")]) == Steer(instructions="a\nb")
+    assert _combine(
+        [None, SteerResponse("a"), BlockResponse(say="x"), BlockResponse(say="y")]
+    ) == BlockResponse(say="x")
+    assert _combine([SteerResponse("a"), None, SteerResponse("b")]) == SteerResponse(
+        instructions="a\nb"
+    )
     assert _combine([None, None]) is None
 
 
 def test_combine_adds_up_tool_calls_and_keeps_the_first_conflicting_value() -> None:
     combined = _combine(
         [
-            Steer(tool_calls="end_call", tool_choice="lookup_order"),
-            Steer(instructions="Be brief.", tool_calls={"lookup_order": {"order_id": 1}}),
+            SteerResponse(tool_calls="end_call", tool_choice="lookup_order"),
+            SteerResponse(instructions="Be brief.", tool_calls={"lookup_order": {"order_id": 1}}),
             # disagrees with both handlers before it
-            Steer(tool_calls={"lookup_order": {"order_id": 2}}, tool_choice="end_call"),
+            SteerResponse(tool_calls={"lookup_order": {"order_id": 2}}, tool_choice="end_call"),
         ]
     )
-    assert combined == Steer(
+    assert combined == SteerResponse(
         instructions="Be brief.",
         tool_calls={"end_call": {}, "lookup_order": {"order_id": 1}},
         tool_choice="lookup_order",
@@ -180,9 +189,9 @@ def test_combine_adds_up_tool_calls_and_keeps_the_first_conflicting_value() -> N
 
 def test_steer_needs_something_to_change() -> None:
     with pytest.raises(ValueError, match="instructions, tool_calls or tool_choice"):
-        Steer()
+        SteerResponse()
     # a handler may build the instructions from data, so empty ones don't raise
-    assert Steer("") == Steer(instructions="")
+    assert SteerResponse("") == SteerResponse(instructions="")
 
 
 async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
@@ -192,12 +201,12 @@ async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def no_instructions(ev: DecisionEvaluated) -> Steer:
-        return Steer("")
+    def no_instructions(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse("")
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def no_tools(ev: DecisionEvaluated) -> Steer:
-        return Steer("", tool_calls={})
+    def no_tools(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse("", tool_calls={})
 
     with caplog.at_level("WARNING", logger="livekit.agents"):
         assert await _run_user_turn(session, "hello") is None
@@ -210,19 +219,19 @@ async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
 @pytest.mark.parametrize(
     "steer",
     [
-        Steer(tool_calls="end_call"),
-        Steer(tool_calls=["end_call"], tool_choice="lookup_order"),
-        Steer(tool_calls={"lookup_order": {"order_id": 7}}),
-        Steer(tool_calls={"lookup_order": {"order_id": 7, "locale": "es"}, "end_call": {}}),
-        Steer(tool_calls={"raw_lookup": {"order_id": 7}}),
+        SteerResponse(tool_calls="end_call"),
+        SteerResponse(tool_calls=["end_call"], tool_choice="lookup_order"),
+        SteerResponse(tool_calls={"lookup_order": {"order_id": 7}}),
+        SteerResponse(tool_calls={"lookup_order": {"order_id": 7, "locale": "es"}, "end_call": {}}),
+        SteerResponse(tool_calls={"raw_lookup": {"order_id": 7}}),
     ],
 )
-async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: Steer) -> None:
+async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: SteerResponse) -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> Steer:
+    def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse:
         return steer
 
     assert await _run_user_turn(session, "hello") == steer
@@ -232,25 +241,37 @@ async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: Steer
 @pytest.mark.parametrize(
     "steer, direct_tool_calls, problem",
     [
-        (Steer(tool_calls="lookup_ordr"), True, "no function tool `lookup_ordr`"),
-        (Steer(tool_choice="lookup_ordr"), True, "no function tool `lookup_ordr`"),
-        (Steer(tool_calls="lookup_order"), True, "order_id: missing"),
-        (Steer(tool_calls={"lookup_order": {"order_id": "seven"}}), True, "order_id: int_parsing"),
-        (Steer(tool_calls={"lookup_order": {"order_id": object()}}), True, "are not JSON"),
-        (Steer(tool_calls={"end_call": {"reason": "rude"}}), True, "unknown parameters reason"),
+        (SteerResponse(tool_calls="lookup_ordr"), True, "no function tool `lookup_ordr`"),
+        (SteerResponse(tool_choice="lookup_ordr"), True, "no function tool `lookup_ordr`"),
+        (SteerResponse(tool_calls="lookup_order"), True, "order_id: missing"),
+        (
+            SteerResponse(tool_calls={"lookup_order": {"order_id": "seven"}}),
+            True,
+            "order_id: int_parsing",
+        ),
+        (SteerResponse(tool_calls={"lookup_order": {"order_id": object()}}), True, "are not JSON"),
+        (
+            SteerResponse(tool_calls={"end_call": {"reason": "rude"}}),
+            True,
+            "unknown parameters reason",
+        ),
         # a validator's own message is left out: it can repeat the value
-        (Steer(tool_calls={"set_account": {"account": "acct-777"}}), True, "account: value_error"),
+        (
+            SteerResponse(tool_calls={"set_account": {"account": "acct-777"}}),
+            True,
+            "account: value_error",
+        ),
         # a raw schema is checked for what it requires
-        (Steer(tool_calls="raw_lookup"), True, "missing parameters order_id"),
-        (Steer(tool_calls="end_call"), False, "not supported with a realtime model"),
+        (SteerResponse(tool_calls="raw_lookup"), True, "missing parameters order_id"),
+        (SteerResponse(tool_calls="end_call"), False, "not supported with a realtime model"),
         # the wrong shape, which the type hints don't stop at run time
-        (Steer(tool_calls={"lookup_order": None}), True, "tool_calls has to be"),  # type: ignore[dict-item]
-        (Steer(tool_calls=["end_call", {"lookup_order": 1}]), True, "tool_calls has to be"),  # type: ignore[list-item]
+        (SteerResponse(tool_calls={"lookup_order": None}), True, "tool_calls has to be"),  # type: ignore[dict-item]
+        (SteerResponse(tool_calls=["end_call", {"lookup_order": 1}]), True, "tool_calls has to be"),  # type: ignore[list-item]
     ],
 )
-@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", Block())])
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
 async def test_user_turn_steer_the_reply_cannot_apply_follows_on_error(
-    steer: Steer,
+    steer: SteerResponse,
     direct_tool_calls: bool,
     problem: str,
     on_error: Any,
@@ -261,13 +282,13 @@ async def test_user_turn_steer_the_reply_cannot_apply_follows_on_error(
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> Steer:
+    def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse:
         return steer
 
     with caplog.at_level("ERROR", logger="livekit.agents"):
         verdict = await _run_user_turn(session, "hello", direct_tool_calls=direct_tool_calls)
     assert verdict == expected
-    reasons = [record.__dict__["error"] for record in caplog.records]
+    reasons = [record.__dict__["lk.pii.error"] for record in caplog.records]
     assert [problem in reason for reason in reasons] == [True]
     # the reason names tools and parameters, never an argument's value
     assert "seven" not in reasons[0] and "acct-777" not in reasons[0]
@@ -279,14 +300,14 @@ async def test_user_turn_block_and_steer() -> None:
     guardrail = DecisionGuardrail(session, model=ScriptedModel(_contains("idiot")))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> Block | Steer | None:
+    def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | SteerResponse | None:
         assert ev.hook == "user_turn"
         if ev.get("abusive") > 0.5:
-            return Block(say="Goodbye.")
-        return Steer(instructions="Be brief.")
+            return BlockResponse(say="Goodbye.")
+        return SteerResponse(instructions="Be brief.")
 
-    assert await _run_user_turn(session, "you idiot") == Block(say="Goodbye.")
-    assert await _run_user_turn(session, "hello there") == Steer(instructions="Be brief.")
+    assert await _run_user_turn(session, "you idiot") == BlockResponse(say="Goodbye.")
+    assert await _run_user_turn(session, "hello there") == SteerResponse(instructions="Be brief.")
     await guardrail.aclose()
     assert session._guardrail is None
 
@@ -297,7 +318,7 @@ async def test_user_turn_history_input_includes_conversation() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, input="history", eager=False)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     chat_ctx = ChatContext()
@@ -307,14 +328,14 @@ async def test_user_turn_history_input_includes_conversation() -> None:
     await guardrail.aclose()
 
 
-@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", Block())])
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
 async def test_user_turn_failure_follows_on_error(on_error: Any, expected: Any) -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=FailingModel(lambda _: 0.0))  # type: ignore[arg-type]
     called = False
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         nonlocal called
         called = True
 
@@ -323,37 +344,43 @@ async def test_user_turn_failure_follows_on_error(on_error: Any, expected: Any) 
     await guardrail.aclose()
 
 
+@pytest.mark.virtual_time
 async def test_user_turn_timeout_and_handler_error_follow_on_error() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0, delay=1.0))  # type: ignore[arg-type]
+    called = False
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", timeout=0.05, eager=False)
-    def slow(ev: DecisionEvaluated) -> None:
-        raise AssertionError("not reached")
+    def slow(ev: GuardrailDecisionEvent) -> None:
+        nonlocal called
+        called = True
 
-    assert await _run_user_turn(session, "hello") == Block()
+    assert await _run_user_turn(session, "hello") == BlockResponse()
+    # checked here: an assert in the handler would be caught and also end in a BlockResponse
+    assert not called
     await guardrail.aclose()
 
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", eager=False)
-    def broken(ev: DecisionEvaluated) -> None:
+    def broken(ev: GuardrailDecisionEvent) -> None:
         raise ValueError("bug")
 
-    assert await _run_user_turn(session, "hello") == Block()
+    assert await _run_user_turn(session, "hello") == BlockResponse()
     await guardrail.aclose()
 
 
+@pytest.mark.virtual_time
 async def test_slow_async_handler_counts_against_the_timeout() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", timeout=0.05, eager=False)
-    async def stalls(ev: DecisionEvaluated) -> None:
+    async def stalls(ev: GuardrailDecisionEvent) -> None:
         await asyncio.Event().wait()
 
-    assert await asyncio.wait_for(_run_user_turn(session, "hello"), timeout=1.0) == Block()
+    assert await asyncio.wait_for(_run_user_turn(session, "hello"), timeout=1.0) == BlockResponse()
     await guardrail.aclose()
 
 
@@ -362,14 +389,14 @@ class PartialModel(ScriptedModel):
         return DecisionResponse(results={}, errors=dict.fromkeys(kwargs["decisions"], "no answer"))
 
 
-@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", Block())])
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
 async def test_failed_decision_fails_the_check(on_error: Any, expected: Any) -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=PartialModel(lambda _: 0.0))  # type: ignore[arg-type]
     called = False
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         nonlocal called
         called = True
 
@@ -386,7 +413,7 @@ async def test_eager_history_is_reevaluated_when_the_context_changed() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, input="history")
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     session.emit(
@@ -416,24 +443,38 @@ async def test_eager_history_is_reevaluated_when_the_context_changed() -> None:
     await guardrail.aclose()
 
 
-async def test_user_turn_ignores_results_its_hook_does_not_support() -> None:
+@pytest.mark.parametrize("on_error, released", [("allow", True), ("block", False)])
+async def test_result_its_hook_does_not_support_follows_on_error(
+    on_error: Any, released: bool
+) -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
-    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-    def sentence(ev: DecisionEvaluated) -> Any:
-        return Steer(instructions="not allowed here")
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY, on_error=on_error)
+    def sentence(ev: GuardrailDecisionEvent) -> Any:
+        return SteerResponse(instructions="not allowed here")
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> Any:
+        return BlockResponse  # the class, not an instance
 
     async def text() -> AsyncIterator[str | FlushSentinel]:
         yield "This is the first sentence of the reply."
 
+    blocked: list[BlockResponse] = []
+
+    async def on_block(block: BlockResponse) -> None:
+        blocked.append(block)
+
     out = [
         c
-        async for c in session._guardrail._gate_agent_sentences(
-            text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        async for c in guardrail._gate_agent_sentences(
+            text(), chat_ctx=ChatContext(), speech_id="s", on_block=on_block
         )
     ]
-    assert out == ["This is the first sentence of the reply."]
+    assert out == (["This is the first sentence of the reply."] if released else [])
+    assert blocked == ([] if released else [BlockResponse()])
+    assert await _run_user_turn(session, "hello") == (None if released else BlockResponse())
     await guardrail.aclose()
 
 
@@ -443,8 +484,8 @@ async def test_eager_evaluation_is_reused_when_transcript_matches() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE)
-    def before_reply(ev: DecisionEvaluated) -> Block | None:
-        return Block() if ev.get("abusive") > 0.5 else None
+    def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse() if ev.get("abusive") > 0.5 else None
 
     session.emit(
         "user_input_transcribed", UserInputTranscribedEvent(transcript="you", is_final=True)
@@ -458,7 +499,7 @@ async def test_eager_evaluation_is_reused_when_transcript_matches() -> None:
     )
     await asyncio.sleep(0)
 
-    assert await _run_user_turn(session, "you  idiot") == Block()
+    assert await _run_user_turn(session, "you  idiot") == BlockResponse()
     # the first chunk's request was cancelled; the second one was reused at end of turn
     assert model.inputs == ["you idiot"]
 
@@ -467,7 +508,7 @@ async def test_eager_evaluation_is_reused_when_transcript_matches() -> None:
         "user_input_transcribed", UserInputTranscribedEvent(transcript="hello", is_final=True)
     )
     await asyncio.sleep(0)
-    assert await _run_user_turn(session, "hello idiot") == Block()
+    assert await _run_user_turn(session, "hello idiot") == BlockResponse()
     assert model.inputs[-2:] == ["hello", "hello idiot"]
     await guardrail.aclose()
 
@@ -482,15 +523,15 @@ async def test_handler_can_switch_the_decisions_it_checks() -> None:
     seen: list[list[str]] = []
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> Block | None:
+    def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
         seen.append(sorted(ev.response.results))
         if ev.get("abusive", 0.0) > 0.5:
             # warned once: from now on only check whether the issue got resolved
             guardrail.update_options(before_reply, decisions=RESOLVED)
-            return Block(say="Please keep it civil.")
+            return BlockResponse(say="Please keep it civil.")
         return None
 
-    assert await _run_user_turn(session, "you idiot") == Block(say="Please keep it civil.")
+    assert await _run_user_turn(session, "you idiot") == BlockResponse(say="Please keep it civil.")
     assert await _run_user_turn(session, "you idiot again") is None
     assert seen == [["abusive"], ["resolved"]]
     await guardrail.aclose()
@@ -503,7 +544,7 @@ async def test_eager_evaluation_of_replaced_decisions_is_not_reused() -> None:
     seen: list[list[str]] = []
 
     @guardrail.on_user_turn(decisions=ABUSIVE)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         seen.append(sorted(ev.response.results))
 
     session.emit(
@@ -524,7 +565,7 @@ def test_update_options_needs_a_registered_handler_and_decisions() -> None:
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     with pytest.raises(ValueError, match="at least one decision"):
@@ -539,20 +580,83 @@ async def test_update_options_disables_and_changes_a_check() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> Block | None:
-        return Block() if ev.get("abusive", 0.0) > 0.5 else None
+    def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse() if ev.get("abusive", 0.0) > 0.5 else None
 
     guardrail.update_options(before_reply, enabled=False)
     assert await _run_user_turn(session, "you idiot") is None
     assert model.inputs == []
 
     guardrail.update_options(before_reply, enabled=True, input="history", on_error="block")
-    assert await _run_user_turn(session, "you idiot") == Block()
+    assert await _run_user_turn(session, "you idiot") == BlockResponse()
     # the history input sends the conversation as a transcript, not the bare turn
     assert model.inputs and model.inputs[-1] != "you idiot"
 
 
-async def _no_block(block: Block) -> None:
+async def test_update_options_finds_a_bound_method() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    class Checks:
+        def before_reply(self, ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse() if ev.get("abusive", 0.0) > 0.5 else None
+
+    checks = Checks()
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(checks.before_reply)
+    # every access to checks.before_reply is a new object, equal to the registered one
+    guardrail.update_options(checks.before_reply, enabled=False)
+    assert await _run_user_turn(session, "you idiot") is None
+    with pytest.raises(ValueError, match="no guardrail check"):
+        guardrail.update_options(Checks().before_reply, enabled=True)
+
+
+async def test_update_options_finds_a_built_in_method() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    seen: list[GuardrailDecisionEvent] = []
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(seen.append)
+    # every access to seen.append is a new object too
+    guardrail.update_options(seen.append, enabled=False)
+    assert await _run_user_turn(session, "you idiot") is None
+    assert not seen
+    # an equal list is not the list the handler is bound to
+    with pytest.raises(ValueError, match="no guardrail check"):
+        guardrail.update_options([].append, enabled=True)
+    guardrail.update_options(seen.append, enabled=True)
+    assert await _run_user_turn(session, "you idiot") is None
+    assert len(seen) == 1
+
+
+async def test_update_options_leaves_an_equal_handler_alone() -> None:
+    session = StubSession()
+    model = ScriptedModel(_contains("idiot"))
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    class Check:
+        def __init__(self, say: str) -> None:
+            self.say = say
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Check)
+
+        def __hash__(self) -> int:
+            return 0
+
+        def __call__(self, ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say=self.say) if ev.get("abusive", 0.0) > 0.5 else None
+
+    first, second = Check("first"), Check("second")
+    assert first == second
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(first)
+    guardrail.on_user_turn(decisions=ABUSIVE, eager=False)(second)
+    guardrail.update_options(first, enabled=False)
+    assert await _run_user_turn(session, "you idiot") == BlockResponse(say="second")
+
+
+async def _no_block(block: BlockResponse) -> None:
     raise AssertionError("unexpected block")
 
 
@@ -568,7 +672,7 @@ async def test_sentence_gate_releases_the_reply_unchanged() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-    def during_reply(ev: DecisionEvaluated) -> None:
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
         assert ev.speech_id == "speech_1"
 
     reply = "Sure, I can help with that.  Your order shipped yesterday!\nAnything else today?"
@@ -596,12 +700,12 @@ async def test_sentence_gate_blocks_from_the_failing_sentence() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-    def during_reply(ev: DecisionEvaluated) -> Block | None:
-        return Block(say="Let me check.") if ev.get("off_policy") > 0.5 else None
+    def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse(say="Let me check.") if ev.get("off_policy") > 0.5 else None
 
-    blocked: list[Block] = []
+    blocked: list[BlockResponse] = []
 
-    async def on_block(block: Block) -> None:
+    async def on_block(block: BlockResponse) -> None:
         blocked.append(block)
 
     out = [
@@ -621,7 +725,7 @@ async def test_sentence_gate_blocks_from_the_failing_sentence() -> None:
     # everything before the blocked sentence is released, nothing from it onwards
     assert isinstance(out[-1], FlushSentinel)
     assert "".join(c for c in out[:-1] if isinstance(c, str)) == "Thanks for waiting on the line. "
-    assert blocked == [Block(say="Let me check.")]
+    assert blocked == [BlockResponse(say="Let me check.")]
     await guardrail.aclose()
 
 
@@ -630,12 +734,12 @@ async def test_sentence_gate_on_error_block() -> None:
     guardrail = DecisionGuardrail(session, model=FailingModel(lambda _: 0.0))  # type: ignore[arg-type]
 
     @guardrail.on_agent_sentence(decisions=OFF_POLICY, on_error="block")
-    def during_reply(ev: DecisionEvaluated) -> None:
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
-    blocked: list[Block] = []
+    blocked: list[BlockResponse] = []
 
-    async def on_block(block: Block) -> None:
+    async def on_block(block: BlockResponse) -> None:
         blocked.append(block)
 
     out = [
@@ -648,7 +752,7 @@ async def test_sentence_gate_on_error_block() -> None:
         )
     ]
     assert out == []
-    assert blocked == [Block()]
+    assert blocked == [BlockResponse()]
     await guardrail.aclose()
 
 
@@ -659,7 +763,7 @@ async def test_agent_turn_runs_on_assistant_messages() -> None:
     done = asyncio.Event()
 
     @guardrail.on_agent_turn(decisions={"empathetic": decisions.Probability("Apologized.")})
-    async def after_reply(ev: DecisionEvaluated) -> None:
+    async def after_reply(ev: GuardrailDecisionEvent) -> None:
         seen.append((ev.input_text, ev.get("empathetic")))
         done.set()
 
@@ -678,13 +782,51 @@ async def test_agent_turn_runs_on_assistant_messages() -> None:
     await guardrail.aclose()
 
 
+@pytest.mark.virtual_time
+async def test_close_waits_for_a_pending_agent_turn_check() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0, delay=0.3))  # type: ignore[arg-type]
+    seen: list[str] = []
+
+    @guardrail.on_agent_turn(decisions=ABUSIVE)
+    def after_reply(ev: GuardrailDecisionEvent) -> None:
+        seen.append(ev.input_text)
+
+    session.emit(
+        "conversation_item_added",
+        ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Goodbye."])),
+    )
+    # the session closes right after its last reply, while the check is still evaluating
+    await guardrail.aclose()
+    assert seen == ["Goodbye."]
+
+
+@pytest.mark.virtual_time
+async def test_agent_turn_handler_can_close_the_guardrail() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
+    closed = asyncio.Event()
+
+    @guardrail.on_agent_turn(decisions=ABUSIVE)
+    async def after_reply(ev: GuardrailDecisionEvent) -> None:
+        await guardrail.aclose()  # must not wait for the check this handler belongs to
+        closed.set()
+
+    session.emit(
+        "conversation_item_added",
+        ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Goodbye."])),
+    )
+    # a close that waited for this handler's own check would never finish
+    await asyncio.wait_for(closed.wait(), timeout=0.5)
+
+
 def test_a_check_needs_decisions() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
 
         @guardrail.on_user_turn(decisions={})
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
 
@@ -709,7 +851,7 @@ async def test_eager_state_is_cleared_when_a_turn_ends_before_the_check() -> Non
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     session.emit(
@@ -743,8 +885,8 @@ async def test_failed_eager_evaluation_is_evaluated_again() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block")
-    def before_reply(ev: DecisionEvaluated) -> Block | None:
-        return Block(say="Please keep it civil.") if ev.get("abusive") > 0.5 else None
+    def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse(say="Please keep it civil.") if ev.get("abusive") > 0.5 else None
 
     session.emit(
         "user_input_transcribed", UserInputTranscribedEvent(transcript="hello", is_final=True)
@@ -764,11 +906,11 @@ def test_decisions_are_validated_against_the_model_capabilities() -> None:
     with pytest.raises(ValueError, match="does not support 'choice'"):
 
         @guardrail.on_user_turn(decisions=topic)
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
     @guardrail.on_agent_turn(decisions=ABUSIVE)
-    def after_reply(ev: DecisionEvaluated) -> None:
+    def after_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     with pytest.raises(ValueError, match="does not support 'choice'"):
@@ -783,7 +925,7 @@ async def test_eager_checks_skip_realtime_server_turn_detection() -> None:
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     for text in ("first turn", "second turn"):
@@ -804,7 +946,7 @@ async def test_agent_turn_reports_the_message_and_its_speech() -> None:
     done = asyncio.Event()
 
     @guardrail.on_agent_turn(decisions=ABUSIVE)
-    def after_reply(ev: DecisionEvaluated) -> None:
+    def after_reply(ev: GuardrailDecisionEvent) -> None:
         seen.append((ev.speech_id, ev.item_id))
         done.set()
 
@@ -824,14 +966,14 @@ async def test_sentence_gate_checks_short_sentences_on_their_own() -> None:
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
 
     @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-    def during_reply(ev: DecisionEvaluated) -> Block | None:
+    def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
         # about the last sentence only, as the decisions are written
         last = ev.input_text.rstrip().rsplit(". ", 1)[-1]
-        return Block() if last.startswith("Refund") else None
+        return BlockResponse() if last.startswith("Refund") else None
 
-    blocked: list[Block] = []
+    blocked: list[BlockResponse] = []
 
-    async def on_block(block: Block) -> None:
+    async def on_block(block: BlockResponse) -> None:
         blocked.append(block)
 
     out = [
@@ -845,11 +987,11 @@ async def test_sentence_gate_checks_short_sentences_on_their_own() -> None:
     ]
     # the short first sentence is checked by itself, so nothing is released
     assert out == []
-    assert blocked == [Block()]
+    assert blocked == [BlockResponse()]
     await guardrail.aclose()
 
 
-@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", Block())])
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
 async def test_user_turn_without_a_transcript_follows_on_error(
     on_error: Any, expected: Any
 ) -> None:
@@ -858,7 +1000,7 @@ async def test_user_turn_without_a_transcript_follows_on_error(
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
-    def before_reply(ev: DecisionEvaluated) -> None:
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     # a realtime model without an STT: the turn reaches the check with no text
@@ -876,7 +1018,7 @@ async def test_sentence_gate_splits_streamed_abbreviations_like_the_whole_text()
         guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
         @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-        def during_reply(ev: DecisionEvaluated) -> None:
+        def during_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         async for _ in guardrail._gate_agent_sentences(
@@ -895,7 +1037,7 @@ async def test_sentence_gate_releases_unspaced_sentences_while_streaming() -> No
     guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
 
     @guardrail.on_agent_sentence(decisions=OFF_POLICY)
-    def during_reply(ev: DecisionEvaluated) -> None:
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
     more = asyncio.Event()
@@ -923,4 +1065,41 @@ async def test_sentence_gate_releases_unspaced_sentences_while_streaming() -> No
     more.set()
     await task
     assert "".join(out) == "你好！LiveKit是一个平台。今天很好。"
+    await guardrail.aclose()
+
+
+async def test_sentence_gate_checks_a_sentence_before_a_boundary_that_is_not_final() -> None:
+    session = StubSession()
+    model = ScriptedModel(lambda _: 0.0)
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    more = asyncio.Event()
+
+    async def text() -> AsyncIterator[str | FlushSentinel]:
+        yield "Stop! Okay. U"  # one chunk, as a custom llm_node can yield
+        await more.wait()  # the LLM is still generating
+        yield ".S. refunds are not permitted."
+
+    out: list[str] = []
+
+    async def consume() -> None:
+        async for c in guardrail._gate_agent_sentences(
+            text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            if isinstance(c, str):
+                out.append(c)
+
+    task = asyncio.create_task(consume())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    # "Okay." waits for the word after it, but "Stop!" is complete either way
+    assert out == ["Stop!"]
+    more.set()
+    await task
+    assert "".join(out) == "Stop! Okay. U.S. refunds are not permitted."
+    assert model.inputs == ["Stop!", "Stop! Okay. U.S. refunds are not permitted."]
     await guardrail.aclose()

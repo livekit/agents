@@ -16,7 +16,12 @@ from livekit.agents import (
     function_tool,
     llm,
 )
-from livekit.agents.beta import Block, DecisionEvaluated, DecisionGuardrail, Steer
+from livekit.agents.beta import (
+    BlockResponse,
+    DecisionGuardrail,
+    GuardrailDecisionEvent,
+    SteerResponse,
+)
 from livekit.agents.llm import FunctionToolCall, decisions
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions, FlushSentinel
@@ -33,11 +38,12 @@ SESSION_TIMEOUT = 60.0
 class KeywordModel(decisions.DecisionModel):
     """Scores every decision 1.0 when the input contains ``keyword``, else 0.0."""
 
-    def __init__(self, keyword: str) -> None:
+    def __init__(self, keyword: str, *, delay: float = 0.0) -> None:
         super().__init__(
             capabilities=decisions.DecisionCapabilities(decision_kinds=["probability"])
         )
         self._keyword = keyword
+        self._delay = delay
         self.inputs: list[str] = []
 
     async def _evaluate_impl(
@@ -49,6 +55,8 @@ class KeywordModel(decisions.DecisionModel):
         extra_headers: Mapping[str, str],
     ) -> DecisionResponse:
         self.inputs.append(input)
+        if self._delay:
+            await asyncio.sleep(self._delay)
         value = 1.0 if self._keyword in input.lower() else 0.0
         return DecisionResponse(
             results={name: ProbabilityResult(value=value) for name in decisions}
@@ -189,7 +197,7 @@ class RequiredToolChoiceAgent(OrderAgent):
 
 async def _run_order_agent(
     actions: FakeActions,
-    steer: Steer,
+    steer: SteerResponse,
     *,
     on_error: Any = "allow",
     agent_type: type[OrderAgent] = OrderAgent,
@@ -197,7 +205,7 @@ async def _run_order_agent(
 ) -> tuple[OrderAgent, list[tuple[str, str]]]:
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG, on_error=on_error)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
             return steer if ev.get("flag") else None
 
     session = _guarded_session(actions, setup, keyword="order", session_kwargs=session_kwargs)
@@ -214,8 +222,8 @@ async def test_user_turn_block_skips_the_reply_and_says_the_replacement() -> Non
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="I'm going to end the call here.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="I'm going to end the call here.") if ev.get("flag") else None
 
     messages = await _run(actions, setup, keyword="idiot")
     assert messages == [
@@ -233,8 +241,10 @@ async def test_user_turn_steer_adds_instructions_for_the_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="The issue is not resolved.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return (
+                SteerResponse(instructions="The issue is not resolved.") if ev.get("flag") else None
+            )
 
     messages = await _run(actions, setup, keyword="broken")
     assert messages == [
@@ -253,8 +263,8 @@ async def test_agent_sentence_block_keeps_allowed_sentences_and_says_the_replace
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_agent_sentence(decisions=FLAG)
-        def during_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Let me check with a colleague.") if ev.get("flag") else None
+        def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Let me check with a colleague.") if ev.get("flag") else None
 
     messages = await _run(actions, setup, keyword="refund")
     assert messages[0] == ("user", "can I get my money back")
@@ -272,7 +282,7 @@ async def test_agent_turn_sees_each_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_agent_turn(decisions=FLAG)
-        def after_reply(ev: DecisionEvaluated) -> None:
+        def after_reply(ev: GuardrailDecisionEvent) -> None:
             seen.append(ev.input_text)
 
     await _run(actions, setup, keyword="sorry")
@@ -301,8 +311,10 @@ async def test_agent_sentence_replacement_is_part_of_the_run_result() -> None:
             guardrail = DecisionGuardrail(session, model=KeywordModel("refund"))
 
             @guardrail.on_agent_sentence(decisions=FLAG)
-            def during_reply(ev: DecisionEvaluated) -> Block | None:
-                return Block(say="Let me check with a colleague.") if ev.get("flag") else None
+            def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+                return (
+                    BlockResponse(say="Let me check with a colleague.") if ev.get("flag") else None
+                )
 
             await session.start(Agent(instructions="You are a helpful assistant."))
             result = await asyncio.wait_for(
@@ -343,8 +355,8 @@ async def test_typed_user_turn_is_checked() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Please keep it civil.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
 
     responses = [
         FakeLLMResponse(input="you idiot", content="Never generated.", ttft=0.1, duration=0.1)
@@ -358,8 +370,8 @@ async def test_typed_user_turn_steer_reaches_the_reply() -> None:
 
     def setup(guardrail: DecisionGuardrail) -> None:
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="Stay calm.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(instructions="Stay calm.") if ev.get("flag") else None
 
     responses = [
         FakeLLMResponse(input="you idiot", content="Unsteered reply.", ttft=0.1, duration=0.1),
@@ -367,6 +379,63 @@ async def test_typed_user_turn_steer_reaches_the_reply() -> None:
         FakeLLMResponse(input="Stay calm.", content="Let's sort this out.", ttft=0.1, duration=0.1),
     ]
     assert await _run_typed(setup, responses, "you idiot") == ["assistant: Let's sort this out."]
+
+
+async def test_interrupted_typed_turn_skips_the_replacement() -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    responses = [
+        FakeLLMResponse(input="you idiot", content="Never generated.", ttft=0.1, duration=0.1)
+    ]
+    async with AgentSession(llm=FakeLLM(fake_responses=responses)) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot", delay=0.5))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        handle = session.generate_reply(user_input="you idiot")
+        await asyncio.sleep(0.1)  # the check is still evaluating
+        handle.interrupt()
+        await asyncio.wait_for(handle, timeout=5.0)
+        await asyncio.sleep(1.0)
+        # the turn stays in the history, but nothing is said to a user who cut in
+        assert [m.text_content for m in session.history.messages()] == ["you idiot"]
+
+
+async def test_clear_user_turn_drops_the_text_of_eager_checks() -> None:
+    from livekit.agents import AgentSession, UserInputTranscribedEvent
+
+    from .fake_llm import FakeLLM
+
+    async with AgentSession(llm=FakeLLM(fake_responses=[])) as session:
+        model = KeywordModel("idiot", delay=0.5)
+        guardrail = DecisionGuardrail(session, model=model)
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        session.emit(
+            "user_input_transcribed",
+            UserInputTranscribedEvent(transcript="discard this", is_final=True),
+        )
+        await asyncio.sleep(0)
+        (discarded,) = guardrail._eager.values()
+        session.clear_user_turn()
+        await asyncio.sleep(0)
+        assert discarded.task.cancelled()
+        session.emit(
+            "user_input_transcribed",
+            UserInputTranscribedEvent(transcript="new turn", is_final=True),
+        )
+        await asyncio.sleep(0)
+        # the decision model doesn't get the discarded speech with the next turn
+        assert model.inputs == ["discard this", "new turn"]
 
 
 async def _wait_until(condition: Callable[[], bool]) -> None:
@@ -390,8 +459,8 @@ async def test_blocked_typed_message_stays_local_with_a_realtime_model() -> None
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Block | None:
-            return Block(say="Please keep it civil.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say="Please keep it civil.") if ev.get("flag") else None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
         handle = session.generate_reply(user_input="you idiot")
@@ -414,8 +483,8 @@ async def test_typed_steer_reaches_a_realtime_reply() -> None:
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(instructions="Stay calm.") if ev.get("flag") else None
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(instructions="Stay calm.") if ev.get("flag") else None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
         session.generate_reply(user_input="you idiot")
@@ -437,7 +506,7 @@ async def test_manual_realtime_commit_without_a_transcript_follows_on_error(
         guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
 
         @guardrail.on_user_turn(decisions=FLAG, on_error=on_error)
-        def before_reply(ev: DecisionEvaluated) -> None:
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
             return None
 
         await session.start(Agent(instructions="You are a helpful assistant."))
@@ -475,8 +544,8 @@ async def test_typed_user_turn_steer_runs_tool_calls_and_forces_the_tool_choice(
         guardrail = DecisionGuardrail(session, model=KeywordModel("order"))
 
         @guardrail.on_user_turn(decisions=FLAG)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
-            return Steer(tool_calls="lookup_order", tool_choice="start_refund")
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(tool_calls="lookup_order", tool_choice="start_refund")
 
         agent = OrderAgent()
         await session.start(agent)
@@ -510,14 +579,16 @@ class GreetingAgent(OrderAgent):
 
 
 @pytest.mark.parametrize(
-    "steer", [Steer(tool_calls="end_call"), Steer(tool_choice="end_call")], ids=["call", "choice"]
+    "steer",
+    [SteerResponse(tool_calls="end_call"), SteerResponse(tool_choice="end_call")],
+    ids=["call", "choice"],
 )
 @pytest.mark.parametrize(
     ("on_error", "reply"),
     [("allow", [("assistant", "Unsteered reply.")]), ("block", [])],
 )
 async def test_typed_user_turn_steer_with_a_tool_hidden_in_on_enter_follows_on_error(
-    steer: Steer, on_error: Any, reply: list[tuple[str, str]]
+    steer: SteerResponse, on_error: Any, reply: list[tuple[str, str]]
 ) -> None:
     from .fake_llm import FakeLLM, FakeLLMResponse
 
@@ -530,7 +601,7 @@ async def test_typed_user_turn_steer_with_a_tool_hidden_in_on_enter_follows_on_e
         guardrail = DecisionGuardrail(session, model=KeywordModel("order"))
 
         @guardrail.on_user_turn(decisions=FLAG, on_error=on_error)
-        def before_reply(ev: DecisionEvaluated) -> Steer | None:
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
             return steer
 
         agent = GreetingAgent()
@@ -552,7 +623,7 @@ async def test_user_turn_steer_runs_tool_calls_before_the_llm_replies() -> None:
 
     # the fake LLM answers by the last tool output it sees
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls={"log_complaint": {}, "lookup_order": {"order_id": 7}})
+        actions, SteerResponse(tool_calls={"log_complaint": {}, "lookup_order": {"order_id": 7}})
     )
     assert agent.tool_runs == [("log_complaint", None), ("lookup_order", 7)]
     assert history == [
@@ -584,7 +655,7 @@ async def test_user_turn_steer_tool_calls_run_when_the_llm_may_not_call_tools() 
     actions.add_llm("It shipped.", input="shipped")
 
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls="lookup_order"), agent_type=NoToolChoiceAgent
+        actions, SteerResponse(tool_calls="lookup_order"), agent_type=NoToolChoiceAgent
     )
     # the agent's tool choice limits its LLM, not the calls the handler asked for
     assert agent.tool_runs == [("lookup_order", 0)]
@@ -600,7 +671,7 @@ async def test_user_turn_steer_tool_choice_applies_to_the_first_llm_step_only() 
     )
     actions.add_llm("It shipped.", input="shipped")
 
-    agent, history = await _run_order_agent(actions, Steer(tool_choice="lookup_order"))
+    agent, history = await _run_order_agent(actions, SteerResponse(tool_choice="lookup_order"))
     assert agent.tool_runs == [("lookup_order", 0)]
     assert history[-1] == ("assistant", "It shipped.")
     # a reply generated before the end of the turn had no tool choice: it is not reused
@@ -624,7 +695,7 @@ async def test_user_turn_steer_tool_choice_applies_after_the_tool_calls() -> Non
     actions.add_llm("You will get 5 dollars back.", input="refunded")
 
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls="lookup_order", tool_choice="start_refund")
+        actions, SteerResponse(tool_calls="lookup_order", tool_choice="start_refund")
     )
     assert agent.tool_runs == [("lookup_order", 0), ("start_refund", 5)]
     assert history[-1] == ("assistant", "You will get 5 dollars back.")
@@ -642,7 +713,7 @@ async def test_user_turn_steer_tool_choice_is_asked_for_after_tool_calls_without
 
     # log_complaint returns nothing, which on its own asks for no reply
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls="log_complaint", tool_choice="start_refund")
+        actions, SteerResponse(tool_calls="log_complaint", tool_choice="start_refund")
     )
     assert agent.tool_runs == [("log_complaint", None)]
     assert agent.llm_steps[-1] == ("function_call_output", _named("start_refund"))
@@ -653,7 +724,7 @@ async def test_user_turn_steer_tool_call_without_a_result_gets_no_llm_reply() ->
     actions.add_user_speech(0.5, 2.5, "this order is a mess")
     actions.add_llm("Unsteered reply.")
 
-    agent, history = await _run_order_agent(actions, Steer(tool_calls="log_complaint"))
+    agent, history = await _run_order_agent(actions, SteerResponse(tool_calls="log_complaint"))
     assert agent.tool_runs == [("log_complaint", None)]
     assert history == [
         ("user", "this order is a mess"),
@@ -669,7 +740,7 @@ async def test_user_turn_steer_tool_calls_without_a_result_ignore_the_agents_too
 
     # the agent's "required" is for a step the LLM gets: it isn't a reason to give it one
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls="log_complaint"), agent_type=RequiredToolChoiceAgent
+        actions, SteerResponse(tool_calls="log_complaint"), agent_type=RequiredToolChoiceAgent
     )
     assert history == [
         ("user", "this order is a mess"),
@@ -693,7 +764,7 @@ async def test_user_turn_steer_tool_calls_count_as_a_tool_step() -> None:
     actions.add_llm("You will get 5 dollars back.", input="refunded")
 
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls="lookup_order"), session_kwargs={"max_tool_steps": 1}
+        actions, SteerResponse(tool_calls="lookup_order"), session_kwargs={"max_tool_steps": 1}
     )
     assert agent.tool_runs == [("lookup_order", 0), ("start_refund", 5)]
     # the LLM's own tool call is then over the limit, so its answer may not call another
@@ -721,7 +792,7 @@ async def test_user_turn_steer_tool_choice_outranks_a_tool_progress_report() -> 
     actions.add_llm("It shipped.", input="shipped")
 
     agent, _ = await _run_order_agent(
-        actions, Steer(tool_calls="track_order", tool_choice="start_refund")
+        actions, SteerResponse(tool_calls="track_order", tool_choice="start_refund")
     )
     assert ("start_refund", 5) in agent.tool_runs
     # a report asks for an answer without tools, which would drop the steer's tool
@@ -735,14 +806,19 @@ NO_REPLY_WARNING = "no reply was generated after the direct tool calls"
     ("steer", "reply", "warned"),
     [
         # the instructions are for a reply that no tool asked for
-        pytest.param(Steer("Apologize.", tool_calls="log_complaint"), [], True, id="unused"),
+        pytest.param(
+            SteerResponse("Apologize.", tool_calls="log_complaint"), [], True, id="unused"
+        ),
         # a handoff leaves the reply to the next agent, so the LLM never gets the tool
         pytest.param(
-            Steer(tool_calls="to_billing", tool_choice="start_refund"), [], True, id="handoff"
+            SteerResponse(tool_calls="to_billing", tool_choice="start_refund"),
+            [],
+            True,
+            id="handoff",
         ),
-        pytest.param(Steer(tool_calls="log_complaint"), [], False, id="no-instructions"),
+        pytest.param(SteerResponse(tool_calls="log_complaint"), [], False, id="no-instructions"),
         pytest.param(
-            Steer("Apologize.", tool_calls="lookup_order"),
+            SteerResponse("Apologize.", tool_calls="lookup_order"),
             [("assistant", "It shipped.")],
             False,
             id="tool-result",
@@ -750,7 +826,7 @@ NO_REPLY_WARNING = "no reply was generated after the direct tool calls"
     ],
 )
 async def test_user_turn_steer_the_reply_never_uses_is_warned_about(
-    steer: Steer,
+    steer: SteerResponse,
     reply: list[tuple[str, str]],
     warned: bool,
     caplog: pytest.LogCaptureFixture,
@@ -774,7 +850,7 @@ async def test_user_turn_steer_tool_call_hands_off_without_an_llm_reply() -> Non
     actions.add_user_speech(0.5, 2.5, "I was charged twice for my order")
     actions.add_llm("Unsteered reply.")
 
-    agent, history = await _run_order_agent(actions, Steer(tool_calls="to_billing"))
+    agent, history = await _run_order_agent(actions, SteerResponse(tool_calls="to_billing"))
     assert agent.tool_runs == [("to_billing", None)]
     assert history == [
         ("user", "I was charged twice for my order"),
@@ -795,7 +871,129 @@ async def test_user_turn_steer_with_a_tool_the_agent_lacks_follows_on_error(
     actions.add_llm("Unsteered reply.")
 
     agent, history = await _run_order_agent(
-        actions, Steer(tool_calls=["lookup_order", "lookup_ordr"]), on_error=on_error
+        actions, SteerResponse(tool_calls=["lookup_order", "lookup_ordr"]), on_error=on_error
     )
     assert agent.tool_runs == []
     assert history == [("user", "where is my order"), *reply]
+
+
+class ObservingHooks:
+    """Turn hooks that only observe the turns, as AMD's do once it has a verdict."""
+
+    reply_instructions = None
+    gates_replies = False
+
+    def __init__(self) -> None:
+        self.committed: list[str] = []
+
+    def on_user_turn_committed(self, transcript: str, end_of_turn_delay: float | None) -> Any:
+        self.committed.append(transcript)
+        return self
+
+    def on_user_turn_completed(self) -> None:
+        pass
+
+    def on_reply_generation(self, tools: list[Any]) -> list[Any]:
+        return tools
+
+    async def should_reply(self, chat_ctx: Any) -> bool:
+        return True
+
+    def on_agent_turn_committed(self, handle: Any) -> None:
+        pass
+
+
+async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG, on_error="block")
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        hooks = ObservingHooks()
+        session._turn_hooks = hooks  # type: ignore[assignment]
+        rt_session = model.active_session
+        assert await asyncio.wait_for(session.commit_user_turn(), timeout=5.0) == ""
+        for _ in range(50):
+            await asyncio.sleep(0)
+        # hooks that only observe (AMD) still get the turn, and the guardrail still holds
+        # the reply: without a transcript, on_error="block" applies
+        assert hooks.committed == [""]
+        assert rt_session.committed
+        assert rt_session.generate_reply_calls == 0
+
+
+@pytest.mark.parametrize("transcript, replies", [("hello there", 1), ("you idiot", 0)])
+async def test_manual_realtime_commit_with_an_stt_is_checked_when_turn_hooks_only_observe(
+    transcript: str, replies: int
+) -> None:
+    from livekit.agents import AgentSession, LanguageCode, stt
+
+    from .fake_realtime import FakeRealtimeModel, fake_capabilities
+    from .fake_stt import FakeSTT
+    from .fake_vad import FakeVAD
+
+    model = FakeRealtimeModel(
+        capabilities=fake_capabilities(turn_detection=False, user_transcription=False)
+    )
+    async with AgentSession(
+        llm=model, stt=FakeSTT(), vad=FakeVAD(), turn_handling={"turn_detection": "manual"}
+    ) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse() if ev.get("flag") else None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        hooks = ObservingHooks()
+        session._turn_hooks = hooks  # type: ignore[assignment]
+        rt_session = model.active_session
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        await recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(text=transcript, language=LanguageCode("en"))],
+            )
+        )
+        assert await asyncio.wait_for(session.commit_user_turn(), timeout=5.0) == transcript
+        await asyncio.sleep(2.0)  # virtual time: past the endpointing delay
+        # with an STT the end of the turn hands the transcript to the hooks, and the
+        # guardrail checks that transcript before the realtime model may reply
+        assert hooks.committed == [transcript]
+        assert rt_session.committed
+        assert rt_session.generate_reply_calls == replies
+
+
+async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("idiot"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+
+        def refuse(**kwargs: Any) -> None:
+            raise RuntimeError("the agent is draining")
+
+        monkeypatch.setattr(session, "generate_reply", refuse)
+        # the reply is scheduled after the check, so the error arrives with the result
+        with pytest.raises(RuntimeError, match="draining"):
+            await asyncio.wait_for(session.commit_user_turn(return_handle=True), timeout=5.0)

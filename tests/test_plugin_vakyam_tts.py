@@ -9,6 +9,7 @@ import pytest
 from websockets.asyncio import client
 
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, APITimeoutError
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.plugins.vakyam import TTS, tts as vakyam_tts
 from livekit.plugins.vakyam._utils import (
     http_stream_url,
@@ -278,7 +279,7 @@ async def test_keepalive_failure_does_not_log_websocket_exception_details(
 
     assert pool.removed is session
     debug.assert_called_once_with(
-        "Vakyam TTS keepalive failed (%s); evicting session", "RuntimeError"
+        "Vakyam TTS keepalive failed; evicting the session", extra={ATTR_ERROR_TYPE: "RuntimeError"}
     )
 
 

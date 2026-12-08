@@ -119,11 +119,18 @@ class RealtimeModel(_RealtimeModel):
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
-            logger.warning(f"{model} is deprecated, use {replacement} instead")
+            logger.warning(
+                "realtime model is deprecated",
+                extra={
+                    "model": model,
+                    "replacement_model": replacement,
+                    "hint": "use the replacement model",
+                },
+            )
         if is_given(inference_class):
             logger.warning(
                 "inference_class is deprecated and will be removed in v2.0. "
-                "It has no effect on realtime sessions."
+                "It has no effect on realtime sessions"
             )
 
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)

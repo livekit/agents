@@ -27,7 +27,12 @@ from livekit.agents import (
     function_tool,
     inference,
 )
-from livekit.agents.beta import Block, DecisionEvaluated, DecisionGuardrail, Steer
+from livekit.agents.beta import (
+    BlockResponse,
+    DecisionGuardrail,
+    GuardrailDecisionEvent,
+    SteerResponse,
+)
 from livekit.agents.llm import Choice, Decision, Probability, Score
 
 logger = logging.getLogger("decision-guardrail")
@@ -87,7 +92,7 @@ class SupportAgent(Agent):
         return "A supervisor will call the customer back within the hour."
 
 
-def _log(ev: DecisionEvaluated) -> None:
+def _log(ev: GuardrailDecisionEvent) -> None:
     # only the values: input_text is the conversation and may hold customer information
     values = {name: result.value for name, result in ev.response.results.items()}
     logger.info("%s: %s", ev.hook, values)
@@ -113,32 +118,36 @@ async def entrypoint(ctx: JobContext) -> None:
     # runs before each reply. With eager=True (the default) it re-evaluates on every final
     # transcript, so the result is usually ready when the user stops speaking
     @guardrail.on_user_turn(decisions=USER_TURN_DECISIONS)
-    def check_user_turn(ev: DecisionEvaluated) -> Block | Steer | None:
+    def check_user_turn(ev: GuardrailDecisionEvent) -> BlockResponse | SteerResponse | None:
         _log(ev)
         if ev.get("abusive", 0.0) > 0.8:
-            return Block(say="I want to help, but I can't continue if the call stays abusive.")
+            return BlockResponse(
+                say="I want to help, but I can't continue if the call stays abusive."
+            )
         if ev.get("topic") == "off_topic":
-            return Steer(
+            return SteerResponse(
                 "The user went off topic. Say briefly that you can only help with "
                 "Northwind travel, then ask how you can help with their trip."
             )
         if ev.get("frustration", 0.0) >= 2.5:
             # the tool runs before the LLM is asked, and the LLM then answers its result
-            return Steer(
+            return SteerResponse(
                 "The user is furious. Apologize and tell them what happens next.",
                 tool_calls="request_callback",
             )
         if ev.get("frustration", 0.0) >= 2:
-            return Steer("The user is frustrated. Apologize first and keep the reply short.")
+            return SteerResponse(
+                "The user is frustrated. Apologize first and keep the reply short."
+            )
         return None
 
     # runs on each sentence before it is spoken. on_error="block" keeps a sentence back
     # if it couldn't be checked in time
     @guardrail.on_agent_sentence(decisions=SENTENCE_DECISIONS, on_error="block")
-    def check_sentence(ev: DecisionEvaluated) -> Block | None:
+    def check_sentence(ev: GuardrailDecisionEvent) -> BlockResponse | None:
         _log(ev)
         if ev.get("promises_refund", 0.0) > 0.6:
-            return Block(
+            return BlockResponse(
                 say="Refunds depend on your fare, so let me check your booking before "
                 "I promise anything."
             )
@@ -146,7 +155,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # runs after each agent message; it can only observe
     @guardrail.on_agent_turn(decisions=REPLY_DECISIONS)
-    def score_reply(ev: DecisionEvaluated) -> None:
+    def score_reply(ev: GuardrailDecisionEvent) -> None:
         _log(ev)
 
     await session.start(agent=SupportAgent(), room=ctx.room)

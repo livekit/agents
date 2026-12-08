@@ -472,8 +472,9 @@ class SupervisedProc(ABC):
                 )
             except Exception as e:
                 logger.warning(
-                    f"failed to mark process as dead for prometheus: {e}",
+                    "failed to mark process as dead for prometheus",
                     extra=self.logging_extra(),
+                    exc_info=e,
                 )
 
         self._proc.close()
@@ -487,8 +488,8 @@ class SupervisedProc(ABC):
 
         if self._exitcode != 0 and not self._kill_sent:
             logger.error(
-                f"process exited with non-zero exit code {self.exitcode}",
-                extra=self.logging_extra(),
+                "process exited with a non-zero exit code",
+                extra={**self.logging_extra(), "exit_code": self.exitcode},
             )
 
     @log_exceptions(logger=logger)
@@ -635,8 +636,11 @@ class SupervisedProc(ABC):
 
                 if self._opts.memory_limit_mb > 0 and memory_mb > self._opts.memory_limit_mb:
                     logger.error(
-                        f"{self.process_kind} process exceeded memory limit, killing it",
-                        extra=self._memory_logging_extra(memory_mb, memory_metric),
+                        "process exceeded memory limit; terminating it",
+                        extra={
+                            **self._memory_logging_extra(memory_mb, memory_metric),
+                            "process_kind": self.process_kind,
+                        },
                     )
                     await self._send_dump_signal()
                     await self._send_kill_signal()
@@ -649,14 +653,12 @@ class SupervisedProc(ABC):
                         # nothing is terminated, so say so to avoid alarming operators.
                         advisory = self._opts.memory_limit_mb <= 0
                         logger.warning(
-                            f"{self.process_kind} process memory usage is above the"
-                            " warning threshold"
-                            + (
-                                " (advisory only, the process will not be terminated)"
-                                if advisory
-                                else ""
-                            ),
-                            extra=self._memory_logging_extra(memory_mb, memory_metric),
+                            "process memory exceeded its warning threshold",
+                            extra={
+                                **self._memory_logging_extra(memory_mb, memory_metric),
+                                "process_kind": self.process_kind,
+                                "advisory_only": advisory,
+                            },
                         )
 
             except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
@@ -664,9 +666,7 @@ class SupervisedProc(ABC):
                     return
 
                 logger.warning(
-                    "failed to get memory info for process: %s",
-                    e,
-                    extra=self.logging_extra(),
+                    "failed to get memory info for process", extra=self.logging_extra(), exc_info=e
                 )
                 # don't bother rechecking if we cannot get process info
                 return
@@ -675,7 +675,7 @@ class SupervisedProc(ABC):
                     return
 
                 logger.exception(
-                    "Error in memory monitoring task",
+                    "error in memory monitoring task",
                     extra=self.logging_extra(),
                 )
 

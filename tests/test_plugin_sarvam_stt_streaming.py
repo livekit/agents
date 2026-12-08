@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -68,6 +70,7 @@ def _make_stream(
     stream._flush_observed = False
     stream._stream_started_at = stt_streaming.time.time()
     stream._audio_position = 0.0
+    stream._keepalive_silence = []
     stream._last_audio_sent_at = stt_streaming.time.monotonic()
     stream._audio_duration_collector = stt_streaming.PeriodicCollector(
         callback=stt_streaming.RealtimeSpeechStream._on_audio_duration_report.__get__(
@@ -1041,7 +1044,7 @@ async def test_streaming_logs_include_server_request_id_after_session_begin(
     assert len(partial_records) == 1
     assert partial_records[0].request_id == "srv_custom-id_v9"
     assert partial_records[0].session_id == "sess_4594d4503cd4"
-    assert partial_records[0].raw_data["text"] == "नमस्ते"
+    assert getattr(partial_records[0], "lk.pii.event_payload")["text"] == "नमस्ते"
 
 
 @pytest.mark.asyncio
@@ -1072,7 +1075,11 @@ async def test_streaming_logs_partial_and_final_transcripts(
 
     messages = [record.getMessage() for record in caplog.records]
     assert "Sarvam realtime STT transcript.partial" in messages
-    assert "Sarvam realtime STT transcript.final" in messages
+    assert any(
+        record.getMessage() == "received a Sarvam realtime STT event"
+        and record.event == "transcript.final"
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -1094,7 +1101,8 @@ async def test_streaming_info_logs_essential_data_without_raw_payload(
     info_records = [
         record
         for record in caplog.records
-        if record.getMessage() == "Sarvam realtime STT transcript.final"
+        if record.getMessage() == "received a Sarvam realtime STT event"
+        and record.event == "transcript.final"
     ]
     assert len(info_records) == 1
     assert not hasattr(info_records[0], "text")
@@ -1112,8 +1120,8 @@ async def test_streaming_info_logs_essential_data_without_raw_payload(
         if record.getMessage() == "Sarvam realtime STT raw event"
     ]
     assert len(debug_records) == 1
-    assert debug_records[0].raw_data == final_payload
-    assert debug_records[0].raw_data["text"] == "hello"
+    assert getattr(debug_records[0], "lk.pii.event_payload") == final_payload
+    assert getattr(debug_records[0], "lk.pii.event_payload")["text"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -1327,7 +1335,7 @@ async def test_streaming_error_handling_distinguishes_fatal_and_non_fatal() -> N
 
 
 @pytest.mark.asyncio
-async def test_streaming_error_logs_include_raw_sarvam_payload(
+async def test_streaming_error_logs_protect_provider_text_and_payload(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     stream = _make_stream()
@@ -1341,11 +1349,15 @@ async def test_streaming_error_logs_include_raw_sarvam_payload(
     }
 
     with caplog.at_level(logging.DEBUG, logger=stt_streaming.logger.name):
-        with pytest.raises(APIStatusError):
+        with pytest.raises(APIStatusError) as caught:
             await stream._handle_message(raw_error)
+    assert caught.value.status_code == 1003
+    assert caught.value.request_id == "req_123"
 
     info_records = [
-        record for record in caplog.records if record.getMessage() == "Sarvam realtime STT error"
+        record
+        for record in caplog.records
+        if record.getMessage() == "received a Sarvam realtime STT error"
     ]
     assert len(info_records) == 1
     assert info_records[0].error_code == "invalid_subscription_key"
@@ -1358,17 +1370,10 @@ async def test_streaming_error_logs_include_raw_sarvam_payload(
         if record.getMessage() == "Sarvam realtime STT raw event"
     ]
     assert len(raw_records) == 1
-    assert raw_records[0].raw_data == raw_error
+    assert getattr(raw_records[0], "lk.pii.event_payload") == raw_error
 
-    error_records = [
-        record
-        for record in caplog.records
-        if record.getMessage() == "Fatal Sarvam realtime STT error"
-    ]
-    assert len(error_records) == 1
-    assert error_records[0].request_id == "req_123"
-    assert error_records[0].error_code == "invalid_subscription_key"
-    assert error_records[0].raw_message == raw_error
+    assert getattr(info_records[0], "lk.pii.error") == raw_error["message"]
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1487,7 +1492,7 @@ async def test_streaming_process_messages_logs_realtime_rejection_close(
 
 
 @pytest.mark.asyncio
-async def test_streaming_connect_logs_handshake_failure(
+async def test_streaming_connect_propagates_handshake_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     stream = _make_stream()
@@ -1504,17 +1509,11 @@ async def test_streaming_connect_logs_handshake_failure(
     stream._session = SimpleNamespace(ws_connect=_raise_response_error)
 
     with caplog.at_level(logging.ERROR, logger=stt_streaming.logger.name):
-        with pytest.raises(stt_streaming.aiohttp.ClientResponseError):
+        with pytest.raises(stt_streaming.aiohttp.ClientResponseError) as caught:
             await stream._connect_ws()
 
-    records = [
-        record
-        for record in caplog.records
-        if record.getMessage() == "Sarvam realtime STT WebSocket handshake failed"
-    ]
-    assert len(records) == 1
-    assert records[0].status_code == 403
-    assert "API-SUBSCRIPTION-KEY" not in getattr(records[0], "lk.pii.url")
+    assert caught.value.status == 403
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -2177,7 +2176,7 @@ async def test_config_updated_log_keeps_applied_values_under_a_pii_key(
         await stream._handle_message(
             {"event": "config.updated", "applied": ["keyterms=['Vistaar']", "mode=translate"]}
         )
-    record = next(r for r in caplog.records if "config.updated" in r.getMessage())
+    record = next(r for r in caplog.records if getattr(r, "event", None) == "config.updated")
     assert not hasattr(record, "applied")
     assert getattr(record, "lk.pii.applied") == ["keyterms=['Vistaar']", "mode=translate"]
     assert record.applied_keys == ["keyterms", "mode"]
@@ -2293,3 +2292,194 @@ async def test_keepalive_stays_quiet_while_audio_flows() -> None:
     assert bytes(1600) * 6 == b"".join(audio)  # only the pushed audio, no extra silence
     stream._input_ch.close()
     await asyncio.wait_for(task, timeout=1.0)
+
+
+class _ClockWS:
+    """Scripted Sarvam socket whose clock is the seconds of audio it has received."""
+
+    def __init__(self, send_delay: float = 0.0) -> None:
+        self.closed = False
+        self.close_code: int | None = None
+        self.received = 0.0
+        self._send_delay = send_delay
+        self._inbox: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def send_bytes(self, payload: bytes) -> None:
+        if self._send_delay:
+            await asyncio.sleep(self._send_delay)
+        self.received += len(payload) / 2 / 16000
+
+    async def send_str(self, payload: str) -> None:
+        return None
+
+    async def receive(self) -> Any:
+        return await self._inbox.get()
+
+    async def ping(self, *_: object) -> None:
+        self._inbox.put_nowait(
+            stt_streaming.aiohttp.WSMessage(stt_streaming.aiohttp.WSMsgType.PONG, b"", None)
+        )
+
+    async def pong(self, *_: object) -> None:
+        return None
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._inbox.put_nowait(
+                stt_streaming.aiohttp.WSMessage(stt_streaming.aiohttp.WSMsgType.CLOSED, None, None)
+            )
+
+    def emit(self, **event: Any) -> None:
+        self._inbox.put_nowait(
+            stt_streaming.aiohttp.WSMessage(
+                stt_streaming.aiohttp.WSMsgType.TEXT, json.dumps(event), None
+            )
+        )
+
+    def emit_utterance(
+        self, start_s: float | None, end_s: float | None, *, final_first: bool = False
+    ) -> None:
+        """Script one utterance, with Sarvam's times when given."""
+        final: dict[str, Any] = {"event": "transcript.final", "utterance_idx": 0, "text": "हाँ"}
+        if start_s is not None and end_s is not None:
+            final.update(start_s=start_s, end_s=end_s)
+        self.emit(event="vad.speech_start", utterance_idx=0)
+        if final_first:
+            self.emit(**final)
+        self.emit(event="vad.speech_end", utterance_idx=0)
+        if not final_first:
+            self.emit(**final)
+
+
+class _ClockSession:
+    def __init__(self, send_delay: float = 0.0, connect_delay: float = 0.0) -> None:
+        self.sockets: list[_ClockWS] = []
+        self._send_delay = send_delay
+        self._connect_delay = connect_delay
+
+    async def ws_connect(self, *_: object, **__: object) -> _ClockWS:
+        await asyncio.sleep(self._connect_delay)
+        ws = _ClockWS(self._send_delay)
+        self.sockets.append(ws)
+        return ws
+
+
+def _speech_frame(ms: int = 20) -> stt_streaming.rtc.AudioFrame:
+    samples = 16 * ms
+    return stt_streaming.rtc.AudioFrame(
+        data=np.full(samples, 1000, dtype=np.int16).tobytes(),
+        sample_rate=16000,
+        num_channels=1,
+        samples_per_channel=samples,
+    )
+
+
+async def _speak(stream: stt_streaming.RealtimeSpeechStream, seconds: float) -> None:
+    """Push audio the way a live track does: each 20 ms frame right after it is captured."""
+    for _ in range(round(seconds / 0.02)):
+        await asyncio.sleep(0.02)
+        stream.push_frame(_speech_frame())
+
+
+async def _until(predicate: Callable[[], bool]) -> None:
+    for _ in range(100_000):
+        if predicate():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("condition never became true")
+
+
+@contextlib.asynccontextmanager
+async def _clock_stream(
+    session: _ClockSession, *, stt: stt_streaming.STTRealtime | None = None
+) -> AsyncIterator[tuple[stt_streaming.RealtimeSpeechStream, list[Any]]]:
+    if stt is None:
+        stt = stt_streaming.STTRealtime(api_key="sk_test", model="saaras:v4", language="hi-IN")
+        stt._session = session  # type: ignore[assignment]
+    stream = stt.stream()
+    events: list[Any] = []
+
+    async def _collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    try:
+        yield stream, events
+    finally:
+        await stream.aclose()
+        collector.cancel()
+        with contextlib.suppress(BaseException):
+            await collector
+
+
+async def _final_speech(events: list[Any]) -> Any:
+    def _finals() -> list[Any]:
+        return [e for e in events if e.type == stt_streaming.stt.SpeechEventType.FINAL_TRANSCRIPT]
+
+    await _until(lambda: bool(_finals()))
+    return _finals()[0].alternatives[0]
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("start_s", "end_s", "start", "end"),
+    [
+        # speech after keepalive silence: Sarvam's times include it, the input doesn't
+        (1.1, 2.1, 1.0, 2.0),
+        # an end Sarvam places inside the silence is where the input stopped
+        (0.5, 1.05, 0.5, 1.0),
+        # a start Sarvam places inside it (VAD pre-roll) is where the input resumed
+        (1.07, 2.1, 1.0, 2.0),
+    ],
+    ids=["after_keepalive", "end_in_keepalive", "start_in_keepalive"],
+)
+async def test_keepalive_silence_is_removed_from_speech_times(
+    start_s: float, end_s: float, start: float, end: float
+) -> None:
+    # The mute itself isn't on Sarvam's clock either; placing input gaps on the session
+    # timeline is left to the base class. These times count input audio only.
+    session = _ClockSession()
+    async with _clock_stream(session) as (stream, events):
+        await _speak(stream, 1.0)
+        await asyncio.sleep(70.0)  # two keepalives go out during the mute
+        await _speak(stream, 1.0)
+        ws = session.sockets[0]
+        await _until(lambda: ws.received >= 2.1 - 1e-9)
+        assert ws.received == pytest.approx(2.1)  # 2 s of input and 0.1 s of keepalive
+
+        ws.emit_utterance(start_s, end_s)
+        speech = await _final_speech(events)
+
+        assert speech.start_time == pytest.approx(start, abs=0.03)
+        assert speech.end_time == pytest.approx(end, abs=0.03)
+
+
+@pytest.mark.virtual_time
+async def test_keepalive_silence_is_removed_from_the_speech_end_fallback() -> None:
+    session = _ClockSession()
+    async with _clock_stream(session) as (stream, events):
+        await _speak(stream, 1.0)
+        await asyncio.sleep(70.0)
+        await _speak(stream, 1.0)
+        ws = session.sockets[0]
+        await _until(lambda: ws.received >= 2.1 - 1e-9)
+
+        ws.emit_utterance(None, None)  # no start_s/end_s: the end is the audio sent
+        speech = await _final_speech(events)
+
+        assert speech.end_time == pytest.approx(2.0, abs=0.03)
+
+
+def test_input_audio_time_skips_keepalive_silence() -> None:
+    stream = _make_stream()
+    # a keepalive before the first frame, then one after 1 s of input
+    stream._keepalive_silence = [(0.0, 0.05), (1.05, 0.05)]
+
+    assert stream._input_audio_time(0.0) == 0.0
+    assert stream._input_audio_time(0.03) == pytest.approx(0.0)
+    assert stream._input_audio_time(0.55) == pytest.approx(0.5)
+    assert stream._input_audio_time(1.05) == pytest.approx(1.0)
+    assert stream._input_audio_time(1.08) == pytest.approx(1.0)
+    assert stream._input_audio_time(2.1) == pytest.approx(2.0)

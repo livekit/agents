@@ -14,6 +14,8 @@ import aiohttp
 from pydantic import BaseModel, ValidationError
 from typing_extensions import NotRequired
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import tts, utils
 from .._exceptions import (
     APIConnectionError,
@@ -224,6 +226,18 @@ class DeepgramOptions(TypedDict, total=False):
     mip_opt_out: bool  # always True for LiveKit Inference; the passed value is ignored
 
 
+class RimeCustomLexiconEntry(TypedDict):
+    """A Rime Coda pronunciation override, matched as a whole word or phrase, ignoring case.
+
+    See https://docs.rime.ai/platform/phoneme-control for the format.
+    """
+
+    spelling: str
+    """The word or phrase as Coda reads it, e.g. ``Doctor`` rather than ``Dr.``."""
+    pronunciation: str
+    """X-SAMPA phonemes separated by spaces, e.g. ``h E . " l oU``."""
+
+
 class RimeOptions(TypedDict, total=False):
     """Rime-specific WebSocket JSON query parameters.
     See: https://docs.rime.ai/api-reference/endpoint/websockets-json
@@ -234,6 +248,7 @@ class RimeOptions(TypedDict, total=False):
     phonemize_between_brackets: bool  # default False
     inline_speed_alpha: str  # comma-separated speed factors for [bracketed] words
     no_text_normalization: bool  # default False
+    custom_lexicon: list[RimeCustomLexiconEntry]  # coda only, up to 500 entries
 
 
 class InworldOptions(TypedDict, total=False):
@@ -987,7 +1002,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Gateway message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit TTS message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 data: dict[str, Any] = json.loads(msg.data)
@@ -1014,7 +1032,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             "ignoring invalid fallback activation notice",
                             extra={
                                 "session_id": data.get("session_id"),
-                                "lk.pii.error": str(e),
+                                ATTR_LK_ERROR: str(e),
                             },
                         )
                         continue
