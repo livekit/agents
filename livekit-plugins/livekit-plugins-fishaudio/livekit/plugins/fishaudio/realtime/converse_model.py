@@ -159,7 +159,7 @@ class _Cut:
     created_at: float
 
 
-class RealtimeModel(llm.RealtimeModel):
+class ConverseModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
@@ -262,7 +262,7 @@ class RealtimeModel(llm.RealtimeModel):
             conn_options=conn_options,
         )
         self._http_session = http_session
-        self._sessions = weakref.WeakSet[RealtimeSession]()
+        self._sessions = weakref.WeakSet[ConverseSession]()
 
     @property
     def model(self) -> str:
@@ -277,9 +277,9 @@ class RealtimeModel(llm.RealtimeModel):
             self._http_session = utils.http_context.http_session()
         return self._http_session
 
-    def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
+    def session(self, *, turn_detection_disabled: bool = False) -> ConverseSession:
         # turn detection is what the Duplex API is; it cannot be turned off
-        session = RealtimeSession(self)
+        session = ConverseSession(self)
         self._sessions.add(session)
         return session
 
@@ -320,10 +320,10 @@ def _resolve_llm(model: llm.LLM | str) -> llm.LLM:
     return inference.LLM(model)
 
 
-class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_received"]]):
-    def __init__(self, realtime_model: RealtimeModel) -> None:
+class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_received"]]):
+    def __init__(self, realtime_model: ConverseModel) -> None:
         super().__init__(realtime_model)
-        self._realtime_model: RealtimeModel = realtime_model
+        self._realtime_model: ConverseModel = realtime_model
         self._opts = realtime_model._opts
         self._llm = realtime_model._llm
 
@@ -377,7 +377,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
         self._main_atask = asyncio.create_task(self._main_task(), name="fishaudio-realtime")
 
-    # -- RealtimeSession ---------------------------------------------------------------
+    # -- ConverseSession ---------------------------------------------------------------
 
     @property
     def chat_ctx(self) -> llm.ChatContext:

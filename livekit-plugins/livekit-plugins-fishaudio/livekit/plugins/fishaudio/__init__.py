@@ -8,7 +8,7 @@ Environment variables used:
 
 from livekit.agents import Plugin
 
-from . import converse
+from . import realtime
 from .log import logger
 from .models import (
     ConverseLanguages,
@@ -36,7 +36,7 @@ __all__ = [
     "MP3Bitrate",
     "OpusBitrate",
     "ConverseLanguages",
-    "converse",
+    "realtime",
     "__version__",
 ]
 

@@ -64,14 +64,14 @@ session = AgentSession(
 
 ### Converse (Duplex API)
 
-`fishaudio.converse.RealtimeModel` runs a conversation on Fish Audio's [Duplex API](https://docs.fish.audio/features/duplex-api) with the Live 3 model. Fish Audio listens, detects turns and interruptions, and speaks. The `llm` you pass writes the replies, so instructions, chat context and tools work as with any LLM:
+`fishaudio.realtime.ConverseModel` runs a conversation on Fish Audio's [Duplex API](https://docs.fish.audio/features/duplex-api) with the Live 3 model. Fish Audio listens, detects turns and interruptions, and speaks. The `llm` you pass writes the replies, so instructions, chat context and tools work as with any LLM:
 
 ```python
 from livekit.agents import AgentSession
 from livekit.plugins import fishaudio
 
 session = AgentSession(
-    llm=fishaudio.converse.RealtimeModel(
+    llm=fishaudio.realtime.ConverseModel(
         llm="google/gemma-4-31b-it",  # a LiveKit Inference model, or any llm.LLM
     ),
 )

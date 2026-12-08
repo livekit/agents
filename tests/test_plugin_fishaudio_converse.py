@@ -11,8 +11,8 @@ import pytest
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm, utils
 from livekit.agents.utils.aio.channel import ChanEmpty
-from livekit.plugins.fishaudio.converse import RealtimeModel, RealtimeSession
-from livekit.plugins.fishaudio.converse.realtime_model import (
+from livekit.plugins.fishaudio.realtime import ConverseModel, ConverseSession
+from livekit.plugins.fishaudio.realtime.converse_model import (
     _FRAME_BYTES,
     _MAX_UNSENT_AUDIO_FRAMES,
     SAMPLE_RATE,
@@ -33,7 +33,7 @@ _UNHEARD = " Anything else?"
 class _Harness:
     """A session with no connection: events go in by hand, frames come out of a channel."""
 
-    def __init__(self, session: RealtimeSession) -> None:
+    def __init__(self, session: ConverseSession) -> None:
         self.session = session
         self.sent: utils.aio.Chan[dict[str, Any]] = utils.aio.Chan()
         self.generations: list[llm.GenerationCreatedEvent] = []
@@ -89,15 +89,15 @@ def _response(input: str, content: str, **kwargs: Any) -> FakeLLMResponse:
 
 @pytest.fixture
 async def make_harness(monkeypatch: pytest.MonkeyPatch):
-    async def _no_connection(self: RealtimeSession) -> None:
+    async def _no_connection(self: ConverseSession) -> None:
         return None
 
-    monkeypatch.setattr(RealtimeSession, "_main_task", _no_connection)
-    sessions: list[RealtimeSession] = []
+    monkeypatch.setattr(ConverseSession, "_main_task", _no_connection)
+    sessions: list[ConverseSession] = []
 
     def _make(*responses: FakeLLMResponse, **model_kwargs: Any) -> _Harness:
         fake_llm = FakeLLM(fake_responses=list(responses))
-        model = RealtimeModel(
+        model = ConverseModel(
             llm=fake_llm, api_key="test-key", http_session=MagicMock(), **model_kwargs
         )
         session = model.session()
@@ -989,16 +989,16 @@ async def test_session_start_frame_leaves_language_to_fish_audio(make_harness):
 
 def test_backchannel_strength_out_of_range_is_rejected():
     with pytest.raises(ValueError):
-        RealtimeModel(llm=FakeLLM(), api_key="test", backchannel_strength=11)
+        ConverseModel(llm=FakeLLM(), api_key="test", backchannel_strength=11)
 
 
 def test_playback_delay_out_of_range_is_rejected():
     with pytest.raises(ValueError):
-        RealtimeModel(llm=FakeLLM(), api_key="test", playback_delay_ms=2001)
+        ConverseModel(llm=FakeLLM(), api_key="test", playback_delay_ms=2001)
 
 
 def test_model_is_named_after_live_3():
-    model = RealtimeModel(llm=FakeLLM(), api_key="test")
+    model = ConverseModel(llm=FakeLLM(), api_key="test")
 
     assert model.model == "live-3"
 
@@ -1037,10 +1037,10 @@ def test_text_rules_prompt_follows_the_session_rules():
 # ---------------------------------------------------------------------------
 
 
-def _connecting_session(monkeypatch: pytest.MonkeyPatch, run_connection: Any) -> RealtimeSession:
-    monkeypatch.setattr(RealtimeSession, "_run_connection", run_connection)
+def _connecting_session(monkeypatch: pytest.MonkeyPatch, run_connection: Any) -> ConverseSession:
+    monkeypatch.setattr(ConverseSession, "_run_connection", run_connection)
     conn_options = APIConnectOptions(max_retry=2, retry_interval=0.5)
-    model = RealtimeModel(
+    model = ConverseModel(
         llm=FakeLLM(), api_key="test-key", http_session=MagicMock(), conn_options=conn_options
     )
     return model.session()
@@ -1079,11 +1079,11 @@ class _StalledWebSocket:
 async def test_caller_audio_does_not_pile_up_behind_a_stalled_connection(monkeypatch):
     ws = _StalledWebSocket()
 
-    async def _connect_ws(self: RealtimeSession) -> Any:
+    async def _connect_ws(self: ConverseSession) -> Any:
         return ws
 
-    monkeypatch.setattr(RealtimeSession, "_connect_ws", _connect_ws)
-    model = RealtimeModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
     session = model.session()
 
     await ws.stalled.wait()
@@ -1109,7 +1109,7 @@ async def test_caller_audio_does_not_pile_up_behind_a_stalled_connection(monkeyp
 async def test_session_survives_any_number_of_dropped_connections(monkeypatch):
     connections = 0
 
-    async def _run_connection(self: RealtimeSession) -> None:
+    async def _run_connection(self: ConverseSession) -> None:
         nonlocal connections
         connections += 1
         self._handle_event({"type": "session.started", "session_id": f"s{connections}"})
@@ -1136,7 +1136,7 @@ async def test_session_survives_any_number_of_dropped_connections(monkeypatch):
 async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeypatch):
     connections = 0
 
-    async def _run_connection(self: RealtimeSession) -> None:
+    async def _run_connection(self: ConverseSession) -> None:
         nonlocal connections
         connections += 1
         self._handle_event({"type": "session.started", "session_id": f"s{connections}"})
@@ -1160,7 +1160,7 @@ async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeyp
 
 
 async def test_refused_session_fails_for_good(monkeypatch):
-    async def _run_connection(self: RealtimeSession) -> None:
+    async def _run_connection(self: ConverseSession) -> None:
         raise APIStatusError("Fish Audio refused the session", status_code=4400, retryable=False)
 
     session = _connecting_session(monkeypatch, _run_connection)
