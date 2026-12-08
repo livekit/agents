@@ -187,6 +187,40 @@ async def test_multi_mode():
     assert "custom chunk" in combined  # From StreamWriter
 
 
+def build_parent_graph():
+    """Graph that runs the combined graph as a subgraph node."""
+    graph = StateGraph(CustomState)
+    graph.add_node("inner", build_combined_graph())
+    graph.add_edge(START, "inner")
+    graph.add_edge("inner", END)
+    return graph.compile()
+
+
+@pytest.mark.asyncio
+async def test_multi_mode_with_subgraphs():
+    """With subgraphs=True, multi-mode items are (namespace, mode, data)."""
+    adapter = LLMAdapter(build_parent_graph(), subgraphs=True, stream_mode=["messages", "custom"])
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    combined = "".join(await collect_chunks(adapter.chat(chat_ctx=chat_ctx)))
+
+    assert "LLM" in combined
+    assert "custom chunk" in combined
+
+
+@pytest.mark.asyncio
+async def test_custom_mode_with_subgraphs():
+    """With subgraphs=True, single-mode items are (namespace, data)."""
+    adapter = LLMAdapter(build_parent_graph(), subgraphs=True, stream_mode="custom")
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert chunks == ["custom chunk"]
+
+
 # --- Tests: validation ---
 
 
