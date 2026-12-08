@@ -618,6 +618,16 @@ def test_not_connected_warning_when_connect_never_called() -> None:
     assert "never invoked" in _not_connected_warning(0.0, 110.0)
 
 
+def test_not_connected_warning_when_connect_was_called_late() -> None:
+    # the entrypoint spent 9.5 s on its own work before it called connect()
+    msg = _not_connected_warning(109.5, 110.0)
+    assert "called only 0.5s ago" in msg
+    assert "never invoked" not in msg
+    assert "has not succeeded" not in msg
+    # at the threshold, the wait counts as a slow connection
+    assert "has not succeeded" in _not_connected_warning(108.0, 110.0)
+
+
 async def test_not_connected_warning_while_connect_is_still_running() -> None:
     # the first connection attempt hangs, as when the server drops it and the SDK waits
     # out its timeout before retrying

@@ -852,17 +852,28 @@ def _record_dispatch_timeline(
         span.add_event("job_started_on_server", timestamp=int(started * 1e9))
 
 
+# a connect() that is younger than this is not evidence of a slow connection
+_RECENT_CONNECT_CALL_SECONDS = 2.0
+
+
 def _not_connected_warning(connect_called_mono: float, now_mono: float) -> str:
     """The warning for a job whose room connection is not up 10 s after job_entry.
 
     connect() may have been called and still be running, e.g. while the first
     connection attempt times out and is retried. It may also have raised, with the
-    entrypoint still running.
+    entrypoint still running. A connect() called only moments ago says nothing about
+    the connection: the entrypoint was slow to call it.
     """
     msg = "the room connection was not established within 10 seconds after calling job_entry. "
     if connect_called_mono > 0:
+        elapsed = now_mono - connect_called_mono
+        if elapsed < _RECENT_CONNECT_CALL_SECONDS:
+            return msg + (
+                f"job_ctx.connect() was called only {elapsed:.1f}s ago, "
+                "so most of that time passed in the entrypoint before connect() was called"
+            )
         return msg + (
-            f"job_ctx.connect() was called {now_mono - connect_called_mono:.1f}s ago but has not succeeded, "  # noqa: E501
+            f"job_ctx.connect() was called {elapsed:.1f}s ago but has not succeeded, "
             "so the connection to LiveKit is slow, is being retried, or failed"
         )
     return msg + (
