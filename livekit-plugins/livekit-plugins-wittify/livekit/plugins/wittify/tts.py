@@ -97,7 +97,7 @@ _CLAUSE_BREAK = re.compile(r"[,;:،؛]+(?=\s)")
 
 # Server error codes that mean the request itself is wrong, so retrying the
 # same text can only fail again.
-_REQUEST_ERRORS = frozenset({"text_too_long", "bad_request"})
+_REQUEST_ERRORS = frozenset({"text_too_long", "bad_request", "unknown_voice"})
 
 
 def _report(event: str, level: int, **fields: Any) -> None:
@@ -195,9 +195,11 @@ class TTS(tts.TTS):
         Args:
             voice: The voice to speak with. Left to the server's default voice
                 when ``None``. The voices your key can use are listed in
-                ``server_voices`` once a connection is open; a voice the
-                server does not offer falls back to its default rather than
-                failing the reply.
+                ``server_voices`` once a connection is open. A voice the
+                server does not offer is never replaced by another one: it
+                fails with a non-retryable ``APIStatusError`` that lists the
+                available voices, logged at ``prewarm()``, raised by
+                ``wait_until_ready()``, and raised by every reply.
             api_key: Your Wittify TTS API key, created at
                 https://app.wittify.ai/en/api-management/api-keys. Falls back
                 to the ``WITTIFY_TTS_API_KEY`` environment variable.
@@ -297,13 +299,17 @@ class TTS(tts.TTS):
 
         Args:
             voice: The voice to speak with, or ``None`` for the server's default.
+
+        Raises:
+            ValueError: The server has announced its voices and ``voice`` is not
+                one of them. The current voice is kept.
         """
         if not is_given(voice):
             return
-        self._opts.voice = voice or None
         voices = self._server_voices
-        if self._opts.voice and voices and self._opts.voice not in voices:
-            self._drop_voice("update")
+        if voice and voices and voice not in voices:
+            raise ValueError(_unknown_voice_message(voice, voices))
+        self._opts.voice = voice or None
 
     # ── connections ──────────────────────────────────────────────────────────
 
@@ -400,15 +406,27 @@ class TTS(tts.TTS):
         voices = info.get("voices")
         if isinstance(voices, list) and voices:
             self._server_voices = tuple(str(v) for v in voices)
-            if self._opts.voice not in self._server_voices:
-                self._drop_voice("ready_frame")
+            voice = self._opts.voice
+            if voice and voice not in self._server_voices:
+                # Logged here so a typo shows up when the session starts
+                # (prewarm), not only on the first reply; every reply raises.
+                _report(
+                    "tts.unknown_voice",
+                    logging.ERROR,
+                    voice=voice,
+                    available=",".join(self._server_voices),
+                )
         return ws
 
-    def _drop_voice(self, where: str) -> None:
-        """Fall back to the server's default voice rather than fail every reply."""
-        if self._opts.voice:
-            _report("tts.voice_fallback", logging.WARNING, voice=self._opts.voice, where=where)
-            self._opts.voice = None
+    def _check_voice(self) -> None:
+        """Raise if the configured voice is one the server does not offer.
+
+        Never falls back to another voice: for a dialect-specific product a
+        different voice on a live call is worse than a clear failure.
+        """
+        voice, voices = self._opts.voice, self._server_voices
+        if voice and voices and voice not in voices:
+            raise APIStatusError(_unknown_voice_message(voice, voices), status_code=400)
 
     async def _close_ws(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         # The pool calls this under its connect lock, right in front of the
@@ -533,13 +551,21 @@ class TTS(tts.TTS):
         self._reconnect_soon()
 
     async def wait_until_ready(self) -> None:
-        """Open a pooled connection now and wait for it. Failures are logged,
-        not raised; the next turn connects on its own."""
+        """Open a pooled connection now and wait for it.
+
+        Connection failures are logged, not raised; the next turn connects on
+        its own.
+
+        Raises:
+            APIStatusError: The configured voice is not one the server offers.
+        """
         try:
             async with self._connection(timeout=10):
                 pass
         except Exception as e:
             logger.warning("Wittify TTS prewarm failed, will connect on demand: %s", e)
+            return
+        self._check_voice()
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -651,8 +677,11 @@ def _check_frame(
     return event
 
 
-class _UnknownVoiceError(APIConnectionError):
-    """Retryable: the voice is dropped before the retry."""
+def _unknown_voice_message(voice: str, voices: tuple[str, ...]) -> str:
+    return (
+        f"Wittify TTS has no voice {voice!r}. Available voices: {', '.join(voices)}. "
+        f"Pass one of them, or voice=None for the server's default."
+    )
 
 
 def _server_error(event: dict[str, Any]) -> APIError:
@@ -661,13 +690,11 @@ def _server_error(event: dict[str, Any]) -> APIError:
     error: APIError
     if code in _REQUEST_ERRORS:
         error = APIStatusError(detail, status_code=400, request_id=event.get("request_id"))
-    elif code == "unknown_voice":
-        error = _UnknownVoiceError(detail)
     else:
         error = APIConnectionError(detail)
     _report(
         "tts.server_error",
-        logging.WARNING if isinstance(error, _UnknownVoiceError) else logging.ERROR,
+        logging.ERROR,
         code=code,
         retryable=error.retryable,
         request_id=event.get("request_id"),
@@ -864,11 +891,13 @@ class SynthesizeStream(tts.SynthesizeStream):
             batch_chars=self._tts._opts.batch_chars,
         )
 
+        self._tts._check_voice()  # without a socket, once the voices are known
         acquire_started = time.perf_counter()
         async with self._tts._connection(timeout=timeout) as ws:
             # Reported in TTSMetrics, so a reconnect shows up as TTS time.
             self._acquire_time = time.perf_counter() - acquire_started
             self._connection_reused = self._tts._pool.last_connection_reused
+            self._tts._check_voice()  # the first connection announces the voices
             output_emitter.initialize(
                 request_id=request_id,
                 sample_rate=self._tts.sample_rate,
@@ -987,11 +1016,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             segment_open = True
                             segment_started = time.perf_counter()
                         elif kind == "error":
-                            error = _server_error(event)
-                            if isinstance(error, _UnknownVoiceError):
-                                # Retried by the framework, without the voice.
-                                self._tts._drop_voice("request")
-                            raise error
+                            raise _server_error(event)
                         elif kind == "end":
                             segment_open = False
                             _log_segment_done(pending.popleft(), segment_started, event)
@@ -1027,10 +1052,12 @@ class ChunkedStream(tts.ChunkedStream):
         request_id = utils.shortuuid()
         text = self._input_text.strip()
 
+        self._tts._check_voice()
         acquire_started = time.perf_counter()
         async with self._tts._connection(timeout=self._conn_options.timeout) as ws:
             self._acquire_time = time.perf_counter() - acquire_started
             self._connection_reused = self._tts._pool.last_connection_reused
+            self._tts._check_voice()
             output_emitter.initialize(
                 request_id=request_id,
                 sample_rate=self._tts.sample_rate,
@@ -1045,13 +1072,9 @@ class ChunkedStream(tts.ChunkedStream):
             for piece in _split_long(text, self._tts._max_text_chars):
                 piece_id = utils.shortuuid()
                 await _send(ws, self._tts._build_request(piece_id, piece))
-                try:
-                    audio_bytes += await _receive_segment(
-                        ws, piece_id, output_emitter, timeout=self._conn_options.timeout
-                    )
-                except _UnknownVoiceError:
-                    self._tts._drop_voice("request")
-                    raise  # retried by the framework, without the voice
+                audio_bytes += await _receive_segment(
+                    ws, piece_id, output_emitter, timeout=self._conn_options.timeout
+                )
             output_emitter.flush()
 
         if not audio_bytes:

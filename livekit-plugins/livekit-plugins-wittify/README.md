@@ -46,9 +46,18 @@ session = AgentSession(
 ```
 
 Leave `voice` out to use the server's default voice (`saud`). Once a connection
-is open, `tts.server_voices` lists the voices your key can use. A voice the
-server does not offer falls back to the default voice instead of failing the
-reply.
+is open, `tts.server_voices` lists the voices your key can use.
+
+A voice name the server doesn't offer (a typo, say) is never replaced by a
+different voice. It fails with a clear, non-retryable error that lists the
+available voices: logged when the session starts (`prewarm()`), raised by
+`await tts.wait_until_ready()`, and raised by every reply. To catch it at
+startup, await `wait_until_ready()` before taking calls:
+
+```python
+tts = wittify.TTS(voice="saud")
+await tts.wait_until_ready()  # raises if "saud" isn't one of your voices
+```
 
 ### Voices
 

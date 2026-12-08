@@ -254,15 +254,25 @@ def test_voice_is_sent_only_when_set() -> None:
     assert "voice" not in tts._build_request("r3", "x")
 
 
-def test_update_options_drops_a_voice_the_server_did_not_announce() -> None:
+def test_update_options_rejects_a_voice_the_server_did_not_announce() -> None:
     tts = _make_tts(voice="layla")
     tts._server_voices = ("layla", "omar")
-    tts.update_options(voice="nobody")
-    assert tts.voice is None
+    with pytest.raises(ValueError, match="no voice 'nobody'.*layla, omar"):
+        tts.update_options(voice="nobody")
+    assert tts.voice == "layla"  # unchanged, never silently swapped
     tts.update_options(voice="omar")
     assert tts.voice == "omar"
     tts.update_options()  # not given: unchanged
     assert tts.voice == "omar"
+    tts.update_options(voice=None)  # the server's default is always allowed
+    assert tts.voice is None
+
+
+def test_update_options_accepts_any_voice_before_the_first_connection() -> None:
+    """The voices aren't known yet; the first connection checks it."""
+    tts = _make_tts()
+    tts.update_options(voice="anything")
+    assert tts.voice == "anything"
 
 
 @pytest.mark.parametrize(
@@ -561,20 +571,74 @@ async def test_a_socket_the_server_closed_while_pooled_is_not_reused(
     await tts.aclose()
 
 
-async def test_ready_frame_voices_are_exposed_and_unknown_voice_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tts = _make_tts(voice="nobody")
-    opened = _install(
-        monkeypatch, tts, lambda: _FakeWS(ready={"type": "ready", "voices": ["layla", "omar"]})
-    )
+def _two_voices() -> _FakeWS:
+    return _FakeWS(ready={"type": "ready", "voices": ["layla", "omar"]})
+
+
+async def test_a_listed_voice_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    tts = _make_tts(voice="omar")
+    opened = _install(monkeypatch, tts, _two_voices)
 
     await _run_stream(tts, ["مرحبا."])
 
     assert tts.server_voices == ("layla", "omar")
-    assert tts.voice is None
-    assert "voice" not in opened[0].sent[0]
+    assert opened[0].sent[0]["voice"] == "omar"
     await tts.aclose()
+
+
+async def test_an_unlisted_voice_fails_every_reply_without_falling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo must not put a different voice on a live call."""
+    tts = _make_tts(voice="omr")
+    opened = _install(monkeypatch, tts, _two_voices)
+    options = APIConnectOptions(max_retry=2, retry_interval=0)
+
+    for _ in range(2):  # the first reply (connects) and a later one (voices known)
+        with pytest.raises(APIStatusError, match="no voice 'omr'.*layla, omar") as exc_info:
+            await _run_stream(tts, ["مرحبا."], conn_options=options)
+        assert not exc_info.value.retryable
+
+    assert tts.voice == "omr"  # never replaced
+    assert all(not ws.sent for ws in opened)  # nothing was synthesized
+    await tts.aclose()
+
+
+async def test_an_unlisted_voice_fails_one_shot_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts = _make_tts(voice="omr")
+    opened = _install(monkeypatch, tts, _two_voices)
+
+    stream = tts.synthesize("مرحبا", conn_options=APIConnectOptions(max_retry=2, retry_interval=0))
+    with pytest.raises(APIStatusError, match="no voice 'omr'"):
+        [ev async for ev in stream]
+    assert all(not ws.sent for ws in opened)
+    await tts.aclose()
+
+
+async def test_wait_until_ready_raises_for_an_unlisted_voice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Awaiting wait_until_ready() at startup surfaces the typo before any call."""
+    tts = _make_tts(voice="omr")
+    _install(monkeypatch, tts, _two_voices)
+
+    with caplog.at_level(logging.ERROR, logger="livekit.plugins.wittify"):
+        with pytest.raises(APIStatusError, match="no voice 'omr'.*layla, omar"):
+            await tts.wait_until_ready()
+    assert "tts.unknown_voice" in caplog.text  # also logged, which covers prewarm()
+    await tts.aclose()
+
+
+async def test_wait_until_ready_passes_for_a_listed_or_default_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for voice in ("omar", None):
+        tts = _make_tts(voice=voice)
+        _install(monkeypatch, tts, _two_voices)
+        await tts.wait_until_ready()
+        await tts.aclose()
 
 
 async def test_sample_rate_mismatch_fails_without_retrying(
@@ -633,33 +697,36 @@ async def test_a_refused_request_is_not_retried(monkeypatch: pytest.MonkeyPatch)
     await tts.aclose()
 
 
-async def test_an_unknown_voice_is_retried_without_it(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_server_unknown_voice_error_fails_without_falling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Also when the ready frame lists no voices and the server refuses the
+    request itself: not retried, and never re-sent without the voice."""
+
     def no_such_voice(payload: dict[str, Any]) -> list[aiohttp.WSMessage]:
-        if "voice" in payload:
-            return [
-                _text(
-                    {
-                        "type": "error",
-                        "code": "unknown_voice",
-                        "message": "no such voice",
-                        "request_id": payload["request_id"],
-                    }
-                )
-            ]
-        return _answer(payload)
+        return [
+            _text(
+                {
+                    "type": "error",
+                    "code": "unknown_voice",
+                    "message": "no such voice",
+                    "request_id": payload["request_id"],
+                }
+            )
+        ]
 
     tts = _make_tts(voice="nobody")
     opened = _install(monkeypatch, tts, lambda: _FakeWS(no_such_voice))
 
-    audio = await _run_stream(
-        tts, ["مرحبا."], conn_options=APIConnectOptions(max_retry=1, retry_interval=0)
-    )
+    with pytest.raises(APIStatusError, match="unknown_voice") as exc_info:
+        await _run_stream(
+            tts, ["مرحبا."], conn_options=APIConnectOptions(max_retry=2, retry_interval=0)
+        )
 
-    assert audio
-    assert tts.voice is None
+    assert not exc_info.value.retryable
+    assert tts.voice == "nobody"
     requests = [p for ws in opened for p in ws.sent]
-    assert requests[0]["voice"] == "nobody"
-    assert "voice" not in requests[-1]
+    assert len(requests) == 1 and requests[0]["voice"] == "nobody"
     await tts.aclose()
 
 
