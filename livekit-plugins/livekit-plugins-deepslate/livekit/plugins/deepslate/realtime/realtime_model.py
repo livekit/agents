@@ -5,9 +5,10 @@ import contextlib
 import json
 import os
 import time
+import weakref
 from collections import deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -214,6 +215,7 @@ class RealtimeModel(llm.RealtimeModel):
             experiments=experiments if utils.is_given(experiments) else None,
         )
 
+        self._sessions: weakref.WeakSet[RealtimeSession] = weakref.WeakSet()
         self._client = BaseDeepslateClient(
             opts=self._opts,
             user_agent=build_user_agent("livekit-plugins-deepslate", "livekit-agents"),
@@ -234,7 +236,9 @@ class RealtimeModel(llm.RealtimeModel):
         """Create a new Deepslate real-time session."""
         if turn_detection_disabled:
             logger.warning("turn_detection_disabled is not supported and will be ignored")
-        return RealtimeSession(realtime_model=self)
+        session = RealtimeSession(realtime_model=self)
+        self._sessions.add(session)
+        return session
 
     def update_options(
         self,
@@ -248,10 +252,11 @@ class RealtimeModel(llm.RealtimeModel):
         To apply immediately to an active session use
         ``RealtimeSession.update_instructions()``.
         """
-        if utils.is_given(system_prompt):
-            self._opts.system_prompt = system_prompt
-        if utils.is_given(temperature):
-            self._opts.temperature = temperature
+        for opts in (self._opts, *(session._opts for session in self._sessions)):
+            if utils.is_given(system_prompt):
+                opts.system_prompt = system_prompt
+            if utils.is_given(temperature):
+                opts.temperature = temperature
 
     async def aclose(self) -> None:
         """Close the model and release the underlying HTTP client."""
@@ -302,6 +307,7 @@ class RealtimeSession(
         self._user_turn_started_at: float | None = None
 
         self._pending_queries: dict[str, asyncio.Future[str]] = {}
+        self._was_ready = False
 
         self._tools_dicts: list[FunctionToolDict] = []
         self._tool_choice: ToolChoice | None = None
@@ -309,9 +315,10 @@ class RealtimeSession(
         self._tool_sync_lock = asyncio.Lock()
         self._outstanding_tool_calls: set[str] = set()
 
+        self._opts = replace(realtime_model._opts)
         self._session = DeepslateSession(
             client=realtime_model._client,
-            options=realtime_model._opts,
+            options=self._opts,
             vad_config=realtime_model._vad_config,
             tts_config=realtime_model._tts_config,
             listener=self,
@@ -462,7 +469,11 @@ class RealtimeSession(
         include_in_history: bool = True,
         uninterruptable: bool = False,
     ) -> None:
-        """Bypass the LLM and speak text directly via TTS."""
+        """Bypass the LLM and speak text directly via TTS.
+
+        Audio of the current reply that LiveKit has already received still plays first. To
+        replace the current reply, interrupt the agent session before calling this.
+        """
         await self._session.initialize()
         self._pending_uninterruptable = uninterruptable
         try:
@@ -483,10 +494,12 @@ class RealtimeSession(
         query_id = utils.shortuuid("query_")
         fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._pending_queries[query_id] = fut
-
-        await self._session.initialize()
-        await self._session.send_conversation_query(query_id, prompt, instructions)
-        return await fut
+        try:
+            await self._session.initialize()
+            await self._session.send_conversation_query(query_id, prompt, instructions)
+            return await fut
+        finally:
+            self._pending_queries.pop(query_id, None)
 
     async def export_chat_history(
         self, await_pending: bool = False, exclude_audio: bool = False
@@ -618,6 +631,7 @@ class RealtimeSession(
 
         for gen in list(self._generations.values()):
             self._settle_generation(gen, cancelled=True)
+        self._fail_pending_queries("the session was closed")
 
         if not self._audio_ch.closed:
             self._audio_ch.close()
@@ -630,6 +644,9 @@ class RealtimeSession(
         await self._session.close()
 
     async def on_connecting(self) -> None:
+        if self._was_ready:
+            # The server drops queries of the previous connection
+            self._fail_pending_queries("the session reconnected")
         self._outstanding_tool_calls.clear()
         for gen in list(self._generations.values()):
             self._settle_generation(gen, cancelled=True)
@@ -640,6 +657,7 @@ class RealtimeSession(
         self._connection_attempt_started_at = time.monotonic()
 
     async def on_session_initialized(self) -> None:
+        self._was_ready = True
         self._report_connection_acquired(time.monotonic() - self._connection_attempt_started_at)
         self.emit("session_initialized", None)
 
@@ -818,6 +836,12 @@ class RealtimeSession(
             fut.set_result(text)
         else:
             logger.warning(f"received conversation_query_result for unknown query_id: '{query_id}'")
+
+    def _fail_pending_queries(self, reason: str) -> None:
+        for fut in self._pending_queries.values():
+            if not fut.done():
+                fut.set_exception(llm.RealtimeError(f"conversation query failed: {reason}"))
+        self._pending_queries.clear()
 
     async def on_error(self, category: str, message: str, trace_id: str | None) -> None:
         trace_suffix = f" (trace_id={trace_id})" if trace_id else ""

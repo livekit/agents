@@ -1095,15 +1095,15 @@ wheels = [
 
 [[package]]
 name = "deepslate-core"
-version = "0.1.26"
+version = "0.1.27"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/7f/23e3d386f40c6e72e4c3f3031ae924e03e143f3df70224535bf24adfa1de/deepslate_core-0.1.26.tar.gz", hash = "sha256:e9b5de8a2f1c5f288655bf19db890fd37a91e623aa0a7577347bf501781c8b0b", size = 32322, upload-time = "2026-12-04T15:47:47.711Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/80/a6d4d1e4576901b1faf0a775713edb878378e80b3d2fbde6ff1cc563f742/deepslate_core-0.1.27.tar.gz", hash = "sha256:cff10776526c4fffee4ba9a6730479a2d7560c33deb2e7026dd2769a74a4d39f", size = 32683, upload-time = "2026-12-08T13:29:47.721Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/e4/8ce87daff54af5e61e14f3c6fc1f9334a51cc775dbcf8ca0f3f43c88c92e/deepslate_core-0.1.26-py3-none-any.whl", hash = "sha256:b171374ea2cf310852dbc2b59fa36473dc90d86cf86d3f33a267e6fb46e68747", size = 39689, upload-time = "2026-12-04T15:47:44.323Z" },
+    { url = "https://files.pythonhosted.org/packages/48/d1/c8f367d61b9663bd09c92df6aa0bfbba0330b378423ae5f1f68a8da21a69/deepslate_core-0.1.27-py3-none-any.whl", hash = "sha256:c0ef2334ad878f567e178b3a60a25565a1275de695ba1a20cd5d9b6183f75a34", size = 38480, upload-time = "2026-12-08T13:29:44.296Z" },
 ]
 
 [[package]]
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "deepslate-core", specifier = ">=0.1.25,<0.2" },
+    { name = "deepslate-core", specifier = ">=0.1.27,<0.2" },
     { name = "livekit-agents", editable = "livekit-agents" },
 ]
 

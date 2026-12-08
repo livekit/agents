@@ -862,6 +862,69 @@ async def test_query_conversation_resolves_with_matching_result(connect) -> None
     assert await task == "A summary."
 
 
+async def test_pending_query_fails_when_the_session_closes(connect) -> None:
+    h = connect()
+    s = h.session
+    task = asyncio.create_task(s.query_conversation("Summarize."))
+    await tick()
+
+    await s.aclose()
+
+    with pytest.raises(llm.RealtimeError):
+        await task
+
+
+async def test_pending_query_fails_on_reconnect_after_the_session_was_ready(connect) -> None:
+    h = connect()
+    s = h.session
+    await s.on_session_initialized()
+    task = asyncio.create_task(s.query_conversation("Summarize."))
+    await tick()
+
+    await s.on_connecting()
+
+    with pytest.raises(llm.RealtimeError):
+        await task
+
+
+async def test_pending_query_survives_the_first_connect(connect) -> None:
+    h = connect()
+    s = h.session
+    task = asyncio.create_task(s.query_conversation("Summarize."))
+    await tick()
+
+    await s.on_connecting()
+    [query] = h.sent_named("send_conversation_query")
+    await s.on_conversation_query_result(query["query_id"], "A summary.")
+
+    assert await task == "A summary."
+
+
+async def test_sessions_of_one_model_keep_their_own_instructions() -> None:
+    model = RealtimeModel(vendor_id="v", organization_id="o", api_key="k")
+    first, second = model.session(), model.session()
+
+    await first.update_instructions("You are agent A.")
+
+    assert first._session._options.system_prompt == "You are agent A."
+    assert second._session._options.system_prompt == "You are a helpful assistant."
+    third = model.session()
+    assert third._session._options.system_prompt == "You are a helpful assistant."
+    for session in (first, second, third):
+        await session.aclose()
+
+
+async def test_model_options_reach_its_live_sessions() -> None:
+    model = RealtimeModel(vendor_id="v", organization_id="o", api_key="k")
+    session = model.session()
+
+    model.update_options(system_prompt="Be terse.", temperature=0.7)
+
+    assert session._session._options.system_prompt == "Be terse."
+    assert session._session._options.temperature == 0.7
+    await session.aclose()
+
+
 async def test_export_chat_history_returns_core_result(connect) -> None:
     h = connect()
     h.exported_history = [snapshot(1)]
