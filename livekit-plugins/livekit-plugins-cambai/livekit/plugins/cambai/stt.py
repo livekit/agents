@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
+import numpy as np
 
 from livekit import rtc
 from livekit.agents import (
@@ -182,6 +183,31 @@ class STT(stt.STT):
         for stream in self._streams:
             stream.update_options(language=language, mode=mode, model=model)
 
+    async def aclose(self) -> None:
+        """Close every stream opened by :meth:`stream`.
+
+        The HTTP session is left open: it is either supplied by the caller or owned by the
+        job's HTTP context.
+        """
+        streams = list(self._streams)
+        self._streams.clear()
+        # one stream failing to close must not leave the others open
+        await asyncio.gather(*(stream.aclose() for stream in streams), return_exceptions=True)
+        await super().aclose()
+
+
+def _to_mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    """Average the channels of an interleaved PCM16 frame into one."""
+    samples = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+    # average in floating point so loud channels do not overflow
+    mono = samples.mean(axis=1).astype(np.int16)
+    return rtc.AudioFrame(
+        data=mono.tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=1,
+        samples_per_channel=frame.samples_per_channel,
+    )
+
 
 class SpeechStream(stt.SpeechStream):
     _KEEPALIVE_MSG: str = json.dumps({"type": "KeepAlive"})
@@ -222,6 +248,12 @@ class SpeechStream(stt.SpeechStream):
         if is_given(model):
             self._opts.model = model
         self._reconnect_event.set()
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        """Push audio, mixing multichannel input down to the mono audio Camb.ai receives."""
+        if frame.num_channels > 1:
+            frame = _to_mono(frame)
+        super().push_frame(frame)
 
     async def _run(self) -> None:
         drain_started = asyncio.Event()

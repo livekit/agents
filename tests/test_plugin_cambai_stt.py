@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 import aiohttp
+import numpy as np
 import pytest
 from aiohttp import web
 
@@ -58,6 +59,8 @@ class _Server:
         self.requests: list[web.Request] = []
         # "audio" for each binary frame, otherwise the control message type
         self.received: list[str] = []
+        self.audio = bytearray()
+        self.socket_closed = asyncio.Event()
 
     async def _handler(self, request: web.Request) -> web.StreamResponse:
         self.requests.append(request)
@@ -71,6 +74,7 @@ class _Server:
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.BINARY:
                 self.received.append("audio")
+                self.audio.extend(msg.data)
                 if not sent_audio_reply:
                     sent_audio_reply = True
                     for event in self.on_audio:
@@ -89,6 +93,7 @@ class _Server:
                 for event in self.on_close:
                     await ws.send_json(event)
                 await ws.close()
+        self.socket_closed.set()
         return ws
 
     async def __aenter__(self) -> _Server:
@@ -392,6 +397,50 @@ async def test_server_error_ends_the_stream_without_reconnecting(error, close_co
     assert not raised.value.retryable
     assert error["description"] in str(raised.value)
     assert [ev.recoverable for ev in error_events] == [False]
+
+
+def _stereo(left: int, right: int, *, sample_rate: int, seconds: float) -> rtc.AudioFrame:
+    samples = int(sample_rate * seconds)
+    data = np.tile(np.array([left, right], dtype=np.int16), samples).tobytes()
+    return rtc.AudioFrame(
+        data=data, sample_rate=sample_rate, num_channels=2, samples_per_channel=samples
+    )
+
+
+@pytest.mark.parametrize("sample_rate", [16000, 48000])
+async def test_stereo_input_is_sent_as_mono(sample_rate):
+    """The session is opened as mono; interleaved stereo would reach the server as audio
+    twice as long, with the two channels' samples alternating."""
+    async with _Server() as server:
+        engine = STT(api_key="test-key", base_url=server.base_url, http_session=server.session)
+        stream = engine.stream(conn_options=_CONN)
+        stream.push_frame(_stereo(1000, 3000, sample_rate=sample_rate, seconds=0.5))
+        stream.end_input()
+        async for _ in stream:
+            pass
+        await stream.aclose()
+
+    sent = np.frombuffer(bytes(server.audio), dtype=np.int16)
+    # 0.5 s at the 16 kHz the session declares; the resampler may hold back a few samples
+    assert len(sent) == pytest.approx(8000, rel=0.05)
+    # away from the resampler's edges, every sample is the average of the two channels
+    middle = sent[len(sent) // 4 : -len(sent) // 4]
+    assert np.all(np.abs(middle.astype(np.int32) - 2000) <= 2)
+
+
+async def test_aclose_closes_open_streams():
+    """Closing the STT must end the sessions it opened, or their sockets and keepalives
+    outlive the agent."""
+    async with _Server() as server:
+        engine = STT(api_key="test-key", base_url=server.base_url, http_session=server.session)
+        stream = engine.stream(conn_options=_CONN)
+        stream.push_frame(_silence(0.1))
+        while not server.audio:
+            await asyncio.sleep(0.01)
+
+        await engine.aclose()
+
+        await asyncio.wait_for(server.socket_closed.wait(), 1)
 
 
 def test_requires_api_key(monkeypatch):
