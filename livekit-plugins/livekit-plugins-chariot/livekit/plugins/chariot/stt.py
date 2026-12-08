@@ -367,10 +367,11 @@ class SpeechStream(stt.SpeechStream):
             raise APIConnectionError() from e
 
     async def _run_sessions(self) -> None:
-        closing = False  # every input was sent; the server ends the session after its last result
+        # set as the connection's last input goes out; the server ends the session after its
+        # last result, which can arrive before that write returns
+        closing = asyncio.Event()
 
         async def send_task(ws: _WebSocket) -> None:
-            nonlocal closing
             connection_no = self._connection_no
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
@@ -425,7 +426,7 @@ class SpeechStream(stt.SpeechStream):
                         # with a commit still pending, its answer covers this flush too
                         self._emit_final("", None, self._audio_sent, self._audio_sent, local=True)
 
-            closing = True
+            closing.set()
             self._report_usage(0.0, flush=True)
             # transcribe the audio not yet committed; the server then ends the session
             await ws.send_str(json.dumps({"type": "input.done"}))
@@ -449,7 +450,7 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
-                    if closing and ws.close_code == 1000:
+                    if closing.is_set() and ws.close_code == 1000:
                         return
                     if ws.close_code == _utils.CLOSE_SESSION_LIMIT and self._expiring:
                         raise _SessionLimitReached()
@@ -483,7 +484,7 @@ class SpeechStream(stt.SpeechStream):
 
         while True:
             ws: _WebSocket | None = None
-            closing = False
+            closing = asyncio.Event()
             try:
                 ws = await self._connect_ws()
                 self._input_ch.restart_provider_clock()
@@ -493,6 +494,7 @@ class SpeechStream(stt.SpeechStream):
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
                     reconnect=self._reconnect_event,
+                    drain_started=closing,
                     # a keepalive that fails on a closing connection leaves the receive loop
                     # to report how it closed
                     background=[asyncio.create_task(keepalive_task(ws))],
