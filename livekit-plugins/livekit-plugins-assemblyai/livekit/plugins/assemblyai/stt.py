@@ -84,6 +84,7 @@ class STTOptions:
     voice_focus: NotGivenOr[Literal["near-field", "far-field"]] = NOT_GIVEN
     voice_focus_threshold: NotGivenOr[float] = NOT_GIVEN
     mode: NotGivenOr[Literal["min_latency", "balanced", "max_accuracy", "manual"]] = NOT_GIVEN
+    preflight_on_hold: bool = True
 
 
 # Speech models that support mode="manual", where the client ends every turn with
@@ -205,6 +206,7 @@ class STT(stt.STT):
         voice_focus: NotGivenOr[Literal["near-field", "far-field"]] = NOT_GIVEN,
         voice_focus_threshold: NotGivenOr[float] = NOT_GIVEN,
         mode: NotGivenOr[Literal["min_latency", "balanced", "max_accuracy", "manual"]] = NOT_GIVEN,
+        preflight_on_hold: bool = True,
         http_session: aiohttp.ClientSession | None = None,
         buffer_size_seconds: float = 0.05,
         base_url: str = "wss://streaming.assemblyai.com",
@@ -305,6 +307,15 @@ class STT(stt.STT):
                 longer ends turns, so leave it unset. Only supported with
                 assemblyai-stt-3-7-realtime-agent, and not yet with `speaker_labels`.
                 See https://www.assemblyai.com/docs/streaming/turn-detection#manual-mode.
+            preflight_on_hold: Universal-3 Pro family only. When a pause reaches
+                `min_turn_silence` but the server holds the turn open until
+                `max_turn_silence` (for example, the transcript ends in a number, email or ID
+                the speaker may still be reading out), the server sends its min-silence
+                transcript as a partial with `end_of_turn_confidence` > 0. With this on (the
+                default), the plugin emits that transcript once per pause as a
+                `PREFLIGHT_TRANSCRIPT`, so preemptive generation can start during the hold
+                instead of after it. These models only fill `utterance` on the final, where a
+                preflight would add nothing, so it is not used for them.
         """
         if is_given(language_code) and is_given(language_codes):
             raise ValueError(
@@ -447,6 +458,7 @@ class STT(stt.STT):
             voice_focus=voice_focus,
             voice_focus_threshold=voice_focus_threshold,
             mode=mode,
+            preflight_on_hold=preflight_on_hold,
         )
         self._session = http_session
         # user keyterms; _opts.keyterms_prompt holds the effective set (user + session)
@@ -622,6 +634,8 @@ class SpeechStream(stt.SpeechStream):
         self._base_url = base_url
         self._speech_duration: float = 0
         self._last_preflight_start_time: float = 0
+        # transcript of the last held-turn preflight (see `preflight_on_hold`)
+        self._hold_preflight_text: str | None = None
         self._config_update_queue: asyncio.Queue[dict] = asyncio.Queue()
         self._session_id: str | None = None
         self._expires_at: int | None = None
@@ -1040,6 +1054,26 @@ class SpeechStream(stt.SpeechStream):
         # Extract speaker label for diarization (returns "A", "B", ... or "UNKNOWN")
         speaker_label = data.get("speaker_label")
         speaker_id = speaker_label if speaker_label and speaker_label != "UNKNOWN" else None
+
+        # Universal-3 Pro sets `utterance` only on the final, so a preflight built from it
+        # would not arrive any earlier. When a turn is held past `min_turn_silence`, the
+        # partial carries end_of_turn_confidence > 0: preflight its transcript once per pause.
+        if self._opts.speech_model in _U3_PRO_MODELS:
+            utterance = ""
+            if (
+                self._opts.preflight_on_hold
+                and not end_of_turn
+                and transcript
+                and (end_of_turn_confidence or 0) > 0
+            ):
+                if transcript != self._hold_preflight_text:
+                    utterance = transcript
+                    # the held transcript covers the whole turn, not a chunk since the
+                    # last preflight
+                    self._last_preflight_start_time = 0.0
+                self._hold_preflight_text = transcript
+            elif end_of_turn:
+                self._hold_preflight_text = None
 
         # Surface the server's per-turn scores on SpeechData.metadata, reachable
         # from the SpeechEvent stream (e.g. in an `stt_node` override) without
