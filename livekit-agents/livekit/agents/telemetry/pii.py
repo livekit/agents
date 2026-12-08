@@ -140,22 +140,23 @@ class _PIIFilteringSpanProcessor(SpanProcessor):
 
         events = span.events
         filtered_events = _filter_events(events)
-        if not _contains_pii(attributes) and filtered_events is None:
+        status = span.status
+        redact_status = status.status_code is StatusCode.ERROR and bool(status.description)
+        if not _contains_pii(attributes) and filtered_events is None and not redact_status:
             return
 
         if not project_redaction:
             # LiveKit Cloud still receives what the project allows
             setattr(span, _RAW_ATTRIBUTES, dict(attributes or {}))
             setattr(span, _RAW_EVENTS, tuple(events))
-            setattr(span, _RAW_STATUS, span.status)
+            setattr(span, _RAW_STATUS, status)
 
         # rebind rather than mutate: the snapshot's BoundedAttributes is shared with the
         # live span, and is immutable once the span has ended
         span._attributes = filter_attributes(attributes)
         if filtered_events is not None:
             span._events = filtered_events
-        # record_exception also puts the message in the span status
-        if span.status.status_code is StatusCode.ERROR and span.status.description:
+        if redact_status:
             span._status = Status(StatusCode.ERROR, REDACTED_EXCEPTION_MESSAGE)
 
     def shutdown(self) -> None:
