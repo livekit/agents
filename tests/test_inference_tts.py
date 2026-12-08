@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -560,6 +561,26 @@ async def test_updated_model_and_voice_reach_the_gateway(
         assert tts.model == expected_config["model"]
     finally:
         await tts.aclose()
+
+
+def test_update_options_warns_when_explicit_voice_overrides_model_suffix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tts = _make_tts()
+    model = "cartesia/sonic-3:embedded"
+
+    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
+        tts.update_options(model=model)
+        assert not caplog.records
+        tts.update_options(model=model, voice="explicit")
+
+    assert caplog.record_tuples == [
+        (
+            "livekit.agents",
+            logging.WARNING,
+            "ignoring model voice suffix because an explicit voice was provided",
+        )
+    ]
 
 
 def test_provider_only_model_update_refreshes_alignment_and_markup() -> None:

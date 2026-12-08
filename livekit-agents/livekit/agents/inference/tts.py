@@ -827,8 +827,13 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         if is_given(model):
             parsed_model, parsed_voice = _parse_model_string(model)
             self._opts.model = parsed_model
-            if parsed_voice is not None and not is_given(voice):
-                voice = parsed_voice
+            if parsed_voice is not None:
+                if is_given(voice):
+                    logger.warning(
+                        "ignoring model voice suffix because an explicit voice was provided"
+                    )
+                else:
+                    voice = parsed_voice
         if is_given(voice):
             self._opts.voice = voice
         if is_given(language):
