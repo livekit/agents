@@ -16,7 +16,7 @@ from openai.types.chat import (
     ChatCompletionToolParam,
     completion_create_params,
 )
-from openai.types.chat.chat_completion_chunk import Choice
+from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
 from openai.types.shared.reasoning import Reasoning
 from openai.types.shared.reasoning_effort import ReasoningEffort
 from openai.types.shared_params import Metadata, Reasoning as ReasoningParam
@@ -675,8 +675,14 @@ class LLMStream(llm.LLMStream):
         self._tool_ctx = llm.ToolContext(tools)
 
     async def _run(self) -> None:
+        # current function call that we're waiting for full completion (args are streamed)
+        # (defined inside the _run method to make sure the state is reset for each run/attempt)
         self._oai_stream: openai.AsyncStream[ChatCompletionChunk] | None = None
-        self._pending_tool_calls: dict[int, _ToolCallParser] = {}
+        self._tool_call_id: str | None = None
+        self._fnc_name: str | None = None
+        self._fnc_raw_arguments: str | None = None
+        self._tool_extra: dict[str, Any] | None = None
+        self._tool_index: int | None = None
         retryable = True
 
         try:
@@ -774,7 +780,7 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
 
-        if self._pending_tool_calls:
+        if self._fnc_raw_arguments is not None:
             raise APIConnectionError("Chat stream ended during a tool call", retryable=retryable)
 
     def _log_rate_limited(self, e: openai.APIStatusError) -> None:
@@ -791,63 +797,16 @@ class LLMStream(llm.LLMStream):
         self, id: str, choice: Choice, thinking_filter: llm_utils.ThinkingTokenFilter
     ) -> llm.ChatChunk | None:
         delta = choice.delta
-        # Treat unindexed deltas as belonging to the default choice.
-        index = getattr(choice, "index", None) or 0
-        parser = self._pending_tool_calls.get(index)
-        if delta is not None and delta.tool_calls and parser is None:
-            parser = self._pending_tool_calls[index] = _ToolCallParser()
-        if choice.finish_reason is not None:
-            self._pending_tool_calls.pop(index, None)
 
         # https://github.com/livekit/agents/issues/688
         # the delta can be None when using Azure OpenAI (content filtering)
         if delta is None:
-            return None
-
-        delta.content = llm_utils.strip_thinking_tokens(
-            delta.content, thinking_filter, final=choice.finish_reason is not None
-        )
-
-        completed = parser.parse(choice) if parser is not None else []
-        if completed:
-            return llm.ChatChunk(
-                id=id,
-                delta=llm.ChoiceDelta(
-                    role="assistant",
-                    content=delta.content,
-                    extra=getattr(delta, "extra_content", None),
-                    tool_calls=completed,
-                ),
+            delta = ChoiceDelta()
+        else:
+            delta.content = llm_utils.strip_thinking_tokens(
+                delta.content, thinking_filter, final=choice.finish_reason is not None
             )
 
-        # Extract extra from delta (e.g., Google thought signatures on text parts)
-        delta_extra = getattr(delta, "extra_content", None)
-
-        if not delta.content and not delta_extra:
-            return None
-
-        return llm.ChatChunk(
-            id=id,
-            delta=llm.ChoiceDelta(
-                content=delta.content,
-                role="assistant",
-                extra=delta_extra,
-            ),
-        )
-
-
-class _ToolCallParser:
-    """Assemble the streamed tool calls for one chat completion choice."""
-
-    def __init__(self) -> None:
-        self._tool_call_id: str | None = None
-        self._fnc_name: str | None = None
-        self._fnc_raw_arguments: str | None = None
-        self._tool_extra: dict[str, Any] | None = None
-        self._tool_index: int | None = None
-
-    def parse(self, choice: Choice) -> list[llm.FunctionToolCall]:
-        delta = choice.delta
         # Calls completed by this delta. A provider can send several parallel calls
         # in one chunk (e.g. Ollama), so they are collected and emitted together.
         completed: list[llm.FunctionToolCall] = []
@@ -899,9 +858,37 @@ class _ToolCallParser:
                     extra=self._tool_extra,
                 )
             )
+
+        if choice.finish_reason is not None:
             self._tool_call_id = self._fnc_name = self._fnc_raw_arguments = None
             self._tool_extra = None
-        return completed
+            self._tool_index = None
+
+        if completed:
+            return llm.ChatChunk(
+                id=id,
+                delta=llm.ChoiceDelta(
+                    role="assistant",
+                    content=delta.content,
+                    extra=getattr(delta, "extra_content", None),
+                    tool_calls=completed,
+                ),
+            )
+
+        # Extract extra from delta (e.g., Google thought signatures on text parts)
+        delta_extra = getattr(delta, "extra_content", None)
+
+        if not delta.content and not delta_extra:
+            return None
+
+        return llm.ChatChunk(
+            id=id,
+            delta=llm.ChoiceDelta(
+                content=delta.content,
+                role="assistant",
+                extra=delta_extra,
+            ),
+        )
 
 
 def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.DuplexModel:

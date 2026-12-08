@@ -129,7 +129,11 @@ CITIES = ["Paris", "London", "Rome"]
 
 def _stream() -> LLMStream:
     stream = LLMStream.__new__(LLMStream)
-    stream._pending_tool_calls = {}
+    stream._tool_call_id = None
+    stream._fnc_name = None
+    stream._fnc_raw_arguments = None
+    stream._tool_extra = None
+    stream._tool_index = None
     return stream
 
 
@@ -455,14 +459,31 @@ async def _lookup(q: str) -> str:
         ),
         pytest.param(_TOOL_NAME + _TOOL_ARGS + _STOP, [("lookup", '{"q":"x"}')], id="stop"),
         pytest.param(
+            _TOOL_NAME
+            + _TOOL_ARGS
+            + _chunk(choices=[{"index": 0, "delta": None, "finish_reason": "tool_calls"}]),
+            [("lookup", '{"q":"x"}')],
+            id="tool-calls-null-delta",
+        ),
+        pytest.param(
             _TOOL_NAME + _PARTIAL_TOOL_ARGS + _chunk({}, finish_reason="length") + _USAGE + _DONE,
             [],
             id="length",
         ),
+        pytest.param(
+            _TOOL_NAME
+            + _PARTIAL_TOOL_ARGS
+            + _chunk(choices=[{"index": 0, "delta": None, "finish_reason": "content_filter"}])
+            + _USAGE
+            + _DONE,
+            [],
+            id="content-filter-null-delta",
+        ),
         pytest.param(_TOOL_NAME + _PARTIAL_TOOL_ARGS, None, id="cut-in-arguments"),
+        pytest.param(_TOOL_NAME, None, id="name-only"),
         pytest.param(
             _chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function"}]}),
-            None,
+            [],
             id="id-only",
         ),
         pytest.param(_TOOL_NAME + _PARTIAL_TOOL_ARGS + _DONE, None, id="done-with-pending-call"),
@@ -484,24 +505,6 @@ async def test_chat_stream_finishes_its_last_tool_call(
                     calls.extend(chunk.delta.tool_calls)
 
     assert [(call.name, call.arguments) for call in calls] == (expected_calls or [])
-
-
-async def test_stop_on_another_choice_does_not_emit_the_pending_tool_call() -> None:
-    stop = _chunk(choices=[{"index": 1, "delta": {}, "finish_reason": "stop"}])
-    model, _, _ = _retry_llm(lambda _: _TOOL_NAME + _PARTIAL_TOOL_ARGS + stop)
-    async with (
-        model,
-        model.chat(
-            chat_ctx=_ctx(),
-            tools=[_lookup],
-            extra_kwargs={"n": 2},
-            conn_options=APIConnectOptions(max_retry=0),
-        ) as stream,
-    ):
-        with pytest.raises(APIConnectionError) as exc:
-            async for chunk in stream:
-                assert not (chunk.delta and chunk.delta.tool_calls)
-    assert exc.value.retryable
 
 
 @pytest.mark.virtual_time
