@@ -133,8 +133,12 @@ class APIConnectionError(APIError):
             return self.message
 
         # naming our own type by .message keeps a cycle that ends on one out of __str__, which
-        # would otherwise re-enter here through the same chain.
-        if isinstance(root, APIConnectionError):
+        # would otherwise re-enter here through the same chain. A subclass with its own
+        # __str__ (WebSocketCloseError adds the close reason) does not walk the chain.
+        if (
+            isinstance(root, APIConnectionError)
+            and type(root).__str__ is APIConnectionError.__str__
+        ):
             root_message = root.message
         else:
             # a third-party __str__ may raise (e.g. aiohttp.ClientConnectorError on a partially

@@ -23,8 +23,10 @@ classifiers = [
 ]
 
 dependencies = [
-    "livekit-agents>=1.8.13",
+    "livekit-agents>=1.9.1",
     "speechmatics-agent-stt~=0.3.0",
+    # stt.py waits on the private AsyncClient._session_done_evt: no public wait wakes on EOF.
+    "speechmatics-rt>=1.1.1,<2",
     # Serves the public names this plugin used before Agent STT. Remove after 2026-10-05.
     "speechmatics-voice>=0.2.8",
 ]
