@@ -856,13 +856,14 @@ def _not_connected_warning(connect_called_mono: float, now_mono: float) -> str:
     """The warning for a job whose room connection is not up 10 s after job_entry.
 
     connect() may have been called and still be running, e.g. while the first
-    connection attempt times out and is retried.
+    connection attempt times out and is retried. It may also have raised, with the
+    entrypoint still running.
     """
     msg = "the room connection was not established within 10 seconds after calling job_entry. "
     if connect_called_mono > 0:
         return msg + (
-            f"job_ctx.connect() was called {now_mono - connect_called_mono:.1f}s ago and is still running, "  # noqa: E501
-            "so the connection to LiveKit is slow or is being retried"
+            f"job_ctx.connect() was called {now_mono - connect_called_mono:.1f}s ago but has not succeeded, "  # noqa: E501
+            "so the connection to LiveKit is slow, is being retried, or failed"
         )
     return msg + (
         "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"  # noqa: E501

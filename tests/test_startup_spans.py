@@ -645,7 +645,7 @@ async def test_not_connected_warning_while_connect_is_still_running() -> None:
     assert ctx._connect_called_mono > 0
     msg = _not_connected_warning(ctx._connect_called_mono, ctx._connect_called_mono + 10.0)
     assert "never invoked" not in msg
-    assert "called 10.0s ago and is still running" in msg
+    assert "called 10.0s ago but has not succeeded" in msg
 
     release.set()
     await connect_task
