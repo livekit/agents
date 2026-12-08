@@ -49,12 +49,16 @@ class FakeChariot:
     vad_overlap_once: bool = False  # report the next utterance starting before a commit
     # (connection, announced): that connection reaches its time limit once it starts
     limit_connection: tuple[int, bool] | None = None
+    hold_done: asyncio.Event | None = None  # hold the next transcript.done until this is set
+    # (code, reason, with an error event first): close the next ASR connection after its audio
+    close_after_audio: tuple[int, str, bool] | None = None
     connections: int = 0
     queries: list[dict[str, str]] = field(default_factory=list)
     received: list[Any] = field(default_factory=list)
     flushed: list[str] = field(default_factory=list)  # each generated segment's text
     commits: int = 0
     asr_ended: int = 0  # ASR connections that have ended, either way
+    connection_audio: list[int] = field(default_factory=list)  # audio bytes per ASR connection
     uploads: list[dict[str, Any]] = field(default_factory=list)
 
     async def _accept(self, request: web.Request) -> web.WebSocketResponse | None:
@@ -160,6 +164,8 @@ class FakeChariot:
             delay, self.start_delay = self.start_delay, 0.0
             await asyncio.sleep(delay)
         await ws.send_json({"type": "session.started", "session_id": "s"})
+        self.connection_audio.append(0)
+        connection = len(self.connection_audio) - 1
         if self.limit_connection and self.connections == self.limit_connection[0]:
             if self.limit_connection[1]:
                 await ws.send_json({"type": "session.expiring", "seconds_remaining": 0})
@@ -175,6 +181,14 @@ class FakeChariot:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     self.received.append(len(msg.data))
+                    self.connection_audio[connection] += len(msg.data)
+                    if self.close_after_audio:
+                        code, reason, with_event = self.close_after_audio
+                        self.close_after_audio = None
+                        if with_event:
+                            await ws.send_json({"type": "error", "code": code, "message": reason})
+                        await ws.close(code=code, message=reason.encode())
+                        break
                     if self.refuse_message:
                         await ws.send_json({"type": "error", **self.refuse_message})
                         self.refuse_message = None
@@ -238,6 +252,9 @@ class FakeChariot:
                     committed, heard = end, 0
                     speech_pending = False
                 elif event["type"] == "input.done":
+                    if self.hold_done is not None:
+                        held, self.hold_done = self.hold_done, None
+                        await held.wait()
                     audio_seconds = committed + heard / bytes_per_second
                     await ws.send_json(
                         {"type": "transcript.done", "text": "the tail" if speech_pending else ""}
@@ -930,6 +947,75 @@ async def test_stt_session_end_marker_from_another_connection_is_skipped() -> No
     assert fake.connections == 1
 
 
+@pytest.mark.parametrize("server_vad", [None, {}], ids=["manual", "server-vad"])
+async def test_stt_renewal_tail_comes_before_the_next_session_hears_queued_audio(
+    monkeypatch: pytest.MonkeyPatch, server_vad: chariot.stt.VADOptions | None
+) -> None:
+    # A is a normal commit, after which the server announces the session's end. The expiring
+    # session then ends at a turn boundary, and its closing transcript (the tail, B) is slow to
+    # come. C is audio queued meanwhile: the next session must not hear it before B is emitted,
+    # and neither A nor B is emitted twice
+    tail_held = asyncio.Event()
+    fake = FakeChariot(
+        expiring_after="transcript.committed",
+        hold_done=tail_held,
+        vad_commit_bytes=0 if server_vad is None else 100 * 32,
+    )
+    async with stt_server(fake, server_vad=server_vad) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        finals: list[tuple[str, int]] = []  # each final, with the audio the next session had then
+        send_event = stream._event_ch.send_nowait
+
+        def record_finals(ev: stt.SpeechEvent) -> None:
+            if ev.type == SpeechEventType.FINAL_TRANSCRIPT:
+                finals.append((ev.alternatives[0].text, sum(fake.connection_audio[1:])))
+            send_event(ev)
+
+        monkeypatch.setattr(stream._event_ch, "send_nowait", record_finals)
+
+        async def read() -> None:
+            async for _ in stream:
+                pass
+
+        reader = asyncio.create_task(read())
+        try:
+            for frame in _frames(100):  # A
+                stream.push_frame(frame)
+            if server_vad is None:
+                stream.flush()
+            await wait_until(lambda: stream._expiring)
+            # B: with manual flushes, the turn's flush ends the session. With server VAD, the
+            # commit after 100 ms does, and the 50 ms after that commit is the tail
+            b_ms = 100 if server_vad is None else 150
+            for frame in _frames(b_ms):
+                stream.push_frame(frame)
+            if server_vad is None:
+                stream.flush()
+            await wait_until(lambda: {"type": "input.done"} in fake.received)
+            for frame in _frames(100):  # C
+                stream.push_frame(frame)
+            assert fake.connections == 1  # no next session while the tail is outstanding
+            tail_held.set()
+            await wait_until(lambda: fake.connection_audio[1:] == [100 * 32])
+            if server_vad is None:
+                stream.flush()
+            stream.end_input()
+            await reader
+        finally:
+            tail_held.set()  # a failed check must not leave the server holding the tail
+    if server_vad is None:
+        assert finals == [("segment 1", 0), ("the tail", 0), ("segment 2", 100 * 32)]
+    else:
+        # the commit that ended the session is a final of its own
+        assert finals == [("segment 1", 0), ("segment 2", 0), ("the tail", 0)] + [
+            ("segment 3", 100 * 32)
+        ]
+    assert fake.connection_audio == [(100 + b_ms) * 32, 100 * 32]
+    assert errors == []
+
+
 @pytest.mark.virtual_time
 async def test_stt_slow_session_start_is_retried() -> None:
     fake = FakeChariot(start_delay=0.06)
@@ -956,6 +1042,54 @@ async def test_stt_refused_session_is_not_retried() -> None:
             async for _ in stream:
                 pass
     assert (exc.value.status_code, exc.value.retryable) == (402, False)
+    assert fake.connections == 1
+
+
+@pytest.mark.parametrize("with_event", [False, True], ids=["close", "error-then-close"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Idle timeout",
+        "Pending audio limit exceeded. Wait for transcript.committed before sending more audio.",
+    ],
+    ids=["idle", "backlog"],
+)
+async def test_stt_policy_close_that_a_new_connection_clears_is_retried(
+    reason: str, with_event: bool
+) -> None:
+    # 1008 also closes a refused session, which is not retried; its reason tells an idle
+    # timeout or a backlog limit apart, and a new connection clears those
+    fake = FakeChariot(close_after_audio=(1008, reason, with_event))
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=APIConnectOptions(max_retry=1, retry_interval=0))
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        await wait_until(lambda: fake.connections == 2)
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail"]
+    assert [(err.recoverable, err.error.retryable) for err in errors] == [(True, True)]
+
+
+@pytest.mark.parametrize("with_event", [False, True], ids=["close", "error-then-close"])
+async def test_stt_unauthorized_close_is_not_retried(with_event: bool) -> None:
+    reason = "unauthorized: missing, invalid, or expired credentials"
+    fake = FakeChariot(close_after_audio=(1008, reason, with_event))
+    async with stt_server(fake) as stt:
+        stream = stt.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0))
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        with pytest.raises(APIStatusError) as exc:
+            async for _ in stream:
+                pass
+    assert (exc.value.status_code, exc.value.retryable) == (401, False)
     assert fake.connections == 1
 
 

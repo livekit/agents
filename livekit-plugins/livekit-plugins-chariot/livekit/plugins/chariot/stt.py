@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import weakref
+from collections import deque
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args
 from urllib.parse import urlencode
@@ -39,6 +40,7 @@ from livekit.agents import (
 from livekit.agents.stt import SpeechEventType, STTCapabilities
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice.io import TimedString
 
 from . import _utils
@@ -331,6 +333,8 @@ class SpeechStream(stt.SpeechStream):
         self._renewing = False  # this session ends at a turn boundary, and a new one follows
         self._connection_no = 0  # counts connections, so a session-end marker ends only its own
         self._speech_started_at: float | None = None  # session audio clock, from server VAD
+        # one entry per final the base class has yet to count: True when made up here
+        self._local_finals: deque[bool] = deque()
 
     def update_options(
         self,
@@ -419,20 +423,27 @@ class SpeechStream(stt.SpeechStream):
                     elif not self._pending_commits:
                         # nothing new to transcribe, so the server would not answer a commit;
                         # with a commit still pending, its answer covers this flush too
-                        self._emit_final("", None, self._audio_sent, self._audio_sent)
+                        self._emit_final("", None, self._audio_sent, self._audio_sent, local=True)
 
             closing = True
             self._report_usage(0.0, flush=True)
             # transcribe the audio not yet committed; the server then ends the session
             await ws.send_str(json.dumps({"type": "input.done"}))
 
-        async def recv_task(ws: _WebSocket) -> None:
+        async def receive_session(ws: _WebSocket) -> None:
             monitor = utils.aio.WebSocketMonitor(
                 cast(aiohttp.ClientWebSocketResponse, ws),
                 liveness_timeout=self._conn_options.liveness_timeout,
             )
             while True:
-                msg = await monitor.receive()
+                try:
+                    msg = await monitor.receive()
+                except WebSocketCloseError as e:
+                    if e.close_code != _utils.CLOSE_POLICY:
+                        raise
+                    # the reason tells a refusal (an invalid key) from a close that a new
+                    # connection clears (an idle timeout, a backlog limit)
+                    raise _utils.close_error(e.close_code, str(e.body or "")) from None
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
@@ -449,10 +460,26 @@ class SpeechStream(stt.SpeechStream):
                 if self._process_event(json.loads(msg.data)):
                     return  # the session's last result
 
+        async def recv_task(ws: _WebSocket) -> None:
+            try:
+                await receive_session(ws)
+            except _SessionLimitReached:
+                # no turn boundary came before the limit: reconnect, as a renewal would have,
+                # rather than fail the stream
+                logger.info("Chariot STT session reached its time limit, reconnecting")
+            else:
+                if not self._renewing:
+                    return
+            # the next connection takes the input. A renewal asks for it only once the old
+            # session has sent its last transcript, so that transcript comes before the next
+            # session hears the audio queued behind it
+            self._reconnect_event.set()
+
         async def keepalive_task(ws: _WebSocket) -> None:
-            while True:
-                await asyncio.sleep(KEEPALIVE_INTERVAL)
-                await ws.send_str(json.dumps({"type": "keepalive"}))
+            with contextlib.suppress(aiohttp.ClientError, ConnectionError):
+                while True:
+                    await asyncio.sleep(KEEPALIVE_INTERVAL)
+                    await ws.send_str(json.dumps({"type": "keepalive"}))
 
         while True:
             ws: _WebSocket | None = None
@@ -461,36 +488,22 @@ class SpeechStream(stt.SpeechStream):
                 ws = await self._connect_ws()
                 self._input_ch.restart_provider_clock()
                 self._start_session()
-                tasks = [asyncio.create_task(send_task(ws)), asyncio.create_task(recv_task(ws))]
-                keepalive = asyncio.create_task(keepalive_task(ws))
-                wait_reconnect = asyncio.create_task(self._reconnect_event.wait())
-                session = asyncio.gather(*tasks)
-                try:
-                    done, _ = await asyncio.wait(
-                        (session, wait_reconnect), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if session in done:
-                        try:
-                            session.result()
-                        except _SessionLimitReached:
-                            # no turn boundary came before the limit: reconnect, as a renewal
-                            # would have, rather than fail the stream
-                            logger.info("Chariot STT session reached its time limit, reconnecting")
-                        else:
-                            if not self._renewing:
-                                return
-                    # a renewal, or an options change: the next connection takes the input, with
-                    # the current options
-                    self._reconnect_event.clear()
-                finally:
-                    # stop this connection's tasks before the next one reads the input, so no
-                    # audio or flush is taken by a send loop whose connection has failed
-                    await utils.aio.gracefully_cancel(*tasks, keepalive, wait_reconnect)
-                    with contextlib.suppress(BaseException):
-                        await session
+                # True after a renewal, an announced session limit, or an options change
+                reconnect = await self._run_connection_tasks(
+                    asyncio.create_task(send_task(ws)),
+                    asyncio.create_task(recv_task(ws)),
+                    reconnect=self._reconnect_event,
+                    # a keepalive that fails on a closing connection leaves the receive loop
+                    # to report how it closed
+                    background=[asyncio.create_task(keepalive_task(ws))],
+                )
             finally:
                 if ws is not None:
                     await _close(ws)
+            if not reconnect:
+                return
+            # the next connection takes the input, with the current options
+            self._reconnect_event.clear()
 
     def _start_session(self) -> None:
         """Reset per-session state for a new connection."""
@@ -500,7 +513,7 @@ class SpeechStream(stt.SpeechStream):
             # the old connection ended before it finalized what it heard: the words are kept,
             # and an agent waiting on a flush gets them instead of waiting out its timeout
             words = self._partial_words or None
-            self._emit_final(partial, words, self._committed_until, self._audio_sent)
+            self._emit_final(partial, words, self._committed_until, self._audio_sent, local=True)
         self._end_speech()  # the next utterance starts with its own START_OF_SPEECH
         self._partial_text = ""
         self._partial_words = []
@@ -594,10 +607,17 @@ class SpeechStream(stt.SpeechStream):
         )
 
     def _emit_final(
-        self, text: str, words: list[TimedString] | None, start: float, end: float
+        self,
+        text: str,
+        words: list[TimedString] | None,
+        start: float,
+        end: float,
+        *,
+        local: bool = False,
     ) -> None:
         # a final is sent even without text: an agent waiting on the flush it answers
         # can end the user's turn at once instead of timing out
+        self._local_finals.append(local)
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=SpeechEventType.FINAL_TRANSCRIPT,
@@ -605,11 +625,20 @@ class SpeechStream(stt.SpeechStream):
             )
         )
 
+    def _mark_provider_progress(self) -> None:
+        # The base class also calls this for each final it emits, to restore the retry budget.
+        # A final made up here, for a flush with nothing new or for the words a closed
+        # connection left, shows no working connection: counted, it would give one that failed
+        # without progress another retry. What the server sends is marked as it arrives.
+        if self._local_finals and self._local_finals.popleft():
+            return
+        super()._mark_provider_progress()
+
     def _process_event(self, event: dict[str, Any]) -> bool:
         """Handle one server message. Returns True after the session's last result."""
         event_type = event.get("type")
         if event_type == "transcript.delta":
-            self._mark_provider_progress()
+            super()._mark_provider_progress()
             self._partial_text += event.get("text", "")
             if (words := event.get("words")) is not None:
                 # the delta replaces the segment's words from `words_from` on
@@ -634,7 +663,7 @@ class SpeechStream(stt.SpeechStream):
                     )
                 )
         elif event_type in ("transcript.committed", "transcript.done"):
-            self._mark_provider_progress()
+            super()._mark_provider_progress()
             # a final transcript replaces the interim text before it
             self._partial_text = ""
             self._partial_words = []
