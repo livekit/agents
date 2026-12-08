@@ -306,7 +306,8 @@ def _host_limits() -> _HostLimits:
     except Exception as e:  # noqa: BLE001
         # a setting that cannot be read never touches the speech-to-text's events
         logger.debug(
-            f"Bell: the session's settings could not be read ({e!r}); LiveKit's defaults are used"
+            "Bell: the session's settings could not be read; LiveKit's defaults are used",
+            exc_info=e,
         )
         return _DEFAULT_LIMITS
 
@@ -350,8 +351,8 @@ def _watch_commits(wrapper: Any, on_item: Callable[[Any], None]) -> Callable[[],
     except Exception as e:  # noqa: BLE001
         # LiveKit's count is then never seen to start again: fewer guesses, none later
         logger.warning(
-            f"Bell: LiveKit's commits cannot be seen ({e!r}); "
-            "Bell guesses only while the turn's count allows"
+            "Bell: LiveKit's commits cannot be seen; Bell guesses only while the turn's count allows",
+            exc_info=e,
         )
         return None
     return lambda: session.off("conversation_item_added", on_item)
@@ -700,7 +701,7 @@ class SpeechStream(stt.RecognizeStream):
             inner.start_time_offset = max(0.0, time.time() - self._timeline_start)
         except Exception as e:  # noqa: BLE001
             # the vendor's times then count from its first audio, as before
-            logger.warning(f"Bell: could not hand the time offset to the speech-to-text ({e!r})")
+            logger.warning("Bell: could not hand the time offset to the speech-to-text", exc_info=e)
 
     def _count(self, key: str) -> None:
         self.counts[key] = self.counts.get(key, 0) + 1
@@ -764,7 +765,8 @@ class SpeechStream(stt.RecognizeStream):
                 self._bell.start()
             except Exception as e:  # noqa: BLE001
                 logger.warning(
-                    f"Bell: could not start ({e!r}); the speech-to-text passes through unchanged"
+                    "Bell: could not start; the speech-to-text passes through unchanged",
+                    exc_info=e,
                 )
                 self._bell = None
         unwatch = (
@@ -801,8 +803,8 @@ class SpeechStream(stt.RecognizeStream):
         except Exception as e:  # noqa: BLE001
             # a fault of the wrapper's own never touches the inner events
             logger.warning(
-                f"Bell: the wrapper failed ({e!r}); "
-                "the speech-to-text passes through unchanged from here"
+                "Bell: the wrapper failed; the speech-to-text passes through unchanged from here",
+                exc_info=e,
             )
             self._broken = True
             out = [ev]
@@ -1213,7 +1215,7 @@ class SpeechStream(stt.RecognizeStream):
                 # and the heard messages grew all call. LiveKit's commit ends it
                 self._end_turn()
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"Bell: LiveKit's commit could not be handled ({e!r})")
+            logger.warning("Bell: LiveKit's commit could not be handled", exc_info=e)
 
     def _release_waiting(self, t: _Turn) -> list[stt.SpeechEvent]:
         """Rule 6a: the guess that waited on rule 3's hold, taken now that the hold has passed the
@@ -1224,7 +1226,7 @@ class SpeechStream(stt.RecognizeStream):
         try:
             ev = self._take_guess(m, released=True)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"Bell: a waiting guess could not be handled ({e!r})")
+            logger.warning("Bell: a waiting guess could not be handled", exc_info=e)
             return []
         return [ev] if ev is not None else []
 
@@ -1234,7 +1236,7 @@ class SpeechStream(stt.RecognizeStream):
         try:
             ev = self._take_guess(m)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"Bell: a guess could not be handled ({e!r})")
+            logger.warning("Bell: a guess could not be handled", exc_info=e)
             return
         if ev is not None:
             self._emit(ev)

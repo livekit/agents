@@ -827,6 +827,26 @@ async def test_fails_open(case: str, lines_expected: int, caplog: pytest.LogCapt
     assert len(lines) == lines_expected, lines
 
 
+@pytest.mark.usefixtures("four_early_starts")
+async def test_a_fault_logs_its_exception_as_exc_info_never_in_the_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # an exception's text can hold the caller's words; it goes in exc_info, where redaction reaches it
+    plain = await plain_run(TURN)
+
+    def broken(self: Any, ev: Any) -> Any:
+        raise RuntimeError("the caller said 4111 1111")
+
+    monkeypatch.setattr(rabel_stt.SpeechStream, "_apply", broken)
+    caplog.set_level(logging.WARNING, logger="livekit.plugins.rabel")
+    out, *_ = await wrapped_run(TURN, FakeAPI(answers={"I'd like": GUESS_BALANCE, **AT_CHECK}))
+    assert out == plain
+    records = [r for r in caplog.records if r.name == "livekit.plugins.rabel"]
+    assert len(records) == 1, [r.getMessage() for r in records]
+    assert "4111" not in records[0].getMessage()
+    assert records[0].exc_info and isinstance(records[0].exc_info[1], RuntimeError)
+
+
 @pytest.mark.parametrize("has_ws_timeout", [True, False], ids=["aiohttp-3.11", "aiohttp-3.10"])
 @pytest.mark.usefixtures("four_early_starts")
 async def test_the_close_timeout_is_given_as_the_installed_aiohttp_takes_it(
