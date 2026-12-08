@@ -121,7 +121,7 @@ def _to_image_part(image: llm.ImageContent) -> dict[str, Any]:
         if img.mime_type:
             mime_type = img.mime_type
         else:
-            logger.debug("No media type provided for image, defaulting to image/jpeg.")
+            logger.debug("no media type provided for image, defaulting to image/jpeg")
             mime_type = "image/jpeg"
         return {"file_data": {"file_uri": img.external_url, "mime_type": mime_type}}
 

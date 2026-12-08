@@ -2817,7 +2817,7 @@ async def test_deprecated_keyterms_options_maps_to_stt_context(caplog) -> None:
         opts = session._opts.stt_context_options
         assert opts["keyterms"] == ["Acme"]
         assert opts["forward_chat_context"] is True  # default still applies
-        assert "keyterms_options is deprecated" in caplog.text
+        assert any(getattr(r, "options", None) == "keyterms_options" for r in caplog.records)
     finally:
         await session.aclose()
 

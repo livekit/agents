@@ -111,7 +111,7 @@ def _warn_missing_turn_prediction_vad(
             "scribe_v3_live with turn_prediction can force-commit transcription segments "
             "after approximately 36 seconds of audio, ending the user's turn while they "
             "are still speaking. Pass a local VAD to elevenlabs.STT(vad=...) to enable "
-            "the forced-commit guard."
+            "the forced-commit guard"
         )
 
 
@@ -233,31 +233,30 @@ class STT(stt.STT):
         if is_given(model_id):
             if is_given(model):
                 logger.warning(
-                    "both `model` and `model_id` parameters are provided. `model_id` will be ignored."
+                    "both `model` and `model_id` parameters are provided. `model_id` will be ignored"
                 )
             else:
-                logger.warning("`model_id` parameter is deprecated, use `model` instead.")
+                logger.warning("`model_id` parameter is deprecated, use `model` instead")
                 model = model_id
 
         if is_given(use_realtime):
             if is_given(model):
                 logger.warning(
-                    "both `use_realtime` and `model` parameters are provided. `use_realtime` will be ignored."
+                    "both `use_realtime` and `model` parameters are provided. `use_realtime` will be ignored"
                 )
             else:
-                logger.warning(
-                    "`use_realtime` parameter is deprecated. "
-                    "Specify a realtime model to enable streaming. "
-                    "Defaulting model to one based on use_realtime parameter. "
-                )
                 model = "scribe_v2_realtime" if use_realtime else "scribe_v1"
+                logger.warning(
+                    "use_realtime is deprecated; set model to choose realtime or batch STT",
+                    extra={"model_name": model},
+                )
         model = model if is_given(model) else "scribe_v1"
         use_realtime = model in _REALTIME_MODELS
         _validate_commit_strategy(model, commit_strategy)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
 
         if not use_realtime and is_given(server_vad):
-            logger.warning("Server-side VAD is only supported for realtime models")
+            logger.warning("server-side VAD is only supported for realtime models")
 
         if not use_realtime and is_given(secondary_languages):
             logger.warning(
@@ -766,7 +765,10 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected ElevenLabs STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected ElevenLabs STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -958,7 +960,7 @@ class SpeechStream(stt.SpeechStream):
             text_changed = self._turn_detection.on_partial_transcript(
                 data.get("turn_probability"), text=text, starts_turn=not self._speaking
             )
-            logger.debug("Received message type partial_transcript", extra={"lk.pii.data": data})
+            logger.debug("received message type partial_transcript", extra={"lk.pii.data": data})
 
             if text_changed:
                 # Send START_OF_SPEECH if we're not already speaking
@@ -1008,7 +1010,7 @@ class SpeechStream(stt.SpeechStream):
         elif message_type == "session_started":
             # Session initialization message - informational only
             session_id = data.get("session_id", "unknown")
-            logger.debug("Session started with ID: %s", session_id)
+            logger.debug("ElevenLabs STT session started", extra={"session_id": session_id})
 
         # Error handling for known ElevenLabs error types
         elif message_type in (
@@ -1022,9 +1024,8 @@ class SpeechStream(stt.SpeechStream):
             "error",
         ):
             logger.error(
-                "ElevenLabs STT error [%s]",
-                message_type,
-                extra={"lk.pii.data": data},
+                "ElevenLabs STT returned an error",
+                extra={"lk.pii.data": data, "message_type": message_type},
             )
             raise APIConnectionError(
                 f"ElevenLabs STT error [{message_type}]",
@@ -1039,10 +1040,9 @@ class SpeechStream(stt.SpeechStream):
                 ),
             ) from None
         else:
-            logger.warning(
-                "ElevenLabs STT unknown message type: %s",
-                message_type,
-                extra={"lk.pii.data": data},
+            logger.debug(
+                "ignored an unknown ElevenLabs STT message",
+                extra={"lk.pii.data": data, "message_type": message_type},
             )
 
         return text_changed

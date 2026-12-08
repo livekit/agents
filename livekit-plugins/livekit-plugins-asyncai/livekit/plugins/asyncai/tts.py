@@ -304,7 +304,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Async message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected AsyncAI message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)

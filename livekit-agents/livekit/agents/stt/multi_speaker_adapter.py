@@ -292,7 +292,7 @@ class _PrimarySpeakerDetector:
 
         if self._suppress_background and not self._detect_primary:
             logger.warning(
-                "Suppressing background speaker is not supported when `detect_primary_speaker` is False"
+                "suppressing background speaker is not supported when `detect_primary_speaker` is False"
             )
             self._suppress_background = False
 

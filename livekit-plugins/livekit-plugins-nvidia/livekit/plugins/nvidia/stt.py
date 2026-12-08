@@ -169,9 +169,7 @@ class STT(stt.STT):
 
         if enable_diarization and "sortformer" not in model.lower():
             logger.warning(
-                "Speaker diarization is enabled but model '%s' may not support it. "
-                "Diarization requires a Sortformer-based model.",
-                model,
+                "speaker diarization requires a Sortformer model", extra={"model": model}
             )
 
         supports_streaming = inference_mode in ("auto", "streaming")
