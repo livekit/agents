@@ -772,12 +772,33 @@ class SpeechStream(stt.RecognizeStream):
         unwatch = (
             _watch_commits(self._rstt, self._on_session_item) if self._bell is not None else None
         )
-        tasks = [
-            asyncio.create_task(_forward_input(stream), name="rabel.SpeechStream.forward_input"),
-            asyncio.create_task(_forward_output(stream), name="rabel.SpeechStream.forward_output"),
-        ]
+        input_task = asyncio.create_task(
+            _forward_input(stream), name="rabel.SpeechStream.forward_input"
+        )
+        output_task = asyncio.create_task(
+            _forward_output(stream), name="rabel.SpeechStream.forward_output"
+        )
+        tasks = [input_task, output_task]
+
+        async def _send() -> None:
+            # the wrapped stream owns the provider's connection, its drain deadline and its
+            # retries, so this stream adds no second deadline: sending ends when the wrapped
+            # stream has ended, and its error, if any, is raised here as it was
+            await input_task
+            await output_task
+
+        async def _until_sent() -> None:
+            await sender
+
+        sender = asyncio.ensure_future(_send())
         try:
-            await asyncio.gather(*tasks)
+            await self._run_connection_tasks(
+                sender,
+                asyncio.ensure_future(_until_sent()),
+                # the wrapped stream's failure ends this one at once, even while input is open
+                background=(output_task,),
+                sender_waits_for_completion=True,
+            )
         finally:
             await utils.aio.cancel_and_wait(*tasks)
             if unwatch is not None:
