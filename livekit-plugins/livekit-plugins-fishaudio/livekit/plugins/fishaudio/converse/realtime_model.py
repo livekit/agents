@@ -272,11 +272,6 @@ class RealtimeModel(llm.RealtimeModel):
     def provider(self) -> str:
         return "fishaudio"
 
-    @property
-    def llm(self) -> llm.LLM:
-        """The LLM that writes the replies."""
-        return self._llm
-
     def _ensure_http_session(self) -> aiohttp.ClientSession:
         if self._http_session is None:
             self._http_session = utils.http_context.http_session()
@@ -1275,10 +1270,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
     def _reply_in_flight(self) -> bool:
         """Whether a reply is being said, or written for a turn Fish Audio committed."""
-        for reply in self._replies.values():
-            if reply.exposed and not reply.done and not reply.ambient:
-                return True
-        return False
+        return any(r.exposed and not r.done and not r.ambient for r in self._replies.values())
 
     def _reset_replies(self, reason: str) -> None:
         for reply in list(self._replies.values()):
