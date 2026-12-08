@@ -13,10 +13,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from livekit import rtc
-from livekit.agents import AgentSession, JobContext, tts
+from livekit.agents import AgentSession, APIConnectionError, JobContext, tts
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     USERDATA_TIMED_TRANSCRIPT,
@@ -35,6 +36,7 @@ from livekit.plugins.keyframe import (
     emotion_instructions,
     emotion_tts_node,
 )
+from livekit.plugins.keyframe.api import KeyframeAPI
 
 from .fake_llm import FakeLLM
 from .fake_tts import FakeChunkedStream, FakeSynthesizeStream, FakeTTS
@@ -1244,3 +1246,82 @@ def test_emotion_instructions() -> None:
     assert "happy" in short and "skeptical" not in short
     with pytest.raises(ValueError):
         emotion_instructions(style="other")  # type: ignore[arg-type]
+
+
+class _Response:
+    """A 200 whose body is either undecodable or usable."""
+
+    status = 200
+    ok = True
+
+    def __init__(self, *, error: Exception | None = None, payload: dict[str, Any] | None = None):
+        self._error = error
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    async def text(self) -> str:
+        return "<html>502 from the upstream proxy</html>"
+
+    async def json(self) -> dict[str, Any]:
+        if self._error is not None:
+            raise self._error
+        return self._payload or {}
+
+
+class _CountingSession:
+    def __init__(self, response: _Response) -> None:
+        self.response = response
+        self.calls = 0
+
+    def post(self, url: str, **kwargs: Any) -> _Response:
+        self.calls += 1
+        return self.response
+
+
+class _RequestInfo:
+    real_url = "https://api.keyframlabs.com/v1/sessions/plugins/livekit"
+
+
+def _keyframe_api(session: _CountingSession) -> KeyframeAPI:
+    return KeyframeAPI(
+        api_key="test-key",
+        api_url="https://api.keyframlabs.com",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+        session=session,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+        aiohttp.ContentTypeError(_RequestInfo(), ()),
+    ],
+    ids=["undecodable-body", "non-json-content-type"],
+)
+async def test_accepted_but_undecodable_response_is_not_posted_again(
+    error: Exception,
+) -> None:
+    """POST /v1/sessions/plugins/livekit reserves an avatar participant. `_post` catches
+    `Exception`, so an unreadable 200 was logged with a traceback and reserved three more times."""
+    session = _CountingSession(_Response(error=error))
+
+    with pytest.raises(APIConnectionError) as exc:
+        await _keyframe_api(session)._post("/v1/sessions/plugins/livekit", {}, {})
+
+    assert session.calls == 1
+    assert exc.value.retryable is False
+    assert "invalid response" in str(exc.value)
+
+
+async def test_usable_response_is_returned_from_a_single_post() -> None:
+    reservation = {"reservation_id": "r-1", "avatar_participant_identity": "avatar"}
+    session = _CountingSession(_Response(payload=reservation))
+
+    assert await _keyframe_api(session)._post("/v1/sessions/plugins/livekit", {}, {}) == reservation
+    assert session.calls == 1
