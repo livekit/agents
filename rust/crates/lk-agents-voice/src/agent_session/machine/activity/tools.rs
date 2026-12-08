@@ -20,7 +20,7 @@ use crate::trace::{FillerEnd, GenerationStep, ToolStep as TraceToolStep};
 use lk_agents_abi::agent::{ArgumentIdentity, ReadBackAnswer, ToolTemplate};
 use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::voice::session::VoiceTaskEnded;
-use lk_agents_abi::{ChatItem, FunctionCall, Ts};
+use lk_agents_abi::{ChatItem, FunctionCall, ToolChoice, Ts};
 use lk_agents_core::agent_run::AgentRunEvent;
 use lk_agents_core::tool_calls::{Admission, admit};
 
@@ -532,7 +532,7 @@ impl VoiceDriver {
                     call_id,
                     message: raw,
                 }));
-                self.commit_pair(&running, id, pair);
+                self.commit_pair(&running, id, pair, false);
             }
             ToolUpdate::Exact { text, call } => {
                 self.say_exact(now, text, call);
@@ -571,7 +571,7 @@ impl VoiceDriver {
                         // the record stops saying the tool still runs; its empty output asks no reply
                         let pair =
                             pair_for(&running, &id, report, wall, || self.session.ids.mint("item"));
-                        self.commit_pair(&running, id, pair);
+                        self.commit_pair(&running, id, pair, true);
                         return self.try_deliver_tool_reply();
                     }
                     _ => {}
@@ -589,7 +589,7 @@ impl VoiceDriver {
                     Some(pair.output.output.clone()),
                     status,
                 ));
-                self.commit_pair(&running, id, pair);
+                self.commit_pair(&running, id, pair, true);
             }
         }
         self.try_deliver_tool_reply();
@@ -597,7 +597,7 @@ impl VoiceDriver {
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
-    fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
+    fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution, result: bool) {
         let ToolExecution { call, output, delivery, .. } = pair;
         let reply_required = output.reply_required;
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };
@@ -612,7 +612,13 @@ impl VoiceDriver {
             let agent = self.activity.agent.clone();
             let mut hosted = running.hosted.clone();
             hosted.invocation.operation = self.activity.tools.mint_operation();
-            self.activity.tools.pending.push(Pending { agent, items, update_id: id, hosted });
+            self.activity.tools.pending.push(Pending {
+                agent,
+                items,
+                update_id: id,
+                hosted,
+                result,
+            });
         }
     }
 
@@ -645,7 +651,13 @@ impl VoiceDriver {
                         lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS,
                         ask.question
                     );
-                    self.reply_with_instructions(now, instructions, None, voice_run)
+                    self.reply_with_instructions(
+                        now,
+                        instructions,
+                        None,
+                        voice_run,
+                        Some(ToolChoice::Forbidden),
+                    )
                 };
                 if let Some(asking) = asking {
                     self.presenting_local_input(asking, call_id);
@@ -682,17 +694,17 @@ impl VoiceDriver {
         Some(self.start_speech(now, spec))
     }
 
-    /// `generate_reply(instructions=, tool_choice="none")` from inside the driver, on `chat_ctx`
-    /// when given; a realtime model answers on its own socket.
+    /// `generate_reply(instructions=, tool_choice=)` from inside the driver, on `chat_ctx` when
+    /// given; a realtime model answers on its own socket.
     pub(crate) fn reply_with_instructions(
         &mut self,
         now: Ts,
         text: String,
         chat_ctx: Option<lk_agents_abi::ChatContext>,
         voice_run: VoiceRunParticipation,
+        tool_choice: Option<ToolChoice>,
     ) -> Option<SpeechId> {
         if self.activity.realtime().is_some() {
-            let tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
             let role = match voice_run {
                 VoiceRunParticipation::Joins => RealtimeReplyRole::VoiceRun,
                 VoiceRunParticipation::Outside => RealtimeReplyRole::Internal,
@@ -704,7 +716,7 @@ impl VoiceDriver {
             SpeechSpec {
                 voice_run,
                 turn_instructions: Some(text),
-                tool_choice: Some(lk_agents_abi::ToolChoice::Forbidden),
+                tool_choice,
                 chat_ctx,
                 ..SpeechSpec::new(
                     SpeechKind::GenerateReply,
@@ -785,10 +797,16 @@ impl VoiceDriver {
             }
             ctx
         });
-        // The summary must not start another round of tool calls.
+        // a reply covering only updates must not start another round of tool calls; a result may
+        let tool_choice = if batch.0.iter().any(|pending| pending.result) {
+            None
+        } else {
+            Some(ToolChoice::Forbidden)
+        };
         let instructions = text.clone();
         let outside = VoiceRunParticipation::Outside;
-        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside) else {
+        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside, tool_choice)
+        else {
             return;
         };
         self.tool_reply_scheduled(speech, update_ids, at_tail, instructions);

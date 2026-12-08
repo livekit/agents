@@ -230,6 +230,166 @@ fn a_silent_return_after_an_update_is_recorded() {
     }
 }
 
+/// The deferred reply a detached tool's `update` asks for, as it starts.
+fn deferred_reply(update: ToolUpdate) -> Box<crate::generation::ReplyContext> {
+    use crate::agent_session::effects::VoiceEffect;
+    let mut driver = crate::agent_session::tests::driver();
+    let mut tool = running("run", 1);
+    tool.updates = 1;
+    driver.activity.tools.running.push(tool);
+    driver.on_tool_update(Ts::ZERO, "run".into(), 1, "reused".into(), update);
+    let render = (driver.take_outbox().into_iter())
+        .find_map(|effect| match effect {
+            VoiceEffect::RenderToolHandlingTemplate {
+                rendering: crate::tool_executor::Rendering::ToolReply { render },
+                ..
+            } => Some(render),
+            _ => None,
+        })
+        .expect("the deferred reply's instructions are rendered");
+    driver.tool_reply_rendered(Ts::ZERO, render, Some("Tell the person.".into()));
+    (driver.settle_step().into_iter())
+        .find_map(|effect| match effect {
+            VoiceEffect::StartSpeech { context, .. } => Some(context),
+            _ => None,
+        })
+        .expect("the deferred reply starts")
+}
+
+#[test]
+fn a_final_results_deferred_reply_may_call_tools() {
+    let result = ToolOutcome::Value {
+        text: "Booked.".into(),
+        reply_required: true,
+        verbatim: false,
+        more: None,
+    };
+    let reply = deferred_reply(ToolUpdate::Final { report: result.into() });
+    assert_eq!(reply.tool_choice, None);
+}
+
+#[test]
+fn a_deferred_reply_covering_only_updates_forbids_tools() {
+    let progress = ToolUpdate::Progress {
+        message: "Still checking.".into(),
+        raw: "Still checking.".into(),
+        reply_required: true,
+    };
+    let reply = deferred_reply(progress);
+    assert_eq!(reply.tool_choice, Some(lk_agents_abi::ToolChoice::Forbidden));
+}
+
+/// The endpoint of the remote backend tool `booking` that [`backend_driver`]'s agent offers.
+pub(crate) const BACKEND: &str = "https://back.office/agents/booking";
+
+/// A test driver whose agent offers one tool, `booking`, that delegates to [`BACKEND`].
+pub(crate) fn backend_driver() -> crate::agent_session::VoiceDriver {
+    use crate::tool_executor::{AgentFrame, Toolset};
+    use lk_agents_abi::agent::{
+        AgentCallbacks, AgentDefinition, FunctionToolInfo, OutputSpec, Retries,
+    };
+    use lk_agents_abi::llm::provider_format::tools::{DuplicateMode, DuplicateScope};
+    struct Frame(AgentDefinition);
+    impl AgentFrame for Frame {
+        fn definition(&self) -> &AgentDefinition {
+            &self.0
+        }
+        fn host(&self) -> &Arc<dyn AgentCallbacks> {
+            unreachable!("the backend tool is never hosted here")
+        }
+        fn host_context(&self) -> &lk_agents_abi::HostRef {
+            unreachable!("the backend tool is never hosted here")
+        }
+    }
+    let spec = lk_agents_abi::ToolSpec {
+        name: "booking".into(),
+        description: "Booking backend".into(),
+        json_schema: serde_json::json!({"type":"object"}),
+        flags: Default::default(),
+        provider_tool: None,
+    };
+    let frame = Frame(AgentDefinition {
+        name: "agent".into(),
+        instructions: String::new(),
+        dynamic_instructions: false,
+        tools: vec![FunctionToolInfo {
+            spec,
+            raw_schema: true,
+            needs_approval: None,
+            on_duplicate: DuplicateMode::Allow,
+            duplicate_scope: DuplicateScope::Name,
+            retries: None,
+            remote: Some(BACKEND.into()),
+            local_agent: None,
+        }],
+        output: OutputSpec::Text { validated: false },
+        retries: Retries::default(),
+    });
+    let mut driver = crate::agent_session::tests::driver();
+    driver.activity.update_tools(Toolset { agent: Some(Arc::new(frame)), ..Default::default() });
+    driver
+}
+
+/// The reply presenting the `booking` backend's result `Booked for Friday.`, as it starts.
+fn backend_result_reply()
+-> (crate::agent_session::VoiceDriver, Box<crate::generation::ReplyContext>) {
+    use crate::agent::{Source, Visibility};
+    use crate::agent_session::effects::VoiceEffect;
+    use crate::experts::ExpertTool;
+    use lk_agents_abi::{FunctionCall, FunctionCallOutput};
+    let mut driver = backend_driver();
+    let call = FunctionCall {
+        id: "booking-call".into(),
+        call_id: "booking".into(),
+        name: "booking".into(),
+        arguments: "{}".into(),
+        created_at: std::time::UNIX_EPOCH,
+        extra: Default::default(),
+        group_id: None,
+    };
+    let running = "The task is still running.";
+    let pending =
+        FunctionCallOutput::new(call.output_id(), "booking", running, false, call.created_at);
+    driver.commit_item(call.into(), Source::HostCtx, Visibility::Both);
+    driver.commit_item(pending.into(), Source::HostCtx, Visibility::Both);
+    let experts = &mut driver.session.experts;
+    experts.open("booking-call_out", ExpertTool::remote(BACKEND, "booking"));
+    experts.recorded("booking-call_out");
+    let result = ToolOutcome::Value {
+        text: "Booked for Friday.".into(),
+        reply_required: true,
+        verbatim: false,
+        more: None,
+    };
+    experts.outcome("booking-call_out", result);
+    driver.try_present_experts(Ts::ZERO);
+    let reply = (driver.settle_step().into_iter())
+        .find_map(|effect| match effect {
+            VoiceEffect::StartSpeech { context, .. } => Some(context),
+            _ => None,
+        })
+        .expect("the result is presented");
+    (driver, reply)
+}
+
+#[test]
+fn a_backends_result_may_call_tools() {
+    assert_eq!(backend_result_reply().1.tool_choice, None);
+}
+
+#[test]
+fn a_backends_result_is_on_the_record_before_its_reply_starts() {
+    // a later step of the reply, after a tool call, reads the result there
+    let (driver, _) = backend_result_reply();
+    let output = driver.session.chat_ctx.items().find_map(|item| match item {
+        lk_agents_abi::ChatItem::FunctionCallOutput(o) if o.id == "booking-call_out" => {
+            Some(o.output.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(output.as_deref(), Some("Booked for Friday."));
+}
+
 #[test]
 fn queued_progress_and_final_reports_cannot_target_a_reused_call_id() {
     let mut driver = crate::agent_session::tests::driver();
