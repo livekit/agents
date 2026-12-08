@@ -1,0 +1,25 @@
+examples/voice_agents/decision_guardrail.py
+  s_d0552c50512f39::t_df6cd4376b262a 10
+livekit-agents/livekit/agents/beta/guardrail.py
+  s_d0552c50512f39::t_b0c72dbd86451e 63
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_d0552c50512f39::t_86653ad1863007 2288-2289,2302,3567,3571-3572,4274-4275,4312-4313,4320,5047-5049,5162
+tests/test_guardrail_session.py
+  s_d0552c50512f39::t_52f7d28b958fe1 563-583,705-721,858-860
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c7964dbf1498bb5d0eee60f846a91bf0eba59c83",
+  "prompts": {},
+  "sessions": {
+    "s_d0552c50512f39": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_d0552c50512f39",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
