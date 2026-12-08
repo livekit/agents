@@ -369,6 +369,66 @@ fn a_host_can_request_an_ordinary_reply_without_reviving_an_explicit_stop() {
     }
 }
 
+/// The plan of the step after one whose `find_slot` and `book` calls settle with `outcome`, when
+/// the coordinator lets the run go on with its tools.
+fn plan_after(output: OutputSpec, outcome: impl Fn(&str) -> ToolOutcome) -> Plan {
+    let tools = vec![string_tool("find_slot", "day"), string_tool("book", "day")];
+    let mut d = coordinated(agent(tools, output));
+    let request = d.plans()[0].request;
+    let calls = [("find_slot", json!({"day": "Monday"})), ("book", json!({"day": "Monday"}))];
+    d.respond(request, "", &calls);
+    d.run_tools(outcome);
+    let (step, ..) = d.step_settled();
+    d.send(AgentRunEvent::ToolResultsHandled {
+        step,
+        continuation: AgentRunContinuation::Continue { tools_forbidden: false },
+        reply_required: Default::default(),
+    });
+    let [_, next] = <[Plan; 2]>::try_from(d.plans()).ok().expect("a next step");
+    next
+}
+
+fn update() -> ToolOutcome {
+    ToolOutcome::Update {
+        message: "Still looking.".into(),
+        raw: "looking".into(),
+        reply_required: true,
+    }
+}
+
+#[test]
+fn a_step_that_answers_only_updates_offers_no_tool_call() {
+    assert!(plan_after(OutputSpec::Text { validated: false }, |_| update()).tools_forbidden);
+}
+
+#[test]
+fn a_result_beside_an_update_keeps_the_tools() {
+    let plan = plan_after(OutputSpec::Text { validated: false }, |name| {
+        if name == "book" { value("Booked.") } else { update() }
+    });
+    assert!(!plan.tools_forbidden);
+}
+
+#[test]
+fn a_step_owing_a_typed_output_keeps_its_tools_after_updates() {
+    let output = OutputSpec::Structured { schema: json!({"type": "integer"}) };
+    assert!(!plan_after(output, |_| update()).tools_forbidden);
+}
+
+#[test]
+fn a_silent_result_beside_an_update_offers_no_tool_call() {
+    let silent = ToolOutcome::Value {
+        text: "Booked.".into(),
+        reply_required: false,
+        verbatim: false,
+        more: None,
+    };
+    let plan = plan_after(OutputSpec::Text { validated: false }, |name| {
+        if name == "book" { silent.clone() } else { update() }
+    });
+    assert!(plan.tools_forbidden);
+}
+
 // Catches: a coordinated run refusing to start without a model of its own (a realtime session's
 // coordinator streams from its server), or a call's first update leaving its step unsettled.
 #[test]

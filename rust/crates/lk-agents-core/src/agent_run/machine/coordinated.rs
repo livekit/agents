@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use lk_agents_abi::agent::OutputSpec;
+use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ChatItem, ChatMessage, Ts};
 
 use super::{AgentRun, AgentRunEffect, Next, Phase, StepId};
@@ -76,17 +78,23 @@ impl AgentRun {
         // record and the coordinator's published view in agreement without choosing terminal
         // outcomes again or accepting replacement text/history from the coordinator.
         let mut replies = false;
+        // a step that asks a reply only to updates offers no tool call next; a typed output is a call
+        let mut updates_only = !matches!(self.agent.output, OutputSpec::Structured { .. });
         for item in &mut self.history {
             let ChatItem::FunctionCallOutput(output) = item else { continue };
-            if !calls.iter().any(|call| {
+            let Some(call) = calls.iter().find(|call| {
                 call.item.call_id == output.call_id && output.id == call.item.output_id()
-            }) {
+            }) else {
                 continue;
-            }
+            };
             if let Some(required) = reply_required.get(&output.call_id) {
                 output.reply_required = *required;
             }
             replies |= output.reply_required;
+            if output.reply_required && !matches!(call.settled.outcome, ToolOutcome::Update { .. })
+            {
+                updates_only = false;
+            }
         }
         if editable_continuation {
             next = if replies { Next::Continue } else { Next::Stop };
@@ -96,7 +104,7 @@ impl AgentRun {
             (AgentRunContinuation::Interrupted, _) => self.complete_interrupted(fx),
             (AgentRunContinuation::Stop, Next::Continue) => self.end_without_output(fx),
             (AgentRunContinuation::Continue { tools_forbidden }, Next::Continue) => {
-                self.tools_forbidden = tools_forbidden;
+                self.tools_forbidden = tools_forbidden || updates_only;
                 self.next_step(now, fx)
             }
             (_, next) => self.proceed(next, now, fx),

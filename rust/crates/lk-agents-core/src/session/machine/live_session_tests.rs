@@ -153,6 +153,142 @@ fn value(text: &str) -> ToolOutcome {
     ToolOutcome::Value { text: text.into(), reply_required: true, verbatim: false, more: None }
 }
 
+fn released(config: SessionConfig, words: &str) -> (Driver, FunctionCall) {
+    let mut driver = driver(config);
+    driver.send(SessionEvent::Start(message("human", Role::User, "Reserve a room.")));
+    driver.reply("", &[("book", json!({"nights":2}))]);
+    driver.prepare(json!({"nights":2}));
+    let (_, body, call) = body(&driver);
+    driver.run(agent_run::AgentRunEvent::ToolProgress {
+        call: body,
+        message: words.into(),
+        silent: false,
+    });
+    (driver, call)
+}
+
+/// Whether the latest model request forbids calls to the tools it offers.
+fn forbids(driver: &Driver) -> bool {
+    driver
+        .effects
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::LlmRequestStart { tools_forbidden, .. },
+                ..
+            } => Some(*tools_forbidden),
+            _ => None,
+        })
+        .expect("a model request")
+}
+
+#[test]
+fn a_released_local_tool_step_offers_no_tool_call() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    config.agents.get_mut("desk").unwrap().agent_tools.clear();
+    let (driver, _) = released(config, "Checking.");
+    assert!(forbids(&driver));
+}
+
+#[test]
+fn a_result_beside_a_released_tool_keeps_the_tools() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    config.agents.get_mut("desk").unwrap().agent_tools.clear();
+    let mut driver = driver(config);
+    driver.send(SessionEvent::Start(message("human", Role::User, "Reserve two rooms.")));
+    driver.reply("", &[("book", json!({"nights":2})), ("book", json!({"nights":3}))]);
+    let prepares: Vec<_> = (driver.effects.iter())
+        .filter_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolPrepare { call, arguments, .. },
+                ..
+            } => Some((*call, Value::Object(arguments.clone()))),
+            _ => None,
+        })
+        .collect();
+    for (n, (call, arguments)) in prepares.into_iter().enumerate() {
+        driver.run(agent_run::AgentRunEvent::ToolPrepared {
+            call,
+            prepared: ResourceId(100 + n as u64),
+            identity: ArgumentIdentity::Json(arguments),
+        });
+    }
+    let bodies: Vec<_> = (driver.effects.iter())
+        .filter_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolExecute { call, .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        })
+        .collect();
+    let [updating, returning] = bodies[..] else { panic!("two bodies: {bodies:?}") };
+    driver.run(agent_run::AgentRunEvent::ToolProgress {
+        call: updating,
+        message: "Checking.".into(),
+        silent: false,
+    });
+    driver.run(agent_run::AgentRunEvent::ToolSettled {
+        call: returning,
+        report: value("Reservation R2").into(),
+    });
+    assert!(!forbids(&driver));
+}
+
+#[test]
+fn a_queued_turn_after_a_release_offers_the_tools() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    config.agents.get_mut("desk").unwrap().agent_tools.clear();
+    let (mut driver, _) = released(config, "Checking.");
+    driver.reply("I'm checking.", &[]);
+    let (turn, ..) = last_turn(&driver);
+    let queued = driver
+        .session
+        .admit_live(
+            origin("question"),
+            message("human_B", Role::User, "When is check-in?"),
+            Ts::ZERO,
+        )
+        .unwrap();
+    driver.effects.extend(queued);
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    assert!(!forbids(&driver));
+}
+
+#[test]
+fn a_live_desk_refuses_a_same_argument_call_while_the_first_runs_detached() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    let desk = config.agents.get_mut("desk").unwrap();
+    desk.agent_tools.clear();
+    desk.definition.tools[0].on_duplicate = DuplicateMode::Reject;
+    desk.definition.tools[0].duplicate_scope = DuplicateScope::NameAndArgs;
+    let (mut driver, _) = released(config, "Checking.");
+    driver.reply("", &[("book", json!({"nights":2}))]);
+    driver.prepare(json!({"nights":2}));
+    let executed = driver
+        .effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                SessionEffect::Run { effect: agent_run::AgentRunEffect::ToolExecute { .. }, .. }
+            )
+        })
+        .count();
+    assert_eq!(executed, 1);
+    assert!(driver.effects.iter().any(|effect| matches!(
+        effect,
+        SessionEffect::Run {
+            effect: agent_run::AgentRunEffect::RenderToolHandlingTemplate {
+                template: lk_agents_abi::agent::ToolTemplate::DuplicateReject { .. },
+                ..
+            },
+            ..
+        }
+    )));
+}
+
 fn root_body() -> (Driver, String, agent_run::CallId, FunctionCall) {
     let mut config = config(false, ChatHistory::Fresh, false);
     config.agents.get_mut("desk").unwrap().agent_tools.clear();
