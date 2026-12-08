@@ -306,7 +306,13 @@ class _VADStream(vad.VADStream):
                     )
 
             elif self._input_sample_rate != input_frame.sample_rate:
-                logger.error("a frame with another sample rate was already pushed")
+                logger.debug(
+                    "dropped a VAD input frame with a different sample rate",
+                    extra={
+                        "expected_sample_rate_hz": self._input_sample_rate,
+                        "actual_sample_rate_hz": input_frame.sample_rate,
+                    },
+                )
                 continue
 
             assert self._speech_buffer is not None
