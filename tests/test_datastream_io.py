@@ -863,6 +863,8 @@ async def test_late_leave_after_rejoin_keeps_playout_pending(
     assert output._pending_playback_count == 1
     _finish(output)
     await asyncio.wait_for(output.wait_for_playout(), timeout=1.0)
+
+
 async def test_flush_close_failure_is_handled(
     sink: tuple[ds.DataStreamAudioOutput, MagicMock], caplog: pytest.LogCaptureFixture
 ) -> None:
