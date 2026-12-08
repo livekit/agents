@@ -556,8 +556,7 @@ class _JobProc:
             await asyncio.sleep(10)
             if not self._ctx_connect_called and not self._ctx_shutdown_called:
                 logger.warning(
-                    "the room connection was not established within 10 seconds after calling job_entry. "
-                    "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"
+                    _not_connected_warning(self._job_ctx._connect_called_mono, time.monotonic())
                 )
 
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
@@ -851,6 +850,23 @@ def _record_dispatch_timeline(
         # the server's own start time, for lining up with server-side traces
         started = _server_timestamp_seconds(server_started)
         span.add_event("job_started_on_server", timestamp=int(started * 1e9))
+
+
+def _not_connected_warning(connect_called_mono: float, now_mono: float) -> str:
+    """The warning for a job whose room connection is not up 10 s after job_entry.
+
+    connect() may have been called and still be running, e.g. while the first
+    connection attempt times out and is retried.
+    """
+    msg = "the room connection was not established within 10 seconds after calling job_entry. "
+    if connect_called_mono > 0:
+        return msg + (
+            f"job_ctx.connect() was called {now_mono - connect_called_mono:.1f}s ago and is still running, "  # noqa: E501
+            "so the connection to LiveKit is slow or is being retried"
+        )
+    return msg + (
+        "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"  # noqa: E501
+    )
 
 
 def _join_timing(
