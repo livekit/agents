@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,12 +29,14 @@ from yarl import URL
 from livekit.agents import (
     Agent,
     AgentSession,
+    APIConnectionError,
     APIStatusError,
     ToolResult,
     function_tool,
     llm,
     utils,
 )
+from livekit.agents.log import _exception_log_fields
 from livekit.agents.telemetry import pii, trace_types, utils as telemetry_utils
 from livekit.agents.telemetry.traces import (
     _DynamicTracer,
@@ -44,6 +47,7 @@ from livekit.agents.types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
     NOT_GIVEN,
+    APIConnectOptions,
     NotGivenOr,
 )
 
@@ -271,6 +275,33 @@ def test_exception_details_are_withheld_from_third_party_exporters() -> None:
     assert any("my pin is 1234" in str(dict(e.attributes or {})) for e in restored.events)
 
 
+@pytest.mark.parametrize("allow_pii", [False, True])
+@pytest.mark.parametrize("redaction", [False, True])
+def test_error_status_description_follows_export_redaction(
+    allow_pii: bool, redaction: bool
+) -> None:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    _install_pii_redaction(provider, allow_pii=allow_pii)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    message = "request failed for user@example.com"
+    redacted_message = telemetry_utils.REDACTED_EXCEPTION_MESSAGE
+    with provider.get_tracer(__name__).start_as_current_span("llm_request") as span:
+        if redaction:
+            span.set_attribute(ATTRIBUTE_REDACTION_ENABLED, True)
+        telemetry_utils.record_exception(span, RuntimeError(message), record_event=False)
+
+    exported = exporter.get_finished_spans()[0]
+    assert exported.status.status_code is trace.StatusCode.ERROR
+    assert exported.status.description == (
+        message if allow_pii and not redaction else redacted_message
+    )
+    assert pii.restore_pii(exported).status.description == (
+        redacted_message if redaction else message
+    )
+
+
 # -- every trace_types key is classified --
 
 # a key's value carries a `pii` segment, is in pii.GEN_AI_PII_ATTRIBUTES, or is listed safe below
@@ -301,6 +332,7 @@ SAFE_KEYS = frozenset(
         "lk.agent_label",
         "lk.retry_count",
         "lk.provider_request_ids",
+        "lk.delegation_id",
         "lk.participant_id",
         "lk.participant_kind",
         "lk.job_id",
@@ -336,6 +368,7 @@ SAFE_KEYS = frozenset(
         "lk.eou.endpointing_delay",
         "lk.eou.language",
         "lk.transcript_confidence",
+        "lk.user_turn.start_estimated",
         "lk.stt.events",
         "lk.transcription_delay",
         "lk.end_of_turn_delay",
@@ -346,6 +379,7 @@ SAFE_KEYS = frozenset(
         "lk.llm_metrics",
         "lk.tts_metrics",
         "lk.realtime_model_metrics",
+        "lk.session_usage",
         "lk.e2e_latency",
         # OTEL GenAI semconv (message content rides on event attributes
         # `content`/`tool_calls`, which the collector strips by name)
@@ -843,10 +877,24 @@ async def test_dynamic_tracer_decorator_preserves_logging_and_cancellation(
             trace.StatusCode.UNSET if cancelled else trace.StatusCode.ERROR
         )
         if not cancelled:
-            assert logs[0].getMessage() == "Error in failing_task"
+            assert logs[0].getMessage() == "task failed"
+            assert logs[0].function_name == "failing_task"
             assert logs[0].exc_info[1] is failure
     finally:
         provider.shutdown()
+
+
+def test_log_exceptions_accepts_a_partial_without_a_name(caplog: pytest.LogCaptureFixture) -> None:
+    decorate = utils.log_exceptions(logger=logging.getLogger("test.exception-decorator"))
+    assert decorate(partial(int, "42"))() == 42
+
+    with pytest.raises(ValueError):
+        decorate(partial(int, "invalid"))()
+
+    (record,) = caplog.records
+    assert record.function_name == "partial"
+    assert record.exc_info is not None
+    assert record.exc_info[0] is ValueError
 
 
 @pytest.mark.parametrize("redaction_enabled", [False, True])
@@ -880,6 +928,139 @@ def test_logging_handler_omits_automatic_exception_details_when_redacted(
     else:
         assert translated.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == "secret transcript"
         assert "secret transcript" in translated.attributes[trace_types.ATTR_EXCEPTION_TRACE]
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+async def test_llm_retry_keeps_exception_details_out_of_log_body(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
+) -> None:
+    secret = "provider rejected the request: canary@example.com"
+
+    class RetryStream(llm.LLMStream):
+        attempts = 0
+
+        async def _run(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise APIConnectionError(secret)
+
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider()
+    provider.add_log_record_processor(pii._PIIFilteringLogProcessor())
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    handler = _TraceLevelLoggingHandler(logger_provider=provider)
+    logger = logging.getLogger("livekit.agents")
+    logger.addHandler(handler)
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    try:
+        async with RetryStream(
+            FakeLLM(),
+            chat_ctx=llm.ChatContext.empty(),
+            tools=[],
+            conn_options=APIConnectOptions(max_retry=1),
+        ) as stream:
+            async for _ in stream:
+                pass
+        assert stream.attempts == 2
+        [exported] = exporter.get_finished_logs()
+        record = exported.log_record
+        assert secret not in str(record.body)
+        assert record.attributes is not None
+        assert record.attributes[trace_types.ATTR_EXCEPTION_TYPE] == "APIConnectionError"
+        assert record.attributes[trace_types.ATTR_EXCEPTION_MESSAGE] == (
+            telemetry_utils.REDACTED_EXCEPTION_MESSAGE if redaction_enabled else secret
+        )
+        encoded = encode_logs([exported]).SerializeToString()
+        assert (secret.encode() in encoded) is not redaction_enabled
+    finally:
+        logger.removeHandler(handler)
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+def test_exception_text_in_pii_extra_is_redacted(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool
+) -> None:
+    secret = "provider rejected canary@example.com"
+    failure = ValueError(secret)
+    logger = logging.getLogger("livekit.agents.test")
+    record = logger.makeRecord(
+        logger.name,
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        None,
+        extra=_exception_log_fields(failure),
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    assert secret not in str(translated.body)
+    attributes = dict(translated.attributes or {})
+    assert attributes[trace_types.ATTR_ERROR_TYPE] == "ValueError"
+    if redaction_enabled:
+        assert "lk.pii.error" not in attributes
+    else:
+        assert attributes["lk.pii.error"] == secret
+
+
+@pytest.mark.parametrize("redaction_enabled", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_selected_framework_diagnostics_survive_a_sensitive_exception(
+    monkeypatch: pytest.MonkeyPatch, redaction_enabled: bool, wrapped: bool
+) -> None:
+    secret = "provider body contains canary@example.com"
+    # The SDK owns this message; __str__ also includes an untrusted response body.
+    failure = APIStatusError(
+        "Server returned an error", status_code=503, request_id="request-123", body=secret
+    )
+    try:
+        if wrapped:
+            raise APIConnectionError("request failed") from failure
+        raise failure
+    except (APIStatusError, APIConnectionError):
+        exc_info = sys.exc_info()
+    logger = logging.getLogger("livekit.agents.test")
+    record = logger.makeRecord(
+        logger.name,
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        exc_info,
+        extra={"error_message": failure.message, "code": failure.status_code},
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: redaction_enabled)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    attributes = dict(translated.attributes or {})
+    assert attributes["error_message"] == "Server returned an error"
+    assert attributes["code"] == attributes["status_code"] == 503
+    assert attributes["request_id"] == "request-123"
+    assert attributes["retryable"] is True
+    assert (secret in str(attributes)) is not redaction_enabled
+
+
+def test_provider_message_is_not_trusted_by_exception_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure = APIStatusError("provider rejected canary@example.com", status_code=429)
+    record = logging.LogRecord(
+        "livekit.agents.test",
+        logging.WARNING,
+        __file__,
+        1,
+        "provider failed",
+        (),
+        (type(failure), failure, None),
+    )
+    monkeypatch.setattr(telemetry_utils, "redaction_enabled", lambda *_: True)
+    translated = _TraceLevelLoggingHandler()._translate(record)
+    attributes = dict(translated.attributes or {})
+    assert attributes["status_code"] == 429
+    assert "canary@example.com" not in str(attributes)
 
 
 def test_redacted_exception_log_can_be_otlp_encoded(monkeypatch: pytest.MonkeyPatch) -> None:

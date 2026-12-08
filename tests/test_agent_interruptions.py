@@ -17,7 +17,9 @@ import pytest
 from livekit.agents import (
     Agent,
     AgentSession,
+    AgentStateChangedEvent,
     FlushSentinel,
+    LanguageCode,
     ModelSettings,
     RunContext,
     TurnHandlingOptions,
@@ -34,6 +36,7 @@ from livekit.agents.llm import (
     RealtimeError,
     Tool,
 )
+from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.agents.voice.agent_activity import AgentActivity, _PausedSpeechInfo
 from livekit.agents.voice.audio_recognition import (
@@ -55,7 +58,14 @@ from .fake_io import FakeAudioOutput
 from .fake_realtime import FakeRealtimeModel, fake_capabilities
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
-from .test_agent_session import MyAgent, _close_test_session
+from .test_agent_session import (
+    MyAgent,
+    _bare_ignored,
+    _close_test_session,
+    _OnEnterToolset,
+    _record_offered_tools,
+    check_timestamp,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
 
@@ -408,6 +418,8 @@ def _recognition(hooks: AgentActivity, last_speaking_time: float) -> AudioRecogn
         return_value=MagicMock(is_recording=MagicMock(return_value=False))
     )
     ar._user_turn_span = None
+    ar._held_user_turns = []
+    ar._realtime_transcription = False
     ar._user_turn_start = None
     ar._eou_wait_span = None
     ar._eou_wait_started_at_ns = None
@@ -748,6 +760,254 @@ async def test_reply_parked_while_pausing_does_not_block_the_handoff() -> None:
     try:
         await asyncio.wait_for(session._update_activity(Agent(instructions="hand off")), 2.0)
         assert activity._preemptive_generation is None
+    finally:
+        gated.gate.set()
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+BARGE_IN = "Can you stop?"
+
+
+async def _run_barge_in(
+    *,
+    can_pause_audio: bool,
+    first_reply_tool_calls: list[FunctionToolCall] | None = None,
+    on_session: Callable[[AgentSession], None] | None = None,
+) -> tuple[float, list[tuple[str, list[str]]]]:
+    """Barge in on a long reply; return when the reply to it starts and the LLM requests.
+
+    Each request is recorded as its last user message and the types of its chat items.
+    """
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.", tool_calls=first_reply_tool_calls)
+    actions.add_tts(10.0)  # playout starts at 3.2s
+    # VAD pauses (or interrupts) the agent at 5.5s, the final transcript arrives at 6.2s
+    actions.add_user_speech(5.0, 6.0, BARGE_IN, stt_delay=0.2)
+    actions.add_llm("Sure.", ttft=0.1, duration=0.3)
+    actions.add_tts(1.0, ttfb=0.3)
+
+    session = create_session(actions, can_pause_audio=can_pause_audio)
+    agent_state_events: list[AgentStateChangedEvent] = []
+    session.on("agent_state_changed", agent_state_events.append)
+
+    # the last user message of each LLM request
+    requests: list[tuple[str, list[str]]] = []
+    model = session.llm
+    assert isinstance(model, LLM)
+    chat = model.chat
+
+    def _recording_chat(*, chat_ctx: ChatContext, **kwargs: Any) -> LLMStream:
+        user_messages = [m for m in chat_ctx.messages() if m.role == "user"]
+        last_user_text = (user_messages[-1].text_content or "") if user_messages else ""
+        requests.append((last_user_text, [item.type for item in chat_ctx.items]))
+        return chat(chat_ctx=chat_ctx, **kwargs)
+
+    model.chat = _recording_chat  # type: ignore[method-assign]
+    if on_session is not None:
+        on_session(session)
+
+    t_origin = await asyncio.wait_for(run_session(session, MyAgent()), timeout=60.0)
+
+    speaking = [ev.created_at - t_origin for ev in agent_state_events if ev.new_state == "speaking"]
+    assert len(speaking) == 2
+    return speaking[1], requests
+
+
+@pytest.mark.parametrize("can_pause_audio", [True, False])
+async def test_barge_in_reply_starts_preemptively(can_pause_audio: bool) -> None:
+    """The final transcript of a barge-in starts the reply even when it paused the agent."""
+    reply_started_at, requests = await _run_barge_in(can_pause_audio=can_pause_audio)
+
+    # from the final transcript: 6.2 + 0.3 (llm) + 0.3 (tts); from the turn commit it is 7.1s
+    check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
+    assert [text for text, _ in requests].count(BARGE_IN) == 1
+
+
+async def test_barge_in_reply_includes_the_interrupted_tool_results() -> None:
+    """The preemptive reply starts after the interrupted reply commits its finished tools."""
+    reply_started_at, requests = await _run_barge_in(
+        can_pause_audio=True,
+        first_reply_tool_calls=[
+            FunctionToolCall(name="get_weather", arguments='{"location": "Tokyo"}', call_id="1")
+        ],
+    )
+
+    # a reply started before the tool result was committed is discarded at the turn commit
+    check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
+    barge_in_requests = [item_types for text, item_types in requests if text == BARGE_IN]
+    assert len(barge_in_requests) == 1
+    assert "function_call" in barge_in_requests[0]
+    assert "function_call_output" in barge_in_requests[0]
+
+
+@pytest.mark.parametrize(
+    "preflight",
+    [
+        # the final adds no words, so it starts nothing itself
+        BARGE_IN,
+        # e.g. AssemblyAI format_turns: the final is the formatted preflight, and supersedes it
+        "can you stop",
+    ],
+)
+async def test_barge_in_reply_starts_from_a_preflight(preflight: str) -> None:
+    """A preflight refused while the agent is paused gets a reply from the latest transcript."""
+
+    def _send_preflight(session: AgentSession) -> None:
+        async def _preflight() -> None:
+            # between the interim (6.1s) and the final (6.2s), with the final's exact text
+            await asyncio.sleep(6.15)
+            assert session._activity is not None
+            assert session._activity._audio_recognition is not None
+            await session._activity._audio_recognition._on_stt_event(
+                SpeechEvent(
+                    type=SpeechEventType.PREFLIGHT_TRANSCRIPT,
+                    alternatives=[SpeechData(text=preflight, language=LanguageCode("en"))],
+                )
+            )
+
+        task = asyncio.create_task(_preflight())
+        session.on("close", lambda _: task.cancel())
+
+    reply_started_at, requests = await _run_barge_in(
+        can_pause_audio=True, on_session=_send_preflight
+    )
+
+    check_timestamp(reply_started_at, 6.8, max_abs_diff=0.1)
+    assert [text for text, _ in requests].count(BARGE_IN) == 1
+
+
+async def test_barge_in_on_the_greeting_offers_every_tool() -> None:
+    """The retried reply runs outside on_enter, so IGNORE_ON_ENTER tools are offered."""
+
+    class _Greeter(Agent):
+        def __init__(self) -> None:
+            super().__init__(
+                instructions="you are helpful", tools=[_OnEnterToolset(), _bare_ignored]
+            )
+
+        async def on_enter(self) -> None:
+            self.session.generate_reply(instructions="instructions:say hello to the user")
+
+    actions = FakeActions()
+    actions.add_llm(
+        "Hello! Let me tell you about us ...", input="instructions:say hello to the user"
+    )
+    actions.add_tts(10.0)
+    # VAD pauses the greeting at 2.5s, the final transcript arrives at 3.2s
+    actions.add_user_speech(2.0, 3.0, "Can you transfer me?")
+    actions.add_llm("Sure.")
+    actions.add_tts(1.0)
+
+    session = create_session(actions, can_pause_audio=True)
+    offered = _record_offered_tools(session)
+
+    await asyncio.wait_for(run_session(session, _Greeter()), timeout=60.0)
+
+    # the greeting hides the flagged tools; the adopted preemptive reply offers them all
+    assert offered == [{"keep"}, {"keep", "end_call", "_bare_ignored"}]
+
+
+async def _start_gated_reply() -> tuple[_GatedLLM, AgentSession, AgentActivity, SpeechHandle]:
+    gated = _GatedLLM()
+    session: AgentSession[None] = AgentSession(llm=gated)
+    await session.start(agent=Agent(instructions="qualify the caller"))
+    activity = session._activity
+    assert activity is not None
+    handle = session.generate_reply(instructions="tell them about the rates")
+    await _wait_until(lambda: session.current_speech is handle)
+    return gated, session, activity, handle
+
+
+def _hear_final_transcript(activity: AgentActivity, transcript: str) -> None:
+    """Leave the transcript in recognition and call the hook, as a final transcript does."""
+    assert activity._audio_recognition is not None
+    activity._audio_recognition._audio_transcript = transcript
+    activity.on_preemptive_generation(
+        _PreemptiveGenerationInfo(
+            new_transcript=transcript, transcript_confidence=1.0, started_speaking_at=time.time()
+        )
+    )
+
+
+async def test_preemptive_reply_waits_for_the_interrupted_speech() -> None:
+    gated, session, activity, handle = await _start_gated_reply()
+    try:
+        handle.interrupt()
+        _hear_final_transcript(activity, "what is the rate")
+        # the interrupted speech has not written its reply to the chat context yet
+        assert activity._preemptive_generation is None
+
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+        preemptive = activity._preemptive_generation
+        assert preemptive is not None
+        assert preemptive.info.new_transcript == "what is the rate"
+        assert preemptive.chat_ctx.is_equivalent(activity.agent.chat_ctx)
+    finally:
+        gated.gate.set()
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+async def test_preemptive_reply_is_not_retried_after_uninterrupted_speech() -> None:
+    gated, session, activity, handle = await _start_gated_reply()
+    try:
+        _hear_final_transcript(activity, "what is the rate")
+        gated.gate.set()
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+        # the speech played out, so no reply to the refused transcript follows it
+        assert activity._preemptive_generation is None
+    finally:
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "user_turn_event, retried",
+    [("none", True), ("clear_user_turn", False), ("interim_with_new_words", False)],
+)
+async def test_refused_preemptive_reply_follows_the_user_turn(
+    user_turn_event: str, retried: bool
+) -> None:
+    """A transcript refused while agent speech plays is retried only if it is still current."""
+    gated, session, activity, handle = await _start_gated_reply()
+    try:
+        _hear_final_transcript(activity, "what is the rate")
+        if user_turn_event == "clear_user_turn":
+            session.clear_user_turn()
+        elif user_turn_event == "interim_with_new_words":
+            assert activity._audio_recognition is not None
+            activity._audio_recognition._audio_interim_transcript = "for a group of twenty"
+
+        handle.interrupt()
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+        assert (activity._preemptive_generation is not None) is retried
+    finally:
+        gated.gate.set()
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+async def test_refused_preemptive_reply_replaces_an_outdated_attempt() -> None:
+    gated = _GatedLLM()
+    session: AgentSession[None] = AgentSession(llm=gated)
+    await session.start(agent=Agent(instructions="qualify the caller"))
+    activity = session._activity
+    assert activity is not None
+    try:
+        # a preflight starts a reply before the agent speaks
+        _hear_final_transcript(activity, "what is the rate")
+        stale = activity._preemptive_generation
+        assert stale is not None
+
+        handle = session.generate_reply(instructions="tell them about the rates")
+        await _wait_until(lambda: session.current_speech is handle)
+        _hear_final_transcript(activity, "What is the rate?")
+        handle.interrupt()
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+
+        # the older reply misses the interrupted speech, so the commit could not adopt it
+        assert not stale.chat_ctx.is_equivalent(activity.agent.chat_ctx)
+        preemptive = activity._preemptive_generation
+        assert preemptive is not None and preemptive is not stale
+        assert preemptive.chat_ctx.is_equivalent(activity.agent.chat_ctx)
     finally:
         gated.gate.set()
         await asyncio.gather(session.aclose(), return_exceptions=True)

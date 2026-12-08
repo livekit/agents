@@ -14,7 +14,11 @@ from google.genai import types
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.plugins.google.realtime.api_proto import ClientEvents
-from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
+from livekit.plugins.google.realtime.realtime_api import (
+    RealtimeModel,
+    RealtimeSession,
+    _needs_reply_placeholder,
+)
 from livekit.plugins.google.utils import create_function_response
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -27,6 +31,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
         ("gemini-3.8-live", True, False),
         ("gemini-3.8-live-extended-thinking", False, False),
         ("gemini-3.1-flash-live-preview", False, False),
+        ("gemini-4-live", False, False),
         ("gemini-2.5-flash-native-audio-preview-12-2025", False, False),
         ("gemini-live-2.5-flash-native-audio", True, False),
         ("publishers/google/models/gemini-3.8-live", True, False),
@@ -34,6 +39,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
         ("future-live-model", True, False),
         ("gemini-3.8-live-extended-thinking", True, True),
         ("gemini-3.1-flash-live-preview", True, True),
+        ("gemini-4-live", True, True),
         ("gemini-2.5-flash-native-audio-preview-12-2025", True, True),
         ("gemini-live-2.5-flash-native-audio", False, True),
     ],
@@ -50,11 +56,13 @@ def test_model_api_mismatch_warns(
             location="eu",
         )
     assert realtime_model.provider == ("Vertex AI" if vertexai else "Gemini")
-    messages = [r.message for r in caplog.records if r.name == "livekit.plugins.google"]
+    records = [r for r in caplog.records if r.name == "livekit.plugins.google"]
     if warns:
-        assert len(messages) == 1
-        assert f"Model '{model}' may not be available" in messages[0]
-        assert f"vertexai={vertexai}" in messages[0]
+        [record] = records
+        assert record.model == model
+        assert (
+            "Vertex AI" in record.getMessage() if vertexai else "Gemini API" in record.getMessage()
+        )
     else:
         assert not caplog.records
 
@@ -108,6 +116,57 @@ async def test_thinking_level_reaches_connect_config(
         config = session._build_connect_config()
         assert config.generation_config is not None
         assert config.generation_config.thinking_config == thinking_config
+
+
+@pytest.mark.parametrize(
+    ("options", "env_version", "expected"),
+    [
+        # nothing given: v1beta, not google-genai's v1
+        ({}, None, "v1beta"),
+        ({"http_options": types.HttpOptions(timeout=5000)}, None, "v1beta"),
+        # a version the caller gives wins
+        ({"api_version": "v1alpha"}, None, "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="v1alpha")}, None, "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="v1beta")}, "v1alpha", "v1beta"),
+        # so does GOOGLE_GENAI_API_VERSION, which google-genai parses ("beta" is an alias)
+        ({}, "v1alpha", "v1alpha"),
+        ({}, "beta", "v1beta"),
+        # a blank version is no version, not an override of the environment
+        ({"http_options": types.HttpOptions(api_version="")}, "v1alpha", "v1alpha"),
+        ({"http_options": types.HttpOptions(api_version="")}, None, "v1beta"),
+        # affective dialog keeps its v1alpha
+        ({"enable_affective_dialog": True}, None, "v1alpha"),
+        # Vertex AI keeps its own default
+        (
+            {
+                "vertexai": True,
+                "project": "test-project",
+                "location": "us-central1",
+                "credentials": AnonymousCredentials(),
+            },
+            None,
+            "v1beta1",
+        ),
+    ],
+)
+async def test_the_client_uses_a_version_that_serves_live_models(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    env_version: str | None,
+    expected: str,
+) -> None:
+    """google-genai defaults the Gemini API to v1, where the Live models 404."""
+    if env_version is None:
+        monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_version)
+    caller_http_options = options.get("http_options")
+    async with _make_session(monkeypatch, model="gemini-4-live", **options) as session:
+        # the version the SDK settled on, after reading the environment
+        assert session._client._api_client._http_options.api_version == expected
+        if caller_http_options is not None:
+            # the caller's options are copied, not changed
+            assert caller_http_options.headers is None
 
 
 def test_gemini_3_8_live_allows_empty_thinking_config() -> None:
@@ -417,10 +476,10 @@ def _tool_output(
 
 @asynccontextmanager
 async def _make_connected_session(
-    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False
+    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False, **options: Any
 ) -> AsyncIterator[RealtimeSession]:
     """A session that believes it is connected; client events queue in `_msg_ch`."""
-    async with _make_session(monkeypatch) as session:
+    async with _make_session(monkeypatch, **options) as session:
         if non_blocking_tools:
             session._opts.tool_behavior = types.Behavior.NON_BLOCKING
         session._msg_ch = utils.aio.Chan[ClientEvents]()
@@ -498,6 +557,148 @@ async def test_blocking_tools_send_the_response_and_warn_it_cannot_be_silent(
         warnings = [r for r in caplog.records if "wants no reply" in r.message]
         assert len(warnings) == 2, "every update reports what it could not keep quiet"
         assert [r.functions for r in warnings] == [["lookup"], ["search"]]  # type: ignore[attr-defined]
+        assert [r.__dict__["hint"] for r in warnings] == ["pass tool_behavior=NON_BLOCKING"] * 2
+
+
+@pytest.mark.parametrize(
+    "thinking_level, reply_required, scheduling",
+    [
+        (None, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, True, types.FunctionResponseScheduling.WHEN_IDLE),
+        (types.ThinkingLevel.LOW, False, None),
+        (types.ThinkingLevel.MEDIUM, False, None),
+        (types.ThinkingLevel.HIGH, False, None),
+        (types.ThinkingLevel.HIGH, True, None),
+    ],
+)
+async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    thinking_level: types.ThinkingLevel | None,
+    reply_required: bool,
+    scheduling: types.FunctionResponseScheduling | None,
+) -> None:
+    """Above MINIMAL thinking, gemini-4-live closes with 1007 on any `scheduling` value."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._start_new_generation()
+        session._handle_tool_calls(_tool_call())
+        await _drain_sent(session)
+
+        chat_ctx = session.chat_ctx.copy()
+        chat_ctx.items.append(_tool_output(reply_required=reply_required))
+        await session.update_chat_ctx(chat_ctx)
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling == scheduling
+
+        warnings = [r for r in caplog.records if "wants no reply" in r.message]
+        if scheduling is None and not reply_required:
+            (warning,) = warnings
+            assert warning.__dict__["hint"] == "lower thinking_level to MINIMAL"
+        else:
+            assert not warnings
+
+
+async def test_gemini_4_live_background_reasoning_rejects_tool_calls_without_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error sent back for a call made under tool_choice='none' carries no scheduling either."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._reject_tool_calls(_tool_call().function_calls or [])
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling is None
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "thinking_level", "warns"),
+    [
+        ("gemini-4-live", False, types.ThinkingLevel.LOW, True),
+        ("gemini-4-live", False, types.ThinkingLevel.MINIMAL, False),
+        ("gemini-4-live", True, types.ThinkingLevel.LOW, False),
+        ("gemini-3.8-live-extended-thinking", False, types.ThinkingLevel.LOW, False),
+    ],
+)
+def test_scheduling_warns_when_background_reasoning_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    vertexai: bool,
+    thinking_level: types.ThinkingLevel,
+    warns: bool,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "fake-project")
+    with caplog.at_level(logging.WARNING):
+        RealtimeModel(
+            model=model,
+            vertexai=vertexai,
+            credentials=AnonymousCredentials(),
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+        )
+
+    assert any("rejects scheduling" in r.message for r in caplog.records) == warns
+
+
+@pytest.mark.parametrize(
+    ("thinking_level", "raises"),
+    [(types.ThinkingLevel.LOW, True), (types.ThinkingLevel.MINIMAL, False), (None, False)],
+)
+def test_gemini_4_live_rejects_blocking_tools_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, thinking_level: types.ThinkingLevel | None, raises: bool
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    options: dict[str, Any] = {
+        "model": "gemini-4-live",
+        "thinking_config": types.ThinkingConfig(thinking_level=thinking_level),
+        "tool_behavior": types.Behavior.BLOCKING,
+    }
+
+    if raises:
+        with pytest.raises(ValueError, match="does not support tool_behavior=BLOCKING"):
+            RealtimeModel(**options)
+    else:
+        RealtimeModel(**options)
+
+
+async def test_gemini_4_live_ignores_blocking_update_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _make_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as session:
+        with caplog.at_level(logging.WARNING):
+            session._realtime_model.update_options(tool_behavior=types.Behavior.BLOCKING)
+            session.update_options(tool_behavior=types.Behavior.BLOCKING)
+
+        assert session._opts.tool_behavior == types.Behavior.NON_BLOCKING
+        assert not session._session_should_close.is_set()
+        warnings = [
+            r for r in caplog.records if "tool_behavior=BLOCKING will be ignored" in r.message
+        ]
+        assert len(warnings) == 2
 
 
 @pytest.mark.parametrize("vertexai", [False, True])
@@ -596,6 +797,7 @@ class _FakeLiveSession:
     """Stands in for the genai live session and records what the plugin sends."""
 
     def __init__(self) -> None:
+        self.session_id = "gemini-session-1"
         self.sent: list[tuple[str, object]] = []
         self._closed = asyncio.Event()
 
@@ -671,6 +873,17 @@ def _texts(sent: list[tuple[str, object]]) -> list[list[str]]:
         for kind, turns in sent
         if kind == "content"
     ]
+
+
+async def test_connect_exposes_and_logs_the_gemini_session_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.google"):
+        async with _connected_session(monkeypatch, handle=None) as (session, _):
+            assert session.session_id == "gemini-session-1"
+
+    connected = [r for r in caplog.records if r.getMessage() == "connected to Gemini Realtime API"]
+    assert [r.session_id for r in connected] == ["gemini-session-1"]
 
 
 async def test_fresh_session_replays_chat_ctx(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1029,6 +1242,7 @@ async def test_failed_send_with_a_queued_update_replays_each_item_once(
     [
         ("gemini-3.8-live", types.Behavior.NON_BLOCKING),
         ("gemini-3.8-live-extended-thinking", types.Behavior.NON_BLOCKING),
+        ("gemini-4-live", types.Behavior.NON_BLOCKING),
         ("gemini-3.1-flash-live-preview", None),
         ("gemini-2.5-flash-native-audio-preview-12-2025", None),
     ],
@@ -1066,6 +1280,55 @@ async def test_update_instructions_role_for_api(
         assert turn.role == expected_role
         assert turn.parts is not None
         assert turn.parts[0].text == "replacement instructions"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gemini-3.8-live", False),
+        ("gemini-3.1-flash-live-preview", False),
+        ("gemini-4-live", False),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", True),
+    ],
+)
+def test_reply_placeholder_follows_the_model(model: str, expected: bool) -> None:
+    """Models that answer the "." placeholder with an empty turn must not be sent it."""
+    assert _needs_reply_placeholder(model) is expected
+
+
+async def test_gemini_4_live_updates_instructions_and_tools_by_context_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini 4 Live takes a context_update on the Gemini API, not only on Vertex AI."""
+    async with _make_session(monkeypatch, model="gemini-4-live", vertexai=False) as session:
+        assert session._realtime_model.capabilities.mutable_tools is True
+        session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._active_session = object()  # type: ignore[assignment]
+        try:
+            await session.update_instructions("replacement instructions")
+
+            @llm.function_tool
+            async def lookup() -> str:
+                """Look something up."""
+                return "found"
+
+            await session.update_tools([lookup])
+
+            sent = await _drain_sent(session)
+            assert all(isinstance(m, types.LiveClientContextUpdate) for m in sent)
+            assert len(sent) == 2
+            instructions_update, tools_update = sent
+            assert isinstance(instructions_update, types.LiveClientContextUpdate)
+            assert instructions_update.system_instruction is not None
+            assert instructions_update.system_instruction.parts is not None
+            assert instructions_update.system_instruction.parts[0].text == (
+                "replacement instructions"
+            )
+            assert isinstance(tools_update, types.LiveClientContextUpdate)
+            assert tools_update.tools is not None
+            assert not session._session_should_close.is_set()
+        finally:
+            session._active_session = None
 
 
 def test_explicit_tool_behavior_wins_over_the_model_default(
@@ -1353,3 +1616,104 @@ async def test_failed_resume_context_update_keeps_pending_chat_ctx(
         assert session._chat_ctx.get_by_id(msg.id) is not None
     finally:
         await session.aclose()
+
+
+@llm.function_tool
+async def save_contact(fields: dict[str, str]) -> None:
+    """Save the contact fields gathered in the conversation."""
+
+
+use_action = llm.function_tool(
+    lambda raw_arguments: None,
+    raw_schema={
+        "name": "use_action",
+        "description": "Run a workflow action with its own arguments.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "arguments": {"type": "object", "additionalProperties": True},
+            },
+            "required": ["action"],
+        },
+    },
+)
+
+
+async def _connect_declarations(
+    monkeypatch: pytest.MonkeyPatch, **options: object
+) -> dict[str, types.FunctionDeclaration]:
+    async with _make_session(monkeypatch, **options) as session:
+        session._tools = llm.ToolContext([save_contact, use_action])
+        config = session._build_connect_config()
+    assert config.tools is not None
+    tool = config.tools[0]
+    assert isinstance(tool, types.Tool) and tool.function_declarations is not None
+    declarations = tool.function_declarations
+    return {d.name: d for d in declarations if d.name}
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "expected"),
+    [
+        ("gemini-3.8-live", False, True),
+        ("gemini-3.8-live", True, True),
+        ("gemini-3.8-live-extended-thinking", False, True),
+        ("gemini-3.1-flash-live-preview", False, True),
+        ("gemini-2.5-flash-native-audio-preview-12-2025", False, False),
+        ("gemini-live-2.5-flash-native-audio", True, False),
+    ],
+)
+def test_parameters_json_schema_default_follows_the_model(
+    monkeypatch: pytest.MonkeyPatch, model: str, vertexai: bool, expected: bool
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    realtime_model = RealtimeModel(
+        model=model, vertexai=vertexai, project="test-project", location="us-central1"
+    )
+    assert realtime_model._opts.use_parameters_json_schema is expected
+
+
+def test_explicit_parameters_json_schema_wins_over_the_model_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    v38 = RealtimeModel(model="gemini-3.8-live", use_parameters_json_schema=False)
+    g25 = RealtimeModel(
+        model="gemini-2.5-flash-native-audio-preview-12-2025", use_parameters_json_schema=True
+    )
+    assert v38._opts.use_parameters_json_schema is False
+    assert g25._opts.use_parameters_json_schema is True
+
+
+async def test_tools_use_the_simplified_schema_on_2_5_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    declarations = await _connect_declarations(
+        monkeypatch, model="gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+
+    for declaration in declarations.values():
+        assert declaration.parameters_json_schema is None
+        assert declaration.parameters is not None
+    contact = declarations["save_contact"].parameters
+    assert contact is not None and contact.properties is not None
+    assert contact.properties["fields"].type == types.Type.OBJECT
+    assert contact.properties["fields"].properties is None
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-live", "gemini-3.1-flash-live-preview"])
+async def test_tools_keep_free_form_objects_with_parameters_json_schema(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    declarations = await _connect_declarations(monkeypatch, model=model)
+
+    for declaration in declarations.values():
+        assert declaration.parameters is None
+    contact = declarations["save_contact"].parameters_json_schema
+    assert contact is not None
+    assert contact["properties"]["fields"]["additionalProperties"] == {"type": "string"}
+    action = declarations["use_action"].parameters_json_schema
+    assert action is not None
+    assert action["properties"]["arguments"]["additionalProperties"] is True
+    assert action["required"] == ["action"]

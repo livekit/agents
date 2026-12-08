@@ -31,6 +31,7 @@ from livekit import rtc
 
 from .. import utils
 from .._exceptions import APIConnectionError, APIError, APIStatusError
+from .._token_mode import token_mode_token
 from ..log import logger
 from ..metrics.base import InterruptionMetrics, Metadata
 from ..telemetry import trace_types
@@ -314,7 +315,7 @@ class AdaptiveInterruptionDetector(
             if api_key
             else os.getenv("LIVEKIT_INFERENCE_API_KEY", os.getenv("LIVEKIT_API_KEY", ""))
         )
-        if not lk_api_key:
+        if not lk_api_key and token_mode_token() is None:
             raise ValueError(
                 "api_key is required, either as argument or set LIVEKIT_API_KEY environmental variable"
             )
@@ -324,7 +325,7 @@ class AdaptiveInterruptionDetector(
             if api_secret
             else os.getenv("LIVEKIT_INFERENCE_API_SECRET", os.getenv("LIVEKIT_API_SECRET", ""))
         )
-        if not lk_api_secret:
+        if not lk_api_secret and token_mode_token() is None:
             raise ValueError(
                 "api_secret is required, either as argument or set LIVEKIT_API_SECRET environmental variable"
             )
@@ -479,13 +480,13 @@ class InterruptionStreamBase(ABC):
 
                     retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        "failed to detect interruption, retrying in %ss: %s",
-                        retry_interval,
-                        e,
+                        "failed to detect interruption; retrying",
                         extra={
                             "model": self._model._label,
                             "attempt": self._num_retries,
+                            "retry_interval_s": retry_interval,
                         },
+                        exc_info=e,
                     )
                     await asyncio.sleep(retry_interval)
 
@@ -862,8 +863,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                     )
 
                 if ws_msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning(
-                        "unexpected LiveKit Adaptive Interruption message type %s", ws_msg.type
+                    logger.debug(
+                        "ignored an unexpected adaptive interruption message",
+                        extra={"message_type": ws_msg.type},
                     )
                     continue
 
@@ -969,9 +971,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                             status_code=msg.code,
                         )
                     case _:
-                        logger.warning(
-                            "received unexpected message from LiveKit Adaptive Interruption: %s",
-                            data,
+                        logger.debug(
+                            "ignored an unexpected adaptive interruption message",
+                            extra={"lk.pii.event": data},
                         )
 
         ws: aiohttp.ClientWebSocketResponse | None = None

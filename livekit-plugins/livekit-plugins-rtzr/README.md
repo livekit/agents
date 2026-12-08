@@ -2,7 +2,8 @@
 
 Support for RTZR Streaming STT via WebSocket interface, following the "Streaming STT" guide in the RTZR Developers docs.
 
-- Docs: `https://developers.rtzr.ai/docs/en/` (see Streaming STT)
+- Docs: `https://developers.rtzr.ai/docs/en/`
+- Streaming STT: `https://developers.rtzr.ai/docs/en/stt-streaming/`
 
 ## Installation
 
@@ -21,7 +22,15 @@ RTZR_CLIENT_ID=<your_client_id>
 RTZR_CLIENT_SECRET=<your_client_secret>
 ```
 
-The plugin connects to `https://openapi.vito.ai` for token issuance and `wss://openapi.vito.ai` for streaming.
+Optional endpoint overrides:
+
+```bash
+RTZR_API_BASE=https://openapi.vito.ai
+RTZR_WEBSOCKET_URL=wss://openapi.vito.ai
+```
+
+Without `RTZR_WEBSOCKET_URL`, the WebSocket base is derived from `RTZR_API_BASE`.
+Use credentials issued for the selected environment.
 
 ## Usage
 
@@ -40,7 +49,15 @@ session = AgentSession(
 )
 ```
 
-Keyword boosting (Streaming STT only, sommers_ko model only):
+The default `AgentSession` requests a final transcript at turn boundaries. When
+using a standalone stream, call `flush()` to finish an utterance and keep the
+connection open for the next one. If you call `flush()` within 0.5 seconds of a
+final transcript and no speech follows it, the stream sends an empty final
+transcript in reply, because RTZR does not reply to a finalize request for
+speech it already finalized. If the connection drops, audio already sent is not
+replayed.
+
+Keyword boosting (`sommers_ko`, or `whisper` with `language="ko"`):
 
 ```python
 stt = rtzr.STT(
@@ -57,8 +74,3 @@ Rules:
 - Use list entries as `keyword` or `keyword:score`, or use `(keyword, score)` tuples.
 - Score must be between -5.0 and 5.0, up to 100 keywords, each <= 20 chars.
 - Keywords must be written in Korean pronunciation (Hangul and spaces only); non-Korean input will error.
-
-Notes:
-- The WebSocket streaming endpoint accepts raw PCM frames when `encoding=LINEAR16`.
-- The plugin relies on the server-side endpointing (EPD). You do not need to send finalize messages.
-- When the pipeline closes the stream, the plugin sends `EOS` to end the session.
