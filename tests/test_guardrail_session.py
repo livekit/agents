@@ -1014,6 +1014,47 @@ async def test_manual_realtime_commit_with_an_stt_is_checked_when_turn_hooks_onl
         assert rt_session.generate_reply_calls == replies
 
 
+async def test_manual_realtime_commit_steer_reaches_the_reply() -> None:
+    from livekit.agents import LanguageCode, stt
+
+    from .fake_realtime import FakeRealtimeModel, fake_capabilities
+    from .fake_stt import FakeSTT
+    from .fake_vad import FakeVAD
+
+    model = FakeRealtimeModel(
+        capabilities=fake_capabilities(turn_detection=False, user_transcription=False)
+    )
+    async with AgentSession(
+        llm=model, stt=FakeSTT(), vad=FakeVAD(), turn_handling={"turn_detection": "manual"}
+    ) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("order"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            if not ev.get("flag"):
+                return None
+            return SteerResponse("Be brief.", tool_choice="lookup_order")
+
+        await session.start(OrderAgent())
+        rt_session = model.active_session
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        await recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[
+                    stt.SpeechData(text="where is my order", language=LanguageCode("en"))
+                ],
+            )
+        )
+        transcript = await asyncio.wait_for(session.commit_user_turn(), timeout=5.0)
+        assert transcript == "where is my order"
+        await _wait_until(lambda: rt_session.generate_reply_calls == 1)
+        # the reply waited for the transcript's check, and carries what the steer asked for
+        assert rt_session.reply_instructions == ["Be brief."]
+        assert rt_session.reply_tool_choices == [_named("lookup_order")]
+
+
 async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_scheduled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
