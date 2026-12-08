@@ -4,13 +4,17 @@ import asyncio
 import base64
 import json
 import os
+import re
 import weakref
-from dataclasses import dataclass, replace
-from typing import Any, Literal, TypedDict, overload
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, TypedDict, cast, get_args, overload
 from urllib.parse import urlencode
 
 import aiohttp
+from pydantic import BaseModel, ValidationError
 from typing_extensions import NotRequired
+
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 
 from .. import tts, utils
 from .._exceptions import (
@@ -18,11 +22,12 @@ from .._exceptions import (
     APIError,
     APIStatusError,
     APITimeoutError,
-    create_api_error_from_http,
 )
+from .._token_mode import token_mode_token
 from ..language import LanguageCode
 from ..log import logger
-from ..tts._provider_format import drop_bracket_cues
+from ..tokenize._basic_word import split_words
+from ..tts._provider_format import drop_bracket_cues, split_expr_markup
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -34,6 +39,7 @@ from ..utils import is_given
 from ._utils import (
     HEADER_SESSION_ID,
     create_access_token,
+    create_api_error_from_response,
     create_inference_request_id,
     get_default_inference_url,
     get_inference_headers,
@@ -77,12 +83,23 @@ FishAudioModels = Literal[
     "fishaudio/s2.1-pro",
     "fishaudio/s2.1-pro-free",
     "fishaudio/s2-pro",
+    "fishaudio/s3-pro",
     "fishaudio/drama-3",
 ]
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
+    "assemblyai/assemblyai-tts-1-1",
 ]
+GoogleModels = Literal[
+    "google/gemini-3.8-flash-lite-tts",
+    "google/gemini-3.8-flash-tts",
+]
+# models whose gateway request takes a delivery style per transcript (extra.style)
+_GEMINI_STYLE_MODELS = frozenset(get_args(GoogleModels))
+# the gateway refuses a longer extra.style
+_GEMINI_MAX_STYLE_CHARS = 1000
+_GEMINI_EXPRESSION_MARKER_RE = re.compile(r'<expr\b(?=[^>]*type="expression")[^>]*?/\s*>')
 
 TTSModels = (
     CartesiaModels
@@ -92,6 +109,7 @@ TTSModels = (
     | XaiModels
     | FishAudioModels
     | AssemblyAIModels
+    | GoogleModels
 )
 
 
@@ -112,23 +130,57 @@ def _parse_model_string(model: str) -> tuple[str, str | None]:
 class FallbackModel(TypedDict):
     """Inference Fallback Adapter: configuration for a fallback TTS model that runs server-side in LiveKit Inference, providing automatic fallback between providers.
 
-    Extra fields are passed through to the provider.
+    Options in ``extra_kwargs`` are passed through to the provider.
 
     Example:
-        >>> FallbackModel(model="cartesia/sonic", voice="")
+        >>> FallbackModel(model="cartesia/sonic-3", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
     """
 
     model: str
-    """Model name (e.g. "cartesia/sonic", "inworld/inworld-tts-1", "rime/coda")."""
+    """Model name (e.g. "cartesia/sonic-3", "inworld/inworld-tts-2", "rime/coda")."""
 
     voice: str
-    """Voice to use for the model."""
+    """Voice to use for the model. An empty string selects the model's default voice."""
 
     extra_kwargs: NotRequired[dict[str, Any]]
     """Extra configuration for the model."""
 
 
 FallbackModelType = FallbackModel | str
+
+FallbackType = Literal["unknown", "fallback", "system_default"]
+FallbackCause = Literal["unknown", "timeout", "provider_error", "quota_exceeded"]
+_FALLBACK_TYPES = frozenset(("unknown", "fallback", "system_default"))
+_FALLBACK_CAUSES = frozenset(("unknown", "timeout", "provider_error", "quota_exceeded"))
+
+
+class FallbackActivatedEvent(BaseModel):
+    """A fallback model produced content-bearing synthesis output."""
+
+    session_id: str
+    fallback_type: FallbackType
+    provider: str
+    model: str
+    voice: str
+    cause: FallbackCause
+
+
+def _normalize_fallback_type(fallback_type: object) -> FallbackType:
+    if not isinstance(fallback_type, str):
+        raise ValueError("fallback_type must be a string")
+    if fallback_type in _FALLBACK_TYPES:
+        return cast(FallbackType, fallback_type)
+    return "unknown"
+
+
+def _normalize_fallback_cause(
+    cause: object,
+) -> FallbackCause:
+    if not isinstance(cause, str):
+        raise ValueError("cause must be a string")
+    if cause in _FALLBACK_CAUSES:
+        return cast(FallbackCause, cause)
+    return "unknown"
 
 
 def _has_aligned_transcript(model: str, extra_kwargs: dict[str, Any]) -> bool:
@@ -175,6 +227,18 @@ class DeepgramOptions(TypedDict, total=False):
     mip_opt_out: bool  # always True for LiveKit Inference; the passed value is ignored
 
 
+class RimeCustomLexiconEntry(TypedDict):
+    """A Rime Coda pronunciation override, matched as a whole word or phrase, ignoring case.
+
+    See https://docs.rime.ai/platform/phoneme-control for the format.
+    """
+
+    spelling: str
+    """The word or phrase as Coda reads it, e.g. ``Doctor`` rather than ``Dr.``."""
+    pronunciation: str
+    """X-SAMPA phonemes separated by spaces, e.g. ``h E . " l oU``."""
+
+
 class RimeOptions(TypedDict, total=False):
     """Rime-specific WebSocket JSON query parameters.
     See: https://docs.rime.ai/api-reference/endpoint/websockets-json
@@ -185,6 +249,7 @@ class RimeOptions(TypedDict, total=False):
     phonemize_between_brackets: bool  # default False
     inline_speed_alpha: str  # comma-separated speed factors for [bracketed] words
     no_text_normalization: bool  # default False
+    custom_lexicon: list[RimeCustomLexiconEntry]  # coda only, up to 500 entries
 
 
 class InworldOptions(TypedDict, total=False):
@@ -225,6 +290,12 @@ class AssemblyaiOptions(TypedDict, total=False):
     word_timestamps: bool  # default True; word timings are forwarded as an aligned transcript
 
 
+class GoogleOptions(TypedDict, total=False):
+    """See https://ai.google.dev/gemini-api/docs/speech-generation#controllable"""
+
+    style: str  # natural-language delivery direction, e.g. "calm and warm"; up to 1000 chars
+
+
 TTSEncoding = Literal["pcm_s16le"]
 
 DEFAULT_ENCODING: TTSEncoding = "pcm_s16le"
@@ -243,16 +314,69 @@ class _TTSOptions:
     api_secret: str
     extra_kwargs: dict[str, Any]
     fallback: NotGivenOr[list[FallbackModel]]
+    disable_system_default_fallback: bool
     conn_options: NotGivenOr[APIConnectOptions]
+
+
+def _build_session_create_payload(opts: _TTSOptions) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "type": "session.create",
+        "sample_rate": str(opts.sample_rate),
+        "encoding": opts.encoding,
+        "extra": opts.extra_kwargs,
+    }
+
+    if opts.voice:
+        params["voice"] = opts.voice
+    if opts.model:
+        params["model"] = opts.model
+    if opts.language:
+        params["language"] = opts.language
+
+    if opts.fallback or opts.disable_system_default_fallback:
+        models = (
+            [
+                {
+                    "model": fallback.get("model"),
+                    "voice": fallback.get("voice"),
+                    "extra": fallback.get("extra_kwargs", {}),
+                }
+                for fallback in opts.fallback
+            ]
+            if is_given(opts.fallback)
+            else []
+        )
+        params["fallback"] = {"models": models}
+        if opts.disable_system_default_fallback:
+            params["fallback"]["disable_system_default_fallback"] = True
+
+    if opts.conn_options:
+        params["connection"] = {
+            "timeout": opts.conn_options.timeout,
+            "retries": opts.conn_options.max_retry,
+        }
+    params["handoff_protocol"] = 1
+
+    return params
 
 
 @dataclass(eq=False)
 class _TTSConnection:
     ws: aiohttp.ClientWebSocketResponse
     session_id: str | None
+    # One reader owns the socket, so a gateway frame reaches the client even
+    # while the connection sits idle in the pool.
+    inbox: asyncio.Queue[aiohttp.WSMessage] = field(default_factory=asyncio.Queue)
+    reader: asyncio.Task[None] | None = None
+    in_use: bool = False
+    handoff_id: str | None = None
+    retired: bool = False
+
+    async def receive(self, timeout: float) -> aiohttp.WSMessage:
+        return await asyncio.wait_for(self.inbox.get(), timeout)
 
 
-class TTS(tts.TTS):
+class TTS(tts.TTS[Literal["fallback_activated"]]):
     @overload
     def __init__(
         self,
@@ -268,6 +392,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[CartesiaOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -287,6 +412,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -306,6 +432,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[RimeOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -325,6 +452,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[InworldOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -344,6 +472,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[XaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -363,6 +492,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -382,6 +512,27 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[AssemblyaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+    ) -> None:
+        pass
+
+    @overload
+    def __init__(
+        self,
+        model: GoogleModels,
+        *,
+        voice: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[TTSEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -401,6 +552,7 @@ class TTS(tts.TTS):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         pass
@@ -426,8 +578,10 @@ class TTS(tts.TTS):
             | XaiOptions
             | FishAudioOptions
             | AssemblyaiOptions
+            | GoogleOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """Livekit Cloud Inference TTS
@@ -443,8 +597,11 @@ class TTS(tts.TTS):
             api_secret (str, optional): LIVEKIT_API_SECRET, if not provided, read from environment variable.
             http_session (aiohttp.ClientSession, optional): HTTP session to use.
             extra_kwargs (dict, optional): Extra kwargs to pass to the TTS model.
-            fallback (FallbackModelType, optional): Fallback models - either a list of model names,
-                a list of FallbackModel instances.
+            fallback (FallbackModelType | list[FallbackModelType], optional): Fallback models that
+                LiveKit Inference tries in order if the primary model fails. Pass a single entry
+                or a list. Each entry is a "provider/model[:voice]" string or a FallbackModel.
+            disable_system_default_fallback (bool, optional): Opt out of LiveKit Inference's
+                system-default fallback models. Models in ``fallback`` still apply.
             conn_options (APIConnectOptions, optional): Connection options for request attempts.
         """
         sample_rate = sample_rate if is_given(sample_rate) else DEFAULT_SAMPLE_RATE
@@ -473,7 +630,7 @@ class TTS(tts.TTS):
             if is_given(api_key)
             else os.getenv("LIVEKIT_INFERENCE_API_KEY", os.getenv("LIVEKIT_API_KEY", ""))
         )
-        if not lk_api_key:
+        if not lk_api_key and token_mode_token() is None:
             raise ValueError(
                 "api_key is required, either as argument or set LIVEKIT_API_KEY environmental variable"
             )
@@ -483,7 +640,7 @@ class TTS(tts.TTS):
             if is_given(api_secret)
             else os.getenv("LIVEKIT_INFERENCE_API_SECRET", os.getenv("LIVEKIT_API_SECRET", ""))
         )
-        if not lk_api_secret:
+        if not lk_api_secret and token_mode_token() is None:
             raise ValueError(
                 "api_secret is required, either as argument or set LIVEKIT_API_SECRET environmental variable"
             )
@@ -503,6 +660,7 @@ class TTS(tts.TTS):
             api_secret=lk_api_secret,
             extra_kwargs=resolved_extra_kwargs,
             fallback=fallback_models,
+            disable_system_default_fallback=disable_system_default_fallback,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
         )
         self._session = http_session
@@ -528,6 +686,9 @@ class TTS(tts.TTS):
                 return ""  # older inworld models don't support markup
             elif provider == "fishaudio" and "drama" in model:
                 return "fishaudio_drama"  # free-form direction instead of fixed emotions
+            elif provider == "google":
+                # the delivery marker rides each transcript's extra.style (_gemini_packets)
+                return "gemini" if model in _GEMINI_STYLE_MODELS else ""
             return provider
 
         # llm_instructions / normalize / convert are inherited from the base Markup,
@@ -574,41 +735,13 @@ class TTS(tts.TTS):
                 timeout,
             )
         except aiohttp.ClientResponseError as e:
-            raise create_api_error_from_http(e.message, status=e.status) from e
+            raise create_api_error_from_response(e) from e
         except asyncio.TimeoutError as e:
             raise APITimeoutError("LiveKit Inference TTS connection timed out.") from e
         except aiohttp.ClientConnectorError as e:
             raise APIConnectionError("failed to connect to LiveKit Inference TTS") from e
 
-        params: dict[str, Any] = {
-            "type": "session.create",
-            "sample_rate": str(self._opts.sample_rate),
-            "encoding": self._opts.encoding,
-            "extra": self._opts.extra_kwargs,
-        }
-
-        if self._opts.voice:
-            params["voice"] = self._opts.voice
-        if self._opts.model:
-            params["model"] = self._opts.model
-        if self._opts.language:
-            params["language"] = self._opts.language
-        if self._opts.fallback:
-            models = [
-                {
-                    "model": m.get("model"),
-                    "voice": m.get("voice"),
-                    "extra": m.get("extra_kwargs", {}),
-                }
-                for m in self._opts.fallback
-            ]
-            params["fallback"] = {"models": models}
-
-        if self._opts.conn_options:
-            params["connection"] = {
-                "timeout": self._opts.conn_options.timeout,
-                "retries": self._opts.conn_options.max_retry,
-            }
+        params = _build_session_create_payload(self._opts)
 
         try:
             payload = json.dumps(params)
@@ -619,10 +752,56 @@ class TTS(tts.TTS):
                 "failed to send session.create message to LiveKit Inference TTS"
             ) from e
 
-        return _TTSConnection(ws=ws, session_id=session_id)
+        connection = _TTSConnection(ws=ws, session_id=session_id)
+        connection.reader = asyncio.create_task(self._read_ws(connection))
+        return connection
 
     async def _close_ws(self, connection: _TTSConnection) -> None:
+        if connection.reader is not None:
+            connection.reader.cancel()
         await connection.ws.close()
+
+    async def _read_ws(self, connection: _TTSConnection) -> None:
+        while True:
+            msg = await connection.ws.receive()
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    data = {}
+                if data.get("type") == "session.handoff.request":
+                    # the gateway is draining: finish any turn here, then leave
+                    connection.handoff_id = str(data.get("handoff_id", ""))
+                    if not connection.in_use:
+                        await self._retire(connection)
+                    continue
+            connection.inbox.put_nowait(msg)
+            if msg.type in (
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.ERROR,
+            ):
+                if not connection.in_use:
+                    self._pool.remove(connection)
+                return
+
+    async def _retire(self, connection: _TTSConnection) -> None:
+        """Leave a draining gateway: acknowledge, close, and open the next connection elsewhere."""
+        if connection.retired:
+            return
+        connection.retired = True
+        self._pool.remove(connection)
+        try:
+            await connection.ws.send_str(
+                json.dumps(
+                    {"type": "session.handoff.complete", "handoff_id": connection.handoff_id}
+                )
+            )
+        except Exception:
+            pass
+        await connection.ws.close()
+        self._pool.prewarm()
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -681,6 +860,44 @@ class TTS(tts.TTS):
         await self._pool.aclose()
 
 
+# a no-break space between two non-space characters joins them into one word, as in the
+# amount "1\u202f234,56\u00a0€"
+_INNER_NO_BREAK_SPACES = re.compile(r"(?<=\S)[\u00a0\u2007\u202f]+(?=\S)")
+
+
+def _split_plain_words(text: str) -> list[tuple[str, int, int]]:
+    """Split text like the basic word tokenizer, keeping no-break spaces inside a word."""
+    # mask them with a same-length placeholder so offsets still index the original text
+    masked = _INNER_NO_BREAK_SPACES.sub(lambda m: "_" * len(m.group()), text)
+    return [
+        (text[start:end], start, end)
+        for _, start, end in split_words(masked, ignore_punctuation=False, split_cjk_clauses=True)
+    ]
+
+
+def _gemini_packets(text: str, extra: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Split a sentence at each ``expression`` marker into (transcript, extra) pairs.
+
+    Gemini reads aloud any text it is given, so the marker leaves the words and becomes
+    that span's ``extra.style``, joined after the configured ``style``. Every pair names
+    ``style``, empty included: the gateway keeps the last style it was sent, so a span
+    without a marker would otherwise inherit the one before it.
+    """
+    base = str(extra.get("style") or "")
+    bounds = [0, *(m.start() for m in _GEMINI_EXPRESSION_MARKER_RE.finditer(text)), len(text)]
+    packets: list[tuple[str, dict[str, Any]]] = []
+    for a, b in zip(bounds, bounds[1:], strict=False):
+        words, markers = split_expr_markup(text[a:b])
+        if not (words := words.strip()):
+            continue
+        marker = next((t["value"] for t in markers if t["type"] == "expression"), "")
+        style = ", ".join(p for p in (base, marker) if p)
+        if len(style) > _GEMINI_MAX_STYLE_CHARS:
+            style = base
+        packets.append((words, {**extra, "style": style}))
+    return packets
+
+
 class SynthesizeStream(tts.SynthesizeStream):
     """Streamed API using websockets"""
 
@@ -704,45 +921,58 @@ class SynthesizeStream(tts.SynthesizeStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = ""
 
-        # chunking defaults (cap + expressive batch size) live in _provider_format
+        from .. import tokenize
         from ..tts._provider_format import convert_markup, normalize_markup, sentence_tokenizer
 
         provider = self._opts.model.split("/")[0]
-        sent_tokenizer_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
+        text_stream: tokenize.WordStream | tokenize.SentenceStream
+        if provider == "gradium" and not self._expressive:
+            text_stream = tokenize.BufferedWordStream(
+                tokenizer=_split_plain_words, min_token_len=1, min_ctx_len=1
+            )
+        else:
+            text_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
         input_sent_event = asyncio.Event()
 
         async def _input_task() -> None:
             async for data in self._input_ch:
                 if isinstance(data, self._FlushSentinel):
-                    sent_tokenizer_stream.flush()
+                    text_stream.flush()
                     continue
-                sent_tokenizer_stream.push_text(normalize_markup(self._markup_key, data))
+                text_stream.push_text(normalize_markup(self._markup_key, data))
 
-            sent_tokenizer_stream.end_input()
+            text_stream.end_input()
 
-        async def _sentence_stream_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+        async def _send_text_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             base_pkt: dict[str, Any] = {}
             base_pkt["type"] = "input_transcript"
-            async for ev in sent_tokenizer_stream:
-                token_pkt = base_pkt.copy()
-                # re-normalize at sentence level: tags split across input chunks
+            async for ev in text_stream:
+                # Re-normalize the emitted text: tags split across input chunks
                 # aren't caught by the per-chunk normalize in _input_task
                 normalized = normalize_markup(self._markup_key, ev.token)
                 converted = convert_markup(self._markup_key, normalized)
-                token_pkt["transcript"] = converted + " "
-                generation_config: dict[str, Any] = {}
-                if self._opts.voice:
-                    generation_config["voice"] = self._opts.voice
-                if self._opts.model:
-                    generation_config["model"] = self._opts.model
-                if self._opts.language:
-                    generation_config["language"] = self._opts.language
-                token_pkt["generation_config"] = generation_config
-                token_pkt["extra"] = self._opts.extra_kwargs if self._opts.extra_kwargs else {}
-                self._mark_started()
-                payload = json.dumps(token_pkt)
-                await ws.send_str(payload)
-                input_sent_event.set()
+                extra = self._opts.extra_kwargs if self._opts.extra_kwargs else {}
+                packets = (
+                    _gemini_packets(converted, extra)
+                    if self._markup_key == "gemini"
+                    else [(converted, extra)]
+                )
+                for transcript, packet_extra in packets:
+                    token_pkt = base_pkt.copy()
+                    token_pkt["transcript"] = transcript + " "
+                    generation_config: dict[str, Any] = {}
+                    if self._opts.voice:
+                        generation_config["voice"] = self._opts.voice
+                    if self._opts.model:
+                        generation_config["model"] = self._opts.model
+                    if self._opts.language:
+                        generation_config["language"] = self._opts.language
+                    token_pkt["generation_config"] = generation_config
+                    token_pkt["extra"] = packet_extra
+                    self._mark_started()
+                    payload = json.dumps(token_pkt)
+                    await ws.send_str(payload)
+                    input_sent_event.set()
 
             end_pkt = {
                 "type": "session.flush",
@@ -752,12 +982,12 @@ class SynthesizeStream(tts.SynthesizeStream):
             # needed in case empty input is sent
             input_sent_event.set()
 
-        async def _recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+        async def _recv_task(connection: _TTSConnection) -> None:
             current_session_id: str | None = None
             await input_sent_event.wait()
 
             while True:
-                msg = await ws.receive(timeout=self._conn_options.timeout)
+                msg = await connection.receive(timeout=self._conn_options.timeout)
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
@@ -767,8 +997,16 @@ class SynthesizeStream(tts.SynthesizeStream):
                         "Gateway connection closed unexpectedly", request_id=request_id
                     )
 
+                if msg.type == aiohttp.WSMsgType.ERROR:
+                    raise APIConnectionError("Gateway connection lost") from (
+                        msg.data if isinstance(msg.data, BaseException) else None
+                    )
+
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Gateway message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit TTS message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 data: dict[str, Any] = json.loads(msg.data)
@@ -777,12 +1015,36 @@ class SynthesizeStream(tts.SynthesizeStream):
                     current_session_id = session_id
                     output_emitter.start_segment(segment_id=session_id)
 
-                if data.get("type") == "session.created":
+                msg_type = data.get("type")
+                if msg_type == "session.created":
                     pass
-                elif data.get("type") == "output_audio":
+                elif msg_type == "fallback_activated":
+                    try:
+                        event = FallbackActivatedEvent(
+                            session_id=data.get("session_id"),
+                            fallback_type=_normalize_fallback_type(data.get("fallback_type")),
+                            provider=data.get("provider"),
+                            model=data.get("model"),
+                            voice=data.get("voice"),
+                            cause=_normalize_fallback_cause(data.get("cause")),
+                        )
+                    except (ValidationError, ValueError) as e:
+                        logger.warning(
+                            "ignoring invalid fallback activation notice",
+                            extra={
+                                "session_id": data.get("session_id"),
+                                ATTR_LK_ERROR: str(e),
+                            },
+                        )
+                        continue
+                    self._tts.emit(
+                        "fallback_activated",
+                        event,
+                    )
+                elif msg_type == "output_audio":
                     b64data = base64.b64decode(data["audio"])
                     output_emitter.push(b64data)
-                elif data.get("type") == "output_alignment":
+                elif msg_type == "output_alignment":
                     aligned: list[TimedString] = []
                     if words := data.get("words"):
                         aligned = [
@@ -806,14 +1068,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                             if self._expressive
                             else aligned
                         )
-                elif data.get("type") == "done":
+                elif msg_type == "done":
                     if self._held_tokens:  # release an unclosed span, cue unresolved
                         output_emitter.push_timed_transcript(
                             drop_bracket_cues([], self._held_tokens, final=True)
                         )
                     output_emitter.end_input()
                     break
-                elif data.get("type") == "error":
+                elif msg_type == "error":
                     raise APIError(f"LiveKit Inference TTS returned error: {msg.data}")
 
         try:
@@ -829,24 +1091,28 @@ class SynthesizeStream(tts.SynthesizeStream):
                     mime_type="audio/pcm",
                 )
                 ws = connection.ws
+                connection.in_use = True
                 tasks = [
                     asyncio.create_task(_input_task()),
-                    asyncio.create_task(_sentence_stream_task(ws)),
-                    asyncio.create_task(_recv_task(ws)),
+                    asyncio.create_task(_send_text_task(ws)),
+                    asyncio.create_task(_recv_task(connection)),
                 ]
 
                 try:
                     await asyncio.gather(*tasks)
                 finally:
+                    connection.in_use = False
                     input_sent_event.set()
-                    await sent_tokenizer_stream.aclose()
+                    await text_stream.aclose()
                     await utils.aio.gracefully_cancel(*tasks)
+                if connection.handoff_id is not None:
+                    await self._tts._retire(connection)
 
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
 
         except aiohttp.ClientResponseError as e:
-            raise create_api_error_from_http(e.message, status=e.status) from None
+            raise create_api_error_from_response(e) from None
 
         except APIError:
             raise

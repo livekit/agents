@@ -7,25 +7,35 @@ import logging
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_args
+from unittest.mock import patch
 
 import pytest
 from openai.types.beta.realtime.session import TurnDetection as BetaTurnDetection
 from openai.types.realtime import (
+    ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeletedEvent,
+    ConversationItemDeleteEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
+    ConversationItemTruncateEvent,
+    RealtimeConversationItemFunctionCall,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
 from livekit import rtc
-from livekit.agents import AgentSession, llm, utils
+from livekit.agents import AgentSession, APIConnectOptions, llm, utils
 from livekit.agents._exceptions import APIError
 from livekit.agents.llm._realtime.openai_types import RealtimeModels as CoreRealtimeModels
 from livekit.agents.llm.remote_chat_context import RemoteChatContext
+from livekit.agents.log import logger
 from livekit.agents.metrics import STTMetrics
 from livekit.agents.utils import is_given
 from livekit.agents.voice.agent_activity import AgentActivity
@@ -36,8 +46,77 @@ from livekit.plugins.openai.realtime.realtime_model import (
     RealtimeSession,
     _is_fatal_error,
 )
+from livekit.plugins.openai.realtime.utils import livekit_item_to_openai_item
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
+
+
+def _session_update_payload(model: RealtimeModel) -> dict[str, Any]:
+    sess = model.session()
+    try:
+        event = sess._create_session_update_event()
+        if not isinstance(event, dict):
+            event = event.model_dump(by_alias=True, exclude_unset=True, exclude_defaults=False)
+        session: dict[str, Any] = event["session"]
+        return session
+    finally:
+        sess._msg_ch.close()
+
+
+async def test_default_model_uses_current_realtime_model() -> None:
+    model = RealtimeModel(api_key="fake")
+    try:
+        assert model.model == "gpt-realtime-2.1"
+        assert _session_update_payload(model)["model"] == "gpt-realtime-2.1"
+    finally:
+        await model.aclose()
+
+
+async def test_azure_default_model_preserves_existing_session_label() -> None:
+    model = RealtimeModel.with_azure(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+    )
+    try:
+        assert model.model == "gpt-realtime"
+        assert _session_update_payload(model)["model"] == "gpt-realtime"
+    finally:
+        await model.aclose()
+
+    direct_model = RealtimeModel(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+    )
+    try:
+        assert direct_model.model == "gpt-realtime"
+        assert _session_update_payload(direct_model)["model"] == "gpt-realtime"
+    finally:
+        await direct_model.aclose()
+
+    legacy_model = RealtimeModel.with_azure(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+        api_version="2024-10-01-preview",
+    )
+    try:
+        assert legacy_model.model == "gpt-realtime"
+        assert _session_update_payload(legacy_model)["model"] == "gpt-realtime"
+    finally:
+        await legacy_model.aclose()
+
+
+def test_explicit_model_id_is_preserved() -> None:
+    assert RealtimeModel(model="gpt-realtime", api_key="fake").model == "gpt-realtime"
+
+
+def test_realtime_models_include_current_model_variants() -> None:
+    realtime_models = get_args(CoreRealtimeModels)
+
+    assert "gpt-realtime-2.1" in realtime_models
+    assert "gpt-realtime-2.1-mini" in realtime_models
 
 
 def test_direct_model_preserves_public_label_and_model_types() -> None:
@@ -58,10 +137,7 @@ def test_direct_model_preserves_public_label_and_model_types() -> None:
 
 
 def test_update_options_only_propagates_given_turn_detection() -> None:
-    # RealtimeModel.update_options must not force-sync turn_detection to sessions when the
-    # caller didn't set it, else a session that opted out of server-side turn detection gets
-    # server VAD re-enabled by an unrelated change (e.g. voice). An explicit value still
-    # propagates, so callers can re-enable it. (PR #6495 review)
+    # an unrelated change must not re-enable server VAD on a session that opted out of it
     class _StubSession:
         def __init__(self) -> None:
             self.calls: list[dict] = []
@@ -81,9 +157,7 @@ def test_update_options_only_propagates_given_turn_detection() -> None:
 
 
 def test_with_azure_preserves_can_disable_turn_detection() -> None:
-    # with_azure fills in a default turn_detection, but the framework must still be allowed to
-    # auto-disable server-side turn detection when the caller didn't configure it. An explicit
-    # value is respected. (PR #6495 review)
+    # with_azure's default turn_detection must still let the framework auto-disable it
     default_td = RealtimeModel.with_azure(
         azure_deployment="dep", api_key="fake", base_url="https://example.com/openai"
     )
@@ -102,8 +176,7 @@ def test_with_azure_preserves_can_disable_turn_detection() -> None:
 
 def test_create_response_false_reports_client_side_turn_taking() -> None:
     # server VAD with create_response=False commits and transcribes the audio server-side but
-    # leaves the reply to the client, so it must not count as server-side turn detection —
-    # otherwise allow_interruptions=False is rejected (issue #6635)
+    # leaves the reply to the client, so it must not count as server-side turn detection
     manual_reply = RealtimeModel(
         api_key="fake",
         turn_detection=ServerVad(type="server_vad", create_response=False),
@@ -264,7 +337,7 @@ def test_is_fatal_error_matches_known_codes() -> None:
 
 
 def test_is_fatal_error_matches_either_code_or_type() -> None:
-    # a fatal type is fatal even when the code is one we don't list (#7805)
+    # a fatal type is fatal even when the code is one we don't list
     assert _is_fatal_error(SimpleNamespace(code="some_new_code", type="insufficient_quota"))
     assert _is_fatal_error(SimpleNamespace(code="insufficient_quota", type="some_new_type"))
     assert _is_fatal_error(SimpleNamespace(code="", type="insufficient_quota"))
@@ -829,6 +902,22 @@ async def _call_weather(session: RealtimeSession, arguments: str) -> llm.ChatCon
     return chat_ctx
 
 
+class _NoBackoff(APIConnectOptions):
+    # the first retry otherwise always waits 0.1s, whatever retry_interval says
+    def _interval_for_retry(self, num_retries: int) -> float:
+        return self.retry_interval
+
+
+def _server_model(server: Any, **kwargs: Any) -> RealtimeModel:
+    return RealtimeModel(
+        api_key="fake",
+        base_url=str(server.make_url("")),
+        modalities=["text"],
+        conn_options=_NoBackoff(retry_interval=0.0),
+        **kwargs,
+    )
+
+
 _REPLAYED_CALL = [
     ("message", None),
     ("function_call", "call_1"),
@@ -841,17 +930,17 @@ async def test_reconnect_replays_function_calls_with_their_outputs() -> None:
     # new conversation must know, or the server rejects it with invalid_tool_call_id
     arguments = '{"city": "Tokyo"}'
     server, connections = await _start_function_call_server(arguments)
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     try:
         chat_ctx = await _call_weather(session, arguments)
         await asyncio.wait_for(session.update_chat_ctx(chat_ctx), 5)
 
         await connections[0][0].close()
-        for _ in range(100):
+        for _ in range(500):
             if len(connections) == 2 and len(connections[1][1]) == 3:
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.01)
 
         replayed = connections[1][1]
         assert [(item["type"], item.get("call_id")) for item in replayed] == _REPLAYED_CALL
@@ -867,7 +956,7 @@ async def test_reconnect_creates_an_item_the_lost_connection_never_confirmed() -
     # the replay of the confirmed items does not carry it
     arguments = '{"city": "Tokyo"}'
     server, connections = await _start_function_call_server(arguments, drop_on_output=True)
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     try:
         chat_ctx = await _call_weather(session, arguments)
@@ -887,7 +976,7 @@ async def test_a_refused_first_handshake_retries_as_a_fresh_connection() -> None
     # nothing reached the server, so the queued startup events are all it needs; replaying
     # as a reconnection would discard the reply requested during startup
     server, connections = await _start_function_call_server("{}", refuse_first=True)
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     reconnected: list[Any] = []
     session.on("session_reconnected", reconnected.append)
@@ -961,6 +1050,7 @@ async def _start_failing_response_server(
     return server, connections
 
 
+@pytest.mark.no_concurrent  # swaps the loop's exception handler
 async def test_a_failed_response_leaves_no_unretrieved_exception() -> None:
     loop = asyncio.get_running_loop()
     reports: list[dict[str, Any]] = []
@@ -969,17 +1059,17 @@ async def test_a_failed_response_leaves_no_unretrieved_exception() -> None:
     server, _ = await _start_failing_response_server(
         [("failed", _FAILED), ("incomplete", _INCOMPLETE)]
     )
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     done: list[Any] = []
     session.on("metrics_collected", lambda metrics: metrics.request_id and done.append(metrics))
     try:
         for turn in (1, 2):
             await asyncio.wait_for(session.generate_reply(), 5)
-            for _ in range(100):
+            for _ in range(500):
                 if len(done) == turn:
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert len(done) == turn
     finally:
         await session.aclose()
@@ -992,19 +1082,59 @@ async def test_a_failed_response_leaves_no_unretrieved_exception() -> None:
     assert [r for r in reports if "never retrieved" in r.get("message", "")] == []
 
 
+async def test_a_connection_closed_during_the_reconnect_wait_reconnects() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            event = msg.json()
+            if event["type"] != "response.create":
+                continue
+            response = {
+                "id": "resp_a",
+                "object": "realtime.response",
+                "output": [],
+                "metadata": event["response"].get("metadata"),
+            }
+            await ws.send_json({"type": "response.created", "event_id": "e", "response": response})
+            # the reconnect wait starts, then the provider closes before response.done
+            await asyncio.sleep(0.1)
+            await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await asyncio.wait_for(session.generate_reply(), 5)
+        for _ in range(100):
+            if reconnected:
+                break
+            await asyncio.sleep(0.01)
+        assert len(reconnected) == 1
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
 async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None:
     # max_session_duration expires during the reply, so _run_ws waits for the generation
     # before it reconnects; the failed response must not end the session
-    max_session_duration = 0.5
+    max_session_duration = 0.05
     server, connections = await _start_failing_response_server(
         [("failed", _FAILED)], delay=max_session_duration * 2
     )
-    model = RealtimeModel(
-        api_key="fake",
-        base_url=str(server.make_url("")),
-        modalities=["text"],
-        max_session_duration=max_session_duration,
-    )
+    model = _server_model(server, max_session_duration=max_session_duration)
     session = model.session()
     errors: list[llm.RealtimeModelError] = []
     reconnected: list[Any] = []
@@ -1012,14 +1142,59 @@ async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None
     session.on("session_reconnected", reconnected.append)
     try:
         await asyncio.wait_for(session.generate_reply(), 5)
-        for _ in range(100):
+        for _ in range(500):
             if reconnected or session._main_atask.done():
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.01)
         assert not session._main_atask.done()
         assert len(reconnected) == 1
         assert len(connections) == 2
         assert [error.recoverable for error in errors] == [True]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
+async def test_the_reconnect_wait_covers_a_response_that_replaced_the_awaited_one() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            if msg.json()["type"] != "response.create":
+                continue
+            # B is created during the reconnect wait, before the late response.done of A
+            for kind, response_id, delay in [
+                ("response.created", "resp_a", 0.1),
+                ("response.created", "resp_b", 0.05),
+                ("response.done", "resp_a", 0.0),
+                ("response.done", "resp_b", 0.0),
+            ]:
+                response = {"id": response_id, "object": "realtime.response", "output": []}
+                await ws.send_json({"type": kind, "event_id": "e", "response": response})
+                await asyncio.sleep(delay)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    order: list[str] = []
+    session.on("metrics_collected", lambda m: m.request_id and order.append(m.request_id))
+    session.on("session_reconnected", lambda _: order.append("reconnected"))
+    try:
+        session.generate_reply()
+        for _ in range(500):
+            if "reconnected" in order:
+                break
+            await asyncio.sleep(0.01)
+        assert order == ["resp_b", "reconnected"]
     finally:
         await session.aclose()
         await model.aclose()
@@ -1165,7 +1340,7 @@ async def test_history_with_long_item_ids_reaches_the_conversation() -> None:
     # agents replay history under ids they chose; one over the limit was rejected along with
     # every item after it, and the update retried them all on every turn
     server, connections, errors = await _start_item_id_limit_server()
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     try:
         chat_ctx = _long_id_chat_ctx()
@@ -1199,17 +1374,21 @@ async def test_history_with_long_item_ids_reaches_the_conversation() -> None:
 
 async def test_reconnect_replays_long_item_ids_within_the_limit() -> None:
     server, connections, errors = await _start_item_id_limit_server()
-    model = RealtimeModel(api_key="fake", base_url=str(server.make_url("")), modalities=["text"])
+    model = _server_model(server)
     session = model.session()
     try:
         chat_ctx = _long_id_chat_ctx()
         await asyncio.wait_for(session.update_chat_ctx(chat_ctx), 5)
 
         await connections[0][0].close()
-        for _ in range(100):
-            if len(connections) == 2 and len(connections[1][1]) >= 4:
+        for _ in range(500):
+            if (
+                len(connections) == 2
+                and len(connections[1][1]) >= 4
+                and len(session.chat_ctx.items) == 3
+            ):
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.01)
 
         replayed = [e for e in connections[1][1] if e["type"] == "conversation.item.create"]
         assert len(replayed) == 3
@@ -1264,3 +1443,167 @@ def test_item_id_map_shortens_every_reference_to_a_long_id() -> None:
         "previous_item_id": None,
         "item": {"id": "x"},
     }
+
+
+# --------------------------------------------------------------------------- #
+# chat context sync and truncation, on a session with no connection
+# --------------------------------------------------------------------------- #
+
+
+def _offline_session() -> tuple[RealtimeSession, list[Any]]:
+    session = RealtimeSession.__new__(RealtimeSession)
+    session._realtime_model = SimpleNamespace(_provider_label="openai")  # type: ignore[assignment]
+    session._update_chat_ctx_lock = asyncio.Lock()
+    session._remote_chat_ctx = RemoteChatContext()
+    session._item_delete_future = {}
+    session._item_create_future = {}
+    sent: list[Any] = []
+
+    def send_event(event: Any) -> None:
+        sent.append(event)
+        item = getattr(event, "item", None)
+        if item is not None and item.id in session._item_create_future:
+            session._item_create_future[item.id].set_result(None)
+
+    session.send_event = send_event  # type: ignore[method-assign,assignment]
+    return session, sent
+
+
+async def test_late_events_of_an_interrupted_response_leave_the_next_one_running() -> None:
+    """The last audio and response.done of a replaced response never reach the new one."""
+    session, _ = _offline_session()
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session._current_generation = None
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.emit = lambda _, ev: generations.append(ev)  # type: ignore[method-assign,misc]
+
+    def created(response_id: str) -> None:
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created", event_id="e", response={"id": response_id}
+            )
+        )
+
+    created("resp_a")
+    created("resp_b")
+    session._handle_response_audio_delta(
+        ResponseAudioDeltaEvent.construct(
+            type="response.output_audio.delta", response_id="resp_a", item_id="a", delta="AAAA"
+        )
+    )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+    call = RealtimeConversationItemFunctionCall(
+        id="call_item", call_id="call", name="get_weather", arguments="{}", type="function_call"
+    )
+    session._handle_response_output_item_done(
+        ResponseOutputItemDoneEvent.construct(
+            type="response.output_item.done", response_id="resp_b", item=call
+        )
+    )
+
+    first, second = generations
+    assert [c async for c in first.function_stream] == []
+    function_ch = cast(utils.aio.Chan[llm.FunctionCall], second.function_stream)
+    assert function_ch.recv_nowait().name == "get_weather"
+
+
+async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
+    session, sent = _offline_session()
+    chat_ctx = llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[], id="empty-message")
+
+    await session.update_chat_ctx(chat_ctx)
+
+    assert sent == []
+
+
+async def test_update_chat_ctx_keeps_existing_remote_empty_messages() -> None:
+    session, sent = _offline_session()
+    remote_message = llm.ChatMessage(role="user", content=[], id="remote-empty-message")
+    session._remote_chat_ctx.insert(None, remote_message)
+
+    await session.update_chat_ctx(llm.ChatContext(items=[remote_message]))
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "audio_end_ms, event_type",
+    [(0, ConversationItemDeleteEvent), (500, ConversationItemTruncateEvent)],
+)
+def test_truncate_deletes_an_item_until_its_audio_played(
+    audio_end_ms: int, event_type: type
+) -> None:
+    # the API rejects a truncate at 0 ms, and the unplayed message must not stay in context
+    session, sent = _offline_session()
+    session.truncate(message_id="item_1", modalities=["audio", "text"], audio_end_ms=audio_end_ms)
+
+    assert len(sent) == 1
+    assert isinstance(sent[0], event_type)
+    assert sent[0].item_id == "item_1"
+
+
+def test_response_done_handles_string_status_details() -> None:
+    session, _ = _offline_session()
+    event = SimpleNamespace(
+        response=SimpleNamespace(id="resp_1", status="incomplete", status_details="incomplete")
+    )
+    with patch.object(logger, "debug") as debug:
+        session._handle_response_done_but_not_complete(event)  # type: ignore[arg-type]
+
+    extra = debug.call_args.kwargs["extra"]
+    assert extra["event_response_status_type"] == "incomplete"
+    assert extra["event_response_status_reason"] is None
+
+
+def test_long_call_id_is_shortened_consistently() -> None:
+    # a foreign provider's call_id can exceed OpenAI's 32-char limit; the call and its output
+    # must map to the same shortened id so they still pair, and a short id is left alone
+    call_id = "function-call-0123456789abcdef0123456789ab"
+    call = livekit_item_to_openai_item(
+        llm.FunctionCall(id="item_1", call_id=call_id, name="get_weather", arguments="{}")
+    )
+    output = livekit_item_to_openai_item(
+        llm.FunctionCallOutput(id="item_2", call_id=call_id, output="sunny", is_error=False)
+    )
+    short = livekit_item_to_openai_item(
+        llm.FunctionCall(id="item_3", call_id="call_abc", name="get_weather", arguments="{}")
+    )
+
+    assert len(call.call_id) <= 32
+    assert call.call_id == output.call_id
+    assert short.call_id == "call_abc"
+
+
+async def test_an_item_anchored_to_a_deleted_one_is_appended() -> None:
+    # the server sometimes anchors a new item to one it has just confirmed deleting; dropping
+    # the item leaves the mirror short of it, and the next update re-creates a duplicate
+    session, sent = _offline_session()
+    session.emit = lambda name, ev: None  # type: ignore[method-assign,assignment]
+    session._remote_chat_ctx.insert(None, llm.ChatMessage(role="user", content=["hi"], id="item_1"))
+
+    session._handle_conversion_item_added(
+        ConversationItemAdded.construct(
+            type="conversation.item.added",
+            event_id="evt",
+            previous_item_id="deleted_item",
+            item={
+                "id": "item_2",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hello"}],
+                "status": "completed",
+            },
+        )
+    )
+    remote_ctx = session._remote_chat_ctx.to_chat_ctx()
+    assert [item.id for item in remote_ctx.items] == ["item_1", "item_2"]
+
+    await session.update_chat_ctx(remote_ctx)
+
+    assert sent == []

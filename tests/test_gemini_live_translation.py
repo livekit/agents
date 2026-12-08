@@ -5,8 +5,13 @@ import contextlib
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
+import google.auth.exceptions
 import pytest
+from google.auth.credentials import AnonymousCredentials
 from google.genai import errors, types
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions
@@ -19,7 +24,7 @@ from livekit.agents.beta.translation import (
 )
 from livekit.plugins.google.beta import GeminiTranslationModel, GeminiTranslationSession
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 
 class _FakeLiveSession:
@@ -121,6 +126,30 @@ async def test_the_session_connects_with_its_translation_config(
         await session.aclose()
 
 
+@pytest.mark.parametrize("model", ["gemini-3.5-live-translate-preview", "gemini-4-live-translate"])
+async def test_the_session_connects_to_the_chosen_model(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from google.genai.live import AsyncLive
+
+    models: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _connect(
+        self: AsyncLive, *, model: str, config: types.LiveConnectConfig
+    ) -> AsyncIterator[_FakeLiveSession]:
+        models.append(model)
+        yield _FakeLiveSession(config)
+
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = _model(model=model).session()
+    try:
+        await _wait_for(lambda: bool(models))
+        assert models == [model]
+    finally:
+        await session.aclose()
+
+
 def test_transcription_can_be_turned_off() -> None:
     model = _model(input_audio_transcription=None)
     assert not model.capabilities.input_transcription
@@ -162,15 +191,7 @@ async def test_translated_audio_ends_with_a_mark_on_generation_complete(
     session = _model().session()
     try:
         await _wait_for(lambda: bool(conns))
-        conns[0].emit(
-            model_turn=types.Content(
-                parts=[
-                    types.Part(
-                        inline_data=types.Blob(data=b"\x02\x00" * 480, mime_type="audio/pcm")
-                    )
-                ]
-            )
-        )
+        conns[0].emit(model_turn=_audio_turn())
         conns[0].emit(generation_complete=True)
 
         stream = aiter(session.audio_stream)
@@ -321,10 +342,17 @@ async def test_audio_from_before_a_retarget_keeps_its_language(
         await session.aclose()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError("network down"),
+        google.auth.exceptions.TransportError("connection reset"),
+    ],
+)
 async def test_a_handshake_that_fails_in_transit_is_retried(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    conns = _connect_hook(monkeypatch, handshake_errors=[ConnectionError("network down")])
+    conns = _connect_hook(monkeypatch, handshake_errors=[error])
     session = _model(conn_options=APIConnectOptions(max_retry=3, retry_interval=0)).session()
     errors_seen: list[TranslationModelError] = []
     session.on("error", errors_seen.append)
@@ -390,7 +418,6 @@ async def test_a_sample_rate_change_keeps_the_tail_of_the_old_rate(
 
 
 def test_transient_setup_failures_are_retried() -> None:
-    import google.auth.exceptions
     from google.genai.errors import ClientError
 
     from livekit.plugins.google.beta.gemini_translation import _is_setup_error
@@ -414,32 +441,80 @@ def test_transient_setup_failures_are_retried() -> None:
     assert _is_setup_error(google.auth.exceptions.RefreshError("invalid_grant"))
     assert _is_setup_error(google.auth.exceptions.DefaultCredentialsError("no credentials"))
 
+    # a websocket upgrade refused with a client error, e.g. a 404 for an unserved model or
+    # version, fails the same way every time; rate limiting and server errors pass
+    def _refused(status: int) -> InvalidStatus:
+        return InvalidStatus(Response(status, "x", Headers()))
 
-async def test_a_transient_handshake_failure_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    import google.auth.exceptions
+    assert _is_setup_error(_refused(404))
+    assert _is_setup_error(_refused(403))
+    assert not _is_setup_error(_refused(429))
+    assert not _is_setup_error(_refused(503))
 
-    conns: list[_FakeLiveSession] = []
-    attempts = 0
 
-    @contextlib.asynccontextmanager
-    async def _connect(
-        self: GeminiTranslationSession, config: types.LiveConnectConfig
-    ) -> AsyncIterator[_FakeLiveSession]:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise google.auth.exceptions.TransportError("connection reset")
-        conn = _FakeLiveSession(config)
-        conns.append(conn)
-        yield conn
+@pytest.mark.parametrize(
+    ("vertexai", "http_options", "env_version", "expected"),
+    [
+        # nothing given: v1beta, not google-genai's v1
+        (False, None, None, "v1beta"),
+        (False, types.HttpOptions(timeout=5000), None, "v1beta"),
+        # a version the caller gives wins
+        (False, types.HttpOptions(api_version="v1alpha"), None, "v1alpha"),
+        (False, types.HttpOptions(api_version="v1beta"), "v1alpha", "v1beta"),
+        # so does GOOGLE_GENAI_API_VERSION, which google-genai parses ("beta" is an alias)
+        (False, None, "v1alpha", "v1alpha"),
+        (False, None, "beta", "v1beta"),
+        # a blank version is no version, not an override of the environment
+        (False, types.HttpOptions(api_version=""), "v1alpha", "v1alpha"),
+        (False, types.HttpOptions(api_version=""), None, "v1beta"),
+        # Vertex AI keeps its own default
+        (True, None, None, "v1beta1"),
+    ],
+)
+async def test_the_gemini_api_client_uses_a_version_that_serves_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    vertexai: bool,
+    http_options: types.HttpOptions | None,
+    env_version: str | None,
+    expected: str,
+) -> None:
+    """google-genai defaults to v1, where the translate models 404; a chosen version wins."""
+    from livekit.plugins.google.beta import gemini_translation
 
-    monkeypatch.setattr(GeminiTranslationSession, "_connect", _connect)
-    session = _model(conn_options=APIConnectOptions(max_retry=3, retry_interval=0)).session()
-    errors: list[TranslationModelError] = []
-    session.on("error", errors.append)
+    if env_version is None:
+        monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_version)
+
+    seen: list[types.HttpOptions] = []
+    clients: list[Any] = []
+    real_client = gemini_translation.GenAIClient
+
+    def _client(**kwargs: Any) -> Any:
+        seen.append(kwargs["http_options"])
+        clients.append(real_client(**kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(gemini_translation, "GenAIClient", _client)
+    _connect_hook(monkeypatch)
+    model = GeminiTranslationModel(
+        target_language="es",
+        api_key=None if vertexai else "test",
+        vertexai=vertexai,
+        project="test-project" if vertexai else None,
+        credentials=AnonymousCredentials() if vertexai else None,
+        http_options=http_options,
+    )
+    session = model.session()
     try:
-        await _wait_for(lambda: bool(conns))
-        assert [e.recoverable for e in errors] == [True]
+        assert len(seen) == 1
+        # the version the SDK settled on, after reading the environment
+        assert clients[0]._api_client._http_options.api_version == expected
+        assert seen[0].headers is not None
+        assert "x-goog-api-client" in seen[0].headers
+        if http_options is not None:
+            # the caller's options are copied, not changed
+            assert http_options.headers is None
     finally:
         await session.aclose()
 
