@@ -3566,8 +3566,8 @@ class AgentActivity(RecognitionHooks):
                 if verdict.tool_choice is not None:
                     steer_reply = "required"
                 elif verdict.instructions:
-                    # the instructions are for a reply, which tools without a result
-                    # don't ask for
+                    # tools without a result get no reply, so the instructions would go
+                    # unused: that is logged as a warning
                     steer_reply = "expected"
                 # empty instructions, e.g. built from data that turned out empty, add nothing
                 if verdict.instructions:
@@ -4319,8 +4319,8 @@ class AgentActivity(RecognitionHooks):
                     if verdict.tool_choice is not None:
                         direct_tool_calls_reply = "required"
                     elif steer is not None:
-                        # the instructions are for a reply, which tools without a result
-                        # don't ask for
+                        # tools without a result get no reply, so the instructions would
+                        # go unused: that is logged as a warning
                         direct_tool_calls_reply = "expected"
 
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
