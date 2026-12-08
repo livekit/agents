@@ -521,9 +521,8 @@ class STT(stt.STT):
                 no_verbatim=no_verbatim,
                 keyterms=keyterms,
                 secondary_languages=secondary_languages,
-                multilang_mode=multilang_mode,
             )
-            if is_given(commit_strategy):
+            if is_given(commit_strategy) or is_given(multilang_mode):
                 stream._reconnect_event.set()
 
     def stream(
@@ -588,9 +587,9 @@ class SpeechStream(stt.SpeechStream):
         VAD options also configure the fallback for turn_prediction.
         Changes reconnect the stream and can discard unfinished transcripts.
         Change these options between turns.
-        Commit strategy changes apply to the owning STT and all its streams.
+        Commit strategy and multilang_mode changes apply to the owning STT and all its streams.
         """
-        if is_given(commit_strategy):
+        if is_given(commit_strategy) or is_given(multilang_mode):
             assert isinstance(self._stt, STT)
             self._stt.update_options(
                 server_vad=server_vad,
@@ -601,7 +600,6 @@ class SpeechStream(stt.SpeechStream):
                 multilang_mode=multilang_mode,
             )
             return
-        _validate_multilang_mode(self._opts.model_id, multilang_mode)
         if is_given(server_vad):
             self._opts.server_vad = server_vad
             self._reconnect_event.set()
@@ -615,9 +613,6 @@ class SpeechStream(stt.SpeechStream):
             self._opts.secondary_languages = [
                 LanguageCode(language) for language in secondary_languages
             ]
-            self._reconnect_event.set()
-        if is_given(multilang_mode):
-            self._opts.multilang_mode = multilang_mode
             self._reconnect_event.set()
 
     def _on_audio_duration_report(self, duration: float) -> None:

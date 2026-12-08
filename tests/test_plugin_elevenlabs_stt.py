@@ -655,6 +655,23 @@ async def test_update_options_sets_multilang_mode_and_reconnects_active_stream()
     assert "multilang_mode" not in await _connect_ws_url(stream)
 
 
+async def test_stream_update_options_applies_multilang_mode_to_every_stream() -> None:
+    # streams share the STT's options, so a change on one stream must reconnect the others too
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    streams = [_new_stream(), _new_stream()]
+    for stream in streams:
+        stream._opts = instance._opts
+        stream._stt = instance
+        stream._reconnect_event = asyncio.Event()
+        instance._streams.add(stream)
+
+    streams[0].update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    for stream in streams:
+        assert stream._reconnect_event.is_set()
+        assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
 def test_update_options_rejects_multilang_mode_on_unsupported_models() -> None:
     instance = _stt()
     with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
