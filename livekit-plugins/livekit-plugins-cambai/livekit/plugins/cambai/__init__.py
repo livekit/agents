@@ -21,6 +21,8 @@ import aiohttp
 from livekit.agents import APIStatusError, Plugin
 
 from .log import logger
+from .models import STTMode
+from .stt import STT, SpeechStream
 from .tts import API_BASE_URL, API_KEY_HEADER, TTS
 from .version import __version__
 
@@ -95,4 +97,4 @@ class CambaiPlugin(Plugin):
 
 Plugin.register_plugin(CambaiPlugin())
 
-__all__ = ["TTS", "list_voices", "__version__"]
+__all__ = ["STT", "STTMode", "SpeechStream", "TTS", "list_voices", "__version__"]
