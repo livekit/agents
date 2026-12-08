@@ -60,7 +60,7 @@ class SteerResponse:
     (preemptive generation), so its reply starts later than an unsteered one.
 
     Args:
-        instructions: Extra instructions for the LLM.
+        instructions: Extra instructions for the LLM. Empty instructions add nothing.
         tool_calls: Tools to run before the LLM replies, without asking the LLM: one name,
             a list of names, or a mapping of each name to its arguments. They run
             concurrently, are recorded like the LLM's own tool calls, and count as one

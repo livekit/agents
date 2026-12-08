@@ -560,6 +560,27 @@ async def test_typed_user_turn_steer_runs_tool_calls_and_forces_the_tool_choice(
         assert _history(session)[-1] == ("assistant", "You will get 5 dollars back.")
 
 
+async def test_typed_user_turn_steer_with_empty_instructions_adds_no_message() -> None:
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    responses = [
+        FakeLLMResponse(input="refund my order", content="Done.", ttft=0.1, duration=0.1),
+    ]
+    async with AgentSession(llm=FakeLLM(fake_responses=responses)) as session:
+        guardrail = DecisionGuardrail(session, model=KeywordModel("order"))
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse("", tool_choice="start_refund")
+
+        agent = OrderAgent()
+        await session.start(agent)
+        await asyncio.wait_for(session.run(user_input="refund my order"), timeout=5.0)
+
+        # the LLM's request ends with the user's turn, not with an empty system message
+        assert agent.llm_steps == [("user", _named("start_refund"))]
+
+
 class GreetingAgent(OrderAgent):
     """Answers a typed message from on_enter, where ``end_call`` is hidden."""
 
@@ -675,6 +696,23 @@ async def test_user_turn_steer_tool_choice_applies_to_the_first_llm_step_only() 
     assert agent.tool_runs == [("lookup_order", 0)]
     assert history[-1] == ("assistant", "It shipped.")
     # a reply generated before the end of the turn had no tool choice: it is not reused
+    assert agent.llm_steps[-2:] == [
+        ("user", _named("lookup_order")),
+        ("function_call_output", "auto"),
+    ]
+
+
+async def test_user_turn_steer_with_empty_instructions_adds_no_message() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "where is my order")
+    actions.add_llm(
+        "", tool_calls=[FunctionToolCall(name="lookup_order", arguments="{}", call_id="call_1")]
+    )
+    actions.add_llm("It shipped.", input="shipped")
+
+    # e.g. instructions built from data that turned out empty
+    agent, _ = await _run_order_agent(actions, SteerResponse("", tool_choice="lookup_order"))
+    # the LLM's request ends with the user's turn, not with an empty system message
     assert agent.llm_steps[-2:] == [
         ("user", _named("lookup_order")),
         ("function_call_output", "auto"),
@@ -817,6 +855,9 @@ NO_REPLY_WARNING = "no reply was generated after the direct tool calls"
             id="handoff",
         ),
         pytest.param(SteerResponse(tool_calls="log_complaint"), [], False, id="no-instructions"),
+        pytest.param(
+            SteerResponse("", tool_calls="log_complaint"), [], False, id="empty-instructions"
+        ),
         pytest.param(
             SteerResponse("Apologize.", tool_calls="lookup_order"),
             [("assistant", "It shipped.")],

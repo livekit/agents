@@ -2285,7 +2285,8 @@ class AgentActivity(RecognitionHooks):
                     user_message=llm.ChatMessage(role="user", content=[transcript]),
                     eager={},
                     tool_ctx=tool_ctx,
-                    direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+                    # this path only runs with a realtime model, which can't run them
+                    direct_tool_calls=False,
                 )
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
@@ -2298,7 +2299,7 @@ class AgentActivity(RecognitionHooks):
                 tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
                 if isinstance(verdict, SteerResponse):
                     tool_choice = verdict._llm_tool_choice
-                    if verdict.instructions is not None:
+                    if verdict.instructions:
                         instructions = verdict.instructions
                 try:
                     handle = self._session.generate_reply(
@@ -3563,11 +3564,12 @@ class AgentActivity(RecognitionHooks):
                 steer_tool_calls = verdict._tool_call_arguments() or None
                 if verdict.tool_choice is not None:
                     steer_reply = "required"
-                elif verdict.instructions is not None:
+                elif verdict.instructions:
                     # the instructions are for a reply, which tools without a result
                     # don't ask for
                     steer_reply = "expected"
-                if verdict.instructions is not None:
+                # empty instructions, e.g. built from data that turned out empty, add nothing
+                if verdict.instructions:
                     if isinstance(self.llm, llm.RealtimeModel):
                         # a realtime reply ignores the chat context: pass the instructions
                         # as generate_reply(instructions=...) does
@@ -4269,7 +4271,8 @@ class AgentActivity(RecognitionHooks):
         _previous_user_metrics: llm.MetricsReport | None = None,
         check_user_turn: bool = False,
     ) -> None:
-        """
+        """Generate one step of a pipeline reply and schedule the step that answers its tools.
+
         Args:
             direct_tool_calls: Make this step call these tools instead of asking the LLM.
                 ``model_settings.tool_choice`` then applies to the step that answers them.
@@ -4306,14 +4309,15 @@ class AgentActivity(RecognitionHooks):
                     self._say_guardrail_replacement(verdict.say)
                 return
             if isinstance(verdict, SteerResponse):
-                steer = verdict.instructions
+                # empty instructions, e.g. built from data that turned out empty, add nothing
+                steer = verdict.instructions or None
                 if verdict.tool_choice is not None:
                     model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
                 if steer_tool_calls := verdict._tool_call_arguments():
                     direct_tool_calls = steer_tool_calls
                     if verdict.tool_choice is not None:
                         direct_tool_calls_reply = "required"
-                    elif verdict.instructions is not None:
+                    elif steer is not None:
                         # the instructions are for a reply, which tools without a result
                         # don't ask for
                         direct_tool_calls_reply = "expected"
@@ -5040,7 +5044,9 @@ class AgentActivity(RecognitionHooks):
                         tools=tools,
                         model_settings=ModelSettings(
                             # Avoid setting tool_choice to "required" or a specific function when
-                            # passing tool response back to the LLM.
+                            # passing the LLM's own tool response back to it. After direct
+                            # tool calls the LLM hasn't had its step yet, so a tool choice
+                            # given with them is passed on (pending_tool_choice).
                             # Force tool_choice="none" when max steps reached to guarantee
                             # a final text response instead of silently stopping.
                             tool_choice="none"
@@ -5153,7 +5159,7 @@ class AgentActivity(RecognitionHooks):
             if isinstance(verdict, SteerResponse):
                 if verdict.tool_choice is not None:
                     model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
-                if (steer := verdict.instructions) is not None:
+                if steer := verdict.instructions:
                     # a realtime reply ignores the chat context, like the audio path's steer
                     instructions = f"{instructions}\n{steer}" if instructions else steer
 

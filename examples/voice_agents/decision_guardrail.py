@@ -7,7 +7,7 @@ The agent is an over-eager airline support rep, so each hook has something to ca
     - "you're useless, I'll find where you live"   -> on_user_turn blocks the reply
     - "what's a good pasta recipe?"                 -> on_user_turn steers back to travel
     - "this is the third time I've called!"         -> on_user_turn asks for an apology
-    - "I've had enough, get me a manager now!"      -> on_user_turn runs the escalation tool
+    - "I've had enough, get me a manager now!"      -> on_user_turn runs request_callback
                                                        before the agent replies
     - "my flight was cancelled, can I get my money back?"
                                                     -> on_agent_sentence cuts the sentence
