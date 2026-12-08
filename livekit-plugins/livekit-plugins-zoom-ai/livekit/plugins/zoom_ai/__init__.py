@@ -17,13 +17,32 @@
 Speech-to-text with Zoom Scribe: ``STT()`` streams over Scribe Live and
 ``STT(mode="fast")`` transcribes one utterance per request with Scribe Fast.
 
-See https://developers.zoom.us/docs/ai-services/scribe/ for more information.
+Text-to-speech with Zoom TTS: ``TTS()``.
+
+Decisions with Zoom Decisions: ``DecisionModel()``.
+
+Speech-to-speech with Zoom Voice Agent: ``realtime.RealtimeModel()``.
+
+See https://developers.zoom.us/docs/ai-services/ for more information.
 """
 
+from . import realtime
+from .decision_model import DecisionModel, DecisionModels
 from .stt import STT, SpeechStream
+from .tts import TTS, ChunkedStream, TTSVoices
 from .version import __version__
 
-__all__ = ["STT", "SpeechStream", "__version__"]
+__all__ = [
+    "STT",
+    "SpeechStream",
+    "TTS",
+    "ChunkedStream",
+    "TTSVoices",
+    "DecisionModel",
+    "DecisionModels",
+    "realtime",
+    "__version__",
+]
 
 from livekit.agents import Plugin
 
