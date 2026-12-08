@@ -1106,6 +1106,42 @@ async def test_failure_close_before_the_finalize_answer_is_an_error() -> None:
     assert len(errors) == 1
 
 
+async def test_drain_failure_wins_over_simultaneous_inactivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway)
+    errors: list[Exception] = []
+    stt.on("error", lambda event: errors.append(event.error))
+    stream = stt.stream(conn_options=_one_retry())
+    wait = asyncio.wait
+
+    async def wait_with_drain_race(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        connection = stream._connection
+        if connection is not None and connection.reader in tasks:
+            # Deliver the reader failure and inactivity timeout in the same wait batch.
+            return_when = asyncio.ALL_COMPLETED
+        return await wait(tasks, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(asyncio, "wait", wait_with_drain_race)
+    try:
+        await _live(stream)
+        ws = gateway.sockets[0]
+        ws.reply("final_transcript", transcript="previous turn", language="en")
+        await _first_final(stream)
+        stream.end_input()
+        await gateway.seen["session.finalize"].wait()
+        ws.hang_up(1011)
+
+        with pytest.raises(APIConnectionError, match="code=1011") as exc_info:
+            await _finals(stream)
+    finally:
+        await stream.aclose()
+
+    assert len(gateway.sockets) == 1
+    assert errors == [exc_info.value]
+
+
 async def test_session_closed_after_input_end_finishes_without_another_close() -> None:
     async def handler(ws: _GatewaySocket, event: dict[str, Any]) -> None:
         if event["type"] == "session.finalize":
