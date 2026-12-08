@@ -50,3 +50,51 @@ async def test_uses_the_shared_http_session_when_none_is_given():
 
     async with utils.http_context.open() as shared:
         assert api._ensure_http_session() is shared
+
+
+class _StatusSession:
+    """Answers every request with the same status, and counts the requests."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.calls = 0
+
+    def post(self, *, url: str, headers: dict, json: dict):
+        self.calls += 1
+        return _FakeResponse(status=self.status, body='{"error":"server"}')
+
+
+@pytest.mark.parametrize(("max_retry", "posts"), [(0, 1), (1, 2), (3, 4)])
+async def test_retryable_failure_asks_once_more_than_max_retry(max_retry: int, posts: int) -> None:
+    """max_retry counts retries, so the initial request is not one of them.
+
+    With range(max_retry) a 503 was never fetched: the loop body was skipped
+    for max_retry=0 and the call ended in APIConnectionError without a request.
+    """
+    session = _StatusSession(503)
+    api = LiveAvatarAPI(
+        api_key="test-key",
+        conn_options=APIConnectOptions(max_retry=max_retry, retry_interval=0),
+        session=session,
+    )
+
+    with pytest.raises(APIStatusError) as exc:
+        await api._post(endpoint="/token", payload={}, headers={})
+
+    assert session.calls == posts
+    assert exc.value.status_code == 503
+
+
+async def test_non_retryable_failure_stops_after_the_first_request() -> None:
+    session = _StatusSession(401)
+    api = LiveAvatarAPI(
+        api_key="test-key",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+        session=session,
+    )
+
+    with pytest.raises(APIStatusError) as exc:
+        await api._post(endpoint="/token", payload={}, headers={})
+
+    assert session.calls == 1
+    assert exc.value.status_code == 401
