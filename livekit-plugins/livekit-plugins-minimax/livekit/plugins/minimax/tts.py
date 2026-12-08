@@ -165,6 +165,29 @@ class _TTSOptions:
     audio_format: TTSAudioFormat
 
 
+def _validate_options(
+    *,
+    model: TTSModel | str,
+    emotion: TTSEmotion | None,
+    speed: float,
+    intensity: int | None,
+    timbre: int | None,
+) -> None:
+    if not (0.5 <= speed <= 2.0):
+        raise ValueError(f"speed must be between 0.5 and 2.0, but got {speed}")
+    if intensity is not None and not (-100 <= intensity <= 100):
+        raise ValueError(f"intensity must be between -100 and 100, but got {intensity}")
+    if timbre is not None and not (-100 <= timbre <= 100):
+        raise ValueError(f"timbre must be between -100 and 100, but got {timbre}")
+
+    # Validate fluent emotion is only used with speech-2.6-* models
+    if emotion == "fluent" and not model.startswith("speech-2.6"):
+        raise ValueError(
+            f'"fluent" emotion is only supported by speech-2.6-* models, '
+            f'but got model "{model}". Please use speech-2.6-hd or speech-2.6-turbo.'
+        )
+
+
 class TTS(tts.TTS):
     def __init__(
         self,
@@ -237,19 +260,9 @@ class TTS(tts.TTS):
                 " MINIMAX_API_KEY environment variable"
             )
 
-        if not (0.5 <= speed <= 2.0):
-            raise ValueError(f"speed must be between 0.5 and 2.0, but got {speed}")
-        if intensity is not None and not (-100 <= intensity <= 100):
-            raise ValueError(f"intensity must be between -100 and 100, but got {intensity}")
-        if timbre is not None and not (-100 <= timbre <= 100):
-            raise ValueError(f"timbre must be between -100 and 100, but got {timbre}")
-
-        # Validate fluent emotion is only used with speech-2.6-* models
-        if emotion == "fluent" and not model.startswith("speech-2.6"):
-            raise ValueError(
-                f'"fluent" emotion is only supported by speech-2.6-* models, '
-                f'but got model "{model}". Please use speech-2.6-hd or speech-2.6-turbo.'
-            )
+        _validate_options(
+            model=model, emotion=emotion, speed=speed, intensity=intensity, timbre=timbre
+        )
 
         self._sentence_tokenizer = (
             tokenizer if utils.is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer()
@@ -308,6 +321,16 @@ class TTS(tts.TTS):
         language_boost: NotGivenOr[TTSLanguageBoost | None] = NOT_GIVEN,
     ) -> None:
         """Update the TTS configuration options."""
+        # check the resulting options before changing any of them, so a rejected update
+        # leaves the current configuration in place
+        _validate_options(
+            model=model if utils.is_given(model) else self._opts.model,
+            emotion=emotion if utils.is_given(emotion) else self._opts.emotion,
+            speed=speed if utils.is_given(speed) else self._opts.speed,
+            intensity=intensity if utils.is_given(intensity) else self._opts.intensity,
+            timbre=timbre if utils.is_given(timbre) else self._opts.timbre,
+        )
+
         if utils.is_given(model):
             self._opts.model = model
 
@@ -361,7 +384,7 @@ class TTS(tts.TTS):
         ws = await asyncio.wait_for(session.ws_connect(url, headers=headers), timeout)
 
         # Log WebSocket connection establishment
-        logger.debug(f"MiniMax WebSocket connected to {url}")
+        logger.debug("connected to MiniMax WebSocket", extra={"lk.pii.url": url})
 
         return ws
 
@@ -454,7 +477,6 @@ class SynthesizeStream(tts.SynthesizeStream):
                     error_msg = (
                         f"MiniMax connection closed unexpectedly (trace_id: {current_trace_id})"
                     )
-                    logger.error(error_msg)
                     raise APIStatusError(
                         error_msg,
                         request_id=current_trace_id,
@@ -463,7 +485,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Minimax message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected MiniMax message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data: dict[str, Any] = json.loads(msg.data)
@@ -473,18 +497,15 @@ class SynthesizeStream(tts.SynthesizeStream):
                 msg_trace_id = data.get("trace_id") or data.get("base_resp", {}).get("trace_id")
                 if msg_trace_id and msg_trace_id != current_trace_id:
                     current_trace_id = msg_trace_id
-                    logger.debug(f"MiniMax WebSocket trace_id updated: {msg_trace_id}")
+                    logger.debug(
+                        "updated the MiniMax WebSocket trace ID", extra={"trace_id": msg_trace_id}
+                    )
 
                 base_resp = data.get("base_resp", {})
                 status_code = base_resp.get("status_code", 0)
                 if status_code != 0:
                     status_msg = base_resp.get("status_msg", "Unknown error")
                     error_trace_id = msg_trace_id or current_trace_id
-
-                    logger.error(
-                        f"MiniMax WebSocket error: code={status_code}, msg={status_msg}, trace_id={error_trace_id}",
-                        extra={"request_id": request_id, "lk.pii.full_response": data},
-                    )
 
                     raise APIStatusError(
                         f"MiniMax error [{status_code}]: {status_msg} (trace_id: {error_trace_id})",
@@ -494,13 +515,16 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if data.get("event") == "connected_success":
-                    logger.debug(f"MiniMax WebSocket connected, trace_id={current_trace_id}")
+                    logger.debug(
+                        "connected to MiniMax WebSocket", extra={"trace_id": current_trace_id}
+                    )
 
                 elif data.get("event") == "task_started":
                     task_started.set_result(None)
                     session_id = data.get("session_id", "")
                     logger.debug(
-                        f"MiniMax WebSocket task_started, session_id={session_id}, trace_id={current_trace_id}"
+                        "MiniMax WebSocket task started",
+                        extra={"session_id": session_id, "trace_id": current_trace_id},
                     )
                     output_emitter.start_segment(segment_id=session_id)
 
@@ -517,7 +541,6 @@ class SynthesizeStream(tts.SynthesizeStream):
 
                 elif data.get("event") == "task_failed":
                     error_msg = f"MiniMax returned task failed (trace_id: {current_trace_id})"
-                    logger.error(error_msg, extra={"lk.pii.data": msg.data})
                     raise APIError(error_msg)
 
                 else:
@@ -539,17 +562,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                 await utils.aio.gracefully_cancel(*tasks)
 
         except asyncio.TimeoutError:
-            logger.error(
-                f"MiniMax WebSocket request timeout after {self._conn_options.timeout}s, trace_id={trace_id}"
-            )
             raise APITimeoutError(
                 f"WebSocket TTS synthesis timed out after {self._conn_options.timeout}s (trace_id: {trace_id})"
             ) from None
         except aiohttp.ClientResponseError as e:
-            logger.error(
-                f"WebSocket HTTP error: status={e.status}, message={e.message}, trace_id={trace_id}",
-                exc_info=True,
-            )
             raise APIStatusError(
                 message=f"WebSocket HTTP {e.status}: {e.message} (trace_id: {trace_id})",
                 status_code=e.status,
@@ -557,11 +573,6 @@ class SynthesizeStream(tts.SynthesizeStream):
                 body=None,
             ) from e
         except Exception as e:
-            if not isinstance(e, (APIStatusError, APITimeoutError, APIConnectionError)):
-                logger.error(
-                    f"MiniMax WebSocket unexpected error: {type(e).__name__}: {e}, trace_id={trace_id}",
-                    exc_info=True,
-                )
             raise APIConnectionError(
                 f"WebSocket connection failed: {type(e).__name__}: {e} (trace_id: {trace_id})"
             ) from e
@@ -611,12 +622,14 @@ class ChunkedStream(tts.ChunkedStream):
 
                 if trace_id:
                     logger.debug(
-                        f"MiniMax HTTP stream request started, trace_id={trace_id}, minimax_request_id={minimax_request_id}"
+                        "MiniMax HTTP stream request started",
+                        extra={"trace_id": trace_id, "minimax_request_id": minimax_request_id},
                     )
                 else:
                     trace_id = utils.shortuuid()
                     logger.warning(
-                        f"No Trace-Id in response headers, using generated ID: {trace_id}"
+                        "MiniMax response omitted a trace ID header; using a generated ID",
+                        extra={"trace_id": trace_id},
                     )
 
                 output_emitter.initialize(
@@ -639,7 +652,10 @@ class ChunkedStream(tts.ChunkedStream):
                     # api.minimax.io returns trace_id in response body root level
                     body_trace_id = data.get("trace_id")
                     if body_trace_id and body_trace_id != trace_id:
-                        logger.debug(f"Found trace_id in response body: {body_trace_id}")
+                        logger.debug(
+                            "found a MiniMax trace ID in the response body",
+                            extra={"trace_id": body_trace_id},
+                        )
 
                     if audio := data.get("data", {}).get("audio"):
                         output_emitter.push(bytes.fromhex(audio))
@@ -651,25 +667,19 @@ class ChunkedStream(tts.ChunkedStream):
                             # trace_id priority: response body top level > response headers
                             error_trace_id = body_trace_id or trace_id
 
-                            logger.error(
-                                f"MiniMax HTTP stream error: code={status_code}, msg={status_msg}, trace_id={error_trace_id}",
-                                extra={"lk.pii.full_response": data},
-                            )
-
                             raise APIStatusError(
                                 f"MiniMax error [{status_code}]: {status_msg} (trace_id: {error_trace_id})",
                                 request_id=error_trace_id,
+                                status_code=status_code,
                                 body=data,
                             )
                 output_emitter.flush()
 
         except asyncio.TimeoutError:
-            logger.error(f"Minimax HTTP stream request timeout after {self._conn_options.timeout}s")
             raise APITimeoutError(
                 f"TTS synthesis timed out after {self._conn_options.timeout}s"
             ) from None
         except aiohttp.ClientResponseError as e:
-            logger.error(f"HTTP error: status={e.status}, message={e.message}", exc_info=True)
             raise APIStatusError(
                 message=f"HTTP {e.status}: {e.message}",
                 status_code=e.status,
@@ -677,10 +687,6 @@ class ChunkedStream(tts.ChunkedStream):
                 body=None,
             ) from e
         except Exception as e:
-            if not isinstance(e, (APIStatusError, APITimeoutError, APIConnectionError)):
-                logger.error(
-                    f"Minimax TTS unexpected error: {type(e).__name__}: {e}", exc_info=True
-                )
             raise APIConnectionError(f"Connection failed: {type(e).__name__}: {e}") from e
 
 

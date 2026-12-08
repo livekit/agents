@@ -1,6 +1,6 @@
 # Google AI plugin for LiveKit Agents
 
-Support for Gemini, Gemini Live, Cloud Speech-to-Text, and Cloud Text-to-Speech.
+Support for Gemini, Gemini Live, Gemini decisions, Cloud Speech-to-Text, and Cloud Text-to-Speech.
 
 See [https://docs.livekit.io/agents/integrations/google/](https://docs.livekit.io/agents/integrations/google/) for more information.
 
@@ -29,6 +29,7 @@ The following models are supported by Gemini Developer API:
 
 - gemini-3.8-live
 - gemini-3.8-live-extended-thinking
+- gemini-4-live
 - gemini-3.1-flash-live-preview
 - gemini-2.5-flash-native-audio-preview-09-2025
 - gemini-2.5-flash-native-audio-preview-12-2025
