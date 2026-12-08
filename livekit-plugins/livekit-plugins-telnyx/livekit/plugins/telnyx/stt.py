@@ -225,15 +225,17 @@ class SpeechStream(stt.RecognizeStream):
                     try:
                         data = json.loads(msg.data)
                         logger.debug(
-                            "Telnyx STT received: is_final=%s, has_transcript=%s",
-                            data.get("is_final"),
-                            bool(data.get("transcript")),
+                            "received a Telnyx STT result",
+                            extra={
+                                "is_final": data.get("is_final"),
+                                "has_transcript": bool(data.get("transcript")),
+                            },
                         )
                         self._process_stream_event(data)
                         if "transcript" in data:
                             self._mark_provider_progress()
                     except Exception:
-                        logger.exception("Failed to process Telnyx STT message")
+                        logger.exception("failed to process Telnyx STT message")
 
         ws: aiohttp.ClientWebSocketResponse | None = None
         try:
@@ -272,7 +274,7 @@ class SpeechStream(stt.RecognizeStream):
                 ),
                 self._conn_options.timeout,
             )
-            logger.debug("Established Telnyx STT WebSocket connection")
+            logger.debug("established Telnyx STT WebSocket connection")
             return ws
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             raise APIConnectionError("Failed to connect to Telnyx STT") from e

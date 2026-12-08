@@ -760,8 +760,8 @@ class JobContext:
                 await callback()  # type: ignore
 
             # the job_shutdown trace labels callbacks by name and tells framework ones by module
-            wrapper.__name__ = getattr(callback, "__name__", wrapper.__name__)
-            wrapper.__qualname__ = getattr(callback, "__qualname__", wrapper.__qualname__)
+            wrapper.__name__ = _callable_name(callback)
+            wrapper.__qualname__ = _callable_name(callback, qualified=True)
             wrapper.__module__ = getattr(callback, "__module__", wrapper.__module__)
             self._shutdown_callbacks.append(wrapper)
 
@@ -871,7 +871,7 @@ class JobContext:
         def _on_done(task: asyncio.Task[Any]) -> None:
             self._pending_tasks.remove(task)
             if not task.cancelled() and (exc := task.exception()) is not None:
-                logger.error(f"error in {name}", exc_info=exc)
+                logger.error("job task failed", exc_info=exc, extra={"task_name": name})
 
         task.add_done_callback(_on_done)
 
@@ -892,7 +892,7 @@ class JobContext:
                 logger.warning("server disconnected while deleting room")
             except api.TwirpError as e:
                 if e.code != api.TwirpErrorCode.NOT_FOUND:
-                    logger.warning(f"error while deleting room: {e}")
+                    logger.warning("error while deleting room", exc_info=e)
             except Exception:
                 logger.exception("unknown error while deleting room")
 
@@ -1088,7 +1088,8 @@ class JobContext:
 
             if (p.identity, coro) in self._participant_tasks:
                 logger.warning(
-                    f"a participant has joined before a prior participant task matching the same identity has finished: '{p.identity}'"  # noqa: E501
+                    "participant rejoined before its previous task completed",
+                    extra={"participant_identity": p.identity},
                 )
             task_name = f"part-entry-{p.identity}-{_callable_name(coro)}"
             task = asyncio.create_task(coro(self, p), name=task_name)
@@ -1100,9 +1101,12 @@ class JobContext:
                     self._participant_tasks.pop(key, None)
                 if not task.cancelled() and (exc := task.exception()) is not None:
                     logger.error(
-                        f"error in participant entrypoint {_callable_name(coro)} "
-                        f"for '{p.identity}'",
+                        "participant entrypoint failed",
                         exc_info=exc,
+                        extra={
+                            "entrypoint": _callable_name(coro),
+                            "participant_identity": p.identity,
+                        },
                     )
 
             task.add_done_callback(_on_done)
@@ -1152,15 +1156,19 @@ def _takes_positional_arg(fnc: Callable[..., Any]) -> bool:
                 for p in inspect.signature(fnc.func, follow_wrapped=False).parameters.values()
             )
         ):
-            params = inspect.signature(fnc).parameters.values()
+            # Rebuild the partial so decorator metadata on it cannot hide its bindings.
+            bound = functools.partial(fnc.func, *fnc.args, **(fnc.keywords or {}))
+            params = inspect.signature(bound).parameters.values()
     except (TypeError, ValueError):
         return False
     return any(p.kind in positional for p in params)
 
 
-def _callable_name(fnc: Callable[..., Any]) -> str:
-    if isinstance(fnc, functools.partial):
+def _callable_name(fnc: Callable[..., Any], *, qualified: bool = False) -> str:
+    while isinstance(fnc, functools.partial):
         fnc = fnc.func
+    if qualified and isinstance(name := getattr(fnc, "__qualname__", None), str):
+        return name
     name = getattr(fnc, "__name__", None)
     return name if isinstance(name, str) else type(fnc).__qualname__
 

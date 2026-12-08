@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -73,10 +74,33 @@ async def test_shutdown_callback_accepts_partial_of_forwarding_wrapper() -> None
         calls.append((path, reason))
 
     ctx.add_shutdown_callback(functools.partial(save_transcript, "a.json"))
-    ctx.add_shutdown_callback(functools.partial(save_transcript, "b.json", "already bound"))
+    fully_bound = functools.partial(save_transcript, "b.json", "already bound")
+    functools.update_wrapper(fully_bound, save_transcript)
+    ctx.add_shutdown_callback(fully_bound)
     await _run_shutdown_callbacks(ctx, "room deleted")
 
     assert calls == [("a.json", "room deleted"), ("b.json", "already bound")]
+
+
+async def test_shutdown_callback_respects_inner_wrapper_signature() -> None:
+    ctx = _job_ctx()
+    calls: list[tuple[str, str]] = []
+
+    async def save_transcript(path: str, reason: str) -> None:
+        calls.append((path, reason))
+
+    @functools.wraps(save_transcript)
+    async def save_with_default_reason(path: str) -> None:
+        await save_transcript(path, "default")
+
+    save_with_default_reason.__signature__ = inspect.signature(  # type: ignore[attr-defined]
+        save_with_default_reason, follow_wrapped=False
+    )
+    callback = functools.partial(log_exceptions()(save_with_default_reason), "a.json")
+    ctx.add_shutdown_callback(callback)
+    await _run_shutdown_callbacks(ctx, "room deleted")
+
+    assert calls == [("a.json", "default")]
 
 
 async def test_shutdown_callback_accepts_callable_object() -> None:

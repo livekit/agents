@@ -231,7 +231,7 @@ async def _receive_audio(
                     # (it may echo customer content) into the error.
                     raise APIError("Lokutor returned an error response")
             except json.JSONDecodeError:
-                logger.debug("Ignoring unexpected non-JSON text frame from Lokutor")
+                logger.debug("ignoring unexpected non-JSON text frame from Lokutor")
 
 
 class ChunkedStream(tts.ChunkedStream):

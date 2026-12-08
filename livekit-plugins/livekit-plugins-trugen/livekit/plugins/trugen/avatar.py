@@ -17,6 +17,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -117,7 +118,7 @@ class AvatarSession(BaseAvatarSession):
             api_secret=livekit_api_secret or None,
         )
 
-        logger.debug("Starting Realtime Avatar Session")
+        logger.debug("starting Realtime Avatar Session")
         await self._start_session(livekit_url, livekit_token)
 
         agent_session.output.replace_audio_tail(
@@ -156,15 +157,20 @@ class AvatarSession(BaseAvatarSession):
             except Exception as e:
                 if isinstance(e, APIStatusError):
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
-                        extra={"status_code": e.status_code, "body": e.body},
+                        "failed to call TruGen API",
+                        extra={
+                            "error_message": e.message,
+                            "retryable": e.retryable,
+                            "status_code": e.status_code,
+                            "lk.pii.body": e.body,
+                        },
                     )
                     if not e.retryable:
                         raise
                 else:
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
-                        extra={"error": str(e)},
+                        "failed to call TruGen API",
+                        extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                     )
 
                 if i < self._conn_options.max_retry:

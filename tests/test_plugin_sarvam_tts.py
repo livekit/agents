@@ -532,7 +532,10 @@ def test_removed_model_warns_with_its_replacement(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts = _make_tts(model=model)
 
-    assert any(model in w and f"'{replacement}'" in w for w in _warnings(caplog))
+    assert any(
+        getattr(r, "model", None) == model and getattr(r, "replacement_model", None) == replacement
+        for r in caplog.records
+    )
     # sent as given rather than swapped for the replacement; the Sarvam API has the last word
     assert tts._opts.model == model
 
@@ -543,7 +546,7 @@ def test_update_options_to_removed_model_warns(caplog: pytest.LogCaptureFixture)
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts.update_options(model="bulbul:v2")
 
-    assert any("'bulbul:v4-flash'" in w for w in _warnings(caplog))
+    assert any(getattr(r, "replacement_model", None) == "bulbul:v4-flash" for r in caplog.records)
     assert tts._opts.model == "bulbul:v2"
 
 
@@ -558,7 +561,10 @@ def test_v4_flash_only_arg_on_v3_warns_instead_of_failing(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts = _make_tts(model="bulbul:v3", **{name: value})
 
-    assert any(f"`{name}`" in w and "bulbul:v4-flash" in w for w in _warnings(caplog))
+    assert any(
+        getattr(r, "option", None) == name and "bulbul:v4-flash" in r.getMessage()
+        for r in caplog.records
+    )
     assert name not in sarvam_tts._model_extra_fields(tts._opts)
 
 
@@ -568,7 +574,7 @@ def test_update_options_v4_flash_only_arg_on_v3_warns(caplog: pytest.LogCaptureF
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts.update_options(loudness=1.5)
 
-    assert any("`loudness`" in w for w in _warnings(caplog))
+    assert any(getattr(r, "option", None) == "loudness" for r in caplog.records)
 
 
 def test_v3_defaults_do_not_warn(caplog: pytest.LogCaptureFixture) -> None:
@@ -605,7 +611,7 @@ def test_enable_cached_responses_warns_instead_of_raising(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         call()
 
-    assert any("`enable_cached_responses`" in w for w in _warnings(caplog))
+    assert any(getattr(r, "option", None) == "enable_cached_responses" for r in caplog.records)
 
 
 @pytest.mark.parametrize(
