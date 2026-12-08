@@ -740,6 +740,49 @@ async def test_stt_expiring_session_ends_normally_at_end_of_input() -> None:
     assert fake.connections == 1
 
 
+async def test_stt_closing_transcript_can_arrive_before_the_last_write_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a write can return late, as the transport drains its buffer, after the server has
+    # already answered it: the closing transcript still ends the stream normally
+    fake = FakeChariot()
+    write_returns = asyncio.Event()
+    send_str = aiohttp.ClientWebSocketResponse.send_str
+
+    async def send_str_returning_late(
+        self: aiohttp.ClientWebSocketResponse, data: str, compress: int | None = None
+    ) -> None:
+        await send_str(self, data, compress)
+        if json.loads(data)["type"] == "input.done":
+            await write_returns.wait()
+
+    monkeypatch.setattr(aiohttp.ClientWebSocketResponse, "send_str", send_str_returning_late)
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.end_input()
+        await wait_until(lambda: any(ev.type == SpeechEventType.FINAL_TRANSCRIPT for ev in events))
+        for _ in range(10):
+            await asyncio.sleep(0)  # the receive loop has ended; the write has not returned
+        write_returns.set()
+        await reader
+    finals = [
+        ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["the tail"]
+    assert errors == []
+
+
 async def test_stt_expiring_session_with_server_vad_is_renewed_after_an_utterance() -> None:
     # with server VAD, the expiring session ends when the server ends the next utterance
     fake = FakeChariot(expiring_after="transcript.committed", vad_commit_bytes=100 * 32)
