@@ -14,6 +14,8 @@ import aiohttp
 from pydantic import BaseModel, ValidationError
 from typing_extensions import NotRequired
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import tts, utils
 from .._exceptions import (
     APIConnectionError,
@@ -87,6 +89,7 @@ FishAudioModels = Literal[
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
+    "assemblyai/assemblyai-tts-1-1",
 ]
 GoogleModels = Literal[
     "google/gemini-3.8-flash-lite-tts",
@@ -1000,7 +1003,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Gateway message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit TTS message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 data: dict[str, Any] = json.loads(msg.data)
@@ -1027,7 +1033,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             "ignoring invalid fallback activation notice",
                             extra={
                                 "session_id": data.get("session_id"),
-                                "lk.pii.error": str(e),
+                                ATTR_LK_ERROR: str(e),
                             },
                         )
                         continue

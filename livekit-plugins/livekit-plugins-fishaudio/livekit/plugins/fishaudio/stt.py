@@ -23,6 +23,7 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -461,7 +462,10 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.warning("unexpected fish audio stt message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Fish Audio STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -631,7 +635,10 @@ class SpeechStream(stt.SpeechStream):
 
         if msg_type == "configured":
             if not msg.get("ok"):
-                logger.warning("fish audio stt rejected an options update: %s", msg.get("message"))
+                logger.warning(
+                    "fish audio stt rejected an options update",
+                    extra={ATTR_LK_ERROR: msg.get("message")},
+                )
             return
 
         if msg_type == "error":
@@ -771,9 +778,12 @@ class SpeechStream(stt.SpeechStream):
         if msg.get("recoverable") or error_type in _RECONNECT_ERROR_TYPES:
             # the session continues, or closes with a code that starts a new one
             logger.warning(
-                "fish audio stt error: %s",
-                message,
-                extra={"error_type": error_type, "request_id": msg.get("request_id")},
+                "fish audio stt error",
+                extra={
+                    "error_type": error_type,
+                    "request_id": msg.get("request_id"),
+                    ATTR_LK_ERROR: message,
+                },
             )
             return
 
@@ -870,9 +880,15 @@ def _sanitize_terms(terms: list[str]) -> list[str]:
         sanitized.append(term)
 
     if too_long:
-        logger.warning("dropped %d keyterm(s) longer than %d characters", too_long, _MAX_TERM_CHARS)
+        logger.warning(
+            "dropped keyterms that exceed the character limit",
+            extra={"dropped_count": too_long, "max_term_chars": _MAX_TERM_CHARS},
+        )
     if len(sanitized) > _MAX_TERMS:
-        logger.warning("keeping the first %d of %d keyterms", _MAX_TERMS, len(sanitized))
+        logger.warning(
+            "truncated keyterms to the maximum count",
+            extra={"max_keyterms": _MAX_TERMS, "keyterm_count": len(sanitized)},
+        )
         sanitized = sanitized[:_MAX_TERMS]
     return sanitized
 
