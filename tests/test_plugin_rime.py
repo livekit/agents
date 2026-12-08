@@ -10,6 +10,7 @@ import logging
 import subprocess
 import sys
 import textwrap
+import time
 import traceback
 from contextlib import asynccontextmanager
 from fractions import Fraction
@@ -6972,3 +6973,68 @@ class TestRealtime:
             finally:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
+
+
+class _IdleClosingWS3:
+    """Stand-in for a Rime /ws3 socket that the server closes after 30 s without a request."""
+
+    def __init__(self) -> None:
+        self._last_activity = time.time()
+        self._messages: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+
+    async def send_str(self, data: str) -> None:
+        now = time.time()
+        idle, self._last_activity = now - self._last_activity, now
+        if idle >= 30:
+            self._messages.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, None))
+            return
+        payload = json.loads(data)
+        if "text" in payload:
+            reply = {"type": "chunk", "data": base64.b64encode(b"\x01\x00" * 2400).decode()}
+        elif payload.get("operation") == "flush":
+            reply = {"type": "done"}
+        else:
+            return
+        self._messages.put_nowait(
+            aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(reply), None)
+        )
+
+    async def receive(self, *, timeout: float | None = None) -> aiohttp.WSMessage:
+        return await asyncio.wait_for(self._messages.get(), timeout)
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(("idle_seconds", "sockets_opened"), [(5, 1), (35, 2), (120, 2)])
+async def test_ws3_pool_expires_sockets_before_rimes_idle_close(
+    idle_seconds: int, sockets_opened: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short pause reuses the warm socket; a longer one opens a new socket, never a dead one."""
+    from livekit.plugins.rime._legacy_websocket_adapter import LegacyWebSocketAdapter
+
+    sockets: list[_IdleClosingWS3] = []
+
+    async def connect_ws(self: Any, *, websocket_url: str, timeout: float) -> Any:
+        sockets.append(_IdleClosingWS3())
+        return sockets[-1]
+
+    monkeypatch.setattr(LegacyWebSocketAdapter, "_connect", connect_ws)
+    tts = TTS(api_key="test-key", model="mistv3", use_websocket=True)
+    errors: list[tts_module.TTSError] = []
+    tts.on("error", errors.append)
+
+    try:
+        for text in ("Thanks for calling.", "How can I help you today?"):
+            async with tts.stream(conn_options=_NO_RETRY) as stream:
+                stream.push_text(text)
+                stream.end_input()
+                assert [event async for event in stream]
+            await asyncio.sleep(idle_seconds)
+    finally:
+        await tts.aclose()
+
+    assert errors == []
+    assert len(sockets) == sockets_opened
