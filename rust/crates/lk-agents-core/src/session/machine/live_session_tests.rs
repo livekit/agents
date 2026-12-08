@@ -192,6 +192,25 @@ fn a_released_local_tool_step_offers_no_tool_call() {
 }
 
 #[test]
+fn a_call_on_a_forbidden_step_never_runs() {
+    let mut config = config(false, ChatHistory::Fresh, false);
+    config.agents.get_mut("desk").unwrap().agent_tools.clear();
+    let (mut driver, _) = released(config, "Checking.");
+    driver.reply("I'm checking.", &[("book", json!({"nights":3}))]);
+    let prepared = (driver.effects.iter())
+        .filter(|effect| {
+            matches!(
+                effect,
+                SessionEffect::Run { effect: agent_run::AgentRunEffect::ToolPrepare { .. }, .. }
+            )
+        })
+        .count();
+    assert_eq!(prepared, 1);
+    let (_, _, working) = last_turn(&driver);
+    assert!(working);
+}
+
+#[test]
 fn a_result_beside_a_released_tool_keeps_the_tools() {
     let mut config = config(false, ChatHistory::Fresh, false);
     config.agents.get_mut("desk").unwrap().agent_tools.clear();
@@ -264,6 +283,14 @@ fn a_live_desk_refuses_a_same_argument_call_while_the_first_runs_detached() {
     desk.definition.tools[0].on_duplicate = DuplicateMode::Reject;
     desk.definition.tools[0].duplicate_scope = DuplicateScope::NameAndArgs;
     let (mut driver, _) = released(config, "Checking.");
+    driver.reply("I'm checking.", &[]);
+    let (turn, ..) = last_turn(&driver);
+    let queued = driver
+        .session
+        .admit_live(origin("again"), message("human_B", Role::User, "Book it again."), Ts::ZERO)
+        .unwrap();
+    driver.effects.extend(queued);
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     driver.reply("", &[("book", json!({"nights":2}))]);
     driver.prepare(json!({"nights":2}));
     let executed = driver
