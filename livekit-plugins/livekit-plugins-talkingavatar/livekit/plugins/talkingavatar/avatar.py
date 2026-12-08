@@ -216,7 +216,7 @@ class AvatarSession(BaseAvatarSession):
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
                     "failed to start the Talking Avatar session",
-                    extra={"attempt": attempt + 1, "error": str(e) or type(e).__name__},
+                    extra={"attempt": attempt + 1, "lk.pii.error": str(e) or type(e).__name__},
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError(
