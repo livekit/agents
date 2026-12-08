@@ -7,7 +7,7 @@ import logging
 from array import array
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_args
 from unittest.mock import patch
 
 import pytest
@@ -19,7 +19,12 @@ from openai.types.realtime import (
     ConversationItemDeleteEvent,
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemTruncateEvent,
+    RealtimeConversationItemFunctionCall,
     RealtimeErrorEvent,
+    ResponseAudioDeltaEvent,
+    ResponseCreatedEvent,
+    ResponseDoneEvent,
+    ResponseOutputItemDoneEvent,
     SessionUpdateEvent,
 )
 from openai.types.realtime.audio_transcription import AudioTranscription
@@ -44,6 +49,74 @@ from livekit.plugins.openai.realtime.realtime_model import (
 from livekit.plugins.openai.realtime.utils import livekit_item_to_openai_item
 
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
+
+
+def _session_update_payload(model: RealtimeModel) -> dict[str, Any]:
+    sess = model.session()
+    try:
+        event = sess._create_session_update_event()
+        if not isinstance(event, dict):
+            event = event.model_dump(by_alias=True, exclude_unset=True, exclude_defaults=False)
+        session: dict[str, Any] = event["session"]
+        return session
+    finally:
+        sess._msg_ch.close()
+
+
+async def test_default_model_uses_current_realtime_model() -> None:
+    model = RealtimeModel(api_key="fake")
+    try:
+        assert model.model == "gpt-realtime-2.1"
+        assert _session_update_payload(model)["model"] == "gpt-realtime-2.1"
+    finally:
+        await model.aclose()
+
+
+async def test_azure_default_model_preserves_existing_session_label() -> None:
+    model = RealtimeModel.with_azure(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+    )
+    try:
+        assert model.model == "gpt-realtime"
+        assert _session_update_payload(model)["model"] == "gpt-realtime"
+    finally:
+        await model.aclose()
+
+    direct_model = RealtimeModel(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+    )
+    try:
+        assert direct_model.model == "gpt-realtime"
+        assert _session_update_payload(direct_model)["model"] == "gpt-realtime"
+    finally:
+        await direct_model.aclose()
+
+    legacy_model = RealtimeModel.with_azure(
+        azure_deployment="my-deployment",
+        api_key="fake",
+        base_url="https://example.openai.azure.com/openai",
+        api_version="2024-10-01-preview",
+    )
+    try:
+        assert legacy_model.model == "gpt-realtime"
+        assert _session_update_payload(legacy_model)["model"] == "gpt-realtime"
+    finally:
+        await legacy_model.aclose()
+
+
+def test_explicit_model_id_is_preserved() -> None:
+    assert RealtimeModel(model="gpt-realtime", api_key="fake").model == "gpt-realtime"
+
+
+def test_realtime_models_include_current_model_variants() -> None:
+    realtime_models = get_args(CoreRealtimeModels)
+
+    assert "gpt-realtime-2.1" in realtime_models
+    assert "gpt-realtime-2.1-mini" in realtime_models
 
 
 def test_direct_model_preserves_public_label_and_model_types() -> None:
@@ -1009,6 +1082,51 @@ async def test_a_failed_response_leaves_no_unretrieved_exception() -> None:
     assert [r for r in reports if "never retrieved" in r.get("message", "")] == []
 
 
+async def test_a_connection_closed_during_the_reconnect_wait_reconnects() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            event = msg.json()
+            if event["type"] != "response.create":
+                continue
+            response = {
+                "id": "resp_a",
+                "object": "realtime.response",
+                "output": [],
+                "metadata": event["response"].get("metadata"),
+            }
+            await ws.send_json({"type": "response.created", "event_id": "e", "response": response})
+            # the reconnect wait starts, then the provider closes before response.done
+            await asyncio.sleep(0.1)
+            await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await asyncio.wait_for(session.generate_reply(), 5)
+        for _ in range(100):
+            if reconnected:
+                break
+            await asyncio.sleep(0.01)
+        assert len(reconnected) == 1
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
 async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None:
     # max_session_duration expires during the reply, so _run_ws waits for the generation
     # before it reconnects; the failed response must not end the session
@@ -1032,6 +1150,51 @@ async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None
         assert len(reconnected) == 1
         assert len(connections) == 2
         assert [error.recoverable for error in errors] == [True]
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
+async def test_the_reconnect_wait_covers_a_response_that_replaced_the_awaited_one() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            if msg.json()["type"] != "response.create":
+                continue
+            # B is created during the reconnect wait, before the late response.done of A
+            for kind, response_id, delay in [
+                ("response.created", "resp_a", 0.1),
+                ("response.created", "resp_b", 0.05),
+                ("response.done", "resp_a", 0.0),
+                ("response.done", "resp_b", 0.0),
+            ]:
+                response = {"id": response_id, "object": "realtime.response", "output": []}
+                await ws.send_json({"type": kind, "event_id": "e", "response": response})
+                await asyncio.sleep(delay)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    order: list[str] = []
+    session.on("metrics_collected", lambda m: m.request_id and order.append(m.request_id))
+    session.on("session_reconnected", lambda _: order.append("reconnected"))
+    try:
+        session.generate_reply()
+        for _ in range(500):
+            if "reconnected" in order:
+                break
+            await asyncio.sleep(0.01)
+        assert order == ["resp_b", "reconnected"]
     finally:
         await session.aclose()
         await model.aclose()
@@ -1306,6 +1469,49 @@ def _offline_session() -> tuple[RealtimeSession, list[Any]]:
     return session, sent
 
 
+async def test_late_events_of_an_interrupted_response_leave_the_next_one_running() -> None:
+    """The last audio and response.done of a replaced response never reach the new one."""
+    session, _ = _offline_session()
+    session._discarded_event_ids = set()
+    session._response_created_futures = {}
+    session._current_generation = None
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.emit = lambda _, ev: generations.append(ev)  # type: ignore[method-assign,misc]
+
+    def created(response_id: str) -> None:
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created", event_id="e", response={"id": response_id}
+            )
+        )
+
+    created("resp_a")
+    created("resp_b")
+    session._handle_response_audio_delta(
+        ResponseAudioDeltaEvent.construct(
+            type="response.output_audio.delta", response_id="resp_a", item_id="a", delta="AAAA"
+        )
+    )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+    call = RealtimeConversationItemFunctionCall(
+        id="call_item", call_id="call", name="get_weather", arguments="{}", type="function_call"
+    )
+    session._handle_response_output_item_done(
+        ResponseOutputItemDoneEvent.construct(
+            type="response.output_item.done", response_id="resp_b", item=call
+        )
+    )
+
+    first, second = generations
+    assert [c async for c in first.function_stream] == []
+    function_ch = cast(utils.aio.Chan[llm.FunctionCall], second.function_stream)
+    assert function_ch.recv_nowait().name == "get_weather"
+
+
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
     session, sent = _offline_session()
     chat_ctx = llm.ChatContext.empty()
@@ -1350,7 +1556,9 @@ def test_response_done_handles_string_status_details() -> None:
     with patch.object(logger, "debug") as debug:
         session._handle_response_done_but_not_complete(event)  # type: ignore[arg-type]
 
-    assert debug.call_args.args[3:5] == ("incomplete", None)
+    extra = debug.call_args.kwargs["extra"]
+    assert extra["event_response_status_type"] == "incomplete"
+    assert extra["event_response_status_reason"] is None
 
 
 def test_long_call_id_is_shortened_consistently() -> None:

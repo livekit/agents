@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -15,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from livekit import rtc
-from livekit.agents import AgentSession, tts
+from livekit.agents import AgentSession, JobContext, tts
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     USERDATA_TIMED_TRANSCRIPT,
@@ -23,6 +24,7 @@ from livekit.agents.types import (
     TimedString,
 )
 from livekit.agents.voice import Agent, ModelSettings
+from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
 from livekit.plugins.keyframe import (
     EMOTIONS,
     USERDATA_EMOTION_CUES,
@@ -35,10 +37,19 @@ from livekit.plugins.keyframe import (
     emotion_tts_node,
 )
 
+from .fake_io import FakeTextOutput
 from .fake_llm import FakeLLM
 from .fake_tts import FakeChunkedStream, FakeSynthesizeStream, FakeTTS
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
+
+
+def _job_context() -> SimpleNamespace:
+    """A job context whose create_participant_token signs locally, as outside token mode."""
+    ctx = SimpleNamespace(local_participant_identity="agent", _job_token_client=None)
+    ctx.create_participant_token = functools.partial(JobContext.create_participant_token, ctx)
+    return ctx
+
 
 SR = _output.SAMPLE_RATE
 AVATAR = "keyframe-avatar-agent"
@@ -278,6 +289,40 @@ async def test_output_downmixes_stereo() -> None:
     assert room.audio == struct.pack("<h", 2000) * n
 
 
+async def test_output_finishes_the_segment_when_the_avatar_leaves_during_its_first_frame() -> None:
+    room = _Room()
+    out = await _output_for(room)
+    # TranscriptSynchronizer counts a segment only after the leaf captured its first frame
+    sync = TranscriptSynchronizer(next_in_chain_audio=out, next_in_chain_text=FakeTextOutput())
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def stream_bytes(**_kwargs: Any) -> MagicMock:
+        entered.set()
+        await gate.wait()
+        return room.writer
+
+    room.mock.local_participant.stream_bytes.side_effect = stream_bytes
+    capture = asyncio.create_task(sync.audio_output.capture_frame(_frame(10)))
+    try:
+        await entered.wait()
+        participant = MagicMock(spec=rtc.RemoteParticipant)
+        participant.identity = AVATAR
+        room.mock.remote_participants.pop(AVATAR)
+        for call in room.mock.on.call_args_list:
+            if call.args[0] == "participant_disconnected":
+                call.args[1](participant)
+        gate.set()
+        await capture
+        sync.audio_output.flush()
+        event = await asyncio.wait_for(sync.audio_output.wait_for_playout(), timeout=1.0)
+        assert event.interrupted
+        assert out._pending_playback_count == 0
+    finally:
+        gate.set()
+        await asyncio.gather(capture, *out._tasks, return_exceptions=True)
+        await sync.aclose()
+
+
 async def test_set_emotion_is_a_reliable_now_message() -> None:
     room = _Room()
     room.avatar.attributes["kfl.protocol"] = "2"
@@ -417,9 +462,7 @@ async def test_avatar_session_frames_by_model(
     monkeypatch.setattr(BaseAvatarSession, "start", AsyncMock())
     monkeypatch.setattr(avatar, "KeyframeAPI", _FakeAPI)
     monkeypatch.setattr(avatar, "KeyframeAudioOutput", output_cls)
-    monkeypatch.setattr(
-        avatar, "get_job_context", lambda: SimpleNamespace(local_participant_identity="agent")
-    )
+    monkeypatch.setattr(avatar, "get_job_context", _job_context)
 
     session = avatar.AvatarSession(persona_slug="public:cosmo", api_key="keyframe_sk_test")
     room = MagicMock()
@@ -1217,7 +1260,7 @@ async def test_emotion_tts_node_warns_once_when_bracket_tags_reach_the_transcrip
     finally:
         await session.aclose()
 
-    warnings = [r.message for r in caplog.records if "[tag] markers" in r.message]
+    warnings = [r.message for r in caplog.records if "bracketed speech cues appear" in r.message]
     if warning is None:
         assert warnings == []
     else:

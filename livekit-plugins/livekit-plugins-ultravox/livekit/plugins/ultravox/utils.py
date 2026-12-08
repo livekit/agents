@@ -64,7 +64,8 @@ def parse_tools(tools: list[llm.FunctionTool | llm.RawFunctionTool]) -> list[dic
                             ),
                             "required": pn in parameters.get("required", []),
                         }
-                        for pn, p in parameters["properties"].items()
+                        # a raw schema for a tool without arguments may omit "properties"
+                        for pn, p in parameters.get("properties", {}).items()
                     ],
                     "client": {},
                 }

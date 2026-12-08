@@ -17,6 +17,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -98,33 +99,26 @@ class AvatarSession(BaseAvatarSession):
         if livekit_api_secret is NOT_GIVEN:
             livekit_api_secret = os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN
 
-        if (
-            livekit_url is NOT_GIVEN
-            or livekit_api_key is NOT_GIVEN
-            or livekit_api_secret is NOT_GIVEN
-            or not livekit_url
-            or not livekit_api_key
-            or not livekit_api_secret
-        ):
+        if livekit_url is NOT_GIVEN or not livekit_url:
             raise TrugenException(
-                "livekit_url, livekit_api_key, and livekit_api_secret not found; "
-                "either pass them as arguments here or set environment variables."
+                "livekit_url not found; either pass it as an argument here or set "
+                "the environment variable."
             )
 
         job_ctx = get_job_context()
         local_participant_identity = job_ctx.local_participant_identity
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=room.name))
+        livekit_token = await job_ctx.create_participant_token(
+            kind="agent",
+            identity=self._avatar_participant_identity,
+            name=self._avatar_participant_name,
+            grants=api.VideoGrants(room_join=True, room=room.name),
             # allow the avatar agent to publish audio and video on behalf of your local agent
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity})
-            .to_jwt()
+            attributes={ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity},
+            api_key=livekit_api_key or None,
+            api_secret=livekit_api_secret or None,
         )
 
-        logger.debug("Starting Realtime Avatar Session")
+        logger.debug("starting Realtime Avatar Session")
         await self._start_session(livekit_url, livekit_token)
 
         agent_session.output.replace_audio_tail(
@@ -163,15 +157,20 @@ class AvatarSession(BaseAvatarSession):
             except Exception as e:
                 if isinstance(e, APIStatusError):
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
-                        extra={"status_code": e.status_code, "body": e.body},
+                        "failed to call TruGen API",
+                        extra={
+                            "error_message": e.message,
+                            "retryable": e.retryable,
+                            "status_code": e.status_code,
+                            "lk.pii.body": e.body,
+                        },
                     )
                     if not e.retryable:
                         raise
                 else:
                     logger.warning(
-                        "API Error; Unable to trigger TruGen.AI API backend.",
-                        extra={"error": str(e)},
+                        "failed to call TruGen API",
+                        extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                     )
 
                 if i < self._conn_options.max_retry:
