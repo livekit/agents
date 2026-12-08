@@ -140,7 +140,23 @@ async def raw_cancel(raw_arguments: dict[str, object]) -> str:
     return "cancelled"
 
 
-TOOLS = [lookup_order, end_call, set_account, raw_lookup, raw_cancel]
+@function_tool(
+    raw_schema={
+        "name": "raw_resend",
+        "description": "Send a confirmation again.",
+        "parameters": {
+            "type": "object",
+            # the tool's own parameter, which only shares the name on_duplicate="confirm" adds
+            "properties": {"lk_agents_confirm_duplicate": {"type": "boolean"}},
+            "required": ["lk_agents_confirm_duplicate"],
+        },
+    }
+)
+async def raw_resend(raw_arguments: dict[str, object]) -> str:
+    return "sent"
+
+
+TOOLS = [lookup_order, end_call, set_account, raw_lookup, raw_cancel, raw_resend]
 
 
 async def _check_turn(
@@ -282,6 +298,12 @@ async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: Steer
         # a raw schema is checked for what it requires
         (SteerResponse(tool_calls="raw_lookup"), True, "missing parameters order_id"),
         (SteerResponse(tool_calls="raw_cancel"), True, "missing parameters order_id"),
+        # only on_duplicate="confirm" makes that parameter the executor's to default
+        (
+            SteerResponse(tool_calls="raw_resend"),
+            True,
+            "missing parameters lk_agents_confirm_duplicate",
+        ),
         (SteerResponse(tool_calls="end_call"), False, "not supported with a realtime model"),
         # the wrong shape, which the type hints don't stop at run time
         (SteerResponse(tool_calls={"lookup_order": None}), True, "tool_calls has to be"),  # type: ignore[dict-item]
