@@ -23,6 +23,7 @@ from ..llm.decisions import (
     _format_transcript,
     _validate_decisions,
 )
+from ..llm.tool_context import CONFIRM_DUPLICATE_PARAM
 from ..log import _exception_log_fields, logger
 from ..tokenize.blingfire import SentenceTokenizer
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
@@ -892,9 +893,10 @@ def _validate_steer(
                 llm_utils.validated_arguments(tool, arguments)
             else:
                 # a raw schema is the provider's to enforce: only its required list is
-                # checked here
+                # checked here. on_duplicate="confirm" adds a parameter to that list which
+                # the tool executor defaults
                 required = tool.info.raw_schema.get("parameters", {}).get("required", [])
-                if missing := sorted(set(required) - set(arguments)):
+                if missing := sorted(set(required) - set(arguments) - {CONFIRM_DUPLICATE_PARAM}):
                     raise ValueError(f"missing parameters {', '.join(missing)}")
         except ValidationError as e:
             # the parameter and the kind of error only: a validator's own message, or a

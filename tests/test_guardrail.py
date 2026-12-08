@@ -124,7 +124,23 @@ async def raw_lookup(raw_arguments: dict[str, object]) -> str:
     return "shipped"
 
 
-TOOLS = [lookup_order, end_call, set_account, raw_lookup]
+@function_tool(
+    raw_schema={
+        "name": "raw_cancel",
+        "description": "Cancel an order.",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "integer"}},
+            "required": ["order_id"],
+        },
+    },
+    on_duplicate="confirm",
+)
+async def raw_cancel(raw_arguments: dict[str, object]) -> str:
+    return "cancelled"
+
+
+TOOLS = [lookup_order, end_call, set_account, raw_lookup, raw_cancel]
 
 
 async def _check_turn(
@@ -224,6 +240,8 @@ async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
         SteerResponse(tool_calls={"lookup_order": {"order_id": 7}}),
         SteerResponse(tool_calls={"lookup_order": {"order_id": 7, "locale": "es"}, "end_call": {}}),
         SteerResponse(tool_calls={"raw_lookup": {"order_id": 7}}),
+        # on_duplicate="confirm" adds a required parameter that is the LLM's to set
+        SteerResponse(tool_calls={"raw_cancel": {"order_id": 7}}),
     ],
 )
 async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: SteerResponse) -> None:
@@ -263,6 +281,7 @@ async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: Steer
         ),
         # a raw schema is checked for what it requires
         (SteerResponse(tool_calls="raw_lookup"), True, "missing parameters order_id"),
+        (SteerResponse(tool_calls="raw_cancel"), True, "missing parameters order_id"),
         (SteerResponse(tool_calls="end_call"), False, "not supported with a realtime model"),
         # the wrong shape, which the type hints don't stop at run time
         (SteerResponse(tool_calls={"lookup_order": None}), True, "tool_calls has to be"),  # type: ignore[dict-item]
