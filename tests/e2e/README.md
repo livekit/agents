@@ -11,7 +11,9 @@ uv run --no-sync --env-file project.env pytest tests/e2e --e2e   # with the live
 Each test states its prerequisites, actions, expected outcomes and bounds
 (`docs/internals/testing.md`, "E2E contracts"). Business effects are checked through recorded
 service calls or authoritative state, delivery through what the caller observed; never through
-logs or model text. There are no retries; every action is bounded.
+logs or model text. There are no retries, except a delegation's start: a frontend whose
+worker exits before it registers starts once more, and the timeline says so. Every action is
+bounded.
 
 The `e2e` fixture runs ordinary application modules from `apps/` and owns their processes,
 text clients and RTC callers. Correctness apps use scripted models and deterministic speech;
@@ -42,23 +44,20 @@ an ordinary RemoteAgent tool and resumes its input-required task after frontend 
 The shared `framework/media.py` also supplies the v1 compatibility speech fixtures.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
-An unmodified application, such as an example, runs under a provider mode:
-`start_app(module, path=example_dir, providers=Providers(script, config))` replaces
-`inference.LLM`, `llm="<model>"` strings, `inference.STT` and `inference.TTS` before the module is
-imported, in every process of the app (`framework/provider_site/sitecustomize.py`). The script
-module (`scripts/`) answers each model request from its content and tools and fails on anything
-it was not written for; its models' requests are journaled to the app's `models.jsonl`.
-`Providers(..., live_models=True)` keeps the application's own models and replaces only speech.
-`project=True` runs the app against the configured project (`LIVEKIT_URL`, key and secret)
-instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. An application
-whose voice job delegates to its own endpoints needs it, and a call's dispatch carries its
-thread with `voice_client(app, thread_id=...)`.
+`start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
+key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. A
+voice job that delegates to its own endpoints needs it only to reach them through Cloud's
+routing, and a call's dispatch carries its thread with `voice_client(app, thread_id=...)`.
 
 The deterministic exact-output journey uses an explicit `ToneTTS` leg to own the requested
 words. Realtime sessions require an explicit TTS leg or registered custom TTS node for
 `ctx.say`; a generative realtime request cannot promise exact words. Ordinary `session.say`
 keeps its separate realtime convenience behavior. The correctness journey runs without
 `--live-models`; real-model conversational acceptance remains an additional run.
+
+## Delegation scenarios
+
+The delegation suite, its harness and the agent program it starts are in [`delegation/`](delegation/README.md), which says how to run, read and write a scenario.
 
 ## Live conversation evaluations
 
@@ -113,7 +112,10 @@ These are model-quality evaluations, not required correctness CI.
 | --- | --- | --- |
 | `test_framework.py` | Conversation restart, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
 | `test_tool_delivery.py` | Unawaited exact output crosses two A2A hops into received voice audio once; silent Working status and one original business effect/result | Scripted LLM/routing with explicit tone TTS; real app processes, SQLite, HTTP/SSE and isolated SFU |
-| `test_delegation_voice.py` | `examples/delegation-voice` itself: progress, a question, read-back and the exact job ID heard once; small talk while a job works; ambiguous, partial and combined answers across concurrent tasks; corrections; a refused read-back; merged text messages; cancelling one task | The unmodified example under a provider mode (scripted models, tone speech); the configured project's rooms, endpoint routing and AgentDB |
+| `delegation/test_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each backend's tool does step by step, what the person hears and what each backend received; a failure prints the merged timeline (`delegation/`) | Real frontend and backend processes, SQLite, A2A and isolated SFU audio; every model and backend tool step answered by the test's director with real latency, acting only on what each request shows |
+| `delegation/test_text.py` | The same delegation scenarios over the frontend's text door, and a call and text on one thread: what the person reads from each streamed reply, what each backend received | As `delegation/test_call.py`; the person writes through the public `AgentClient` with a thread grant |
+| `delegation/test_recovery.py` | Delegation through failure and recovery: a backend killed, paused or shut down mid-task, the frontend restarted, a call redialed, a model that names a bad task or calls the tool twice, an action's read-back answered with a yes, a no or a side question, or followed by changed arguments; `Delegation.skip` moves the host clock of every process at once to cross lease, queue and request timers | As `delegation/test_call.py`; a restarted process keeps its address and data, and a paused one is stopped with `SIGSTOP` |
+| `delegation/test_cloud.py` | A delegation on LiveKit Cloud: a call's frontend delegates to a backend in its own worker; the caller hears the backend's result once, and the backend's task is completed in AgentDB | As `delegation/test_call.py`, on the configured project's rooms, endpoint routing and AgentDB; skips without the project's variables |
 | `test_stock_a2a.py` | Remote Message replies and input-required continuation after frontend restart | A stock A2A SDK server in a separate process; ordinary frontend, scripted model, real HTTP/SSE and SQLite |
 | `test_adk.py` | The same RemoteAgent frontend runs an ADK agent and its tool | Pinned ADK and A2A SDK in a separate environment/process; scripted inference, real server and HTTP transport |
 | `test_delegation_live_models.py` | Intent routing, grouped remote questions, partial responses and spoken continuation after a side question | Opt-in real frontend and routing models; stock A2A peer processes, real HTTP/SSE and isolated SFU audio |
@@ -161,8 +163,9 @@ uv run --no-sync pytest tests/e2e/test_text.py --e2e -k text_session_storage
   ```
 
 - Live journeys: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` naming a project with
-  AgentDB. A missing variable fails the selected test instead of skipping it. Against a local
-  development node, also set `LIVEKIT_WORKER_INSECURE=1` for `test_endpoints.py`.
+  AgentDB. A missing variable fails the selected test, except a Cloud case whose row above says
+  it skips, such as the delegation cloud scenario. Against a local development node, also set
+  `LIVEKIT_WORKER_INSECURE=1` for `test_endpoints.py`.
 - Room journeys: `livekit-server` on `PATH`; `sfu.py` runs its own on free ports with private
   keys, so a developer's server on :7880 is never touched.
 - Noise cancellation: `livekit-plugins-noise-cancellation` and `livekit-plugins-ai-coustics` are

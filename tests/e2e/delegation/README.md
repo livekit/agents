@@ -1,0 +1,141 @@
+# Delegation scenarios
+
+The delegation suite checks that a frontend agent can hand work to backend agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and A2A, a call carries real audio through a local `livekit-server`, and only speech (tones) and model output are scripted. The scenarios are in `test_{call,backends,text,recovery}.py`: one backend on a call; several backends and chains; text, alone or with a call on one conversation; crashes, restarts, stalls and model mistakes. The harness is in this folder: `__init__.py` (what a test touches), `director.py` (answers every model request and backend tool step, and keeps the timeline) and `policy.py` (what a sensible model does). Every agent process runs `agent.py`; case IDs such as Q1 come from `docs/delegation.md`.
+
+## Run
+
+The calls need `livekit-server` v1.13.8 or later on `PATH`. Five scenarios also need livekit/livekit #5160, which is in no release up to v1.13.11: four put a call on an existing conversation, and one delegates on a call to a backend in the frontend's worker, which refuses a call without a thread.
+
+```sh
+# one file
+uv run --no-sync pytest tests/e2e/delegation/test_call.py --e2e
+# one scenario, by name or by case ID
+uv run --no-sync pytest tests/e2e/delegation/test_call.py::test_q7_a_cut_off_question_is_asked_again --e2e
+uv run --no-sync pytest tests/e2e/delegation/test_call.py --e2e -k q7
+# everything
+uv run --no-sync pytest tests/e2e/delegation/test_{call,backends,text,recovery}.py --e2e
+```
+
+Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 110, so the four files take about 26 minutes one after another; `-n 8` runs them in about 3.5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
+
+The run ends with a `delegation scenarios` table of file, case ID, name, result and a `choice` scenario's stated choice; `error` means setup or teardown failed, such as a scripted model that could not act after the test body ended or an unused override.
+
+## Read a failure
+
+A failed scenario prints a `timeline` of every event in seconds since the delegation was made (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when a scripted model failed), and a `FAILED:` line from the director means a scripted model was not shown a task ID, a question or a tool it needed, which is a framework finding.
+
+Each agent's `started, logs in <dir>` line names its directory: `app-N.log` for each start and a backend's SQLite store under `threads/`; `E2E_LOG_LEVEL=debug` adds the SDK's debug lines.
+
+## Write a scenario
+
+A scenario takes the `delegation` fixture, declares the backends, starts a call or a chat, says what the person says and what each backend's tool does, and asserts what the person hears or reads and what each backend received.
+
+```python
+async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask("Which day would you like to fly out to Lisbon?")
+
+        speech = await call.hearing()
+        await speech.heard("Which day")
+        await call.say("Is breakfast included?", reply="Breakfast is included.")
+        assert await call.hear() == "Breakfast is included."
+        assert await call.hear() == "Which day would you like to fly out to Lisbon?"
+
+        await call.say("Tuesday", answers=flight)
+        assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
+```
+
+```python
+async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.chat() as chat:
+        await chat.send("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask("Which day do you fly out?")
+        assert await chat.read() == "Which day do you fly out?"
+
+        await chat.send("Tuesday", answers=flight)
+        assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
+        await flight.finish("Your flight to Lisbon is booked.")
+        assert await chat.read() == "Your flight to Lisbon is booked."
+```
+
+Name the test `test_<case>_<behavior>` for a doc case (`test_q7_…`, `test_a12_…`) and `test_<behavior>` otherwise; the result table reads the case ID from the name.
+
+`Delegation`:
+
+- `delegation.backend(name, inbox="queue", calls=())` declares a backend (next section). The delegation starts on the first `call()`, `chat()` or `thread()`, so declare every backend before that.
+- `async with delegation.call() as call:` puts the person on a call with the frontend; `async with delegation.chat() as chat:` has them write to its text door.
+- `thread = await delegation.thread()` makes a conversation that `delegation.call(thread=thread)` and `delegation.chat(thread=thread)` share, and that a second call can join after the first hung up.
+
+The person's words carry their meaning as keyword arguments of `Call.say` and `Chat.send`. The scripted models act on that meaning; the framework still has to show them everything else.
+
+- `starts=backend` (or several backends): start new work on that backend.
+- `answers=task`: answer that task's question. `changes=task`: change its request. `cancels=task`: cancel it. Each also takes several tasks.
+- `approves=task`: answer that task's read-back with a yes. An answer given with `answers=` does not approve it.
+- `reply="..."`: the frontend answers with these words and starts nothing.
+- `unclear=True`: the words could answer several open questions, so the router says unclear.
+
+The models tell intents apart by the exact words and how many times the person said them, so use distinct words for distinct intents. A delegation can use up to 19 distinct spoken phrases (one tone each); typed words need no tone.
+
+`Call`:
+
+- `await call.say(text, **meaning)` returns once the audio played and the frontend took the words as the person's latest message.
+- `async with call.speaking(text, **meaning):` runs the block while the person speaks, for events during their words.
+- `await call.hear()` returns the next utterance the person heard whole, passing over the frontend's acknowledgement of new work ("One moment.").
+- `speech = await call.hearing(within=...)` returns the next utterance as it starts; `await speech.heard("Which day")` returns once those words were heard, the moment to cut in.
+- `await call.acknowledgement()` returns the acknowledgement as it starts, for backend events that land during it.
+- `await call.hears_nothing(seconds)` asserts a quiet window; `call.talked_over()` lists when the frontend played audio over the person.
+
+`Chat`:
+
+- `await chat.send(text, **meaning)` returns once the frontend admitted the message, without waiting for its reply.
+- `await chat.read()` returns the next text the person reads from any reply: a progress note, a question, a result or a failure.
+
+`Backend` and `Task`:
+
+- `task = await backend.task()` is the next task the backend received, in arrival order; `backend.tasks` holds every task by its A2A ID.
+- The test gives the task's tool its steps: `await task.work(seconds)` (keep working, report nothing), `await task.update(text)` (report progress), `await task.ask(question)` (return `InputRequired`), `await task.finish(result)`, `await task.fail(reason)` (return `Failed`, so the task fails), `await task.delegate(nested_backend, request)` (hand a request to a nested backend) and `await task.propose(action)` (hand the backend's model an action for its protected tool). Each returns once the tool took the step.
+- A proposed action runs behind the framework's approval gate: the backend's model calls its `needs_approval` tool `act`, the person hears the read-back `"<action>?"`, and the tool runs only on a repeat of that call after the person approved it, then takes the task's next steps. `task.acted` lists every action it ran.
+- `await task.received()` is every message that reached the task, once each utterance aimed at it arrived (or 20 s passed). `await task.received(now=True)` is what reached it by now, to assert that something did not arrive.
+- `await task.state()` and `await task.reached("canceled")` read the task's A2A state from the backend's store, `await task.failure()` the text it failed with; `await task.cancelled()` waits until the backend tool saw its run cancelled.
+
+## Add a topology
+
+- **A backend**: `flights = delegation.backend("flights")`. The backend is its own process. The frontend can call every backend that no other backend calls.
+- **A backend in the frontend's worker**: `delegation.backend("flights", worker=FRONTEND)`. The frontend's process serves it on its own `AgentServer`, in a partition named after the backend, and reaches it by its endpoint, as the examples reach their backend; its tasks are read from the frontend's store. It calls no nested backend, no backend calls it, and `kill`, `restart`, `pause` and `shut_down` need a backend in its own process.
+- **A chain**: `payments = delegation.backend("payments")`, then `flights = delegation.backend("flights", calls=[payments])`; backends start callees first. `await flight.delegate(payments, "Charge 240 euros for the Lisbon flight")` makes the flights backend's model call the payments backend, and `charge = await payments.task()` is the lower task. The person can answer it directly (`answers=charge`); the answer travels through the middle backend by the IDs each model was shown.
+- **Inbox modes**: `delegation.backend("flights", inbox="live")`, `"queue"` (the default) or `"batch"`; `@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])` runs one scenario on each. A `queue` or `batch` backend takes one turn at a time: a message for one of its tasks arrives only once the tool of the task before it returned (`ask`, `finish` or `fail`), also when that task was canceled.
+- **The frontend's text inbox**: `delegation.frontend_inbox = "live"`, set before the delegation starts. The default is `"queue"`.
+- **LiveKit Cloud**: `delegation.cloud = True`, set before the delegation starts, runs every agent against the configured project (`start_app(..., project=True)`): its rooms, endpoint routing and AgentDB, where the harness also creates the conversation, reads each task and deletes the conversation at the end. Without `LIVEKIT_URL`, `LIVEKIT_API_KEY` or `LIVEKIT_API_SECRET` the scenario skips. The scenario is red on LiveKit Cloud today: the frontend commits a storage run for each event a backend streams back, about 1.5 s each on AgentDB, so the caller hears the six-word result about 25 s late.
+- **A backend tool that cannot stop**: `delegation.backend("flights", finishes_when_cancelled=True)` keeps taking its steps after a cancel, as a business step already under way.
+
+## Make the model misbehave for one turn
+
+The default policy answers every request as a sensible model would. To make one model do something else once, override its next reply:
+
+```python
+request = {"call": "flights", "arguments": {"request": "Book a flight to Lisbon"}}
+delegation.override(FRONTEND, request, request)  # the frontend calls the tool twice in one turn
+```
+
+A part is either text or `{"call": tool, "arguments": {...}}`. `delegation.override(FRONTEND, ..., router=True)` overrides the frontend's router instead, and a backend's name overrides that backend's model. Each override is used once, by the next request of that agent and role; one no request used fails the test at teardown.
+
+## Cross a long timer and inject a failure
+
+- `await delegation.skip(seconds)` moves the host clock of every agent process forward at once, in 2 s steps, so leases and timeouts expire as they would after that long; storage reads the same clock. Skip only after every process and session the scenario needs is up: a clock created after a skip does not see it. Name the timer you cross with a constant that points at its source.
+- `await delegation.kill(backend)` crashes the backend's process; `await delegation.restart(backend)` starts it again with its data, at the same address. Pass `FRONTEND` (from `__init__.py`) for the frontend.
+- `delegation.pause(backend)` freezes its processes, as a hung host: its connections stay open and nothing answers. `delegation.resume(backend)` wakes them.
+- `delegation.shut_down(backend)` starts a clean shutdown, as a deployment's stop does; `await delegation.exited(backend)` waits for its end.
+
+## Rules a scenario follows
+
+- Real processes and real latency; a wait is as long as the timer it crosses.
+- One linear test body through `Delegation`, `Call`, `Chat`, `Backend` and `Task`; no script or policy branch for one scenario.
+- A model sees only what the framework shows it, never a task ID or a question; a backend tool reports progress only on `task.update(...)`.
+- A red stays red: no `xfail`, weaker assertion, added wait or policy trick; report the cause.
+- Assert what `docs/delegation.md` requires through what the person hears or reads, what a backend received and its store, never logs or model wording.
+- Where the contract leaves an outcome open, accept every allowed one or mark the stated one with `@pytest.mark.choice("<clause and what it leaves open>")`; a red `choice` row questions the contract, not the code.
