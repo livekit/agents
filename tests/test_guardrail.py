@@ -412,17 +412,14 @@ async def test_user_turn_timeout_and_handler_error_follow_on_error() -> None:
     await guardrail.aclose()
 
 
-@pytest.mark.virtual_time
-async def test_slow_async_handler_counts_against_the_timeout() -> None:
+def test_async_handlers_are_rejected() -> None:
     session = StubSession()
     guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="synchronous"):
 
-    @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", timeout=0.05, eager=False)
-    async def stalls(ev: GuardrailDecisionEvent) -> None:
-        await asyncio.Event().wait()
-
-    assert await asyncio.wait_for(_run_user_turn(session, "hello"), timeout=1.0) == BlockResponse()
-    await guardrail.aclose()
+        @guardrail.on_user_turn(decisions=ABUSIVE)  # type: ignore[arg-type]
+        async def before_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
 
 
 class PartialModel(ScriptedModel):
@@ -804,7 +801,7 @@ async def test_agent_turn_runs_on_assistant_messages() -> None:
     done = asyncio.Event()
 
     @guardrail.on_agent_turn(decisions={"empathetic": decisions.Probability("Apologized.")})
-    async def after_reply(ev: GuardrailDecisionEvent) -> None:
+    def after_reply(ev: GuardrailDecisionEvent) -> None:
         seen.append((ev.input_text, ev.get("empathetic")))
         done.set()
 
@@ -849,15 +846,17 @@ async def test_agent_turn_handler_can_close_the_guardrail() -> None:
     closed = asyncio.Event()
 
     @guardrail.on_agent_turn(decisions=ABUSIVE)
-    async def after_reply(ev: GuardrailDecisionEvent) -> None:
-        await guardrail.aclose()  # must not wait for the check this handler belongs to
-        closed.set()
+    def after_reply(ev: GuardrailDecisionEvent) -> None:
+        async def _close() -> None:
+            await guardrail.aclose()
+            closed.set()
+
+        asyncio.get_running_loop().create_task(_close())
 
     session.emit(
         "conversation_item_added",
         ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Goodbye."])),
     )
-    # a close that waited for this handler's own check would never finish
     await asyncio.wait_for(closed.wait(), timeout=0.5)
 
 
