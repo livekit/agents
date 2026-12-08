@@ -16,7 +16,9 @@
 
 Each stream is one AirCaps Live 1 session: the plugin asks the AirCaps AI API where to
 connect, opens a WebSocket there, sends 16 kHz mono PCM16 and turns the
-session's transcript events into LiveKit speech events.
+session's transcript events into LiveKit speech events. AirCaps Live 1 transcribes
+English, Spanish, French, German, Portuguese, Hindi, Japanese, Korean and Chinese, or
+detects the language ("auto"), including changes of language mid-sentence.
 """
 
 from __future__ import annotations
@@ -27,7 +29,8 @@ import dataclasses
 import json
 import os
 import weakref
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
@@ -69,7 +72,16 @@ _KEEPALIVE_INTERVAL_S = 20.0
 
 # The model may punctuate the end of the previous turn once it hears more ("evening"
 # becomes "evening. Actually ..."): that punctuation belongs to the previous turn.
-_LEADING_PUNCTUATION = " .,!?;:"
+_LEADING_PUNCTUATION = " .,!?;:\u3002\uff01\uff1f\u3001\uff0c\uff1b\uff1a\uff0e\u0964\u0965"
+
+# The languages AirCaps Live 1 transcribes: English on its English engine, the others and
+# "auto" (detection, with code-switching) on its multilingual engine.
+LIVE1_LANGUAGES = ("en", "es", "fr", "de", "pt", "hi", "ja", "ko", "zh")
+# Key terms: the API's limits for one session.
+_MAX_KEYTERMS = 60
+_MAX_KEYTERM_LENGTH = 100
+# Labels in a final's token_languages that name no language.
+_NO_LANGUAGE = ("neutral", "?")
 
 # Session errors that a new attempt does not fix.
 _PERMANENT_ERRORS = frozenset(
@@ -81,6 +93,7 @@ _PERMANENT_ERRORS = frozenset(
         "invalid_message",
         "invalid_audio_frame",
         "frame_too_large",
+        "unsupported_language",
     }
 )
 
@@ -92,6 +105,74 @@ _END_OF_TURN_OVERRIDES = (
 )
 
 
+def live1_language(language: str | None) -> str:
+    """The AirCaps language code: ``"en"``, ``"es"``, ... or ``"auto"`` (detection).
+
+    ``None``, ``"auto"`` and ``"multi"`` mean detection; regional codes map to their
+    language (``"es-MX"`` -> ``"es"``).
+
+    Raises:
+        ValueError: The language is not one AirCaps Live 1 transcribes.
+    """
+    if language is None or str(language).strip().lower() in ("auto", "multi"):
+        return "auto"
+    base = str(language).strip().replace("_", "-").split("-")[0].lower()
+    if base not in LIVE1_LANGUAGES:
+        supported = ", ".join(f'"{code}"' for code in LIVE1_LANGUAGES)
+        raise ValueError(
+            f"AirCaps Live 1 does not transcribe language {language!r}; "
+            f'supported: {supported}, or "auto" to detect it'
+        )
+    return base
+
+
+def clean_keyterms(keyterms: list[str] | None) -> list[str]:
+    """The key terms as the API takes them: whitespace collapsed, duplicates dropped.
+
+    Raises:
+        ValueError: More than 60 terms, or a term that is empty, longer than 100
+            characters, or contains a line break or chat-control marker.
+    """
+    terms: list[str] = []
+    for term in keyterms or []:
+        if not isinstance(term, str):
+            raise ValueError(f"key terms must be strings, not {type(term).__name__}")
+        if "\n" in term or "\r" in term or "<|" in term or "|>" in term:
+            raise ValueError(f"key term {term!r} contains a line break or a chat-control marker")
+        text = " ".join(term.split())
+        if not text:
+            raise ValueError("key terms must not be empty")
+        if len(text) > _MAX_KEYTERM_LENGTH:
+            raise ValueError(
+                f"key term {text[:20]!r}... is longer than {_MAX_KEYTERM_LENGTH} characters"
+            )
+        if text not in terms:
+            terms.append(text)
+    if len(terms) > _MAX_KEYTERMS:
+        raise ValueError(f"AirCaps Live 1 takes up to {_MAX_KEYTERMS} key terms, not {len(terms)}")
+    return terms
+
+
+def _check_smart_format(smart_format: bool, language: str) -> None:
+    if smart_format and language != "en":
+        raise ValueError("smart_format is experimental and English only: use language='en'")
+
+
+def _token_language_ranking(token_languages: Any) -> list[str]:
+    """The languages of a final's tokens, most common first (neutral and unknown left out)."""
+    if not isinstance(token_languages, list):
+        return []
+    counts = Counter(
+        entry[1]
+        for entry in token_languages
+        if isinstance(entry, (list, tuple))
+        and len(entry) == 3
+        and isinstance(entry[1], str)
+        and entry[1] not in _NO_LANGUAGE
+    )
+    return [label for label, _ in counts.most_common()]
+
+
 @dataclass
 class STTOptions:
     model: STTModels | str
@@ -101,6 +182,21 @@ class STTOptions:
     min_turn_silence_ms: NotGivenOr[int]
     max_turn_silence_ms: NotGivenOr[int]
     vad_threshold: NotGivenOr[float]
+    language: str = "en"
+    keyterms: list[str] = field(default_factory=list)
+    smart_format: bool = False
+    background_suppression: bool = True
+
+    def session_fields(self) -> dict[str, Any]:
+        """The language, key-term and formatting fields of a ``start`` message (start only)."""
+        fields: dict[str, Any] = {"language": self.language}
+        if self.keyterms:
+            fields["keyterms"] = list(self.keyterms)
+        if self.smart_format:
+            fields["smart_format"] = True
+        if not self.background_suppression:  # on unless turned off
+            fields["background_suppression"] = False
+        return fields
 
     def end_of_turn_fields(self) -> dict[str, Any]:
         """The end-of-turn fields of a ``start`` or ``configure`` message."""
@@ -125,6 +221,10 @@ class STT(stt.STT):
         min_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
         max_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
         vad_threshold: NotGivenOr[float] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
+        smart_format: bool = False,
+        background_suppression: bool = True,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: str = _DEFAULT_BASE_URL,
         http_session: aiohttp.ClientSession | None = None,
@@ -150,6 +250,17 @@ class STT(stt.STT):
                 or 0 for no limit.
             vad_threshold: How sure the model's voice detector must be that a sound is
                 speech, 0.3 to 0.9.
+            language: The language of the audio: ``"en"`` (default), ``"es"``, ``"fr"``,
+                ``"de"``, ``"pt"``, ``"hi"``, ``"ja"``, ``"ko"`` or ``"zh"`` (regional
+                codes such as ``"es-MX"`` map to their language), or ``"auto"`` to detect
+                it, including changes of language mid-sentence.
+            keyterms: Up to 60 words or phrases to bias recognition toward (names, brands,
+                product terms), each up to 100 characters. Merged with the keyterms the
+                session manages, up to 60 in all.
+            smart_format: Written forms for money, numbers and times in finals ("$25.50").
+                Experimental, English only. Defaults to False.
+            background_suppression: Leave background voices (a television, people nearby)
+                out of the transcript. Defaults to True.
             api_key: AirCaps AI API key. Defaults to the ``AIRCAPS_API_KEY`` environment
                 variable.
             base_url: The AirCaps AI API address. Defaults to ``"https://api.aircaps.com"``.
@@ -161,6 +272,7 @@ class STT(stt.STT):
                 interim_results=True,
                 offline_recognize=False,
                 manual_flush=True,
+                keyterms=True,
             )
         )
         aircaps_api_key = api_key if is_given(api_key) else os.environ.get("AIRCAPS_API_KEY")
@@ -171,6 +283,12 @@ class STT(stt.STT):
             )
         self._api_key = aircaps_api_key
         self._base_url = base_url.rstrip("/")
+        session_language = live1_language(language if is_given(language) else "en")
+        _check_smart_format(smart_format, session_language)
+        # the user's keyterms (constructor, update_options) and the session's (the framework's
+        # keyterm management); streams use them merged
+        self._user_keyterms = clean_keyterms(keyterms if is_given(keyterms) else None)
+        self._session_keyterms: list[str] = []
         self._opts = STTOptions(
             model=model,
             end_of_turn=end_of_turn,
@@ -179,6 +297,10 @@ class STT(stt.STT):
             min_turn_silence_ms=min_turn_silence_ms,
             max_turn_silence_ms=max_turn_silence_ms,
             vad_threshold=vad_threshold,
+            language=session_language,
+            keyterms=list(self._user_keyterms),
+            smart_format=smart_format,
+            background_suppression=background_suppression,
         )
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()
@@ -211,10 +333,14 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechStream:
-        """Open a streaming session. ``language`` is not used: the model transcribes English."""
+        """Open a streaming session, in ``language`` when given (else the STT's language)."""
+        opts = dataclasses.replace(self._opts, keyterms=list(self._opts.keyterms))
+        if is_given(language):
+            opts.language = live1_language(language)
+            _check_smart_format(opts.smart_format, opts.language)
         stream = SpeechStream(
             stt=self,
-            opts=dataclasses.replace(self._opts),
+            opts=opts,
             conn_options=conn_options,
             api_key=self._api_key,
             base_url=self._base_url,
@@ -244,8 +370,16 @@ class STT(stt.STT):
         min_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
         max_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
         vad_threshold: NotGivenOr[float] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
+        smart_format: NotGivenOr[bool] = NOT_GIVEN,
+        background_suppression: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
-        """Change the end-of-turn settings, for new streams and for open ones mid-session.
+        """Change settings for new streams and for open ones.
+
+        End-of-turn settings apply to open sessions at once. The language, keyterms,
+        smart_format and background_suppression are set when a session starts: open streams
+        start a new session for them, after the current turn.
 
         Args:
             end_of_turn: Let the model detect the end of each turn.
@@ -256,7 +390,32 @@ class STT(stt.STT):
                 or 0 for no limit.
             vad_threshold: How sure the model's voice detector must be that a sound is
                 speech, 0.3 to 0.9.
+            language: ``"en"``, ``"es"``, ``"fr"``, ``"de"``, ``"pt"``, ``"hi"``, ``"ja"``,
+                ``"ko"``, ``"zh"`` or ``"auto"``.
+            keyterms: The user's keyterms (merged with the session's), up to 60.
+            smart_format: Written forms for money, numbers and times (English only).
+            background_suppression: Leave background voices out of the transcript.
         """
+        session: dict[str, Any] = {}
+        if is_given(language):
+            session["language"] = live1_language(language)
+        if is_given(smart_format):
+            session["smart_format"] = smart_format
+        if is_given(background_suppression):
+            session["background_suppression"] = background_suppression
+        if is_given(keyterms):
+            user_keyterms = clean_keyterms(keyterms)
+            session["keyterms"] = self._merged_keyterms(user_keyterms, self._session_keyterms)
+        _check_smart_format(
+            session.get("smart_format", self._opts.smart_format),
+            session.get("language", self._opts.language),
+        )
+        if is_given(keyterms):
+            self._user_keyterms = user_keyterms
+        if session:
+            self._opts = dataclasses.replace(self._opts, **session)
+            for stream in self._streams:
+                stream._update_session(session)
         changes: dict[str, Any] = {
             name: value
             for name, value in (
@@ -274,6 +433,35 @@ class STT(stt.STT):
         self._opts = dataclasses.replace(self._opts, **changes)
         for stream in self._streams:
             stream._update_options(changes)
+
+    @staticmethod
+    def _merged_keyterms(user: list[str], session: list[str]) -> list[str]:
+        merged = list(dict.fromkeys([*user, *session]))
+        if len(merged) > _MAX_KEYTERMS:
+            logger.warning(
+                "AirCaps Live 1 takes up to 60 keyterms: the extra session keyterms are left out",
+                extra={"keyterms": len(merged)},
+            )
+        return merged[:_MAX_KEYTERMS]
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        """The framework's keyterms for the session (its config and automatic detection)."""
+        terms: list[str] = []
+        for term in keyterms:
+            try:
+                terms.extend(clean_keyterms([term]))
+            except ValueError:
+                logger.warning("ignoring a keyterm AirCaps Live 1 does not take")
+        terms = list(dict.fromkeys(terms))
+        if terms == self._session_keyterms:
+            return
+        self._session_keyterms = terms
+        merged = self._merged_keyterms(self._user_keyterms, terms)
+        if merged == self._opts.keyterms:
+            return
+        self._opts = dataclasses.replace(self._opts, keyterms=merged)
+        for stream in self._streams:
+            stream._update_session({"keyterms": merged})
 
 
 class SpeechStream(stt.SpeechStream):
@@ -300,6 +488,19 @@ class SpeechStream(stt.SpeechStream):
         self._final_length = 0
         self._last_interim = ""
         self._in_turn = False
+        # a new session for changed start settings: now, or after the current turn
+        self._reconnect_event = asyncio.Event()
+        self._session_pending = False
+        # with language "auto": the latest final's languages, most common first
+        self._languages: list[str] = []
+
+    def _update_session(self, changes: dict[str, Any]) -> None:
+        """Start settings changed: they need a new session, opened between turns."""
+        self._opts = dataclasses.replace(self._opts, **changes)
+        if self._in_turn:
+            self._session_pending = True
+        else:
+            self._reconnect_event.set()
 
     def _update_options(self, changes: dict[str, Any]) -> None:
         self._opts = dataclasses.replace(self._opts, **changes)
@@ -309,6 +510,15 @@ class SpeechStream(stt.SpeechStream):
         )
 
     async def _run(self) -> None:
+        # one session after another while start settings change (update_options, keyterms)
+        while await self._run_session():
+            self._reconnect_event.clear()
+
+    async def _run_session(self) -> bool:
+        """Run one AirCaps Live 1 session; True when a new one is wanted."""
+        # this session starts with the settings as they are now; a change from here on
+        # asks for the next one
+        self._reconnect_event.clear()
         # control messages queued before this session opened are covered by its start message
         while not self._control_ch.empty():
             self._control_ch.recv_nowait()
@@ -409,9 +619,10 @@ class SpeechStream(stt.SpeechStream):
 
         try:
             # the session is over when the receive side sees `finished` after `finish`
-            await self._run_connection_tasks(
+            reconnect = await self._run_connection_tasks(
                 asyncio.create_task(send_task(), name="AirCaps.send"),
                 asyncio.create_task(recv_task(), name="AirCaps.recv"),
+                reconnect=self._reconnect_event,
                 background=(
                     asyncio.create_task(control_task(), name="AirCaps.control"),
                     asyncio.create_task(keepalive_task(), name="AirCaps.keepalive"),
@@ -422,6 +633,7 @@ class SpeechStream(stt.SpeechStream):
             await ws.close()
             # a turn lives in one session: one cut short ends with its text so far
             self._end_turn(self._turn_text())
+        return reconnect
 
     async def _connect(
         self,
@@ -435,7 +647,8 @@ class SpeechStream(stt.SpeechStream):
         try:
             async with self._session.get(
                 f"{self._base_url}/v1/realtime/endpoint",
-                params={"model": self._opts.model},
+                # the lookup and the session name the same language: it picks the engine
+                params={"model": self._opts.model, "language": self._opts.language},
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self._conn_options.timeout),
             ) as resp:
@@ -470,6 +683,7 @@ class SpeechStream(stt.SpeechStream):
             "encoding": "pcm_s16le",
             "sample_rate": SAMPLE_RATE,
             "channels": 1,
+            **self._opts.session_fields(),
         }
         if self._opts.end_of_turn:
             start.update(self._opts.end_of_turn_fields())
@@ -551,6 +765,10 @@ class SpeechStream(stt.SpeechStream):
         # each event carries the session's whole transcript; the characters before the last
         # final never change, so the current turn is the rest
         self._text = str(data.get("text") or "")
+        if data.get("is_final") and self._opts.language == "auto":
+            self._languages = (
+                _token_language_ranking(data.get("token_languages")) or self._languages
+            )
         turn = self._turn_text()
         if turn and not self._in_turn:
             self._in_turn = True
@@ -562,7 +780,7 @@ class SpeechStream(stt.SpeechStream):
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
-                        alternatives=[_speech_data(turn)],
+                        alternatives=[self._speech_data(turn)],
                     )
                 )
             return
@@ -590,16 +808,28 @@ class SpeechStream(stt.SpeechStream):
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.FINAL_TRANSCRIPT,
-                    alternatives=[_speech_data(turn)],
+                    alternatives=[self._speech_data(turn, final=True)],
                 )
             )
         if self._in_turn:
             self._in_turn = False
             self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
+        if self._session_pending:
+            # start settings changed during the turn: the new session opens now
+            self._session_pending = False
+            self._reconnect_event.set()
 
-
-def _speech_data(text: str) -> stt.SpeechData:
-    return stt.SpeechData(language=LanguageCode("en"), text=text)
+    def _speech_data(self, text: str, *, final: bool = False) -> stt.SpeechData:
+        """The session's language; with "auto", the latest final's most common language
+        (English until a final says), and on finals every detected language."""
+        if self._opts.language != "auto":
+            return stt.SpeechData(language=LanguageCode(self._opts.language), text=text)
+        languages = [LanguageCode(code) for code in self._languages]
+        return stt.SpeechData(
+            language=languages[0] if languages else LanguageCode("en"),
+            text=text,
+            source_languages=languages if final and languages else None,
+        )
 
 
 def _error_message(body: Any) -> str:

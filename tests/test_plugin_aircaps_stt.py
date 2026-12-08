@@ -157,6 +157,7 @@ _START_MESSAGE = {
     "encoding": "pcm_s16le",
     "sample_rate": 16000,
     "channels": 1,
+    "language": "en",
 }
 
 
@@ -170,7 +171,11 @@ def test_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     assert provider.model == "aircaps-live-1"
     assert provider.provider == "AirCaps AI"
     assert provider.capabilities == stt.STTCapabilities(
-        streaming=True, interim_results=True, offline_recognize=False, manual_flush=True
+        streaming=True,
+        interim_results=True,
+        offline_recognize=False,
+        manual_flush=True,
+        keyterms=True,
     )
 
 
@@ -188,7 +193,7 @@ async def test_flush_ends_the_turn() -> None:
 
     # the address is looked up with the key, and the socket opened with the same key
     assert http.lookups[0]["url"] == "https://api.aircaps.com/v1/realtime/endpoint"
-    assert http.lookups[0]["params"] == {"model": "aircaps-live-1"}
+    assert http.lookups[0]["params"] == {"model": "aircaps-live-1", "language": "en"}
     assert http.lookups[0]["headers"] == {"Authorization": "Bearer test-key"}
     assert http.connects[0][0] == _WS_URL
     assert http.connects[0][1]["headers"] == {"Authorization": "Bearer test-key"}
@@ -278,3 +283,92 @@ async def test_closing_the_provider_closes_its_open_streams() -> None:
     await provider.aclose()
     assert server.closed
     assert stream._task.done()
+
+
+async def test_language_keyterms_and_formatting_reach_the_lookup_and_start() -> None:
+    server = _FakeServer()
+    http = _FakeHttp(server)
+    provider = _stt(
+        http,
+        language="es-MX",
+        keyterms=[" tostadas ", "tostadas", "café  con leche"],
+        background_suppression=False,
+    )
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: server.audio)
+    server.transcript("Hola.", is_final=True)
+    stream.end_input()
+    events = await _events(stream)
+
+    # the lookup and the session name the same language: it picks the engine
+    assert http.lookups[0]["params"] == {"model": "aircaps-live-1", "language": "es"}
+    assert server.sent("start") == [
+        {
+            **_START_MESSAGE,
+            "language": "es",
+            "keyterms": ["tostadas", "café con leche"],
+            "background_suppression": False,
+        }
+    ]
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert finals[0].alternatives[0].language == "es"
+
+
+async def test_detected_language_comes_from_each_final() -> None:
+    server = _FakeServer()
+    http = _FakeHttp(server)
+    stream = _stt(http, language="auto").stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: server.audio)
+    # sub-word pieces, punctuation labelled neutral: the labels are counted, not the text
+    labels = [
+        ["Hola", "es", 1.0],
+        [",", "neutral", 0.5],
+        [" quis", "es", 1.0],
+        [" coffee", "en", 0.9],
+    ]
+    server.transcript("Hola, quisiera coffee", is_final=True, token_languages=labels)
+    stream.end_input()
+    events = await _events(stream)
+
+    assert http.lookups[0]["params"]["language"] == "auto"
+    assert server.sent("start")[0]["language"] == "auto"
+    final = next(e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].language == "es"
+    assert final.alternatives[0].source_languages == ["es", "en"]
+
+
+async def test_a_keyterm_change_opens_a_new_session_after_the_turn() -> None:
+    first, second = _FakeServer(), _FakeServer()
+    provider = _stt(_FakeHttp(first, second), keyterms=["Zephyr Kart"])
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: first.audio)
+    first.transcript("Book a")
+    await _wait_for(lambda: stream._in_turn)
+    # the framework's keyterms (session config, detection): merged with the user's, and the
+    # open turn is not cut
+    provider._update_session_keyterms(["window seat"])
+    await asyncio.sleep(0.2)
+    assert not second.ready
+    stream.flush()
+    await _wait_for(lambda: second.ready)
+    assert second.sent("start")[0]["keyterms"] == ["Zephyr Kart", "window seat"]
+    stream.end_input()
+    events = await _events(stream)
+    assert ("final_transcript", "Book a") in _summary(events)
+
+
+@pytest.mark.parametrize(
+    "options, problem",
+    [
+        ({"language": "it"}, "does not transcribe"),
+        ({"keyterms": [f"t{i}" for i in range(61)]}, "up to 60"),
+        ({"keyterms": ["a\nb"]}, "line break"),
+        ({"smart_format": True, "language": "es"}, "English only"),
+    ],
+)
+def test_settings_the_api_would_refuse(options: dict[str, Any], problem: str) -> None:
+    with pytest.raises(ValueError, match=problem):
+        _stt(_FakeHttp(_FakeServer()), **options)
