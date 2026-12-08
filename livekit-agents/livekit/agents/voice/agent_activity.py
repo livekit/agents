@@ -2285,7 +2285,8 @@ class AgentActivity(RecognitionHooks):
                     user_message=llm.ChatMessage(role="user", content=[transcript]),
                     eager={},
                     tool_ctx=tool_ctx,
-                    # this path only runs with a realtime model, which can't run them
+                    # this path only runs with a realtime model, which can't run direct
+                    # tool calls
                     direct_tool_calls=False,
                 )
                 self._realtime_user_input_answered_at = time.time()
@@ -4271,7 +4272,7 @@ class AgentActivity(RecognitionHooks):
         _previous_user_metrics: llm.MetricsReport | None = None,
         check_user_turn: bool = False,
     ) -> None:
-        """Generate one step of a pipeline reply and schedule the step that answers its tools.
+        """Run one step of a pipeline reply, then schedule the step that answers its tool calls.
 
         Args:
             direct_tool_calls: Make this step call these tools instead of asking the LLM.
@@ -5044,7 +5045,7 @@ class AgentActivity(RecognitionHooks):
                         tools=tools,
                         model_settings=ModelSettings(
                             # Avoid setting tool_choice to "required" or a specific function when
-                            # passing the LLM's own tool response back to it. After direct
+                            # passing the results of the LLM's own tool calls back. After direct
                             # tool calls the LLM hasn't had its step yet, so a tool choice
                             # given with them is passed on (pending_tool_choice).
                             # Force tool_choice="none" when max steps reached to guarantee

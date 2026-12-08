@@ -896,7 +896,8 @@ def _validate_steer(
                 # checked here
                 required = set(tool.info.raw_schema.get("parameters", {}).get("required", []))
                 if tool.info.on_duplicate == "confirm":
-                    # this mode adds a parameter to that list which the tool executor defaults
+                    # this mode adds a required parameter, and the tool executor fills it
+                    # in when a call leaves it out
                     required.discard(CONFIRM_DUPLICATE_PARAM)
                 if missing := sorted(required - set(arguments)):
                     raise ValueError(f"missing parameters {', '.join(missing)}")

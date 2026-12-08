@@ -146,7 +146,7 @@ async def raw_cancel(raw_arguments: dict[str, object]) -> str:
         "description": "Send a confirmation again.",
         "parameters": {
             "type": "object",
-            # the tool's own parameter, which only shares the name on_duplicate="confirm" adds
+            # the tool's own parameter. It has the name of the one on_duplicate="confirm" adds
             "properties": {"lk_agents_confirm_duplicate": {"type": "boolean"}},
             "required": ["lk_agents_confirm_duplicate"],
         },
@@ -298,7 +298,7 @@ async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: Steer
         # a raw schema is checked for what it requires
         (SteerResponse(tool_calls="raw_lookup"), True, "missing parameters order_id"),
         (SteerResponse(tool_calls="raw_cancel"), True, "missing parameters order_id"),
-        # only on_duplicate="confirm" makes that parameter the executor's to default
+        # without on_duplicate="confirm" that parameter is the tool's own, so it stays required
         (
             SteerResponse(tool_calls="raw_resend"),
             True,
