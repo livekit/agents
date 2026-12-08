@@ -8,6 +8,7 @@ from .gpt_live import (
     OpenAIResponsesOptions,
 )
 from .openai import RealtimeModel, RealtimeSession
+from .translation import TranslationModel, TranslationModelSession
 
 __all__ = [
     "DecisionEventEnvelope",
@@ -19,4 +20,6 @@ __all__ = [
     "OpenAIResponsesOptions",
     "RealtimeModel",
     "RealtimeSession",
+    "TranslationModel",
+    "TranslationModelSession",
 ]
