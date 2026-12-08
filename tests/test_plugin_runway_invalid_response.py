@@ -4,12 +4,16 @@
 Both unusable-response shapes used to fall into the broad handler and POST again: a body that
 cannot be decoded, and a 200 whose payload carries no string `id` -- the latter returned as if
 the session had started, while `_end_runway_realtime_session` had nothing to cancel.
+
+Failing that way instead of retrying leaves a session Runway accepted but the client cannot
+name, so the last test checks the remaining way out of it still exists after `start()` raises.
 """
 
 from __future__ import annotations
 
 import json
 from typing import Any
+from unittest import mock
 
 import aiohttp
 import pytest
@@ -101,3 +105,92 @@ async def test_a_usable_response_still_starts_the_session() -> None:
 
     assert session.posts == 1
     assert avatar._realtime_session_id == "realtime-session-1"
+
+
+class _LocalParticipant:
+    def __init__(self) -> None:
+        self.published: list[bytes] = []
+
+    async def publish_data(
+        self, data: bytes, *, reliable: bool, destination_identities: list[str]
+    ) -> None:
+        self.published.append(data)
+
+
+class _Room:
+    name = _ROOM
+
+    def __init__(self) -> None:
+        self.local_participant = _LocalParticipant()
+        self.connected = False
+
+    def isconnected(self) -> bool:
+        return self.connected
+
+    def on(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def off(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _AgentSession:
+    def __init__(self) -> None:
+        self.listeners: dict[str, list[Any]] = {}
+        self.output = mock.Mock()
+
+    def on(self, event: str, callback: Any = None) -> Any:
+        """Both call shapes the real emitter allows: `on(event, cb)` and `@on(event)`."""
+
+        def _register(cb: Any) -> Any:
+            self.listeners.setdefault(event, []).append(cb)
+            return cb
+
+        return _register if callback is None else _register(callback)
+
+    def off(self, event: str, callback: Any) -> None:
+        self.listeners.get(event, []).remove(callback)
+
+    def emit(self, event: str, *args: Any) -> None:
+        for callback in list(self.listeners.get(event, ())):
+            callback(*args)
+
+
+class _JobCtx:
+    local_participant_identity = "local-agent"
+
+    async def create_participant_token(self, **kwargs: Any) -> str:
+        return "token"
+
+
+@mock.patch("livekit.plugins.runway.avatar.get_job_context")
+@mock.patch("livekit.agents.voice.avatar._types.get_job_context")
+async def test_a_session_runway_accepted_is_ended_even_when_start_fails(
+    _base_ctx: mock.Mock, runway_ctx: mock.Mock
+) -> None:
+    """The close hook has to be installed before the POST, not after it.
+
+    `aclose` runs as a job shutdown callback, and the job disconnects the room before it runs
+    callbacks, so the data-channel END_CALL inside `_end_runway_realtime_session` is only
+    reachable from the agent-session close event -- which fires while the room is connected.
+    """
+    _base_ctx.return_value = None
+    runway_ctx.return_value = _JobCtx()
+    session = _CountingSession(
+        _Response(error=json.JSONDecodeError("Expecting value", "<html>", 0))
+    )
+    avatar = _avatar(session)
+    room, agent_session = _Room(), _AgentSession()
+
+    with pytest.raises(APIConnectionError):
+        await avatar.start(agent_session, room, livekit_url="wss://livekit.test")
+
+    assert "close" in agent_session.listeners
+    assert avatar._realtime_session_id is None
+
+    room.connected = True
+    agent_session.emit("close", None)
+    assert avatar._end_session_task is not None
+    await avatar._end_session_task
+
+    assert room.local_participant.published == [json.dumps({"type": "END_CALL"}).encode("utf-8")]

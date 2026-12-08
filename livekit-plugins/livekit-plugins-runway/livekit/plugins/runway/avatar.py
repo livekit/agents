@@ -131,11 +131,16 @@ class AvatarSession(BaseAvatarSession):
         )
 
         logger.debug("starting Runway avatar session")
-        await self._create_session(livekit_url, livekit_token, room.name)
 
+        # Registered before the POST: `_create_session` raises once Runway accepted the request
+        # but the response cannot describe it, and this hook is the only end path that runs while
+        # the room is still connected (`aclose` is a job shutdown callback, and the job
+        # disconnects the room before it runs callbacks).
         @agent_session.on("close")
         def _on_agent_session_close(_: Any) -> None:
             self._ensure_end_session_task()
+
+        await self._create_session(livekit_url, livekit_token, room.name)
 
         agent_session.output.replace_audio_tail(
             DataStreamAudioOutput(
