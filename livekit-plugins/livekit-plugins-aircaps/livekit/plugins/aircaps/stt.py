@@ -62,16 +62,17 @@ _DEFAULT_BASE_URL = "https://api.aircaps.com"
 # The server refuses audio sent more than 2 s ahead of real time, counted from just after
 # `ready` (a 1.75 s burst at `ready` passes, 1.9 s does not). Audio is paced to stay within
 # _MAX_BURST_S, and a (re)connection sends at most _MAX_BACKLOG_S of the audio that queued
-# while it connected: older audio could only be sent late, adding its length to the latency
-# of every later transcript.
+# while it connected (a burst that does not delay later transcripts): older audio could only
+# be sent late, adding its length to the latency of every later transcript.
 _MAX_BURST_S = 1.5
-_MAX_BACKLOG_S = 1.25
+_MAX_BACKLOG_S = 1.5
 
 # The server closes a session that receives nothing for 45 s.
 _KEEPALIVE_INTERVAL_S = 20.0
 
 # New start settings open a new session. The open one first transcribes the audio it has heard:
-# it answers `finalize` with a final, usually within a quarter of a second, waited for up to this.
+# the server answers each `finalize` with one final, in order, usually within a quarter of a
+# second; a switch waits up to this long for the answers still due.
 _SWITCH_FINAL_WAIT_S = 1.0
 
 # The model may punctuate the end of the previous turn once it hears more ("evening"
@@ -544,11 +545,12 @@ class SpeechStream(stt.SpeechStream):
         self._text, self._final_length, self._last_interim = "", 0, ""
         closing = False  # `finish` sent: the session ends with `finished`
         drain_started = asyncio.Event()
-        final_received = asyncio.Event()
+        finals_due = 0  # `finalize` messages sent and not answered yet
+        answered = asyncio.Event()
         switched = asyncio.Event()  # the next session, with the new start settings, opens now
 
         async def send_task() -> None:
-            nonlocal closing
+            nonlocal closing, finals_due
             loop = asyncio.get_running_loop()
             started = loop.time()
             sent_s = 0.0
@@ -592,14 +594,17 @@ class SpeechStream(stt.SpeechStream):
                         sent_s += frame.duration
                         self._usage_s += frame.duration
                     if isinstance(data, self._FlushSentinel):
+                        finals_due += 1
                         await ws.send_str(json.dumps({"type": "finalize"}))
 
-                # new start settings: the session first transcribes the audio it has heard, then
-                # the framework closes it and the next session takes the audio queued since
-                final_received.clear()
+                # new start settings: the session first transcribes all the audio it has heard
+                # (every `finalize` sent has its final), then the framework closes it and the
+                # next session takes the audio queued since
+                finals_due += 1
+                answered.clear()
                 await ws.send_str(json.dumps({"type": "finalize"}))
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(final_received.wait(), _SWITCH_FINAL_WAIT_S)
+                    await asyncio.wait_for(answered.wait(), _SWITCH_FINAL_WAIT_S)
                 switched.set()
             except (aiohttp.ClientError, ConnectionError) as e:
                 raise APIConnectionError("AirCaps AI connection closed unexpectedly") from e
@@ -624,6 +629,7 @@ class SpeechStream(stt.SpeechStream):
                         await ws.send_str(json.dumps({"type": "ping"}))
 
         async def recv_task() -> None:
+            nonlocal finals_due
             while True:
                 msg = await monitor.receive()
                 if msg.type in (
@@ -650,8 +656,11 @@ class SpeechStream(stt.SpeechStream):
                 if kind == "transcript":
                     self._mark_provider_progress()
                     self._on_transcript(data)
-                    if data.get("is_final"):
-                        final_received.set()
+                    # a final answers the oldest `finalize`, unless the model ended the turn
+                    if data.get("is_final") and data.get("reason", "manual") == "manual":
+                        finals_due = max(0, finals_due - 1)
+                        if not finals_due:
+                            answered.set()
                 elif kind == "finished":
                     return
                 elif kind == "error":

@@ -23,7 +23,8 @@ _WS_URL = "wss://rt.example.test/v1/realtime"
 class _FakeServer:
     """One AirCaps session: answers control messages like the real service."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, answer_finalize: bool = True) -> None:
+        self.answer_finalize = answer_finalize  # False: the test sends the finals
         self.text = ""
         self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
         self.messages: list[dict[str, Any]] = []
@@ -55,7 +56,7 @@ class _FakeServer:
         if kind == "start":
             self.ready = True
             self.queue({"type": "ready"})
-        elif kind == "finalize":
+        elif kind == "finalize" and self.answer_finalize:
             self.transcript(self.text, is_final=True)
         elif kind == "finish":
             self.transcript(self.text, is_final=True)
@@ -100,9 +101,12 @@ class _Response:
 class _FakeHttp:
     """The AirCaps API: each address lookup hands out the next session."""
 
-    def __init__(self, *sessions: _FakeServer, lookup_status: int = 200) -> None:
+    def __init__(
+        self, *sessions: _FakeServer, lookup_status: int = 200, connect_delay: float = 0.0
+    ) -> None:
         self.sessions = deque(sessions)
         self.lookup_status = lookup_status
+        self.connect_delay = connect_delay
         self.lookups: list[dict[str, Any]] = []
         self.connects: list[tuple[str, dict[str, Any]]] = []
 
@@ -116,6 +120,7 @@ class _FakeHttp:
 
     async def ws_connect(self, url: str, **kwargs: Any) -> _FakeServer:
         self.connects.append((url, kwargs))
+        await asyncio.sleep(self.connect_delay)
         return self.sessions.popleft()
 
 
@@ -386,6 +391,57 @@ async def test_a_new_session_keeps_what_the_old_one_heard() -> None:
         if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT and e.alternatives[0].text
     ]
     assert finals == [("My code", "en"), ("es 1234", "es")]
+
+
+async def test_a_switch_waits_for_every_final_it_asked_for() -> None:
+    first, second = _FakeServer(answer_finalize=False), _FakeServer()
+    provider = _stt(_FakeHttp(first, second))
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    stream.flush()
+    stream.push_frame(_audio(0.2))  # the next words, sent before the flush is answered
+    await _wait_for(lambda: len(first.audio) == 12800)
+    provider.update_options(language="es")
+    await _wait_for(lambda: len(first.sent("finalize")) == 2)
+    first.transcript("My code", is_final=True)  # the flush's final
+    await asyncio.sleep(0.2)
+    assert not second.ready  # the switch's own final is still due
+    first.transcript("My code is 1234", is_final=True)
+    await _wait_for(lambda: second.ready)
+    stream.end_input()
+    events = await _events(stream)
+    finals = [
+        e.alternatives[0].text
+        for e in events
+        if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT and e.alternatives[0].text
+    ]
+    assert finals == ["My code", "is 1234"]
+
+
+async def test_audio_during_a_switch_reaches_the_new_session() -> None:
+    # the old session answers after 0.6 s and the new one connects in 0.8 s: the audio that
+    # queued meanwhile (1.4 s) all goes to the new session
+    first, second = _FakeServer(answer_finalize=False), _FakeServer()
+    provider = _stt(_FakeHttp(first, second, connect_delay=0.8))
+    stream = provider.stream(conn_options=_OPTIONS)
+    await _wait_for(lambda: first.ready)
+
+    async def speak() -> None:
+        for _ in range(150):  # 3 s, in real time
+            stream.push_frame(_audio(0.02))
+            await asyncio.sleep(0.02)
+
+    speaking = asyncio.create_task(speak())
+    await asyncio.sleep(0.5)
+    provider.update_options(language="es")
+    await _wait_for(lambda: first.sent("finalize"))
+    await asyncio.sleep(0.6)
+    first.transcript("", is_final=True)
+    await speaking
+    stream.end_input()
+    await _events(stream)
+    assert second.sent("start")[0]["language"] == "es"
+    assert len(first.audio) + len(second.audio) == 150 * 640
 
 
 async def test_smart_format_is_refused_while_a_stream_is_not_english() -> None:
