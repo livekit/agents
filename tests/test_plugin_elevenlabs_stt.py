@@ -637,6 +637,51 @@ async def test_connect_ws_omits_multilang_mode_by_default() -> None:
     assert "multilang_mode" not in await _connect_ws_url(_new_stream())
 
 
+async def test_update_options_sets_multilang_mode_and_reconnects_active_stream() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    stream = _new_stream()
+    stream._opts = instance._opts
+    stream._reconnect_event = asyncio.Event()
+    instance._streams.add(stream)
+
+    instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    assert stream._reconnect_event.is_set()
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+    stream._reconnect_event.clear()
+    instance.update_options(multilang_mode=False)
+    assert stream._reconnect_event.is_set()
+    assert "multilang_mode" not in await _connect_ws_url(stream)
+
+
+async def test_stream_update_options_applies_multilang_mode_to_every_stream() -> None:
+    # streams share the STT's options, so a change on one stream must reconnect the others too
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    streams = [_new_stream(), _new_stream()]
+    for stream in streams:
+        stream._opts = instance._opts
+        stream._stt = instance
+        stream._reconnect_event = asyncio.Event()
+        instance._streams.add(stream)
+
+    streams[0].update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    for stream in streams:
+        assert stream._reconnect_event.is_set()
+        assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+def test_update_options_rejects_multilang_mode_on_unsupported_models() -> None:
+    instance = _stt()
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is False
+
+    instance.update_options(multilang_mode=False)
+    assert instance._opts.multilang_mode is False
+
+
 async def test_connect_ws_requests_language_detection_when_no_language_is_pinned() -> None:
     url = await _connect_ws_url(_new_stream(language=None))
 
