@@ -708,7 +708,6 @@ class _ForwardOutput:
     played: Literal["full", "partial", "skipped"] = "skipped"
     playback_position: float = 0.0
     synchronized_transcript: str | None = None
-    playback_interrupted: bool = False
     tts_failed: bool = False
     """The segment's TTS failed; whatever audio it made still played out."""
 
@@ -808,15 +807,7 @@ async def forward_generation(
                 # none of its audio played, so the playout event belongs to an earlier segment
                 return out
             playback_ev = playout_fut.result()
-            out.playback_interrupted = (
-                playback_ev.interrupted
-                and audio_out is not None
-                and audio_output.captured_playout_segments > audio_out.captured_segments_before
-            )
-            if out.playback_interrupted:
-                out.played = "partial" if playback_ev.playback_position > 0 else "skipped"
-            else:
-                out.played = "partial" if out.tts_failed else "full"
+            out.played = "partial" if out.tts_failed else "full"
             out.playback_position = playback_ev.playback_position
             out.synchronized_transcript = playback_ev.synchronized_transcript
         elif text_out is not None and text_out.text:

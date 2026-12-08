@@ -525,7 +525,8 @@ class _AudioSinkProxy(AudioOutput):
                         self._detached_playback_position = None
                     self.on_playback_finished(playback_position=position, interrupted=True)
 
-            # Outer wrappers must finish their flush before receiving completion.
+            # Transcript wrappers end audio input after the downstream flush returns.
+            # Defer completion so they finish flushing before rotating the segment.
             asyncio.get_running_loop().call_soon(finish_detached_segment)
 
     def clear_buffer(self) -> None:
