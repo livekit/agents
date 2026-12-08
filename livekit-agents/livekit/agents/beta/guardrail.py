@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import inspect
 import types
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
@@ -72,22 +71,13 @@ class GuardrailDecisionEvent(BaseModel):
 
 
 _Verdict = BlockResponse | SteerResponse | None
-UserTurnHandler = Callable[[GuardrailDecisionEvent], _Verdict | Awaitable[_Verdict]]
-AgentSentenceHandler = Callable[
-    [GuardrailDecisionEvent], BlockResponse | None | Awaitable[BlockResponse | None]
-]
-AgentTurnHandler = Callable[[GuardrailDecisionEvent], None | Awaitable[None]]
+UserTurnHandler = Callable[[GuardrailDecisionEvent], _Verdict]
+AgentSentenceHandler = Callable[[GuardrailDecisionEvent], BlockResponse | None]
+AgentTurnHandler = Callable[[GuardrailDecisionEvent], None]
 
 _UserTurnHandlerT = TypeVar("_UserTurnHandlerT", bound=UserTurnHandler)
 _AgentSentenceHandlerT = TypeVar("_AgentSentenceHandlerT", bound=AgentSentenceHandler)
 _AgentTurnHandlerT = TypeVar("_AgentTurnHandlerT", bound=AgentTurnHandler)
-
-
-# the check whose handler runs in this context: a handler that closes the guardrail or
-# the session must not wait for its own check
-_running_check: contextvars.ContextVar[asyncio.Task[Any] | None] = contextvars.ContextVar(
-    "lk_guardrail_running_check", default=None
-)
 
 
 @dataclass
@@ -125,6 +115,9 @@ class DecisionGuardrail:
     - :meth:`on_agent_sentence` runs on each sentence of the agent's reply before it is
       spoken. Its handlers can return :class:`BlockResponse` to stop the reply at that sentence.
     - :meth:`on_agent_turn` runs on each complete agent message. It can't change anything.
+
+    Handlers are synchronous functions, so they add no latency to the reply. For async work
+    before a reply, use :meth:`Agent.on_user_turn_completed`.
 
     Example::
 
@@ -248,10 +241,6 @@ class DecisionGuardrail:
     ) -> Callable[[_AgentTurnHandlerT], _AgentTurnHandlerT]:
         """Check each complete agent message, after it was spoken.
 
-        A closing session waits for the checks still running, so a handler must not
-        await ``session.aclose()``: the close would wait for that handler until the
-        check times out.
-
         Args:
             decisions: Evaluated together in one request per message.
             input: ``"turn"`` sends the message; ``"history"`` sends the conversation
@@ -325,8 +314,7 @@ class DecisionGuardrail:
             eager.task.cancel()
         # on_agent_turn checks of the last replies still report: each one ends within its
         # timeout, so the close waits for them rather than cancelling them
-        own = _running_check.get()
-        if pending := [task for task in self._tasks if task is not own]:
+        if pending := list(self._tasks):
             # asyncio.wait, unlike gather, leaves them running if this close is cancelled
             await asyncio.wait(pending)
         if self._owns_model:
@@ -345,6 +333,8 @@ class DecisionGuardrail:
         *,
         eager: bool = False,
     ) -> None:
+        if inspect.iscoroutinefunction(handler):
+            raise TypeError("guardrail handlers must be synchronous functions")
         self._validate(decisions)
         self._checks.append(
             _Check(
@@ -487,8 +477,6 @@ class DecisionGuardrail:
             evaluation = asyncio.ensure_future(
                 self._model.evaluate(input=evaluate_input, decisions=check.decisions)
             )
-        # the timeout covers the evaluation and the handler together
-        deadline = asyncio.get_running_loop().time() + check.timeout
         try:
             response = await asyncio.wait_for(evaluation, timeout=check.timeout)
         except Exception as e:
@@ -519,16 +507,7 @@ class DecisionGuardrail:
             item_id=item_id,
         )
         try:
-            _running_check.set(asyncio.current_task())
             verdict = check.handler(ev)
-            if inspect.isawaitable(verdict):
-                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                verdict = await asyncio.wait_for(asyncio.ensure_future(verdict), remaining)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "guardrail handler timed out", extra={"hook": check.hook, "handler": check.name}
-            )
-            return failed
         except Exception:
             logger.exception(
                 "error in guardrail handler", extra={"hook": check.hook, "handler": check.name}
