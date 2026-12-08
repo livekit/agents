@@ -100,7 +100,8 @@ class RoomIO:
                 self._chat_handler_registered = True
             except ValueError:
                 logger.warning(
-                    f"text stream handler for topic '{TOPIC_CHAT}' already set, ignoring"
+                    "text stream handler already exists; skipping registration",
+                    extra={"topic": TOPIC_CHAT},
                 )
 
     async def start(self, *, trace_context: otel_context.Context | None = None) -> None:

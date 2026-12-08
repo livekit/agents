@@ -1239,7 +1239,12 @@ async def test_hot_reload_reports_a_job_token_request_that_timed_out(
         await server._reload_jobs([running])
 
     server._proc_pool.launch_job.assert_not_called()
-    assert "job ended on reload: the LiveKit server did not answer" in caplog.text
+    record = next(
+        record for record in caplog.records if record.getMessage() == "job ended on reload"
+    )
+    assert record.job_id == "AJ_reload"
+    assert record.exc_info is not None
+    assert "the LiveKit server did not answer" in str(record.exc_info[1])
     assert "reload is only supported" not in caplog.text
 
 
