@@ -54,6 +54,10 @@ Set `turn_handling={"turn_detection": "stt"}` on `AgentSession` to use the
 server's commits as turn boundaries. `server_vad` is optional and configures the
 VAD fallback. Other models do not support `turn_prediction`.
 
+To start the LLM before Scribe commits, set `preflight_threshold=0.7` when you
+create `elevenlabs.STT`. Keep preemptive generation enabled on `AgentSession`.
+Use a threshold greater than 0 and less than 0.9. The default is `None` (disabled).
+
 > **Warning:** With `scribe_v3_live` and `turn_prediction`, the server can force
 > a segment commit after approximately 36 seconds of audio while the user is
 > still speaking. Without a local `vad` passed to `elevenlabs.STT`, the plugin
