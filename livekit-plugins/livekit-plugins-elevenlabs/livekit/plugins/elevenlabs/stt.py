@@ -467,6 +467,7 @@ class STT(stt.STT):
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         secondary_languages: NotGivenOr[list[str]] = NOT_GIVEN,
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """Update STT options. Omitted options keep their current values.
 
@@ -477,6 +478,7 @@ class STT(stt.STT):
         Change the commit strategy between turns.
         """
         _validate_commit_strategy(self._opts.model_id, commit_strategy)
+        _validate_multilang_mode(self._opts.model_id, multilang_mode)
         if is_given(commit_strategy) and commit_strategy != self._opts.resolved_commit_strategy:
             _warn_missing_turn_prediction_vad(self._opts.model_id, commit_strategy, self._vad)
 
@@ -510,6 +512,9 @@ class STT(stt.STT):
         if is_given(no_verbatim):
             self._opts.no_verbatim = no_verbatim
 
+        if is_given(multilang_mode):
+            self._opts.multilang_mode = multilang_mode
+
         for stream in self._streams:
             stream.update_options(
                 server_vad=server_vad,
@@ -517,7 +522,7 @@ class STT(stt.STT):
                 keyterms=keyterms,
                 secondary_languages=secondary_languages,
             )
-            if is_given(commit_strategy):
+            if is_given(commit_strategy) or is_given(multilang_mode):
                 stream._reconnect_event.set()
 
     def stream(
@@ -573,6 +578,7 @@ class SpeechStream(stt.SpeechStream):
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         secondary_languages: NotGivenOr[list[str]] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """Update stream options. Omitted options keep their current values.
 
@@ -581,9 +587,9 @@ class SpeechStream(stt.SpeechStream):
         VAD options also configure the fallback for turn_prediction.
         Changes reconnect the stream and can discard unfinished transcripts.
         Change these options between turns.
-        Commit strategy changes apply to the owning STT and all its streams.
+        Commit strategy and multilang_mode changes apply to the owning STT and all its streams.
         """
-        if is_given(commit_strategy):
+        if is_given(commit_strategy) or is_given(multilang_mode):
             assert isinstance(self._stt, STT)
             self._stt.update_options(
                 server_vad=server_vad,
@@ -591,6 +597,7 @@ class SpeechStream(stt.SpeechStream):
                 no_verbatim=no_verbatim,
                 keyterms=keyterms,
                 secondary_languages=secondary_languages,
+                multilang_mode=multilang_mode,
             )
             return
         if is_given(server_vad):
