@@ -1004,6 +1004,50 @@ async def test_interim_without_new_words_keeps_the_preemptive_reply(interim: str
         await asyncio.gather(session.aclose(), return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    ("transcript", "change_context", "reuse"),
+    [
+        ("Hello, is the rate 1.5%?", False, True),
+        (" hello is the rate 1.5% ", False, True),
+        ("Hello, is the fee 1.5%?", False, False),
+        ("Hello, is the rate 15%?", False, False),
+        ("Hello, is the rate 1.5%?", True, False),
+    ],
+)
+async def test_preflight_reuses_a_pending_reply_for_the_same_request(
+    transcript: str, change_context: bool, reuse: bool
+) -> None:
+    llm, session = await _start_preemptive_session()
+    activity = session._activity
+    assert activity is not None and activity._audio_recognition is not None
+    recognition = activity._audio_recognition
+
+    try:
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, "Hello, is the rate 1.5%?")
+        )
+        first = activity._preemptive_generation
+        assert first is not None
+        await asyncio.wait_for(llm.started.wait(), 2.0)
+
+        if change_context:
+            agent = session.current_agent
+            chat_ctx = agent.chat_ctx.copy()
+            chat_ctx.add_message(role="assistant", content="Welcome back.")
+            await agent.update_chat_ctx(chat_ctx)
+
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, transcript)
+        )
+
+        assert activity._preemptive_generation is not None
+        assert (activity._preemptive_generation is first) is reuse
+        assert first.speech_handle.interrupted is (not reuse)
+        assert activity._preemptive_generation_count == (1 if reuse else 2)
+    finally:
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
 async def test_reused_preemptive_reply_keeps_extra_set_in_on_user_turn_completed() -> None:
     llm, session = await _start_preemptive_session()
     agent = session.current_agent

@@ -2368,6 +2368,9 @@ async def test_preemptive_generation(
         ("你好 我很好", "你好，我很好。", True),
         # different words must still invalidate the preemptive generation
         ("مرحبا كيف حالك", "مرحبا كيف حالكم؟", False),
+        ("Transfer 1.5 dollars", "Transfer 15 dollars", False),
+        ("Set it to -5", "Set it to 5", False),
+        ("The rate is 5%", "The rate is 5", False),
     ],
 )
 def test_preemptive_transcripts_equivalent(preflight: str, final: str, expected: bool) -> None:
