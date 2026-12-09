@@ -2366,6 +2366,7 @@ async def test_preemptive_generation(
         ("آپ کیسے ہیں", "آپ کیسے ہیں۔", True),
         ("आप कैसे हैं", "आप कैसे हैं।", True),
         ("你好 我很好", "你好，我很好。", True),
+        ("你好吗 我很好", "你好吗？我很好！", True),
         # different words must still invalidate the preemptive generation
         ("مرحبا كيف حالك", "مرحبا كيف حالكم؟", False),
         ("Transfer 1.5 dollars", "Transfer 15 dollars", False),

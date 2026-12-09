@@ -176,18 +176,17 @@ def _transcripts_equivalent(first: str, second: str | None) -> bool:
     if second is None:
         return False
 
-    first_words = _transcript_words(first)
-    return bool(first_words) and first_words == _transcript_words(second)
+    def transcript_words(text: str) -> list[str]:
+        # Strip sentence punctuation at word ends. Keep decimal points, signs, and units.
+        sentence_punctuation = ".,!?:;…،؛؟۔।॥，。！？；：、"
+        return [
+            stripped.casefold()
+            for word, _, _ in split_words(text, ignore_punctuation=False, split_character=True)
+            if (stripped := word.rstrip(sentence_punctuation))
+        ]
 
-
-def _transcript_words(text: str) -> list[str]:
-    # Strip sentence punctuation at word ends. Keep decimal points, signs, and units.
-    sentence_punctuation = ".,!?:;…،؛؟۔।॥，。！？；：、"
-    return [
-        stripped.casefold()
-        for word, _, _ in split_words(text, ignore_punctuation=False, split_character=True)
-        if (stripped := word.rstrip(sentence_punctuation))
-    ]
+    first_words = transcript_words(first)
+    return bool(first_words) and first_words == transcript_words(second)
 
 
 class ActivityClosedError(Exception):
