@@ -1,0 +1,19 @@
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  s_6c3d61d22bc37a::t_b845223787e6e2 1508,1510
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "682f66679c33d2d8751cd9735ff2524fdd485347",
+  "prompts": {},
+  "sessions": {
+    "s_6c3d61d22bc37a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a08-91b8-7093-bafe-c77768b61521",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
