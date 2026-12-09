@@ -5038,31 +5038,36 @@ class AgentActivity(RecognitionHooks):
                     add_if_missing=False,
                 )
 
+                # Avoid setting tool_choice to "required" or a specific function when
+                # passing the results of the LLM's own tool calls back.
+                next_tool_choice: llm.ToolChoice
+                if max_steps_reached or draining or model_settings.tool_choice == "none":
+                    # Force tool_choice="none" when max steps reached to guarantee
+                    # a final text response instead of silently stopping.
+                    next_tool_choice = "none"
+                elif reply_required and pending_tool_choice:
+                    # a tool the caller named outranks a progress report's request to
+                    # keep the tools out of its answer
+                    next_tool_choice = pending_tool_choice
+                else:
+                    # After direct tool calls the LLM hasn't had its step yet, so a tool
+                    # choice given with them is passed on, unless the tools ask for another.
+                    next_tool_choice = (
+                        _reply_tool_choice(
+                            out.reply_tool_choice
+                            for out in tool_output.output
+                            if out.fnc_call_out.reply_required
+                        )
+                        or pending_tool_choice
+                        or "auto"
+                    )
+
                 tool_response_task = self._create_speech_task(
                     self._pipeline_reply_task(
                         speech_handle=speech_handle,
                         chat_ctx=chat_ctx,
                         tools=tools,
-                        model_settings=ModelSettings(
-                            # Avoid setting tool_choice to "required" or a specific function when
-                            # passing the results of the LLM's own tool calls back. After direct
-                            # tool calls the LLM hasn't had its step yet, so a tool choice
-                            # given with them is passed on (pending_tool_choice).
-                            # Force tool_choice="none" when max steps reached to guarantee
-                            # a final text response instead of silently stopping.
-                            tool_choice="none"
-                            if max_steps_reached or draining or model_settings.tool_choice == "none"
-                            # a tool the caller named outranks a progress report's
-                            # request to keep the tools out of its answer
-                            else (pending_tool_choice if reply_required else None)
-                            or _reply_tool_choice(
-                                out.reply_tool_choice
-                                for out in tool_output.output
-                                if out.fnc_call_out.reply_required
-                            )
-                            or pending_tool_choice
-                            or "auto",
-                        ),
+                        model_settings=ModelSettings(tool_choice=next_tool_choice),
                         # the tool reply answers whatever user turn is still unanswered: this
                         # one if the reply only generated tools, or the last turn of a
                         # sub-conversation an inline AgentTask ran inside the tool
