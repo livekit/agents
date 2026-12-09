@@ -53,7 +53,12 @@ from ...llm._realtime.openai import (
     RealtimeSession as _RealtimeSession,
     _DiscardedGeneration,
 )
-from .._realtime_models import DEPRECATED_REALTIME_MODELS, RealtimeModels, is_duplex_model
+from .._realtime_models import (
+    DEPRECATED_REALTIME_MODELS,
+    RealtimeModels,
+    is_duplex_model,
+    is_translation_model,
+)
 
 # a gateway that is shutting down asks the session to reconnect elsewhere at a quiet point
 HEADER_HANDOFF_PROTOCOL = "X-LiveKit-Handoff-Protocol"
@@ -82,6 +87,9 @@ class _InferenceOptions:
 
 class RealtimeModel(_RealtimeModel):
     """OpenAI-compatible realtime model authenticated through LiveKit Inference."""
+
+    # set by the realtime model a TranslationModel runs on
+    _serves_translation = False
 
     def __init__(
         self,
@@ -118,6 +126,8 @@ class RealtimeModel(_RealtimeModel):
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-realtime'")
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
+        if is_translation_model(model) and not self._serves_translation:
+            raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
             logger.warning(
                 "realtime model is deprecated",
