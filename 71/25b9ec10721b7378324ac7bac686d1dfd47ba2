@@ -1,0 +1,19 @@
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_9879c1a001d820::t_30623a0abb5da2 5041-5064,5070
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7125b9ec10721b7378324ac7bac686d1dfd47ba2",
+  "prompts": {},
+  "sessions": {
+    "s_9879c1a001d820": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_9879c1a001d820",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
