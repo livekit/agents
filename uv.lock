@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12.0, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -29,6 +29,7 @@ members = [
     "livekit-example-inference",
     "livekit-example-survey",
     "livekit-example-voice-agents",
+    "livekit-plugins-aircaps",
     "livekit-plugins-anam",
     "livekit-plugins-anthropic",
     "livekit-plugins-assemblyai",
@@ -53,6 +54,7 @@ members = [
     "livekit-plugins-did",
     "livekit-plugins-elevenlabs",
     "livekit-plugins-fal",
+    "livekit-plugins-finesse",
     "livekit-plugins-fireworksai",
     "livekit-plugins-fishaudio",
     "livekit-plugins-gladia",
@@ -95,19 +97,21 @@ members = [
     "livekit-plugins-runway",
     "livekit-plugins-sarvam",
     "livekit-plugins-silero",
+    "livekit-plugins-silma",
     "livekit-plugins-simli",
     "livekit-plugins-simplismart",
     "livekit-plugins-smallestai",
     "livekit-plugins-soniox",
+    "livekit-plugins-spatialreal-ai",
     "livekit-plugins-spatius",
     "livekit-plugins-speechify",
     "livekit-plugins-speechmatics",
     "livekit-plugins-spitch",
+    "livekit-plugins-stepfun",
     "livekit-plugins-synthesia",
     "livekit-plugins-tavus",
     "livekit-plugins-telnyx",
     "livekit-plugins-thunderphone",
-    "livekit-plugins-trugen",
     "livekit-plugins-turn-detector",
     "livekit-plugins-typesafe",
     "livekit-plugins-ultravox",
@@ -117,7 +121,6 @@ members = [
     "livekit-plugins-xai",
     "livekit-plugins-zoom-ai",
 ]
-default-groups = ["dev", "typing"]
 constraints = [{ name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = "<1.24" }]
 
 [manifest.dependency-groups]
@@ -800,13 +803,13 @@ resolution-markers = [
     "python_full_version < '3.13' and sys_platform != 'win32'",
 ]
 dependencies = [
-    { name = "av" },
-    { name = "loguru" },
-    { name = "numpy" },
-    { name = "opencv-python-headless" },
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-    { name = "soundfile" },
+    { name = "av", marker = "sys_platform != 'win32'" },
+    { name = "loguru", marker = "sys_platform != 'win32'" },
+    { name = "numpy", marker = "sys_platform != 'win32'" },
+    { name = "opencv-python-headless", marker = "sys_platform != 'win32'" },
+    { name = "pydantic", marker = "sys_platform != 'win32'" },
+    { name = "pydantic-settings", marker = "sys_platform != 'win32'" },
+    { name = "soundfile", marker = "sys_platform != 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/8a/76/f371318dc5f54853fcd55d51beebf03a4753792bc1406b50d4556d1440b5/bithuman-2.12.1.tar.gz", hash = "sha256:e6ba377445ed8069d122313492c297dcbc229eaff364f8b83f17f3f16b5b6509", size = 2068, upload-time = "2026-10-08T11:30:56.326Z" }
 wheels = [
@@ -831,13 +834,13 @@ resolution-markers = [
     "python_full_version < '3.13' and sys_platform == 'win32'",
 ]
 dependencies = [
-    { name = "av" },
-    { name = "loguru" },
-    { name = "numpy" },
-    { name = "opencv-python-headless" },
-    { name = "pydantic" },
-    { name = "pydantic-settings" },
-    { name = "soundfile" },
+    { name = "av", marker = "sys_platform == 'win32'" },
+    { name = "loguru", marker = "sys_platform == 'win32'" },
+    { name = "numpy", marker = "sys_platform == 'win32'" },
+    { name = "opencv-python-headless", marker = "sys_platform == 'win32'" },
+    { name = "pydantic", marker = "sys_platform == 'win32'" },
+    { name = "pydantic-settings", marker = "sys_platform == 'win32'" },
+    { name = "soundfile", marker = "sys_platform == 'win32'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0e/2e/ef3670df1cb2190a9beabd54b2016fd6724451994fcad9acfef7c6cf326f/bithuman-2.12.2-cp312-cp312-win_amd64.whl", hash = "sha256:2ec844b85b4a1181df2152ffdb7f1ede3c37acfc97aefaaae5132f228736ef6b", size = 13233447, upload-time = "2026-10-08T22:04:47.832Z" },
@@ -1166,11 +1169,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.1"
+version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d5/98/771d8ca889f220d7d7e352addf500666368f0fd081c6080a83767580c6e4/filelock-4.2.1.tar.gz", hash = "sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3", size = 650997, upload-time = "2026-10-17T16:48:14.435Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/00/db89d339bc4ecdc8087fa7b8607ba22ffc27bf96286f340c9620bea428b3/filelock-4.2.1-py3-none-any.whl", hash = "sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44", size = 162455, upload-time = "2026-10-17T16:48:12.937Z" },
+    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
 ]
 
 [[package]]
@@ -1725,13 +1728,13 @@ wheels = [
 
 [[package]]
 name = "inferedge-moss-core"
-version = "0.37.0"
+version = "0.39.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0f/dd/fd4b89b1e0ecabd50878ffee40826b4c3d163a0fb23f22c1c6f71443fc2d/inferedge_moss_core-0.37.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:e9376fad089d1c851807fd574982f349ddb4a3110269edc49fa2b64aac0102bf", size = 4723504, upload-time = "2026-11-17T03:11:53.989Z" },
-    { url = "https://files.pythonhosted.org/packages/0c/99/de98cdf9448748a9cb59c42eee207867c173f15debd5293757934cfcedc5/inferedge_moss_core-0.37.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f4b6ed186dc25bcfb02c123f308f23cf3b273c3723df5e247fc018e4ef799629", size = 5568131, upload-time = "2026-11-17T03:11:56.368Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/2a/f99e81629221fbbb7f5ab5daa2ce5eb64d74b23581e6a1191cb233f6fd0e/inferedge_moss_core-0.37.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:cfd802caca9f1b1d705432c9222ed5c7ff3633f954fa01f572f2d630e95739b0", size = 5775087, upload-time = "2026-11-17T03:11:58.442Z" },
-    { url = "https://files.pythonhosted.org/packages/56/83/4ccc63f7fc867f0563148c43ad90214cb121b31f551e0fa83258ec9ec9de/inferedge_moss_core-0.37.0-cp310-abi3-win_amd64.whl", hash = "sha256:5153e7fb66c781ded17518265d99a1434ae0d94ee04eaee8aa34f6735118c3d6", size = 6252082, upload-time = "2026-11-17T03:12:00.585Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/fb/a7f98a51785537dee3beb788ff95b79bb1b058bdaf03bd97220ecf46975d/inferedge_moss_core-0.39.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:4b7afdfc19ccfc352f87dd2040cb74e2bb0219c50f2b8fce563436f5eb7e7a38", size = 4780443, upload-time = "2026-12-01T05:36:52.479Z" },
+    { url = "https://files.pythonhosted.org/packages/19/12/bc3ea7fb21756cd5f68168829f57b6d7ad11e40076bb52c5b48c23f7ffc3/inferedge_moss_core-0.39.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3860e92cff45425a9817f24fc8c77c1928c2d65d952b55c473f3ea25f1b199fa", size = 5627657, upload-time = "2026-12-01T05:36:54.723Z" },
+    { url = "https://files.pythonhosted.org/packages/82/b7/d81059363aeb7902791abe39976231c0eb6376d66a8d907bbf68698682f0/inferedge_moss_core-0.39.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f1f3a8cfac191ebd7106bc933260177b1d15e3a9d0083e22254dab3cebd0598f", size = 5832861, upload-time = "2026-12-01T05:36:56.87Z" },
+    { url = "https://files.pythonhosted.org/packages/04/a9/28bf819f05502f084538ca4147938e5566ae503095a8bf71fa6208bd1154/inferedge_moss_core-0.39.0-cp310-abi3-win_amd64.whl", hash = "sha256:e22018c4f0611345037a43a7cda29656a2793dafd22d08ca293ce62e09dd8405", size = 6320938, upload-time = "2026-12-01T05:36:58.8Z" },
 ]
 
 [[package]]
@@ -2166,6 +2169,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+aircaps = [
+    { name = "livekit-plugins-aircaps" },
+]
 anam = [
     { name = "livekit-plugins-anam" },
 ]
@@ -2240,6 +2246,9 @@ elevenlabs = [
 ]
 fal = [
     { name = "livekit-plugins-fal" },
+]
+finesse = [
+    { name = "livekit-plugins-finesse" },
 ]
 fireworksai = [
     { name = "livekit-plugins-fireworksai" },
@@ -2367,6 +2376,9 @@ sarvam = [
 silero = [
     { name = "livekit-plugins-silero" },
 ]
+silma = [
+    { name = "livekit-plugins-silma" },
+]
 simli = [
     { name = "livekit-plugins-simli" },
 ]
@@ -2378,6 +2390,9 @@ smallestai = [
 ]
 soniox = [
     { name = "livekit-plugins-soniox" },
+]
+spatialreal-ai = [
+    { name = "livekit-plugins-spatialreal-ai" },
 ]
 spatius = [
     { name = "livekit-plugins-spatius" },
@@ -2391,6 +2406,9 @@ speechmatics = [
 spitch = [
     { name = "livekit-plugins-spitch" },
 ]
+stepfun = [
+    { name = "livekit-plugins-stepfun" },
+]
 synthesia = [
     { name = "livekit-plugins-synthesia" },
 ]
@@ -2399,9 +2417,6 @@ tavus = [
 ]
 thunderphone = [
     { name = "livekit-plugins-thunderphone" },
-]
-trugen = [
-    { name = "livekit-plugins-trugen" },
 ]
 turn-detector = [
     { name = "livekit-plugins-turn-detector" },
@@ -2432,6 +2447,7 @@ zoom-ai = [
 requires-dist = [
     { name = "aiofiles", specifier = ">=24" },
     { name = "aiohttp", specifier = "~=3.10" },
+    { name = "async-timeout", marker = "python_full_version < '3.11'", specifier = ">=4.0" },
     { name = "av", specifier = ">=14.0.0" },
     { name = "certifi", specifier = ">=2025.6.15" },
     { name = "click", specifier = "~=8.1" },
@@ -2441,9 +2457,10 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.12,<3" },
     { name = "json-repair", specifier = "==0.63.5" },
     { name = "livekit", specifier = "==1.2.1" },
-    { name = "livekit-api", specifier = ">=1.2.2,<2" },
+    { name = "livekit-api", specifier = ">=2.0.1,<3" },
     { name = "livekit-blingfire", specifier = "~=1.1,<2" },
     { name = "livekit-local-inference", specifier = ">=0.3.0,<0.4" },
+    { name = "livekit-plugins-aircaps", marker = "extra == 'aircaps'", editable = "livekit-plugins/livekit-plugins-aircaps" },
     { name = "livekit-plugins-anam", marker = "extra == 'anam'", editable = "livekit-plugins/livekit-plugins-anam" },
     { name = "livekit-plugins-anthropic", marker = "extra == 'anthropic'", editable = "livekit-plugins/livekit-plugins-anthropic" },
     { name = "livekit-plugins-assemblyai", marker = "extra == 'assemblyai'", editable = "livekit-plugins/livekit-plugins-assemblyai" },
@@ -2468,6 +2485,7 @@ requires-dist = [
     { name = "livekit-plugins-did", marker = "extra == 'did'", editable = "livekit-plugins/livekit-plugins-did" },
     { name = "livekit-plugins-elevenlabs", marker = "extra == 'elevenlabs'", editable = "livekit-plugins/livekit-plugins-elevenlabs" },
     { name = "livekit-plugins-fal", marker = "extra == 'fal'", editable = "livekit-plugins/livekit-plugins-fal" },
+    { name = "livekit-plugins-finesse", marker = "extra == 'finesse'", editable = "livekit-plugins/livekit-plugins-finesse" },
     { name = "livekit-plugins-fireworksai", marker = "extra == 'fireworksai'", editable = "livekit-plugins/livekit-plugins-fireworksai" },
     { name = "livekit-plugins-fishaudio", marker = "extra == 'fishaudio'", editable = "livekit-plugins/livekit-plugins-fishaudio" },
     { name = "livekit-plugins-gladia", marker = "extra == 'gladia'", editable = "livekit-plugins/livekit-plugins-gladia" },
@@ -2508,18 +2526,20 @@ requires-dist = [
     { name = "livekit-plugins-runway", marker = "extra == 'runway'", editable = "livekit-plugins/livekit-plugins-runway" },
     { name = "livekit-plugins-sarvam", marker = "extra == 'sarvam'", editable = "livekit-plugins/livekit-plugins-sarvam" },
     { name = "livekit-plugins-silero", marker = "extra == 'silero'", editable = "livekit-plugins/livekit-plugins-silero" },
+    { name = "livekit-plugins-silma", marker = "extra == 'silma'", editable = "livekit-plugins/livekit-plugins-silma" },
     { name = "livekit-plugins-simli", marker = "extra == 'simli'", editable = "livekit-plugins/livekit-plugins-simli" },
     { name = "livekit-plugins-simplismart", marker = "extra == 'simplismart'", editable = "livekit-plugins/livekit-plugins-simplismart" },
     { name = "livekit-plugins-smallestai", marker = "extra == 'smallestai'", editable = "livekit-plugins/livekit-plugins-smallestai" },
     { name = "livekit-plugins-soniox", marker = "extra == 'soniox'", editable = "livekit-plugins/livekit-plugins-soniox" },
+    { name = "livekit-plugins-spatialreal-ai", marker = "extra == 'spatialreal-ai'", editable = "livekit-plugins/livekit-plugins-spatialreal-ai" },
     { name = "livekit-plugins-spatius", marker = "extra == 'spatius'", editable = "livekit-plugins/livekit-plugins-spatius" },
     { name = "livekit-plugins-speechify", marker = "extra == 'speechify'", editable = "livekit-plugins/livekit-plugins-speechify" },
     { name = "livekit-plugins-speechmatics", marker = "extra == 'speechmatics'", editable = "livekit-plugins/livekit-plugins-speechmatics" },
     { name = "livekit-plugins-spitch", marker = "extra == 'spitch'", editable = "livekit-plugins/livekit-plugins-spitch" },
+    { name = "livekit-plugins-stepfun", marker = "extra == 'stepfun'", editable = "livekit-plugins/livekit-plugins-stepfun" },
     { name = "livekit-plugins-synthesia", marker = "extra == 'synthesia'", editable = "livekit-plugins/livekit-plugins-synthesia" },
     { name = "livekit-plugins-tavus", marker = "extra == 'tavus'", editable = "livekit-plugins/livekit-plugins-tavus" },
     { name = "livekit-plugins-thunderphone", marker = "extra == 'thunderphone'", editable = "livekit-plugins/livekit-plugins-thunderphone" },
-    { name = "livekit-plugins-trugen", marker = "extra == 'trugen'", editable = "livekit-plugins/livekit-plugins-trugen" },
     { name = "livekit-plugins-turn-detector", marker = "extra == 'turn-detector'", editable = "livekit-plugins/livekit-plugins-turn-detector" },
     { name = "livekit-plugins-typesafe", marker = "extra == 'typesafe'", editable = "livekit-plugins/livekit-plugins-typesafe" },
     { name = "livekit-plugins-ultravox", marker = "extra == 'ultravox'", editable = "livekit-plugins/livekit-plugins-ultravox" },
@@ -2528,7 +2548,7 @@ requires-dist = [
     { name = "livekit-plugins-vlmrun", marker = "extra == 'vlmrun'", editable = "livekit-plugins/livekit-plugins-vlmrun" },
     { name = "livekit-plugins-xai", marker = "extra == 'xai'", editable = "livekit-plugins/livekit-plugins-xai" },
     { name = "livekit-plugins-zoom-ai", marker = "extra == 'zoom-ai'", editable = "livekit-plugins/livekit-plugins-zoom-ai" },
-    { name = "livekit-protocol", specifier = "==1.1.32" },
+    { name = "livekit-protocol", specifier = "==2.0.1" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.2,<3" },
     { name = "nest-asyncio", specifier = ">=1.6.0" },
     { name = "numpy", specifier = ">=1.26.0" },
@@ -2551,11 +2571,11 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "watchfiles", specifier = ">=1.0" },
 ]
-provides-extras = ["anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "browser", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "fireworksai", "fishaudio", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "moss", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "simli", "simplismart", "smallestai", "soniox", "spatius", "speechify", "speechmatics", "spitch", "synthesia", "tavus", "thunderphone", "trugen", "turn-detector", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
+provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "browser", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "moss", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
-version = "1.2.2"
+version = "2.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2566,9 +2586,9 @@ dependencies = [
     { name = "pyjwt" },
     { name = "types-protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/18/0c/a6ced29213cf99f868b8456157a9778294336d2aa53e83cc790b4ed2a364/livekit_api-1.2.2.tar.gz", hash = "sha256:689753198dfefe58b007581fcce09e1089b2ad80adb3f9445798e55abdc9a264", size = 23116, upload-time = "2026-10-16T03:34:58.584Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/91/3d59e712481fe8da8c7b6420655af4e405b05efa4d993e75817652c0a91e/livekit_api-2.0.1.tar.gz", hash = "sha256:7c6fba7f3a145c8f81481b43246c2d74110b7f3573d73288666935354d9b8427", size = 23734, upload-time = "2026-11-18T08:04:48.092Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/39/d103c5314fb508832a5abc92b8b3394cb50f79cd07aac350bf5a6e7c9c3a/livekit_api-1.2.2-py3-none-any.whl", hash = "sha256:64f82ed90aaef2dc982dbc7f9dcda6f5dc958928ce77ef2b582459d8e2c87b6b", size = 28806, upload-time = "2026-10-16T03:34:57.178Z" },
+    { url = "https://files.pythonhosted.org/packages/12/60/0a0616935560afa982a6b0e61fd065080faba6c9011af78f951979e73969/livekit_api-2.0.1-py3-none-any.whl", hash = "sha256:f843e727fe72bf6005ffec2506fc46a9aa5247c1509288f36182e77bedf929c6", size = 29531, upload-time = "2026-11-18T08:04:46.899Z" },
 ]
 
 [[package]]
@@ -2735,7 +2755,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
-    { name = "livekit-plugins-ai-coustics", specifier = "~=0.3" },
+    { name = "livekit-plugins-ai-coustics", specifier = "~=0.3.5" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
 ]
 
@@ -2845,20 +2865,30 @@ wheels = [
 
 [[package]]
 name = "livekit-plugins-ai-coustics"
-version = "0.3.0"
+version = "0.3.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "livekit" },
     { name = "livekit-agents" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/80/feed50c8495f2293db95a35d72aacef4ce1f2cd21113e093ac910ffa4395/livekit_plugins_ai_coustics-0.3.0.tar.gz", hash = "sha256:7019c9035aad8e015f58da6818381bbbc5f2c083ce44ab0303aee4911a866a82", size = 19089, upload-time = "2026-06-15T20:53:31.878Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/86/d7/c8db6ed1052160b43bd0c08750f13cbe8d0c20d8d181a7a54a1b33c40650/livekit_plugins_ai_coustics-0.3.5.tar.gz", hash = "sha256:75c023ce0eb632fea484bbed4fae830bd69954509f836a13bf831bacca1c1323", size = 19433, upload-time = "2026-10-19T23:09:21.252Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/41/651d29485a2ba9e844b55d48959d97e309214942038c2042bcfa700e538d/livekit_plugins_ai_coustics-0.3.0-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:4ac73a46722b59232bbb1d1db86d342bfa77fc74395d5b01d665d2aa6bb4980e", size = 70523160, upload-time = "2026-06-15T20:53:15.066Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/cd/ddd92898aa0f269b21b0aaf18f77ece9d8a8b00bcb2af47fd44eedf690bf/livekit_plugins_ai_coustics-0.3.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:4e50f2d03734d500cfe41a9fa11b74a94a5894b6869c41a7cef679c5b4b24efa", size = 70699868, upload-time = "2026-06-15T20:53:18.76Z" },
-    { url = "https://files.pythonhosted.org/packages/43/15/eb48d2e662a08667f4526d3181097f900b9088e78028d9742114d8b4d729/livekit_plugins_ai_coustics-0.3.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0d78a4e48d80c09b0a9e192115f850891813589cde8090d36b745bd4e3312bf3", size = 70398515, upload-time = "2026-06-15T20:53:22.37Z" },
-    { url = "https://files.pythonhosted.org/packages/ed/c0/9ddfd240baccca55021a0cb2622968ae0b7041a570aed1b4ce792a6b0f29/livekit_plugins_ai_coustics-0.3.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:4e70be41a4988d9344516fb5f3f64d9cab369a93bd94135226f0c903863da150", size = 70742569, upload-time = "2026-06-15T20:53:25.877Z" },
-    { url = "https://files.pythonhosted.org/packages/13/da/12b27e79ac14f29e4f732b7c3a665604bf0e34830802d9658fa679ca04a5/livekit_plugins_ai_coustics-0.3.0-cp310-abi3-win_amd64.whl", hash = "sha256:3940b252fb8a278ea7455144629cbb8283f8927b99125327492efe6cde74c8fd", size = 70087927, upload-time = "2026-06-15T20:53:29.37Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/b2/5fbd479f75116b990972b30622cafc2f43dab8b83470c71f8a9b01b9df85/livekit_plugins_ai_coustics-0.3.5-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:e564991733e706217aaa27881519b484c43f9eadd5fdced51af0573247033d62", size = 70499448, upload-time = "2026-10-19T23:08:58.15Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/65/baf17fad9ce51b52094d0a234329dc89e4e74d968fccb85828e923884ae0/livekit_plugins_ai_coustics-0.3.5-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:b5d292a65c67b7b1da788ac1d5f5a52a82b5a4e1281e5fd5906504ef563a4044", size = 70642406, upload-time = "2026-10-19T23:09:03.332Z" },
+    { url = "https://files.pythonhosted.org/packages/75/7b/2a741357dc617c453252a3ae727333bbb81ae0655b16b8471604325690ee/livekit_plugins_ai_coustics-0.3.5-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:173548c9fcf4fd874cfaabd274e9c762a90ccc768b9ac1f4619ba2825913b6f6", size = 70358207, upload-time = "2026-10-19T23:09:08.765Z" },
+    { url = "https://files.pythonhosted.org/packages/25/94/1825e84acfd721263c551aa49fd4738d94ab13953e1b68b9982b3e9fb99e/livekit_plugins_ai_coustics-0.3.5-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:1ce1564f1c23770273783e224c99c9080f142ceec47a6e3b31f4d97612057b59", size = 70735781, upload-time = "2026-10-19T23:09:13.479Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/7a/e90d6f1dc988b4fd7de331b4d818564577ec5ac8a563c34a51e873e95bd3/livekit_plugins_ai_coustics-0.3.5-cp310-abi3-win_amd64.whl", hash = "sha256:93752673639300dc83f3bcf72d00cb8a8d29682fcb569dab88b8da1039d03be9", size = 70312999, upload-time = "2026-10-19T23:09:18.536Z" },
 ]
+
+[[package]]
+name = "livekit-plugins-aircaps"
+source = { editable = "livekit-plugins/livekit-plugins-aircaps" }
+dependencies = [
+    { name = "livekit-agents" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-anam"
@@ -3202,6 +3232,20 @@ requires-dist = [
 ]
 
 [[package]]
+name = "livekit-plugins-finesse"
+source = { editable = "livekit-plugins/livekit-plugins-finesse" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "livekit-agents" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp" },
+    { name = "livekit-agents", editable = "livekit-agents" },
+]
+
+[[package]]
 name = "livekit-plugins-fireworksai"
 source = { editable = "livekit-plugins/livekit-plugins-fireworksai" }
 dependencies = [
@@ -3263,6 +3307,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "httpx2" },
     { name = "livekit-agents" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -3273,6 +3318,7 @@ requires-dist = [
     { name = "google-genai", marker = "python_full_version >= '3.10'", specifier = ">=3.2.0" },
     { name = "httpx2", specifier = ">=2.12,<3" },
     { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "websockets", specifier = ">=13.0.0,<18" },
 ]
 
 [[package]]
@@ -3675,7 +3721,7 @@ dependencies = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.8.0" },
     { name = "livekit-agents", editable = "livekit-agents" },
-    { name = "phonic", specifier = ">=0.33.4" },
+    { name = "phonic", specifier = ">=0.33.9" },
     { name = "websockets", specifier = ">=11.0" },
 ]
 
@@ -3747,8 +3793,8 @@ requires-dist = [
     { name = "livekit-agents", extras = ["codecs"], editable = "livekit-agents" },
     { name = "protobuf", specifier = ">=5.29.6" },
     { name = "rime-api", specifier = ">=0.3.0" },
-    { name = "rimelabs-sdk", marker = "python_full_version >= '3.11' and extra == 'realtime'", specifier = ">=0.1.0a29" },
-    { name = "rimelabs-sdk", marker = "python_full_version >= '3.11' and extra == 'stt'", specifier = ">=0.1.0a29" },
+    { name = "rimelabs-sdk", marker = "python_full_version >= '3.11' and extra == 'realtime'", specifier = ">=0.1.0a30" },
+    { name = "rimelabs-sdk", marker = "python_full_version >= '3.11' and extra == 'stt'", specifier = ">=0.1.0a30" },
 ]
 provides-extras = ["realtime", "stt"]
 
@@ -3809,6 +3855,20 @@ requires-dist = [
 ]
 
 [[package]]
+name = "livekit-plugins-silma"
+source = { editable = "livekit-plugins/livekit-plugins-silma" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "numpy", specifier = ">=1.26" },
+]
+
+[[package]]
 name = "livekit-plugins-simli"
 source = { editable = "livekit-plugins/livekit-plugins-simli" }
 dependencies = [
@@ -3857,6 +3917,20 @@ dependencies = [
 requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
+name = "livekit-plugins-spatialreal-ai"
+source = { editable = "livekit-plugins/livekit-plugins-spatialreal-ai" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "spatialreal" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "spatialreal", specifier = ">=0.2.1" },
+]
+
+[[package]]
 name = "livekit-plugins-spatius"
 source = { editable = "livekit-plugins/livekit-plugins-spatius" }
 dependencies = [
@@ -3892,6 +3966,7 @@ source = { editable = "livekit-plugins/livekit-plugins-speechmatics" }
 dependencies = [
     { name = "livekit-agents" },
     { name = "speechmatics-agent-stt" },
+    { name = "speechmatics-rt" },
     { name = "speechmatics-voice" },
 ]
 
@@ -3899,6 +3974,7 @@ dependencies = [
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
     { name = "speechmatics-agent-stt", specifier = "~=0.3.0" },
+    { name = "speechmatics-rt", specifier = ">=1.1.1,<2" },
     { name = "speechmatics-voice", specifier = ">=0.2.8" },
 ]
 
@@ -3914,6 +3990,20 @@ dependencies = [
 requires-dist = [
     { name = "livekit-agents", extras = ["codecs"], editable = "livekit-agents" },
     { name = "spitch", specifier = ">=1.47.0" },
+]
+
+[[package]]
+name = "livekit-plugins-stepfun"
+source = { editable = "livekit-plugins/livekit-plugins-stepfun" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "livekit-agents", extra = ["codecs"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10" },
+    { name = "livekit-agents", extras = ["codecs"], editable = "livekit-agents" },
 ]
 
 [[package]]
@@ -3965,16 +4055,6 @@ requires-dist = [
     { name = "livekit-agents", extras = ["codecs"], editable = "livekit-agents" },
     { name = "livekit-plugins-openai", editable = "livekit-plugins/livekit-plugins-openai" },
 ]
-
-[[package]]
-name = "livekit-plugins-trugen"
-source = { editable = "livekit-plugins/livekit-plugins-trugen" }
-dependencies = [
-    { name = "livekit-agents" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-turn-detector"
@@ -4089,15 +4169,15 @@ requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-protocol"
-version = "1.1.32"
+version = "2.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "protobuf" },
     { name = "types-protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3f/09/3fa7a365894c444773f32e9ef483b0c9e4642891c77b85174d130165a308/livekit_protocol-1.1.32.tar.gz", hash = "sha256:2b2af25d16e65da64b9b16fec8d773a66107bf9c22db58d1ede5f156f42c98a7", size = 135835, upload-time = "2026-11-14T01:13:57.329Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/91/a82699753877b7a8278a64eb01e207c1c4ff504181ee07f28d3275b9b8de/livekit_protocol-2.0.1.tar.gz", hash = "sha256:4e81b7f416302e9cbecd986f802be212df54eb9be522a9fea991bc2d1c6bda7a", size = 136019, upload-time = "2026-11-16T04:17:46.782Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d3/9c/028db5523b4434f98a96079fe5bef51919e290d5ada830c207aec01db7f9/livekit_protocol-1.1.32-py3-none-any.whl", hash = "sha256:f86e104b7a84e743f7e382892d781df4f103eefdbfb24520359158f9c427e032", size = 163639, upload-time = "2026-11-14T01:13:55.948Z" },
+    { url = "https://files.pythonhosted.org/packages/56/90/a847d7b9b23fb8679d8afb476ca192440fb0ad3a71130f9bf4c6dc0cfa53/livekit_protocol-2.0.1-py3-none-any.whl", hash = "sha256:b9c2e647b7863be74d8320093c991b6f23610638ea83392054d2ac1804bba903", size = 163861, upload-time = "2026-11-16T04:17:45.138Z" },
 ]
 
 [[package]]
@@ -4375,7 +4455,7 @@ realtime = [
 
 [[package]]
 name = "moss"
-version = "1.25.0"
+version = "1.28.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -4384,9 +4464,9 @@ dependencies = [
     { name = "inferedge-moss-core" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5a/1b/045a8a21faf1b7be08d8872e958b65e28764ffaf928f27050993b8444a75/moss-1.25.0.tar.gz", hash = "sha256:47df8e558f8c3512f3babb776eb0ae186df1e136a741f6c4180aa7cc9da8f324", size = 83356, upload-time = "2026-11-17T03:13:32.914Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/10/50/99facdc4edfaccb26d2cc9f4b50bc206c27fee61eb154aed37a361558cc4/moss-1.28.0.tar.gz", hash = "sha256:43d74f2bdee0300c14331db95461fd1c4114c33e470cbdb871d792c745c85ec1", size = 91709, upload-time = "2026-12-01T05:38:56.352Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/03/3a/2c476f30261105b83f27e1db0f6ce7cedbcb274a983c6528383c16f976fe/moss-1.25.0-py3-none-any.whl", hash = "sha256:a2732d13bdf2bab5c5e3efa1d04779630819672c3cc1581d3fe34ca30c698845", size = 62949, upload-time = "2026-11-17T03:13:31.444Z" },
+    { url = "https://files.pythonhosted.org/packages/70/39/3886c7ca9178c63e92a306d52af62cf34c403b9717847b5a59b354562729/moss-1.28.0-py3-none-any.whl", hash = "sha256:b42f6b077087e6210b0116c8804a284d7fac41a66ab49e7b1dec298cfe44a3d0", size = 67872, upload-time = "2026-12-01T05:38:55.353Z" },
 ]
 
 [[package]]
@@ -5138,7 +5218,7 @@ wheels = [
 
 [[package]]
 name = "phonic"
-version = "0.33.4"
+version = "0.33.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -5147,9 +5227,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/15/2c6697c2469a24df47e20ad3ff128ec1261692f138cdca6133c35ae1cf66/phonic-0.33.4.tar.gz", hash = "sha256:f1763cc14f6eab65986f664058f80c90011b8aecab4dda53322a9ad3726f584b", size = 249379, upload-time = "2026-11-11T00:12:09.918Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/49/7aa861f6a8a430492eb41f4e10f8b6627875e0d8f6ac5d97a16fccf6e15d/phonic-0.33.9.tar.gz", hash = "sha256:c97c6b52ba4e7cc656600525ec0b358c00a4fd48f408175611eab75b40986410", size = 271470, upload-time = "2026-11-19T02:29:22.51Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/e1/af73f7ab45b9d457e99d3ffc7fa0bbd3d4f724cadf388e57331fc64d8f26/phonic-0.33.4-py3-none-any.whl", hash = "sha256:d07d3af2088abf96af025ed2ea681c23df7bc833df3609520d40c695d4e24826", size = 527758, upload-time = "2026-11-11T00:12:08.163Z" },
+    { url = "https://files.pythonhosted.org/packages/59/51/d377b519897f49dd92f1fd2e6510635110c50497e5c97a9114620a0b8371/phonic-0.33.9-py3-none-any.whl", hash = "sha256:0b7d73c9382267c586c8bc9e709840282d711bc0b4e5022aecc240aed3bdcc8c", size = 567764, upload-time = "2026-11-19T02:29:20.775Z" },
 ]
 
 [[package]]
@@ -6005,7 +6085,7 @@ wheels = [
 
 [[package]]
 name = "rimelabs-sdk"
-version = "0.1.0a29"
+version = "0.1.0a30"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "audioop-lts", marker = "python_full_version >= '3.13'" },
@@ -6014,9 +6094,9 @@ dependencies = [
     { name = "rime-api" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/14/c3/8f3d9ef51a88af4eed8486d1cacc883633a1212936d0689a633effedcf67/rimelabs_sdk-0.1.0a29.tar.gz", hash = "sha256:d7c3b3af429e598b2743a842623de25f740db0b23d914c7c98600e713abfd2e1", size = 243865, upload-time = "2026-11-03T19:12:13.088Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/09/18/a8992bc3b3d90f4e3b301a6997e7eab6d421be50c9991f0f7547d613e6a6/rimelabs_sdk-0.1.0a30.tar.gz", hash = "sha256:733c636f5c28d283ed4ced5fda40751bcff0102332a86273b3645938a042fc74", size = 252431, upload-time = "2026-11-12T06:54:28.674Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c8/b6/dc92855616eba08397f8b1c33c3ec658c7e7b0bbdd21454c8511b08dc849/rimelabs_sdk-0.1.0a29-py3-none-any.whl", hash = "sha256:05aa3bc074ab4ec1cf32a5a42eb1e118bb3294299c625a5b08870cdd42f886bd", size = 78733, upload-time = "2026-11-03T19:12:11.827Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/d5/12980acee6f6cd04a8189f3e0170797f8b893446675561b8ac370f0cf9cd/rimelabs_sdk-0.1.0a30-py3-none-any.whl", hash = "sha256:c43dfdf63f0d3101ef65da87ae0b9533e4e57e407cb353e274abe283d05a78c3", size = 83458, upload-time = "2026-11-12T06:54:27.188Z" },
 ]
 
 [[package]]
@@ -6418,6 +6498,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/71/c3/1b817965ac12dc002d7c9cd7dfffdd7d4fbf9b45763ef2ffe7b86ee94670/soupsieve-2.10.tar.gz", hash = "sha256:49e9380d7d2905463583bafe285e818c7366a9ed7b3aee221c1ac79c905d8bc0", size = 124337, upload-time = "2026-09-24T02:36:35.048Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/66/87/5ed59e1d0290564e2027ed066c52b059892c4637741337fc0967183c8d4d/soupsieve-2.10-py3-none-any.whl", hash = "sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502", size = 38019, upload-time = "2026-09-24T02:36:33.709Z" },
+]
+
+[[package]]
+name = "spatialreal"
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "nanoid" },
+    { name = "protobuf" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/42/e3/9db5bb9ffcce3cea0b0535b9cd34cb490c912c49e29c914d8c166413e66f/spatialreal-0.4.0.tar.gz", hash = "sha256:1aaad42a63770b27562afa03b0e376cdc20a7c8de421b5d3fa19cd3471573d27", size = 25156, upload-time = "2026-11-10T00:24:32.174Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a2/99/e11ea611a703a7919104919602479908f5975ce3fac0b38b1e724771cf37/spatialreal-0.4.0-py3-none-any.whl", hash = "sha256:48ef33add55b85a2065bf17425322741e8f5b83ff3e216508663d774335c0ac5", size = 30282, upload-time = "2026-11-10T00:24:30.625Z" },
 ]
 
 [[package]]

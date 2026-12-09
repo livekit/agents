@@ -84,6 +84,7 @@ from livekit.agents import APIConnectionError, APIError, io, llm, utils
 from livekit.agents.log import logger
 from livekit.agents.metrics import RealtimeModelMetrics, STTMetrics
 from livekit.agents.metrics.base import Metadata
+from livekit.agents.telemetry import trace_types
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -127,6 +128,9 @@ SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_VOICE = "marin"
+DEFAULT_MODEL = "gpt-realtime-2.1"
+# Azure selects the model by deployment, so preserve its existing session label.
+_AZURE_DEFAULT_MODEL = "gpt-realtime"
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
 
@@ -224,6 +228,10 @@ def _normalize_azure_client_event(event: dict[str, Any]) -> None:
             content_part["type"] = "text"
 
 
+# item ids take only letters, digits, "_" and "-"
+_UNHEARD_RESULTS_NOTE_ID = "lk_unheard_results_note"
+
+
 @dataclass
 class _RealtimeOptions:
     model: str
@@ -264,6 +272,7 @@ class _ResponseGeneration:
     function_ch: utils.aio.Chan[llm.FunctionCall]
 
     messages: dict[str, _MessageGeneration]
+    response_id: str
 
     _done_fut: asyncio.Future[None]
     _created_timestamp: float
@@ -351,7 +360,7 @@ class RealtimeModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
-        model: RealtimeModels | str = "gpt-realtime",
+        model: RealtimeModels | str = "gpt-realtime-2.1",
         voice: str = DEFAULT_VOICE,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         input_audio_transcription: NotGivenOr[
@@ -410,7 +419,7 @@ class RealtimeModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
-        model: str = "gpt-realtime",
+        model: NotGivenOr[str] = NOT_GIVEN,
         voice: str = DEFAULT_VOICE,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
         tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN,
@@ -441,7 +450,8 @@ class RealtimeModel(llm.RealtimeModel):
         Initialize a Realtime model client for OpenAI or Azure OpenAI.
 
         Args:
-            model (str): Realtime model name, e.g., "gpt-realtime".
+            model (str): Realtime model name. Defaults to "gpt-realtime-2.1" for OpenAI;
+                Azure keeps "gpt-realtime" because the deployment selects the model.
             voice (str): Voice used for audio responses. Defaults to "marin".
             modalities (list[Literal["text", "audio"]] | NotGiven): Modalities to enable. Defaults to ["text", "audio"] if not provided.
             tool_choice (llm.ToolChoice | None | NotGiven): Tool selection policy for responses.
@@ -452,7 +462,7 @@ class RealtimeModel(llm.RealtimeModel):
             speed (float | NotGiven): Audio playback speed multiplier.
             tracing (Tracing | None | NotGiven): Tracing configuration for OpenAI Realtime.
             truncation (RealtimeTruncation | None | NotGiven): Truncation configuration for OpenAI Realtime.
-            reasoning (RealtimeReasoning | None | NotGiven): Reasoning config for reasoning-capable models (e.g. ``gpt-realtime-2``), e.g. ``RealtimeReasoning(effort="low")``.
+            reasoning (RealtimeReasoning | None | NotGiven): Reasoning config for reasoning-capable models (e.g. ``gpt-realtime-2.1``), e.g. ``RealtimeReasoning(effort="low")``.
             api_key (str | None): OpenAI API key. If None and not using Azure, read from OPENAI_API_KEY.
             http_session (aiohttp.ClientSession | None): Optional shared HTTP session.
             azure_deployment (str | None): Azure deployment name. Presence of any Azure-specific option enables Azure mode.
@@ -491,12 +501,12 @@ class RealtimeModel(llm.RealtimeModel):
         api_version: str | None = kwargs.get("api_version") or os.getenv("OPENAI_API_VERSION")
         if kwargs.get("api_version"):
             logger.warning(
-                "The `api_version` parameter is deprecated and will be removed on April 30, 2026."
+                "the `api_version` parameter is deprecated and will be removed on April 30, 2026"
             )
         elif os.getenv("OPENAI_API_VERSION"):
             logger.warning(
-                "The OPENAI_API_VERSION environment variable is deprecated and will be removed "
-                "on April 30, 2026."
+                "the OPENAI_API_VERSION environment variable is deprecated and will be removed "
+                "on April 30, 2026"
             )
 
         modalities = modalities if is_given(modalities) else ["text", "audio"]
@@ -521,6 +531,9 @@ class RealtimeModel(llm.RealtimeModel):
         is_azure = (
             api_version is not None or entra_token is not None or azure_deployment is not None
         )
+        resolved_model = (
+            model if is_given(model) else _AZURE_DEFAULT_MODEL if is_azure else DEFAULT_MODEL
+        )
 
         api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if api_key is None and not is_azure:
@@ -544,7 +557,7 @@ class RealtimeModel(llm.RealtimeModel):
                 base_url_val = os.getenv("OPENAI_BASE_URL", OPENAI_BASE_URL)
 
         self._opts = _RealtimeOptions(
-            model=model,
+            model=resolved_model,
             voice=voice,
             tool_choice=tool_choice or None,
             modalities=modalities,
@@ -688,13 +701,13 @@ class RealtimeModel(llm.RealtimeModel):
         """
         if kwargs.get("api_version"):
             logger.warning(
-                "The `api_version` parameter in `with_azure` is deprecated and will be removed "
-                "on April 30, 2026."
+                "the `api_version` parameter in `with_azure` is deprecated and will be removed "
+                "on April 30, 2026"
             )
         elif os.getenv("OPENAI_API_VERSION"):
             logger.warning(
-                "The OPENAI_API_VERSION environment variable is deprecated and will be removed "
-                "on April 30, 2026."
+                "the OPENAI_API_VERSION environment variable is deprecated and will be removed "
+                "on April 30, 2026"
             )
 
         api_key = api_key or os.getenv("AZURE_OPENAI_API_KEY")
@@ -812,8 +825,16 @@ class RealtimeModel(llm.RealtimeModel):
                 # server-side turn detection isn't force-synced back on by an unrelated update
                 turn_detection=self._opts.turn_detection if is_given(turn_detection) else NOT_GIVEN,
                 tool_choice=tool_choice,
-                input_audio_transcription=self._opts.input_audio_transcription,
-                input_audio_noise_reduction=self._opts.input_audio_noise_reduction,
+                input_audio_transcription=(
+                    self._opts.input_audio_transcription
+                    if is_given(input_audio_transcription)
+                    else NOT_GIVEN
+                ),
+                input_audio_noise_reduction=(
+                    self._opts.input_audio_noise_reduction
+                    if is_given(input_audio_noise_reduction)
+                    else NOT_GIVEN
+                ),
                 max_response_output_tokens=max_response_output_tokens,
                 speed=speed,
                 tracing=tracing,
@@ -988,8 +1009,11 @@ class RealtimeSession(
 
         async def _reconnect() -> None:
             logger.debug(
-                f"reconnecting to {self._realtime_model._provider_label}",
-                extra={"max_session_duration": self._opts.max_session_duration},
+                "reconnecting to realtime provider",
+                extra={
+                    "provider": self._realtime_model._provider_label,
+                    "max_session_duration_s": self._opts.max_session_duration,
+                },
             )
 
             events: list[RealtimeClientEvent | dict[str, Any]] = []
@@ -1053,7 +1077,10 @@ class RealtimeSession(
             self._discarded_event_ids.clear()
             self._close_current_generation("session reconnection")
 
-            logger.debug(f"reconnected to {self._realtime_model._provider_label}")
+            logger.debug(
+                "reconnected to realtime provider",
+                extra={"provider": self._realtime_model._provider_label},
+            )
             self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
 
         reconnecting = False
@@ -1082,9 +1109,14 @@ class RealtimeSession(
 
                         retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
                         logger.warning(
-                            f"{self._realtime_model._provider_label} connection failed, retrying in {retry_interval}s",
+                            "realtime provider connection failed; retrying",
                             exc_info=e,
-                            extra={"attempt": num_retries, "max_retries": max_retries},
+                            extra={
+                                "attempt": num_retries,
+                                "max_retries": max_retries,
+                                "provider": self._realtime_model._provider_label,
+                                "retry_interval_s": retry_interval,
+                            },
                         )
                         await asyncio.sleep(retry_interval)
                     num_retries += 1
@@ -1107,7 +1139,7 @@ class RealtimeSession(
         url, headers = self._create_ws_url_and_headers()
 
         if lk_oai_debug:
-            logger.debug(f"connecting to Realtime API: {url}")
+            logger.debug("connecting to realtime API", extra={"url": url})
 
         t0 = time.perf_counter()
         try:
@@ -1284,7 +1316,8 @@ class RealtimeSession(
                         self._handle_error(RealtimeErrorEvent.construct(**event))
                     elif lk_oai_debug:
                         logger.debug(
-                            f"unhandled event: {event['type']}", extra={"lk.pii.event": event}
+                            "ignored an unhandled realtime event",
+                            extra={"lk.pii.event": event, "event_type": event["type"]},
                         )
                 except Exception as e:
                     # terminal server errors (e.g. insufficient_quota) must break the recv
@@ -1296,10 +1329,9 @@ class RealtimeSession(
                         event["delta"] = event["delta"][:10] + "..."
                     logger.exception("failed to handle event", extra={"lk.pii.event": event})
 
-        tasks: list[asyncio.Task[Any]] = [
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_send_task(), name="_send_task"),
-        ]
+        recv_task = asyncio.create_task(_recv_task(), name="_recv_task")
+        send_task = asyncio.create_task(_send_task(), name="_send_task")
+        tasks: list[asyncio.Task[Any]] = [recv_task, send_task]
         wait_reconnect_task: asyncio.Task | None = None
         if self._opts.max_session_duration is not None:
             wait_reconnect_task = asyncio.create_task(
@@ -1325,7 +1357,20 @@ class RealtimeSession(
                     if wait_reconnect_task in done and isinstance(
                         self._current_generation, _ResponseGeneration
                     ):
-                        await self._current_generation._done_fut
+                        # a response created during the wait replaces the awaited one, and a
+                        # connection that ends never finishes it, so watch the socket too
+                        while (
+                            isinstance(generation := self._current_generation, _ResponseGeneration)
+                            and not generation._done_fut.done()
+                        ):
+                            await asyncio.wait(
+                                [generation._done_fut, recv_task, send_task],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if ended := [task for task in (recv_task, send_task) if task.done()]:
+                                for task in ended:
+                                    task.result()
+                                break
                         closing = True
                     break
 
@@ -1572,8 +1617,11 @@ class RealtimeSession(
             # a rejected item is not worth failing the turn over
             if rejected := [str(r) for r in results if isinstance(r, BaseException)]:
                 logger.warning(
-                    f"{self._realtime_model._provider_label} rejected part of a chat context update",  # noqa: E501
-                    extra={"errors": rejected},
+                    "realtime provider rejected part of a chat context update",
+                    extra={
+                        trace_types.ATTR_LK_ERRORS: rejected,
+                        "provider": self._realtime_model._provider_label,
+                    },
                 )
 
     def _create_update_chat_ctx_events(
@@ -1641,6 +1689,17 @@ class RealtimeSession(
 
         return events
 
+    async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
+        # the server deletes items, so a note replaces the one before it instead of piling up
+        for ctx in (chat_ctx, model_ctx):
+            if (idx := ctx.index_by_id(_UNHEARD_RESULTS_NOTE_ID)) is not None:
+                ctx.items.pop(idx)
+        msg = chat_ctx.add_message(id=_UNHEARD_RESULTS_NOTE_ID, role="system", content=[note])
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
+
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         async with self._update_fnc_ctx_lock:
             ev = self._create_tools_update_event(tools)
@@ -1678,8 +1737,11 @@ class RealtimeSession(
                 continue  # currently only xAI supports ProviderTools
             else:
                 logger.error(
-                    f"{self._realtime_model._provider_label} doesn't support this tool type",
-                    extra={"tool": tool},
+                    "realtime provider does not support this tool type; skipping it",
+                    extra={
+                        "provider": self._realtime_model._provider_label,
+                        "tool_type": type(tool).__name__,
+                    },
                 )
                 continue
 
@@ -1688,8 +1750,8 @@ class RealtimeSession(
                 oai_tools.append(session_tool)
             except ValidationError:
                 logger.error(
-                    f"{self._realtime_model._provider_label} doesn't support this tool",
-                    extra={"tool": tool_desc},
+                    "realtime provider does not support this tool; skipping it",
+                    extra={"provider": self._realtime_model._provider_label},
                 )
                 continue
 
@@ -1870,6 +1932,17 @@ class RealtimeSession(
         self._msg_ch.close()
         await self._main_atask
 
+    def _generation_for(self, response_id: str | None) -> _ResponseGeneration | None:
+        """The current generation, or None for an event of a discarded or replaced response."""
+        generation = self._current_generation
+        if isinstance(generation, _DiscardedGeneration):
+            return None
+        if generation is None:
+            raise RuntimeError(f"event of response {response_id} with no response in progress")
+        if response_id and response_id != generation.response_id:
+            return None
+        return generation
+
     def _close_current_generation(self, reason: str | None = None) -> None:
         """Close all channels and resolve _done_fut for the current generation.
 
@@ -1897,7 +1970,7 @@ class RealtimeSession(
         self._current_generation = None
 
         if reason:
-            logger.warning(f"in-progress generation discarded due to {reason}")
+            logger.warning("discarded in-progress generation", extra={"reason": reason})
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         if self._input_resampler:
@@ -1923,9 +1996,10 @@ class RealtimeSession(
     def _handle_input_audio_buffer_speech_started(
         self, event: InputAudioBufferSpeechStartedEvent
     ) -> None:
+        started_at = time.time()
         if event.item_id:
-            self._input_speech_started_at[event.item_id] = time.time()
-        self.emit("input_speech_started", llm.InputSpeechStartedEvent())
+            self._input_speech_started_at[event.item_id] = started_at
+        self.emit("input_speech_started", llm.InputSpeechStartedEvent(started_at=started_at))
 
     def _handle_input_audio_buffer_speech_stopped(
         self, _: InputAudioBufferSpeechStoppedEvent
@@ -1954,10 +2028,13 @@ class RealtimeSession(
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
 
+        # one response runs at a time: end a previous one whose response.done is still in flight
+        self._close_current_generation("response.created before the previous response.done")
         self._current_generation = _ResponseGeneration(
             message_ch=utils.aio.Chan(),
             function_ch=utils.aio.Chan(),
             messages={},
+            response_id=event.response.id,
             _created_timestamp=time.time(),
             _done_fut=asyncio.Future(),
         )
@@ -1974,14 +2051,13 @@ class RealtimeSession(
                 generation_ev.user_initiated = True
                 fut.set_result(generation_ev)
             else:
-                logger.warning("response of generate_reply received after it's timed out.")
+                logger.warning("response of generate_reply received after it's timed out")
 
         self.emit("generation_created", generation_ev)
 
     def _handle_response_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -1998,7 +2074,7 @@ class RealtimeSession(
                 item_generation.audio_ch.close()
                 item_generation.modalities.set_result(["text"])
 
-            self._current_generation.message_ch.send_nowait(
+            generation.message_ch.send_nowait(
                 llm.MessageGeneration(
                     message_id=item_id,
                     text_stream=item_generation.text_ch,
@@ -2006,12 +2082,11 @@ class RealtimeSession(
                     modalities=item_generation.modalities,
                 )
             )
-            self._current_generation.messages[item_id] = item_generation
+            generation.messages[item_id] = item_generation
 
     def _handle_response_content_part_added(self, event: ResponseContentPartAddedEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item_id
         assert item_id is not None, "item_id is None"
         item_type = event.part.type
@@ -2019,11 +2094,12 @@ class RealtimeSession(
 
         if item_type == "text" and self._realtime_model.capabilities.audio_output:
             logger.warning(
-                f"Text response received from {self._realtime_model._provider_label} in audio modality."
+                "realtime provider returned text in audio mode",
+                extra={"provider": self._realtime_model._provider_label},
             )
 
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._current_generation.messages[item_id].modalities.set_result(
+            generation.messages[item_id].modalities.set_result(
                 ["text"] if item_type == "text" else ["audio", "text"]
             )
 
@@ -2033,9 +2109,12 @@ class RealtimeSession(
         if event.previous_item_id and not self._remote_chat_ctx.get(event.previous_item_id):
             # the server can anchor to an item it just deleted; the item belongs at the tail
             logger.warning(
-                f"{self._realtime_model._provider_label} placed a chat history item after an "
-                "unknown item; appended it instead",
-                extra={"item_id": event.item.id, "previous_item_id": event.previous_item_id},
+                "realtime provider placed an item after an unknown item; appended it instead",
+                extra={
+                    "item_id": event.item.id,
+                    "previous_item_id": event.previous_item_id,
+                    "provider": self._realtime_model._provider_label,
+                },
             )
             event.previous_item_id = self._remote_chat_ctx.tail_id
 
@@ -2048,12 +2127,17 @@ class RealtimeSession(
             )
         except ValueError as e:
             logger.warning(
-                f"failed to insert item `{event.item.id}`: {str(e)}",
+                "failed to insert realtime item",
+                exc_info=e,
+                extra={"item_id": event.item.id},
             )
 
         if fut := self._item_create_future.pop(event.item.id, None):
             if fut.done():
-                logger.error(f"item create future for `{event.item.id}` was already settled")
+                logger.error(
+                    "realtime conversation item creation was already settled",
+                    extra={"item_id": event.item.id},
+                )
             else:
                 fut.set_result(None)
 
@@ -2067,12 +2151,17 @@ class RealtimeSession(
             self._remote_chat_ctx.delete(event.item_id)
         except ValueError as e:
             logger.warning(
-                f"failed to delete item `{event.item_id}`: {str(e)}",
+                "failed to delete realtime item",
+                exc_info=e,
+                extra={"item_id": event.item_id},
             )
 
         if fut := self._item_delete_future.pop(event.item_id, None):
             if fut.done():
-                logger.error(f"item delete future for `{event.item_id}` was already settled")
+                logger.error(
+                    "realtime conversation item deletion was already settled",
+                    extra={"item_id": event.item_id},
+                )
             else:
                 fut.set_result(None)
 
@@ -2132,8 +2221,11 @@ class RealtimeSession(
         self, event: ConversationItemInputAudioTranscriptionFailedEvent
     ) -> None:
         logger.error(
-            f"{self._realtime_model._provider_label} failed to transcribe input audio",
-            extra={"error": event.error},
+            "realtime provider failed to transcribe input audio",
+            extra={
+                trace_types.ATTR_LK_ERROR: event.error,
+                "provider": self._realtime_model._provider_label,
+            },
         )
 
         # close any open partial stream so consumers waiting for is_final don't hang
@@ -2197,16 +2289,12 @@ class RealtimeSession(
             self.emit("metrics_collected", stt_metrics)
 
     def _handle_response_text_delta(self, event: ResponseTextDeltaEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
-        item_generation = self._current_generation.messages[event.item_id]
-        if (
-            item_generation.audio_ch.closed
-            and self._current_generation._first_token_timestamp is None
-        ):
+        item_generation = generation.messages[event.item_id]
+        if item_generation.audio_ch.closed and generation._first_token_timestamp is None:
             # only if audio is not available
-            self._current_generation._first_token_timestamp = time.time()
+            generation._first_token_timestamp = time.time()
 
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             item_generation.text_ch.send_nowait(event.delta)
@@ -2218,9 +2306,8 @@ class RealtimeSession(
         assert self._current_generation is not None, "current_generation is None"
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.get("response_id"))) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
 
         item_id = event["item_id"]
         delta = event["delta"]
@@ -2228,18 +2315,17 @@ class RealtimeSession(
         if (start_time := event.get("start_time")) is not None:
             delta = io.TimedString(delta, start_time=start_time)
 
-        item_generation = self._current_generation.messages[item_id]
+        item_generation = generation.messages[item_id]
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             item_generation.text_ch.send_nowait(delta)
         item_generation.audio_transcript += delta
 
     def _handle_response_audio_delta(self, event: ResponseAudioDeltaEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
-        item_generation = self._current_generation.messages[event.item_id]
-        if self._current_generation._first_token_timestamp is None:
-            self._current_generation._first_token_timestamp = time.time()
+        item_generation = generation.messages[event.item_id]
+        if generation._first_token_timestamp is None:
+            generation._first_token_timestamp = time.time()
 
         if not item_generation.modalities.done():
             item_generation.modalities.set_result(["audio", "text"])
@@ -2272,9 +2358,8 @@ class RealtimeSession(
         ):
             remote_item.item.arguments = event.item.arguments
 
-        if isinstance(self._current_generation, _DiscardedGeneration):
+        if (generation := self._generation_for(event.response_id)) is None:
             return
-        assert self._current_generation is not None, "current_generation is None"
         item_id = event.item.id
         assert item_id is not None, "item.id is None"
         item_type = event.item.type
@@ -2286,7 +2371,7 @@ class RealtimeSession(
             self._handle_function_call(event.item)
 
         elif item_type == "message":
-            item_generation = self._current_generation.messages[item_id]
+            item_generation = generation.messages[item_id]
             item_generation.text_ch.close()
             item_generation.audio_ch.close()
             if not item_generation.modalities.done():
@@ -2320,27 +2405,29 @@ class RealtimeSession(
         if self._current_generation is None:
             return  # OpenAI has a race condition where we could receive response.done without any previous response.created (This happens generally during interruption)  # noqa: E501
 
-        assert self._current_generation is not None, "current_generation is None"
+        # a response replaced by a newer one was closed when the newer one was created
+        if (generation := self._generation_for(event.response.id)) is None:
+            return
 
-        created_timestamp = self._current_generation._created_timestamp
-        first_token_timestamp = self._current_generation._first_token_timestamp
+        created_timestamp = generation._created_timestamp
+        first_token_timestamp = generation._first_token_timestamp
 
-        for generation in self._current_generation.messages.values():
-            if not generation.modalities.done():
-                generation.modalities.set_result(self._opts.modalities)
+        for message in generation.messages.values():
+            if not message.modalities.done():
+                message.modalities.set_result(self._opts.modalities)
 
-        for item_id, item_generation in self._current_generation.messages.items():
+        for item_id, item_generation in generation.messages.items():
             if (remote_item := self._remote_chat_ctx.get(item_id)) and isinstance(
                 remote_item.item, llm.ChatMessage
             ):
                 remote_item.item.content.append(item_generation.audio_transcript)
 
-        self._current_generation._close()
+        generation._close()
 
         # _done_fut only tells the reconnect branch of _run_ws that the generation ended.
         # _handle_response_done_but_not_complete reports a failed response.
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._current_generation._done_fut.set_result(None)
+            generation._done_fut.set_result(None)
 
         self._current_generation = None
 
@@ -2431,11 +2518,7 @@ class RealtimeSession(
                 status_type = status_details.type if status_details else None
                 status_reason = status_details.reason if status_details else None
             logger.debug(
-                "%s response done but not complete with status: %s (type=%s, reason=%s)",
-                provider_label,
-                event.response.status,
-                status_type,
-                status_reason,
+                "realtime provider response ended before completion",
                 extra={
                     "event_id": event.response.id,
                     "event_response_status": event.response.status,
@@ -2444,7 +2527,9 @@ class RealtimeSession(
                 },
             )
         else:
-            logger.debug("Unknown response status: %s", event.response.status)
+            logger.debug(
+                "unknown realtime response status", extra={"response_status": event.response.status}
+            )
 
     def _is_fatal_error(self, error: object | None) -> bool:
         return _is_fatal_error(error)
@@ -2480,8 +2565,8 @@ class RealtimeSession(
 
         provider_label = self._realtime_model._provider_label
         logger.error(
-            f"{provider_label} returned an error: {event.error}",
-            extra={"error": event.error},
+            "realtime provider returned an error",
+            extra={trace_types.ATTR_LK_ERROR: event.error, "provider": provider_label},
         )
         recoverable = not self._is_fatal_error(event.error)
         error = APIError(

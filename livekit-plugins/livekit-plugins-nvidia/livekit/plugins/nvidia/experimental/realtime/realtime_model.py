@@ -249,7 +249,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
         pass  # Full-duplex, continuous streaming
 
     def commit_user_turn(self) -> None:
-        logger.warning("commit_user_turn is not supported by PersonaPlex.")
+        logger.warning("commit_user_turn is not supported by PersonaPlex")
 
     def clear_audio(self) -> None:
         pass  # No server-side audio buffer
@@ -262,7 +262,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.debug("truncate is not supported by PersonaPlex.")
+        logger.debug("truncate is not supported by PersonaPlex")
 
     # -- Public API: updates --
 
@@ -273,10 +273,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         self._chat_ctx = chat_ctx.copy()
-        logger.debug("PersonaPlex does not support dynamic chat context updates.")
+        logger.debug("PersonaPlex does not support dynamic chat context updates")
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
-        logger.debug("PersonaPlex does not support tools.")
+        logger.debug("PersonaPlex does not support tools")
 
     def update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN) -> None:
         pass
@@ -355,7 +355,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
                 self._closing = False
                 retry_delay = INITIAL_RETRY_DELAY  # reset on successful connect
 
-                logger.info(f"Connected to PersonaPlex server at {self._opts.base_url}")
+                logger.debug(
+                    "connected to the PersonaPlex server", extra={"lk.pii.url": self._opts.base_url}
+                )
 
                 send_task = asyncio.create_task(self._send_task(ws_conn), name="_send_task")
                 recv_task = asyncio.create_task(self._recv_task(ws_conn), name="_recv_task")
@@ -390,7 +392,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
                     )
 
             except Exception as e:
-                logger.error(f"PersonaPlex WebSocket error: {e}", exc_info=True)
+                logger.error("PersonaPlex WebSocket error", exc_info=True)
 
                 # Clean up any active generation and silence timer
                 if self._current_generation and not self._current_generation._done:
@@ -425,7 +427,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
                 if not is_recoverable or self._closed:
                     break
 
-                logger.debug(f"Retrying in {retry_delay:.1f}s")
+                logger.debug(
+                    "PersonaPlex connection failed, retrying", extra={"retry_delay_s": retry_delay}
+                )
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
 
@@ -477,9 +481,12 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
                         self._handle_text_token(payload)
 
                     else:
-                        logger.warning(f"Unknown PersonaPlex message type: 0x{msg_type:02x}")
+                        logger.debug(
+                            "ignored an unknown PersonaPlex message",
+                            extra={"message_type": msg_type},
+                        )
                 except Exception:
-                    logger.exception("Error handling PersonaPlex message")
+                    logger.exception("error handling PersonaPlex message")
 
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSED,
@@ -528,7 +535,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
                 with contextlib.suppress(utils.aio.channel.ChanClosed):
                     self._msg_ch.send_nowait(message)
         except (TypeError, ValueError) as e:
-            logger.warning(f"Skipping invalid audio frame in _encode_and_send: {e}")
+            logger.warning("skipping invalid PersonaPlex audio frame", exc_info=e)
 
     def _handle_audio_data(self, opus_payload: bytes) -> None:
         """Decode Opus audio from server and push to generation."""
@@ -566,7 +573,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
             self._reset_silence_timer()
 
         except Exception as e:
-            logger.error(f"Error processing audio data: {e}")
+            logger.debug("failed to process PersonaPlex audio frame", exc_info=e)
 
     def _handle_text_token(self, payload: bytes) -> None:
         """Handle text token from server."""
@@ -592,13 +599,13 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
             gen.output_text += text
 
         except Exception as e:
-            logger.error(f"Error processing text token: {e}")
+            logger.debug("failed to process PersonaPlex text token", exc_info=e)
 
     # -- Internal: generation lifecycle --
 
     def _start_new_generation(self) -> None:
         if self._current_generation and not self._current_generation._done:
-            logger.debug("Starting new generation while another is active. Finalizing previous.")
+            logger.debug("starting new generation while another is active. Finalizing previous")
             self._finalize_generation(interrupted=True)
 
         response_id = utils.shortuuid("personaplex-turn-")
@@ -630,7 +637,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
         )
         self.emit("generation_created", generation_ev)
 
-        logger.debug(f"Started generation {response_id}")
+        logger.debug("started PersonaPlex generation", extra={"response_id": response_id})
 
     def _finalize_generation(self, *, interrupted: bool = False) -> None:
         if not self._current_generation or self._current_generation._done:
@@ -724,7 +731,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["personaplex_server_event"]]):
 
     def _on_silence_timeout(self) -> None:
         if self._current_generation and not self._current_generation._done:
-            logger.debug("Silence detected, finalizing generation")
+            logger.debug("silence detected, finalizing generation")
             self._finalize_generation(interrupted=False)
 
     # -- Internal: audio resampling --
