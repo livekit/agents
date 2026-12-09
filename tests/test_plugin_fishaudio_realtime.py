@@ -97,18 +97,6 @@ def _response_created(session: RealtimeSession, response_id: str = "resp_1") -> 
     )
 
 
-def _arguments_done(session: RealtimeSession, call_id: str = "call_1") -> None:
-    session._on_fish_server_event(
-        {
-            "type": "response.function_call_arguments.done",
-            "item_id": "item_call",
-            "call_id": call_id,
-            "name": "get_weather",
-            "arguments": '{"city": "Vancouver"}',
-        }
-    )
-
-
 def _function_calls(generation: llm.GenerationCreatedEvent) -> list[llm.FunctionCall]:
     calls = []
     while True:
@@ -214,33 +202,20 @@ async def test_instructions_and_tools_updates_keep_only_what_the_server_reads(
     assert tool["parameters"]["required"] == ["city"]
 
 
-async def test_function_call_runs_when_its_arguments_are_done(open_session: Any) -> None:
+async def test_function_call_of_a_held_response_waits_for_the_one_speaking(
+    open_session: Any,
+) -> None:
     session = open_session()
     generations: list[llm.GenerationCreatedEvent] = []
     session.on("generation_created", generations.append)
-    _response_created(session)
+    _response_created(session, "resp_1")
+    _response_created(session, "resp_2")
 
-    _arguments_done(session)
-
-    calls = _function_calls(generations[0])
-    assert len(calls) == 1
-    assert calls[0].call_id == "call_1"
-    assert calls[0].name == "get_weather"
-    assert calls[0].arguments == '{"city": "Vancouver"}'
-
-
-async def test_function_call_announced_twice_runs_once(open_session: Any) -> None:
-    session = open_session()
-    generations: list[llm.GenerationCreatedEvent] = []
-    session.on("generation_created", generations.append)
-    _response_created(session)
-
-    _arguments_done(session)
     session._handle_response_output_item_done(
         ResponseOutputItemDoneEvent.construct(
             type="response.output_item.done",
             event_id="evt",
-            response_id="resp_1",
+            response_id="resp_2",
             output_index=0,
             item={
                 "type": "function_call",
@@ -252,15 +227,8 @@ async def test_function_call_announced_twice_runs_once(open_session: Any) -> Non
         )
     )
 
-    assert len(_function_calls(generations[0])) == 1
-
-
-async def test_function_call_outside_a_response_is_dropped(open_session: Any) -> None:
-    session = open_session()
-
-    _arguments_done(session)
-
-    assert session._delivered_call_ids == set()
+    assert len(generations) == 1
+    assert _function_calls(generations[0]) == []
 
 
 async def test_response_without_metadata_answers_the_waiting_generate_reply(

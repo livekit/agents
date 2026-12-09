@@ -6,7 +6,6 @@ this builds on the OpenAI plugin and overrides where the two differ:
 - Fish Audio settings travel in a ``fish`` block on ``session.update``.
 - A tool result continues the reply by itself, with no ``response.create`` after it. That
   next response can start before the one that called the tool has finished speaking.
-- A function call is complete on ``response.function_call_arguments.done``.
 - The server does not announce the items it adds to the conversation, and confirms the
   client's with ``conversation.item.created``.
 - ``response.created`` does not carry the metadata of the ``response.create`` it answers.
@@ -27,7 +26,6 @@ from openai.types.realtime import (
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
-    RealtimeConversationItemFunctionCall,
     RealtimeSessionCreateRequest,
     ResponseAudioDeltaEvent,
     ResponseAudioDoneEvent,
@@ -49,7 +47,6 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import is_given, shortuuid
 from livekit.plugins import openai
-from livekit.plugins.openai.realtime.realtime_model import _DiscardedGeneration
 
 from ..log import logger
 from ..models import RealtimeClock, RealtimeModels
@@ -165,7 +162,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def __init__(self, realtime_model: RealtimeModel) -> None:
         # set before super().__init__, which builds the first session.update
         self._fish_model: RealtimeModel = realtime_model
-        self._delivered_call_ids: set[str] = set()
         # the response being spoken, and the events of the ones that started before it ended
         self._active_response_id: str | None = None
         self._deferred_response_ids: set[str] = set()
@@ -248,8 +244,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         if event_type == "session.created":
             session_id = (event.get("session") or {}).get("id")
             logger.debug("Fish Audio realtime session created", extra={"session_id": session_id})
-        elif event_type == "response.function_call_arguments.done":
-            self._on_function_call_arguments_done(event)
         elif event_type == "input_audio_buffer.committed":
             item_id = event.get("item_id")
             if item_id:
@@ -315,36 +309,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             audio_end_ms=audio_end_ms,
             audio_transcript=audio_transcript,
         )
-
-    # -- function calls -------------------------------------------------------------------
-
-    def _on_function_call_arguments_done(self, event: dict[str, Any]) -> None:
-        if self._defer(event.get("response_id"), self._on_function_call_arguments_done, event):
-            return
-        generation = self._current_generation
-        if generation is None or isinstance(generation, _DiscardedGeneration):
-            return
-        call_id = event.get("call_id")
-        name = event.get("name")
-        if not call_id or not name:
-            logger.warning("Fish Audio sent a function call without a name or call id")
-            return
-        item = RealtimeConversationItemFunctionCall.construct(
-            type="function_call",
-            id=event.get("item_id") or call_id,
-            call_id=call_id,
-            name=name,
-            arguments=event.get("arguments") or "{}",
-        )
-        self._handle_function_call(item)
-
-    def _handle_function_call(self, item: RealtimeConversationItemFunctionCall) -> None:
-        # the call is announced twice (arguments.done and output_item.done): run it once
-        call_id = item.call_id or ""
-        if call_id in self._delivered_call_ids:
-            return
-        self._delivered_call_ids.add(call_id)
-        super()._handle_function_call(item)
 
     # -- responses ------------------------------------------------------------------------
 
