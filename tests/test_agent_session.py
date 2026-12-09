@@ -2361,6 +2361,8 @@ async def test_preemptive_generation(
     "preflight, final, expected",
     [
         ("hello how are you", "Hello, how are you?", True),
+        ("cómo estás", "¿Cómo estás?", True),
+        ("hola", "¡Hola!", True),
         ("مرحبا كيف حالك", "مرحبا، كيف حالك؟", True),
         ("نعم أريد الحجز", "نعم، أريد الحجز؛", True),
         ("آپ کیسے ہیں", "آپ کیسے ہیں۔", True),
