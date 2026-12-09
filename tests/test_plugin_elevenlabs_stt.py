@@ -375,6 +375,32 @@ async def test_commit_strategy_controls_connection_and_manual_flush(
     assert instance.capabilities.manual_flush is (expected == "manual")
 
 
+@pytest.mark.parametrize(
+    ("model", "strategy", "timestamp_options", "expected"),
+    [
+        ("scribe_v3_live", "turn_prediction", {}, True),
+        ("scribe_v3_live", "turn_prediction", {"include_timestamps": False}, False),
+        ("scribe_v3_live", "vad", {}, False),
+        ("scribe_v3_live", "manual", {}, False),
+        ("scribe_v2_realtime", "vad", {}, False),
+        ("scribe_v2_realtime", "vad", {"include_timestamps": True}, True),
+    ],
+)
+async def test_timestamp_setting_controls_connection_and_alignment(
+    model, strategy, timestamp_options, expected
+) -> None:
+    instance = elevenlabs_stt.STT(
+        api_key="test-key", model=model, commit_strategy=strategy, **timestamp_options
+    )
+    stream = _new_stream()
+    stream._opts = instance._opts
+
+    query = URL(await _connect_ws_url(stream)).query
+
+    assert query.get("include_timestamps") == ("true" if expected else None)
+    assert instance.capabilities.aligned_transcript == ("word" if expected else False)
+
+
 async def test_turn_prediction_passes_vad_fallback_options() -> None:
     options = {
         "vad_silence_threshold_secs": 2.0,
@@ -1389,6 +1415,7 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         await _wait_until(lambda: bool(ws.sent))
         if after_commit:
             ws.received.put_nowait(_committed_transcript("Tell me a story."))
+            ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
             await _wait_until(
                 lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
             )
@@ -1408,8 +1435,9 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         ]
         assert events[-1].alternatives == []
 
-        ws.received.put_nowait(_committed_transcript(""))
-        ws.received.put_nowait(_committed_transcript("Next real turn"))
+        for text in ("", "Next real turn"):
+            ws.received.put_nowait(_committed_transcript(text))
+            ws.received.put_nowait(_committed_transcript(text, with_timestamps=True))
         await _wait_until(
             lambda: any(
                 event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -1584,6 +1612,10 @@ async def test_reconnect_balances_old_turn_before_new_partial(
         )
         if old_final_delivered:
             sockets[0].received.put_nowait(_committed_transcript("old turn"))
+            if commit_strategy == "turn_prediction":
+                sockets[0].received.put_nowait(
+                    _committed_transcript("old turn", with_timestamps=True)
+                )
             await _wait_until(
                 lambda: bool(events) and events[-1].type != stt.SpeechEventType.INTERIM_TRANSCRIPT
             )
@@ -2088,7 +2120,8 @@ def test_provider_error_content_stays_in_pii_attributes(
     assert exc.value.__suppress_context__
     assert len(caplog.records) == 1
     record = caplog.records[0]
-    assert record.getMessage() == f"ElevenLabs STT error [{message_type}]"
+    assert record.getMessage() == "ElevenLabs STT returned an error"
+    assert record.__dict__["message_type"] == message_type
     assert record.__dict__["lk.pii.data"] == payload
     assert record.exc_info is None
 
