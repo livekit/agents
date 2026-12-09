@@ -1,0 +1,30 @@
+livekit-plugins/livekit-plugins-elevenlabs/README.md
+  s_a4c9e47d332685::t_743bfd96bbf2c3 60
+  s_a4c9e47d332685::t_262ff6165dfa2e 57-59
+  s_a4c9e47d332685::t_741154c76f7fb9 69-70
+tests/test_plugin_elevenlabs_stt.py
+  s_a4c9e47d332685::t_743bfd96bbf2c3 378-403
+  s_a4c9e47d332685::t_09301878a3eb2c 1418,1438-1440,1615
+  s_a4c9e47d332685::t_8283b68bb7674a 2123-2124
+  s_a4c9e47d332685::t_cbe711757ac0e2 1616-1618
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_a4c9e47d332685::t_743bfd96bbf2c3 166,216-218,271-272
+tests/test_plugin_elevenlabs_stt_live.py
+  s_a4c9e47d332685::t_743bfd96bbf2c3 169
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "15557514edefa3fc63d748ef7e6dd74e185366b3",
+  "prompts": {},
+  "sessions": {
+    "s_a4c9e47d332685": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a9e-3f54-7e02-aa1e-67d47914c8bd",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
