@@ -356,6 +356,48 @@ async def test_a_half_open_socket_fails_within_the_liveness_timeout():
 
 
 @pytest.mark.virtual_time
+async def test_a_dead_socket_during_the_last_writes_fails_after_bounded_retries():
+    # Input has ended while a write is still blocked; the liveness check then declares the socket
+    # dead. The base class retries with the frames still queued and then reports the error: the
+    # stream never hangs on a dead socket.
+    from livekit.plugins.yoob import STT
+
+    connections = 0
+
+    async def connect(url: str, *, autoping: bool, **kwargs: Any) -> AsyncMock:
+        nonlocal connections
+        connections += 1
+        incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+        incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(_READY), ""))
+        ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+        ws.receive.side_effect = incoming.get
+
+        async def stalled_write(data: bytes) -> None:
+            await asyncio.Event().wait()
+
+        ws.send_bytes.side_effect = stalled_write
+        return ws
+
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.closed = False
+    session.ws_connect = connect
+    s = STT(api_key="k", http_session=session)
+    stream = s.stream(
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, liveness_timeout=1.0)
+    )
+    for _ in range(3):
+        stream.push_frame(_frame())
+    stream.end_input()
+    try:
+        with pytest.raises(APIConnectionError) as exc:
+            await asyncio.wait_for(_drain(stream), 10)
+    finally:
+        await stream.aclose()
+    assert "failed to recognize speech" in str(exc.value)
+    assert connections == 3  # the first attempt and two retries
+
+
+@pytest.mark.virtual_time
 async def test_a_quiet_stream_that_answers_pings_stays_open():
     ws, stream = _live_stt_stream(answer_pings=True)
     events: list[stt.SpeechEvent] = []
