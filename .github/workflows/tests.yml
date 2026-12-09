@@ -152,6 +152,7 @@ jobs:
           LMNT_API_KEY: ${{ secrets.LMNT_API_KEY }}
           INWORLD_API_KEY: ${{ secrets.INWORLD_API_KEY }}
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+          YOOB_API_KEY: ${{ secrets.YOOB_API_KEY }}
         working-directory: tests
         run: make test
 
