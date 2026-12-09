@@ -68,6 +68,6 @@ await session.start(agent=MyAgent(), room=ctx.room)
 
 The agent participant publishes the avatar as a camera track and a microphone track. One avatar is supported per `RealtimeModel` session.
 
-If the avatar closes while the session keeps running, the agent's speech goes back to the room audio track; a reply playing at that moment is cut off. When the session's room audio output is off or uses a non-default format, pass the same choice as `room_audio_after_close` (`False` or `AudioOutputOptions`).
+If the avatar closes while the session keeps running, the agent's speech goes back to the room audio track. A reply playing at that moment is cut off, and speech queued behind it plays on the room audio. If you start the avatar before the session and the session's room audio output is off or uses a non-default format, pass the same choice as `room_audio_after_close` (`False` or `AudioOutputOptions`). A session started before the avatar keeps its own room audio setting.
 
 - [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)

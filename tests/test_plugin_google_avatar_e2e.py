@@ -431,8 +431,15 @@ class _Setup:
             return room_io.RoomOptions(audio_input=False, audio_output=audio)
         return room_io.RoomOptions(audio_input=False, audio_output=False)
 
-    def room_audio_after_close(self) -> room_io.AudioOutputOptions | bool:
-        """What the avatar is told to publish after it closes, matching the room options."""
+    def room_audio_after_close(self) -> room_io.AudioOutputOptions | bool | None:
+        """What the avatar is told to publish after it closes, matching the room options.
+
+        None leaves it at its default. A session started before the avatar keeps its own
+        room audio choice, so it is left at the default there, which says room audio is on
+        even for a session whose room audio is off.
+        """
+        if self.order == "session_first":
+            return None
         if self.room_audio == "default_room_audio":
             return True
         if self.room_audio == "mono_48k_room_audio":
@@ -549,7 +556,12 @@ async def _agent(
         )
         session: AgentSession[None] = AgentSession(llm=model, tts=tts)
         room_options = setup.room_options()
-        avatar = AvatarSession(model, room_audio_after_close=setup.room_audio_after_close())
+        after_close = setup.room_audio_after_close()
+        avatar = (
+            AvatarSession(model)
+            if after_close is None
+            else AvatarSession(model, room_audio_after_close=after_close)
+        )
         if setup.order == "avatar_first":
             await avatar.start(session, room=agent_room)
             await session.start(
@@ -799,6 +811,40 @@ async def test_replies_after_the_avatar_closes(
             for p in participant.track_publications.values()
         }
         assert not published & {"avatar_audio", "avatar_video"}
+
+
+@_setups
+@pytest.mark.parametrize("interruptible", [False, True], ids=["protected", "interruptible"])
+async def test_queued_speech_plays_after_the_avatar_closes_mid_reply(
+    setup: _Setup, interruptible: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the avatar ends only the reply it is playing. An announcement queued behind
+    that reply still plays in full, on the room audio the session was given (nowhere
+    without one), and never on the closing avatar."""
+    first = _REPLY_TONES[0]
+    async with _agent(setup, monkeypatch, reply_seconds=3.0) as h:
+        handle = await h.reply()
+        await h.listener.wait_until_heard(first)
+        announcement = h.session.say("scripted line", allow_interruptions=interruptible)
+        await asyncio.sleep(0.2)
+        assert not announcement.done()
+        closed_at = time.monotonic()
+        await asyncio.wait_for(h.avatar.aclose(), _TIMEOUT)
+        await _finished(handle)
+        await _finished(announcement)
+        await asyncio.sleep(1.0)
+
+        assert handle.interrupted
+        assert not announcement.interrupted
+        expected = h.expected_after_close()
+        timeline = {
+            name: [round(t - closed_at, 2) for t in _tone_times(log, _TTS_TONE)]
+            for name, log in h.listener.tracks.items()
+        }
+        assert h.listener.heard(_TTS_TONE) == ([expected] if expected else []), (
+            f"announcement: {timeline}"
+        )
+        assert not h.listener.heard(first, after=closed_at + _LATENCY)
 
 
 @_setups

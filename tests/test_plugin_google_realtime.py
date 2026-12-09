@@ -2547,16 +2547,22 @@ async def test_scripted_speech_stays_silent_while_the_session_audio_is_off(
     assert avatar._local_audio
 
 
-@pytest.mark.parametrize("room_audio", [True, False], ids=["room_audio", "no_room_audio"])
+@pytest.mark.parametrize(
+    ("session_first", "room_audio"),
+    [(False, True), (False, False), (True, True)],
+    ids=["avatar_first-room_audio", "avatar_first-no_room_audio", "session_first-audio_off"],
+)
 async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous_output(
-    monkeypatch: pytest.MonkeyPatch, room_audio: bool
+    monkeypatch: pytest.MonkeyPatch, session_first: bool, room_audio: bool
 ) -> None:
     """Started before the AgentSession, the avatar finds no audio output to restore, as the
     session skipped its room audio. Closing the avatar publishes the session's audio then,
-    unless it was told the room audio is off."""
+    unless it was told the room audio is off. A session that was already running with its
+    room audio off keeps it off, whatever room_audio_after_close says."""
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
     avatar = AvatarSession(model, room_audio_after_close=room_audio)
+    avatar._session_started_first = session_first
     output = _AvatarPlayoutOutput(avatar)
     published: list[str] = []
     on_close: list[Callable[[object], None]] = []
@@ -2612,6 +2618,10 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
 
     await avatar.aclose()
 
+    if session_first:
+        assert published == [] and not on_close
+        assert agent_session.output.audio is None
+        return
     if not room_audio:
         assert published == [] and not on_close
         return
@@ -2627,15 +2637,14 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
 async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reply the avatar is playing ends with it, also when the session cannot interrupt
-    it, so its rest is never handed to the next output mid-way."""
+    """A reply the avatar is playing ends with it, also when no speech can be interrupted,
+    so its rest is never handed to the next output mid-way."""
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
     avatar = AvatarSession(model, room_audio_after_close=False)
     output = _AvatarPlayoutOutput(avatar)
     finished: list[PlaybackFinishedEvent] = []
     output.on("playback_finished", finished.append)
-    interrupts: list[bool] = []
     previous = _AvatarPlayoutOutput(AvatarSession(model))
 
     class _Output:
@@ -2646,10 +2655,10 @@ async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
 
     class _AgentSession:
         output = _Output()
+        current_speech = None
 
         def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
-            interrupts.append(force)
-            raise RuntimeError("AgentSession isn't running")
+            raise AssertionError("closing the avatar must not interrupt the whole session")
 
         def off(self, *_: object) -> None:
             pass
@@ -2665,8 +2674,83 @@ async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
 
     await avatar.aclose()
 
-    assert interrupts == [True]
     assert len(finished) == 1 and finished[0].interrupted
+    assert agent_session.output.audio is previous
+
+
+async def test_closing_the_avatar_mid_reply_interrupts_only_that_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the avatar interrupts the reply it is playing and nothing else, so speech
+    queued behind it (such as a non-interruptible announcement) still plays. The audio is
+    handed back as the reply's playout ends, before the event loop can start that queued
+    speech, so it starts on the restored output and never on the closing avatar."""
+    from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model, room_audio_after_close=False)
+    output = _AvatarPlayoutOutput(avatar)
+    previous = _AvatarPlayoutOutput(AvatarSession(model))
+    loop = asyncio.get_running_loop()
+    # where the session's audio went once the reply ended, seen by the next callback to run
+    seen_next: list[object] = []
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    class _Speech:
+        def __init__(self) -> None:
+            self.interrupts: list[bool] = []
+
+        def done(self) -> bool:
+            return bool(self.interrupts)
+
+        def interrupt(self, *, force: bool = False) -> _Speech:
+            self.interrupts.append(force)
+            # the generation reacts on a later turn of the loop, as the session's does
+            loop.call_soon(output.flush)
+            loop.call_soon(output.clear_buffer)
+            return self
+
+    playing = _Speech()
+    queued = _Speech()
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = queued
+
+        def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
+            raise AssertionError("closing the avatar must not interrupt the whole session")
+
+        def off(self, *_: object) -> None:
+            pass
+
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._playout = output
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    output.on(
+        "playback_finished",
+        lambda _: loop.call_soon(lambda: seen_next.append(agent_session.output.audio)),
+    )
+    token = _SpeechHandleContextVar.set(playing)  # type: ignore[arg-type]
+    try:
+        await output.capture_frame(_audio(4800))
+    finally:
+        _SpeechHandleContextVar.reset(token)
+
+    await avatar.aclose()
+
+    assert playing.interrupts == [True]
+    assert queued.interrupts == []
+    assert seen_next == [previous]
     assert agent_session.output.audio is previous
 
 

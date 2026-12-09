@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from livekit import rtc
 from livekit.agents import utils
+from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import AudioOutputOptions
@@ -26,6 +28,7 @@ from .realtime_api import RealtimeModel
 
 if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
+    from livekit.agents.voice.speech_handle import SpeechHandle
 
 AVATAR_VIDEO_FPS = 24
 _MAX_IDLE_BACKLOG = 4
@@ -113,6 +116,8 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._publications: list[rtc.LocalTrackPublication] = []
         self._playout: _AvatarPlayoutOutput | None = None
         self._previous_audio_tail: AudioOutput | None = None
+        # a session started before the avatar kept its own room audio choice
+        self._session_started_first = False
 
     @property
     def avatar_identity(self) -> str:
@@ -143,6 +148,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._forward_atask = asyncio.create_task(
             self._forward_frames(room), name="gemini-avatar-forward"
         )
+        self._session_started_first = bool(getattr(agent_session, "_started", False))
         self._previous_audio_tail = _audio_tail(agent_session.output.audio)
         self._playout = _AvatarPlayoutOutput(self)
         agent_session.output.replace_audio_tail(self._playout)
@@ -155,28 +161,15 @@ class AvatarSession(_BaseAvatarSession[Any]):
         if self._forward_atask:
             await utils.aio.cancel_and_wait(self._forward_atask)
             self._forward_atask = None
-        if self._playout:
-            agent_session = self._agent_session
-            output = agent_session.output if agent_session else None
-            if output and _audio_tail(output.audio) is self._playout:
-                if agent_session and self._playout._started_at is not None:
-                    # a reply the avatar is playing ends with it, like an interruption, so
-                    # the next output only ever starts at a new reply
-                    await self._interrupt_reply(agent_session)
-                # the model's speech still reaches the generation, so the session can play it
-                if self._previous_audio_tail:
-                    output.replace_audio_tail(self._previous_audio_tail)
-                elif (
-                    agent_session
-                    and self._room_audio_after_close
-                    and self._room
-                    and self._room.isconnected()
-                ):
-                    # the session started after the avatar, so it published no room audio
-                    _publish_session_audio(
-                        agent_session, output, self._room, self._room_audio_after_close
-                    )
-            self._playout = None
+        playout, self._playout = self._playout, None
+        agent_session = self._agent_session
+        if playout and agent_session and _audio_tail(agent_session.output.audio) is playout:
+            hand_back = _once(lambda: self._hand_back_audio(agent_session, playout))
+            if playout._started_at is not None:
+                # a reply the avatar is playing ends with it, like an interruption, so the
+                # next output only ever starts at a new reply
+                await self._end_reply(agent_session, playout, hand_back)
+            hand_back()
         if self._room and self._room.isconnected():
             for publication in self._publications:
                 await self._room.local_participant.unpublish_track(publication.sid)
@@ -197,20 +190,54 @@ class AvatarSession(_BaseAvatarSession[Any]):
             room.off("connection_state_changed", self._on_connection_state_changed)
         await super().aclose()
 
-    async def _interrupt_reply(self, agent_session: AgentSession) -> None:
-        playout = self._playout
+    def _hand_back_audio(self, agent_session: AgentSession, playout: _AvatarPlayoutOutput) -> None:
+        """Route the session's audio back to where it went before the avatar started."""
+        output = agent_session.output
+        if _audio_tail(output.audio) is not playout:
+            return
+        if self._previous_audio_tail:
+            # the model's speech still reaches the generation, so the session can play it
+            output.replace_audio_tail(self._previous_audio_tail)
+        elif self._session_started_first:
+            # the session was running with its room audio output off, so it stays off
+            output.audio = None
+        elif self._room_audio_after_close and self._room and self._room.isconnected():
+            # the session started after the avatar, so it published no room audio
+            _publish_session_audio(agent_session, output, self._room, self._room_audio_after_close)
+
+    async def _end_reply(
+        self,
+        agent_session: AgentSession,
+        playout: _AvatarPlayoutOutput,
+        hand_back: Callable[[], None],
+    ) -> None:
+        """Interrupt the reply playing on the avatar and hand the audio back as it ends.
+
+        Only that reply is interrupted, so speech queued behind it still plays. The audio is
+        handed back the moment the reply's playout ends, before the queued speech can start,
+        so the queued speech starts on the restored output and none of the reply follows it.
+        """
+        ended = asyncio.get_running_loop().create_future()
+
+        def _on_reply_ended() -> None:
+            hand_back()
+            if not ended.done():
+                ended.set_result(None)
+
+        playout._on_segment_finished = _on_reply_ended
         try:
-            done = agent_session.interrupt(force=True)
-        except RuntimeError:
-            done = None
-        if done is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(done), _INTERRUPT_TIMEOUT)
-            except asyncio.TimeoutError:
-                logger.warning("the reply did not stop in time while closing the avatar")
-        if playout and playout._started_at is not None:
-            # no speech to interrupt, or it did not stop in time: end the playout here
-            playout.clear_buffer()
+            speech = playout._speech or agent_session.current_speech
+            if speech is not None and not speech.done():
+                speech.interrupt(force=True)
+                try:
+                    await asyncio.wait_for(asyncio.shield(ended), _INTERRUPT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    logger.warning("the reply did not stop in time while closing the avatar")
+            if not ended.done():
+                # no speech to interrupt, or it did not stop in time: end the playout here
+                playout.clear_buffer()
+        finally:
+            playout._on_segment_finished = None
 
     def _push_frame(self, frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
         if self._frame_ch.closed:
@@ -378,6 +405,9 @@ class _AvatarPlayoutOutput(AudioOutput):
         self._started_at: float | None = None
         self._pushed_duration = 0.0
         self._finish_handle: asyncio.TimerHandle | None = None
+        # the speech playing the current segment, and a call to make once that segment ends
+        self._speech: SpeechHandle | None = None
+        self._on_segment_finished: Callable[[], None] | None = None
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
@@ -387,6 +417,7 @@ class _AvatarPlayoutOutput(AudioOutput):
         if self._started_at is None:
             self._avatar._set_audio_muted(False)
             self._started_at = time.time()
+            self._speech = _SpeechHandleContextVar.get(None)
             self.on_playback_started(created_at=self._started_at)
         self._pushed_duration += frame.duration
 
@@ -424,7 +455,24 @@ class _AvatarPlayoutOutput(AudioOutput):
             self._finish_handle = None
         self._started_at = None
         self._pushed_duration = 0.0
+        self._speech = None
         self.on_playback_finished(playback_position=position, interrupted=interrupted)
+        if self._on_segment_finished:
+            # the segment is over and the next one cannot have started yet
+            on_finished, self._on_segment_finished = self._on_segment_finished, None
+            on_finished()
+
+
+def _once(fn: Callable[[], None]) -> Callable[[], None]:
+    called = False
+
+    def _call() -> None:
+        nonlocal called
+        if not called:
+            called = True
+            fn()
+
+    return _call
 
 
 def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
