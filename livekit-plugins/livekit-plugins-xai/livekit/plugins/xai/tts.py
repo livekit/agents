@@ -80,7 +80,7 @@ class TTS(tts.TTS):
         optimize_streaming_latency: NotGivenOr[int] = NOT_GIVEN,
         speed: NotGivenOr[float] = NOT_GIVEN,
         text_normalization: NotGivenOr[bool] = NOT_GIVEN,
-        word_timestamps: bool = True,
+        word_timestamps: bool = False,
         tokenizer: tokenize.WordTokenizer | None = None,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
@@ -95,7 +95,7 @@ class TTS(tts.TTS):
             optimize_streaming_latency (int, optional): Latency optimization level for the xAI TTS websocket.
             speed (float, optional): Speaking-rate multiplier for the generated audio.
             text_normalization (bool, optional): Whether to normalize text before synthesis.
-            word_timestamps (bool, optional): Request per-character timings from xAI and emit them as aligned transcripts. Defaults to True.
+            word_timestamps (bool, optional): Request per-character timings from xAI and emit them as aligned transcripts, for use with `use_tts_aligned_transcript=True`. xAI's alignment pass adds latency, so it is off by default. Defaults to False.
             api_key (str | None, optional): The xAI API key. If not provided, it will be read from the xAI environment variable.
             http_session (aiohttp.ClientSession | None, optional): An existing aiohttp ClientSession to use. If not provided, a new session will be created.
         """  # noqa: E501

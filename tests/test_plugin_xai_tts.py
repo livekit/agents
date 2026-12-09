@@ -123,7 +123,7 @@ async def _run_with_timestamps(
 
 @pytest.mark.asyncio
 async def test_streaming_segments_reuse_websocket_connection(monkeypatch: pytest.MonkeyPatch):
-    tts = xai_tts.TTS(api_key="test-key")
+    tts = xai_tts.TTS(api_key="test-key", word_timestamps=True)
     stream = _new_synthesize_stream(tts)
     emitter = _FakeEmitter()
     websockets: list[_FakeWebSocket] = []
@@ -160,7 +160,7 @@ async def test_streaming_segments_reuse_websocket_connection(monkeypatch: pytest
 
 @pytest.mark.asyncio
 async def test_char_timings_become_timed_transcripts(monkeypatch: pytest.MonkeyPatch):
-    tts = xai_tts.TTS(api_key="test-key")
+    tts = xai_tts.TTS(api_key="test-key", word_timestamps=True)
     # "Hi there " arrives in two frames, splitting "there" across them
     frames = [_graph("Hi th", 0.0), _graph("ere ", 0.5)]
     ws, emitter = await _run_with_timestamps(monkeypatch, tts, "Hi there", frames)
@@ -190,7 +190,7 @@ async def test_word_timestamps_off(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_malformed_timestamps_keep_audio(monkeypatch: pytest.MonkeyPatch):
-    tts = xai_tts.TTS(api_key="test-key")
+    tts = xai_tts.TTS(api_key="test-key", word_timestamps=True)
     short = {"graph_chars": ["H", "i"], "graph_times": [[0.0, 0.1]]}
     missing = {"graph_chars": ["H", "i"]}
     not_text = {"graph_chars": [None, "i"], "graph_times": [[0.0, 0.1], [0.1, 0.2]]}
@@ -204,9 +204,15 @@ async def test_malformed_timestamps_keep_audio(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("word_timestamps", [True, False])
-async def test_with_timestamps_query_param(word_timestamps: bool, monkeypatch: pytest.MonkeyPatch):
-    tts = xai_tts.TTS(api_key="test-key", word_timestamps=word_timestamps)
+@pytest.mark.parametrize(
+    ("kwargs", "word_timestamps"),
+    [({}, False), ({"word_timestamps": True}, True), ({"word_timestamps": False}, False)],
+)
+async def test_with_timestamps_query_param(
+    kwargs: dict[str, bool], word_timestamps: bool, monkeypatch: pytest.MonkeyPatch
+):
+    # off by default: xAI's alignment pass adds latency
+    tts = xai_tts.TTS(api_key="test-key", **kwargs)
     urls: list[str] = []
 
     class _FakeSession:
