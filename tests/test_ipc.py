@@ -856,7 +856,7 @@ async def test_job_room_connection_warning(
                 "AgentSession with RoomIO."
             )
         else:
-            assert "hint" not in warning.__dict__
+            assert warning.__dict__["hint"] == "Check the logs for connection timeouts or retries."
 
 
 def _create_thread_proc(

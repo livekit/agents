@@ -557,14 +557,14 @@ class _JobProc:
             if self._ctx_connect_called or self._ctx_shutdown_called:
                 return
 
-            extra = {}
             connect_called_mono = self._job_ctx._connect_called_mono
             if connect_called_mono:
                 elapsed = time.monotonic() - connect_called_mono
                 detail = f"job_ctx.connect() started {elapsed:.1f} seconds ago."
+                hint = "Check the logs for connection timeouts or retries."
             else:
                 detail = "job_ctx.connect() has not started yet."
-                extra["hint"] = (
+                hint = (
                     "Check whether the entrypoint reached job_ctx.connect() or started an "
                     "AgentSession with RoomIO."
                 )
@@ -573,7 +573,7 @@ class _JobProc:
                 "the room connection was not established within 10 seconds after calling "
                 "job_entry. %s",
                 detail,
-                extra=extra,
+                extra={"hint": hint},
             )
 
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
