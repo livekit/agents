@@ -1,0 +1,23 @@
+tests/test_user_turn.py
+  s_35526140f1ed31::t_6a018a0a55bae7 1007-1050
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_35526140f1ed31::t_6a018a0a55bae7 179-189,3040-3049,3085-3086,3104-3114,3117,3453-3454
+tests/test_agent_session.py
+  s_35526140f1ed31::t_6a018a0a55bae7 2371-2373
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "151f42e64a46d4b7ac4717366a55ce183335928f",
+  "prompts": {},
+  "sessions": {
+    "s_35526140f1ed31": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25b4a-1d85-70c2-9fbd-8132839e792f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
