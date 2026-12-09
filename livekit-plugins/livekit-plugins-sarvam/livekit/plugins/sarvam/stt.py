@@ -1505,8 +1505,9 @@ class SpeechStream(stt.SpeechStream):
                     await self._send_pcm(ws, tail)
                 except aiohttp.ClientError as e:
                     self._logger.warning(
-                        f"Buffered audio not sent before reconnect: {e!r}",
+                        "buffered audio was not sent before reconnect",
                         extra=self._build_log_context(),
+                        exc_info=e,
                     )
             # The receiver keeps running during the write: an utterance Sarvam opened
             # meanwhile is closed here like any other.
