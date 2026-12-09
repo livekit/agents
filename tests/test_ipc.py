@@ -781,17 +781,17 @@ async def test_start_job_error_reports_failure_and_exits():
 @pytest.mark.virtual_time
 @pytest.mark.no_concurrent
 @pytest.mark.parametrize(
-    ("connect_delay", "warning_detail"),
+    ("connect_delay", "warns"),
     [
-        (None, "job_ctx.connect() has not started yet"),
-        (1.0, "job_ctx.connect() started 0.5 seconds ago"),
-        (0.0, None),
+        (None, True),
+        (1.0, True),
+        (0.0, False),
     ],
     ids=["no-attempt", "pending-attempt", "connected"],
 )
 async def test_job_room_connection_warning(
     connect_delay: float | None,
-    warning_detail: str | None,
+    warns: bool,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -844,18 +844,26 @@ async def test_job_room_connection_warning(
         )
     ]
     assert not job_proc.failed
-    if warning_detail is None:
+    if not warns:
         assert not warnings
     else:
         assert len(warnings) == 1
         warning = warnings[0]
-        assert warning_detail in warning.getMessage()
+        assert warning.msg == (
+            "the room connection was not established within 10 seconds "
+            "after the job entrypoint started"
+        )
+        assert not warning.args
         if connect_delay is None:
+            assert warning.__dict__["connect_started"] is False
+            assert "connect_elapsed_s" not in warning.__dict__
             assert warning.__dict__["hint"] == (
                 "check whether the entrypoint reached job_ctx.connect() or started an "
                 "AgentSession with RoomIO"
             )
         else:
+            assert warning.__dict__["connect_started"] is True
+            assert warning.__dict__["connect_elapsed_s"] == 0.5
             assert warning.__dict__["hint"] == "check the logs for connection timeouts or retries"
 
 
