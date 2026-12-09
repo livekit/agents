@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -28,6 +29,7 @@ from livekit.agents.inference import RealtimeModel
 from livekit.agents.inference.realtime import openai as inference_realtime
 from livekit.agents.inference.realtime.openai import RealtimeSession
 from livekit.agents.llm._realtime.openai import _DiscardedGeneration, _MessageGeneration
+from livekit.agents.metrics import RealtimeModelMetrics
 
 pytestmark = pytest.mark.unit
 
@@ -1163,3 +1165,62 @@ async def test_handoff_preserves_input_arriving_during_acknowledgement(
     finally:
         release_ack.set()
         await session.aclose()
+
+
+# -- session duration --
+
+
+def _session_close_metrics(session: RealtimeSession) -> list[RealtimeModelMetrics]:
+    collected: list[RealtimeModelMetrics] = []
+    session.on(
+        "metrics_collected",
+        lambda m: collected.append(m) if m.request_id == "session_close" else None,
+    )
+    return collected
+
+
+@pytest.mark.parametrize("model", ["xai/grok-voice-think-fast-2.0", "openai/gpt-realtime"])
+async def test_close_reports_session_duration(model: str) -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway, model=model)
+    closing = _session_close_metrics(session)
+    connected_at = time.monotonic()
+    try:
+        await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+        await asyncio.sleep(0.05)
+    finally:
+        await session.aclose()
+
+    (metrics,) = closing
+    assert 0.05 <= metrics.session_duration <= time.monotonic() - connected_at
+    assert metrics.metadata is not None
+    assert metrics.metadata.model_name == model
+    assert metrics.metadata.model_provider == "livekit"
+    assert metrics.total_tokens == 0
+
+
+async def test_session_duration_spans_a_gateway_handoff() -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway)
+    closing = _session_close_metrics(session)
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+        await asyncio.sleep(0.1)
+        gateway.sockets[0].reply("session.handoff.request", handoff_id="h1")
+        await _until(lambda: len(gateway.sockets) == 2 and reconnected)
+    finally:
+        await session.aclose()
+
+    (metrics,) = closing
+    assert metrics.session_duration >= 0.1
+
+
+async def test_session_that_never_connected_reports_no_duration(
+    paused_realtime_main: None,
+) -> None:
+    session = _gateway_session(_Gateway())
+    closing = _session_close_metrics(session)
+    await session.aclose()
+    assert closing == []

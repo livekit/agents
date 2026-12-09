@@ -39,6 +39,8 @@ from livekit.agents.inference._utils import (
     resolve_credentials,
 )
 from livekit.agents.log import logger
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -216,6 +218,7 @@ class RealtimeSession(_RealtimeSession):
     _response_spoke: bool = False
     _user_speaking: bool = False
     _speech_stopped_at: float | None = None
+    _connected_at: float | None = None
 
     def __init__(
         self,
@@ -240,10 +243,31 @@ class RealtimeSession(_RealtimeSession):
         self._speech_stopped_at = None
         self._pending_input_transcriptions: set[str] = set()
 
+    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
+        if self._connected_at is None:
+            self._connected_at = time.monotonic()
+        await super()._run_ws(ws_conn)
+
     async def aclose(self) -> None:
         self._cancel_handoff()
         if self._is_xai:
             self._flush_input_transcription()
+        if self._connected_at is not None:
+            # duration-billed models (xai/, rime/) report no usage of their own
+            self.emit(
+                "metrics_collected",
+                RealtimeModelMetrics(
+                    timestamp=time.time(),
+                    request_id="session_close",
+                    session_duration=time.monotonic() - self._connected_at,
+                    input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                    output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+                    metadata=Metadata(
+                        model_name=self._realtime_model.model,
+                        model_provider=self._realtime_model.provider,
+                    ),
+                ),
+            )
         await super().aclose()
 
     def _watch_handoff(self, event: dict[str, Any]) -> None:
