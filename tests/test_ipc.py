@@ -852,11 +852,11 @@ async def test_job_room_connection_warning(
         assert warning_detail in warning.getMessage()
         if connect_delay is None:
             assert warning.__dict__["hint"] == (
-                "Check whether the entrypoint reached job_ctx.connect() or started an "
-                "AgentSession with RoomIO."
+                "check whether the entrypoint reached job_ctx.connect() or started an "
+                "AgentSession with RoomIO"
             )
         else:
-            assert warning.__dict__["hint"] == "Check the logs for connection timeouts or retries."
+            assert warning.__dict__["hint"] == "check the logs for connection timeouts or retries"
 
 
 def _create_thread_proc(

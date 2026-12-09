@@ -561,12 +561,12 @@ class _JobProc:
             if connect_called_mono:
                 elapsed = time.monotonic() - connect_called_mono
                 detail = f"job_ctx.connect() started {elapsed:.1f} seconds ago."
-                hint = "Check the logs for connection timeouts or retries."
+                hint = "check the logs for connection timeouts or retries"
             else:
                 detail = "job_ctx.connect() has not started yet."
                 hint = (
-                    "Check whether the entrypoint reached job_ctx.connect() or started an "
-                    "AgentSession with RoomIO."
+                    "check whether the entrypoint reached job_ctx.connect() or started an "
+                    "AgentSession with RoomIO"
                 )
 
             logger.warning(
