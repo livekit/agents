@@ -177,9 +177,9 @@ def _transcripts_equivalent(first: str, second: str | None) -> bool:
         return False
 
     def transcript_words(text: str) -> list[str]:
-        # Strip Spanish opening marks and trailing sentence punctuation.
-        # TODO: Preserve commas that change the request ("No, cancele" vs. "No cancele").
-        sentence_punctuation = ".,!?:;…،؛؟۔।॥，。！？；：、"
+        # A comma can reverse the request. "No, cancele la reserva" asks to cancel.
+        # "No cancele la reserva" asks to keep the reservation.
+        sentence_punctuation = ".!?:;…؛؟۔।॥。！？；："
         return [
             stripped.casefold()
             for word, _, _ in split_words(text, ignore_punctuation=False, split_character=True)
