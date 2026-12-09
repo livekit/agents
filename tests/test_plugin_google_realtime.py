@@ -22,7 +22,6 @@ from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.voice.io import PlaybackFinishedEvent
-from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 from livekit.plugins.google.realtime import AvatarSession, _avatar_stream, avatar as avatar_module
 from livekit.plugins.google.realtime._avatar_stream import AvatarStreamDecoder
 from livekit.plugins.google.realtime.api_proto import ClientEvents
@@ -2549,38 +2548,22 @@ async def test_scripted_speech_stays_silent_while_the_session_audio_is_off(
     assert avatar._local_audio
 
 
-@pytest.mark.parametrize(
-    ("session_first", "room_audio"),
-    [(False, True), (False, False), (True, True)],
-    ids=["avatar_first-room_audio", "avatar_first-no_room_audio", "session_first-audio_off"],
-)
-async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous_output(
-    monkeypatch: pytest.MonkeyPatch, session_first: bool, room_audio: bool
+async def test_closing_the_avatar_leaves_no_audio_output_without_a_previous_one(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Started before the AgentSession, the avatar finds no audio output to restore, as the
-    session skipped its room audio. Closing the avatar publishes the session's audio then,
-    unless it was told the room audio is off. A session that was already running with its
-    room audio off keeps it off, whatever room_audio_after_close says."""
+    """With no audio output before the avatar (a session started after it, or one with its
+    room audio off), closing the avatar leaves the session without one and publishes
+    nothing in its place."""
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
-    avatar = AvatarSession(model, room_audio_after_close=room_audio)
-    avatar._session_started_first = session_first
+    avatar = AvatarSession(model)
     output = _AvatarPlayoutOutput(avatar)
-    published: list[str] = []
-    on_close: list[Callable[[object], None]] = []
-
-    class _Publication:
-        sid = "TR_room_audio"
-
-        async def wait_for_subscription(self) -> None:
-            pass
 
     class _Participant:
         identity = "agent"
 
         async def publish_track(self, track: rtc.LocalAudioTrack, options: object) -> object:
-            published.append(track.name)
-            return _Publication()
+            raise AssertionError("nothing is published on close")
 
         async def unpublish_track(self, sid: str) -> None:
             pass
@@ -2598,17 +2581,13 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
         audio: object = output
 
         def replace_audio_tail(self, sink: object) -> None:
-            self.audio = sink
+            raise AssertionError("there is no previous output to restore")
 
     class _AgentSession:
         output = _Output()
 
         def off(self, *_: object) -> None:
             pass
-
-        def once(self, event: str, callback: Callable[[object], None]) -> None:
-            assert event == "close"
-            on_close.append(callback)
 
     agent_session = _AgentSession()
     avatar._agent_session = agent_session  # type: ignore[assignment]
@@ -2620,20 +2599,7 @@ async def test_closing_the_avatar_publishes_the_session_audio_without_a_previous
 
     await avatar.aclose()
 
-    if session_first:
-        assert published == [] and not on_close
-        assert agent_session.output.audio is None
-        return
-    if not room_audio:
-        assert published == [] and not on_close
-        return
-    room_output = agent_session.output.audio
-    assert isinstance(room_output, _ParticipantAudioOutput)
-    await asyncio.wait_for(room_output.subscribed, 5)
-    assert published == ["roomio_audio"]
-
-    on_close[0](None)
-    await asyncio.gather(*avatar_module._background_tasks)
+    assert agent_session.output.audio is None
 
 
 async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
@@ -2643,7 +2609,7 @@ async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
     so its rest is never handed to the next output mid-way."""
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
-    avatar = AvatarSession(model, room_audio_after_close=False)
+    avatar = AvatarSession(model)
     output = _AvatarPlayoutOutput(avatar)
     finished: list[PlaybackFinishedEvent] = []
     output.on("playback_finished", finished.append)
@@ -2691,7 +2657,7 @@ async def test_closing_the_avatar_mid_reply_interrupts_only_that_reply(
 
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
-    avatar = AvatarSession(model, room_audio_after_close=False)
+    avatar = AvatarSession(model)
     output = _AvatarPlayoutOutput(avatar)
     previous = _AvatarPlayoutOutput(AvatarSession(model))
     loop = asyncio.get_running_loop()

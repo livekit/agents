@@ -436,21 +436,6 @@ class _Setup:
             return room_io.RoomOptions(audio_input=False, audio_output=audio)
         return room_io.RoomOptions(audio_input=False, audio_output=False)
 
-    def room_audio_after_close(self) -> room_io.AudioOutputOptions | bool | None:
-        """What the avatar is told to publish after it closes, matching the room options.
-
-        None leaves it at its default. A session started before the avatar keeps its own
-        room audio choice, so it is left at the default there, which says room audio is on
-        even for a session whose room audio is off.
-        """
-        if self.order == "session_first":
-            return None
-        if self.room_audio == "default_room_audio":
-            return True
-        if self.room_audio == "mono_48k_room_audio":
-            return room_io.AudioOutputOptions(sample_rate=48000, num_channels=1)
-        return False
-
 
 _ORDERS: tuple[_Order, ...] = ("avatar_first", "session_first")
 _ROOM_AUDIO: tuple[_RoomAudio, ...] = (
@@ -498,8 +483,14 @@ class _Harness:
         return self.session.say("supplied line", audio=_frames())
 
     def expected_after_close(self) -> str | None:
-        """The track that plays replies once the avatar is gone, if any."""
-        return None if self.setup.room_audio == "no_room_audio" else "roomio_audio"
+        """The track that plays replies once the avatar is gone, if any.
+
+        Only a session started before the avatar has room audio to go back to. Started
+        after it, the session found the avatar in place and published none.
+        """
+        if self.setup.order == "avatar_first" or self.setup.room_audio == "no_room_audio":
+            return None
+        return "roomio_audio"
 
 
 _CHECKED_LOGGERS = ("livekit.agents", "livekit.plugins")
@@ -561,12 +552,7 @@ async def _agent(
         )
         session: AgentSession[None] = AgentSession(llm=model, tts=tts)
         room_options = setup.room_options()
-        after_close = setup.room_audio_after_close()
-        avatar = (
-            AvatarSession(model)
-            if after_close is None
-            else AvatarSession(model, room_audio_after_close=after_close)
-        )
+        avatar = AvatarSession(model)
         if setup.order == "avatar_first":
             await avatar.start(session, room=agent_room)
             await session.start(
@@ -847,9 +833,9 @@ async def test_muted_output_silences_replies_and_scripted_speech(
 async def test_replies_after_the_avatar_closes(
     setup: _Setup, when: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Closing the avatar must not silence the agent: its next reply plays on the room audio
-    the session was given, and nowhere without one. A reply the avatar is playing ends there,
-    as interrupted, and none of its rest is heard anywhere."""
+    """Closing the avatar hands the agent's speech back: its next reply plays on the room
+    audio the session had before the avatar, and nowhere without one. A reply the avatar is
+    playing ends there, as interrupted, and none of its rest is heard anywhere."""
     first, second = _REPLY_TONES[:2]
     async with _agent(setup, monkeypatch, reply_seconds=3.0) as h:
         handle: SpeechHandle | None = None
@@ -907,8 +893,8 @@ async def test_queued_speech_plays_after_the_avatar_closes_mid_reply(
     setup: _Setup, interruptible: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Closing the avatar ends only the reply it is playing. An announcement queued behind
-    that reply still plays in full, on the room audio the session was given (nowhere
-    without one), and never on the closing avatar."""
+    that reply still plays in full, on the room audio the session had before the avatar
+    (nowhere without one), and never on the closing avatar."""
     first = _REPLY_TONES[0]
     async with _agent(setup, monkeypatch, reply_seconds=3.0) as h:
         handle = await h.reply()

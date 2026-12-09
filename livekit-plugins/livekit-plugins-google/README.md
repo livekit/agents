@@ -75,6 +75,6 @@ Known limits, which follow from publishing Gemini's stream as it arrives:
 - Speech that is not in the stream, such as `session.say()` with a TTS model or with supplied audio, is mixed into the avatar's audio track. The avatar does not lip-sync it, and it is only audible while the stream flows: not before the first video frame, and not during a reconnect.
 - The avatar appears about a second after the model connects, and again after each reconnect, while the decoder takes in the start of the stream.
 
-If the avatar closes while the session keeps running, the agent's speech goes back to the room audio track. A reply playing at that moment is cut off, and speech queued behind it plays on the room audio. If you start the avatar before the session and the session's room audio output is off or uses a non-default format, pass the same choice as `room_audio_after_close` (`False` or `AudioOutputOptions`). A session started before the avatar keeps its own room audio setting.
+If the avatar closes while the session keeps running, the agent's speech goes back to the audio output the session had before the avatar started. A reply playing at that moment is cut off, and speech queued behind it plays on that output. A session started after the avatar published no room audio of its own, so it has none to go back to.
 
 - [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)

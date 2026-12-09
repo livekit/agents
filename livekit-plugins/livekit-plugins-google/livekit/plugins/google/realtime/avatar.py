@@ -13,8 +13,6 @@ from livekit.agents import utils
 from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
-from livekit.agents.voice.room_io import AudioOutputOptions
-from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
 from ..log import logger
 from ._avatar_stream import (
@@ -37,8 +35,6 @@ _QUIET_VIDEO_FRAMES = 6
 _INTERRUPT_TIMEOUT = 5.0
 _PUBLISH_RETRY_MIN = 0.5
 _PUBLISH_RETRY_MAX = 10.0
-
-_background_tasks: set[asyncio.Task[None]] = set()
 
 
 class AvatarSession(_BaseAvatarSession[Any]):
@@ -67,19 +63,11 @@ class AvatarSession(_BaseAvatarSession[Any]):
         model: RealtimeModel,
         *,
         video_queue_size_ms: int = 100,
-        room_audio_after_close: AudioOutputOptions | bool = True,
     ) -> None:
         """
         Args:
             model: The realtime model whose avatar to publish. It must have `avatar_config` set.
             video_queue_size_ms: Size of the video queue of the audio/video synchronizer.
-            room_audio_after_close: How the agent's speech reaches the room after the avatar
-                closes while the session keeps running, when the avatar was started before
-                `AgentSession.start()`. The session then skips its own room audio output, so
-                the avatar publishes one in its place: `True` with RoomIO's default format,
-                `AudioOutputOptions` with these options, and `False` publishes none, for a
-                session whose room audio output is off. When the avatar starts after the
-                session, the session's own audio output takes over again instead.
         """
         super().__init__()
         if not utils.is_given(model._opts.avatar_config):
@@ -87,13 +75,6 @@ class AvatarSession(_BaseAvatarSession[Any]):
 
         self._model = model
         self._video_queue_size_ms = video_queue_size_ms
-        self._room_audio_after_close: AudioOutputOptions | None = (
-            room_audio_after_close
-            if isinstance(room_audio_after_close, AudioOutputOptions)
-            else AudioOutputOptions()
-            if room_audio_after_close
-            else None
-        )
         # (frame, idle, sequence number)
         self._frame_ch = utils.aio.Chan[tuple[rtc.VideoFrame | rtc.AudioFrame, bool, int]]()
         self._forward_atask: asyncio.Task[None] | None = None
@@ -118,8 +99,6 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._publications: list[rtc.LocalTrackPublication] = []
         self._playout: _AvatarPlayoutOutput | None = None
         self._previous_audio_tail: AudioOutput | None = None
-        # a session started before the avatar kept its own room audio choice
-        self._session_started_first = False
 
     @property
     def avatar_identity(self) -> str:
@@ -152,9 +131,8 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._forward_atask = asyncio.create_task(
             self._forward_frames(room), name="gemini-avatar-forward"
         )
-        self._session_started_first = bool(getattr(agent_session, "_started", False))
         self._previous_audio_tail = _audio_tail(agent_session.output.audio)
-        if self._session_started_first and self._previous_audio_tail is not None:
+        if getattr(agent_session, "_started", False) and self._previous_audio_tail is not None:
             logger.warning(
                 "the Gemini avatar was started after AgentSession.start(); the session's own "
                 "audio track stays published next to the avatar's and is silent while the "
@@ -209,12 +187,10 @@ class AvatarSession(_BaseAvatarSession[Any]):
         if self._previous_audio_tail:
             # the model's speech still reaches the generation, so the session can play it
             output.replace_audio_tail(self._previous_audio_tail)
-        elif self._session_started_first:
-            # the session was running with its room audio output off, so it stays off
+        else:
+            # the session had no audio output: its room audio was off, or it started after
+            # the avatar and so published none
             output.audio = None
-        elif self._room_audio_after_close and self._room and self._room.isconnected():
-            # the session started after the avatar, so it published no room audio
-            _publish_session_audio(agent_session, output, self._room, self._room_audio_after_close)
 
     async def _end_reply(
         self,
@@ -534,32 +510,3 @@ def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
     while output is not None and output.next_in_chain is not None:
         output = output.next_in_chain
     return output
-
-
-def _publish_session_audio(
-    agent_session: AgentSession, output: Any, room: rtc.Room, options: AudioOutputOptions
-) -> None:
-    """Publish the session's audio from the agent participant, as RoomIO would have."""
-    room_audio = _ParticipantAudioOutput(
-        room,
-        sample_rate=options.sample_rate,
-        num_channels=options.num_channels,
-        track_publish_options=options.track_publish_options,
-        track_name=options.track_name if utils.is_given(options.track_name) else "roomio_audio",
-    )
-    output.replace_audio_tail(room_audio)
-    # publishing waits until a participant subscribes, so it must not hold up the close
-    start_task = asyncio.create_task(room_audio.start(), name="gemini-avatar-room-audio")
-    _background_tasks.add(start_task)
-    start_task.add_done_callback(_background_tasks.discard)
-
-    async def _close() -> None:
-        await utils.aio.cancel_and_wait(start_task)
-        await room_audio.aclose()
-
-    def _on_session_close(_: object) -> None:
-        task = asyncio.create_task(_close(), name="gemini-avatar-room-audio-close")
-        _background_tasks.add(task)
-        task.add_done_callback(_background_tasks.discard)
-
-    agent_session.once("close", _on_session_close)
