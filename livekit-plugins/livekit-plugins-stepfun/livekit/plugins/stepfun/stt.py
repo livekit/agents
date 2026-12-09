@@ -1183,7 +1183,6 @@ class SpeechStream(stt.RecognizeStream):
                 entry.get("word", ""),
                 start_time=entry.get("start", NOT_GIVEN),
                 end_time=entry.get("end", NOT_GIVEN),
-                start_time_offset=self.start_time_offset,
             )
             for entry in raw
             if entry.get("final", True)
