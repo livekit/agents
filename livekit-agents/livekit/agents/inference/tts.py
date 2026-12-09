@@ -89,6 +89,7 @@ FishAudioModels = Literal[
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
+    "assemblyai/assemblyai-tts-1-1",
 ]
 GoogleModels = Literal[
     "google/gemini-3.8-flash-lite-tts",

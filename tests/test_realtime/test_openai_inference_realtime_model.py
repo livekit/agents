@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytest
 from openai.types.realtime import (
+    AudioTranscription,
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
@@ -479,6 +480,51 @@ def test_xai_explicit_turn_detection_is_preserved() -> None:
     assert model._opts.turn_detection == turn_detection
     assert model.capabilities.turn_detection is False
     assert model.capabilities.can_disable_turn_detection is False
+
+
+@pytest.mark.asyncio
+async def test_model_update_preserves_session_input_audio_settings(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret",
+        input_audio_transcription=AudioTranscription(model="whisper-1"),
+        input_audio_noise_reduction="near_field",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        session.update_options(input_audio_transcription=None, input_audio_noise_reduction=None)
+        session._msg_ch.recv_nowait()
+
+        model.update_options(voice="ash")
+
+        update = session._msg_ch.recv_nowait()["session"]["audio"]
+        assert "input" not in update
+        assert update["output"]["voice"] == "ash"
+        assert session._msg_ch.empty()
+        audio_input = session._create_session_update_event()["session"]["audio"]["input"]
+        assert audio_input["transcription"] is None
+        assert audio_input["noise_reduction"] is None
+
+        model.update_options(
+            input_audio_transcription=AudioTranscription(model="whisper-1"),
+            input_audio_noise_reduction="far_field",
+        )
+        update = session._msg_ch.recv_nowait()["session"]["audio"]["input"]
+        assert update == {
+            "transcription": {"model": "whisper-1"},
+            "noise_reduction": {"type": "far_field"},
+        }
+    finally:
+        await session.aclose()
+
+
+def test_points_translation_models_at_translation_model() -> None:
+    with pytest.raises(ValueError, match="inference.TranslationModel"):
+        RealtimeModel("google/gemini-4-live-translate", api_key="key", api_secret="secret")
 
 
 def test_google_models_keep_server_turn_detection() -> None:

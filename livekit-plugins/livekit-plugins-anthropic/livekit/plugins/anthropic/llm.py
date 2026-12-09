@@ -35,7 +35,7 @@ from livekit.agents.types import (
 from livekit.agents.utils import is_given
 
 from .log import logger
-from .models import ChatModels
+from .models import ChatModels, Effort
 from .utils import CACHE_CONTROL_EPHEMERAL
 
 # Claude 4.6+ no longer supports prefilling (trailing assistant messages).
@@ -65,6 +65,7 @@ class _LLMOptions:
     caching: NotGivenOr[Literal["ephemeral"]]
     top_k: NotGivenOr[int]
     max_tokens: NotGivenOr[int]
+    effort: NotGivenOr[Effort]
     strict_tool_schema: bool
     """If set to "ephemeral", the system prompt, tools, and chat history will be cached."""
 
@@ -80,6 +81,7 @@ class LLM(llm.LLM):
         client: anthropic.AsyncClient | None = None,
         top_k: NotGivenOr[int] = NOT_GIVEN,
         max_tokens: NotGivenOr[int] = NOT_GIVEN,
+        effort: NotGivenOr[Effort] = NOT_GIVEN,
         temperature: NotGivenOr[float] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
@@ -107,6 +109,10 @@ class LLM(llm.LLM):
             adaptive-thinking phases without masking genuine network stalls.
             Pass a custom ``httpx2.Timeout`` to override (e.g. ``httpx2.Timeout(5.0, read=60.0)``
             for very large contexts or extended thinking budgets).
+        effort (Effort, optional): How much the model reasons before it answers, from "low" to "max",
+            sent as ``output_config.effort``. Lower effort shortens the time to the first token,
+            which matters in voice. Not every model accepts every level. Defaults to the model's
+            own default.
         temperature (float, optional): The temperature for the Anthropic API. Defaults to None.
         parallel_tool_calls (bool, optional): Whether to parallelize tool calls. Defaults to None.
         tool_choice (ToolChoice, optional): The tool choice for the Anthropic API. Defaults to "auto".
@@ -125,6 +131,7 @@ class LLM(llm.LLM):
             caching=caching,
             top_k=top_k,
             max_tokens=max_tokens,
+            effort=effort,
             strict_tool_schema=_strict_tool_schema,
         )
         anthropic_api_key = api_key if is_given(api_key) else os.environ.get("ANTHROPIC_API_KEY")
@@ -177,6 +184,13 @@ class LLM(llm.LLM):
 
         if is_given(self._opts.user):
             extra["metadata"] = {**(extra.get("metadata") or {}), "user_id": self._opts.user}
+
+        # an output_config passed to chat(), including its own effort, takes precedence
+        if is_given(self._opts.effort):
+            extra["output_config"] = {
+                "effort": self._opts.effort,
+                **(extra.get("output_config") or {}),
+            }
 
         # SDK 1.x dropped temperature/top_p/top_k from messages.create(). Older models
         # still honor them when they are merged into the request JSON.
