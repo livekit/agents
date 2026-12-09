@@ -11,8 +11,6 @@ ConverseLanguages = Literal["en", "zh", "ja", "es", "pt", "fr", "de", "ko"]
 
 RealtimeModels = Literal["fish-realtime-v1-mini"]
 
-RealtimeLanguages = Literal["en", "zh"]
-
 RealtimeClock = Literal["input", "wall"]
 """What paces the Realtime API's reply audio: the caller's audio or the wall clock."""
 

@@ -155,7 +155,6 @@ async def test_session_update_carries_the_fish_settings(open_session: Any) -> No
         "fish": {
             "input_transcription": True,
             "clock": "wall",
-            "language": "en",
             "client_tool_fixes": True,
         },
     }
@@ -164,7 +163,7 @@ async def test_session_update_carries_the_fish_settings(open_session: Any) -> No
 async def test_session_update_carries_the_options_given(open_session: Any) -> None:
     session = open_session(
         voice="0123456789abcdef0123456789abcdef",
-        language="zh",
+        language="ja",
         clock="input",
         input_transcription=False,
         client_tool_fixes=False,
@@ -176,7 +175,7 @@ async def test_session_update_carries_the_options_given(open_session: Any) -> No
     assert first["session"]["fish"] == {
         "input_transcription": False,
         "clock": "input",
-        "language": "zh",
+        "language": "ja",
         "client_tool_fixes": False,
     }
     assert session.capabilities.user_transcription is False

@@ -52,7 +52,7 @@ from livekit.plugins import openai
 from livekit.plugins.openai.realtime.realtime_model import _DiscardedGeneration
 
 from ..log import logger
-from ..models import RealtimeClock, RealtimeLanguages, RealtimeModels
+from ..models import RealtimeClock, RealtimeModels
 
 FISH_REALTIME_BASE_URL = "wss://api.fish.audio/v1/realtime"
 
@@ -67,7 +67,7 @@ class RealtimeModel(openai.realtime.RealtimeModel):
         *,
         model: RealtimeModels | str = DEFAULT_MODEL,
         voice: NotGivenOr[str] = NOT_GIVEN,
-        language: RealtimeLanguages | str = "en",
+        language: NotGivenOr[str] = NOT_GIVEN,
         clock: RealtimeClock = "wall",
         input_transcription: bool = True,
         client_tool_fixes: bool = True,
@@ -84,7 +84,9 @@ class RealtimeModel(openai.realtime.RealtimeModel):
             model (RealtimeModels | str): Realtime model ID. Defaults to "fish-realtime-v1-mini".
             voice (str | NotGiven): Fish Audio voice ID. Uses the server's default voice when
                 not given.
-            language (RealtimeLanguages | str): Language of the conversation. Defaults to "en".
+            language (str | NotGiven): ISO 639-1 code of the language the model replies in,
+                such as "en" or "ja". When not given, the model chooses, and tends to reply
+                in the language of its instructions.
             clock (RealtimeClock): What paces the reply audio. "wall" follows the wall clock.
                 "input" follows the caller's audio, so it needs audio pushed without pauses.
                 Defaults to "wall".
@@ -230,12 +232,15 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 wire_audio["output"] = wire_output
             wire["audio"] = wire_audio
 
-        wire["fish"] = {
+        fish: dict[str, Any] = {
             "input_transcription": self._opts.input_audio_transcription is not None,
             "clock": self._fish_model._clock,
-            "language": self._fish_model._language,
             "client_tool_fixes": self._fish_model._client_tool_fixes,
         }
+        language = self._fish_model._language
+        if is_given(language):
+            fish["language"] = language
+        wire["fish"] = fish
         return {"type": "session.update", "event_id": event_id, "session": wire}
 
     def _on_fish_server_event(self, event: dict[str, Any]) -> None:

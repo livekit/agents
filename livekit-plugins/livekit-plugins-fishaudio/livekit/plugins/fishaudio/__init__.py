@@ -17,7 +17,6 @@ from .models import (
     OpusBitrate,
     OutputFormat,
     RealtimeClock,
-    RealtimeLanguages,
     RealtimeModels,
     STTModels,
     TTSModels,
@@ -41,7 +40,6 @@ __all__ = [
     "ConverseLanguages",
     "realtime",
     "RealtimeModels",
-    "RealtimeLanguages",
     "RealtimeClock",
     "__version__",
 ]
