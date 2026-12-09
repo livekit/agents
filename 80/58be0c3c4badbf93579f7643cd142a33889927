@@ -1,0 +1,21 @@
+livekit-agents/livekit/agents/voice/agent_activity.py
+  s_fed4641f52f09c::t_e509b91e24c202 3545-3548,3553
+tests/test_guardrail_session.py
+  s_fed4641f52f09c::t_d0b4a2d742f146 947-985
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8058be0c3c4badbf93579f7643cd142a33889927",
+  "prompts": {},
+  "sessions": {
+    "s_fed4641f52f09c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_fed4641f52f09c",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
