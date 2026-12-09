@@ -20,6 +20,7 @@ from ..llm import (
 )
 from ..llm.chat_context import Instructions, _ReadOnlyChatContext
 from ..llm.duplex_adapter import _DuplexRealtimeSession
+from ..llm.realtime_fallback_adapter import _FallbackRealtimeSession
 from ..log import logger
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from ..utils import is_given, misc
@@ -706,10 +707,15 @@ class Agent:
         A duplex model is driven through an adapter that presents it as a realtime session; this
         returns the plugin's own session, where a provider puts what the abstraction does not carry.
 
+        Behind a :class:`~livekit.agents.llm.RealtimeModelFallbackAdapter`, this is the session of
+        the model serving right now; a swap replaces it, so handlers on it don't carry over.
+
         Raises:
             RuntimeError: If the agent is not running, or is not running on a duplex model
         """
         rt_session = self._get_activity_or_raise().realtime_llm_session
+        if isinstance(rt_session, _FallbackRealtimeSession):
+            rt_session = rt_session.active_session
         if not isinstance(rt_session, _DuplexRealtimeSession):
             raise RuntimeError("no duplex session, this agent is not running a DuplexModel")
 

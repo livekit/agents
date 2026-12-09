@@ -1174,3 +1174,50 @@ async def test_input_silence_takes_the_rate_of_the_users_audio() -> None:
         await asyncio.sleep(0.15)
         assert model.session_obj is not None
         assert {f.sample_rate for f in model.session_obj.pushed} == {16000}
+
+
+def test_fallback_adapter_takes_duplex_models_directly() -> None:
+    """Like AgentSession, the fallback adapter wraps a duplex model itself."""
+    adapter = llm.RealtimeModelFallbackAdapter([_FakeDuplexModel(), _FakeDuplexModel()])
+    assert all(isinstance(m, llm.DuplexRealtimeAdapter) for m in adapter._models)
+    assert adapter.capabilities.supports_overlapping_speech is True
+
+
+def test_fallback_adapter_rejects_mixing_duplex_and_turn_based_models() -> None:
+    """Full-duplex and turn-based models disagree on overlapping speech, a hard capability."""
+    from .fake_realtime import FakeRealtimeModel
+
+    with pytest.raises(ValueError, match="supports_overlapping_speech"):
+        llm.RealtimeModelFallbackAdapter([_FakeDuplexModel(), FakeRealtimeModel()])
+
+
+async def test_duplex_session_follows_the_fallback_adapter_across_a_swap() -> None:
+    """Provider-specific APIs must stay reachable behind the fallback adapter, on the live model."""
+    from livekit.agents import Agent, AgentSession
+
+    primary, backup = _FakeDuplexModel(), _FakeDuplexModel()
+    agent = Agent(instructions="")
+    async with AgentSession(
+        llm=llm.RealtimeModelFallbackAdapter([primary, backup]), aec_warmup_duration=None
+    ) as session:
+        await session.start(agent)
+        assert agent.duplex_session is primary.session_obj
+
+        ctx = agent.chat_ctx.copy()
+        ctx.add_message(role="user", content="my name is Paul")
+        await agent.update_chat_ctx(ctx)
+
+        assert primary.session_obj is not None
+        primary.session_obj.emit(
+            "error",
+            llm.RealtimeModelError(
+                timestamp=0, label="primary", error=RuntimeError("boom"), recoverable=False
+            ),
+        )
+        fallback = agent._get_activity_or_raise().realtime_llm_session
+        assert fallback is not None and fallback._swap_task is not None
+        await fallback._swap_task
+
+        assert agent.duplex_session is backup.session_obj
+        assert backup.session_obj is not None
+        assert "my name is Paul" in [i.text_content for i in backup.session_obj.appended]

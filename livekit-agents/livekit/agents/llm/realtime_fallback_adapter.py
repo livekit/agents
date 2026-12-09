@@ -14,6 +14,8 @@ from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils import aio, is_given
 from .chat_context import ChatContext, MetricsMetadata
+from .duplex import DuplexModel
+from .duplex_adapter import DuplexRealtimeAdapter
 from .realtime import (
     EventTypes,
     GenerationCreatedEvent,
@@ -97,7 +99,7 @@ class RealtimeModelFallbackAdapter(
 
     def __init__(
         self,
-        models: list[RealtimeModel],
+        models: list[RealtimeModel | DuplexModel],
         *,
         cooldown: float = 10.0,
         regenerate_on_swap: bool = True,
@@ -105,9 +107,11 @@ class RealtimeModelFallbackAdapter(
         """Fall back between realtime models while preserving chat context.
 
         Args:
-            models: Ordered models; the first is primary, the rest fallbacks. All must agree on
-                the ``audio_output``, ``turn_detection`` and ``supports_overlapping_speech``
-                capabilities.
+            models: Ordered models; the first is primary, the rest fallbacks. A
+                :class:`DuplexModel` is wrapped in a :class:`DuplexRealtimeAdapter`, as
+                ``AgentSession`` does. All must agree on the ``audio_output``, ``turn_detection``
+                and ``supports_overlapping_speech`` capabilities, so full-duplex and turn-based
+                models can't be mixed.
             cooldown: Seconds a failed model stays unavailable before it can be preferred again.
             regenerate_on_swap: Re-issue the reply on the new session if one was in progress.
 
@@ -117,15 +121,20 @@ class RealtimeModelFallbackAdapter(
         if len(models) < 1:
             raise ValueError("at least one RealtimeModel instance must be provided.")
 
-        RealtimeModel.__init__(self, capabilities=_merge_capabilities(models))
+        # a duplex model runs through the same adapter AgentSession would give it
+        realtime_models: list[RealtimeModel] = [
+            DuplexRealtimeAdapter(m) if isinstance(m, DuplexModel) else m for m in models
+        ]
+
+        RealtimeModel.__init__(self, capabilities=_merge_capabilities(realtime_models))
         rtc.EventEmitter.__init__(self)
-        self._models = models
+        self._models = realtime_models
         self._cooldown = cooldown
         self._regenerate_on_swap = regenerate_on_swap
         self._sessions: weakref.WeakSet[_FallbackRealtimeSession] = weakref.WeakSet()
 
         # the model currently serving sessions; used to label metrics & traces
-        self._active_instance: RealtimeModel = models[0]
+        self._active_instance: RealtimeModel = realtime_models[0]
 
     @property
     def model(self) -> str:
@@ -413,6 +422,11 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
     def capabilities(self) -> RealtimeCapabilities:
         # the active model's caps, so per-turn consumers see the model actually in use
         return self._active.realtime_model.capabilities
+
+    @property
+    def active_session(self) -> RealtimeSession:
+        """The underlying session currently serving this one; it changes on every swap."""
+        return self._active
 
     @property
     def chat_ctx(self) -> ChatContext:
