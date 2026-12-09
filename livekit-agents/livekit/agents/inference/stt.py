@@ -1737,12 +1737,16 @@ class SpeechStream(stt.SpeechStream):
                     done, _ = await asyncio.wait(
                         (connection.reader, inactivity), return_when=asyncio.FIRST_COMPLETED
                     )
+                    # An active reader failure takes precedence over a simultaneous timeout.
+                    if (
+                        connection is self._connection
+                        and connection.reader in done
+                        and (inactivity not in done or not connection.reader.cancelled())
+                    ):
+                        connection.reader.result()
+                        return
                     if inactivity in done:
                         return
-                    if connection is not self._connection:
-                        continue
-                    connection.reader.result()
-                    return
             finally:
                 await utils.aio.gracefully_cancel(inactivity)
 
