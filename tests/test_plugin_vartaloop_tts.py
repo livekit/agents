@@ -609,7 +609,7 @@ def test_roman_hindi_is_sent_only_when_off():
 def test_a_mood_closed_at_the_start_of_a_sentence_is_not_reopened():
     assert _carry(["<warm> Swagat hai.", "</warm> <whispers> Ek raaz?"]) == [
         "<warm> Swagat hai.",
-        "</warm> <whispers> Ek raaz?",
+        "<whispers> Ek raaz?",
     ]
 
 
@@ -621,3 +621,60 @@ def test_a_sound_after_the_last_sentence_is_kept_for_the_end():
     assert carry.prepare("</whispers> <laughs>") is None
     assert carry.finish() == "<laughs>"
     assert carry.finish() is None
+
+
+def test_every_untagged_sentence_gets_the_expression_even_in_a_shared_request():
+    # a sentence after the carried mood's closer, and sentences batched with a tagged one
+    assert _carry(
+        ["<warm> Welcome to our hotel.", "</warm> Your room is ready now."], "excited"
+    ) == [
+        "<warm> Welcome to our hotel.",
+        "<excited> Your room is ready now. </excited>",
+    ]
+    assert _carry(["<sad> Bad news. </sad> Good news too. <laughs> Really!"], "excited") == [
+        "<sad> Bad news. </sad> <excited> Good news too. <laughs> Really! </excited>"
+    ]
+
+
+def test_angle_brackets_that_are_not_tags_are_spoken():
+    assert _carry(["<button>."]) == ["<button>."]
+
+
+async def test_tagged_text_through_the_default_tokenizer():
+    from livekit.agents import tokenize
+    from livekit.plugins.vartaloop._tags import TagCarry
+
+    reply = (
+        "<warm> Welcome to our hotel. Hi.</warm> Your room is ready now, on the fourth floor. "
+        "<whispers> The chef made something special. </whispers> <laughs>"
+    )
+    stream = tokenize.basic.SentenceTokenizer().stream()
+    for i in range(0, len(reply), 7):
+        stream.push_text(reply[i : i + 7])
+    stream.end_input()
+    carry = TagCarry()
+    sent = [t async for ev in stream if (t := carry.prepare(ev.token.strip(), expression="calm"))]
+    if tail := carry.finish():
+        sent.append(tail)
+    # every request has its words under a mood, and none is a bare closing tag
+    for text in sent:
+        bare = _strip_moods_and_words_inside(text)
+        assert not any(c.isalnum() for c in bare), (text, sent)
+    assert "<calm> Your room is ready now, on the fourth floor. </calm>" in " ".join(sent)
+    assert sent[-1].endswith("<laughs>")
+
+
+def _strip_moods_and_words_inside(text: str) -> str:
+    """What of ``text`` is outside every mood pair (sounds and pauses excepted)."""
+    import re
+
+    from livekit.plugins.vartaloop._tags import MOODS
+
+    depth, out = 0, []
+    for piece in re.split(r"(</?[A-Za-z]+>)", text):
+        m = re.fullmatch(r"<(/?)([A-Za-z]+)>", piece)
+        if m and m.group(2) in MOODS:
+            depth += -1 if m.group(1) else 1
+        elif not m and depth == 0:
+            out.append(piece)
+    return "".join(out)

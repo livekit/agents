@@ -86,7 +86,48 @@ def strip_tags(text: str) -> str:
 
 
 def _has_words(text: str) -> bool:
-    return any(c.isalnum() for c in _TAG.sub("", text))
+    # only the expressive tags are markup; anything else in angle brackets (`<button>`) is text
+    return any(c.isalnum() for c in strip_tags(text))
+
+
+def _with_fallback_mood(text: str, mood: str) -> str:
+    """Wrap every stretch of words that no mood covers in ``mood``.
+
+    A stretch runs over words, sounds and pauses outside any mood pair, so a request that holds
+    several sentences gets the mood on each untagged one, and words after a closing tag get it
+    too. A mood carried from an earlier sentence is already reopened at the start of ``text``.
+    """
+    out: list[str] = []
+    run: list[str] = []
+    depth: list[str] = []
+
+    def end_run() -> None:
+        piece = "".join(run)
+        if _has_words(piece):
+            out.append(f" <{mood}> {piece.strip()} </{mood}> ")
+        else:
+            out.append(piece)
+        run.clear()
+
+    pos = 0
+    for m in _TAG.finditer(text):
+        before, pos = text[pos : m.start()], m.end()
+        (run if not depth else out).append(before)
+        closing, name = m.group(1) == "/", m.group(2).lower()
+        if name in MOODS or name in INTENSITY:
+            if not depth:
+                end_run()
+            out.append(m.group(0))
+            if name in MOODS:
+                if not closing:
+                    depth.append(name)
+                elif depth:
+                    depth.pop()
+        else:
+            (run if not depth else out).append(m.group(0))
+    (run if not depth else out).append(text[pos:])
+    end_run()
+    return _SPACES.sub(" ", "".join(out)).strip()
 
 
 class TagCarry:
@@ -113,16 +154,21 @@ class TagCarry:
     def prepare(self, sentence: str, *, expression: str | None = None) -> str | None:
         """The text to send for ``sentence``, or ``None`` when it holds only tags."""
         carried = ""
-        closes_first = self._open is not None and re.match(
-            rf"\s*</{self._open}>", sentence, re.IGNORECASE
+        closes_first = (
+            re.match(rf"\s*</{self._open}>", sentence, re.IGNORECASE)
+            if self._open is not None
+            else None
         )
-        if self._open is not None and not closes_first:
+        if closes_first:
+            # the carried mood ends right here: nothing to reopen, and the closer is spent
+            sentence = sentence[closes_first.end() :]
+            self._open, self._intensity = None, None
+        elif self._open is not None:
             carried = f"<{self._intensity}> " if self._intensity else ""
             carried += f"<{self._open}> "
         text = f"{carried}{self._pending}{sentence}".strip()
         self._pending = ""
 
-        had_mood = self._open is not None
         intensity: str | None = None
         for m in _TAG.finditer(text):
             closing, name = m.group(1) == "/", m.group(2).lower()
@@ -130,7 +176,6 @@ class TagCarry:
                 intensity = name
                 continue
             if name in MOODS:
-                had_mood = True
                 if closing:
                     if self._open == name:
                         self._open, self._intensity = None, None
@@ -149,8 +194,8 @@ class TagCarry:
             self._pending = (" ".join(kept) + " ") if kept else ""
             return None
 
-        if expression and not had_mood:
-            text = f"<{expression}> {text} </{expression}>"
+        if expression:
+            text = _with_fallback_mood(text, expression)
         return text
 
     def finish(self) -> str | None:
