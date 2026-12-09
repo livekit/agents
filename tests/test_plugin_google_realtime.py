@@ -1800,7 +1800,9 @@ async def _avatar_session(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Real
     session._msg_ch.close()
     await utils.aio.cancel_and_wait(session._main_atask)
     session._avatar_decoder = AvatarStreamDecoder(
-        on_video=session._on_avatar_video, on_audio=session._on_avatar_audio
+        on_video=session._on_avatar_video,
+        on_audio=session._on_avatar_audio,
+        on_error=session._on_avatar_decoder_error,
     )
     try:
         yield session
@@ -2800,12 +2802,13 @@ async def test_a_drain_requested_while_the_decoder_waits_runs_before_later_frame
         opened = len(chunks) * 3 // 4
         for chunk in chunks[:opened]:
             decoder.push(chunk)
-        # let the decoder take in all it has and wait for more
-        await _wait_for(lambda: bool(starts) and max(starts) > 5.5)
-        before = -1
-        while before != len(starts):
-            before = len(starts)
-            await asyncio.to_thread(time.sleep, 0.5)  # the decoder runs on the real clock
+        # let the decoder take in all it has and wait for more: a drain requested now runs
+        # once it asks for data it does not have, after every frame it dispatched before
+        waiting = asyncio.Event()
+        decoder.call_when_drained(waiting.set)
+        await _wait_for(waiting.is_set)
+        before = len(starts)
+        assert before and max(starts) > 5.5
         decoder.call_with_media_end_when_drained(lambda end: ends.append((end, len(starts))))
         decoder.push(b"".join(chunks[opened:]))
         await _wait_for(lambda: bool(ends) and max(starts) > 7.5)
@@ -2815,3 +2818,87 @@ async def test_a_drain_requested_while_the_decoder_waits_runs_before_later_frame
     assert dispatched == before
     assert all(start < media_end for start in starts[:dispatched])
     assert max(starts) > media_end + 1.0
+
+
+async def test_scripted_speech_does_not_unmute_an_interrupted_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """session.interrupt() does not reach the server with server-side turn detection, so it
+    renders the reply to its end. A say() right after must not make the rest audible."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = AvatarSession(session._gemini_model)
+        session._gemini_model._avatar_session = avatar
+        output = _AvatarPlayoutOutput(avatar)
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        await output.capture_frame(gen.audio_ch.recv_nowait())
+        output.flush()
+        output.clear_buffer()
+        _published_video(avatar)
+
+        await output.capture_frame(_audio(1000))  # say() with a TTS model
+        session._on_avatar_audio(_audio(8000))  # the server is still rendering the reply
+
+        pushed, *_ = avatar._frame_ch.recv_nowait()
+        assert isinstance(pushed, rtc.AudioFrame) and not any(bytes(pushed.data))
+        session._gemini_model._avatar_session = None
+
+
+async def test_a_decode_error_restarts_the_live_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar stream carries the reply's audio too, so a stream that cannot be decoded
+    leaves the agent mute until a new connection starts a new stream."""
+    error = av.error.InvalidDataError(0, "malformed fragment")
+
+    def failing_open(file: AvatarStreamDecoder, **kwargs: object) -> None:
+        file.read(4096)
+        raise error
+
+    monkeypatch.setattr(_avatar_stream.av, "open", failing_open)
+    async with _avatar_session(monkeypatch) as session:
+        assert not session._route_avatar_media(_video_message(b"\x00" * 4096))
+
+        await _wait_for(session._session_should_close.is_set)
+        assert session._session_error is error
+
+
+async def test_the_avatar_survives_a_failed_publish_and_a_failed_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed publish is retried and a failed push skips one frame, so neither leaves the
+    session running with an avatar nobody can see or hear."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(avatar_module, "_PUBLISH_RETRY_MIN", 0.0)
+    monkeypatch.setattr(avatar_module, "_PUBLISH_RETRY_MAX", 0.0)
+    avatar = AvatarSession(RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira")))
+    sync = _FakeSync()
+    attempts: list[int] = []
+    failed: list[object] = []
+
+    async def publish(room: rtc.Room, width: int, height: int) -> None:
+        attempts.append(width)
+        if len(attempts) == 1:
+            raise RuntimeError("publish failed")
+        avatar._av_sync = sync  # type: ignore[assignment]
+
+    async def push(frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
+        if not failed:
+            failed.append(frame)
+            raise RuntimeError("push failed")
+        sync.pushed.append(frame)
+
+    monkeypatch.setattr(avatar, "_publish_tracks", publish)
+    monkeypatch.setattr(sync, "push", push)
+    frames = [_solid_frame(value) for value in (1, 2, 3, 4)]
+    for frame in frames:
+        avatar._push_frame(frame)
+    avatar._frame_ch.close()
+
+    await avatar._forward_frames(None)  # type: ignore[arg-type]
+
+    assert attempts == [_WIDTH, _WIDTH]
+    assert failed == [frames[1]]
+    assert sync.pushed == frames[2:]

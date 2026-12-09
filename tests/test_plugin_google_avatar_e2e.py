@@ -3,9 +3,13 @@
 A fake Gemini Live endpoint streams the avatar the way the real one does: one fragmented
 MP4 stream per connection that never stops, idle while the model listens. Every reply and
 every `say()` sounds a tone of its own pitch, so a listener in the room can tell what is
-audible on which track and when. Each test runs in every setup: the avatar started before
-or after the AgentSession, room audio requested or not, and output transcription on or off
-(off, a reply is nothing but avatar media).
+audible on which track and when. A setup is the avatar started before or after the
+AgentSession, room audio requested or not, and output transcription on or off (off, a reply
+is nothing but avatar media).
+
+Every test runs in real time, so by default each one runs on two representative setups,
+and the close tests, where all three axes interact, on every routing of the agent's audio.
+Set LK_GOOGLE_AVATAR_E2E_FULL=1 to run every test in every setup.
 
 These tests require a running LiveKit server (bootstrapped via the livekit_server fixture).
 """
@@ -17,10 +21,11 @@ import contextlib
 import io
 import itertools
 import logging
+import os
 import struct
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Literal
@@ -599,11 +604,41 @@ async def _finished(handle: SpeechHandle) -> None:
 
 # -- the matrix --
 
-_setups = pytest.mark.parametrize("setup", _SETUPS, ids=str)
+_FULL = os.environ.get("LK_GOOGLE_AVATAR_E2E_FULL") == "1"
+# one setup of each start order, which between them cover both room audio routes on close
+# and both kinds of reply
+_AVATAR_FIRST = _Setup("avatar_first", "default_room_audio", True)
+_SESSION_FIRST = _Setup("session_first", "default_room_audio", False)
+_REPRESENTATIVE = [_AVATAR_FIRST, _SESSION_FIRST]
+# every route the agent's audio can take after the avatar closes
+_ROUTES = [setup for setup in _SETUPS if setup.transcription]
+_SPEEDUPS = {1: "realtime", 4: "burst"}
 
 
-@_setups
-@pytest.mark.parametrize("speedup", [1, 4], ids=["realtime", "burst"])
+def _matrix(
+    argnames: str,
+    full: Iterable[object],
+    quick: Iterable[object],
+    labels: dict[object, str] | None = None,
+) -> pytest.MarkDecorator:
+    """Parametrize over `quick`, or over `full` with LK_GOOGLE_AVATAR_E2E_FULL=1."""
+
+    def _id(value: object) -> str | None:
+        return str(value) if isinstance(value, _Setup) else (labels or {}).get(value)
+
+    return pytest.mark.parametrize(argnames, list(full if _FULL else quick), ids=_id)
+
+
+def _with(values: Iterable[object]) -> list[tuple[_Setup, object]]:
+    return list(itertools.product(_SETUPS, values))
+
+
+@_matrix(
+    "setup,speedup",
+    _with(_SPEEDUPS),
+    [(_AVATAR_FIRST, 1), (_SESSION_FIRST, 4)],
+    _SPEEDUPS,
+)
 async def test_reply_plays_on_the_avatar_track(
     setup: _Setup, speedup: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -630,8 +665,12 @@ async def test_reply_plays_on_the_avatar_track(
             assert any(f"tone {tone:.0f}" in (m.text_content or "") for m in messages)
 
 
-@_setups
-@pytest.mark.parametrize("supplied", [False, True], ids=["tts", "supplied_audio"])
+@_matrix(
+    "setup,supplied",
+    _with([False, True]),
+    [(_AVATAR_FIRST, False), (_SESSION_FIRST, True)],
+    {False: "tts", True: "supplied_audio"},
+)
 async def test_say_plays_with_the_avatar(
     setup: _Setup, supplied: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -646,8 +685,12 @@ async def test_say_plays_with_the_avatar(
         assert h.listener.heard(tone) == ["avatar_audio"]
 
 
-@_setups
-@pytest.mark.parametrize("speedup", [1, 4], ids=["realtime", "burst"])
+@_matrix(
+    "setup,speedup",
+    _with(_SPEEDUPS),
+    [(_AVATAR_FIRST, 1), (_SESSION_FIRST, 4)],
+    _SPEEDUPS,
+)
 async def test_interrupted_reply_goes_quiet_and_a_replacement_plays(
     setup: _Setup, speedup: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,7 +732,44 @@ async def test_interrupted_reply_goes_quiet_and_a_replacement_plays(
         assert not cut_off or max(cut_off) < 100, f"cut at {cut_at - heard_at:.2f}: {timeline}"
 
 
-@_setups
+@_matrix(
+    "setup,supplied",
+    _with([False, True]),
+    [(_AVATAR_FIRST, False), (_SESSION_FIRST, True)],
+    {False: "tts", True: "supplied_audio"},
+)
+async def test_say_after_an_interrupted_reply_keeps_the_reply_quiet(
+    setup: _Setup, supplied: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server renders an interrupted reply to its end. Scripted speech that follows is
+    mixed into the avatar's audio, and must not bring the rest of that reply back."""
+    first = _REPLY_TONES[0]
+    tone = _SUPPLIED_TONE if supplied else _TTS_TONE
+    async with _agent(setup, monkeypatch, reply_seconds=6.0) as h:
+        handle = await h.reply()
+        await h.listener.wait_until_heard(first)
+        await asyncio.sleep(0.3)
+        cut_at = time.monotonic()
+        h.session.interrupt()
+        await _finished(handle)
+        line = h.say(supplied=supplied)
+        await h.listener.wait_until_heard(tone, after=cut_at)
+        await _finished(line)
+        await asyncio.sleep(_LATENCY)
+
+        assert handle.interrupted
+        assert not line.interrupted
+        late = [
+            round(t - cut_at, 2)
+            for log in h.listener.tracks.values()
+            for t in _tone_times(log, first)
+            if t >= cut_at
+        ]
+        assert not h.listener.heard(first, after=cut_at + _LATENCY), f"first after cut: {late}"
+        assert h.listener.heard(tone) == ["avatar_audio"]
+
+
+@_matrix("setup", _SETUPS, _REPRESENTATIVE)
 async def test_user_barge_in_silences_the_reply_and_the_answer_plays(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -718,7 +798,7 @@ async def test_user_barge_in_silences_the_reply_and_the_answer_plays(
         assert h.listener.heard(second) == ["avatar_audio"]
 
 
-@_setups
+@_matrix("setup", _SETUPS, _REPRESENTATIVE)
 async def test_muted_output_silences_replies_and_scripted_speech(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -758,8 +838,12 @@ async def test_muted_output_silences_replies_and_scripted_speech(
         assert h.listener.heard(third) == ["avatar_audio"]
 
 
-@_setups
-@pytest.mark.parametrize("when", ["idle", "mid_reply"])
+@_matrix(
+    "setup,when",
+    _with(["idle", "mid_reply"]),
+    [(setup, "idle") for setup in _REPRESENTATIVE] + [(setup, "mid_reply") for setup in _ROUTES],
+    {"idle": "idle", "mid_reply": "mid_reply"},
+)
 async def test_replies_after_the_avatar_closes(
     setup: _Setup, when: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -813,8 +897,12 @@ async def test_replies_after_the_avatar_closes(
         assert not published & {"avatar_audio", "avatar_video"}
 
 
-@_setups
-@pytest.mark.parametrize("interruptible", [False, True], ids=["protected", "interruptible"])
+@_matrix(
+    "setup,interruptible",
+    _with([False, True]),
+    [(setup, False) for setup in _ROUTES] + [(setup, True) for setup in _REPRESENTATIVE],
+    {False: "protected", True: "interruptible"},
+)
 async def test_queued_speech_plays_after_the_avatar_closes_mid_reply(
     setup: _Setup, interruptible: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -847,7 +935,7 @@ async def test_queued_speech_plays_after_the_avatar_closes_mid_reply(
         assert not h.listener.heard(first, after=closed_at + _LATENCY)
 
 
-@_setups
+@_matrix("setup", _SETUPS, _REPRESENTATIVE)
 async def test_session_closes_with_the_avatar_open(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:

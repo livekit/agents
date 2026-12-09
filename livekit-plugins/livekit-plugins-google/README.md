@@ -68,6 +68,13 @@ await session.start(agent=MyAgent(), room=ctx.room)
 
 The agent participant publishes the avatar as a camera track and a microphone track. One avatar is supported per `RealtimeModel` session.
 
+Known limits, which follow from publishing Gemini's stream as it arrives:
+
+- Start the avatar before the session, as above. Started after it, the session has already published its own room audio track, which stays published and silent next to the avatar's, so the agent has two microphone tracks. If you need this order, start the session with `room_options=room_io.RoomOptions(audio_output=False)`.
+- What the room hears is the stream Gemini renders, and the session's audio output only keeps time with it. The avatar goes quiet when a reply is interrupted or the session's audio output is turned off, but a reply the session holds back or drops in other ways can still be heard: one interrupted before it started playing, or a server-initiated reply that arrives while a `say()` that cannot be interrupted is playing. `playback_started` marks when the session receives the reply's first frame.
+- Speech that is not in the stream, such as `session.say()` with a TTS model or with supplied audio, is mixed into the avatar's audio track. The avatar does not lip-sync it, and it is only audible while the stream flows: not before the first video frame, and not during a reconnect.
+- The avatar appears about a second after the model connects, and again after each reconnect, while the decoder takes in the start of the stream.
+
 If the avatar closes while the session keeps running, the agent's speech goes back to the room audio track. A reply playing at that moment is cut off, and speech queued behind it plays on the room audio. If you start the avatar before the session and the session's room audio output is off or uses a non-default format, pass the same choice as `room_audio_after_close` (`False` or `AudioOutputOptions`). A session started before the avatar keeps its own room audio setting.
 
 - [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)

@@ -35,6 +35,8 @@ _MAX_IDLE_BACKLOG = 4
 _IDLE_LOOP_FRAMES = AVATAR_VIDEO_FPS
 _QUIET_VIDEO_FRAMES = 6
 _INTERRUPT_TIMEOUT = 5.0
+_PUBLISH_RETRY_MIN = 0.5
+_PUBLISH_RETRY_MAX = 10.0
 
 _background_tasks: set[asyncio.Task[None]] = set()
 
@@ -142,6 +144,8 @@ class AvatarSession(_BaseAvatarSession[Any]):
         """
         if self._model._avatar_session not in (None, self):
             raise RuntimeError("another AvatarSession is already publishing this model")
+        if self._forward_atask is not None:
+            raise RuntimeError("AvatarSession has already been started")
 
         await super().start(agent_session, room)
         self._model._avatar_session = self
@@ -150,6 +154,13 @@ class AvatarSession(_BaseAvatarSession[Any]):
         )
         self._session_started_first = bool(getattr(agent_session, "_started", False))
         self._previous_audio_tail = _audio_tail(agent_session.output.audio)
+        if self._session_started_first and self._previous_audio_tail is not None:
+            logger.warning(
+                "the Gemini avatar was started after AgentSession.start(); the session's own "
+                "audio track stays published next to the avatar's and is silent while the "
+                "avatar runs. Start the avatar first, or start the session with "
+                "RoomOptions(audio_output=False)"
+            )
         self._playout = _AvatarPlayoutOutput(self)
         agent_session.output.replace_audio_tail(self._playout)
 
@@ -327,6 +338,10 @@ class AvatarSession(_BaseAvatarSession[Any]):
 
     @utils.log_exceptions(logger=logger)
     async def _forward_frames(self, room: rtc.Room) -> None:
+        # a failed publish or push must not end the avatar for the rest of the session
+        publish_retry = 0.0
+        publish_at = 0.0
+        push_failed = False
         try:
             async for frame, idle, seq in self._frame_ch:
                 if self._clear_published:
@@ -341,10 +356,22 @@ class AvatarSession(_BaseAvatarSession[Any]):
                         frame = self._next_held_frame()
                 local_speech = isinstance(frame, rtc.AudioFrame) and bool(self._local_audio)
                 if self._av_sync is None:
-                    if not isinstance(frame, rtc.VideoFrame):
+                    if not isinstance(frame, rtc.VideoFrame) or time.monotonic() < publish_at:
                         # nothing is published before the first video frame sets the size
                         continue
-                    await self._publish_tracks(room, frame.width, frame.height)
+                    try:
+                        await self._publish_tracks(room, frame.width, frame.height)
+                    except Exception:
+                        if publish_retry == 0.0:
+                            logger.exception("failed to publish the Gemini avatar, retrying")
+                        publish_retry = min(
+                            max(publish_retry * 2, _PUBLISH_RETRY_MIN), _PUBLISH_RETRY_MAX
+                        )
+                        publish_at = time.monotonic() + publish_retry
+                        continue
+                    if publish_retry:
+                        logger.info("published the Gemini avatar after retrying")
+                    publish_retry = 0.0
                 elif idle and not local_speech and self._frame_ch.qsize() > _MAX_IDLE_BACKLOG:
                     # the synchronizer plays in real time, so a burst (such as the decoder's
                     # probe window) would otherwise remain as a permanent delay
@@ -353,36 +380,57 @@ class AvatarSession(_BaseAvatarSession[Any]):
                     assert isinstance(frame, rtc.AudioFrame)
                     frame = self._mix_local_audio(frame)
                 assert self._av_sync is not None
-                await self._av_sync.push(frame)
+                try:
+                    await self._av_sync.push(frame)
+                except Exception:
+                    if not push_failed:
+                        logger.exception("failed to push a Gemini avatar frame")
+                    push_failed = True
+                else:
+                    push_failed = False
         finally:
             self._frame_ch.close()
 
     async def _publish_tracks(self, room: rtc.Room, width: int, height: int) -> None:
-        self._audio_source = rtc.AudioSource(
+        audio_source = rtc.AudioSource(
             sample_rate=AVATAR_AUDIO_SAMPLE_RATE,
             num_channels=AVATAR_AUDIO_CHANNELS,
             queue_size_ms=self._video_queue_size_ms,
         )
-        self._video_source = rtc.VideoSource(width=width, height=height)
-        self._av_sync = rtc.AVSynchronizer(
-            audio_source=self._audio_source,
-            video_source=self._video_source,
+        video_source = rtc.VideoSource(width=width, height=height)
+        av_sync = rtc.AVSynchronizer(
+            audio_source=audio_source,
+            video_source=video_source,
             video_fps=AVATAR_VIDEO_FPS,
             video_queue_size_ms=self._video_queue_size_ms,
         )
-
-        audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)
-        self._publications.append(
-            await room.local_participant.publish_track(
-                audio_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+        publications: list[rtc.LocalTrackPublication] = []
+        try:
+            audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", audio_source)
+            publications.append(
+                await room.local_participant.publish_track(
+                    audio_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+                )
             )
-        )
-        video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", self._video_source)
-        self._publications.append(
-            await room.local_participant.publish_track(
-                video_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
+            video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", video_source)
+            publications.append(
+                await room.local_participant.publish_track(
+                    video_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA)
+                )
             )
-        )
+        except BaseException:
+            # a retry publishes both tracks again, so none of this attempt may stay
+            for publication in publications:
+                try:
+                    await room.local_participant.unpublish_track(publication.sid)
+                except Exception:
+                    logger.debug("failed to unpublish a Gemini avatar track", exc_info=True)
+            await av_sync.aclose()
+            await audio_source.aclose()
+            await video_source.aclose()
+            raise
+        self._audio_source, self._video_source, self._av_sync = audio_source, video_source, av_sync
+        self._publications.extend(publications)
 
 
 class _AvatarPlayoutOutput(AudioOutput):
@@ -411,11 +459,16 @@ class _AvatarPlayoutOutput(AudioOutput):
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
-        if not is_avatar_frame(frame) and not self._avatar._output_detached:
+        from_avatar = is_avatar_frame(frame)
+        if not from_avatar and not self._avatar._output_detached:
             # the forwarder keeps sending to a detached sink, which must stay silent
             self._avatar._push_local_audio(frame)
         if self._started_at is None:
-            self._avatar._set_audio_muted(False)
+            if from_avatar:
+                # scripted speech is mixed in after the mute, so it plays either way.
+                # Unmuting for it would bring back a reply the server is still rendering
+                # after it was interrupted here
+                self._avatar._set_audio_muted(False)
             self._started_at = time.time()
             self._speech = _SpeechHandleContextVar.get(None)
             self.on_playback_started(created_at=self._started_at)
@@ -426,6 +479,8 @@ class _AvatarPlayoutOutput(AudioOutput):
         if self._started_at is None:
             return
         remaining = self._started_at + self._pushed_duration - time.time()
+        if self._finish_handle:
+            self._finish_handle.cancel()
         self._finish_handle = asyncio.get_running_loop().call_later(
             max(remaining, 0.0), self._finish, self._pushed_duration, False
         )

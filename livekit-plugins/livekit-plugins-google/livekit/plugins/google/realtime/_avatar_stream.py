@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from collections.abc import Callable
 from typing import TypeVar
@@ -39,9 +40,11 @@ class AvatarStreamDecoder:
         *,
         on_video: Callable[[rtc.VideoFrame], None],
         on_audio: Callable[[rtc.AudioFrame], None],
+        on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._on_video = on_video
         self._on_audio = on_audio
+        self._on_error = on_error
         self._loop = asyncio.get_running_loop()
         self._buffer = StreamBuffer()
         self._lock = threading.Lock()
@@ -211,9 +214,12 @@ class AvatarStreamDecoder:
                             )
                             audio.userdata[_AVATAR_TIME_KEY] = start
                             self._dispatch(self._on_audio, audio)
-        except Exception:
+        except Exception as e:
             if not self._closed:
                 logger.exception("failed to decode the Gemini avatar stream")
+                if self._on_error is not None:
+                    # nothing more of this stream can be decoded; its owner has to restart it
+                    self._schedule(functools.partial(self._on_error, e))
         finally:
             if container is not None:
                 container.close()

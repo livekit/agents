@@ -1233,7 +1233,9 @@ class RealtimeSession(llm.RealtimeSession):
                     if is_given(self._opts.avatar_config):
                         # each connection starts a new stream with its own init segment
                         self._avatar_decoder = AvatarStreamDecoder(
-                            on_video=self._on_avatar_video, on_audio=self._on_avatar_audio
+                            on_video=self._on_avatar_video,
+                            on_audio=self._on_avatar_audio,
+                            on_error=self._on_avatar_decoder_error,
                         )
                         self._avatar_turn_open = False
                         self._avatar_turn_end = -math.inf
@@ -1542,6 +1544,9 @@ class RealtimeSession(llm.RealtimeSession):
                         break
 
                 async for response in session.receive():
+                    if self._num_retries > 0:
+                        # media-only messages skip the rest of this loop
+                        self._num_retries = 0
                     # the avatar stream is never audio, even while no decoder takes it
                     if is_given(self._opts.avatar_config) and not self._route_avatar_media(
                         response
@@ -1617,9 +1622,6 @@ class RealtimeSession(llm.RealtimeSession):
                         self._handle_usage_metadata(response.usage_metadata)
                     if response.go_away:
                         self._handle_go_away(response.go_away)
-
-                    if self._num_retries > 0:
-                        self._num_retries = 0  # reset the retry counter
 
                 # TODO(dz): a server-side turn is complete
         except Exception as e:
@@ -1822,6 +1824,13 @@ class RealtimeSession(llm.RealtimeSession):
                 gen.audio_ch.send_nowait(frame)
         if avatar:
             avatar._push_frame(frame)
+
+    def _on_avatar_decoder_error(self, error: Exception) -> None:
+        # the stream carries the reply's audio too and cannot be picked up mid-way, so the
+        # session is mute until a new connection starts a new stream
+        if not self._session_should_close.is_set():
+            self._session_error = error
+            self._mark_restart_needed(on_error=True)
 
     def _close_avatar_turn(self, media_end: float) -> None:
         self._avatar_turn_open = False
