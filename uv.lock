@@ -1727,17 +1727,6 @@ wheels = [
 ]
 
 [[package]]
-name = "inferedge-moss-core"
-version = "0.39.0"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/fb/a7f98a51785537dee3beb788ff95b79bb1b058bdaf03bd97220ecf46975d/inferedge_moss_core-0.39.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:4b7afdfc19ccfc352f87dd2040cb74e2bb0219c50f2b8fce563436f5eb7e7a38", size = 4780443, upload-time = "2026-12-01T05:36:52.479Z" },
-    { url = "https://files.pythonhosted.org/packages/19/12/bc3ea7fb21756cd5f68168829f57b6d7ad11e40076bb52c5b48c23f7ffc3/inferedge_moss_core-0.39.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3860e92cff45425a9817f24fc8c77c1928c2d65d952b55c473f3ea25f1b199fa", size = 5627657, upload-time = "2026-12-01T05:36:54.723Z" },
-    { url = "https://files.pythonhosted.org/packages/82/b7/d81059363aeb7902791abe39976231c0eb6376d66a8d907bbf68698682f0/inferedge_moss_core-0.39.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f1f3a8cfac191ebd7106bc933260177b1d15e3a9d0083e22254dab3cebd0598f", size = 5832861, upload-time = "2026-12-01T05:36:56.87Z" },
-    { url = "https://files.pythonhosted.org/packages/04/a9/28bf819f05502f084538ca4147938e5566ae503095a8bf71fa6208bd1154/inferedge_moss_core-0.39.0-cp310-abi3-win_amd64.whl", hash = "sha256:e22018c4f0611345037a43a7cda29656a2793dafd22d08ca293ce62e09dd8405", size = 6320938, upload-time = "2026-12-01T05:36:58.8Z" },
-]
-
-[[package]]
 name = "iniconfig"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3573,15 +3562,11 @@ requires-dist = [
 name = "livekit-plugins-moss"
 source = { editable = "livekit-plugins/livekit-plugins-moss" }
 dependencies = [
-    { name = "livekit-agents" },
-    { name = "moss" },
+    { name = "livekit-agents", extra = ["openai"] },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "livekit-agents", editable = "livekit-agents" },
-    { name = "moss", specifier = ">=1.15.0" },
-]
+requires-dist = [{ name = "livekit-agents", extras = ["openai"], editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-murf"
@@ -4451,22 +4436,6 @@ wheels = [
 [package.optional-dependencies]
 realtime = [
     { name = "websockets" },
-]
-
-[[package]]
-name = "moss"
-version = "1.28.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "anyio" },
-    { name = "h11" },
-    { name = "httpx" },
-    { name = "inferedge-moss-core" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/10/50/99facdc4edfaccb26d2cc9f4b50bc206c27fee61eb154aed37a361558cc4/moss-1.28.0.tar.gz", hash = "sha256:43d74f2bdee0300c14331db95461fd1c4114c33e470cbdb871d792c745c85ec1", size = 91709, upload-time = "2026-12-01T05:38:56.352Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/70/39/3886c7ca9178c63e92a306d52af62cf34c403b9717847b5a59b354562729/moss-1.28.0-py3-none-any.whl", hash = "sha256:b42f6b077087e6210b0116c8804a284d7fac41a66ab49e7b1dec298cfe44a3d0", size = 67872, upload-time = "2026-12-01T05:38:55.353Z" },
 ]
 
 [[package]]

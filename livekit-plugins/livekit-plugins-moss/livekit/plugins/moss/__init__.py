@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Moss knowledge base plugin for LiveKit Agents."""
+"""Moss Inference plugin for LiveKit Agents."""
 
 from livekit.agents import Plugin
 
-from .knowledge_base import KnowledgeBase
+from .llm import LLM
 from .log import logger
-from .recent import ENGLISH_FILLERS
+from .models import MossChatModels
 from .version import __version__
 
 
@@ -29,4 +29,13 @@ class MossPlugin(Plugin):
 
 Plugin.register_plugin(MossPlugin())
 
-__all__ = ["ENGLISH_FILLERS", "KnowledgeBase", "__version__"]
+__all__ = ["LLM", "MossChatModels", "__version__"]
+
+# Cleanup docs of unexported modules
+_module = dir()
+NOT_IN_ALL = [m for m in _module if m not in __all__]
+
+__pdoc__ = {}
+
+for n in NOT_IN_ALL:
+    __pdoc__[n] = False
