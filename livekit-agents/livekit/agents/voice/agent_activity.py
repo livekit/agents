@@ -3542,11 +3542,15 @@ class AgentActivity(RecognitionHooks):
             # imported here: livekit.agents.beta imports the voice package
             from ..beta.guardrail import BlockResponse, SteerResponse
 
+            # the tools the reply below will have: _generate_reply adds the turn hooks' tools
+            reply_tools = self.tools
+            if (reply_hooks := self._session._turn_hooks) is not None:
+                reply_tools = reply_hooks.on_reply_generation(reply_tools)
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=temp_mutable_chat_ctx,
                 user_message=user_message,
                 eager=eager_evaluations if eager_evaluations is not None else {},
-                tool_ctx=llm.ToolContext(self.tools),
+                tool_ctx=llm.ToolContext(reply_tools),
                 # a realtime model produces its own function calls: there is no step to
                 # put these in
                 direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),

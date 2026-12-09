@@ -944,6 +944,45 @@ class ObservingHooks:
         pass
 
 
+async def test_user_turn_steer_can_call_a_tool_the_turn_hooks_add() -> None:
+    pressed: list[str] = []
+
+    @function_tool
+    async def press_key(key: str) -> str:
+        """Press a key on the phone keypad."""
+        pressed.append(key)
+        return "pressed"
+
+    class KeypadHooks(ObservingHooks):
+        """Turn hooks that give the reply one more tool, as AMD's do for an IVR."""
+
+        gates_replies = True
+
+        def on_reply_generation(self, tools: list[Any]) -> list[Any]:
+            return [*tools, press_key]
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "press one for your order")
+    actions.add_llm("Pressed it.", input="pressed")
+
+    def setup(guardrail: DecisionGuardrail) -> None:
+        @guardrail.on_user_turn(decisions=FLAG, on_error="block")
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            return SteerResponse(tool_calls={"press_key": {"key": "1"}})
+
+    class IvrAgent(OrderAgent):
+        async def on_enter(self) -> None:
+            # hooks that gate replies can't be there before the first agent starts
+            self.session._turn_hooks = KeypadHooks()  # type: ignore[assignment]
+
+    session = _guarded_session(actions, setup, keyword="order")
+    await asyncio.wait_for(run_session(session, IvrAgent()), timeout=SESSION_TIMEOUT)
+
+    # the steer is checked against the tools the reply has, as a typed turn's is
+    assert pressed == ["1"]
+    assert _history(session)[-1] == ("assistant", "Pressed it.")
+
+
 async def test_manual_realtime_commit_is_checked_when_turn_hooks_only_observe() -> None:
     from livekit.agents import AgentSession
 
