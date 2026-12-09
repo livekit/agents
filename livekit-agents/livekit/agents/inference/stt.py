@@ -333,12 +333,13 @@ def _keyterms_extra_for_model(
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
             logger.warning(
-                "dropped %d of %d session keyterms: Muse accepts at most %d keywords "
-                "of up to %d characters each, and configured keywords come first",
-                len(dropped),
-                len(session_keyterms),
-                _META_MAX_KEYWORDS,
-                _META_MAX_KEYWORD_CHARS,
+                "dropped excess or oversized session keyterms; configured keywords take precedence",
+                extra={
+                    "dropped_count": len(dropped),
+                    "session_keyterm_count": len(session_keyterms),
+                    "max_keywords": _META_MAX_KEYWORDS,
+                    "max_keyword_chars": _META_MAX_KEYWORD_CHARS,
+                },
             )
         return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
@@ -374,10 +375,12 @@ def _drop_ineffective_language_hint(
     del extra_kwargs["language_hint"]
     if warn:
         logger.warning(
-            "removed `language_hint` for model '%s': the gateway applies a hint only in "
-            "'multi' language mode, and this session's language is '%s'",
-            model,
-            language if is_given(language) else "unset",
+            "removed language_hint because the session language is not multi",
+            extra={
+                "model": model,
+                "language": language if is_given(language) else "unset",
+                "expected_language": "multi",
+            },
         )
     return True
 
@@ -505,10 +508,12 @@ def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
         logger.warning(
-            "model %r takes audio only at %d Hz; the gateway will refuse %d Hz",
-            model,
-            required,
-            sample_rate,
+            "model requires a different sample rate; the gateway will reject this audio",
+            extra={
+                "model": model,
+                "expected_sample_rate_hz": required,
+                "actual_sample_rate_hz": sample_rate,
+            },
         )
 
 
@@ -522,10 +527,7 @@ def _resolve_vad_for_model(
         return vad_instance
     needs_vad = _needs_client_endpointing(model)
     if vad_instance is not None and not needs_vad:
-        logger.warning(
-            "`vad` will be ignored: model %r handles endpointing server-side.",
-            model,
-        )
+        logger.warning("ignoring vad because the model handles endpointing", extra={"model": model})
         return None
     if needs_vad and vad_instance is None:
         from .vad import VAD
@@ -1082,9 +1084,11 @@ class STT(stt.STT):
         ):
             if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to the STT provider",
+                    extra={
+                        "original_chars": len(text),
+                        "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    },
                 )
                 text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(extra={"agent_context": text})
@@ -1381,12 +1385,13 @@ class SpeechStream(stt.SpeechStream):
         required = _required_sample_rate(model)
         if required is not None and required != self._opts.sample_rate:
             logger.warning(
-                "live stream stays on %r: %r takes audio only at %d Hz, this stream was "
-                "created at %d Hz",
-                self._opts.model,
-                model,
-                required,
-                self._opts.sample_rate,
+                "keeping the current STT model because the new model requires a different sample rate",
+                extra={
+                    "current_model": self._opts.model,
+                    "requested_model": model,
+                    "expected_sample_rate_hz": required,
+                    "actual_sample_rate_hz": self._opts.sample_rate,
+                },
             )
             return True
         return False
@@ -1631,7 +1636,10 @@ class SpeechStream(stt.SpeechStream):
                         retryable=True,
                     )
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected LiveKit Inference STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
                 data = json.loads(msg.data)
                 kind = data.get("type")
@@ -1729,12 +1737,16 @@ class SpeechStream(stt.SpeechStream):
                     done, _ = await asyncio.wait(
                         (connection.reader, inactivity), return_when=asyncio.FIRST_COMPLETED
                     )
+                    # An active reader failure takes precedence over a simultaneous timeout.
+                    if (
+                        connection is self._connection
+                        and connection.reader in done
+                        and (inactivity not in done or not connection.reader.cancelled())
+                    ):
+                        connection.reader.result()
+                        return
                     if inactivity in done:
                         return
-                    if connection is not self._connection:
-                        continue
-                    connection.reader.result()
-                    return
             finally:
                 await utils.aio.gracefully_cancel(inactivity)
 

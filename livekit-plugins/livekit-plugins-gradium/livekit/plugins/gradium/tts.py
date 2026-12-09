@@ -339,7 +339,10 @@ class ChunkedStream(tts.ChunkedStream):
                         elif type_ == "log":
                             log_server_message(msg_data)
                         else:
-                            logger.warning(f"unknown message type: {type_}")
+                            logger.debug(
+                                "ignored an unknown Gradium message",
+                                extra={"lk.pii.message_type": type_},
+                            )
                 output_emitter.flush()
 
         except asyncio.TimeoutError:
@@ -480,7 +483,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     elif type_ == "log":
                         log_server_message(msg_data)
                     else:
-                        logger.warning(f"unknown message type: {type_}")
+                        logger.debug(
+                            "ignored an unknown Gradium message",
+                            extra={"lk.pii.message_type": type_},
+                        )
 
         async with await self._tts._connect_ws(self._conn_options.timeout) as ws:
             tasks = [

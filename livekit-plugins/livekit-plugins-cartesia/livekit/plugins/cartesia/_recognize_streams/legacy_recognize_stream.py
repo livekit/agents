@@ -238,7 +238,10 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Cartesia STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Cartesia STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -302,7 +305,7 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
             )
             self._request_id = ws._response.headers.get(REQUEST_ID_HEADER) or ""
             logger.debug(
-                "Established new Cartesia STT WebSocket connection",
+                "established new Cartesia STT WebSocket connection",
                 extra={"cartesia_request_id": self._request_id},
             )
         except asyncio.TimeoutError:
@@ -412,10 +415,10 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
                 self._event_ch.send_nowait(event)
 
         elif data["type"] == "flush_done":
-            logger.debug("Received flush_done acknowledgment from Cartesia STT")
+            logger.debug("received flush_done acknowledgment from Cartesia STT")
 
         elif data["type"] == "done":
-            logger.debug("Received done acknowledgment from Cartesia STT - session closing")
+            logger.debug("received done acknowledgment from Cartesia STT - session closing")
 
         elif data["type"] == "error":
             message = data.get("message") or "unknown error from cartesia"
@@ -443,7 +446,7 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
         # not changing the model and reconnecting since that is likely unexpected behavior
         if utils.is_given(model) and model != self._model:
             logger.warning(
-                "Cartesia STT update_options() ignores the model kwarg. Construct a new STT instance to change the model."
+                "Cartesia STT update_options() ignores the model kwarg. Construct a new STT instance to change the model"
             )
 
         if utils.is_given(language):

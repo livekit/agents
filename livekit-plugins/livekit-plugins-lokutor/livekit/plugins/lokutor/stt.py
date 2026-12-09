@@ -366,7 +366,7 @@ class SpeechStream(stt.SpeechStream):
             try:
                 data = json.loads(msg.data)
             except json.JSONDecodeError:
-                logger.debug("Ignoring a non-JSON frame from Lokutor STT")
+                logger.debug("ignoring a non-JSON frame from Lokutor STT")
                 continue
             if not isinstance(data, dict):
                 continue

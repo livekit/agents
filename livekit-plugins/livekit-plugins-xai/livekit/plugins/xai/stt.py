@@ -36,6 +36,7 @@ from livekit.agents import (
 )
 from livekit.agents.language import LanguageCode
 from livekit.agents.stt import SpeechData
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     NOT_GIVEN,
     NotGivenOr,
@@ -378,7 +379,9 @@ class SpeechStream(stt.RecognizeStream):
                     raise APIConnectionError("xai STT closed before its final response completed")
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected xAI message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected xAI message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
@@ -552,10 +555,12 @@ class SpeechStream(stt.RecognizeStream):
                 self._end_speech()
 
         elif msg_type == "error":
-            logger.error("xAI STT error: %s", data.get("message", "unknown error"))
+            logger.error(
+                "xAI STT failed", extra={ATTR_LK_ERROR: data.get("message", "unknown error")}
+            )
 
         else:
-            logger.warning("received unexpected message from xAI: %s", msg_type)
+            logger.debug("ignored an unexpected xAI message", extra={"message_type": msg_type})
 
     def _end_speech(self) -> None:
         self._speaking = False

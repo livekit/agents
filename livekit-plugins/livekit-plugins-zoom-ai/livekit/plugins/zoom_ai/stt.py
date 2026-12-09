@@ -152,10 +152,8 @@ def _check_url(url: str, name: str, data: str = "audio") -> str:
     parsed = urlparse(url)
     if parsed.scheme.lower() in ("http", "ws") and parsed.hostname not in _LOOPBACK_HOSTS:
         logger.warning(
-            "%s is not encrypted (%s://); the API key and %s are sent in plaintext",
-            name,
-            parsed.scheme,
-            data,
+            "endpoint uses an unencrypted transport; configure TLS to protect credentials and session data",
+            extra={"option": name, "scheme": parsed.scheme},
         )
     return url
 
@@ -196,7 +194,10 @@ def _to_locale(language: str) -> str:
     if locale:
         return locale
     locale = _LANGUAGE_MAP.get(code.language) or str(code)
-    logger.warning("language %r isn't in the Zoom AI plugin's list; using %r", language, locale)
+    logger.warning(
+        "using a fallback locale for an unsupported Zoom AI language",
+        extra={"language": language, "locale": locale},
+    )
     return locale
 
 
@@ -803,7 +804,7 @@ class SpeechStream(stt.SpeechStream):
         except (aiohttp.ClientError, ConnectionError) as e:
             await ws.close()
             raise APIConnectionError("failed to configure the Zoom Scribe Live session") from e
-        logger.debug("connected to Zoom Scribe Live (tracking_id=%s)", tracking_id)
+        logger.debug("connected to Zoom Scribe Live", extra={"tracking_id": tracking_id})
         self._report_connection_acquired(time.perf_counter() - started_at, False)
         return ws
 
@@ -1251,10 +1252,12 @@ class SpeechStream(stt.SpeechStream):
             # error.) Scribe's message is kept out of the log text in case it quotes user
             # content.
             logger.warning(
-                "Zoom Scribe Live error %s (non-fatal, tracking_id=%s)",
-                code,
-                self._tracking_id,
-                extra={"lk.pii.message": err.get("message")},
+                "Zoom Scribe Live reported a recoverable error",
+                extra={
+                    "lk.pii.message": err.get("message"),
+                    "error_code": code,
+                    "tracking_id": self._tracking_id,
+                },
             )
         elif kind == "session.closed":
             self._report_usage()  # audio sent after the last final transcript

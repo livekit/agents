@@ -576,7 +576,10 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Smallest AI STT message type: %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Smallest AI STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:

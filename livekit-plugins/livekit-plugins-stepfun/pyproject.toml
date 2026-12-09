@@ -3,14 +3,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "livekit-plugins-trugen"
+name = "livekit-plugins-stepfun"
 dynamic = ["version"]
-description = "Livekit Agent framework plugin for realtime TruGen AI avatars"
+description = "StepFun (阶跃星辰) speech plugin for LiveKit Agents"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.9.0"
-authors = [{ name = "LiveKit", email = "support@livekit.io" }]
-keywords = ["voice", "ai", "realtime", "audio", "video", "livekit", "webrtc"]
+requires-python = ">=3.10"
+authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
+keywords = ["webrtc", "realtime", "audio", "video", "livekit", "stepfun", "asr", "tts"]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
@@ -18,11 +18,16 @@ classifiers = [
     "Topic :: Multimedia :: Video",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
-dependencies = ["livekit-agents>=1.9.1"]
+
+dependencies = [
+    "livekit-agents[codecs]>=1.9.1",
+    "aiohttp>=3.10",
+]
 
 [project.urls]
 Documentation = "https://docs.livekit.io"
@@ -30,13 +35,13 @@ Website = "https://livekit.io/"
 Source = "https://github.com/livekit/agents"
 
 [tool.hatch.version]
-path = "livekit/plugins/trugen/version.py"
+path = "livekit/plugins/stepfun/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["livekit"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/livekit"]
+include = ["/livekit", "/README.md"]
 
 [tool.uv]
 exclude-newer = "7 days"

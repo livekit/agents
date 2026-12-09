@@ -883,13 +883,19 @@ def test_rejects_an_unknown_mode_or_url() -> None:
 def test_plaintext_urls_warn_except_for_localhost(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         zoom_ai.STT(api_key=API_KEY, base_url="http://scribe.example.com/x")
-    warned = [r.getMessage() for r in caplog.records if "not encrypted" in r.getMessage()]
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if "endpoint uses an unencrypted transport" in r.getMessage()
+    ]
     assert len(warned) == 3  # base_url, and the live_url and fast_url derived from it
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         zoom_ai.STT(api_key=API_KEY, base_url="http://localhost:8080/x")
         zoom_ai.STT(api_key=API_KEY)
-    assert not [r for r in caplog.records if "not encrypted" in r.getMessage()]
+    assert not [
+        r for r in caplog.records if "endpoint uses an unencrypted transport" in r.getMessage()
+    ]
 
 
 async def test_live_empty_final_closes_the_turn_without_a_transcript(scribe, http) -> None:
@@ -1159,7 +1165,7 @@ async def test_live_rejected_settings_are_not_retried(
     assert exc.value.retryable is False
     assert exc.value.request_id == fake.sessions[0].headers["x-zm-trackingid"]
     assert len(fake.sessions) == 1  # a new session would be rejected the same way
-    assert "Zoom Scribe Live error invalid_config (non-fatal" in caplog.text
+    assert any(getattr(r, "error_code", None) == "invalid_config" for r in caplog.records)
 
 
 async def test_live_non_fatal_error_keeps_the_session(
@@ -1179,8 +1185,8 @@ async def test_live_non_fatal_error_keeps_the_session(
     assert any(e.type == SpeechEventType.FINAL_TRANSCRIPT for e in events)
     assert len(fake.sessions) == 1
     # Scribe's message stays out of the log text, under the lk.pii key telemetry filters.
-    [record] = [r for r in caplog.records if "error audio_gap (non-fatal" in r.getMessage()]
-    assert fake.sessions[0].headers["x-zm-trackingid"] in record.getMessage()
+    [record] = [r for r in caplog.records if getattr(r, "error_code", None) == "audio_gap"]
+    assert record.tracking_id == fake.sessions[0].headers["x-zm-trackingid"]
     assert "late audio" not in record.getMessage()
     assert record.__dict__["lk.pii.message"] == "late audio"
 

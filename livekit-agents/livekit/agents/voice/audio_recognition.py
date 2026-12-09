@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import json
 import math
 import time
@@ -91,6 +92,24 @@ class _EndOfTurnInfo:
     ownership and ends it after ``on_user_turn_completed``; otherwise recognition ends it."""
     user_turn_span_adopted: bool = False
     completion: _TurnCompletion | None = None
+    release_user_turn_span: Callable[[], None] | None = None
+    """Set when recognition holds the span for a realtime transcript: the adopter calls this
+    instead of ending the span, and recognition ends it once no transcript is awaited."""
+
+
+@dataclass
+class _HeldUserTurn:
+    """A committed ``user_turn`` kept open until the realtime model transcribes it."""
+
+    span: trace.Span
+    start: float
+    committed_at: float
+    """When the turn closed: the VAD commit, or the model's own end of speech."""
+    end_time: float | None = None
+    """When the span ends, set once the activity is done with it: the commit, or later after a
+    slow ``on_user_turn_completed``."""
+    settled: bool = False
+    """No transcript is awaited any more: it has one, or the provider has moved past it."""
 
 
 def _compute_end_of_turn_metrics(
@@ -336,6 +355,7 @@ class AudioRecognition:
         stt_model: str | None = None,
         stt_provider: str | None = None,
         stt_aligned_transcript: bool = False,
+        realtime_transcription: bool = False,
     ) -> None:
         self._session = session
         self._hooks = hooks
@@ -351,6 +371,8 @@ class AudioRecognition:
         self._stt_model = stt_model
         self._stt_provider = stt_provider
         self._stt_aligned_transcript = stt_aligned_transcript
+        # a realtime model transcribes the user's turns, after they commit
+        self._realtime_transcription = realtime_transcription
         self._turn_detection_mode = turn_detection if isinstance(turn_detection, str) else None
         self._vad_base_turn_detection = self._turn_detection_mode in ("vad", None)
         self._user_turn_committed = False  # true if user turn ended but EOU task not done
@@ -420,6 +442,10 @@ class AudioRecognition:
 
         self._user_turn_span: trace.Span | None = None
         self._user_turn_start: float | None = None
+        # oldest first: a turn can commit before the previous one's transcript arrives
+        self._held_user_turns: list[_HeldUserTurn] = []
+        # the open user_turn a realtime transcript already landed on before its commit
+        self._transcribed_user_turn_span: trace.Span | None = None
         # eou_wait: one span per user turn, from the last speech anchor to the turn decision
         self._eou_wait_span: trace.Span | None = None
         self._eou_wait_started_at_ns: int | None = None
@@ -881,8 +907,8 @@ class AudioRecognition:
                 )[0]
                 if isinstance(result, Exception):
                     logger.warning(
-                        "error while committing the final user turn on close: %s",
-                        type(result).__name__,
+                        "failed to commit the final user turn while closing",
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._stt_pipeline is not None:
@@ -904,8 +930,8 @@ class AudioRecognition:
                 result = (await asyncio.gather(self._end_of_turn_task, return_exceptions=True))[0]
                 if isinstance(result, Exception):
                     logger.warning(
-                        "error while completing the final user turn on close: %s",
-                        type(result).__name__,
+                        "failed to complete the final user turn while closing",
+                        extra={trace_types.ATTR_ERROR_TYPE: type(result).__name__},
                     )
 
             if self._turn_detector_stream is not None:
@@ -922,6 +948,8 @@ class AudioRecognition:
             # EOU normally ends this span, but teardown cancels EOU before a
             # pending speech segment necessarily produces a transcript.
             self._end_user_turn_span()
+            # TODO: hand held turns to the next activity, which gets their transcripts on handoff
+            self._end_held_user_turns(force=True)
 
     def _update_stt(
         self,
@@ -1670,7 +1698,7 @@ class AudioRecognition:
                 logger.warning(
                     "transcript arrives after turn has been committed. consider raising `min_delay` in the "
                     "endpointing options to accommodate a slow stt. subsequent "
-                    "occurrences will log at debug level.",
+                    "occurrences will log at debug level",
                 )
             else:
                 logger.debug("stt transcript arrived after a turn flush, skipping eot prediction")
@@ -1754,7 +1782,10 @@ class AudioRecognition:
 
             if turn_detector is not None:
                 if not await turn_detector.supports_language(self._last_language):
-                    logger.info("Turn detector does not support language %s", self._last_language)
+                    logger.info(
+                        "turn detector does not support the detected language",
+                        extra={"language": self._last_language},
+                    )
                 else:
                     eou_model_attributes = {
                         trace_types.ATTR_EOU_MODEL: turn_detector.model,
@@ -1810,7 +1841,7 @@ class AudioRecognition:
                                     self._last_language
                                 )
                             except Exception:
-                                logger.exception("Error predicting end of turn")
+                                logger.exception("error predicting end of turn")
 
                         if (
                             end_of_turn_probability is not None
@@ -1984,6 +2015,8 @@ class AudioRecognition:
                 last_final_transcript_time=last_final_transcript_time,
                 now=time.time(),
             )
+            # with no STT the realtime model's transcript arrives after the commit
+            awaits_transcript = self._stt is None and self._realtime_transcription
             end_of_turn = _EndOfTurnInfo(
                 skip_reply=skip_reply,
                 new_transcript=transcript,
@@ -1995,6 +2028,11 @@ class AudioRecognition:
                     else self._turn_backchannel_over_agent
                 ),
                 user_turn_span=user_turn_span,
+                release_user_turn_span=(
+                    functools.partial(self._release_held_user_turn, user_turn_span)
+                    if awaits_transcript
+                    else None
+                ),
                 completion=completion,
             )
             committed = self._hooks.on_end_of_turn(end_of_turn)
@@ -2014,12 +2052,17 @@ class AudioRecognition:
                 )
                 user_turn_span.set_attributes(
                     {
-                        trace_types.ATTR_USER_TRANSCRIPT: transcript,
-                        trace_types.ATTR_TRANSCRIPT_CONFIDENCE: confidence_avg,
                         trace_types.ATTR_TRANSCRIPTION_DELAY: metrics.transcription_delay or 0,
                         trace_types.ATTR_END_OF_TURN_DELAY: metrics.end_of_turn_delay or 0,
                     }
                 )
+                if not awaits_transcript:
+                    user_turn_span.set_attributes(
+                        {
+                            trace_types.ATTR_USER_TRANSCRIPT: transcript,
+                            trace_types.ATTR_TRANSCRIPT_CONFIDENCE: confidence_avg,
+                        }
+                    )
                 request_ids = (
                     manual_turn_snapshot.request_ids
                     if manual_turn_snapshot is not None
@@ -2032,7 +2075,13 @@ class AudioRecognition:
                 self._stamp_stt_events(user_turn_span, turn_snapshot=manual_turn_snapshot)
                 self._end_eou_wait_span("committed", turn_snapshot=manual_turn_snapshot)
                 self._stamp_user_turn_resumes(user_turn_span, turn_snapshot=manual_turn_snapshot)
-                if not end_of_turn.user_turn_span_adopted:
+                if awaits_transcript:
+                    # held for the transcript, which must not be blanked or land on a later turn
+                    self._hold_user_turn(
+                        user_turn_span,
+                        end_time=None if end_of_turn.user_turn_span_adopted else time.time(),
+                    )
+                elif not end_of_turn.user_turn_span_adopted:
                     user_turn_span.end()
 
                 if manual_turn_snapshot is not None:
@@ -2339,6 +2388,133 @@ class AudioRecognition:
             )
 
         return self._user_turn_span
+
+    def _on_realtime_user_transcript(
+        self,
+        *,
+        transcript: str,
+        confidence: float | None,
+        turn_started_at: float | None,
+        model: str,
+        provider: str,
+    ) -> None:
+        """Put a realtime model's own transcript on the ``user_turn`` its start falls in.
+
+        That is the committed turn held for it, else the open turn, else a span of its own
+        back-dated to ``turn_started_at``; with no start reported the newest held turn takes it.
+        Held turns older than the transcript's turn stop waiting for one."""
+        waiting = [h for h in self._held_user_turns if not h.settled]
+        if turn_started_at is None:
+            # with no start to match by, the newest held turn takes it and older ones stop waiting
+            held = waiting[-1] if waiting else None
+        else:
+            held = next((h for h in waiting if h.start <= turn_started_at <= h.committed_at), None)
+        for h in waiting:
+            # the provider has transcribed a later turn, so it has moved past this one
+            if h is not held and (turn_started_at is None or h.committed_at < turn_started_at):
+                h.settled = True
+        # a turn takes one transcript; a second one gets a span of its own rather than overwrite
+        open_span = (
+            self._user_turn_span
+            if self._user_turn_span is not None
+            and self._user_turn_span.is_recording()
+            and self._user_turn_span is not self._transcribed_user_turn_span
+            else None
+        )
+        span: trace.Span | None = None
+        if held is not None:
+            span = held.span
+        elif open_span is not None and (
+            turn_started_at is None
+            or self._user_turn_start is None
+            or self._user_turn_start <= turn_started_at
+        ):
+            span = open_span
+        own = span is None
+        if span is None:
+            start = turn_started_at if turn_started_at is not None else time.time()
+            span = tracer.start_span(
+                "user_turn",
+                context=self._session._root_span_context,
+                start_time=int(start * 1_000_000_000),
+            )
+            if (room_io := self._session._room_io) and room_io.linked_participant:
+                _set_participant_attributes(span, room_io.linked_participant)
+
+        span.set_attribute(trace_types.ATTR_USER_TRANSCRIPT, transcript)
+        # names the transcriber as STT does, so a transcript on a VAD-opened span shows its source
+        span.set_attribute(trace_types.ATTR_GEN_AI_REQUEST_MODEL, model)
+        span.set_attribute(trace_types.ATTR_GEN_AI_PROVIDER_NAME, provider)
+        if confidence is not None:
+            span.set_attribute(trace_types.ATTR_TRANSCRIPT_CONFIDENCE, confidence)
+
+        if own:
+            if turn_started_at is None:
+                # the provider gave no turn start, so the span's duration is not the speech duration
+                span.set_attribute(trace_types.ATTR_USER_TURN_START_ESTIMATED, True)
+            span.end()
+        elif span is open_span:
+            self._transcribed_user_turn_span = span
+        if held is not None:
+            held.settled = True
+        self._end_held_user_turns()
+
+    def _on_realtime_speech_started(self, started_at: float) -> trace.Span | None:
+        """Open the ``user_turn`` where the realtime model heard the user start, when no VAD or
+        STT bounds turns; the model's end of speech then holds it for the transcript."""
+        if self._vad is not None or self._stt is not None or not self._realtime_transcription:
+            return None
+        return self._ensure_user_turn_span(start_time=started_at)
+
+    def _on_realtime_speech_stopped(self) -> None:
+        span = self._user_turn_span
+        if (
+            self._vad is not None
+            or self._stt is not None
+            or not self._realtime_transcription
+            or span is None
+            or not span.is_recording()
+        ):
+            return
+        self._hold_user_turn(span, end_time=time.time())
+        self._user_turn_span = None
+        self._user_turn_start = None
+
+    def _hold_user_turn(self, span: trace.Span, *, end_time: float | None) -> None:
+        """Keep a closed ``user_turn`` open for its realtime transcript; ``end_time`` is unset
+        while the activity still runs ``on_user_turn_completed`` under it."""
+        now = time.time()
+        self._held_user_turns.append(
+            _HeldUserTurn(
+                span=span,
+                start=self._user_turn_start or now,
+                committed_at=now,
+                end_time=end_time,
+                settled=self._transcribed_user_turn_span is span,
+            )
+        )
+        # a transcript that landed before the close ends it right away
+        self._end_held_user_turns()
+
+    def _release_held_user_turn(self, span: trace.Span) -> None:
+        """The activity is done with the held span, which ends now if it is settled."""
+        for held in self._held_user_turns:
+            if held.span is span:
+                held.end_time = time.time()
+                self._end_held_user_turns()
+                return
+
+    def _end_held_user_turns(self, *, force: bool = False) -> None:
+        """End each held span that is settled and has its end time, or all of them with
+        ``force``."""
+        waiting: list[_HeldUserTurn] = []
+        for held in self._held_user_turns:
+            if not (force or (held.settled and held.end_time is not None)):
+                waiting.append(held)
+            elif held.span.is_recording():
+                end_time = held.end_time if held.end_time is not None else time.time()
+                held.span.end(end_time=int(end_time * 1_000_000_000))
+        self._held_user_turns = waiting
 
     def _start_user_turn(self, start_time: float) -> None:
         if self._user_turn_start is not None:

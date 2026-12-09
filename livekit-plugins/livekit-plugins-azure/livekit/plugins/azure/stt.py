@@ -36,6 +36,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.stt import SpeechData
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     NOT_GIVEN,
     NotGivenOr,
@@ -515,11 +516,12 @@ class SpeechStream(stt.SpeechStream):
     def _on_canceled(self, evt: speechsdk.SpeechRecognitionCanceledEventArgs) -> None:
         if evt.cancellation_details.reason == speechsdk.CancellationReason.Error:
             logger.warning(
-                f"Speech recognition canceled: {evt.cancellation_details}",
+                "Azure canceled speech recognition",
                 extra={
                     "code": evt.cancellation_details.code,
                     "reason": evt.cancellation_details.reason,
                     "error_details": evt.cancellation_details.error_details,
+                    ATTR_LK_ERROR: evt.cancellation_details,
                 },
             )
             # Azure does not always emit session_stopped after an error cancellation, so
