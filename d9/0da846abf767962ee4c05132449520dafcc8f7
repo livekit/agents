@@ -1,0 +1,38 @@
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/_turn_detection.py
+  s_35526140f1ed31::t_6e3d747a1aea9e 181,188-189
+  s_35526140f1ed31::t_4105b90cd0e0b9 32-34,56,157,179-180,182-185,187,190-195,240,256
+  s_35526140f1ed31::t_134bbdfb454d70 169
+  s_35526140f1ed31::t_97cf6914218921 186
+tests/test_plugin_elevenlabs_stt.py
+  s_35526140f1ed31::t_6e3d747a1aea9e 406-417,421-429,880-893,896-901,903-924,1711,1714,1716
+  s_35526140f1ed31::t_134bbdfb454d70 902
+  s_35526140f1ed31::t_3d4400a5393d25 81,1712-1713,1715,1717-1736
+  s_35526140f1ed31::t_1fc643d329d19c 894-895
+  s_35526140f1ed31::t_e53be300154ef4 418-420
+  s_35526140f1ed31::t_0837136b73554f 1737-1738
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_35526140f1ed31::t_3d4400a5393d25 23,576,666,677-678,684-692,1032-1035,1055-1057
+  s_35526140f1ed31::t_6559646e0d1f5f 679-683
+  s_35526140f1ed31::t_4105b90cd0e0b9 47,142,166,271-275,322
+  s_35526140f1ed31::t_97cf6914218921 211-213,1031
+livekit-plugins/livekit-plugins-elevenlabs/README.md
+  s_35526140f1ed31::t_4105b90cd0e0b9 60
+  s_35526140f1ed31::t_97cf6914218921 59
+  s_35526140f1ed31::t_926f6254f78258 57-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d90da846abf767962ee4c05132449520dafcc8f7",
+  "prompts": {},
+  "sessions": {
+    "s_35526140f1ed31": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25b4a-1d85-70c2-9fbd-8132839e792f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
