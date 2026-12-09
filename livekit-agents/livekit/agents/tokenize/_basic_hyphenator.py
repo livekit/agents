@@ -537,5 +537,31 @@ def _get_hyphenator() -> Hyphenator:
     return Hyphenator(PATTERNS, EXCEPTIONS)
 
 
+# a Hangul syllable block is one spoken syllable. The word tokenizer keeps Korean
+# words whole (they are space-separated), so without this a word like "안녕하세요"
+# would count as a single syllable when pacing transcripts
+_HANGUL_SYLLABLES = re.compile(r"[\uac00-\ud7a3]+")
+
+
 def hyphenate_word(word: str) -> list[str]:
-    return _get_hyphenator().hyphenate_word(word)
+    if not _HANGUL_SYLLABLES.search(word):
+        return _get_hyphenator().hyphenate_word(word)
+
+    # split Hangul into its syllables and hyphenate the other runs (e.g. "GPT" in
+    # "GPT를") as usual. A run without letters or digits, like punctuation, is not a
+    # syllable: it stays on the piece next to it
+    pieces: list[str] = []
+    prefix = ""
+    for run in re.findall(r"[\uac00-\ud7a3]|[^\uac00-\ud7a3]+", word):
+        if not any(c.isalnum() for c in run):
+            if pieces:
+                pieces[-1] += run
+            else:
+                prefix += run
+            continue
+
+        run_pieces = [run] if len(run) == 1 else _get_hyphenator().hyphenate_word(run)
+        run_pieces[0] = prefix + run_pieces[0]
+        prefix = ""
+        pieces.extend(run_pieces)
+    return pieces
