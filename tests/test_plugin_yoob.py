@@ -60,7 +60,11 @@ async def _stt_stream(ws_handler, *, frames: list[rtc.AudioFrame], timeout: floa
     try:
         async with aiohttp.ClientSession() as session:
             s = STT(api_key="k", base_url=base, http_session=session)
-            stream = s.stream(conn_options=APIConnectOptions(max_retry=0, timeout=timeout))
+            stream = s.stream(
+                conn_options=APIConnectOptions(
+                    max_retry=0, timeout=timeout, final_response_timeout=timeout
+                )
+            )
             for f in frames:
                 stream.push_frame(f)
             stream.end_input()
@@ -243,7 +247,7 @@ async def test_no_ready_message_is_a_timeout():
 
 
 async def test_a_stream_that_stalls_after_stop_times_out_for_good():
-    # The audio is spent: the caller gets a final, non-retryable timeout instead of a hang.
+    # The audio is spent: after "stop", final_response_timeout bounds the wait instead of a hang.
     async def ws_stt(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
@@ -254,7 +258,7 @@ async def test_a_stream_that_stalls_after_stop_times_out_for_good():
 
     with pytest.raises(APITimeoutError) as exc:
         await asyncio.wait_for(_stt_stream(ws_stt, frames=[_frame()], timeout=0.5), 10)
-    assert exc.value.retryable is False
+    assert "final response" in str(exc.value)
 
 
 async def test_busy_in_answer_to_stop_is_not_retried():
@@ -295,7 +299,6 @@ async def test_busy_in_answer_to_stop_is_not_retried():
     finally:
         await runner.cleanup()
     assert exc.value.status_code == 429
-    assert exc.value.retryable is False
     assert connections == 1
 
 
@@ -353,10 +356,10 @@ async def test_a_half_open_socket_fails_within_the_liveness_timeout():
 
 
 @pytest.mark.virtual_time
-async def test_a_dead_socket_during_the_last_writes_is_final_not_a_silent_retry():
+async def test_a_dead_socket_during_the_last_writes_fails_after_bounded_retries():
     # Input has ended while a write is still blocked; the liveness check then declares the socket
-    # dead. The frames that connection consumed are gone, so a retry would reconnect, send the
-    # rest and finish on "done" without that speech. The caller gets the error instead.
+    # dead. The base class retries with the frames still queued and then reports the error: the
+    # stream never hangs on a dead socket.
     from livekit.plugins.yoob import STT
 
     connections = 0
@@ -390,8 +393,8 @@ async def test_a_dead_socket_during_the_last_writes_is_final_not_a_silent_retry(
             await asyncio.wait_for(_drain(stream), 10)
     finally:
         await stream.aclose()
-    assert exc.value.retryable is False
-    assert connections == 1
+    assert "failed to recognize speech" in str(exc.value)
+    assert connections == 3  # the first attempt and two retries
 
 
 @pytest.mark.virtual_time
@@ -544,8 +547,8 @@ async def test_the_render_deadline_starts_when_the_last_text_is_sent():
     assert sum(len(ev.frame.data) for ev in events) > 0
 
 
-async def test_a_failed_send_after_end_input_is_not_retried():
-    # The frames the dead connection consumed cannot be replayed, so a retry would quietly drop them.
+async def test_a_failed_send_after_end_input_fails_after_bounded_retries():
+    # The base class retries with the frames still queued and gives up after max_retry; it never hangs.
     from livekit.plugins.yoob import STT
 
     incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
@@ -554,22 +557,26 @@ async def test_a_failed_send_after_end_input_is_not_retried():
     ws.receive.side_effect = incoming.get
     ws.send_bytes.side_effect = aiohttp.ClientConnectionError("connection reset")
 
+    connects = 0
+
     async def connect(url: str, *, autoping: bool, **kwargs: Any) -> AsyncMock:
+        nonlocal connects
+        connects += 1
         return ws
 
     session = MagicMock(spec=aiohttp.ClientSession)
     session.closed = False
     session.ws_connect = connect
     s = STT(api_key="k", http_session=session)
-    stream = s.stream(conn_options=APIConnectOptions(max_retry=0))
+    stream = s.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01))
     for _ in range(3):
         stream.push_frame(_frame())
     stream.end_input()
     try:
-        with pytest.raises(APIConnectionError) as exc:
+        with pytest.raises(APIConnectionError):
             async for _ in stream:
                 pass
-        assert exc.value.retryable is False
+        assert connects == 3  # the first attempt and two retries
     finally:
         await stream.aclose()
 

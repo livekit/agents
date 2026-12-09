@@ -308,6 +308,7 @@ class SpeechStream(stt.SpeechStream):
             if ready_msg.get("type") == "error":
                 raise _socket_error(ready_msg)
             self._request_id = str(ready_msg.get("id") or utils.shortuuid())
+            drain_started = asyncio.Event()
 
             async def send_task() -> None:
                 # 100 ms frames; the socket takes frames of at most 1 s.
@@ -327,6 +328,7 @@ class SpeechStream(stt.SpeechStream):
                         await ws.send_bytes(f.data.tobytes())
                 for f in bstream.flush():
                     await ws.send_bytes(f.data.tobytes())
+                drain_started.set()
                 await ws.send_str(json.dumps({"type": "stop"}))
 
             async def recv_task() -> None:
@@ -378,8 +380,7 @@ class SpeechStream(stt.SpeechStream):
                         end_of_speech()
                         if self._input_ch.closed:
                             raise APIConnectionError(
-                                "Yoob transcription socket closed before the last results",
-                                retryable=False,
+                                "Yoob transcription socket closed before the last results"
                             )
                         raise APIStatusError(
                             "Yoob transcription socket closed unexpectedly",
@@ -391,6 +392,8 @@ class SpeechStream(stt.SpeechStream):
                     kind = data.get("type")
                     if kind == "error":
                         raise _socket_error(data)
+                    if kind in ("vad", "partial", "final", "done"):
+                        self._mark_provider_progress()
                     if kind == "vad":
                         if data.get("speech"):
                             if pending_end:
@@ -433,52 +436,17 @@ class SpeechStream(stt.SpeechStream):
                         end_of_speech()
                         return
 
-            sender = asyncio.create_task(send_task())
-            receiver = asyncio.create_task(recv_task())
-            try:
-                await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
-                if not sender.done():
-                    try:
-                        receiver.result()
-                    except (APIStatusError, APIConnectionError) as e:
-                        # input ended while frames were still going out (e.g. the liveness check
-                        # declared the socket dead during a blocked write): the frames the failed
-                        # connection consumed cannot be replayed, so a retry would end without them
-                        if e.retryable and self._input_ch.closed:
-                            raise _final(e) from e
-                        raise
-                else:
-                    sender.result()
-                    # Input has ended: the last finals and "done" must follow within the timeout. A live
-                    # stream waits on the caller for as long as it lasts; this bounds only the wait for a
-                    # server that stops answering after "stop". The audio is spent, so this is final.
-                    try:
-                        await asyncio.wait_for(receiver, self._conn_options.timeout)
-                    except asyncio.TimeoutError:
-                        raise APITimeoutError(
-                            "Yoob transcription sent no last results in time", retryable=False
-                        ) from None
-                    except APIConnectionError as e:
-                        if e.retryable:
-                            raise APIConnectionError(
-                                "Yoob transcription connection lost before the last results",
-                                retryable=False,
-                            ) from e
-                        raise
-                    except APIStatusError as e:
-                        # e.g. "busy" in answer to "stop": the audio is spent, so a retry would
-                        # reconnect with nothing to send and end quietly without the last results
-                        if e.retryable:
-                            raise _terminal(e) from e
-                        raise
-            finally:
-                await utils.aio.gracefully_cancel(sender, receiver)
+            # After "stop" the last finals and "done" must arrive within final_response_timeout.
+            await self._run_connection_tasks(
+                asyncio.create_task(send_task()),
+                asyncio.create_task(recv_task()),
+                drain_started=drain_started,
+                require_completion=True,
+            )
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientError as e:
-            # A send on a socket that dropped mid-stream raises before the receiver sees the close. Once input has
-            # ended, the frames this connection consumed cannot be replayed: a retry would quietly lose them.
-            raise APIConnectionError(retryable=not self._input_ch.closed) from e
+            raise APIConnectionError() from e
         finally:
             await ws.close()
 
@@ -524,15 +492,6 @@ def _terminal(e: APIStatusError) -> APIStatusError:
         body=e.body,
         retryable=False,
     )
-
-
-def _final(e: APIStatusError | APIConnectionError) -> APIStatusError | APIConnectionError:
-    """The same failure, no longer retryable: the stream's input has been spent."""
-    if isinstance(e, APIStatusError):
-        return _terminal(e)
-    if isinstance(e, APITimeoutError):
-        return APITimeoutError(e.message, retryable=False)
-    return APIConnectionError(e.message, retryable=False)
 
 
 def _socket_error(msg: dict[str, Any]) -> APIStatusError:
