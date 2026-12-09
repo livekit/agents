@@ -3159,3 +3159,90 @@ async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_sess
     assert all(r.parent and r.parent.span_id == delegation.context.span_id for r in requests)
     assert delegation.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
     assert_trace_well_formed(spans)
+
+
+@pytest.mark.parametrize("sample_rate", [24000, 48000])
+def test_push_audio_downmixes_stereo_before_resampling(sample_rate: int) -> None:
+    from livekit.agents import utils
+
+    def _offline_audio_session() -> tuple[GPTLiveSession, list[Any]]:
+        session = GPTLiveSession.__new__(GPTLiveSession)
+        session._speech = {}
+        session._input_resampler = None
+        session._bstream = utils.audio.AudioByteStream(
+            gpt_live_model.SAMPLE_RATE,
+            gpt_live_model.NUM_CHANNELS,
+            samples_per_channel=gpt_live_model.SAMPLE_RATE // 10,
+        )
+        sent: list[Any] = []
+        session.send_event = sent.append  # type: ignore[method-assign,assignment]
+        return session, sent
+
+    samples = sample_rate // 5  # 200 ms -> two 100 ms chunks at 24 kHz
+    half_period = sample_rate // 2000
+    periods = samples // (2 * half_period)
+    stereo_pcm = np.tile(
+        np.concatenate(
+            [
+                np.tile(np.array([30000, 20000], dtype=np.int16), half_period),
+                np.tile(np.array([-20000, -10000], dtype=np.int16), half_period),
+            ]
+        ),
+        periods,
+    ).tobytes()
+    mono_pcm = np.tile(
+        np.concatenate(
+            [
+                np.full(half_period, 25000, dtype=np.int16),
+                np.full(half_period, -15000, dtype=np.int16),
+            ]
+        ),
+        periods,
+    ).tobytes()
+
+    mono_session, mono_sent = _offline_audio_session()
+    mono_session.push_audio(rtc.AudioFrame(mono_pcm, sample_rate, 1, samples))
+
+    stereo_session, stereo_sent = _offline_audio_session()
+    stereo_session.push_audio(rtc.AudioFrame(stereo_pcm, sample_rate, 2, samples))
+
+    expected = b"".join(base64.b64decode(ev.audio) for ev in mono_sent)
+    actual = b"".join(base64.b64decode(ev.audio) for ev in stereo_sent)
+    assert len(actual) == len(expected)
+    if sample_rate == 24000:
+        assert actual == expected
+        assert len(actual) == 4800 * 2
+        assert stereo_session._input_resampler is None
+    else:
+        # Independent AudioResampler instances dither by +/- 1-2 PCM quantization steps.
+        actual_samples = np.frombuffer(actual, dtype=np.int16).astype(np.int32)
+        expected_samples = np.frombuffer(expected, dtype=np.int16).astype(np.int32)
+        assert int(np.max(np.abs(actual_samples - expected_samples))) <= 2
+
+
+def test_push_audio_clears_resampler_on_rate_switch_with_stereo() -> None:
+    from livekit.agents import utils
+
+    session = GPTLiveSession.__new__(GPTLiveSession)
+    session._speech = {}
+    session._input_resampler = None
+    session._bstream = utils.audio.AudioByteStream(
+        gpt_live_model.SAMPLE_RATE,
+        gpt_live_model.NUM_CHANNELS,
+        samples_per_channel=gpt_live_model.SAMPLE_RATE // 10,
+    )
+    sent: list[Any] = []
+    session.send_event = sent.append  # type: ignore[method-assign,assignment]
+
+    session.push_audio(rtc.AudioFrame(b"\x00\x00" * 960 * 2, 48000, 2, 960))
+    assert session._input_resampler is not None
+    session._bstream.clear()
+    sent.clear()
+
+    samples_24k = 2400
+    stereo_24k = np.tile(np.array([20000, 10000], dtype=np.int16), samples_24k).tobytes()
+    session.push_audio(rtc.AudioFrame(stereo_24k, 24000, 2, samples_24k))
+    assert session._input_resampler is None
+    assert len(sent) == 1
+    pcm = np.frombuffer(base64.b64decode(sent[0].audio), dtype=np.int16)
+    assert np.array_equal(pcm, np.full(samples_24k, 15000, dtype=np.int16))
