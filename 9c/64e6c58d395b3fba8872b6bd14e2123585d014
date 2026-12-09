@@ -1,0 +1,21 @@
+livekit-agents/livekit/agents/ipc/job_proc_lazy_main.py
+  s_5a1856ddcea033::t_1687c32a3b1574 561,563-564,566,572-574
+tests/test_ipc.py
+  s_5a1856ddcea033::t_e526057c7ce749 784,786-788,794,847,852-856,858-859,865-866
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9c64e6c58d395b3fba8872b6bd14e2123585d014",
+  "prompts": {},
+  "sessions": {
+    "s_5a1856ddcea033": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a9b-cf77-7e00-a209-7544165f5461",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
