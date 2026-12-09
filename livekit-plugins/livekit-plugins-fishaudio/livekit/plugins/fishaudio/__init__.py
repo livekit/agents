@@ -16,6 +16,9 @@ from .models import (
     MP3Bitrate,
     OpusBitrate,
     OutputFormat,
+    RealtimeClock,
+    RealtimeLanguages,
+    RealtimeModels,
     STTModels,
     TTSModels,
     TurnDetectionMode,
@@ -37,6 +40,9 @@ __all__ = [
     "OpusBitrate",
     "ConverseLanguages",
     "realtime",
+    "RealtimeModels",
+    "RealtimeLanguages",
+    "RealtimeClock",
     "__version__",
 ]
 
