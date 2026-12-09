@@ -309,7 +309,12 @@ async def _llm_inference_task(
                         function_ch.send_nowait(fnc_call)
 
                 if chunk.delta.extra:
-                    data.generated_extra.update(chunk.delta.extra)
+                    # Streamed reasoning is exposed to llm_node hooks per chunk, not stored
+                    # on the assistant ChatMessage (which broadcasts to the room and logs
+                    # under chat.item without PII redaction).
+                    for k, v in chunk.delta.extra.items():
+                        if k != "reasoning":
+                            data.generated_extra[k] = v
 
                 content = chunk.delta.content
 
