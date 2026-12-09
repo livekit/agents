@@ -42,8 +42,12 @@ async def test_provider_pinning_warns_only_when_explicitly_passed(
     try:
         if kwargs:
             assert len(caplog.messages) == 1
-            assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-            assert "Omit this argument" in caplog.text
+            assert any(
+                getattr(record, "options", None) == "provider"
+                and "March 1, 2027" in record.removal
+                and "Omit this argument" in record.hint
+                for record in caplog.records
+            )
         else:
             assert not caplog.messages
     finally:
