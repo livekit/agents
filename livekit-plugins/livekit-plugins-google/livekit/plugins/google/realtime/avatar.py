@@ -32,6 +32,8 @@ AVATAR_VIDEO_FPS = 24
 _MAX_IDLE_BACKLOG = 4
 _IDLE_LOOP_FRAMES = AVATAR_VIDEO_FPS
 _QUIET_VIDEO_FRAMES = 6
+# an audio chunk lasts about one video frame, so a pause counts as idle after as many
+_QUIET_AUDIO_FRAMES = _QUIET_VIDEO_FRAMES
 _INTERRUPT_TIMEOUT = 5.0
 _PUBLISH_RETRY_MIN = 0.5
 _PUBLISH_RETRY_MAX = 10.0
@@ -84,6 +86,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._audio_muted = False
         self._output_detached = False
         self._quiet_frames = _QUIET_VIDEO_FRAMES
+        self._quiet_audio_frames = _QUIET_AUDIO_FRAMES
         self._recent_quiet: deque[rtc.VideoFrame] = deque(maxlen=_QUIET_VIDEO_FRAMES)
         self._idle_frames: deque[rtc.VideoFrame] = deque(maxlen=_IDLE_LOOP_FRAMES)
         self._held_frames: list[rtc.VideoFrame] | None = None
@@ -96,6 +99,12 @@ class AvatarSession(_BaseAvatarSession[Any]):
         # audio), as 16-bit mono PCM at the avatar's sample rate, mixed into the published audio
         self._local_audio = bytearray()
         self._local_resampler: rtc.AudioResampler | None = None
+        # (sample rate, channels) the resampler was built for
+        self._local_format: tuple[int, int] | None = None
+        # every session of the model is closed, so no stream carries scripted speech
+        self._model_stopped = False
+        self._warned_model_stopped = False
+        self._streams_started = 0
         self._publications: list[rtc.LocalTrackPublication] = []
         self._playout: _AvatarPlayoutOutput | None = None
         self._previous_audio_tail: AudioOutput | None = None
@@ -214,7 +223,10 @@ class AvatarSession(_BaseAvatarSession[Any]):
         playout._on_segment_finished = _on_reply_ended
         try:
             speech = playout._speech or agent_session.current_speech
-            if speech is not None and not speech.done():
+            # closed from a function tool of that speech, which cannot wait on itself: the
+            # playout ends here, and the speech goes on to the tool's reply
+            own = speech is not None and speech is _SpeechHandleContextVar.get(None)
+            if speech is not None and not speech.done() and not own:
                 speech.interrupt(force=True)
                 try:
                     await asyncio.wait_for(asyncio.shield(ended), _INTERRUPT_TIMEOUT)
@@ -231,10 +243,15 @@ class AvatarSession(_BaseAvatarSession[Any]):
             return
         silenced = self._audio_muted or self._output_detached
         if isinstance(frame, rtc.AudioFrame):
-            idle = not is_speech(frame)
-            if not idle:
+            if is_speech(frame):
                 self._quiet_frames = 0
+                self._quiet_audio_frames = 0
                 self._recent_quiet.clear()
+            else:
+                self._quiet_audio_frames += 1
+            # like video, audio is idle only after a run of quiet frames, so a pause between
+            # words is kept in the audio whenever its video is
+            idle = self._quiet_audio_frames > _QUIET_AUDIO_FRAMES
             if silenced:
                 frame = silent_like(frame)
         else:
@@ -276,6 +293,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
         self._discard_before = self._push_seq
         self._local_audio.clear()
         self._local_resampler = None
+        self._local_format = None
         if self._audio_source:
             self._audio_source.clear_queue()
         # the synchronizer's video queue is cleared by the forwarding task
@@ -284,20 +302,71 @@ class AvatarSession(_BaseAvatarSession[Any]):
     def _push_local_audio(self, frame: rtc.AudioFrame) -> None:
         if self._frame_ch.closed:
             return
-        frames = [frame]
-        if frame.sample_rate != AVATAR_AUDIO_SAMPLE_RATE:
-            if self._local_resampler is None:
-                self._local_resampler = rtc.AudioResampler(
-                    input_rate=frame.sample_rate,
-                    output_rate=AVATAR_AUDIO_SAMPLE_RATE,
-                    num_channels=frame.num_channels,
+        if self._model_stopped:
+            # scripted speech is only ever carried by frames of the model's stream
+            if not self._warned_model_stopped:
+                self._warned_model_stopped = True
+                logger.warning(
+                    "the Gemini avatar's model has no running session, so this speech is not "
+                    "heard. Every agent of an AgentSession with a Gemini avatar must use the "
+                    "avatar's RealtimeModel"
                 )
-            frames = self._local_resampler.push(frame)
+            return
+        if frame.sample_rate == AVATAR_AUDIO_SAMPLE_RATE:
+            self._flush_local_resampler()
+            self._append_local_audio([frame])
+            return
+        audio_format = (frame.sample_rate, frame.num_channels)
+        if self._local_resampler is None or self._local_format != audio_format:
+            # a resampler is set up for one input format
+            self._flush_local_resampler()
+            self._local_resampler = rtc.AudioResampler(
+                input_rate=frame.sample_rate,
+                output_rate=AVATAR_AUDIO_SAMPLE_RATE,
+                num_channels=frame.num_channels,
+            )
+            self._local_format = audio_format
+        self._append_local_audio(self._local_resampler.push(frame))
+
+    def _flush_local_resampler(self) -> None:
+        """Queue what the resampler still holds of the scripted speech, and drop it."""
+        resampler, self._local_resampler = self._local_resampler, None
+        self._local_format = None
+        if resampler is not None:
+            self._append_local_audio(resampler.flush())
+
+    def _append_local_audio(self, frames: list[rtc.AudioFrame]) -> None:
         for f in frames:
             samples = np.frombuffer(f.data, dtype=np.int16)
             if f.num_channels > 1:
                 samples = samples.reshape(-1, f.num_channels).mean(axis=1).astype(np.int16)
             self._local_audio += samples.tobytes()
+
+    def _on_stream_started(self) -> None:
+        """A Live connection starts a new avatar stream, which shares no state with the last."""
+        self._streams_started += 1
+        self._quiet_frames = _QUIET_VIDEO_FRAMES
+        self._quiet_audio_frames = _QUIET_AUDIO_FRAMES
+        self._recent_quiet.clear()
+        self._held_frames = None
+        if self._streams_started > 1:
+            # scripted speech waits for stream frames to carry it. The part its playout clock
+            # already passed during the reconnect must not be heard late, over what follows
+            remaining = self._playout._remaining() if self._playout else 0.0
+            keep = int(remaining * AVATAR_AUDIO_SAMPLE_RATE) * 2
+            if keep < len(self._local_audio):
+                del self._local_audio[: len(self._local_audio) - keep]
+
+    def _on_model_session_opened(self) -> None:
+        self._model_stopped = False
+        self._warned_model_stopped = False
+
+    def _on_model_sessions_closed(self) -> None:
+        # after a handoff to an agent that uses another model, nothing can carry speech
+        self._model_stopped = True
+        self._local_audio.clear()
+        self._local_resampler = None
+        self._local_format = None
 
     def _mix_local_audio(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
         size = min(len(frame.data) * 2, len(self._local_audio))
@@ -330,11 +399,19 @@ class AvatarSession(_BaseAvatarSession[Any]):
                         frame = silent_like(frame)
                     elif self._idle_frames:
                         frame = self._next_held_frame()
-                local_speech = isinstance(frame, rtc.AudioFrame) and bool(self._local_audio)
+                    # nothing of it is left to play, so it must not delay what follows
+                    idle = True
+                # scripted speech rides on the idle stream, video included, so neither half
+                # of it may be dropped from a backlog while the speech plays
+                local_speech = bool(self._local_audio)
                 if self._av_sync is None:
                     if not isinstance(frame, rtc.VideoFrame) or time.monotonic() < publish_at:
                         # nothing is published before the first video frame sets the size
                         continue
+                    if not room.isconnected():
+                        # AgentSession.start() can connect the room after the first frame
+                        # decodes; the frames wait in the channel until it is connected
+                        await _wait_until_connected(room)
                     try:
                         await self._publish_tracks(room, frame.width, frame.height)
                     except Exception:
@@ -352,8 +429,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
                     # the synchronizer plays in real time, so a burst (such as the decoder's
                     # probe window) would otherwise remain as a permanent delay
                     continue
-                if local_speech:
-                    assert isinstance(frame, rtc.AudioFrame)
+                if local_speech and isinstance(frame, rtc.AudioFrame):
                     frame = self._mix_local_audio(frame)
                 assert self._av_sync is not None
                 try:
@@ -452,6 +528,8 @@ class _AvatarPlayoutOutput(AudioOutput):
 
     def flush(self) -> None:
         super().flush()
+        # the end of the segment's scripted speech is still in the resampler
+        self._avatar._flush_local_resampler()
         if self._started_at is None:
             return
         remaining = self._started_at + self._pushed_duration - time.time()
@@ -480,6 +558,12 @@ class _AvatarPlayoutOutput(AudioOutput):
         self._avatar._set_output_detached(True)
         self._avatar._discard_queued_speech()
 
+    def _remaining(self) -> float:
+        """How much of the playing segment its clock has still to play, in seconds."""
+        if self._started_at is None:
+            return 0.0
+        return max(self._started_at + self._pushed_duration - time.time(), 0.0)
+
     def _finish(self, position: float, interrupted: bool) -> None:
         if self._finish_handle:
             self._finish_handle.cancel()
@@ -504,6 +588,21 @@ def _once(fn: Callable[[], None]) -> Callable[[], None]:
             fn()
 
     return _call
+
+
+async def _wait_until_connected(room: rtc.Room) -> None:
+    connected = asyncio.Event()
+
+    def _on_state_changed(_: Any) -> None:
+        if room.isconnected():
+            connected.set()
+
+    room.on("connection_state_changed", _on_state_changed)
+    try:
+        if not room.isconnected():
+            await connected.wait()
+    finally:
+        room.off("connection_state_changed", _on_state_changed)
 
 
 def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:

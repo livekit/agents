@@ -463,6 +463,10 @@ class _Harness:
     live: _FakeLive
     listener: _Listener
     errors: list[logging.LogRecord]
+    # with greet=True: the say() made as the session starts, and every frame kind pushed to
+    # the avatar's synchronizer from the first
+    greeting: SpeechHandle | None = None
+    pushed: list[str] = field(default_factory=list)
 
     async def reply(self) -> SpeechHandle:
         # a reply that never opens a generation times out with an error log
@@ -507,7 +511,7 @@ class _ErrorLog(logging.Handler):
 
 @contextlib.asynccontextmanager
 async def _agent(
-    setup: _Setup, monkeypatch: pytest.MonkeyPatch, **script: object
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, *, greet: bool = False, **script: object
 ) -> AsyncIterator[_Harness]:
     from google.genai.live import AsyncLive
 
@@ -567,6 +571,24 @@ async def _agent(
         while not lives:
             await asyncio.sleep(0.01)
         harness = _Harness(setup, session, avatar, lives[0], listener, errors.records)
+        if greet:
+            publish = avatar._publish_tracks
+
+            async def _publish_and_count(room: rtc.Room, width: int, height: int) -> None:
+                await publish(room, width, height)
+                sync = avatar._av_sync
+                assert sync is not None
+                push = sync.push
+
+                async def _counting_push(frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
+                    harness.pushed.append("video" if isinstance(frame, rtc.VideoFrame) else "audio")
+                    await push(frame)
+
+                monkeypatch.setattr(sync, "push", _counting_push)
+
+            monkeypatch.setattr(avatar, "_publish_tracks", _publish_and_count)
+            # like a greeting in on_enter, before the stream has started
+            harness.greeting = harness.say()
         try:
             # the avatar is published once the stream's first video frame decodes
             deadline = time.monotonic() + _TIMEOUT
@@ -649,6 +671,26 @@ async def test_reply_plays_on_the_avatar_track(
         if setup.transcription:
             messages = [item for item in h.session.history.items if item.type == "message"]
             assert any(f"tone {tone:.0f}" in (m.text_content or "") for m in messages)
+
+
+@_matrix("setup", _SETUPS, _REPRESENTATIVE)
+async def test_say_at_the_start_keeps_the_video_moving(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A greeting said as the avatar appears plays over the decoder's start backlog, and
+    the avatar keeps moving through it instead of freezing on one frame."""
+    async with _agent(setup, monkeypatch, greet=True) as h:
+        assert h.greeting is not None
+        await h.listener.wait_until_heard(_TTS_TONE)
+        await _finished(h.greeting)
+        deadline = time.monotonic() + _TIMEOUT
+        while h.avatar._local_audio:
+            assert time.monotonic() < deadline, "the greeting never finished playing"
+            await asyncio.sleep(0.05)
+        # what reaches the synchronizer: the subscriber's own frame rate is adaptive
+        video, audio = h.pushed.count("video"), h.pushed.count("audio")
+
+        assert video >= audio * 0.8, f"{video} video and {audio} audio frames by the greeting's end"
 
 
 @_matrix(

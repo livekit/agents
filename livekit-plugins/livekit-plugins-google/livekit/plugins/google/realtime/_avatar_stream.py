@@ -55,6 +55,9 @@ class AvatarStreamDecoder:
         self._drain_waiters: list[tuple[int, Callable[[], None]]] = []
         # how far into the stream, in seconds, the frames decoded so far reach
         self._media_end = 0.0
+        # av.open() reads ahead to probe the streams, and dispatches nothing of what it read
+        # until it returns, so no drain is due before then
+        self._probing = True
         self._closed = False
         self._thread = threading.Thread(
             target=self._decode_loop, name="gemini-avatar-decoder", daemon=True
@@ -142,11 +145,13 @@ class AvatarStreamDecoder:
         return data
 
     def _run_due_waiters(self) -> None:
-        # called with the lock held
-        ready = [cb for target, cb in self._drain_waiters if target <= self._read]
+        # called with the lock held. While probing, only a drain requested before any data
+        # is due: what was read since is not dispatched yet
+        done = 0 if self._probing else self._read
+        ready = [cb for target, cb in self._drain_waiters if target <= done]
         if not ready:
             return
-        self._drain_waiters = [w for w in self._drain_waiters if w[0] > self._read]
+        self._drain_waiters = [w for w in self._drain_waiters if w[0] > done]
         for callback in ready:
             if isinstance(callback, _MediaEndWaiter):
                 callback.media_end = self._media_end
@@ -173,6 +178,8 @@ class AvatarStreamDecoder:
             # default probing holds back about the first second of the stream, which is
             # idle frames; a smaller probe size loses the first keyframe instead
             container = av.open(self, mode="r", format="mp4", buffer_size=4096)
+            with self._lock:
+                self._probing = False
             streams = [*container.streams.video[:1], *container.streams.audio[:1]]
             for stream in container.streams.video[:1]:
                 # frame threading adds one frame of latency per thread
