@@ -1938,6 +1938,9 @@ class RealtimeSession(
         if isinstance(generation, _DiscardedGeneration):
             return None
         if generation is None:
+            if response_id:
+                # A discarded response can outlive the active one.
+                return None
             raise RuntimeError(f"event of response {response_id} with no response in progress")
         if response_id and response_id != generation.response_id:
             return None
@@ -2024,7 +2027,9 @@ class RealtimeSession(
             self.send_event(
                 ResponseCancelEvent(type="response.cancel", response_id=event.response.id)
             )
-            self._current_generation = _DiscardedGeneration()
+            # Keep serving the active response. Events for this cancelled ID won't match it.
+            if self._current_generation is None:
+                self._current_generation = _DiscardedGeneration()
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
 
@@ -2301,9 +2306,7 @@ class RealtimeSession(
         item_generation.audio_transcript += event.delta
 
     def _handle_response_text_done(self, event: ResponseTextDoneEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
-            return
-        assert self._current_generation is not None, "current_generation is None"
+        self._generation_for(event.response_id)
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
         if (generation := self._generation_for(event.get("response_id"))) is None:
@@ -2341,10 +2344,8 @@ class RealtimeSession(
                 )
             )
 
-    def _handle_response_audio_done(self, _: ResponseAudioDoneEvent) -> None:
-        if isinstance(self._current_generation, _DiscardedGeneration):
-            return
-        assert self._current_generation is not None, "current_generation is None"
+    def _handle_response_audio_done(self, event: ResponseAudioDoneEvent) -> None:
+        self._generation_for(event.response_id)
 
     def _handle_response_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
         # conversation.item.added carries a function call before its arguments are generated;

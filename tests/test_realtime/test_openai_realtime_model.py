@@ -22,6 +22,7 @@ from openai.types.realtime import (
     RealtimeConversationItemFunctionCall,
     RealtimeErrorEvent,
     ResponseAudioDeltaEvent,
+    ResponseAudioDoneEvent,
     ResponseCreatedEvent,
     ResponseDoneEvent,
     ResponseOutputItemDoneEvent,
@@ -1510,6 +1511,63 @@ async def test_late_events_of_an_interrupted_response_leave_the_next_one_running
     assert [c async for c in first.function_stream] == []
     function_ch = cast(utils.aio.Chan[llm.FunctionCall], second.function_stream)
     assert function_ch.recv_nowait().name == "get_weather"
+
+
+@pytest.mark.parametrize("discarded_finishes_first", [False, True])
+async def test_late_cancelled_reply_leaves_active_streams_open_until_done(
+    discarded_finishes_first: bool,
+) -> None:
+    session, sent = _offline_session()
+    llm.RealtimeSession.__init__(session, RealtimeModel(api_key="fake"))
+    session._discarded_event_ids = {"cancelled_request"}
+    session._response_created_futures = {}
+    session._current_generation = None
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    for response in (
+        {"id": "active"},
+        {"id": "discarded", "metadata": {"client_event_id": "cancelled_request"}},
+    ):
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(type="response.created", event_id="e", response=response)
+        )
+    (generation,) = generations
+    assert [event.response_id for event in sent] == ["discarded"]
+    messages = cast(utils.aio.Chan[llm.MessageGeneration], generation.message_stream)
+    functions = cast(utils.aio.Chan[llm.FunctionCall], generation.function_stream)
+
+    def finish(response_id: str) -> None:
+        if response_id == "discarded":
+            session._handle_response_audio_delta(
+                ResponseAudioDeltaEvent.construct(
+                    type="response.output_audio.delta",
+                    response_id=response_id,
+                    item_id="b",
+                    delta="AAAA",
+                )
+            )
+            session._handle_response_audio_done(
+                ResponseAudioDoneEvent.construct(
+                    type="response.output_audio.done", response_id=response_id
+                )
+            )
+        session._handle_response_done(
+            ResponseDoneEvent.construct(
+                response={
+                    "id": response_id,
+                    "status": "cancelled" if response_id == "discarded" else "completed",
+                }
+            )
+        )
+
+    if discarded_finishes_first:
+        finish("discarded")
+    assert not messages.closed and not functions.closed
+    finish("active")
+    assert messages.closed and functions.closed
+    if not discarded_finishes_first:
+        finish("discarded")
 
 
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
