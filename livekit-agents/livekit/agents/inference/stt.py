@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast, overlo
 from urllib.parse import urlencode
 
 import aiohttp
+import numpy as np
 from typing_extensions import Required
 
 from livekit import rtc
@@ -1201,6 +1202,23 @@ class SpeechStream(stt.SpeechStream):
         # fixed at creation: this stream keeps its model when the parent STT switches. The
         # capability matches these options unless the caller opted out of framework flushes.
         self._manual_flush = stt.capabilities.manual_flush
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        """Push audio for streaming transcription."""
+        if frame.num_channels > 1:
+            # The gateway expects mono PCM. Mix before the base stream resamples it.
+            samples = np.frombuffer(
+                frame.data, dtype=np.int16, count=frame.samples_per_channel * frame.num_channels
+            )
+            mono = samples.reshape(-1, frame.num_channels).mean(axis=1).astype(np.int16)
+            frame = rtc.AudioFrame(
+                data=mono.tobytes(),
+                sample_rate=frame.sample_rate,
+                num_channels=1,
+                samples_per_channel=frame.samples_per_channel,
+                userdata=frame.userdata,
+            )
+        super().push_frame(frame)
 
     @property
     def manual_flush(self) -> bool:

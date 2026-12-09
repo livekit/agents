@@ -5,6 +5,7 @@ import base64
 import contextlib
 import json
 import logging
+import struct
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
@@ -908,6 +909,48 @@ async def test_session_create_carries_model_and_connection_options() -> None:
     assert created["model"] == "deepgram/nova-3"
     assert created["connection"] == {"timeout": 30.0, "retries": 5}
     assert _make_stt()._opts.conn_options == DEFAULT_API_CONNECT_OPTIONS
+
+
+@pytest.mark.parametrize("sample_rate", [16000, 24000])
+async def test_stereo_input_matches_mono_audio_at_gateway(sample_rate: int) -> None:
+    samples = sample_rate // 20
+    # An asymmetric pattern checks both channel averaging and sample order.
+    half_period = sample_rate // 2000
+    periods = samples // (2 * half_period)
+    stereo = (
+        struct.pack("<2h", 30000, 20000) * half_period
+        + struct.pack("<2h", -20000, -10000) * half_period
+    ) * periods
+    mono = (
+        struct.pack("<h", 25000) * half_period + struct.pack("<h", -15000) * half_period
+    ) * periods
+
+    async def sent_audio(data: bytes, channels: int) -> bytes:
+        gateway = _Gateway(_final_then_hang_up)
+        stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", external_endpointing=True)
+        try:
+            async with stt.stream(conn_options=_no_retry()) as stream:
+                stream.push_frame(rtc.AudioFrame(data, sample_rate, channels, samples))
+                stream.end_input()
+                assert await asyncio.wait_for(_finals(stream), timeout=3.0) == ["hello"]
+        finally:
+            await stt.aclose()
+        assert int(gateway.messages("session.create")[0]["settings"]["sample_rate"]) == 16000
+        return b"".join(base64.b64decode(m["audio"]) for m in gateway.messages("input_audio"))
+
+    expected = await sent_audio(mono, 1)
+    assert len(expected) == 1600
+    if sample_rate == 16000:
+        assert expected == mono
+    actual = await sent_audio(stereo, 2)
+    assert len(actual) == len(expected)
+    if sample_rate == 16000:
+        assert actual == expected
+    else:
+        # Independent resamplers can differ by a couple of PCM quantization steps.
+        assert struct.unpack("<800h", actual) == pytest.approx(
+            struct.unpack("<800h", expected), abs=2, rel=0
+        )
 
 
 async def test_connection_session_id_becomes_the_request_id(
