@@ -173,9 +173,9 @@ impl Execution {
             AgentRunEffect::HostCheckpointCancel { checkpoint } => {
                 self.cancel(Work::Checkpoint(checkpoint))
             }
-            AgentRunEffect::LlmRequestStart { request, chat_ctx, tools, .. } => {
-                self.start_llm_request(request, chat_ctx, tools)
-            }
+            AgentRunEffect::LlmRequestStart {
+                request, chat_ctx, tools, tools_forbidden, ..
+            } => self.start_llm_request(request, chat_ctx, tools, tools_forbidden),
             AgentRunEffect::LlmRequestCancel { request } => {
                 if let Some(request) = self.requests.get(&request) {
                     request.stop.token().cancel();
@@ -250,6 +250,7 @@ impl Execution {
         request: RequestId,
         chat_ctx: ChatContext,
         tools: Vec<ToolSpec>,
+        tools_forbidden: bool,
     ) {
         let cancelled = CancellationToken::new();
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
@@ -257,6 +258,8 @@ impl Execution {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,
             tools,
+            // the tools stay offered, so the model still sees what it may call on a later step
+            tool_choice: tools_forbidden.then_some(lk_agents_abi::ToolChoice::Forbidden),
             conn_options: self.setup.conn_options,
             ..Default::default()
         };

@@ -10,7 +10,7 @@ use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, Delivery, HostedTool, ToolOutcome, answer};
 use crate::trace::InterruptCause;
 use lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS;
-use lk_agents_abi::{ChatItem, ChatMessage, Ts};
+use lk_agents_abi::{ChatItem, ChatMessage, ToolChoice, Ts};
 use lk_agents_core::delegation::remote::facts::IDS_ARE_NOT_SPOKEN;
 use lk_agents_core::markup::ChatMessageExt;
 use serde_json::json;
@@ -205,9 +205,13 @@ impl VoiceDriver {
                             format!("{PRESENT_PROGRESS_TOGETHER}{}", json!(updates))
                         }
                     };
-                    if let Some(speech) =
-                        self.reply_with_instructions(now, instructions, None, outside)
-                    {
+                    if let Some(speech) = self.reply_with_instructions(
+                        now,
+                        instructions,
+                        None,
+                        outside,
+                        Some(ToolChoice::Forbidden),
+                    ) {
                         self.session.experts.announcing(speech, updates);
                     }
                 }
@@ -220,7 +224,13 @@ impl VoiceDriver {
                         [q] if q.verbatim => self.say_tool_text(now, q.question.clone(), outside),
                         [q] => {
                             let instructions = format!("{ASK_IN_OWN_WORDS}{}", q.question);
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.reply_with_instructions(
+                                now,
+                                instructions,
+                                None,
+                                outside,
+                                Some(ToolChoice::Forbidden),
+                            )
                         }
                         _ => {
                             let asked: Vec<_> = questions
@@ -244,7 +254,13 @@ impl VoiceDriver {
                                 "{ASK_TOGETHER}{IDS_ARE_NOT_SPOKEN}{JSON_IS_DATA}{}",
                                 json!(asked)
                             );
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.reply_with_instructions(
+                                now,
+                                instructions,
+                                None,
+                                outside,
+                                Some(ToolChoice::Forbidden),
+                            )
                         }
                     };
                     let requests: Vec<_> = questions
@@ -305,7 +321,8 @@ impl VoiceDriver {
             [result] => format!("{PRESENT_OUTCOME}{result}"),
             _ => format!("{PRESENT_OUTCOMES_TOGETHER}{}", json!(results)),
         };
-        self.reply_with_instructions(now, instructions, None, VoiceRunParticipation::Outside);
+        // a backend's result is acted on like a local tool's result, so its reply may call tools
+        self.reply_with_instructions(now, instructions, None, VoiceRunParticipation::Outside, None);
     }
 
     /// The outcome replaces the originating call's pending output and ends that call.

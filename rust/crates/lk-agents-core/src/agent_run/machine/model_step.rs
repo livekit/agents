@@ -21,6 +21,8 @@ pub(super) struct ModelStep {
     pub(super) purpose: Purpose,
     /// The id of the assistant message its text becomes.
     pub(super) message_id: String,
+    /// The request forbade calls (`tool_choice="none"`): a call the model makes anyway never runs.
+    tools_forbidden: bool,
     pub(super) text: String,
     /// Calls the response made so far: each is admitted as it arrives.
     calls: usize,
@@ -42,11 +44,17 @@ pub(super) struct Added {
 }
 
 impl ModelStep {
-    pub(super) fn new(request: RequestId, purpose: Purpose, message_id: String) -> Self {
+    pub(super) fn new(
+        request: RequestId,
+        purpose: Purpose,
+        message_id: String,
+        tools_forbidden: bool,
+    ) -> Self {
         ModelStep {
             request,
             purpose,
             message_id,
+            tools_forbidden,
             text: String::new(),
             calls: 0,
             presentation: Vec::new(),
@@ -61,6 +69,14 @@ impl ModelStep {
         // A phrasing request offers no tools; a call it makes anyway is not one to run.
         if matches!(self.purpose, Purpose::Turn) {
             for call in delta.tool_calls {
+                if self.tools_forbidden {
+                    log::error!(
+                        target: lk_agents_abi::LOG_TARGET,
+                        function = call.name.as_str();
+                        "received a tool call with tool_choice set to 'none', ignoring"
+                    );
+                    continue;
+                }
                 added.calls.push((self.calls, call));
                 self.calls += 1;
             }

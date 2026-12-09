@@ -274,7 +274,8 @@ pub struct AgentRun {
     checkpoints: bool,
     /// Coordinated: the history up to here was handed to the coordinator's planner.
     planned: usize,
-    /// Coordinated: the coordinator forbade calls on the next step.
+    /// The next step may not call the tools it offers: it answers only updates, or the
+    /// coordinator forbade calls.
     tools_forbidden: bool,
     phase: Phase,
 }
@@ -753,7 +754,8 @@ impl AgentRun {
                 tools_forbidden: std::mem::take(&mut self.tools_forbidden),
             });
             self.planned = self.history.len();
-            let step = ModelStep::new(request, purpose, message_id);
+            // voice admits the calls of its own requests, a forbidden one included
+            let step = ModelStep::new(request, purpose, message_id, false);
             self.phase = Phase::Requesting(step, Acting::new(&self.approval_answers));
             return;
         }
@@ -772,14 +774,16 @@ impl AgentRun {
         });
         let request = RequestId(self.mint());
         let message_id = self.item_id();
+        let tools_forbidden = std::mem::take(&mut self.tools_forbidden);
         self.request_started(request);
         fx.push(AgentRunEffect::LlmRequestStart {
             request,
             llm,
             chat_ctx: planned.chat_ctx,
             tools: planned.tools,
+            tools_forbidden,
         });
-        let step = ModelStep::new(request, purpose, message_id);
+        let step = ModelStep::new(request, purpose, message_id, tools_forbidden);
         self.phase = Phase::Requesting(step, Acting::new(&self.approval_answers));
     }
 

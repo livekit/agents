@@ -155,9 +155,10 @@ class FakeLLM(llm.LLM):
     """Answers requests in order from a list, by their last input from a dict, or with what a
     function of the request's chat context returns.
 
-    Keeps each request's chat context in ``requests`` and the tools it offered in ``tools``;
-    ``extend()`` queues more replies on a list-answering model. ``update_options(model=)``
-    changes the model it names, as a plugin's does.
+    Keeps each request's chat context in ``requests``, the tools it offered in ``tools`` and the
+    ``tool_choice`` it was given in ``tool_choices``; ``extend()`` queues more replies on a
+    list-answering model. ``update_options(model=)`` changes the model it names, as a plugin's
+    does.
     """
 
     def __init__(
@@ -174,6 +175,7 @@ class FakeLLM(llm.LLM):
         )
         self.requests: list[llm.ChatContext] = []
         self.tools: list[list[llm.Tool]] = []
+        self.tool_choices: list[object] = []
         self.prewarmed = asyncio.Event()
         self._prewarm_error = prewarm_error
 
@@ -185,6 +187,7 @@ class FakeLLM(llm.LLM):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         **kwargs: object,
     ) -> llm.LLMStream:
+        self.tool_choices.append(kwargs.get("tool_choice"))
         return _LLMStream(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)
 
     @property

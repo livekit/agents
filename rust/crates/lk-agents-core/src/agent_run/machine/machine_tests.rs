@@ -124,7 +124,7 @@ impl Driver {
             .iter()
             .rev()
             .find_map(|e| match e {
-                AgentRunEffect::LlmRequestStart { request, llm, chat_ctx, tools } => {
+                AgentRunEffect::LlmRequestStart { request, llm, chat_ctx, tools, .. } => {
                     assert_eq!(*llm, LLM);
                     Some((*request, chat_ctx.clone(), tools.clone()))
                 }
