@@ -778,6 +778,87 @@ async def test_start_job_error_reports_failure_and_exits():
     assert job_proc.failed
 
 
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(
+    ("connect_delay", "warning_detail"),
+    [
+        (None, "job_ctx.connect() has not started yet"),
+        (1.0, "job_ctx.connect() started 0.5 seconds ago"),
+        (0.0, None),
+    ],
+    ids=["no-attempt", "pending-attempt", "connected"],
+)
+async def test_job_room_connection_warning(
+    connect_delay: float | None,
+    warning_detail: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from livekit.agents.ipc import job_proc_lazy_main, proto
+
+    async def entrypoint(ctx: JobContext) -> None:
+        if connect_delay is not None:
+            await asyncio.sleep(9.5)
+            await ctx.connect()
+        await asyncio.sleep(11)
+        ctx.shutdown()
+
+    async def connect_room(*args: object, **kwargs: object) -> None:
+        assert connect_delay is not None
+        await asyncio.sleep(connect_delay)
+
+    room = MagicMock(
+        remote_participants={}, connect=AsyncMock(side_effect=connect_room), disconnect=AsyncMock()
+    )
+    room.local_participant.sid = "PA_agent"
+    room.local_participant.identity = "agent"
+    monkeypatch.setattr(job_proc_lazy_main.rtc, "Room", lambda: room)
+    monkeypatch.setattr(time, "monotonic", asyncio.get_running_loop().time)
+    monkeypatch.delenv("LIVEKIT_TOKEN", raising=False)
+
+    job_proc = job_proc_lazy_main._JobProc(
+        _initialize_proc,
+        entrypoint,
+        None,
+        session_end_timeout=1,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = MagicMock(send=AsyncMock())
+    job_proc._inf_client = job_proc_lazy_main._InfClient(job_proc._client)
+    job_proc._job_token_client = job_proc_lazy_main._JobTokenClient(job_proc._client)
+    job_proc._job_proc = MagicMock()
+
+    start_req = proto.StartJobRequest()
+    start_req.running_job = _generate_fake_job()
+    start_req.running_job.fake_job = False
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    cch.send_nowait(start_req)
+    await job_proc.entrypoint(cch)
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith(
+            "the room connection was not established within 10 seconds"
+        )
+    ]
+    assert not job_proc.failed
+    if warning_detail is None:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert warning_detail in warning.getMessage()
+        if connect_delay is None:
+            assert warning.__dict__["hint"] == (
+                "Check whether the entrypoint reached job_ctx.connect() or started an "
+                "AgentSession with RoomIO."
+            )
+        else:
+            assert "hint" not in warning.__dict__
+
+
 def _create_thread_proc(
     *,
     close_timeout: float,

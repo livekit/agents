@@ -18,7 +18,6 @@ from livekit.agents import Agent, AgentSession, JobContext
 from livekit.agents.ipc.job_proc_lazy_main import (
     _callback_name,
     _join_timing,
-    _not_connected_warning,
     _record_dispatch_timeline,
     _server_timestamp_seconds,
 )
@@ -612,51 +611,3 @@ async def test_connect_stamps_call_and_transport_connected() -> None:
     )
     await ctx.connect()
     assert 0 < ctx._connect_called_mono <= ctx._connected_mono
-
-
-def test_not_connected_warning_when_connect_never_called() -> None:
-    assert "never invoked" in _not_connected_warning(0.0, 110.0)
-
-
-def test_not_connected_warning_when_connect_was_called_late() -> None:
-    # the entrypoint spent 9.5 s on its own work before it called connect()
-    msg = _not_connected_warning(109.5, 110.0)
-    assert "called only 0.5s ago" in msg
-    assert "never invoked" not in msg
-    assert "has not succeeded" not in msg
-    # at the threshold, the wait counts as a slow connection
-    assert "has not succeeded" in _not_connected_warning(108.0, 110.0)
-
-
-async def test_not_connected_warning_while_connect_is_still_running() -> None:
-    # the first connection attempt hangs, as when the server drops it and the SDK waits
-    # out its timeout before retrying
-    room = _mock_room()
-    release = asyncio.Event()
-
-    async def _slow_connect(*args: object, **kwargs: object) -> None:
-        await release.wait()
-
-    room.connect = AsyncMock(side_effect=_slow_connect)
-    connected: list[bool] = []
-    ctx = JobContext(
-        proc=MagicMock(),
-        info=_info(),
-        room=room,
-        on_connect=lambda: connected.append(True),
-        on_shutdown=lambda reason: None,
-        inference_executor=MagicMock(),
-    )
-    connect_task = asyncio.create_task(ctx.connect())
-    await asyncio.sleep(0.05)
-
-    # on_connect has not fired, so the job looks unconnected after 10 s, but connect() was called
-    assert not connected
-    assert ctx._connect_called_mono > 0
-    msg = _not_connected_warning(ctx._connect_called_mono, ctx._connect_called_mono + 10.0)
-    assert "never invoked" not in msg
-    assert "called 10.0s ago but has not succeeded" in msg
-
-    release.set()
-    await connect_task
-    assert connected

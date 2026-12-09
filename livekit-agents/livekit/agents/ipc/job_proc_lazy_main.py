@@ -554,10 +554,27 @@ class _JobProc:
                 return
 
             await asyncio.sleep(10)
-            if not self._ctx_connect_called and not self._ctx_shutdown_called:
-                logger.warning(
-                    _not_connected_warning(self._job_ctx._connect_called_mono, time.monotonic())
+            if self._ctx_connect_called or self._ctx_shutdown_called:
+                return
+
+            extra = {}
+            connect_called_mono = self._job_ctx._connect_called_mono
+            if connect_called_mono:
+                elapsed = time.monotonic() - connect_called_mono
+                detail = f"job_ctx.connect() started {elapsed:.1f} seconds ago."
+            else:
+                detail = "job_ctx.connect() has not started yet."
+                extra["hint"] = (
+                    "Check whether the entrypoint reached job_ctx.connect() or started an "
+                    "AgentSession with RoomIO."
                 )
+
+            logger.warning(
+                "the room connection was not established within 10 seconds after calling "
+                "job_entry. %s",
+                detail,
+                extra=extra,
+            )
 
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
         job_entry_task.add_done_callback(lambda _: warn_unconnected_task.cancel())
@@ -850,35 +867,6 @@ def _record_dispatch_timeline(
         # the server's own start time, for lining up with server-side traces
         started = _server_timestamp_seconds(server_started)
         span.add_event("job_started_on_server", timestamp=int(started * 1e9))
-
-
-# a connect() that is younger than this is not evidence of a slow connection
-_RECENT_CONNECT_CALL_SECONDS = 2.0
-
-
-def _not_connected_warning(connect_called_mono: float, now_mono: float) -> str:
-    """The warning for a job whose room connection is not up 10 s after job_entry.
-
-    connect() may have been called and still be running, e.g. while the first
-    connection attempt times out and is retried. It may also have raised, with the
-    entrypoint still running. A connect() called only moments ago says nothing about
-    the connection: the entrypoint was slow to call it.
-    """
-    msg = "the room connection was not established within 10 seconds after calling job_entry. "
-    if connect_called_mono > 0:
-        elapsed = now_mono - connect_called_mono
-        if elapsed < _RECENT_CONNECT_CALL_SECONDS:
-            return msg + (
-                f"job_ctx.connect() was called only {elapsed:.1f}s ago, "
-                "so most of that time passed in the entrypoint before connect() was called"
-            )
-        return msg + (
-            f"job_ctx.connect() was called {elapsed:.1f}s ago but has not succeeded, "
-            "so the connection to LiveKit is slow, is being retried, or failed"
-        )
-    return msg + (
-        "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"  # noqa: E501
-    )
 
 
 def _join_timing(
