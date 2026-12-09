@@ -997,3 +997,136 @@ async fn a_commit_refused_by_an_idle_eviction_is_sent_again_and_the_call_goes_on
     let history = reopened.unwrap().initial_history().unwrap_or_default();
     assert_eq!(history.len(), 1, "the turn committed once: {history:?}");
 }
+
+fn spoken(id: &str, role: Role, text: &str) -> ChatItem {
+    ChatItem::Message(ChatMessage::text(id, role, text, std::time::UNIX_EPOCH))
+}
+
+/// A user turn as recognition leaves it: timed to the nanosecond, the way a live clock reads.
+fn timed(id: &str, text: &str) -> ChatItem {
+    let at = std::time::UNIX_EPOCH + Duration::new(1_765_300_000, 123_456_789);
+    let mut message = ChatMessage::text(id, Role::User, text, at);
+    message.metrics.started_speaking_at = Some(1_765_300_000.123_456_7);
+    message.metrics.stopped_speaking_at = Some(1_765_300_001.987_654_3);
+    message.metrics.transcription_delay = Some(0.123_456_789);
+    ChatItem::Message(message)
+}
+
+async fn bound(backend: Backend) -> (crate::testing::Fixture, std::sync::Arc<VoiceStore>) {
+    let fixture = backend.fixture(None).await;
+    let store = std::sync::Arc::new(
+        VoiceStore::bound(
+            fixture.storage.clone(),
+            fixture.thread_id.clone(),
+            "default".into(),
+            None,
+            Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    (fixture, store)
+}
+
+/// A delegation step saves the session while the reply that started it is still being spoken:
+/// the checkpoint stores the reply's full text. The speech then settles with the words heard so
+/// far, and its save keeps the conversation instead of failing on its own reply.
+async fn settles_after_a_delegation_checkpoint(backend: Backend) {
+    let (fixture, store) = bound(backend).await;
+    let asked = timed("ask", "I want to change my order.");
+    let heard = spoken("reply", Role::Assistant, "Let me check");
+    let full = spoken("reply", Role::Assistant, "Let me check that with the team.");
+    let local = store.acquire(1, VoiceHistory::new(vec![asked.clone()])).await.unwrap();
+    let mut local = store.checkpoint(1, 1, "front".into(), local).await.unwrap();
+    let activation = store.activation();
+    let before = activation.session_state().unwrap();
+    let canonical = crate::session_state::voice_value(
+        "front".into(),
+        vec![asked.clone(), full.clone()],
+        Some(&before),
+    )
+    .unwrap();
+    activation.stage_session(canonical).unwrap();
+    local.items = vec![asked.clone(), heard.clone()];
+    store.acquire_checkpoint(local.clone()).await.unwrap().commit().await.unwrap();
+    let settled = store.finish(Some(1), 2, local).await;
+    assert!(settled.is_ok(), "the speech's own reply is not a foreign edit: {settled:?}");
+    store.aclose().await.unwrap();
+    fixture.cleanup(&[]).await;
+}
+
+/// The same checkpoint between two speeches: the next speech starts from the history the last
+/// one returned, with the reply as heard and the caller's words corrected, and acquires.
+async fn next_speech_after_a_delegation_checkpoint(backend: Backend) {
+    let (fixture, store) = bound(backend).await;
+    let asked = timed("ask", "I want to change my order.");
+    let heard = spoken("reply", Role::Assistant, "Let me check");
+    let full = spoken("reply", Role::Assistant, "Let me check that with the team.");
+    let local = store.acquire(1, VoiceHistory::new(vec![asked.clone()])).await.unwrap();
+    let mut local = store.checkpoint(1, 1, "front".into(), local).await.unwrap();
+    local.items = vec![asked.clone(), heard.clone()];
+    let mut local = store.finish(Some(1), 2, local).await.unwrap();
+    let activation = store.activation();
+    let before = activation.session_state().unwrap();
+    let canonical = crate::session_state::voice_value(
+        "front".into(),
+        vec![asked.clone(), full.clone()],
+        Some(&before),
+    )
+    .unwrap();
+    activation.stage_session(canonical).unwrap();
+    store.acquire_checkpoint(local.clone()).await.unwrap().commit().await.unwrap();
+    local.items =
+        vec![timed("ask", "I want to change my orders."), heard, timed("next", "Thanks.")];
+    let next = store.acquire(2, local).await;
+    assert!(next.is_ok(), "the next speech acquires the partition: {next:?}");
+    store.aclose().await.unwrap();
+    fixture.cleanup(&[]).await;
+}
+
+/// A speech corrects the caller's words it saved itself in an earlier speech.
+async fn a_speech_corrects_its_own_saved_turn(backend: Backend) {
+    let (fixture, store) = bound(backend).await;
+    let asked = timed("ask", "I want to change my order.");
+    let local = store.acquire(1, VoiceHistory::new(vec![asked.clone()])).await.unwrap();
+    let local = store.checkpoint(1, 1, "front".into(), local).await.unwrap();
+    let mut local = store.finish(Some(1), 2, local).await.unwrap();
+    local.items = vec![timed("ask", "I want to change my orders."), timed("next", "Thanks.")];
+    let next = store.acquire(2, local).await;
+    assert!(next.is_ok(), "the speech owns the turn it saved: {next:?}");
+    store.aclose().await.unwrap();
+    fixture.cleanup(&[]).await;
+}
+
+#[tokio::test]
+async fn a_speech_settles_after_a_delegation_checkpoint_saved_its_full_reply() {
+    settles_after_a_delegation_checkpoint(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn the_next_speech_acquires_after_a_delegation_checkpoint_saved_its_full_reply() {
+    next_speech_after_a_delegation_checkpoint(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn a_speech_corrects_its_own_saved_turn_on_sqlite() {
+    a_speech_corrects_its_own_saved_turn(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+#[ignore = "needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET"]
+async fn a_speech_settles_after_a_delegation_checkpoint_on_agentdb() {
+    settles_after_a_delegation_checkpoint(Backend::AgentDb).await;
+}
+
+#[tokio::test]
+#[ignore = "needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET"]
+async fn the_next_speech_acquires_after_a_delegation_checkpoint_on_agentdb() {
+    next_speech_after_a_delegation_checkpoint(Backend::AgentDb).await;
+}
+
+#[tokio::test]
+#[ignore = "needs LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET"]
+async fn a_speech_corrects_its_own_saved_turn_on_agentdb() {
+    a_speech_corrects_its_own_saved_turn(Backend::AgentDb).await;
+}
