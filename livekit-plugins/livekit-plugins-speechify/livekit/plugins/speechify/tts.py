@@ -346,9 +346,8 @@ def _warn_voice_model_compat(voice_id: str, model: NotGivenOr[TTSModels | str]) 
         return
     effective = model if is_given(model) else "simba-3.0 (server default)"
     logger.warning(
-        f"voice {voice_id!r} is part of the curated simba-3.2 roster but the "
-        f"configured model is {effective!r}; this pairing may be unsupported. "
-        "Use simba-3.2 or a later model with a '*_32' voice."
+        "Speechify voice may be unsupported by this model; use simba-3.2 or select another voice",
+        extra={"voice_id": voice_id, "model": effective},
     )
 
 
@@ -458,7 +457,7 @@ def _check_deprecated_args(kwargs: dict[str, Any]) -> None:
     }
     for name, reason in removed.items():
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and no longer used ({reason})")
+            logger.warning("ignoring a deprecated option", extra={"option": name, "reason": reason})
 
 
 class ChunkedStream(tts.ChunkedStream):

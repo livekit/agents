@@ -2,6 +2,7 @@
 
 Realtime (speech-to-speech) model strings resolve to ``inference.RealtimeModel``,
 duplex model strings to ``inference.DuplexModel``, everything else to ``inference.LLM``.
+Translation model strings are refused: a translator holds no conversation.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         "openai/gpt-realtime-2.1-mini",
         "google/gemini-3.8-live",
         "google/gemini-3.8-live-extended-thinking",
+        "google/gemini-4-live",
         "google/gemini-live",
         "xai/grok-voice",
         "xai/grok-voice-latest",
@@ -75,6 +77,16 @@ def test_duplex_model_string() -> None:
     resolved = inference.llm_from_model_string("openai/gpt-live-1")
     assert isinstance(resolved, inference.DuplexModel)
     assert resolved.model == "openai/gpt-live-1"
+
+
+def test_translation_model_string_is_refused() -> None:
+    assert inference.is_translation_model("google/gemini-4-live-translate")
+    assert not inference.is_realtime_model("google/gemini-4-live-translate")
+
+    with pytest.raises(ValueError, match="inference.TranslationModel"):
+        inference.llm_from_model_string("google/gemini-4-live-translate")
+    with pytest.raises(ValueError, match="inference.TranslationModel"):
+        AgentSession(llm="google/gemini-4-live-translate")
 
 
 def test_agent_session_accepts_realtime_model_string() -> None:

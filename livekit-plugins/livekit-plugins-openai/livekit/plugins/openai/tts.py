@@ -33,6 +33,7 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import aio, is_given
 
+from .log import logger
 from .models import TTSModels, TTSVoices
 from .utils import AsyncAzureADTokenProvider
 
@@ -248,7 +249,7 @@ class TTS(tts.TTS):
             try:
                 await self._client.get("/", cast_to=str)
             except Exception:
-                pass
+                logger.debug("OpenAI TTS connection prewarm failed", exc_info=True)
 
         # Don't replace a prewarm still in flight: the old task would lose its only reference,
         # and aclose() cancels just the latest one, so it could still be using the client after

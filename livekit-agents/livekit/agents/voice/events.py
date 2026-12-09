@@ -420,7 +420,8 @@ class AgentFalseInterruptionEvent(BaseModel):
     def __getattribute__(self, name: str) -> Any:
         if name in ["message", "extra_instructions"]:
             logger.warning(
-                f"AgentFalseInterruptionEvent.{name} is deprecated, automatic resume is now supported"
+                "AgentFalseInterruptionEvent field is deprecated",
+                extra={"field": name, "hint": "automatic resume is supported"},
             )
         return super().__getattribute__(name)
 

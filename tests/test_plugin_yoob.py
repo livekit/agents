@@ -486,6 +486,27 @@ def _tts_server(*, stall: bool = False):
     return ws_tts
 
 
+async def test_a_stream_asks_for_audio_as_fast_as_it_renders():
+    seen: dict[str, Any] = {}
+
+    async def ws_tts(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        seen.update(json.loads((await ws.receive()).data))
+        await ws.send_str(json.dumps({"type": "ready", "request_id": "r1"}))
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data).get("end"):
+                await ws.send_bytes(b"\x00\x01" * 4800)
+                await ws.send_str(json.dumps({"type": "done"}))
+                await ws.close()
+        return ws
+
+    events = await asyncio.wait_for(_tts_stream(ws_tts, ["Hello there."]), 10)
+    assert events
+    assert seen["lead_s"] == 0
+    assert seen["response_format"] == "pcm"
+
+
 async def test_a_render_that_stalls_after_the_last_text_times_out():
     with pytest.raises(APITimeoutError):
         await asyncio.wait_for(

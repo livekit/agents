@@ -289,7 +289,9 @@ class SynthesizeStream(tts.SynthesizeStream):
             ws, liveness_timeout=self._conn_options.liveness_timeout
         )
         try:
-            await ws.send_str(json.dumps(self._opts.body()))
+            # lead_s=0: send audio as fast as it renders. By default the speech socket stays at most 1.5 s ahead of
+            # real time (for players that play as they receive); the agent's own audio output does the pacing here.
+            await ws.send_str(json.dumps({**self._opts.body(), "lead_s": 0}))
             ready = await asyncio.wait_for(monitor.receive(), self._conn_options.timeout)
             if ready.type != aiohttp.WSMsgType.TEXT:
                 raise APIStatusError(
