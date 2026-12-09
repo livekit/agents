@@ -219,6 +219,7 @@ class RealtimeSession(_RealtimeSession):
     _user_speaking: bool = False
     _speech_stopped_at: float | None = None
     _connected_at: float | None = None
+    _duration_reported = False
 
     def __init__(
         self,
@@ -252,7 +253,9 @@ class RealtimeSession(_RealtimeSession):
         self._cancel_handoff()
         if self._is_xai:
             self._flush_input_transcription()
-        if self._connected_at is not None:
+        # once per session: a fallback adapter can close the same child twice
+        if self._connected_at is not None and not self._duration_reported:
+            self._duration_reported = True
             # duration-billed models (xai/, rime/) report no usage of their own
             self.emit(
                 "metrics_collected",

@@ -1224,3 +1224,15 @@ async def test_session_that_never_connected_reports_no_duration(
     closing = _session_close_metrics(session)
     await session.aclose()
     assert closing == []
+
+
+async def test_overlapping_closes_report_session_duration_once() -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway)
+    closing = _session_close_metrics(session)
+    await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+
+    await asyncio.gather(session.aclose(), session.aclose())
+    await session.aclose()
+
+    assert len(closing) == 1
