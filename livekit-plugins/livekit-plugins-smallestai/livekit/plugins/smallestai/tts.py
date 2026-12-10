@@ -61,6 +61,7 @@ class _TTSOptions:
     sample_rate: int
     speed: float
     language: LanguageCode
+    number_pronunciation_language: LanguageCode | None
     output_format: TTSEncoding | str
     word_timestamps: bool
     max_buffer_flush_ms: int
@@ -81,6 +82,7 @@ class TTS(tts.TTS):
         sample_rate: int = 24000,
         speed: float = 1.0,
         language: str = "en",
+        number_pronunciation_language: str | None = None,
         output_format: TTSEncoding | str = "pcm",
         word_timestamps: bool = False,
         max_buffer_flush_ms: int = 0,
@@ -107,6 +109,10 @@ class TTS(tts.TTS):
             speed: Speed of the speech synthesis (0.5–2.0).
             language: Language of the text to be synthesized. Use "auto" for automatic
                 detection and code-switching. Pro supports "en", "hi", and "auto" only.
+            number_pronunciation_language: Language used to pronounce numeric content
+                (numbers, currency, times, date numerals), independent of the voice
+                language — e.g. pronounce numbers in Hindi under an English voice.
+                Defaults to following ``language`` when omitted.
             output_format: Output format for HTTP synthesize() calls ("pcm", "mp3", "wav",
                 "ulaw", "alaw"). WebSocket streaming always returns PCM.
             word_timestamps: Request per-word timing events from the server and emit them
@@ -167,6 +173,9 @@ class TTS(tts.TTS):
             sample_rate=sample_rate,
             speed=speed,
             language=LanguageCode(language),
+            number_pronunciation_language=LanguageCode(number_pronunciation_language)
+            if number_pronunciation_language
+            else None,
             output_format=output_format,
             word_timestamps=word_timestamps,
             max_buffer_flush_ms=max_buffer_flush_ms,
@@ -221,6 +230,7 @@ class TTS(tts.TTS):
         speed: NotGivenOr[float] = NOT_GIVEN,
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
+        number_pronunciation_language: NotGivenOr[str | None] = NOT_GIVEN,
         output_format: NotGivenOr[TTSEncoding | str] = NOT_GIVEN,
         word_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         max_buffer_flush_ms: NotGivenOr[int] = NOT_GIVEN,
@@ -241,6 +251,12 @@ class TTS(tts.TTS):
             self._sample_rate = sample_rate
         if is_given(language):
             self._opts.language = LanguageCode(language)
+        if is_given(number_pronunciation_language):
+            self._opts.number_pronunciation_language = (
+                LanguageCode(number_pronunciation_language)
+                if number_pronunciation_language
+                else None
+            )
         if is_given(output_format):
             self._opts.output_format = output_format
         if is_given(word_timestamps):
@@ -443,6 +459,12 @@ class SynthesizeStream(tts.SynthesizeStream):
             if isinstance(self._opts.language, LanguageCode)
             else self._opts.language,
         }
+        if self._opts.number_pronunciation_language:
+            payload["number_pronunciation_language"] = (
+                self._opts.number_pronunciation_language.language
+                if isinstance(self._opts.number_pronunciation_language, LanguageCode)
+                else self._opts.number_pronunciation_language
+            )
         if self._opts.word_timestamps:
             payload["word_timestamps"] = True
         if self._opts.pronunciation_dicts:
@@ -606,6 +628,12 @@ def _to_smallest_options(opts: _TTSOptions) -> dict[str, Any]:
         else opts.language,
         "output_format": opts.output_format,
     }
+    if opts.number_pronunciation_language:
+        data["number_pronunciation_language"] = (
+            opts.number_pronunciation_language.language
+            if isinstance(opts.number_pronunciation_language, LanguageCode)
+            else opts.number_pronunciation_language
+        )
     if opts.pronunciation_dicts:
         data["pronunciation_dicts"] = opts.pronunciation_dicts
     return data
