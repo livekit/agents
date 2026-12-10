@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 import numpy as np
@@ -299,19 +299,38 @@ class _SessionPair:
 async def open_in_thread(factory: Callable[[], _SessionPair]) -> _SessionPair:
     """Create a session pair in a worker thread, keeping model loading off the event loop.
 
-    If the caller is cancelled while the models load, the pair is closed once ready so
+    If the caller is cancelled while the models load, as a job shutdown does to every
+    pending task, nobody takes the pair: it is closed off the event loop once ready, so
     its SDK reference is not leaked.
     """
-    fut = asyncio.ensure_future(asyncio.to_thread(factory))
+    lock = Lock()
+    abandoned = False
+    loaded: _SessionPair | None = None
+
+    def _open() -> _SessionPair:
+        nonlocal loaded
+        pair = factory()
+        with lock:
+            if not abandoned:
+                loaded = pair
+                return pair
+        pair.close()  # the caller gave up while the models loaded
+        return pair
+
     try:
-        return await asyncio.shield(fut)
+        return await asyncio.to_thread(_open)
     except asyncio.CancelledError:
-
-        def _close_when_ready(f: asyncio.Future[_SessionPair]) -> None:
-            if not f.cancelled() and f.exception() is None:
-                f.get_loop().run_in_executor(None, f.result().close)
-
-        fut.add_done_callback(_close_when_ready)
+        with lock:
+            abandoned = True
+            ready = loaded
+        if ready is not None:
+            # loaded, but the caller was cancelled before it could take the pair. A job joins
+            # the default executor at shutdown, so this close, and the final usage report on
+            # licensing builds, ends before the process exits and its logs still reach the worker.
+            try:
+                asyncio.get_running_loop().run_in_executor(None, ready.close)
+            except RuntimeError:  # the executor is already shut down
+                Thread(target=ready.close, name="krisp-close").start()
         raise
 
 

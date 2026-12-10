@@ -11,6 +11,7 @@ import asyncio
 import enum
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -586,6 +587,52 @@ async def test_pair_loaded_after_close_is_closed_off_the_event_loop(
     assert not pair.closed
 
     loaded.set()
+    await _drain()
+    assert pair.closed
+    assert pair.closed_in is not threading.main_thread()
+
+
+async def test_load_cancelled_by_job_shutdown_closes_the_pair_off_the_event_loop() -> None:
+    started = threading.Event()
+    loaded = threading.Event()
+    pair = _ScriptedPair(_ip_script([]))
+
+    def factory() -> _ScriptedPair:
+        started.set()
+        loaded.wait(5)
+        return pair
+
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(_sdk.open_in_thread(factory))
+    assert await asyncio.to_thread(started.wait, 5)  # the models are loading
+    # a job shutdown cancels every pending task, including any the load started itself
+    for pending in asyncio.all_tasks() - before:
+        pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    loaded.set()
+    await _drain()
+    assert pair.closed
+    assert pair.closed_in is not threading.main_thread()
+
+
+async def test_pair_loaded_but_not_taken_is_closed_off_the_event_loop() -> None:
+    pair = _ScriptedPair(_ip_script([]))
+    ready = threading.Event()
+
+    def factory() -> _ScriptedPair:
+        ready.set()
+        return pair
+
+    task = asyncio.create_task(_sdk.open_in_thread(factory))
+    await asyncio.sleep(0)
+    assert ready.wait(5)
+    time.sleep(0.1)  # the pair is loaded, but the task hasn't resumed to take it yet
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
     await _drain()
     assert pair.closed
     assert pair.closed_in is not threading.main_thread()
