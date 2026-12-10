@@ -1,8 +1,12 @@
 # Atmee plugin for LiveKit Agents
 
 Give a LiveKit voice agent a face with an [Atmee](https://www.atmee.ai/) avatar. The avatar joins
-the room as its own participant and speaks the agent's audio with lips in sync. Your agent keeps its
-own speech recognition, model and voice.
+the room as its own participant and speaks with lips in sync, in one of two ways:
+
+- `atmee.AvatarSession` alone: the avatar lip-syncs the agent's audio. Your agent keeps its own
+  speech recognition, model and voice.
+- With `atmee.TTS` (text mode, v2 avatars): the avatar speaks the agent's LLM replies in its own
+  voice.
 
 Any Atmee avatar renders by its id, v1 (a talking head generated from a single portrait) or v2
 (moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
@@ -78,6 +82,49 @@ gives the agent back its previous audio output, if it had one:
 def on_avatar_lost(error: Exception | None) -> None:
     session.shutdown()  # or carry on without the avatar
 ```
+
+### Face direction
+
+`set_emotion()` sets the avatar's emotion until the next call, and `gesture()` makes it perform a
+short gesture described in a few words. Both show about 2 seconds after the call:
+
+```python
+avatar.set_emotion("happy")  # one of atmee.EMOTIONS
+avatar.gesture("waves hello", seconds=2)
+```
+
+Emotions and gestures need a v2 avatar: a v1 avatar's face follows the conversation on its own and
+ignores them. To have the LLM direct the face in time with its words, use text mode.
+
+## Text mode
+
+`atmee.TTS` speaks the agent's replies in the avatar's voice. Text mode needs a v2 avatar: with a
+v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_voice"`. With an
+`AvatarSession` of the same avatar, the avatar's face moves with the words. `<emotion:NAME>` and
+`<gesture:WHAT:SECONDS>` tags the LLM writes in its replies are never spoken, and direct the face.
+Voice directions in square brackets, such as `[laughs]`, are performed rather than spoken:
+
+```python
+session = AgentSession(
+    stt=...,
+    llm=...,
+    tts=atmee.TTS(avatar_id=avatar_id),
+    use_tts_aligned_transcript=True,  # captions from the spoken words, without tags or directions
+)
+avatar = atmee.AvatarSession(avatar_id=avatar_id)
+await avatar.start(session, room=ctx.room)
+await session.start(agent=Agent(...), room=ctx.room)
+```
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `avatar_id` | required | The Atmee v2 avatar whose voice to use. |
+| `api_key` | `ATMEE_API_KEY` | Your Atmee API key. |
+| `api_url` | `ATMEE_API_URL` or `https://api.atmanity.us` | Atmee API base URL. |
+| `language` | not set | BCP 47 language code of the conversation, such as `en` or `fr-FR`. |
+
+One speech session voices the whole conversation. It is billed for the speech it voices, and ends
+with the job.
 
 ## Parameters
 

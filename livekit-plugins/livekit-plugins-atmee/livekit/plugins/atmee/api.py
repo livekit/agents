@@ -64,6 +64,8 @@ AvatarEngine = Literal["v1", "v2", "v2hd"]
 
 # Deprecated: kept for code written against earlier releases.
 AvatarVersion = Literal["v1", "v2"]
+# render-only (emotion and gesture events), or voicing the agent's text
+_SpeechMode = Literal["render", "text"]
 SUPPORTED_AVATAR_VERSIONS: frozenset[str] = frozenset(get_args(AvatarVersion))
 
 # Overall budget of the start call, by the avatar's generation. The first v2
@@ -262,6 +264,18 @@ class AvatarSessionInfo:
 
 
 @dataclass
+class _SpeechSession:
+    """A reserved speech session; ``token`` admits one connection within 60 seconds."""
+
+    session_id: str
+    url: str
+    token: str = field(repr=False)
+    avatar_session_id: str | None = None
+    """The avatar session it is linked to; None when it is not linked, and then its
+    emotions and gestures reach no renderer."""
+
+
+@dataclass
 class AvatarInfo:
     """What ``GET /v1/avatars/{avatarId}`` reports about an avatar.
 
@@ -341,6 +355,7 @@ class AtmeeAPI:
         wait_for: WaitFor = "initializing",
         avatar_version: NotGivenOr[str] = NOT_GIVEN,
         stop: asyncio.Event | None = None,
+        replaces_session_id: str | None = None,
     ) -> AvatarSessionInfo:
         """Render ``avatar_id`` into the room that ``livekit_token`` grants.
 
@@ -364,6 +379,11 @@ class AtmeeAPI:
             avatar_version: deprecated and ignored.
             stop: once set, no further request is sent. A request already sent
                 is still awaited, since it may open a session that must be ended.
+            replaces_session_id: an avatar session of the same avatar, live or
+                ended, that this one replaces; the new renderer then continues the old
+                one's emotions and gestures. Refused, with nothing reserved,
+                as ``404 avatar_session_not_found``, ``422 replaces_other_avatar``
+                or ``409 avatar_session_replaced``.
 
         Returns:
             The started session.
@@ -387,6 +407,8 @@ class AtmeeAPI:
             payload["maxDurationSeconds"] = int(max_duration_seconds)
         if metadata:
             payload["metadata"] = metadata
+        if replaces_session_id:
+            payload["replacesSessionId"] = replaces_session_id
         # The join is polled (_wait_until_joined) rather than sending
         # `?waitFor=avatar_joined`: a request held open that long can be cut off,
         # leaving a session open with no id to end it by.
@@ -526,6 +548,65 @@ class AtmeeAPI:
     async def get_avatar_session(self, session_id: str) -> dict[str, Any]:
         """Return the state of an avatar session, as the API reports it."""
         return await self._request("GET", f"/v1/avatar_sessions/{session_id}")
+
+    # --- speech sessions (for atmee.TTS and AvatarSession's face direction) --
+
+    async def _create_speech_session(
+        self,
+        avatar_id: str,
+        *,
+        mode: _SpeechMode,
+        avatar_session_id: str | None = None,
+        language: str | None = None,
+    ) -> _SpeechSession:
+        """Reserve a speech session with ``avatar_id``'s persona and voice.
+
+        A ``text`` session is billed for the speech it voices; a ``render`` session
+        (emotion and gesture events only) is not billed. Never retried, since each call
+        reserves a session. ``avatar_session_id`` links it to a live avatar session,
+        whose renderer then shows its emotions and gestures.
+        """
+        payload: dict[str, Any] = {
+            "avatarId": avatar_id,
+            "mode": mode,
+            # the longest allowed; a session that expires is followed by a new one
+            "maxDurationSeconds": DEFAULT_MAX_DURATION_SECONDS,
+        }
+        if avatar_session_id:
+            payload["avatarSessionId"] = avatar_session_id
+        if language:
+            payload["language"] = language
+        data = await self._request("POST", "/v1/speech_sessions", json=payload, retry=False)
+        session_id, url, token = data.get("sessionId"), data.get("url"), data.get("token")
+        if not all(isinstance(v, str) and v for v in (session_id, url, token)):
+            raise AtmeeException(
+                "the Atmee API accepted the speech session but returned no url or token",
+                code="invalid_response",
+            )
+        linked = data.get("avatarSessionId")
+        return _SpeechSession(
+            session_id=str(session_id),
+            url=str(url),
+            token=str(token),
+            avatar_session_id=linked if isinstance(linked, str) else None,
+        )
+
+    async def _end_speech_session(self, session_id: str) -> None:
+        """End a speech session now. Idempotent."""
+        await self._request("POST", f"/v1/speech_sessions/{session_id}/end")
+
+    async def _connect_speech_session(
+        self, session: _SpeechSession
+    ) -> aiohttp.ClientWebSocketResponse:
+        """Open a reserved speech session's WebSocket."""
+        headers = {"User-Agent": "LiveKit Agents", "Authorization": f"Bearer {session.token}"}
+        try:
+            return await asyncio.wait_for(
+                self._ensure_session().ws_connect(url=session.url, headers=headers),
+                self._conn_options.timeout,
+            )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise AtmeeConnectionError(f"could not connect to the Atmee speech server: {e}") from e
 
     # --- avatars -----------------------------------------------------------
 

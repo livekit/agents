@@ -30,17 +30,28 @@ from livekit import api, rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
+    Agent,
     AgentSession,
     APIConnectOptions,
+    ConversationItemAddedEvent,
     NotGivenOr,
     get_job_context,
     utils,
 )
 from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
-from livekit.agents.voice.io import AudioOutput
+from livekit.agents.voice.io import AudioOutput, PlaybackFinishedEvent, PlaybackStartedEvent
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
+from ._face import (
+    PLAYBACK_ACK,
+    AgentPlaybacks,
+    Emotion,
+    FaceConnection,
+    PromptRelay,
+    emotion_event,
+    gesture_event,
+)
 from .api import (
     DEFAULT_MAX_DURATION_SECONDS,
     AtmeeAPI,
@@ -52,6 +63,7 @@ from .api import (
     _warn_avatar_version,
 )
 from .log import logger
+from .tts import TTS
 
 # The renderer does not resample: it expects 16 kHz mono PCM over the data stream.
 SAMPLE_RATE = 16000
@@ -316,6 +328,12 @@ class AvatarSession(
     ``agent_session.start`` there is none, so handle ``avatar_lost`` to end
     the call. ``avatar_disconnected`` is emitted when the avatar participant
     leaves, except for a renderer leaving once its replacement took over.
+
+    :meth:`set_emotion` and :meth:`gesture` direct the avatar's face through
+    an Atmee speech session opened on first use, which is not billed. When the
+    agent speaks with an Atmee :class:`~livekit.plugins.atmee.TTS` of the same
+    avatar, its speech session drives the face instead. A TTS of another avatar
+    only drives lip-sync.
     """
 
     def __init__(
@@ -430,6 +448,16 @@ class AvatarSession(
         self._last_beat: float | None = None
         self._beat_heard = asyncio.Event()
         self._watch_task: asyncio.Task[None] | None = None
+        self._relay: PromptRelay | None = None
+        # render-only speech session for set_emotion() and gesture(), opened on first use
+        self._face: FaceConnection | None = None
+        self._playbacks: AgentPlaybacks | None = None
+        self._emotion: Emotion | None = None
+        self._observed_output: _AvatarAudioOutput | None = None
+        # the agent's atmee TTS of this avatar, and one of another avatar already warned about
+        self._voice: TTS | None = None
+        self._mismatched: TTS | None = None
+        self._face_stop_logged = False
         # lost with no replacement
         self._avatar_lost = False
 
@@ -440,6 +468,173 @@ class AvatarSession(
     @property
     def provider(self) -> str:
         return "atmee"
+
+    def set_emotion(self, emotion: Emotion) -> None:
+        """Set the avatar's emotion until the next call.
+
+        The change shows about 2 seconds after the call. Called before
+        :meth:`start`, it applies once the avatar has started. Needs a v2
+        avatar: a v1 avatar's face follows the conversation on its own and
+        ignores it.
+
+        Args:
+            emotion: one of ``atmee.EMOTIONS`` (``neutral``, ``calm``,
+                ``amused``, ``happy``, ``sad``, ...).
+
+        Raises:
+            ValueError: if ``emotion`` is not in ``atmee.EMOTIONS``.
+        """
+        event = emotion_event(emotion)
+        self._emotion = emotion
+        self._send_face_event(event)
+
+    def gesture(self, gesture: str, *, seconds: float | None = None) -> None:
+        """Make the avatar perform a gesture.
+
+        The gesture shows about 2 seconds after the call. Before :meth:`start`
+        or after :meth:`aclose`, the gesture is dropped. Needs a v2 avatar: a
+        v1 avatar ignores it.
+
+        Args:
+            gesture: a short free-form description such as ``"waves hello"``
+                or ``"nods slowly"``, at most 200 characters.
+            seconds: duration, more than 0 and at most 20; 3 by default.
+
+        Raises:
+            ValueError: if ``gesture`` is empty or too long, or ``seconds`` is
+                out of range.
+        """
+        event = gesture_event(gesture, seconds)
+        if self.session_id is None or self._closed:
+            logger.debug("no atmee avatar to show a gesture on; it is dropped")
+            return
+        self._send_face_event(event)
+
+    def _plays_voice(self) -> bool:
+        """Return whether the agent's audio currently goes to this avatar."""
+        return self._audio_output is not None
+
+    def _send_face_event(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        if self._voice is not None:
+            self._voice._send_event(event)
+            return
+        if self._mismatched is not None:
+            return  # prompts only fit the avatar they were written for
+        face = self._ensure_face()
+        if face is not None:
+            face.send(event)
+
+    def _ensure_face(self) -> FaceConnection | None:
+        """Return the render-only speech session, opening it once the render has started."""
+        face = self._face
+        if face is not None:
+            if not face.stopped:
+                return face
+            if not self._face_stop_logged:
+                self._face_stop_logged = True
+                logger.warning(
+                    "the atmee speech session for emotions and gestures stopped; they are dropped"
+                )
+            return None
+        if self.session_id is None or self._relay is None:
+            return None  # not started yet
+        face = self._face = FaceConnection(
+            self._api,
+            avatar_id=self._avatar_id,
+            mode="render",
+            link=lambda: self.session_id,
+            relay=self._relay,
+            conn_options=self._conn_options,
+            on_connected=self._face_connected,
+        )
+        self._playbacks = AgentPlaybacks(face)
+        face.start()
+        return face
+
+    def _face_connected(self, reconnect: bool) -> list[dict[str, Any]]:
+        if self._playbacks is not None:
+            self._playbacks.reset()
+        if reconnect and self._face is not None:
+            # playback acks for the previous session mean nothing to the new one
+            self._face.drop_queued(lambda m: m.get("type") == PLAYBACK_ACK)
+        return []
+
+    def _find_voice(self, agent_session: AgentSession[Any]) -> None:
+        """Attach to the agent's atmee TTS, if it speaks with one of this avatar."""
+        try:
+            agent: Agent | None = agent_session.current_agent
+        except RuntimeError:  # the agent session has not started yet
+            agent = None
+        # the agent session's own rule: the agent's TTS, if it has one, else the session's
+        voice = agent.tts if agent is not None and utils.is_given(agent.tts) else agent_session.tts
+        if voice is not None and not isinstance(voice, TTS):
+            if voice.provider == "atmee":
+                logger.warning(
+                    "the agent's atmee TTS is wrapped (by a FallbackAdapter, for example); the "
+                    "avatar only lip-syncs it, and its emotion and gesture tags don't reach the face"
+                )
+            voice = None
+        if voice is self._voice or (voice is not None and voice is self._mismatched):
+            return
+        if self._voice is not None:
+            self._voice._detach(self)
+            self._voice = None
+        self._mismatched = None
+        if voice is None:
+            return
+        if voice.avatar_id != self._avatar_id:
+            self._mismatched = voice
+            logger.warning(
+                "the agent speaks with the atmee voice of another avatar; this avatar only "
+                "lip-syncs it, since emotions and gestures fit only the avatar they were "
+                "written for",
+                extra={"voice_avatar_id": voice.avatar_id, "avatar_id": self._avatar_id},
+            )
+            return
+        self._voice = voice
+        voice._attach(self)
+        aligned = (
+            agent.use_tts_aligned_transcript
+            if agent is not None and utils.is_given(agent.use_tts_aligned_transcript)
+            else agent_session.options.use_tts_aligned_transcript
+        )
+        if not aligned:
+            logger.warning(
+                "set use_tts_aligned_transcript=True on the agent session: without it, captions "
+                "and the chat history show the avatar's tags"
+            )
+
+    def _on_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
+        if ev.item.type == "agent_handoff" and self._agent_session_for_events:
+            self._find_voice(self._agent_session_for_events)
+
+    # Playback events are reported to the render-only speech session as numbered deliveries.
+
+    def _observe_output(self, output: _AvatarAudioOutput | None) -> None:
+        previous = self._observed_output
+        if previous is not None:
+            previous.off("playback_started", self._on_playback_started)
+            previous.off("playback_finished", self._on_playback_finished)
+        self._observed_output = output
+        if output is not None:
+            output.on("playback_started", self._on_playback_started)
+            output.on("playback_finished", self._on_playback_finished)
+
+    def _on_playback_started(self, _: PlaybackStartedEvent) -> None:
+        if self._voice is not None:
+            self._voice._segment_started()
+            return
+        if self._playbacks is not None:
+            self._playbacks.started()
+
+    def _on_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
+        position, interrupted = max(0.0, ev.playback_position), ev.interrupted
+        if self._voice is not None:
+            self._voice._segment_finished(position, interrupted)
+        elif self._playbacks is not None:
+            self._playbacks.finished(position, interrupted)
 
     async def start(
         self,
@@ -622,6 +817,7 @@ class AvatarSession(
         room.on("data_received", self._on_data_received)
         self._renderer_sid = self._sid_in(room)  # with wait_for="avatar_joined", it is in
         self._watch_task = asyncio.create_task(self._watch_heartbeat())
+        self._relay = PromptRelay(room, self._avatar_participant_identity)
 
         previous = agent_session.output.audio
         if not isinstance(_last_sink(previous), DataStreamAudioOutput):
@@ -629,6 +825,11 @@ class AvatarSession(
             # was closed before this one started
             self._previous_audio, self._previous_audio_tail = previous, _last_sink(previous)
         self._route_audio_to_avatar(agent_session, room)
+        agent_session.on("conversation_item_added", self._on_conversation_item)
+        self._find_voice(agent_session)
+        if self._emotion is not None:
+            # set before start()
+            self._send_face_event(emotion_event(self._emotion))
 
     async def _token(self, ttl_seconds: float) -> str:
         """Create the avatar participant's join token."""
@@ -673,7 +874,10 @@ class AvatarSession(
         if self._audio_output is not None:
             self._audio_output.avatar_lost()
         self._audio_output, self._audio_agent_session = output, agent_session
+        self._observe_output(output)
         agent_session.output.replace_audio_tail(output)
+        if self._voice is not None:
+            self._voice._set_receipts(True)
 
     def _restore_agent_audio(self) -> None:
         """Restore the agent's previous audio output, if it had one, after the avatar is lost."""
@@ -681,6 +885,8 @@ class AvatarSession(
         if output is None or agent_session is None:
             return
         output.avatar_lost()
+        if self._playbacks is not None:
+            self._playbacks.reset()
         audio = agent_session.output.audio
         if audio is output and self._previous_audio is not None:
             # the avatar's output replaced the whole chain
@@ -690,6 +896,9 @@ class AvatarSession(
         else:
             return
         self._audio_output = self._audio_agent_session = None
+        if self._voice is not None:
+            # the agent's own output reports no playback position to Atmee
+            self._voice._set_receipts(False)
         logger.info("atmee avatar renderer gone; restored the agent's audio output")
 
     def _sid_in(self, room: rtc.Room) -> str | None:
@@ -845,32 +1054,51 @@ class AvatarSession(
             return
         ceiling = int(self._ceiling_left())
         self._replacements.append(asyncio.get_running_loop().time())
-        livekit_token = await self._token(ceiling)
-        if self._closed:
-            return
-        request = asyncio.ensure_future(
-            self._api.create_avatar_session(
-                self._avatar_id,
-                livekit_url=self._livekit_url,
-                livekit_token=livekit_token,
-                agent_identity=self._agent_identity,
-                max_duration_seconds=ceiling,
-                metadata=self._metadata,
-                wait_for="avatar_joined",
-                stop=self._stop_start,
+        # a linked replacement continues the lost renderer's emotions and gestures; if the
+        # lost session was already replaced (a start whose answer never arrived), it can't be
+        linked = bool(previous_session_id)
+        while True:
+            livekit_token = await self._token(ceiling)
+            if self._closed:
+                return
+            request = asyncio.ensure_future(
+                self._api.create_avatar_session(
+                    self._avatar_id,
+                    livekit_url=self._livekit_url,
+                    livekit_token=livekit_token,
+                    agent_identity=self._agent_identity,
+                    max_duration_seconds=ceiling,
+                    metadata=self._metadata,
+                    wait_for="avatar_joined",
+                    stop=self._stop_start,
+                    replaces_session_id=previous_session_id if linked else None,
+                )
             )
-        )
-        self._start_request, self._replacement_requested = request, True
-        # never cancelled: the render it may open could not be ended otherwise
-        await asyncio.wait({request})
-        if self._closed:
-            # aclose() removed the avatar and ended the live render unless that failed
-            await self._end_session()
-            if not request.cancelled() and request.exception() is None:
-                # its renderer joined after the avatar was removed
-                await self._remove_renderer(room)
-            await self._settle_closed_start(request)  # ends the render it opened
-            return
+            self._start_request, self._replacement_requested = request, True
+            # never cancelled: the render it may open could not be ended otherwise
+            await asyncio.wait({request})
+            if self._closed:
+                # aclose() removed the avatar and ended the live render unless that failed
+                await self._end_session()
+                if not request.cancelled() and request.exception() is None:
+                    # its renderer joined after the avatar was removed
+                    await self._remove_renderer(room)
+                await self._settle_closed_start(request)  # ends the render it opened
+                return
+            error = request.exception()
+            if (
+                linked
+                and isinstance(error, AtmeeStatusError)
+                and error.code == "avatar_session_replaced"
+            ):
+                logger.warning(
+                    "the replacement atmee renderer cannot continue the lost one's emotions and "
+                    "gestures; starting it on its own",
+                    extra={"code": error.code},
+                )
+                linked = False
+                continue
+            break
         info = request.result()
         self.session_info, self.session_id, self._ended = info, info.session_id, False
         if self._outgoing_sid:
@@ -882,6 +1110,17 @@ class AvatarSession(
         elif self._renderer_sid in self._replaced_sids:
             self._renderer_sid = None  # set when its join is reported
         self._route_audio_to_avatar(agent_session, room)
+        if self._relay is not None:
+            if linked:
+                self._relay.renderer_replaced()
+            else:
+                # this renderer can't continue the lost one's emotions and gestures,
+                # and speech sessions must be linked to it again
+                self._relay.forget()
+                if self._face is not None and not self._face.stopped:
+                    self._face.reconnect()
+                if self._voice is not None:
+                    self._voice._relink()
         if previous_session_id and not previous_ended:
             # a retiring render, or a dead one whose end failed; aclose() waits for it
             self._previous_end_task = asyncio.create_task(
@@ -1009,16 +1248,30 @@ class AvatarSession(
             self._watch_task = None
         if self._agent_session_for_events is not None:
             self._agent_session_for_events.off("close", self._on_agent_session_close)
+            self._agent_session_for_events.off(
+                "conversation_item_added", self._on_conversation_item
+            )
             self._agent_session_for_events = None
+        if self._voice is not None:
+            self._voice._detach(self)
+            self._voice = None
         if self._audio_output is not None:
             self._audio_output.avatar_lost()
+        self._observe_output(None)
+        face, self._face = self._face, None
+        relay, self._relay = self._relay, None
+        if relay is not None:
+            await relay.aclose()
         replacing = self._replace_task is not None and not self._replace_task.done()
         if self._requesting() and not replacing:
+            # nothing is up before the start's request returns (the face needs the relay);
             # _settle_closed_start() finishes the teardown once the start's request returns
             return
         # in parallel, so the avatar leaves at once even when the end call is slow:
         # at job shutdown the process has only a few seconds
         steps: list[Awaitable[None]] = [super().aclose(), self._finish_end()]
+        if face is not None:
+            steps.append(face.aclose())
         if self._previous_end_task is not None:
             steps.append(self._previous_end_task)  # a replaced render's end
         results = await asyncio.gather(*steps, return_exceptions=True)
