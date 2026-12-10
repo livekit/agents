@@ -704,6 +704,34 @@ async def test_ip_license_failure_emits_unrecoverable_error(
     await stream.aclose()
 
 
+async def test_tt_license_failure_ends_turns_on_vad_timing(
+    models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _sdk._KrispLicenseSDKManager
+    monkeypatch.setattr(manager, "_license_error", None)
+    pair = _install(monkeypatch, turn_detector, _speech_then_silence(1))
+    stream = turn_detector.TurnDetector().stream()
+
+    # Krisp keeps processing through transient errors during its grace period
+    manager._licensing_error_callback(_LicensingError.NetworkError, "offline")
+    stream.push_audio(_frames(1))
+    await _drain()
+    assert len(pair.calls) == 1
+
+    # from here on Krisp passes audio through, and TT would answer 0 for every pause
+    manager._licensing_error_callback(_LicensingError.LicenseExpired, "expired")
+    pending = stream.predict()
+    stream.push_audio(_frames(1))
+    await _drain()
+
+    assert len(pair.calls) == 1  # the pass-through frame is not scored
+    # TT is off: the request in flight and every later one answer 1.0, so turns end on VAD timing
+    assert pending.result().end_of_turn_probability == 1.0
+    assert stream.predict().result().end_of_turn_probability == 1.0
+    await stream.aclose()
+    assert pair.closed  # a switched-off stream still releases the SDK
+
+
 # endregion
 
 # region: shared runtime
@@ -784,6 +812,9 @@ def test_sdk_init_matches_the_krisp_build(monkeypatch: pytest.MonkeyPatch, licen
     monkeypatch.setattr(manager, "_license_error", None)
 
     assert manager.acquire("api-key") is module
+    if licensing:
+        manager._licensing_error_callback(_LicensingError.LicenseExpired, "expired")
+        assert manager.license_error() is not None
     manager.release()
 
     # UAR builds take the API key and a licensing callback; regular builds take neither
@@ -795,6 +826,13 @@ def test_sdk_init_matches_the_krisp_build(monkeypatch: pytest.MonkeyPatch, licen
         assert calls[0][0] == ""
         assert "api-key" not in calls[0]
         assert len(calls[0]) == 3
+
+    if licensing:
+        # a later job initializes Krisp again: the old SDK's license error must not switch
+        # off that job's TT and IP
+        manager.acquire("api-key")
+        assert manager.license_error() is None
+        manager.release()
 
 
 def test_uar_build_without_a_key_names_the_env_var(monkeypatch: pytest.MonkeyPatch) -> None:

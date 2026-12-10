@@ -42,6 +42,7 @@ from livekit.agents.voice.turn import TurnDetectionEvent
 
 from ._sdk import (
     _FrameChunker,
+    _KrispLicenseSDKManager,
     _SessionPair,
     frame_samples,
     open_in_thread,
@@ -328,6 +329,10 @@ class TurnDetectorStream:
                     if self._result_ready and self._last_probability >= self._threshold:
                         self._resolve(self._last_probability)
             else:
+                if (license_error := _KrispLicenseSDKManager.license_error()) is not None:
+                    # Krisp now passes audio through and TT would answer 0, holding every turn
+                    # for the max delay; _disable() lets turns end on VAD timing instead
+                    raise RuntimeError(f"Krisp license check failed ({license_error})")
                 reset, self._reset_next = self._reset_next, False
                 results = await asyncio.to_thread(self._process, item, reset)
                 for voice, probability in results:
