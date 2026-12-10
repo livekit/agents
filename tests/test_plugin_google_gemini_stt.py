@@ -560,6 +560,8 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
         ("Yes. No. Yes. Yes.", "Yes. Yes. Yes.", ""),
         # a period before a digit is part of the number
         ("Take 5 mg.", "Take .5 mg.", ".5"),
+        ("Use NET.", "Use .NET.", ".NET."),
+        ("and then", "...and then", ""),
         # Khmer and Burmese append per syllable, stacked consonants included
         (
             "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb",

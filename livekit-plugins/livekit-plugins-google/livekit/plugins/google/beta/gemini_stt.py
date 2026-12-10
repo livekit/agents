@@ -164,11 +164,12 @@ def _is_abugida_letter(char: str) -> bool:
 
 def _word_key(word: str) -> str:
     # the model re-punctuates and re-cases as the document grows ("flight." becomes
-    # "flight to Paris."), so words are matched without either. A period right before
-    # a digit is part of the number (".5" isn't "5").
+    # "flight to Paris."), so words are matched without either. A lone period before a
+    # letter or digit is part of the word (".NET" isn't "NET", ".5" isn't "5"); an
+    # ellipsis ("...and") still isn't.
     start = len(word) - len(word.lstrip(_SENTENCE_PUNCTUATION))
-    if start and word[start - 1] == "." and word[start : start + 1].isdigit():
-        start -= 1
+    if start == 1 and word[0] == "." and word[1:2].isalnum():
+        start = 0
     return word[start:].rstrip(_SENTENCE_PUNCTUATION).casefold()
 
 
