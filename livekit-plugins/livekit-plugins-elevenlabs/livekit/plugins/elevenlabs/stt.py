@@ -20,7 +20,7 @@ import json
 import math
 import os
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict
 from urllib.parse import quote
 
@@ -44,7 +44,7 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, http_context, is_given
 from livekit.agents.voice.io import TimedString
 
-from ._turn_detection import TurnDetection
+from ._turn_detection import TURN_END_THRESHOLD, TurnDetection
 from ._utils import PeriodicCollector, trace_id_from_headers
 from .log import logger
 from .models import STTRealtimeSampleRates
@@ -139,6 +139,7 @@ class STTOptions:
     audio_chunk_duration_ms: int = 50
     commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN
     multilang_mode: bool = False
+    preflight_threshold: float | None = None
 
     @property
     def resolved_commit_strategy(self) -> CommitStrategy:
@@ -162,6 +163,7 @@ class STT(stt.STT):
         audio_chunk_duration_ms: int = 50,
         server_vad: NotGivenOr[VADOptions | None] = NOT_GIVEN,
         commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN,
+        preflight_threshold: float | None = None,
         vad: vad_module.VAD | None = None,
         include_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
@@ -206,6 +208,9 @@ class STT(stt.STT):
                 If omitted, uses vad when server_vad is a dict, otherwise manual.
                 An explicit strategy takes precedence over server_vad. turn_prediction is only
                 supported for scribe_v3_live and uses VAD as a fallback.
+            preflight_threshold (float | None): Minimum turn probability for a preflight transcript.
+                Requires scribe_v3_live with commit_strategy="turn_prediction". Use a value
+                greater than 0 and less than 0.9. Defaults to None (disabled).
             vad (vad.VAD | None): Optional local VAD used to distinguish suspected forced
                 segment commits from turn ends on scribe_v3_live. Only used with automatic
                 commit strategies. It does not replace server-side turn prediction.
@@ -266,6 +271,11 @@ class STT(stt.STT):
         model = model if is_given(model) else "scribe_v1"
         use_realtime = model in _REALTIME_MODELS
         _validate_commit_strategy(model, commit_strategy)
+        if preflight_threshold is not None:
+            if commit_strategy != "turn_prediction":
+                raise ValueError('preflight_threshold requires commit_strategy="turn_prediction"')
+            if not 0 < preflight_threshold < TURN_END_THRESHOLD:
+                raise ValueError("preflight_threshold must be greater than 0 and less than 0.9")
         _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
         if not is_given(include_timestamps):
@@ -314,6 +324,7 @@ class STT(stt.STT):
             audio_chunk_duration_ms=audio_chunk_duration_ms,
             server_vad=server_vad,
             commit_strategy=commit_strategy,
+            preflight_threshold=preflight_threshold,
             include_timestamps=include_timestamps,
             model_id=model,
             keyterms=keyterms,
@@ -567,6 +578,7 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event = asyncio.Event()
         self._speaking = False  # Track if we're currently in a speech segment
         self._final_alternatives: list[SpeechData] = []
+        self._preflight_candidate: SpeechData | None = None
         self._turn_detection = TurnDetection(
             opts=opts, vad=self._vad, on_end_of_speech=self._emit_end_of_speech
         )
@@ -656,6 +668,7 @@ class SpeechStream(stt.SpeechStream):
         return "committed_transcript"
 
     def _emit_end_of_speech(self) -> None:
+        self._preflight_candidate = None
         if self._speaking:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -665,6 +678,22 @@ class SpeechStream(stt.SpeechStream):
             )
             self._final_alternatives = []
             self._speaking = False
+
+    def _maybe_emit_preflight(self) -> None:
+        candidate = self._preflight_candidate
+        if (
+            candidate is None
+            or not self._speaking
+            or not self._turn_detection.should_emit_preflight()
+        ):
+            return
+
+        if candidate.end_time <= self.start_time_offset:
+            candidate = replace(candidate, start_time=0.0, end_time=0.0)
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(type=SpeechEventType.PREFLIGHT_TRANSCRIPT, alternatives=[candidate])
+        )
+        self._preflight_candidate = None
 
     async def _run(self) -> None:
         """Run the streaming transcription session"""
@@ -1004,10 +1033,13 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(interim_event)
 
+            # Scribe can raise the score while repeating the same partial.
+            if self._opts.preflight_threshold is not None:
+                self._preflight_candidate = speech_data if text.strip() else None
+                self._maybe_emit_preflight()
+
         # 11labs sends every commit twice; _final_message_type picks the copy this session reads
         elif message_type == self._final_message_type:
-            # Final committed transcripts - these are sent to the LLM/TTS layer in LiveKit agents
-            # and trigger agent responses (unlike partial transcripts which are UI-only)
             if text:
                 # Send START_OF_SPEECH if we're not already speaking
                 if not self._speaking:
@@ -1025,9 +1057,9 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(final_event)
 
-            if not is_forced_commit and (
-                not text or self._opts.resolved_commit_strategy != "manual"
-            ):
+            if is_forced_commit:
+                self._maybe_emit_preflight()
+            elif not text or self._opts.resolved_commit_strategy != "manual":
                 self._turn_detection.end_speech()
 
         elif message_type in ("committed_transcript", "committed_transcript_with_timestamps"):

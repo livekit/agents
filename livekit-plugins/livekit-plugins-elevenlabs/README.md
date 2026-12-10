@@ -58,6 +58,10 @@ For `scribe_v3_live` with `turn_prediction`, the plugin requests word timestamps
 by default so LiveKit can measure the endpointing delay from the last word.
 Pass `include_timestamps=False` when creating the STT instance to opt out.
 
+To start the LLM before Scribe commits, set `preflight_threshold=0.7` when you
+create `elevenlabs.STT`. Keep preemptive generation enabled on `AgentSession`.
+Use a threshold greater than 0 and less than 0.9. The default is `None` (disabled).
+
 > **Warning:** With `scribe_v3_live` and `turn_prediction`, the server can force
 > a segment commit after approximately 36 seconds of audio while the user is
 > still speaking. Without a local `vad` passed to `elevenlabs.STT`, the plugin
