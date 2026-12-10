@@ -15,7 +15,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
+import time
+from collections import deque
+from collections.abc import Awaitable
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -29,14 +34,18 @@ from livekit.agents import (
     APIConnectOptions,
     NotGivenOr,
     get_job_context,
+    utils,
 )
 from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
+from livekit.agents.voice.io import AudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
 from .api import (
+    DEFAULT_MAX_DURATION_SECONDS,
     AtmeeAPI,
     AtmeeException,
+    AtmeeStatusError,
     AvatarSessionInfo,
     WaitFor,
     _check_wait_for,
@@ -44,55 +53,264 @@ from .api import (
 )
 from .log import logger
 
-# The rendering worker resamples nothing: it consumes 16 kHz mono PCM over the
-# data stream, so the agent's audio tail is asked for exactly that.
+# The renderer does not resample: it expects 16 kHz mono PCM over the data stream.
 SAMPLE_RATE = 16000
 _AVATAR_AGENT_IDENTITY = "atmee-avatar-agent"
 _AVATAR_AGENT_NAME = "atmee-avatar-agent"
-# Ceiling of a session when none is given (also the most a session can bill
-# if the agent dies without the worker ever reporting; server default).
-DEFAULT_MAX_DURATION_SECONDS = 3600
-# The avatar's token outlives the session ceiling by this much so a slow start
-# never joins with an expired token.
+# The avatar's token outlives the session ceiling so a slow start never joins expired.
 _TOKEN_TTL_SLACK = timedelta(minutes=10)
+# The renderer sends a heartbeat every second on this topic, and a notice before it retires.
+_STATUS_TOPIC = "atmanity-avatar_status"
+# a hard-killed renderer can stay in the room for tens of seconds
+_HEARTBEAT_TIMEOUT = 5.0
+# each replacement is billed as its own render
+_MAX_REPLACEMENTS = 3
+_REPLACEMENT_WINDOW = 600.0
+_MIN_REPLACEMENT_SECONDS = 60.0
 
 
 class _AvatarAudioOutput(DataStreamAudioOutput):
-    """Sends the avatar 16 kHz audio. A reply already in progress when the
-    avatar takes over the agent's voice keeps the rate it started with."""
+    """Sends the avatar 16 kHz audio and handles the avatar going away.
 
-    _resampler: rtc.AudioResampler | None = None
+    A reply already in progress when the avatar takes over the agent's voice
+    keeps the rate it started with, so it is resampled here.
+
+    After :meth:`avatar_lost`, pending segments finish as interrupted at an
+    estimated position and later segments count as played on flush, so the agent
+    never waits for a playback event that cannot arrive.
+    """
+
+    def __init__(self, room: rtc.Room, *, destination_identity: str) -> None:
+        super().__init__(
+            room,
+            destination_identity=destination_identity,
+            sample_rate=SAMPLE_RATE,
+            wait_remote_track=rtc.TrackKind.KIND_VIDEO,
+            wait_playback_start=True,
+        )
+        self._resampler: rtc.AudioResampler | None = None
+        self._resampler_input_rate = 0
+        self._resampler_channels = 0
+        self._segment_started_at: float | None = None
+        self._lost = False
+        self._lost_event = asyncio.Event()
+        # state of the segment open when the avatar was lost (position is None for a
+        # segment started after the loss)
+        self._lost_position: float | None = None
+        self._lost_pushed = 0.0
+        self._lost_cleared = False
+        # playback_finished events received, and those still owed for segments a
+        # timed-out clear already finished, which must not count against the next one
+        self._receipts = 0
+        self._stale_receipts = 0
+        # a renderer reported playing audio it was never sent; its receipts carry no
+        # id to match, so the finished receipt that closes that playback is ignored too
+        self._stray_playback = False
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
-        if frame.sample_rate == SAMPLE_RATE:
-            return await super().capture_frame(frame)
-        if self._resampler is None:
-            self._resampler = rtc.AudioResampler(
-                frame.sample_rate, SAMPLE_RATE, num_channels=frame.num_channels
-            )
-        for resampled in self._resampler.push(frame):
+        if not self._lost:
+            await self._wait_started()
+        if self._lost:
+            await self._capture_lost(frame)
+            return
+        if not self._capturing:
+            self._segment_started_at = None
+        for resampled in self._to_sample_rate(frame):
             await super().capture_frame(resampled)
 
+    async def _wait_started(self) -> None:
+        # The base waits for the renderer's video before sending anything; a
+        # renderer lost first never publishes it, so the wait also ends on the loss.
+        if self._start_atask is None:
+            self._start_atask = asyncio.create_task(self._start_task())
+        if self._start_atask.done():
+            return
+        lost = asyncio.create_task(self._lost_event.wait())
+        try:
+            await asyncio.wait({self._start_atask, lost}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            lost.cancel()
 
-class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
+    def _to_sample_rate(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
+        resampler = self._resampler
+        if frame.sample_rate == SAMPLE_RATE and resampler is None:
+            return [frame]
+        frames: list[rtc.AudioFrame] = []
+        if resampler is not None and (
+            frame.sample_rate != self._resampler_input_rate
+            or frame.num_channels != self._resampler_channels
+        ):
+            frames.extend(resampler.flush())
+            resampler = self._resampler = None
+        if frame.sample_rate == SAMPLE_RATE:
+            return [*frames, frame]
+        if resampler is None:
+            resampler = self._resampler = rtc.AudioResampler(
+                frame.sample_rate, SAMPLE_RATE, num_channels=frame.num_channels
+            )
+            self._resampler_input_rate = frame.sample_rate
+            self._resampler_channels = frame.num_channels
+        frames.extend(resampler.push(frame))
+        return frames
+
+    def flush(self) -> None:
+        tail = self._resampler.flush() if self._resampler is not None else []
+        self._resampler = None
+        if self._lost:
+            self._flush_lost()
+            return
+        writer = self._stream_writer
+        if not tail or writer is None:
+            super().flush()
+            return
+        # write the resampler's tail before closing the stream
+        self._stream_writer = None
+        self._pushed_duration += sum(f.duration for f in tail)
+        self._end_segment()
+        task = asyncio.create_task(self._write_tail(writer, tail))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _write_tail(self, writer: rtc.ByteStreamWriter, frames: list[rtc.AudioFrame]) -> None:
+        try:
+            for frame in frames:
+                await writer.write(bytes(frame.data))
+        finally:
+            await self._aclose_writer(writer)
+
+    def clear_buffer(self) -> None:
+        self._resampler = None
+        if self._lost:
+            if self._capturing:
+                self._lost_cleared = True
+            return
+        super().clear_buffer()
+
+    def on_playback_started(self, *, created_at: float) -> None:
+        self._segment_started_at = created_at
+        super().on_playback_started(created_at=created_at)
+
+    def _played_estimate(self) -> float:
+        """Estimate how much of the current segment the avatar has played."""
+        if self._segment_started_at is None:
+            return 0.0
+        return max(0.0, min(self._pushed_duration, time.time() - self._segment_started_at))
+
+    def avatar_lost(self) -> None:
+        """Finish the pending segments as interrupted and stop sending audio."""
+        if self._lost:
+            return
+        self._lost = True
+        self._lost_event.set()
+        self._resampler = None
+        position = self._played_estimate()
+        self._drop_writer()
+        # the open segment is finished on its flush, in _flush_lost()
+        flushed = self._pending_playback_count - (1 if self._capturing else 0)
+        if self._capturing:
+            self._lost_position, self._lost_pushed, self._lost_cleared = position, 0.0, False
+        for _ in range(max(flushed, 0)):
+            self.on_playback_finished(playback_position=position, interrupted=True)
+
+    def _drop_writer(self) -> None:
+        writer, self._stream_writer = self._stream_writer, None
+        if writer is not None:
+            task = asyncio.create_task(self._close_lost_stream(writer))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _close_lost_stream(self, writer: rtc.ByteStreamWriter) -> None:
+        # not _aclose_writer(): closing the stream of a lost avatar is expected to fail
+        try:
+            await writer.aclose()
+        except Exception:
+            logger.debug("could not close the audio stream of a lost atmee avatar", exc_info=True)
+
+    async def _capture_lost(self, frame: rtc.AudioFrame) -> None:
+        # AudioOutput's capture_frame only counts the frame: the base would wait
+        # for the lost avatar and stream to it
+        if not self._capturing:
+            # nothing plays a segment started after the loss; report it as played
+            self._capturing = True
+            self._lost_position, self._lost_pushed, self._lost_cleared = None, 0.0, False
+            await AudioOutput.capture_frame(self, frame)
+            self.on_playback_started(created_at=time.time())
+        else:
+            await AudioOutput.capture_frame(self, frame)
+        self._lost_pushed += frame.duration
+
+    def _flush_lost(self) -> None:
+        # AudioOutput's flush only ends the segment, which is finished below
+        # rather than by the base's avatar-gone handling
+        AudioOutput.flush(self)
+        self._drop_writer()  # a capture in progress at the loss may have opened one
+        if not self._capturing:
+            return
+        self._capturing = False
+        if self._lost_position is not None:
+            self.on_playback_finished(playback_position=self._lost_position, interrupted=True)
+        else:
+            self.on_playback_finished(
+                playback_position=self._lost_pushed, interrupted=self._lost_cleared
+            )
+
+    def _handle_playback_started(self, data: rtc.RpcInvocationData) -> str:
+        if self._lost:
+            return "ok"
+        if data.caller_identity == self._destination_identity:
+            if not self._pending_playback_count and not self._stale_receipts:
+                # nothing was sent to it: a renderer that just joined may play audio
+                # of its own first
+                self._stray_playback = True
+                return "ok"
+            self._stray_playback = False
+            # a newer segment started, so no older playback_finished is still coming
+            self._stale_receipts = 0
+        return super()._handle_playback_started(data)
+
+    def _handle_playback_finished(self, data: rtc.RpcInvocationData) -> str:
+        if self._lost:
+            return "ok"
+        if data.caller_identity == self._destination_identity:
+            if self._stray_playback:
+                self._stray_playback = False
+                return "ok"  # for the audio it was never sent
+            if self._stale_receipts:
+                self._stale_receipts -= 1
+                return "ok"  # for a segment the clear already finished
+            self._receipts += 1
+        return super()._handle_playback_finished(data)
+
+    async def _clear_buffer_task(self, pushed_duration: float, captured_segments: int) -> None:
+        # Audio is sent far ahead of playback, so a clear the avatar does not
+        # answer ends the segments at the estimated play position.
+        owed, receipts = self._pending_playback_count, self._receipts
+        await super()._clear_buffer_task(self._played_estimate(), captured_segments)
+        self._stale_receipts += max(0, owed - (self._receipts - receipts))
+
+
+class AvatarSession(
+    BaseAvatarSession[Literal["avatar_disconnected", "avatar_replaced", "avatar_lost"]]
+):
     """An Atmee avatar session: render an Atmee avatar into your agent's room.
 
     Any Atmee avatar renders by its id: a **v1 avatar** is a talking head
-    generated from a single portrait; a **v2 avatar** moves as a whole. Both
-    are created in the Atmee studio or with the Atmee API. The
-    first v2 session after a quiet period can take a few minutes to start, and
-    :meth:`start` waits for it.
-
-    The avatar joins the room as its own participant (``atmee-avatar-agent``)
-    publishing on behalf of your agent; your agent's audio output is replaced
-    by a data stream to it, and the avatar publishes synced video and audio.
+    generated from a single portrait; a **v2 avatar** moves as a whole. The
+    avatar joins the room as its own participant publishing on behalf of your
+    agent, and your agent's audio output is replaced by a data stream to it.
     Billing runs while the avatar is in the room and stops when your agent
-    leaves, the room closes, or :meth:`aclose` runs (which also removes the
-    avatar participant); a ceiling of ``max_duration_seconds`` bounds it.
+    leaves, the room closes, or :meth:`aclose` runs; a ceiling of
+    ``max_duration_seconds`` bounds it.
 
-    Emits ``avatar_disconnected`` (the ``rtc.RemoteParticipant``) if the
-    avatar participant leaves the room while the session is still running,
-    for example because its rendering worker died.
+    A lost renderer is replaced under the same identity (``avatar_replaced``,
+    with the new :class:`AvatarSessionInfo`), each replacement billed as its
+    own render within what is left of ``max_duration_seconds``, at most 3
+    times in 10 minutes; when none can be started,
+    ``avatar_lost`` is emitted with the error, if any. Without a renderer the
+    agent speaks with its previous audio output; if the avatar started before
+    ``agent_session.start`` there is none, so handle ``avatar_lost`` to end
+    the call. ``avatar_disconnected`` is emitted when the avatar participant
+    leaves, except for a renderer leaving once its replacement took over.
     """
 
     def __init__(
@@ -118,33 +336,40 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             avatar_participant_identity: identity the avatar joins with
                 (``atmee-avatar-agent``). Set it when one room hosts several
                 avatars.
+            avatar_participant_name: display name of the avatar participant.
             max_duration_seconds: hard ceiling of the session (default 3600).
             metadata: free-form JSON attached to the session on the Atmee side.
             wait_for: ``"initializing"`` (default) returns from :meth:`start`
-                once the worker acknowledged the start; ``"avatar_joined"``
-                blocks until the avatar is in the room. Anything else raises
-                ``ValueError``.
-            conn_options: connect timeout and retries of the API calls that
-                are safe to repeat (reading the avatar before the start, ending
-                the session); see :class:`AtmeeAPI`.
+                once Atmee acknowledged the start; ``"avatar_joined"``
+                blocks until the avatar is in the room, which needs the agent
+                connected to the room first: the avatar starts publishing only
+                once the agent is there.
+            conn_options: timeout and retries of the API calls; see :class:`AtmeeAPI`.
             http_session: an aiohttp session to reuse; the job's shared one by
                 default, or a private one outside a job (released by
                 :meth:`aclose`).
             avatar_version: deprecated and ignored; the avatar's own engine
                 decides how it renders.
+
+        Raises:
+            AtmeeException: if ``avatar_id`` or the Atmee API key is missing.
+            ValueError: if ``wait_for`` or ``max_duration_seconds`` is invalid.
         """
         _check_wait_for(wait_for)
         _warn_avatar_version(avatar_version)
         if not avatar_id:
             raise AtmeeException("avatar_id is required")
+        if int(max_duration_seconds) <= 0:
+            raise ValueError(
+                f"max_duration_seconds must be a positive number of seconds, "
+                f"got {max_duration_seconds!r}"
+            )
         super().__init__()
         self._avatar_id = avatar_id
         self._max_duration_seconds = int(max_duration_seconds)
         self._metadata = metadata
         self._wait_for: WaitFor = wait_for
         self._conn_options = conn_options
-        # Resolved lazily by AtmeeAPI: the job's shared session inside a
-        # worker, a private one (closed by aclose) outside.
         self._api = AtmeeAPI(
             api_key=api_key,
             api_url=api_url,
@@ -166,10 +391,8 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
         self._ended = False
         self._started = False
         self._render_requested = False
-        # aclose() was called: a start still waiting on its request then asks no
-        # more (_stop_start) and ends what the request opens instead of wiring
-        # it up. The request itself is never cancelled: the session it may open
-        # could not be ended without the id its answer carries.
+        # Set by aclose(). A pending start request is never cancelled, since the
+        # session it may open could not be ended without the id in its answer.
         self._closed = False
         self._stop_start = asyncio.Event()
         self._start_request: asyncio.Future[AvatarSessionInfo] | None = None
@@ -177,6 +400,33 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
         self._room_for_events: rtc.Room | None = None
         self._agent_session_for_events: AgentSession[Any] | None = None
         self._aclose_task: asyncio.Task[None] | None = None
+        self._audio_output: _AvatarAudioOutput | None = None
+        self._audio_agent_session: AgentSession[Any] | None = None
+        # restored if the avatar is lost
+        self._previous_audio: AudioOutput | None = None
+        self._previous_audio_tail: AudioOutput | None = None
+        # kept from start() to request replacement renders
+        self._livekit_url = ""
+        self._livekit_api_key = ""
+        self._livekit_api_secret = ""
+        self._room_name = ""
+        self._agent_identity = ""
+        self._render_started_at = 0.0
+        self._replace_task: asyncio.Task[None] | None = None
+        self._replacement_requested = False
+        self._previous_end_task: asyncio.Task[None] | None = None
+        self._replacing_retiring = False
+        self._replacements: deque[float] = deque()
+        # a renderer evicted by its replacement may be reported as leaving after
+        # the replacement joined, so replaced sids are remembered
+        self._renderer_sid: str | None = None
+        self._outgoing_sid: str | None = None
+        self._replaced_sids: set[str] = set()
+        self._last_beat: float | None = None
+        self._beat_heard = asyncio.Event()
+        self._watch_task: asyncio.Task[None] | None = None
+        # lost with no replacement
+        self._avatar_lost = False
 
     @property
     def avatar_identity(self) -> str:
@@ -197,24 +447,29 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
     ) -> None:
         """Start rendering the avatar into ``room`` for ``agent_session``.
 
-        Mints a LiveKit access token for the avatar participant with YOUR
-        project's credentials (``LIVEKIT_URL`` / ``LIVEKIT_API_KEY`` /
-        ``LIVEKIT_API_SECRET`` or the arguments), asks Atmee to render into
-        the room, and routes the agent's audio to the avatar. Called before
-        ``agent_session.start``, the avatar speaks from the agent's first
-        word; called after it, the agent speaks with its own voice until the
-        avatar takes over. A v1 avatar's start is acknowledged within seconds;
-        the first v2 session after a quiet period can take a few minutes, and
-        this waits for it.
+        Mints a LiveKit token for the avatar participant with your project's
+        credentials, asks Atmee to render into the room, and routes the
+        agent's audio to the avatar. Called before ``agent_session.start``, the
+        avatar speaks from the agent's first word. The first v2 session after a
+        quiet period can take a few minutes to start. Inside a job, with
+        ``wait_for="initializing"``, this can be called before the room is
+        connected, so a slow start overlaps connecting.
 
-        One-shot: each call creates a separately billed render, so a second
-        ``start()`` on the same instance raises. After a failed start, create
-        a new ``AvatarSession``. If :meth:`aclose` runs while the start is
-        still waiting (the job shuts down, the agent session closes), the
-        start asks no more, the render it opened is ended and this raises an
-        ``AtmeeException`` with ``code="closed"``. If this call is cancelled,
-        its request still finishes in the background and the render it opens
-        is ended.
+        Each call creates a separately billed render, so a second call raises;
+        after a failed start, create a new ``AvatarSession``. If this call is
+        cancelled, the render it opens is ended in the background.
+
+        Args:
+            agent_session: the agent session whose audio the avatar plays.
+            room: the room to render the avatar into.
+            livekit_url: defaults to ``LIVEKIT_URL``.
+            livekit_api_key: defaults to ``LIVEKIT_API_KEY``.
+            livekit_api_secret: defaults to ``LIVEKIT_API_SECRET``.
+
+        Raises:
+            AtmeeException: if the start fails, if ``start()`` was already
+                called, or with ``code="closed"`` if :meth:`aclose` runs while
+                the start is still waiting.
         """
         if self._started:
             raise AtmeeException(
@@ -232,12 +487,9 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
                 livekit_api_secret=livekit_api_secret,
             )
         except BaseException:
-            # Undo what super().start() set up (listeners, join task). Once the
-            # render was requested its outcome is uncertain, so close fully:
-            # end a session that may exist and remove the avatar participant.
-            # Before that, no avatar of ours can be in the room, and removing
-            # the participant could disconnect another session's avatar that
-            # uses the same identity. Either way the instance stays spent.
+            # Once the render was requested, a session may exist: close fully.
+            # Before that, removing the participant could disconnect another
+            # session's avatar that uses the same identity.
             try:
                 if self._render_requested:
                     await self.aclose()
@@ -253,9 +505,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             room = self._room
             if room is not None:
                 room.off("connection_state_changed", self._on_connection_state_changed)
-                # the base aclose() removes the avatar identity from a
-                # connected room; with no room it only drops its listener
-                # and cancels the join task
+                # without a room, the base aclose() leaves the participant alone
                 self._room = None
             await super().aclose()
             await self._api.aclose()
@@ -285,46 +535,31 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             if job_ctx is not None
             else room.local_participant.identity
         )
-        token_ttl = timedelta(seconds=self._max_duration_seconds) + _TOKEN_TTL_SLACK
-        # allow the avatar to publish audio and video on behalf of your local agent
-        attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity}
-        if job_ctx is not None:
-            livekit_token = await job_ctx.create_participant_token(
-                kind="agent",
-                identity=self._avatar_participant_identity,
-                name=self._avatar_participant_name,
-                grants=api.VideoGrants(room_join=True, room=room.name),
-                attributes=attributes,
-                ttl=token_ttl,
-                api_key=livekit_api_key or None,
-                api_secret=livekit_api_secret or None,
+        # the job knows the room name before the room connects, so a slow render
+        # start can overlap connecting
+        room_name = room.name or (job_ctx.job.room.name if job_ctx is not None else "")
+        if not room_name:
+            raise AtmeeException(
+                "the room has no name yet: connect it before starting the avatar, or start "
+                "the avatar inside a LiveKit job"
             )
-        else:
-            livekit_token = (
-                api.AccessToken(
-                    api_key=livekit_api_key or None, api_secret=livekit_api_secret or None
-                )
-                .with_kind("agent")
-                .with_identity(self._avatar_participant_identity)
-                .with_name(self._avatar_participant_name)
-                .with_grants(api.VideoGrants(room_join=True, room=room.name))
-                .with_attributes(attributes)
-                .with_ttl(token_ttl)
-                .to_jwt()
-            )
+        self._livekit_url = livekit_url
+        self._livekit_api_key = livekit_api_key or ""
+        self._livekit_api_secret = livekit_api_secret or ""
+        self._room_name = room_name
+        self._agent_identity = local_participant_identity
+        livekit_token = await self._token(self._max_duration_seconds)
 
         logger.debug(
             "starting atmee avatar session",
-            extra={"avatar_id": self._avatar_id, "lk.pii.room": room.name},
+            extra={"avatar_id": self._avatar_id, "lk.pii.room": room_name},
         )
         if self._closed:
             # closed before the render was requested: never open a billed render
             raise AtmeeException("the avatar session was closed before it started", code="closed")
         self._render_requested = True
-        # The agent session can close without the job shutting down
-        # (AgentSession.aclose(), an error), even while the start is still
-        # waiting: end the render then too, or it would bill until
-        # max_duration_seconds.
+        # the agent session can close without the job shutting down; the render
+        # would otherwise bill until max_duration_seconds
         self._agent_session_for_events = agent_session
         agent_session.on("close", self._on_agent_session_close)
         request = asyncio.ensure_future(
@@ -344,8 +579,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             # waits without cancelling the request when start() itself is cancelled
             await asyncio.wait({request})
         except asyncio.CancelledError:
-            # The caller gave up on start() (the job shuts down, a timeout of
-            # its own): let the request finish and end what it opens.
+            # let the request finish and end what it opens
             self._closed = True
             self._stop_start.set()
             task = asyncio.ensure_future(self._settle_closed_start(request))
@@ -353,9 +587,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             task.add_done_callback(self._settle_tasks.discard)
             raise
         if self._closed:
-            # aclose() ran while the request was waiting and left the teardown
-            # to this start: end the session the API opened, if any, remove
-            # the avatar and release the client, wiring nothing up.
+            # aclose() ran while the request was in flight and left the teardown to us
             opened = await self._settle_closed_start(request)
             raise AtmeeException(
                 "the avatar session was closed while it was starting"
@@ -365,6 +597,9 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
         info = request.result()
         self.session_info = info
         self.session_id = info.session_id
+        if 0 < info.max_duration_seconds < self._max_duration_seconds:
+            # the account granted less; replacements share the same ceiling
+            self._max_duration_seconds = info.max_duration_seconds
         logger.info(
             "atmee avatar session started",
             extra={
@@ -374,31 +609,309 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             },
         )
 
-        self._room_for_events = room
-        room.on("participant_disconnected", self._on_participant_disconnected)
+        self._render_started_at = asyncio.get_running_loop().time()
 
-        agent_session.output.replace_audio_tail(
-            _AvatarAudioOutput(
-                room=room,
-                destination_identity=self._avatar_participant_identity,
-                sample_rate=SAMPLE_RATE,
-                wait_remote_track=rtc.TrackKind.KIND_VIDEO,
-                wait_playback_start=True,
-            ),
+        self._room_for_events = room
+        room.on("participant_connected", self._on_participant_connected)
+        room.on("participant_disconnected", self._on_participant_disconnected)
+        room.on("data_received", self._on_data_received)
+        self._renderer_sid = self._sid_in(room)  # with wait_for="avatar_joined", it is in
+        self._watch_task = asyncio.create_task(self._watch_heartbeat())
+
+        self._previous_audio = agent_session.output.audio
+        self._previous_audio_tail = _last_sink(self._previous_audio)
+        self._route_audio_to_avatar(agent_session, room)
+
+    async def _token(self, ttl_seconds: float) -> str:
+        """Create the avatar participant's join token."""
+        # the agent's audio arrives over a data stream, so the renderer subscribes to nothing
+        grants = api.VideoGrants(
+            room_join=True,
+            room=self._room_name,
+            can_publish=True,
+            can_publish_data=True,
+            can_subscribe=False,
+        )
+        # allow the avatar to publish audio and video on behalf of your local agent
+        attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: self._agent_identity}
+        ttl = timedelta(seconds=ttl_seconds) + _TOKEN_TTL_SLACK
+        job_ctx = get_job_context(required=False)
+        if job_ctx is not None:
+            return await job_ctx.create_participant_token(
+                kind="agent",
+                identity=self._avatar_participant_identity,
+                name=self._avatar_participant_name,
+                grants=grants,
+                attributes=attributes,
+                ttl=ttl,
+                api_key=self._livekit_api_key or None,
+                api_secret=self._livekit_api_secret or None,
+            )
+        return (
+            api.AccessToken(
+                api_key=self._livekit_api_key or None, api_secret=self._livekit_api_secret or None
+            )
+            .with_kind("agent")
+            .with_identity(self._avatar_participant_identity)
+            .with_name(self._avatar_participant_name)
+            .with_grants(grants)
+            .with_attributes(attributes)
+            .with_ttl(ttl)
+            .to_jwt()
         )
 
-    def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
-        if participant.identity != self._avatar_participant_identity or self._ended:
+    def _route_audio_to_avatar(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+        output = _AvatarAudioOutput(room, destination_identity=self._avatar_participant_identity)
+        if self._audio_output is not None:
+            self._audio_output.avatar_lost()
+        self._audio_output, self._audio_agent_session = output, agent_session
+        agent_session.output.replace_audio_tail(output)
+
+    def _restore_agent_audio(self) -> None:
+        """Restore the agent's previous audio output, if it had one, after the avatar is lost."""
+        output, agent_session = self._audio_output, self._audio_agent_session
+        if output is None or agent_session is None:
             return
-        # The avatar left while we are still running: its worker died or was
-        # removed. The worker reports its own end to Atmee; ending here too
-        # closes the gap for a worker that could not (idempotent).
+        output.avatar_lost()
+        audio = agent_session.output.audio
+        if audio is output and self._previous_audio is not None:
+            # the avatar's output replaced the whole chain
+            agent_session.output.audio = self._previous_audio
+        elif self._previous_audio_tail is not None and _last_sink(audio) is output:
+            agent_session.output.replace_audio_tail(self._previous_audio_tail)
+        else:
+            return
+        self._audio_output = self._audio_agent_session = None
+        logger.info("atmee avatar renderer gone; restored the agent's audio output")
+
+    def _sid_in(self, room: rtc.Room) -> str | None:
+        """Return the avatar participant's sid in ``room``, if it is there."""
+        participant = room.remote_participants.get(self._avatar_participant_identity)
+        return participant.sid if participant is not None else None
+
+    def _on_participant_connected(self, participant: rtc.RemoteParticipant) -> None:
+        if participant.identity == self._avatar_participant_identity:
+            self._renderer_sid = participant.sid
+
+    def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
+        if participant.identity != self._avatar_participant_identity or self._closed:
+            return
+        sid = participant.sid
+        if sid and (
+            sid in self._replaced_sids or (self._renderer_sid and sid != self._renderer_sid)
+        ):
+            return  # a renderer evicted by its replacement
         logger.warning(
             "atmee avatar participant left the room",
             extra={"session_id": self.session_id, "lk.pii.identity": participant.identity},
         )
         self.emit("avatar_disconnected", participant)
-        self._schedule_end()
+        self._renderer_lost("left the room")
+
+    def _on_data_received(self, packet: rtc.DataPacket) -> None:
+        sender = packet.participant
+        if sender is None or sender.identity != self._avatar_participant_identity:
+            return
+        if packet.topic != _STATUS_TOPIC or sender.sid in self._replaced_sids:
+            return  # also ignores a replaced renderer still in the room
+        try:
+            event = json.loads(packet.data).get("event")
+        except (TypeError, ValueError, AttributeError):
+            return
+        if event == "avatar_worker_heartbeat":
+            self._last_beat = asyncio.get_running_loop().time()
+            self._beat_heard.set()
+        elif event == "avatar_worker_going_away":
+            self._renderer_lost("going away", retiring=True, sid=sender.sid)
+
+    async def _watch_heartbeat(self) -> None:
+        """Treat a renderer whose heartbeat stops as lost.
+
+        The watch is armed only after the first heartbeat, so a renderer that
+        sends none is never treated as lost.
+        """
+        loop = asyncio.get_running_loop()
+        while not self._closed:
+            last = self._last_beat
+            if last is None:
+                self._beat_heard.clear()
+                await self._beat_heard.wait()
+                continue
+            silent_for = loop.time() - last
+            if silent_for < _HEARTBEAT_TIMEOUT:
+                await asyncio.sleep(_HEARTBEAT_TIMEOUT - silent_for)
+                continue
+            self._last_beat = None  # the next renderer's first heartbeat re-arms the watch
+            self._renderer_lost("stopped its heartbeat")
+
+    def _renderer_lost(self, why: str, *, retiring: bool = False, sid: str | None = None) -> None:
+        """Replace a lost or retiring renderer, or continue without it."""
+        if self._closed or self._avatar_lost:
+            # already handled, e.g. it left the room after its heartbeat stopped
+            return
+        if sid is not None and sid in self._replaced_sids:
+            return  # a late retiring notice from a renderer already replaced
+        if not retiring:
+            self._last_beat = None
+        replacing = self._replace_task is not None and not self._replace_task.done()
+        if replacing:
+            if not retiring and self._replacing_retiring:
+                # the retiring renderer left before its replacement joined
+                self._restore_agent_audio()
+            return
+        if not retiring:
+            self._restore_agent_audio()
+        if not self._may_replace():
+            if not retiring:  # a retiring renderer keeps playing until it leaves
+                logger.warning(
+                    "atmee avatar renderer lost; continuing without the avatar",
+                    extra={"session_id": self.session_id, "reason": why},
+                )
+                self._schedule_end()
+                self._avatar_lost = True
+                self.emit("avatar_lost", None)
+            return
+        logger.warning(
+            "atmee avatar renderer lost; starting a replacement",
+            extra={"session_id": self.session_id, "reason": why},
+        )
+        self._replacing_retiring = retiring
+        self._outgoing_sid = sid or self._renderer_sid
+        agent_session, room = self._agent_session_for_events, self._room_for_events
+        assert agent_session is not None and room is not None  # _may_replace checked
+        self._replace_task = asyncio.create_task(
+            self._replace(agent_session, room, retiring=retiring)
+        )
+
+    def _ceiling_left(self) -> float:
+        elapsed = asyncio.get_running_loop().time() - self._render_started_at
+        return self._max_duration_seconds - elapsed
+
+    def _may_replace(self) -> bool:
+        if self._agent_session_for_events is None or self._room_for_events is None:
+            return False
+        if self._ceiling_left() < _MIN_REPLACEMENT_SECONDS:
+            return False
+        now = asyncio.get_running_loop().time()
+        while self._replacements and now - self._replacements[0] > _REPLACEMENT_WINDOW:
+            self._replacements.popleft()
+        return len(self._replacements) < _MAX_REPLACEMENTS
+
+    async def _replace(
+        self, agent_session: AgentSession[Any], room: rtc.Room, *, retiring: bool
+    ) -> None:
+        try:
+            await self._start_replacement(agent_session, room, retiring=retiring)
+        except Exception as e:
+            extra = {"lk.pii.error": str(e), ATTR_ERROR_TYPE: type(e).__name__}
+            if retiring:
+                # its departure triggers another attempt
+                logger.warning(
+                    "could not replace the retiring atmee avatar renderer; it keeps playing "
+                    "until it leaves",
+                    extra=extra,
+                )
+                return
+            logger.warning(
+                "could not replace the lost atmee avatar; continuing without it", extra=extra
+            )
+            self._avatar_lost = True
+            self.emit("avatar_lost", e)
+
+    async def _start_replacement(
+        self, agent_session: AgentSession[Any], room: rtc.Room, *, retiring: bool
+    ) -> None:
+        """Start a replacement render and move the agent's audio to it once it joins."""
+        self._replacement_requested = False
+        if self._closed:
+            return
+        previous_session_id = self.session_id
+        if not retiring:
+            # end the dead render, which stops its billing
+            await self._end_session()
+        previous_ended = self._ended
+        if self._closed:
+            return
+        ceiling = int(self._ceiling_left())
+        self._replacements.append(asyncio.get_running_loop().time())
+        livekit_token = await self._token(ceiling)
+        if self._closed:
+            return
+        request = asyncio.ensure_future(
+            self._api.create_avatar_session(
+                self._avatar_id,
+                livekit_url=self._livekit_url,
+                livekit_token=livekit_token,
+                agent_identity=self._agent_identity,
+                max_duration_seconds=ceiling,
+                metadata=self._metadata,
+                wait_for="avatar_joined",
+                stop=self._stop_start,
+            )
+        )
+        self._start_request, self._replacement_requested = request, True
+        # never cancelled: the render it may open could not be ended otherwise
+        await asyncio.wait({request})
+        if self._closed:
+            # aclose() removed the avatar and ended the live render unless that failed
+            await self._end_session()
+            if not request.cancelled() and request.exception() is None:
+                # its renderer joined after the avatar was removed
+                await self._remove_renderer(room)
+            await self._settle_closed_start(request)  # ends the render it opened
+            return
+        info = request.result()
+        self.session_info, self.session_id, self._ended = info, info.session_id, False
+        if self._outgoing_sid:
+            self._replaced_sids.add(self._outgoing_sid)
+        self._last_beat = None  # the new renderer's first heartbeat arms the watch
+        joined = self._sid_in(room)
+        if joined and joined not in self._replaced_sids:
+            self._renderer_sid = joined
+        elif self._renderer_sid in self._replaced_sids:
+            self._renderer_sid = None  # set when its join is reported
+        self._route_audio_to_avatar(agent_session, room)
+        if previous_session_id and not previous_ended:
+            # a retiring render, or a dead one whose end failed; aclose() waits for it
+            self._previous_end_task = asyncio.create_task(
+                self._end_session_quietly(previous_session_id)
+            )
+        logger.info(
+            "atmee avatar replaced",
+            extra={"session_id": info.session_id, "previous_session_id": previous_session_id},
+        )
+        self.emit("avatar_replaced", info)
+
+    async def _remove_renderer(self, room: rtc.Room) -> None:
+        """Remove the avatar participant from ``room``, as the base ``aclose()`` does."""
+        job_ctx = get_job_context(required=False)
+        if job_ctx is None or not room.isconnected():
+            return
+        try:
+            await job_ctx.api.room.remove_participant(
+                api.RoomParticipantIdentity(room=room.name, identity=self.avatar_identity)
+            )
+        except Exception as e:
+            if isinstance(e, api.TwirpError) and e.code == "not_found":
+                return
+            logger.warning(
+                "failed to remove the atmee avatar participant",
+                extra={"lk.pii.error": str(e), ATTR_ERROR_TYPE: type(e).__name__},
+            )
+
+    async def _end_session_quietly(self, session_id: str) -> None:
+        try:
+            await self._api.end_avatar_session(session_id)
+        except Exception as e:
+            logger.warning(
+                "failed to end a replaced atmee avatar session; it ends when its renderer leaves "
+                "the room or at the session's max duration",
+                extra={
+                    "session_id": session_id,
+                    "lk.pii.error": str(e),
+                    ATTR_ERROR_TYPE: type(e).__name__,
+                },
+            )
 
     def _on_agent_session_close(self, _: Any) -> None:
         if self._aclose_task is None:
@@ -416,7 +929,7 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
         if not request.cancelled() and request.exception() is None:
             info = request.result()  # failed or stopped requests opened nothing
         if info is not None:
-            self.session_id = info.session_id
+            self.session_id, self._ended = info.session_id, False
         async with self._close_lock:
             await self._aclose_locked()
         return info is not None
@@ -433,23 +946,13 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
                 return
             try:
                 await self._api.end_avatar_session(self.session_id)
-            except AtmeeException as e:
-                if 400 <= e.status_code < 500 and e.status_code not in (408, 429):
-                    # The session is unknown or already settled on the Atmee
-                    # side: nothing left to end, retrying would not help.
+            except Exception as e:  # never let a billing hint break teardown
+                if isinstance(e, AtmeeStatusError) and not e.retryable:
+                    # unknown or already settled; a retry would not help
                     self._ended = True
                 logger.warning(
-                    "failed to end atmee avatar session; the worker's own report or the session ceiling will settle it",
-                    extra={
-                        "session_id": self.session_id,
-                        "lk.pii.error": str(e),
-                        ATTR_ERROR_TYPE: type(e).__name__,
-                    },
-                )
-                return
-            except Exception as e:  # never let a billing hint break teardown
-                logger.warning(
-                    "failed to end atmee avatar session; the worker's own report or the session ceiling will settle it",
+                    "failed to end atmee avatar session; it ends when the avatar leaves the room "
+                    "or at the session's max duration",
                     extra={
                         "session_id": self.session_id,
                         "lk.pii.error": str(e),
@@ -461,13 +964,10 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
             logger.debug("atmee avatar session ended", extra={"session_id": self.session_id})
 
     async def _finish_end(self) -> None:
-        # an end already under way (the avatar left on its own) finishes first,
-        # so none is still running once the HTTP client is released
+        # finish an end already in progress before the HTTP client is released
         if self._end_task is not None and not self._end_task.done():
-            try:
+            with contextlib.suppress(Exception):
                 await self._end_task
-            except Exception:
-                pass
         await self._end_session()
 
     async def aclose(self) -> None:
@@ -484,23 +984,48 @@ class AvatarSession(BaseAvatarSession[Literal["avatar_disconnected"]]):
         async with self._close_lock:
             await self._aclose_locked()
 
+    def _requesting(self) -> bool:
+        return self._start_request is not None and not self._start_request.done()
+
     async def _aclose_locked(self) -> None:
         if self._room_for_events is not None:
+            self._room_for_events.off("participant_connected", self._on_participant_connected)
             self._room_for_events.off("participant_disconnected", self._on_participant_disconnected)
+            self._room_for_events.off("data_received", self._on_data_received)
             self._room_for_events = None
+        if self._watch_task is not None:
+            await utils.aio.cancel_and_wait(self._watch_task)
+            self._watch_task = None
         if self._agent_session_for_events is not None:
             self._agent_session_for_events.off("close", self._on_agent_session_close)
             self._agent_session_for_events = None
-        if self._start_request is not None and not self._start_request.done():
-            # A start is still waiting on its request, with no session to end
-            # yet: once the request returns, the session it opened is ended and
-            # everything here is closed (see _settle_closed_start).
+        if self._audio_output is not None:
+            self._audio_output.avatar_lost()
+        replacing = self._replace_task is not None and not self._replace_task.done()
+        if self._requesting() and not replacing:
+            # _settle_closed_start() finishes the teardown once the start's request returns
             return
-        # Remove the avatar participant and end the render side by side, so the
-        # avatar leaves at once even when the end call is slow: at job shutdown
-        # the process has only a few seconds.
-        results = await asyncio.gather(super().aclose(), self._finish_end(), return_exceptions=True)
+        # in parallel, so the avatar leaves at once even when the end call is slow:
+        # at job shutdown the process has only a few seconds
+        steps: list[Awaitable[None]] = [super().aclose(), self._finish_end()]
+        if self._previous_end_task is not None:
+            steps.append(self._previous_end_task)  # a replaced render's end
+        results = await asyncio.gather(*steps, return_exceptions=True)
         for result in results:
             if isinstance(result, Exception):
                 logger.warning("atmee avatar session cleanup step failed", exc_info=result)
+        if self._requesting():
+            # a replacement's request: the render it opens is ended by _settle_closed_start()
+            return
+        replacement = self._replace_task
+        if replacement is not None and not replacement.done() and not self._replacement_requested:
+            # not requested yet: it stops at its next step without asking for a render
+            await asyncio.wait({replacement})
         await self._api.aclose()
+
+
+def _last_sink(audio: AudioOutput | None) -> AudioOutput | None:
+    """Return the last sink of an audio output chain."""
+    while audio is not None and audio.next_in_chain is not None:
+        audio = audio.next_in_chain
+    return audio

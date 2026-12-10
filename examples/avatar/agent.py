@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -25,18 +26,20 @@ from livekit.agents import (
     llm as agents_llm,
 )
 from livekit.agents.llm import function_tool
-from livekit.plugins import lemonslice, tavus
+from livekit.plugins import atmee, lemonslice, tavus
 from livekit.rtc import RpcError, RpcInvocationData
 
 load_dotenv(find_dotenv(usecwd=False))
 logger = logging.getLogger("avatar")
 server = AgentServer()
 
+AnyAvatar = lemonslice.AvatarSession | tavus.AvatarSession | atmee.AvatarSession
+
 
 @dataclass
 class State:
     persona: Persona
-    avatar: lemonslice.AvatarSession | tavus.AvatarSession
+    avatar: AnyAvatar
     # lemonslice session id, used by the motion actions; tavus returns none
     session_id: str | None
 
@@ -101,9 +104,16 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
     )
 
-    def make_avatar(p: Persona) -> lemonslice.AvatarSession | tavus.AvatarSession:
+    def make_avatar(p: Persona) -> AnyAvatar:
         if p.provider == "tavus":
             return tavus.AvatarSession(face_id=p.face_id or NOT_GIVEN)
+        if p.provider == "atmee":
+            # wait for the avatar in start(), which allows for a cold start (a few minutes
+            # for a v2 avatar after a quiet period); wait_for_join() gives up after 30 s
+            return atmee.AvatarSession(
+                avatar_id=p.avatar_id or os.environ["ATMEE_AVATAR_ID"],
+                wait_for="avatar_joined",
+            )
         return lemonslice.AvatarSession(
             agent_image_url=p.image_url,
             agent_prompt=p.speaking_prompt,
@@ -115,7 +125,7 @@ async def entrypoint(ctx: JobContext) -> None:
     actions = ActionController()
     ctx.add_shutdown_callback(actions.shutdown)
 
-    def make_agent(p: Persona, avatar: lemonslice.AvatarSession | tavus.AvatarSession) -> Agent:
+    def make_agent(p: Persona, avatar: AnyAvatar) -> Agent:
         if isinstance(avatar, tavus.AvatarSession):
             return EmotionAgent(p, avatar)
         if supports_actions(p.id):
@@ -126,6 +136,8 @@ async def entrypoint(ctx: JobContext) -> None:
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 
+    # an Atmee avatar publishes its video once the agent is in the room
+    await ctx.connect()
     avatar = make_avatar(initial)
     session_id = await avatar.start(session, room=ctx.room)
     state = State(persona=initial, avatar=avatar, session_id=session_id)
