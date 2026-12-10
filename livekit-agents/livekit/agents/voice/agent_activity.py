@@ -176,15 +176,18 @@ def _transcripts_equivalent(first: str, second: str | None) -> bool:
     if second is None:
         return False
 
-    first_words = [
-        word.casefold()
-        for word, _, _ in split_words(first, ignore_punctuation=True, split_character=True)
-    ]
-    second_words = [
-        word.casefold()
-        for word, _, _ in split_words(second, ignore_punctuation=True, split_character=True)
-    ]
-    return bool(first_words) and first_words == second_words
+    def transcript_words(text: str) -> list[str]:
+        # A comma can reverse the request. "No, cancele la reserva" asks to cancel.
+        # "No cancele la reserva" asks to keep the reservation.
+        sentence_punctuation = ".!?:;…؛؟۔।॥。！？；："
+        return [
+            stripped.casefold()
+            for word, _, _ in split_words(text, ignore_punctuation=False, split_character=True)
+            if (stripped := word.lstrip("¿¡").rstrip(sentence_punctuation))
+        ]
+
+    first_words = transcript_words(first)
+    return bool(first_words) and first_words == transcript_words(second)
 
 
 class ActivityClosedError(Exception):
@@ -3034,6 +3037,16 @@ class AgentActivity(RecognitionHooks):
             self._cancel_speech_pause(old_task=self._cancel_speech_pause_task)
         )
 
+    def _preemptive_generation_matches(
+        self, preemptive: _PreemptiveGeneration, transcript: str | None, chat_ctx: llm.ChatContext
+    ) -> bool:
+        return (
+            _transcripts_equivalent(preemptive.info.new_transcript, transcript)
+            and preemptive.chat_ctx.is_equivalent(chat_ctx)
+            and preemptive.tools == self.tools
+            and preemptive.tool_choice == self._tool_choice
+        )
+
     def on_preemptive_generation(self, info: _PreemptiveGenerationInfo) -> None:
         # a newer attempt supersedes a refused one
         self._refused_preemptive_info = None
@@ -3069,12 +3082,9 @@ class AgentActivity(RecognitionHooks):
                         # an attempt the turn commit can still adopt is left to it
                         and (
                             (preemptive := self._preemptive_generation) is None
-                            or not _transcripts_equivalent(
-                                preemptive.info.new_transcript, info.new_transcript
+                            or not self._preemptive_generation_matches(
+                                preemptive, info.new_transcript, self._agent.chat_ctx
                             )
-                            or not preemptive.chat_ctx.is_equivalent(self._agent.chat_ctx)
-                            or preemptive.tools != self.tools
-                            or preemptive.tool_choice != self._tool_choice
                         )
                         # the turn is not committed or cleared, and the user added no words
                         and recognition is not None
@@ -3091,13 +3101,20 @@ class AgentActivity(RecognitionHooks):
             if not current_speech.interrupted:
                 return
 
+        preemptive = self._preemptive_generation
+        if (
+            preemptive is not None
+            and not preemptive.speech_handle.interrupted
+            and not preemptive.speech_handle.done()
+            and self._preemptive_generation_matches(
+                preemptive, info.new_transcript, self._agent.chat_ctx
+            )
+        ):
+            return
+
         # a newer attempt supersedes the current one; if one is created below it continues the
         # discarded attempt's agent_turn (the cancelled speech only ends once the loop runs)
-        discarded = (
-            self._preemptive_generation.speech_handle
-            if self._preemptive_generation is not None
-            else None
-        )
+        discarded = preemptive.speech_handle if preemptive is not None else None
         self._cancel_preemptive_generation()
 
         if (
@@ -3433,13 +3450,8 @@ class AgentActivity(RecognitionHooks):
         if preemptive := self._preemptive_generation:
             # make sure the on_user_turn_completed didn't change some request parameters
             # otherwise invalidate the preemptive generation
-            if (
-                _transcripts_equivalent(
-                    preemptive.info.new_transcript, user_message.raw_text_content
-                )
-                and preemptive.chat_ctx.is_equivalent(temp_mutable_chat_ctx)
-                and preemptive.tools == self.tools
-                and preemptive.tool_choice == self._tool_choice
+            if self._preemptive_generation_matches(
+                preemptive, user_message.raw_text_content, temp_mutable_chat_ctx
             ):
                 speech_handle = preemptive.speech_handle
 

@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from .stt import STTOptions
 
 
+TURN_END_THRESHOLD = 0.9
+
+
 class TurnDetection:
     """Guard forced segment commits and uncommitted partials using local VAD."""
 
@@ -50,6 +53,7 @@ class TurnDetection:
         self._num_pending_client_commits = 0
         self._last_turn_probability: float | None = None
         self._last_partial_text = ""
+        self._preflight_sent = False
         self._eos_pending = False
         self._partial_pending = False
         self._partial_started_turn = False
@@ -150,6 +154,7 @@ class TurnDetection:
         self._eos_pending = False
         self._partial_pending = False
         self._partial_started_turn = False
+        self._preflight_sent = False
         self.cancel_eos_timeout()
         self._cancel_partial_timeout()
         self._emit_end_of_speech()
@@ -161,6 +166,7 @@ class TurnDetection:
         text_changed = bool(text and text != self._last_partial_text)
         if text_changed:
             self._last_partial_text = text
+            self._preflight_sent = False
             self._num_text_updates += 1
             # New segment text still needs its own final transcript.
             self.cancel_eos_timeout()
@@ -169,6 +175,23 @@ class TurnDetection:
                 self._partial_started_turn = True
             self._start_partial_timeout()
         return text_changed
+
+    def should_emit_preflight(self) -> bool:
+        threshold = self._opts.preflight_threshold
+        probability = self._last_turn_probability
+        if (
+            threshold is None
+            or self._opts.resolved_commit_strategy != "turn_prediction"
+            or self._preflight_sent
+            # Wait for the previous segment's final so the agent has the full turn text.
+            or self._pending_commit_results
+            or probability is None
+            or not threshold <= probability <= 1.0
+        ):
+            return False
+
+        self._preflight_sent = True
+        return True
 
     def on_committed_transcript(self, data: dict[str, Any], *, final_message_type: str) -> bool:
         """Return whether this final transcript is a suspected forced commit.
@@ -214,7 +237,7 @@ class TurnDetection:
             and not self._num_pending_client_commits
             and 34.0 <= self._audio_duration_since_commit <= 38.0
             and self._last_turn_probability is not None
-            and self._last_turn_probability < 0.9
+            and self._last_turn_probability < TURN_END_THRESHOLD
             and self._vad_speaking
         )
         if is_forced_commit and has_text:
@@ -230,6 +253,7 @@ class TurnDetection:
         self._num_pending_client_commits = max(0, self._num_pending_client_commits - 1)
         self._last_turn_probability = None
         self._last_partial_text = ""
+        self._preflight_sent = False
         return is_forced_commit, self._num_text_updates
 
     def cancel_eos_timeout(self) -> None:
