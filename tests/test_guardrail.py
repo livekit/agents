@@ -1519,7 +1519,18 @@ async def test_server_turn_detection_records_only_until_the_server_ends_the_turn
     for _ in range(10):
         guardrail._push_audio(_frame())
     _state(session, "speaking", "listening")
+    guardrail._drop_server_turn()
     assert guardrail._take_audio() is None
+
+    # a local VAD reports one segment across two server turns: only the second is kept
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    guardrail._drop_server_turn()
+    for _ in range(3):
+        guardrail._push_audio(_frame())
+    assert (audio := guardrail._take_audio()) is not None
+    assert audio.duration == pytest.approx(0.3)
 
     # an explicit commit while the user speaks gets the speech so far
     _state(session, "listening", "speaking")

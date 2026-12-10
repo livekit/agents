@@ -615,10 +615,15 @@ class DecisionGuardrail:
             self._recording.start(ev.speech_timestamp)
         elif ev.old_state == "speaking":
             self._speech_ended_at = time.time()
-            if activity is not None and activity._rt_turn_detection_enabled:
-                # the realtime model ended the turn and replied without the checks: only
-                # speech an explicit commit cuts off before then is checked
-                self._recording.take()
+
+    def _drop_server_turn(self) -> None:
+        """The realtime model ended the user turn and replies without the checks.
+
+        Its audio is dropped: an explicit commit only checks the speech after it. A local
+        VAD may still report speech, as one segment across the server's turns.
+        """
+        if self._takes_audio:
+            self._take_audio()
 
     def _max_endpointing_delay(self) -> float:
         """The longest pause the session waits for before it ends a turn."""

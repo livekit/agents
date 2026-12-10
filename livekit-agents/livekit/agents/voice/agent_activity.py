@@ -2640,6 +2640,9 @@ class AgentActivity(RecognitionHooks):
                 # after user_speaking ends, so the turn closes around it
                 self._audio_recognition._on_realtime_speech_stopped()
 
+        if self._rt_turn_detection_enabled and (guardrail := self._session._guardrail) is not None:
+            guardrail._drop_server_turn()
+
         if ev.user_transcription_enabled:
             self._session._user_input_transcribed(
                 UserInputTranscribedEvent(transcript="", is_final=False)
