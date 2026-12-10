@@ -588,9 +588,6 @@ class DecisionGuardrail:
             return
         activity = self._session._activity
         if activity is not None:
-            if activity._rt_turn_detection_enabled:
-                # the realtime model ends turns itself, so on_user_turn checks never run
-                return
             if activity.vad is None:
                 # nothing may report when the user speaks: a turn is everything since the
                 # last one
@@ -602,14 +599,13 @@ class DecisionGuardrail:
         return self._recording.take(keep_recording=self._session.user_state == "speaking")
 
     def _on_user_state_changed(self, ev: UserStateChangedEvent) -> None:
+        activity = self._session._activity
         if ev.new_state == "speaking":
-            activity = self._session._activity
             if (
                 self._recording.recording
                 and self._speech_ended_at is not None
                 and (activity is None or activity._turn_detection != "manual")
-                and time.time() - self._speech_ended_at
-                > self._session.options.endpointing["max_delay"]
+                and time.time() - self._speech_ended_at > self._max_endpointing_delay()
             ):
                 # the speech before ended long enough ago to have ended a turn, and none
                 # ended: it wasn't one, e.g. a cough the STT didn't transcribe
@@ -619,6 +615,20 @@ class DecisionGuardrail:
             self._recording.start(ev.speech_timestamp)
         elif ev.old_state == "speaking":
             self._speech_ended_at = time.time()
+            if activity is not None and activity._rt_turn_detection_enabled:
+                # the realtime model ended the turn and replied without the checks: only
+                # speech an explicit commit cuts off before then is checked
+                self._recording.take()
+
+    def _max_endpointing_delay(self) -> float:
+        """The longest pause the session waits for before it ends a turn."""
+        activity = self._session._activity
+        if activity is None:
+            return self._session.options.endpointing["max_delay"]
+        if activity._audio_recognition is not None:
+            # the agent's own settings, and any changed since with update_options
+            return activity._audio_recognition._endpointing.max_delay
+        return activity.max_endpointing_delay
 
     def _on_user_input_transcribed(self, ev: UserInputTranscribedEvent) -> None:
         if self._closed or not ev.is_final or not ev.transcript:

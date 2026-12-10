@@ -1496,9 +1496,15 @@ async def test_audio_taken_at_a_commit_is_not_taken_again_by_the_turn() -> None:
     await guardrail.aclose()
 
 
-async def test_nothing_is_recorded_with_realtime_server_turn_detection() -> None:
+async def test_server_turn_detection_records_only_until_the_server_ends_the_turn() -> None:
     session = StubSession()
-    session._activity = SimpleNamespace(_rt_turn_detection_enabled=True)
+    session._activity = SimpleNamespace(
+        _rt_turn_detection_enabled=True,
+        _turn_detection="realtime_llm",
+        vad=object(),
+        _audio_recognition=None,
+        max_endpointing_delay=3.0,
+    )
     guardrail = DecisionGuardrail(
         session,  # type: ignore[arg-type]
         model=AudioModel(input_modalities=["audio"]),
@@ -1508,8 +1514,51 @@ async def test_nothing_is_recorded_with_realtime_server_turn_detection() -> None
     def before_reply(ev: GuardrailDecisionEvent) -> None:
         return None
 
-    _speak(session, guardrail, before=0.0, during=1.0)
+    # the server ends the turn and replies itself: its audio isn't kept
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    _state(session, "speaking", "listening")
     assert guardrail._take_audio() is None
+
+    # an explicit commit while the user speaks gets the speech so far
+    _state(session, "listening", "speaking")
+    for _ in range(5):
+        guardrail._push_audio(_frame())
+    assert (audio := guardrail._take_audio()) is not None
+    assert audio.duration == pytest.approx(0.5)
+    await guardrail.aclose()
+
+
+async def test_the_agent_endpointing_delay_decides_if_speech_ended_a_turn(clock: _Clock) -> None:
+    session = StubSession()
+    # the session waits 3 s, the agent overrides it to 5 s
+    session._activity = SimpleNamespace(
+        _rt_turn_detection_enabled=False,
+        _turn_detection="vad",
+        vad=object(),
+        _audio_recognition=SimpleNamespace(_endpointing=SimpleNamespace(max_delay=5.0)),
+    )
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    _state(session, "speaking", "listening")
+    # a 4 s pause: longer than the session's delay, shorter than the agent's
+    for _ in range(40):
+        clock.now += 0.1
+        guardrail._push_audio(_frame())
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    await _run_user_turn(session, "")
+    assert model.calls == [("", 6.0)]
     await guardrail.aclose()
 
 
