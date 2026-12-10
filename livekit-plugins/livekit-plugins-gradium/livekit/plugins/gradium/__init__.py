@@ -13,7 +13,13 @@
 from .full_duplex_tts import FullDuplexTTS, speaker_tag
 from .log import logger
 from .models import FullDuplexTTSJsonConfig
-from .stt import STT, PreflightTrigger, SpeechStream
+from .stt import (
+    STT,
+    PreflightTrigger,
+    SpeechStream,
+    STTJsonConfig,
+    STTKeywords,
+)
 from .tts import TTS
 from .version import __version__
 
@@ -23,6 +29,8 @@ __all__ = [
     "speaker_tag",
     "PreflightTrigger",
     "STT",
+    "STTJsonConfig",
+    "STTKeywords",
     "SpeechStream",
     "logger",
     "TTS",

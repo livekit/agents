@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -272,6 +273,192 @@ async def test_setup_asks_for_server_logs_only_when_enabled(ctor, expected):
     assert setup_msg.get("log_level") == expected
 
 
+async def _setup_json_config(*, stream_language: str | None = None, **ctor: Any) -> dict[str, Any]:
+    """The json_config of the setup message a stream of `STT(**ctor)` sends on connect."""
+    from unittest.mock import AsyncMock
+
+    from livekit.plugins.gradium import STT
+
+    ws = AsyncMock()
+    session = MagicMock()
+    session.ws_connect = AsyncMock(return_value=ws)
+    stt = STT(api_key="test-key", http_session=session, **ctor)
+    stream = stt.stream(language=stream_language) if stream_language else stt.stream()
+    try:
+        await stream._connect_ws()
+    finally:
+        await stream.aclose()
+
+    json_config: dict[str, Any] = json.loads(ws.send_str.call_args_list[0].args[0])["json_config"]
+    return json_config
+
+
+async def test_extra_json_config_is_sent_as_the_json_config():
+    """Every model option, documented or newer than the plugin, reaches the server as given,
+    so a new server option needs no plugin release."""
+    extra = {"language": "fr", "delay_in_frames": 12, "some_future_option": [1, 2]}
+    assert await _setup_json_config(extra_json_config=extra) == extra
+
+
+async def test_stream_language_overrides_the_extra_json_config_language():
+    """`stream(language=...)`, the framework-wide way to pick a language per stream, wins
+    over the STT's json_config without a warning: it is not deprecated."""
+    json_config = await _setup_json_config(
+        stream_language="de", extra_json_config={"language": "fr", "temp": 0.2}
+    )
+    assert json_config == {"language": "de", "temp": 0.2}
+
+
+@pytest.mark.parametrize(("stream_language", "expected"), [(None, "fr"), ("de", "de")])
+async def test_target_language_alone_sets_the_output_language(stream_language, expected):
+    """On a translating model `language` and `target_language` both name the output language:
+    with only `target_language` set, the setup must not ask for English through `language`,
+    a per-stream language must override both, and the transcripts report the language the
+    text comes out in."""
+    from livekit.plugins.gradium import STT
+
+    session = _FakeSession()
+    stt = STT(
+        api_key="test-key",
+        http_session=session,
+        model_name="stt-translate",
+        extra_json_config={"target_language": "fr"},
+    )
+    stream = stt.stream(language=stream_language) if stream_language else stt.stream()
+    collector = _EventCollector(stream)
+    try:
+        session.ws.incoming.put_nowait(_text("bonjour", 0.5))
+        session.ws.incoming.put_nowait(_step(0.95))
+        session.ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(5)
+    finally:
+        await stream.aclose()
+
+    setup = session.ws.sent_of("setup")[0]["json_config"]
+    assert setup == {"language": expected, "target_language": expected}
+    final = next(ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].language == expected
+    # the STT's own options are untouched by a stream's override
+    assert stt._opts.json_config == {"target_language": "fr"}
+
+
+def _warned(caplog: pytest.LogCaptureFixture, word: str, parameter: str) -> bool:
+    """Whether a warning whose message contains `word` was logged about `parameter`."""
+    return any(
+        r.levelno == logging.WARNING
+        and word in r.getMessage()
+        and getattr(r, "parameter", None) == parameter
+        for r in caplog.records
+    )
+
+
+_PRECEDENCE_CASES = [
+    ({"language": "de"}, {"language": "fr"}, {"language": "de"}),
+    ({"temperature": 0.3}, {"temp": 0.7}, {"language": "en", "temp": 0.3}),
+    (
+        {"keywords": ["Acme"]},
+        {"keywords": {"words": ["Other"], "boost": 3.0}},
+        {"language": "en", "keywords": {"words": ["Acme"], "boost": 3.0}},
+    ),
+    (
+        {"keyword_boost": 5.0},
+        {"keywords": {"words": ["Acme"], "boost": 3.0}},
+        {"language": "en", "keywords": {"words": ["Acme"], "boost": 5.0}},
+    ),
+]
+
+
+@pytest.mark.parametrize(("param", "extra", "expected"), _PRECEDENCE_CASES)
+async def test_deprecated_parameter_takes_precedence_over_extra_json_config(
+    param, extra, expected, caplog
+):
+    """A deprecated parameter still works and wins over the key it maps to, so code that
+    sets both keeps its old behavior; the conflict and the deprecation are both logged."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        json_config = await _setup_json_config(extra_json_config=extra, **param)
+
+    assert json_config == expected
+    (name,) = param
+    assert _warned(caplog, "deprecated", name)
+    assert _warned(caplog, "overrides", name)
+
+
+async def test_agreeing_parameter_and_extra_json_config_log_no_conflict(caplog):
+    """Setting the same value both ways, as during a migration, is not a conflict: only the
+    deprecation is logged."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        json_config = await _setup_json_config(
+            language="fr", temperature=0.3, extra_json_config={"language": "fr", "temp": 0.3}
+        )
+
+    assert json_config == {"language": "fr", "temp": 0.3}
+    assert _warned(caplog, "deprecated", "language")
+    assert not _warned(caplog, "overrides", "language")
+    assert not _warned(caplog, "overrides", "temperature")
+
+
+async def test_setup_sends_only_the_language_by_default():
+    """Without extra options, the setup leaves every other model option, such as the
+    delay, to the server's defaults rather than to values hardcoded in the plugin."""
+    assert await _setup_json_config() == {"language": "en"}
+
+
+async def test_keyword_conflict_warning_does_not_log_the_keywords(caplog):
+    """Keywords can hold customer names or proprietary terms: the conflict warning names the
+    parameter and the key, never the lists, so they stay out of structured logs."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        await _setup_json_config(
+            keywords=["SecretCorp"], extra_json_config={"keywords": {"words": ["HiddenTerm"]}}
+        )
+
+    assert _warned(caplog, "overrides", "keywords")
+    logged = " ".join(repr(vars(r)) for r in caplog.records)
+    assert "SecretCorp" not in logged and "HiddenTerm" not in logged
+
+
+def test_non_serializable_extra_json_config_is_rejected_at_construction():
+    """A value json.dumps rejects, such as a set, fails where it was passed instead of on
+    every stream's connect."""
+    from livekit.plugins.gradium import STT
+
+    with pytest.raises(ValueError, match="JSON serializable"):
+        STT(api_key="test-key", extra_json_config={"keywords": {"words": {"Acme"}}})
+
+
+async def test_socket_is_closed_when_the_setup_send_fails():
+    """The stream only closes a socket `_connect_ws` returns, so a failed setup send must
+    close it there, or each retry leaks a connection."""
+    from unittest.mock import AsyncMock
+
+    from livekit.plugins.gradium import STT
+
+    ws = AsyncMock()
+    ws.send_str.side_effect = ConnectionResetError
+    session = MagicMock()
+    session.ws_connect = AsyncMock(return_value=ws)
+    stream = STT(api_key="test-key", http_session=session).stream()
+    try:
+        with pytest.raises(ConnectionResetError):
+            await stream._connect_ws()
+    finally:
+        await stream.aclose()
+
+    ws.close.assert_awaited_once()
+
+
+async def test_extra_json_config_is_copied_at_construction():
+    """Mutating the caller's dict after construction does not change what later streams
+    send: the options of an STT are fixed once it is built."""
+    from livekit.plugins.gradium import STT
+
+    words = ["Acme"]
+    extra: dict[str, Any] = {"padding_bonus": 0.5, "keywords": {"words": words}}
+    stt = STT(api_key="test-key", extra_json_config=extra)
+    extra["padding_bonus"] = 9.0
+    words.append("Other")
+    assert stt._opts.json_config == {"padding_bonus": 0.5, "keywords": {"words": ["Acme"]}}
+
+
 def test_stt_default_language():
     """STT defaults to English."""
     from livekit.plugins.gradium import STT
@@ -326,7 +513,7 @@ async def test_speech_stream_sends_language_in_json_config():
             return FakeWebSocket()
 
     stt = STT(api_key="test-key")
-    opts = STTOptions(language=LanguageCode("pt"), temperature=0.3)
+    opts = STTOptions(language=LanguageCode("pt"), json_config={"temp": 0.3})
 
     def _fake_create_task(coro, *args, **kwargs):
         coro.close()
@@ -399,7 +586,7 @@ def test_keywords_are_copied_from_the_caller():
     stt = STT(api_key="test-key", keywords=terms)
     terms.clear()
 
-    assert stt._opts.keywords == ["Acme"]
+    assert stt._opts.json_config["keywords"] == {"words": ["Acme"]}
 
 
 class _FakeMessage:
