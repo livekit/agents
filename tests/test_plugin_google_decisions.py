@@ -11,7 +11,7 @@ from google.genai import types
 from livekit.agents import APIError, APIStatusError
 from livekit.agents.llm import ChatContext, decisions
 from livekit.agents.types import APIConnectOptions
-from livekit.plugins.google import DecisionModel
+from livekit.plugins.google import DecisionModel, __version__ as google_plugin_version
 
 pytestmark = pytest.mark.unit
 
@@ -117,6 +117,14 @@ async def test_extra_headers_are_sent() -> None:
     _handlers.append(handler)
     await model.evaluate(input="", decisions=QUESTIONS, extra_headers={"X-Feature": "test"})
     assert headers[0]["X-Feature"] == "test"
+    assert f"livekit-agents/{google_plugin_version}" in headers[0]["x-goog-api-client"]
+
+
+def test_default_client_sets_x_goog_api_client_header() -> None:
+    model = DecisionModel(api_key="test-key")
+    http_options = model._client._api_client._http_options
+    assert http_options.headers is not None
+    assert f"livekit-agents/{google_plugin_version}" in http_options.headers["x-goog-api-client"]
 
 
 async def test_every_kind_is_decoded_with_distributions_and_usage() -> None:
