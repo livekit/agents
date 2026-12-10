@@ -6,6 +6,7 @@ import gc
 import io
 import logging
 import struct
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -523,7 +524,7 @@ async def test_tool_response_scheduling_follows_the_output(
     """A result owed by an interrupted turn goes out SILENT; a normal one keeps the default."""
     async with _make_connected_session(monkeypatch, non_blocking_tools=True) as session:
         session._start_new_generation()
-        session._handle_tool_calls(_tool_call())
+        session._handle_tool_calls(_lookup_call())
         await _drain_sent(session)
 
         chat_ctx = session.chat_ctx.copy()
@@ -598,7 +599,7 @@ async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
         tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
     ) as session:
         session._start_new_generation()
-        session._handle_tool_calls(_tool_call())
+        session._handle_tool_calls(_lookup_call())
         await _drain_sent(session)
 
         chat_ctx = session.chat_ctx.copy()
@@ -729,7 +730,7 @@ async def test_tool_response_carries_the_call_id(
         session._opts.vertexai = vertexai
         session._opts.tool_behavior = types.Behavior.BLOCKING
         session._start_new_generation()
-        session._handle_tool_calls(_tool_call())
+        session._handle_tool_calls(_lookup_call())
         await _drain_sent(session)
 
         chat_ctx = session.chat_ctx.copy()
@@ -2749,31 +2750,138 @@ async def test_closing_the_avatar_mid_reply_interrupts_only_that_reply(
     assert agent_session.output.audio is previous
 
 
-async def test_speech_after_a_tool_call_in_the_same_turn_opens_a_reply(
+def _record(session: RealtimeSession, *names: str) -> list[str]:
+    events: list[str] = []
+    for name in names:
+        session.on(name, functools.partial(lambda name, _ev: events.append(name), name))
+    return events
+
+
+async def _drained(session: RealtimeSession) -> None:
+    """Wait until every frame received so far was dispatched, and every drain before."""
+    decoder = session._avatar_decoder
+    assert decoder is not None
+    drained = threading.Event()
+    decoder.call_when_drained(drained.set)
+    await _wait_for(drained.is_set)
+
+
+def _lookup_call() -> types.LiveServerToolCall:
+    return types.LiveServerToolCall(
+        function_calls=[types.FunctionCall(id="call-1", name="lookup", args={})]
+    )
+
+
+async def test_the_sentence_announcing_a_tool_call_stays_with_its_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The avatar can speak, call a tool, then speak again once it has the results, all in
-    one server turn. The agent waits for a new generation after it sends the results, and
-    with transcription off only that speech can open it."""
+    """On Vertex the call arrives while the sentence announcing it is still being delivered
+    (44 to 55 speech frames of it in a capture of 8 tool turns). That speech must not open
+    another reply: the reply would emit input_speech_started, and the session would
+    interrupt the speech running the tool and cancel it."""
+    async with _avatar_session(monkeypatch) as session:
+        events = _record(session, "input_speech_started", "generation_created")
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        events.clear()
+        for _ in range(9):
+            session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        assert gen._done
+        # the rest of the sentence decodes after every frame received before the call
+        await _drained(session)
+        for _ in range(45):
+            session._on_avatar_audio(_audio(8000))
+
+        assert events == []
+        assert session._current_generation is gen
+        # the playout covers the whole sentence, as it does in audio mode
+        assert not gen.audio_ch.closed and gen.audio_ch.qsize() == 54
+        await _end_avatar_turn(session, generation_complete=True, turn_complete=True)
+        assert gen.audio_ch.closed
+
+
+async def test_speech_after_a_tool_call_opens_a_reply_in_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server ends the call's turn after its sentence, and answers the results in a new
+    turn. With transcription off, only that speech can open the reply the agent waits for."""
     async with _avatar_session(monkeypatch) as session:
         session._start_new_generation()
         gen = session._current_generation
         assert gen is not None
         session._on_avatar_audio(_audio(8000))
-        session._handle_tool_calls(
-            types.LiveServerToolCall(
-                function_calls=[types.FunctionCall(id="call-1", name="lookup", args={})]
-            )
-        )
-        assert gen._done
-        # every frame received before the call is dispatched, and then the results' reply
-        await _wait_for(lambda: not session._avatar_turn_open)
+        session._handle_tool_calls(_lookup_call())
+        session._on_avatar_audio(_audio(8000))
+        await _end_avatar_turn(session, generation_complete=True, turn_complete=True)
+
+        session._on_avatar_audio(_audio(8000))
+        follow_up = session._current_generation
+        assert follow_up is not None and follow_up is not gen and not follow_up._done
+        assert follow_up.audio_ch.qsize() == 1
+
+
+async def test_a_tool_turn_without_a_marker_ends_once_the_stream_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent sends the results after the call's speech has played. If the server
+    waited for them before ending the turn, the call's audio would never end, so a quiet
+    stream ends it."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        for _ in range(190):
+            session._on_avatar_audio(_audio(0))
+        assert not gen.audio_ch.closed
+        for _ in range(15):
+            session._on_avatar_audio(_audio(0))
+        assert gen.audio_ch.closed and not session._avatar_turn_open
+
         session._on_avatar_audio(_audio(8000))
         follow_up = session._current_generation
         assert follow_up is not None and follow_up is not gen and not follow_up._done
 
-        await _end_avatar_turn(session, turn_complete=True)
-        assert follow_up._done
+
+async def test_a_stray_loud_frame_does_not_leave_a_reply_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing in the server ends a turn it never started. A reply that one loud frame
+    opened ends after two seconds of quiet, so the session stops speaking and
+    generate_reply() can open the next one."""
+    async with _avatar_session(monkeypatch) as session:
+        events = _record(session, "input_speech_started", "input_speech_stopped")
+        for _ in range(50):
+            session._on_avatar_audio(_audio(0))
+        session._on_avatar_audio(_audio(400))
+        gen = session._current_generation
+        assert gen is not None and gen is session._avatar_media_gen
+        for _ in range(250):
+            session._on_avatar_audio(_audio(0))
+
+        assert gen._done and gen.audio_ch.closed
+        assert not session._avatar_turn_open
+        assert events == ["input_speech_started", "input_speech_stopped"]
+        # only the frame and the quiet before the timeout were queued
+        assert gen.audio_ch.qsize() <= 202
+
+
+async def test_a_reply_its_transcript_opened_is_left_to_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        for _ in range(300):
+            session._on_avatar_audio(_audio(0))
+
+        assert not gen._done and not gen.audio_ch.closed
+        assert session._avatar_turn_open
 
 
 async def test_a_drain_requested_while_the_decoder_waits_runs_before_later_frames() -> None:

@@ -36,7 +36,7 @@ import pytest
 from google.genai import types
 
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, room_io
+from livekit.agents import Agent, AgentSession, FunctionTool, function_tool, room_io
 from livekit.agents.voice.speech_handle import SpeechHandle
 from livekit.plugins.google.realtime import AvatarSession, RealtimeModel
 
@@ -147,6 +147,10 @@ class _ServerScript:
     turn_complete_delay: float = 0.4
     # how much faster than real time a reply's media is sent
     speedup: int = 1
+    # seconds into the first reply at which the model calls a tool. As on Vertex, the
+    # sentence goes on after the call, the turn ends after it, and the model answers the
+    # tool result in a new turn
+    tool_call_at: float | None = None
 
 
 class _FakeLive:
@@ -164,6 +168,8 @@ class _FakeLive:
         self._quiet = 0
         self._after_speech: list[tuple[int, Callable[[], None]]] = []
         self._barge_in_left: int | None = None
+        self._tool_called = False
+        self.tool_responses = 0
         self.log: list[tuple[float, str, float | None]] = []
         self._pump = asyncio.create_task(self._run(), name="fake-gemini-avatar")
 
@@ -177,7 +183,8 @@ class _FakeLive:
         pass
 
     async def send_tool_response(self, **kwargs: object) -> None:
-        pass
+        self.tool_responses += 1
+        self._queue_reply()
 
     async def send_context_update(self, **kwargs: object) -> None:
         pass
@@ -245,6 +252,15 @@ class _FakeLive:
             self._quiet += 1
             return
         self._speech_left -= 1
+        call_at = self._script.tool_call_at
+        spoken = round(reply.seconds * _FPS) - self._speech_left
+        if call_at is not None and not self._tool_called and spoken >= call_at * _FPS:
+            self._tool_called = True
+            self.log.append((time.monotonic(), "tool_call", None))
+            call = types.FunctionCall(id="call-1", name="lookup", args={})
+            self._out.put_nowait(
+                types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[call]))
+            )
         if self._barge_in_left is not None:
             self._barge_in_left -= 1
             if self._barge_in_left <= 0:
@@ -511,7 +527,12 @@ class _ErrorLog(logging.Handler):
 
 @contextlib.asynccontextmanager
 async def _agent(
-    setup: _Setup, monkeypatch: pytest.MonkeyPatch, *, greet: bool = False, **script: object
+    setup: _Setup,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    greet: bool = False,
+    tools: list[FunctionTool] | None = None,
+    **script: object,
 ) -> AsyncIterator[_Harness]:
     from google.genai.live import AsyncLive
 
@@ -560,11 +581,15 @@ async def _agent(
         if setup.order == "avatar_first":
             await avatar.start(session, room=agent_room)
             await session.start(
-                Agent(instructions="test"), room=agent_room, room_options=room_options
+                Agent(instructions="test", tools=tools or []),
+                room=agent_room,
+                room_options=room_options,
             )
         else:
             await session.start(
-                Agent(instructions="test"), room=agent_room, room_options=room_options
+                Agent(instructions="test", tools=tools or []),
+                room=agent_room,
+                room_options=room_options,
             )
             await avatar.start(session, room=agent_room)
 
@@ -824,6 +849,44 @@ async def test_user_barge_in_silences_the_reply_and_the_answer_plays(
             f"first after the barge-in at {stopped_at:.3f}: {late} {[round(t, 3) for log in h.listener.tracks.values() for t in _tone_times(log, first) if t >= stopped_at]}"
         )
         assert h.listener.heard(second) == ["avatar_audio"]
+
+
+@_matrix("setup", _SETUPS, _REPRESENTATIVE)
+async def test_a_tool_called_mid_sentence_runs_and_its_answer_plays(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Vertex a tool call arrives while the sentence announcing it is still being
+    delivered. That speech must not read as a new reply, which would interrupt the speech
+    running the tool and cancel it."""
+    finished: list[str] = []
+
+    @function_tool
+    async def lookup() -> str:
+        """Look up the weather."""
+        await asyncio.sleep(0.5)
+        finished.append("lookup")
+        return "18 degrees"
+
+    first, answer = _REPLY_TONES[:2]
+    # the call 1 s into a 3 s sentence leaves 2 s of it to deliver, as in a Vertex capture;
+    # the answer starts 1 s after the turn ends
+    async with _agent(
+        setup, monkeypatch, tools=[lookup], reply_seconds=3.0, tool_call_at=1.0, gap=1.0
+    ) as h:
+        handle = await h.reply()
+        await h.listener.wait_until_heard(first)
+        await _finished(handle)
+        heard_at = await h.listener.wait_until_heard(answer)
+        await asyncio.sleep(_LATENCY)
+
+        assert not handle.interrupted
+        assert finished == ["lookup"]
+        assert h.live.tool_responses == 1
+        # the whole sentence plays, and the answer after it
+        called_at = next(t for t, kind, _ in h.live.log if kind == "tool_call")
+        assert h.listener.heard(first, after=called_at + 1.5) == ["avatar_audio"]
+        assert h.listener.heard(answer) == ["avatar_audio"]
+        assert heard_at > called_at + 2.0
 
 
 @_matrix("setup", _SETUPS, _REPRESENTATIVE)
