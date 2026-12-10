@@ -548,20 +548,23 @@ def hyphenate_word(word: str) -> list[str]:
         return _get_hyphenator().hyphenate_word(word)
 
     # split Hangul into its syllables and hyphenate the other runs (e.g. "GPT" in
-    # "GPT를") as usual. A run without letters or digits, like punctuation, is not a
-    # syllable: it stays on the piece next to it
+    # "GPT를") as usual. A piece without letters or digits, like punctuation, is not
+    # a syllable: it stays on the piece next to it. The English hyphenator can return
+    # such a piece too ("print()" gives "print" and "()"), so the rule applies to its
+    # output as well
     pieces: list[str] = []
     prefix = ""
     for run in re.findall(r"[\uac00-\ud7a3]|[^\uac00-\ud7a3]+", word):
-        if not any(c.isalnum() for c in run):
-            if pieces:
-                pieces[-1] += run
-            else:
-                prefix += run
-            continue
-
         run_pieces = [run] if len(run) == 1 else _get_hyphenator().hyphenate_word(run)
-        run_pieces[0] = prefix + run_pieces[0]
-        prefix = ""
-        pieces.extend(run_pieces)
+        for piece in run_pieces:
+            if not any(c.isalnum() for c in piece):
+                if pieces:
+                    pieces[-1] += piece
+                else:
+                    prefix += piece
+                continue
+            pieces.append(prefix + piece)
+            prefix = ""
+    if prefix:
+        pieces.append(prefix)
     return pieces

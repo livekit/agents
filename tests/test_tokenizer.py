@@ -585,5 +585,8 @@ def test_hyphenate_korean_word_by_syllable():
     assert basic.hyphenate_word('"정말') == ['"정', "말"]
     # a Latin run inside a Korean word is hyphenated as before
     assert basic.hyphenate_word("communication을") == ["com", "mu", "ni", "ca", "tion", "을"]
-    for word in ("안녕하세요", "좋네요!", '"정말', "communication을", "GPT-5는"):
+    # the English hyphenator splits "print()" into "print" and "()": the parentheses
+    # add no syllable either
+    assert basic.hyphenate_word(" print()는") == [" print()", "는"]
+    for word in ("안녕하세요", "좋네요!", '"정말', "communication을", "GPT-5는", " print()는"):
         assert "".join(basic.hyphenate_word(word)) == word
