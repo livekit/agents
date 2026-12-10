@@ -655,14 +655,12 @@ class SpeechStreamv2(stt.SpeechStream):
             # RequestInfo carries the request headers, so chaining this error or
             # formatting it puts the API key in the exception repr (#6739).
             message = e.message
-            if e.status == 400:
-                # an unpublished or malformed model version (e.g. `-v1`) is rejected
-                # at handshake, and aiohttp's message alone doesn't say why
+            if e.status == 400 and _pins_version(self._opts.model):
+                # an unpublished version (e.g. `-v1`) is one cause of a 400, not the
+                # only one, so name it as a possibility rather than the diagnosis
                 message = (
-                    f"deepgram rejected the connection (400: {e.message}) for model "
-                    f"'{self._opts.model}'. Check the model name and options: use a bare "
-                    "name such as 'flux-general-en' or an exact published version such "
-                    "as 'flux-general-en-v1.5'"
+                    f"{e.message} (model '{self._opts.model}' pins a version; if that "
+                    "version is not published, deepgram rejects the connection with a 400)"
                 )
             raise APIStatusError(
                 message=message, status_code=e.status, request_id=None, body=None
@@ -839,6 +837,12 @@ def _language_hint_applies(model: V2Models | str) -> bool:
     one sends it again.
     """
     return model == "flux-general-multi" or model.startswith("flux-general-multi-")
+
+
+def _pins_version(model: str) -> bool:
+    """True when the model name ends in a version suffix such as `-v1.5` (or a malformed `-v1`)."""
+    suffix = model.rpartition("-")[2]
+    return suffix.startswith("v") and suffix[1:2].isdigit()
 
 
 def _validate_tags(tags: list[str]) -> list[str]:

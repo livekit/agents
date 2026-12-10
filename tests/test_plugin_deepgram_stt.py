@@ -355,6 +355,47 @@ async def test_flux_handshake_400_names_the_model_and_is_not_retried():
     assert err.__cause__ is None and err.__suppress_context__
 
 
+@pytest.mark.parametrize("model", ["flux-general-en", "flux-general-multi"])
+async def test_flux_handshake_400_on_bare_model_keeps_server_message(model):
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    from livekit.agents import APIStatusError
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    # e.g. an unsupported language_hint code: the model name is fine, so the
+    # error must not point the user at it
+    url = URL(f"wss://api.deepgram.com/v2/listen?model={model}")
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Token secret-api-key"}))
+
+    class _RejectingSession:
+        closed = False
+
+        async def ws_connect(self, url_: str, **kwargs):
+            raise aiohttp.WSServerHandshakeError(
+                aiohttp.RequestInfo(url, "GET", headers, url),
+                (),
+                status=400,
+                message="Invalid response status",
+            )
+
+    stream = _make_flux_stream(language_hint=["xx"])
+    stream._opts.model = model
+    stream._session = _RejectingSession()
+    stream._api_key = "secret-api-key"
+    stream._conn_options = SimpleNamespace(timeout=5.0)
+    stream._live_config = SpeechStreamv2._live_config.__get__(stream)
+
+    with pytest.raises(APIStatusError) as exc_info:
+        await SpeechStreamv2._connect_ws(stream)
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert err.message == "Invalid response status"
+    assert "secret-api-key" not in repr(err)
+
+
 class _LiveWS:
     """Records what the send loop writes. receive() parks so recv_task stays alive."""
 
