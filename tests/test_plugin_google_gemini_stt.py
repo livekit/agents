@@ -561,6 +561,7 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
         # a period before a digit is part of the number
         ("Take 5 mg.", "Take .5 mg.", ".5"),
         ("Use NET.", "Use .NET.", ".NET."),
+        ("Use a factor (5).", "Use a factor (.5).", "(.5)."),
         ("and then", "...and then", ""),
         # Khmer and Burmese append per syllable, stacked consonants included
         (
