@@ -310,13 +310,16 @@ async def test_error_event_fails_only_its_stream(tts, session, after_audio):
     ("ending", "logged"),
     [
         (lambda c: [_done(c), _error(c, "internal_error", 500)], []),
-        (lambda c: [{"type": "error"}, _done(c)], ["Plivo error None: None"]),
+        (lambda c: [{"type": "error"}, _done(c)], [("error", None, None)]),
         (
-            lambda c: [{"type": "warning", "context_id": c, "code": "w", "message": "x"}, _done(c)],
-            ["Plivo warning w: x"],
+            lambda c: (
+                [{"type": "warning", "context_id": c, "code": "w", "message": "x"}] * 2
+                + [{"type": "error", "code": "w"}, _done(c)]
+            ),
+            [("warning", "w", "x"), ("error", "w", None)],
         ),
     ],
-    ids=["second end event", "no context, code or message", "warning"],
+    ids=["second end event", "no context, code or message", "a warning twice, an error"],
 )
 async def test_unexpected_event_ends_no_stream(tts, session, caplog, ending, logged):
     other = await _open(tts, session, "Other.")
@@ -324,7 +327,10 @@ async def test_unexpected_event_ends_no_stream(tts, session, caplog, ending, log
     assert await _speak(tts, "Hello.") == "Hello."
     other.end_input()
     assert (await _spoken(other))[0] == "Other."
-    assert [r.getMessage() for r in caplog.records if r.name == "livekit.plugins.plivo"] == logged
+    records = [r for r in caplog.records if r.name == "livekit.plugins.plivo"]
+    assert all(r.getMessage() == "Plivo sent a warning or an error" for r in records)
+    fields = [(r.plivo_event_type, r.plivo_code, getattr(r, "lk.pii.event")) for r in records]
+    assert [(kind, code, event.get("message")) for kind, code, event in fields] == logged
 
 
 async def test_long_text_goes_in_several_messages(tts, session):
@@ -537,10 +543,10 @@ async def test_failed_connect(tts, session, batch, fails, error, connects):
 async def test_failed_prewarm_is_logged(tts, session, caplog):
     session.connect = UNAUTHORIZED
     tts.prewarm()
-    await wait_until(lambda: caplog.records)
-    (logged,) = [r.getMessage() for r in caplog.records if r.name == "livekit.plugins.plivo"]
-    assert logged.startswith("failed to prewarm Plivo connection: ")
-    assert "status_code=401" in logged and "request_id=1" in logged
+    await wait_until(lambda: any(r.name == "livekit.plugins.plivo" for r in caplog.records))
+    (logged,) = [r for r in caplog.records if r.name == "livekit.plugins.plivo"]
+    assert logged.getMessage() == "failed to prewarm Plivo connection"
+    assert "status_code=401" in getattr(logged, "lk.pii.error")
 
 
 @pytest.mark.parametrize("timeout", [2, 12])

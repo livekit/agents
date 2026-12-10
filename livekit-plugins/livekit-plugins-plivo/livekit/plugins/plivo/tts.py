@@ -37,6 +37,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
@@ -342,7 +343,10 @@ class TTS(tts.TTS):
                 with _api_errors():
                     await self._current_connection(DEFAULT_API_CONNECT_OPTIONS.timeout)
             except APIError as e:
-                logger.warning("failed to prewarm Plivo connection: %s", e)
+                logger.warning(
+                    "failed to prewarm Plivo connection",
+                    extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+                )
 
         if self._prewarm_task is None or self._prewarm_task.done():
             self._prewarm_task = asyncio.create_task(_prewarm())
@@ -542,6 +546,7 @@ class _Connection:
         # the last message, when it is an error with no context: the reason the connection
         # closes next, such as an account with no credit
         self._error: dict[str, Any] | None = None
+        self._logged: set[tuple[str, str | None]] = set()
         loop = asyncio.get_running_loop()
         self._received = loop.time()
         self._send_ch = utils.aio.Chan[str]()
@@ -592,7 +597,7 @@ class _Connection:
         if silent < DEAD_LIMIT:
             self._watchdog = asyncio.get_running_loop().call_later(DEAD_LIMIT - silent, self._watch)
         else:
-            logger.warning("Plivo connection silent for %.0f s: closing it", silent)
+            logger.warning("Plivo connection went silent; closing it", extra={"silent_s": silent})
             self.close()
 
     def open_context(
@@ -628,7 +633,7 @@ class _Connection:
             async for message in self._send_ch:
                 await self._ws.send_str(message)
         except ConnectionError:
-            logger.exception("failed to send a message to Plivo")
+            logger.debug("failed to send a message to Plivo; closing the connection", exc_info=True)
             self.close()
 
     async def _recv_loop(self) -> None:
@@ -654,7 +659,7 @@ class _Connection:
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     self._on_event(msg.json())
         except Exception:
-            logger.exception("failed to read a message from Plivo")
+            logger.exception("failed to read a message from Plivo; closing the connection")
         finally:
             self._closing = True  # a close() from here on must not cut this close
             self._end()
@@ -670,12 +675,22 @@ class _Connection:
     def _on_event(self, event: dict[str, Any]) -> None:
         """Route an event to its context.
 
-        A warning, or an error with no context, is logged. Such an error is also kept as the reason
-        when the connection closes next.
+        A warning, or an error with no context, is logged once for each type and code on a
+        connection: the API warns on each message past a context's limit. Such an error is also
+        kept as the reason when the connection closes next.
         """
         if event["type"] == "warning" or "context_id" not in event:
-            message = f"Plivo {event['type']} {event.get('code')}: {event.get('message')}"
-            logger.warning(message, extra={"lk.pii.event": event})
+            code = event.get("code")
+            if (event["type"], code) not in self._logged:
+                self._logged.add((event["type"], code))
+                logger.warning(
+                    "Plivo sent a warning or an error",
+                    extra={
+                        "plivo_event_type": event["type"],
+                        "plivo_code": code,
+                        "lk.pii.event": event,
+                    },
+                )
             if event["type"] == "error":
                 self._error = event
         elif (context := self._contexts.get(event["context_id"])) is None or context.ended.done():
