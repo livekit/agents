@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
-from dataclasses import dataclass
-from typing import Any
+import os
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from websockets.exceptions import ConnectionClosed
 
@@ -47,6 +49,17 @@ from ..log import logger
 DEFAULT_MODEL = "gemini-3.5-transcribe-live"
 DEFAULT_SAMPLE_RATE = 16000
 
+TranscriptionMode = Literal["verbatim", "smart"]
+
+# google-genai defaults the Gemini API to v1, where Live transcription isn't served: a
+# connect there fails with a bare 404 on the websocket handshake.
+GEMINI_API_VERSION = "v1beta"
+
+# Usage is reported at each final, and also once this much audio goes unreported, so a
+# long stretch without a final (silence before the session ends) isn't held back until
+# teardown, when the session may no longer be listening for metrics.
+MAX_UNREPORTED_AUDIO = 5.0
+
 
 def _is_session_duration_close(e: BaseException) -> bool:
     """True when the socket closed because a session hit its duration cap.
@@ -60,6 +73,37 @@ def _is_session_duration_close(e: BaseException) -> bool:
     return "GoAway" in text or "session duration" in text
 
 
+# Sentence punctuation and quotes only: symbols such as "+", "#" and "-" change what a
+# word means ("C++" vs "C#", "-5" vs "5"), so they stay part of it.
+_SENTENCE_PUNCTUATION = ".,;:!?\"'()[]"
+
+
+def _word_key(word: str) -> str:
+    # the model re-punctuates and re-cases as the document grows ("flight." becomes
+    # "flight to Paris."), so words are matched without either
+    return word.strip(_SENTENCE_PUNCTUATION).casefold()
+
+
+def _smart_turn_text(previous: str, document: str) -> str:
+    """The words a smart-mode document gained in the latest turn.
+
+    In smart mode every finalized ``input_transcription`` is the whole document so far,
+    not the turn, and a voice edit can rewrite earlier text. A turn-based STT can only
+    report what changed, so this diffs the two documents word by word and returns the
+    inserted and replacement words, as written in the new document. An edit that only
+    deleted text adds nothing.
+    """
+    old, new = previous.split(), document.split()
+    matcher = difflib.SequenceMatcher(
+        a=[_word_key(w) for w in old], b=[_word_key(w) for w in new], autojunk=False
+    )
+    return " ".join(
+        " ".join(new[j1:j2])
+        for tag, _, _, j1, j2 in matcher.get_opcodes()
+        if tag in ("insert", "replace")
+    )
+
+
 @dataclass
 class _STTOptions:
     model: str
@@ -67,9 +111,75 @@ class _STTOptions:
     language_codes: list[str] | None
     custom_vocabulary: list[str] | None
     sample_rate: int
-    vertexai: bool | None
-    project: str | None
-    location: str | None
+    mode: TranscriptionMode | None = None
+
+
+def _build_client(
+    *,
+    api_key: str | None,
+    vertexai: bool | None,
+    credentials: Any | None,
+    credentials_path: str | None,
+    project: str | None,
+    location: str | None,
+    http_options: Any | None,
+) -> Client:
+    creds = None
+    if credentials:
+        if isinstance(credentials, str):
+            from google.oauth2 import service_account
+
+            json_account_info = json.loads(credentials)
+            project = project or json_account_info.get("project_id")
+            creds = service_account.Credentials.from_service_account_info(  # type: ignore[no-untyped-call]
+                json_account_info,
+                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            )
+        else:
+            creds = credentials
+    elif credentials_path:
+        from google.oauth2 import service_account
+
+        with open(credentials_path) as f:
+            json_account_info = json.load(f)
+            project = project or json_account_info.get("project_id")
+        creds = service_account.Credentials.from_service_account_file(  # type: ignore[no-untyped-call]
+            credentials_path,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
+
+    is_enterprise = vertexai
+    if is_enterprise is None:
+        if api_key is not None:
+            is_enterprise = False
+        elif creds or project or location:
+            is_enterprise = True
+
+    client_kwargs: dict[str, Any] = {"api_key": api_key, "http_options": http_options}
+    if is_enterprise:
+        client_kwargs["enterprise"] = True
+        if project:
+            client_kwargs["project"] = project
+        client_kwargs["location"] = location or "global"
+        if creds:
+            client_kwargs["credentials"] = creds
+
+    client = Client(**client_kwargs)
+    # The SDK can also pick Vertex from the environment (GOOGLE_GENAI_USE_VERTEXAI), so the
+    # client says which backend it chose; Vertex builds its own versioned path. A version
+    # the caller chose wins: in http_options, or GOOGLE_GENAI_API_VERSION (a blank one
+    # leaves the SDK on v1, so it doesn't count).
+    options = types.HttpOptions.model_validate(http_options or {})
+    if (
+        not client.vertexai
+        and not options.api_version
+        and not os.environ.get("GOOGLE_GENAI_API_VERSION")
+    ):
+        client_kwargs["http_options"] = options.model_copy(
+            update={"api_version": GEMINI_API_VERSION}
+        )
+        client = Client(**client_kwargs)
+    return client
 
 
 class STT(stt.STT):
@@ -80,6 +190,7 @@ class STT(stt.STT):
         language: LanguageCode | str | None = "en-US",
         language_codes: list[str] | None = None,
         custom_vocabulary: list[str] | None = None,
+        mode: TranscriptionMode | None = None,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         vertexai: NotGivenOr[bool] = NOT_GIVEN,
@@ -100,6 +211,15 @@ class STT(stt.STT):
                 empty list, to let the model detect the language.
             custom_vocabulary: Up to 1000 terms that bias recognition -- names, acronyms
                 and jargon the model would otherwise mishear.
+            mode: "verbatim" transcribes exactly what was said, disfluencies included.
+                "smart" returns a cleaned-up transcript with fillers and false starts
+                removed, and turns on voice editing ("actually, change Paris to Rome").
+                Unset leaves it to the model, which defaults to verbatim. In smart mode
+                each final from the model is the whole document so far, so this STT
+                reports the words the turn added or rewrote, and puts the full document
+                in the final's ``metadata["document"]``. An edit that only deletes text
+                arrives as a final with empty text and the new document. The document
+                starts over when the Live session reconnects, e.g. at its duration limit.
             sample_rate: Sample rate in Hz. Defaults to 16000.
             api_key: Optional Gemini API key. If not set, uses environment variables.
             vertexai: Whether to use Vertex AI backend.
@@ -125,15 +245,19 @@ class STT(stt.STT):
             language_codes=language_codes,
             custom_vocabulary=custom_vocabulary,
             sample_rate=sample_rate,
-            vertexai=vertexai if is_given(vertexai) else None,
-            project=project if is_given(project) else None,
-            location=location if is_given(location) else None,
+            mode=mode,
         )
 
-        self._api_key = api_key if is_given(api_key) else None
-        self._credentials = credentials
-        self._credentials_path = credentials_path
-        self._http_options = http_options
+        # one client for every stream, rather than one per connection
+        self._client = _build_client(
+            api_key=api_key if is_given(api_key) else None,
+            vertexai=vertexai if is_given(vertexai) else None,
+            credentials=credentials,
+            credentials_path=credentials_path,
+            project=project if is_given(project) else None,
+            location=location if is_given(location) else None,
+            http_options=http_options,
+        )
 
     @property
     def model(self) -> str:
@@ -151,26 +275,9 @@ class STT(stt.STT):
     ) -> RecognizeStream:
         opts = self._opts
         if is_given(language):
-            opts = _STTOptions(
-                model=self._opts.model,
-                language=LanguageCode(language),
-                language_codes=self._opts.language_codes,
-                custom_vocabulary=self._opts.custom_vocabulary,
-                sample_rate=self._opts.sample_rate,
-                vertexai=self._opts.vertexai,
-                project=self._opts.project,
-                location=self._opts.location,
-            )
+            opts = replace(self._opts, language=LanguageCode(language))
 
-        return RecognizeStream(
-            stt=self,
-            opts=opts,
-            conn_options=conn_options,
-            api_key=self._api_key,
-            credentials=self._credentials,
-            credentials_path=self._credentials_path,
-            http_options=self._http_options,
-        )
+        return RecognizeStream(stt=self, opts=opts, conn_options=conn_options)
 
     async def _recognize_impl(
         self,
@@ -181,6 +288,10 @@ class STT(stt.STT):
     ) -> stt.SpeechEvent:
         raise NotImplementedError("Gemini STT only supports streaming recognition")
 
+    async def aclose(self) -> None:
+        await self._client.aio.aclose()
+        await super().aclose()
+
 
 class RecognizeStream(stt.RecognizeStream):
     def __init__(
@@ -189,66 +300,33 @@ class RecognizeStream(stt.RecognizeStream):
         stt: STT,
         opts: _STTOptions,
         conn_options: APIConnectOptions,
-        api_key: str | None,
-        credentials: Any | None,
-        credentials_path: str | None,
-        http_options: Any | None,
     ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        self._client = stt._client
         self._opts = opts
-        self._api_key = api_key
-        self._credentials = credentials
-        self._credentials_path = credentials_path
-        self._http_options = http_options
+        # seconds of audio sent since the last RECOGNITION_USAGE event
+        self._unreported_audio = 0.0
+        # smart mode: the last document final, to work out what the next turn changed.
+        # Kept here rather than in _receive_loop, which runs once per turn.
+        self._document = ""
+
+    def _report_usage(self) -> None:
+        """Report the audio sent since the last report, once per turn rather than per frame.
+
+        Live transcription returns no token counts, so usage is the audio duration.
+        """
+        if self._unreported_audio <= 0:
+            return
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.RECOGNITION_USAGE,
+                alternatives=[],
+                recognition_usage=stt.RecognitionUsage(audio_duration=self._unreported_audio),
+            )
+        )
+        self._unreported_audio = 0.0
 
     async def _run(self) -> None:
-        creds = None
-        project_id = self._opts.project
-
-        if self._credentials:
-            if isinstance(self._credentials, str):
-                from google.oauth2 import service_account
-
-                json_account_info = json.loads(self._credentials)
-                project_id = project_id or json_account_info.get("project_id")
-                creds = service_account.Credentials.from_service_account_info(  # type: ignore[no-untyped-call]
-                    json_account_info,
-                    scopes=["https://www.googleapis.com/auth/cloud-platform"],
-                )
-            else:
-                creds = self._credentials
-        elif self._credentials_path:
-            from google.oauth2 import service_account
-
-            with open(self._credentials_path) as f:
-                json_account_info = json.load(f)
-                project_id = project_id or json_account_info.get("project_id")
-            creds = service_account.Credentials.from_service_account_file(  # type: ignore[no-untyped-call]
-                self._credentials_path,
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
-            )
-
-        is_enterprise = self._opts.vertexai
-        if is_enterprise is None:
-            if self._api_key is not None:
-                is_enterprise = False
-            elif creds or project_id or self._opts.location:
-                is_enterprise = True
-
-        client_kwargs: dict[str, Any] = {
-            "api_key": self._api_key,
-            "http_options": self._http_options,
-        }
-        if is_enterprise:
-            client_kwargs["enterprise"] = True
-            if project_id:
-                client_kwargs["project"] = project_id
-            client_kwargs["location"] = self._opts.location or "global"
-            if creds:
-                client_kwargs["credentials"] = creds
-
-        client = Client(**client_kwargs)
-
         lang_codes = self._opts.language_codes
         if lang_codes is None and self._opts.language:
             lang_codes = [str(self._opts.language)]
@@ -260,6 +338,11 @@ class RecognizeStream(stt.RecognizeStream):
         input_audio_transcription = types.AudioTranscriptionConfig(
             language_codes=lang_codes or [],
             custom_vocabulary=self._opts.custom_vocabulary or None,
+            mode=(
+                types.AudioTranscriptionConfigMode(self._opts.mode.upper())
+                if self._opts.mode
+                else None
+            ),
         )
 
         config = types.LiveConnectConfig(
@@ -267,8 +350,12 @@ class RecognizeStream(stt.RecognizeStream):
             input_audio_transcription=input_audio_transcription,
         )
 
+        # a new Live session starts a new smart-mode document
+        self._document = ""
         try:
-            async with client.aio.live.connect(model=self._opts.model, config=config) as session:
+            async with self._client.aio.live.connect(
+                model=self._opts.model, config=config
+            ) as session:
                 drain_started = asyncio.Event()
                 final_required = asyncio.Event()
 
@@ -283,13 +370,17 @@ class RecognizeStream(stt.RecognizeStream):
                         if not completed:
                             raise APIConnectionError("Gemini STT connection closed unexpectedly")
 
-                await self._run_connection_tasks(
-                    asyncio.create_task(send()),
-                    asyncio.create_task(receive()),
-                    drain_started=drain_started,
-                    require_completion=final_required,
-                    drain_quiet_timeout=2.0,
-                )
+                try:
+                    await self._run_connection_tasks(
+                        asyncio.create_task(send()),
+                        asyncio.create_task(receive()),
+                        drain_started=drain_started,
+                        require_completion=final_required,
+                        drain_quiet_timeout=2.0,
+                    )
+                finally:
+                    # audio after the last final, e.g. trailing silence or a dropped session
+                    self._report_usage()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the
@@ -337,19 +428,29 @@ class RecognizeStream(stt.RecognizeStream):
                             mime_type=f"audio/pcm;rate={sample_rate}",
                         )
                     )
+                    self._unreported_audio += data.duration
+                    if self._unreported_audio >= MAX_UNREPORTED_AUDIO:
+                        self._report_usage()
             elif isinstance(data, self._FlushSentinel):
                 pass
 
-    def _speech_event(
+    def _send(
         self,
         event_type: stt.SpeechEventType,
         text: str,
         language: LanguageCode,
-    ) -> stt.SpeechEvent:
-        return stt.SpeechEvent(
-            type=event_type,
-            alternatives=[stt.SpeechData(language=language, text=text, confidence=1.0)],
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=event_type,
+                alternatives=[
+                    stt.SpeechData(language=language, text=text, confidence=1.0, metadata=metadata)
+                ],
+            )
         )
+        if event_type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+            self._report_usage()
 
     async def _receive_loop(
         self, session: Any, *, final_required: asyncio.Event | None = None
@@ -364,6 +465,9 @@ class RecognizeStream(stt.RecognizeStream):
         #   input_transcription - the finalized, authoritative transcript, emitted once the
         #     speech turn ends. One per turn, so a session yields several.
         # See https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
+        # In smart mode each final is the whole document so far (voice editing), so the
+        # last one is kept (self._document) to work out what the next turn changed.
+        smart = self._opts.mode == "smart"
         pending_interim = ""
         lang = default_lang
 
@@ -385,9 +489,7 @@ class RecognizeStream(stt.RecognizeStream):
                         if final_required is not None:
                             final_required.set()
                         pending_interim = text
-                        self._event_ch.send_nowait(
-                            self._speech_event(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
-                        )
+                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
 
                 if transcription := getattr(sc, "input_transcription", None):
                     if final_required is not None:
@@ -397,25 +499,38 @@ class RecognizeStream(stt.RecognizeStream):
                     if code := getattr(transcription, "language_code", None):
                         # the model detects the language when no hints are configured
                         lang = LanguageCode(code)
-                    if text := (transcription.text or "").strip():
+                    text = (transcription.text or "").strip()
+                    metadata = None
+                    if smart:
+                        # a voice edit that clears the document leaves `text` unset
+                        metadata = {"document": text}
+                        previous, self._document = self._document, text
+                        text = _smart_turn_text(previous, text)
+                        # the interim was the spoken instruction, not the result
                         pending_interim = ""
-                        self._event_ch.send_nowait(
-                            self._speech_event(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang)
-                        )
+                        if not text and self._document != previous:
+                            # An edit that only deleted text still changed the document,
+                            # so it's delivered as an empty final. The empty interim first
+                            # clears the spoken instruction, which a consumer would
+                            # otherwise commit as the user's turn.
+                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                            lang = default_lang
+                    if text:
+                        pending_interim = ""
+                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
                         lang = default_lang
 
-                # a turn that produced only interims would otherwise be dropped
+                # a turn that produced only interims would otherwise be dropped. Not in
+                # smart mode: there the interim is the spoken instruction ("delete that"),
+                # and the document final carries the result.
                 if getattr(sc, "generation_complete", False) or getattr(sc, "turn_complete", False):
                     if final_required is not None:
                         final_required.clear()
                     completed = True
                     self._mark_provider_progress()
-                    if pending_interim:
-                        self._event_ch.send_nowait(
-                            self._speech_event(
-                                stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang
-                            )
-                        )
+                    if pending_interim and not smart:
+                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
                         pending_interim = ""
                     lang = default_lang
 

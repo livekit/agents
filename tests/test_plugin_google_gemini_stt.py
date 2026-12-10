@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -127,7 +128,9 @@ def _frame() -> rtc.AudioFrame:
     )
 
 
-async def _drain(messages: list[_Message], *, complete: bool = True) -> list[stt.SpeechEvent]:
+async def _drain(
+    messages: list[_Message], *, complete: bool = True, **stt_kwargs: Any
+) -> list[stt.SpeechEvent]:
     """Run a stream against a scripted set of Live API messages."""
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         mock_client = MagicMock()
@@ -152,7 +155,7 @@ async def _drain(messages: list[_Message], *, complete: bool = True) -> list[stt
 
         mock_session.receive = MagicMock(side_effect=receive)
 
-        google_stt = STT(api_key="test-key")
+        google_stt = STT(api_key="test-key", **stt_kwargs)
         stream = google_stt.stream()
         stream.push_frame(_frame())
         stream.end_input()
@@ -354,8 +357,257 @@ async def test_provider_progress_resets_retries_without_transcript(turn_complete
             yield _Message(_ServerContent(turn_complete=turn_complete))
 
     stream = RecognizeStream.__new__(RecognizeStream)
-    stream._opts = SimpleNamespace(language="en-US")
+    stream._opts = SimpleNamespace(language="en-US", mode=None)
     stream._on_provider_progress = None
     stream._num_retries = 2
     await stream._receive_loop(Session())
     assert stream._num_retries == expected_retries
+
+
+def _one_turn(*, delay: float = 0.0):  # type: ignore[no-untyped-def]
+    """A Live session that completes one empty turn, then stays open (receive() runs
+    once per turn)."""
+    calls = 0
+
+    async def receive():  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            await asyncio.Future()
+        await asyncio.sleep(delay)
+        yield _Message(_ServerContent(turn_complete=True))
+
+    return receive
+
+
+async def test_smart_mode_is_sent_to_the_live_session() -> None:
+    from google.genai import types
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+
+        mock_session.receive = MagicMock(side_effect=_one_turn())
+
+        stream = STT(mode="smart", api_key="k").stream()
+        stream.push_frame(_frame())
+        stream.end_input()
+        _ = [event async for event in stream]
+
+    transcription = mock_client.aio.live.connect.call_args.kwargs[
+        "config"
+    ].input_audio_transcription
+    assert transcription.mode == types.AudioTranscriptionConfigMode.SMART
+
+
+async def test_smart_live_finals_report_only_what_each_turn_changed() -> None:
+    """In smart mode every final is the whole document so far, not the turn."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("book a flight"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Book a flight."))),
+            _Message(_ServerContent(turn_complete=True)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("to paris"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Book a flight to Paris."))),
+            _Message(_ServerContent(turn_complete=True)),
+            # "delete to Paris": a deletion adds no words, but the document changed
+            _Message(_ServerContent(interim_input_transcription=_Transcription("delete that"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Book a flight."))),
+            _Message(_ServerContent(turn_complete=True)),
+            # "clear it": a cleared document leaves the text unset
+            _Message(_ServerContent(interim_input_transcription=_Transcription("clear it"))),
+            _Message(_ServerContent(input_transcription=_Transcription(None))),
+            _Message(_ServerContent(turn_complete=True)),
+        ],
+        mode="smart",
+    )
+
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert [e.alternatives[0].text for e in finals] == ["Book a flight.", "to Paris.", "", ""]
+    assert [e.alternatives[0].metadata for e in finals] == [
+        {"document": "Book a flight."},
+        {"document": "Book a flight to Paris."},
+        {"document": "Book a flight."},
+        {"document": ""},
+    ]
+
+    # the spoken instruction is cleared before each deletion's final, so a consumer
+    # doesn't commit "delete that" as the user's turn
+    texts = [(e.type, e.alternatives[0].text) for e in events if e.alternatives]
+    for instruction in ("delete that", "clear it"):
+        i = texts.index((stt.SpeechEventType.INTERIM_TRANSCRIPT, instruction))
+        assert texts[i + 1] == (stt.SpeechEventType.INTERIM_TRANSCRIPT, "")
+        assert texts[i + 2] == (stt.SpeechEventType.FINAL_TRANSCRIPT, "")
+
+
+async def test_smart_mode_does_not_commit_the_spoken_instruction() -> None:
+    """In smart mode the interim is the instruction, so completion without a document
+    final must not turn it into the user's turn."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("delete that"))),
+            _Message(_ServerContent(turn_complete=True)),
+        ],
+        mode="smart",
+    )
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == []
+
+
+@pytest.mark.parametrize(
+    "previous, document, expected",
+    [
+        ("", "Book a flight.", "Book a flight."),
+        ("", ".NET is supported.", ".NET is supported."),
+        ("Book a flight.", "Book a flight to Paris.", "to Paris."),
+        ("Book a flight.", "Book a flight. To Paris.", "To Paris."),
+        ("Book a flight to Paris.", "Book a flight to Rome.", "Rome."),
+        ("I like Paris.", "I like Parisian.", "Parisian."),
+        ("The meeting is Monday in room 42.", "The meeting is Tuesday in room 42.", "Tuesday"),
+        ("Take notes. Send them.", "Take notes.", ""),
+        ("Hello world.", "Hello", ""),
+        ("Hello world.", "", ""),
+        # symbols that change a word's meaning are part of it
+        ("Use C++.", "Use C#.", "C#."),
+        ("The temperature is -5.", "The temperature is 5.", "5."),
+    ],
+)
+def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
+    from livekit.plugins.google.beta.gemini_stt import _smart_turn_text
+
+    assert _smart_turn_text(previous, document) == expected
+
+
+async def test_live_audio_is_reported_as_recognition_usage() -> None:
+    """Live returns no token counts, so usage is the audio sent: one report per final,
+    plus whatever was sent after the last one, adding up to the whole stream."""
+    from livekit.agents.metrics import STTMetrics
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+        sent = asyncio.Event()
+        mock_session.send_realtime_input.side_effect = lambda **_: sent.set()
+
+        turns = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal turns
+            turns += 1
+            if turns > 1:  # the session stays open after its one turn
+                await asyncio.Future()
+            await sent.wait()  # the final arrives after some audio has gone out
+            yield _Message(_ServerContent(input_transcription=_Transcription("hello")))
+            yield _Message(_ServerContent(turn_complete=True))
+
+        mock_session.receive = MagicMock(side_effect=receive)
+
+        google_stt = STT(api_key="test-key")
+        metrics: list[STTMetrics] = []
+        google_stt.on("metrics_collected", metrics.append)
+
+        stream = google_stt.stream()
+        for _ in range(3):
+            stream.push_frame(_frame())
+        stream.end_input()
+        events = [event async for event in stream]
+
+    usage = [e for e in events if e.type == stt.SpeechEventType.RECOGNITION_USAGE]
+    assert len(_texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT)) == 1
+    assert 1 <= len(usage) <= 2  # at the final, and the remainder at teardown
+    assert all(e.recognition_usage and e.recognition_usage.audio_duration > 0 for e in usage)
+    assert sum(e.recognition_usage.audio_duration for e in usage) == pytest.approx(0.03)
+
+    stt_metrics = [m for m in metrics if m.audio_duration > 0]
+    assert sum(m.audio_duration for m in stt_metrics) == pytest.approx(0.03)
+    assert all(
+        m.streamed and m.metadata and m.metadata.model_name == google_stt.model for m in stt_metrics
+    )
+
+
+async def test_live_usage_is_reported_during_long_silence() -> None:
+    """Audio with no final is reported every MAX_UNREPORTED_AUDIO seconds, not only at
+    teardown, when the session may have stopped listening for metrics."""
+    with (
+        patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls,
+        patch("livekit.plugins.google.beta.gemini_stt.MAX_UNREPORTED_AUDIO", 0.025),
+    ):
+        mock_client = MagicMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+
+        mock_session.receive = MagicMock(side_effect=_one_turn(delay=0.5))
+
+        stream = STT(api_key="k").stream()
+        for _ in range(6):
+            stream.push_frame(_frame())
+        stream.end_input()
+        events = [event async for event in stream]
+
+    usage = [e.recognition_usage.audio_duration for e in events if e.recognition_usage]
+    assert usage[0] == pytest.approx(0.03)  # reported mid-stream, before teardown
+    assert sum(usage) == pytest.approx(0.06)
+
+
+async def test_client_is_built_once_and_closed() -> None:
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        mock_client.aio.aclose = AsyncMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+
+        mock_session.receive = MagicMock(side_effect=_one_turn())
+
+        google_stt = STT(api_key="k")
+        for _ in range(2):
+            stream = google_stt.stream()
+            stream.push_frame(_frame())
+            stream.end_input()
+            _ = [event async for event in stream]
+        await google_stt.aclose()
+
+    assert client_cls.call_count == 1
+    assert mock_client.aio.live.connect.call_count == 2
+    mock_client.aio.aclose.assert_awaited_once()
+
+
+def _api_version(**stt_kwargs: Any) -> str | None:
+    """The api_version the Gemini API client is finally built with."""
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        client_cls.return_value.vertexai = False
+        STT(api_key="k", **stt_kwargs)
+    http_options = client_cls.call_args.kwargs["http_options"]
+    if http_options is None:
+        return None
+    if isinstance(http_options, dict):
+        return http_options.get("api_version")
+    return http_options.api_version
+
+
+def test_gemini_api_client_defaults_to_v1beta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """google-genai defaults to v1, where Live transcription 404s on the handshake."""
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    assert _api_version() == "v1beta"
+
+
+def test_a_chosen_api_version_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    assert _api_version(http_options={"api_version": "v1alpha"}) == "v1alpha"
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1alpha")
+    assert _api_version() is None  # left to the SDK, which reads the variable
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "")
+    assert _api_version() == "v1beta"  # blank leaves the SDK on v1, so it doesn't count
+
+
+def test_vertex_keeps_its_own_api_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        client_cls.return_value.vertexai = True
+        STT(vertexai=True, project="p", location="eu")
+    assert client_cls.call_count == 1
+    assert client_cls.call_args.kwargs["location"] == "eu"
