@@ -11,6 +11,7 @@ from livekit.agents.beta.workflows.confirm_action import ON_ENTER_INSTRUCTIONS
 from livekit.agents.llm import ChatContext, FunctionCall, FunctionCallOutput, FunctionToolCall
 
 from .fake_llm import FakeLLM, FakeLLMResponse
+from .fake_realtime import FakeRealtimeModel
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
 
@@ -74,6 +75,10 @@ async def test_the_action_runs_after_a_clear_yes() -> None:
 
     assert store.answers == [ConfirmActionResult(confirmed=True, reply="yes, go ahead")]
     assert store.cancelled == ["W1"]
+    said = [
+        i.text_content for i in store.chat_ctx.items if i.type == "message" and i.role == "user"
+    ]
+    assert said == ["cancel W1", "yes, go ahead"]
 
 
 async def test_a_reply_that_is_not_a_yes_leaves_the_action_undone() -> None:
@@ -108,7 +113,7 @@ async def test_a_reply_that_is_not_a_yes_leaves_the_action_undone() -> None:
     assert store.cancelled == []
 
 
-async def test_the_task_ends_unconfirmed_without_a_clear_answer() -> None:
+async def test_the_task_ends_unconfirmed_when_the_last_allowed_reply_gets_no_answer() -> None:
     llm = FakeLLM(
         fake_responses=[
             _reply("cancel W1", "", _tool_call("cancel_order", "c1", order_id="W1")),
@@ -122,11 +127,39 @@ async def test_the_task_ends_unconfirmed_without_a_clear_answer() -> None:
         await sess.start(store)
         await asyncio.wait_for(sess.run(user_input="cancel W1"), timeout=5.0)
         await asyncio.wait_for(sess.run(user_input="what time is it?"), timeout=5.0)
-        assert store.answers == []
-        await asyncio.wait_for(sess.run(user_input="the weather is nice"), timeout=5.0)
+        assert store.answers == [ConfirmActionResult(confirmed=False, reply="")]
 
-    assert store.answers == [ConfirmActionResult(confirmed=False, reply="")]
     assert store.cancelled == []
+
+
+async def test_a_realtime_model_is_refused_with_an_error() -> None:
+    errors: list[Exception] = []
+
+    class RealtimeStore(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="store")
+
+        @function_tool
+        async def cancel_order(self, ctx: RunContext, order_id: str) -> str:
+            """Cancel an order."""
+            try:
+                await ConfirmActionTask(f"cancel order {order_id}", llm=FakeRealtimeModel())
+            except RuntimeError as e:
+                errors.append(e)
+                return "not done"
+            return f"cancelled {order_id}"
+
+    llm = FakeLLM(
+        fake_responses=[
+            _reply("cancel W1", "", _tool_call("cancel_order", "c1", order_id="W1")),
+            _reply("not done", "I could not do that."),
+        ]
+    )
+    async with AgentSession(llm=llm) as sess:
+        await sess.start(RealtimeStore())
+        await asyncio.wait_for(sess.run(user_input="cancel W1"), timeout=5.0)
+
+    assert len(errors) == 1 and "realtime" in str(errors[0])
 
 
 def test_the_task_starts_from_the_spoken_conversation_only() -> None:

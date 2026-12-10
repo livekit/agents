@@ -49,8 +49,12 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
         chat_ctx: The conversation so far. When it shows that the user already agreed to
             exactly this action, the task records the yes without asking again. Only user and
             assistant messages are kept.
-        max_replies: How many user replies the task waits for a clear answer. After that,
-            it ends with ``confirmed=False``.
+        max_replies: How many user replies the task waits for a clear answer. The model must
+            record an answer on the last one; if it does not, the task ends with
+            ``confirmed=False``.
+
+    The task needs a speech-to-text, LLM and text-to-speech pipeline. With a realtime model,
+    awaiting it raises ``RuntimeError``.
     """
 
     def __init__(
@@ -98,6 +102,18 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
         return self._action
 
     async def on_enter(self) -> None:
+        model = self.llm if is_given(self.llm) else self.session.llm
+        if isinstance(model, llm.RealtimeModel):
+            # A realtime model replies without llm_node, so the reply limit could not hold and
+            # the awaiting tool could wait forever.
+            if not self.done():
+                self.complete(
+                    RuntimeError(
+                        "ConfirmActionTask needs a speech-to-text, LLM and text-to-speech "
+                        "pipeline: a realtime model is not supported"
+                    )
+                )
+            return
         self.session.generate_reply(instructions=ON_ENTER_INSTRUCTIONS)
 
     async def llm_node(
@@ -107,11 +123,23 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
         model_settings: ModelSettings,
     ) -> AsyncIterable[llm.ChatChunk | str | FlushSentinel]:
         # Counted here, not in on_user_turn_completed, so text input counts too.
-        if _user_messages(chat_ctx) - self._earlier_user_messages > self._max_replies:
+        replies = _user_messages(chat_ctx) - self._earlier_user_messages
+        if replies > self._max_replies:
             self._finish(ConfirmActionResult(confirmed=False, reply=""))
             return
+        last = replies == self._max_replies
+        if last:
+            # the last allowed reply must end with an answer, or no later turn would end the task
+            model_settings = ModelSettings(
+                tool_choice={"type": "function", "function": {"name": "record_answer"}}
+            )
+        answered = False
         async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+            if isinstance(chunk, llm.ChatChunk) and chunk.delta and chunk.delta.tool_calls:
+                answered |= any(c.name == "record_answer" for c in chunk.delta.tool_calls)
             yield chunk
+        if last and not answered:
+            self._finish(ConfirmActionResult(confirmed=False, reply=""))
 
     def _build_record_answer_tool(self) -> llm.FunctionTool:
         @function_tool()
@@ -144,7 +172,13 @@ def _spoken_messages(chat_ctx: llm.ChatContext, keep: int = 12) -> llm.ChatConte
         if item.type == "message" and item.role in ("user", "assistant") and item.text_content
     ]
     for item in spoken[-keep:]:
-        ctx.add_message(role=item.role, content=item.text_content or "")
+        # same id and time as in the parent, so the merge on return does not add them again
+        ctx.add_message(
+            role=item.role,
+            content=item.text_content or "",
+            id=item.id,
+            created_at=item.created_at,
+        )
     return ctx
 
 
