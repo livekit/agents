@@ -18,6 +18,7 @@ import asyncio
 import difflib
 import json
 import os
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -49,6 +50,11 @@ from ..log import logger
 DEFAULT_MODEL = "gemini-3.5-transcribe-live"
 DEFAULT_SAMPLE_RATE = 16000
 
+GeminiSTTModels = Literal[
+    "gemini-transcribe-live-1",
+    "gemini-3.5-transcribe-live",
+]
+
 TranscriptionMode = Literal["verbatim", "smart"]
 
 # google-genai defaults the Gemini API to v1, where Live transcription isn't served: a
@@ -75,7 +81,18 @@ def _is_session_duration_close(e: BaseException) -> bool:
 
 # Sentence punctuation and quotes only: symbols such as "+", "#" and "-" change what a
 # word means ("C++" vs "C#", "-5" vs "5"), so they stay part of it.
-_SENTENCE_PUNCTUATION = ".,;:!?\"'()[]"
+_SENTENCE_PUNCTUATION = ".,;:!?\"'()[]\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f"
+
+# Scripts written without spaces between words (CJK ideographs, kana, Thai, and their
+# punctuation) are diffed character by character; everything else word by word.
+_UNSPACED = (
+    "\u0e00-\u0e7f"  # Thai
+    "\u3000-\u303f"  # CJK punctuation
+    "\u3040-\u30ff"  # hiragana, katakana
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK ideographs
+    "\uff00-\uffef"  # fullwidth forms
+)
+_TOKEN = re.compile(f"[{_UNSPACED}]|[^\\s{_UNSPACED}]+")
 
 
 def _word_key(word: str) -> str:
@@ -85,20 +102,19 @@ def _word_key(word: str) -> str:
 
 
 def _smart_turn_text(previous: str, document: str) -> str:
-    """The words a smart-mode document gained in the latest turn.
+    """The text a smart-mode document gained in the latest turn.
 
     In smart mode every finalized ``input_transcription`` is the whole document so far,
     not the turn, and a voice edit can rewrite earlier text. A turn-based STT can only
-    report what changed, so this diffs the two documents word by word and returns the
-    inserted and replacement words, as written in the new document. An edit that only
-    deleted text adds nothing.
+    report what changed, so this diffs the two documents token by token (words, or
+    characters in unspaced scripts) and returns the inserted and replacement text, as
+    written in the new document. An edit that only deleted text adds nothing.
     """
-    old, new = previous.split(), document.split()
-    matcher = difflib.SequenceMatcher(
-        a=[_word_key(w) for w in old], b=[_word_key(w) for w in new], autojunk=False
-    )
+    old = [_word_key(m.group()) for m in _TOKEN.finditer(previous)]
+    new = list(_TOKEN.finditer(document))
+    matcher = difflib.SequenceMatcher(a=old, b=[_word_key(m.group()) for m in new], autojunk=False)
     return " ".join(
-        " ".join(new[j1:j2])
+        document[new[j1].start() : new[j2 - 1].end()]
         for tag, _, _, j1, j2 in matcher.get_opcodes()
         if tag in ("insert", "replace")
     )
@@ -186,7 +202,7 @@ class STT(stt.STT):
     def __init__(
         self,
         *,
-        model: str = DEFAULT_MODEL,
+        model: GeminiSTTModels | str = DEFAULT_MODEL,
         language: LanguageCode | str | None = "en-US",
         language_codes: list[str] | None = None,
         custom_vocabulary: list[str] | None = None,
@@ -203,7 +219,8 @@ class STT(stt.STT):
         """Create a new instance of Gemini STT.
 
         Args:
-            model: Live-capable Gemini model identifier. Defaults to
+            model: Live-capable Gemini transcription model, e.g.
+                "gemini-transcribe-live-1" or "gemini-3.5-transcribe-live". Defaults to
                 "gemini-3.5-transcribe-live". Plain chat models are not accepted by the
                 Live endpoint.
             language: Target language BCP-47 code or LanguageCode. Defaults to "en-US".
@@ -531,7 +548,12 @@ class RecognizeStream(stt.RecognizeStream):
                     self._mark_provider_progress()
                     if pending_interim and not smart:
                         self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
-                        pending_interim = ""
+                    elif pending_interim:
+                        # A smart turn that ended without a document final (an edit the
+                        # model discarded) leaves its instruction as the last interim,
+                        # which a manual commit would send as the user's turn. Clear it.
+                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                    pending_interim = ""
                     lang = default_lang
 
             return completed

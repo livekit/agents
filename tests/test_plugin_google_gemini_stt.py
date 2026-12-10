@@ -391,14 +391,14 @@ async def test_smart_mode_is_sent_to_the_live_session() -> None:
 
         mock_session.receive = MagicMock(side_effect=_one_turn())
 
-        stream = STT(mode="smart", api_key="k").stream()
+        stream = STT(model="gemini-transcribe-live-1", mode="smart", api_key="k").stream()
         stream.push_frame(_frame())
         stream.end_input()
         _ = [event async for event in stream]
 
-    transcription = mock_client.aio.live.connect.call_args.kwargs[
-        "config"
-    ].input_audio_transcription
+    kwargs = mock_client.aio.live.connect.call_args.kwargs
+    assert kwargs["model"] == "gemini-transcribe-live-1"
+    transcription = kwargs["config"].input_audio_transcription
     assert transcription.mode == types.AudioTranscriptionConfigMode.SMART
 
 
@@ -453,6 +453,9 @@ async def test_smart_mode_does_not_commit_the_spoken_instruction() -> None:
         mode="smart",
     )
     assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == []
+    # and the instruction doesn't stay the last interim, which a manual commit would
+    # send as the user's turn
+    assert _texts(events, stt.SpeechEventType.INTERIM_TRANSCRIPT) == ["delete that", ""]
 
 
 @pytest.mark.parametrize(
@@ -471,6 +474,28 @@ async def test_smart_mode_does_not_commit_the_spoken_instruction() -> None:
         # symbols that change a word's meaning are part of it
         ("Use C++.", "Use C#.", "C#."),
         ("The temperature is -5.", "The temperature is 5.", "5."),
+        # unspaced scripts are diffed by character, so an append isn't the whole document
+        ("\u3002", "\u3002\u3002", "\u3002"),
+        (
+            "\u6211\u60f3\u8ba2\u673a\u7968\u3002",
+            "\u6211\u60f3\u8ba2\u673a\u7968\u3002\u53bb\u5df4\u9ece\u3002",
+            "\u53bb\u5df4\u9ece\u3002",
+        ),
+        (
+            "\u6211\u60f3\u53bb\u5df4\u9ece\u3002",
+            "\u6211\u60f3\u53bb\u7f57\u9a6c\u3002",
+            "\u7f57\u9a6c",
+        ),
+        (
+            "\u6771\u4eac\u306b\u884c\u304d\u305f\u3044\u3002",
+            "\u6771\u4eac\u306b\u884c\u304d\u305f\u3044\u3002\u660e\u65e5\u3002",
+            "\u660e\u65e5\u3002",
+        ),
+        (
+            "Order \u5bff\u53f8 please.",
+            "Order \u5bff\u53f8 and \u5929\u3077\u3089 please.",
+            "and \u5929\u3077\u3089",
+        ),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
