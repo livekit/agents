@@ -61,8 +61,8 @@ GeminiSTTModels = Literal[
 TranscriptionMode = Literal["verbatim", "smart"]
 
 # Models that transcribe a whole clip in one request through the Interactions API
-# rather than over a Live session. They only support recognize(); wrap them in
-# stt.StreamAdapter with a VAD to use them in an AgentSession.
+# rather than over a Live session. They only support recognize(); an AgentSession with a
+# VAD wraps them in stt.StreamAdapter itself.
 UNARY_MODELS: frozenset[str] = frozenset({"gemini-transcribe-1"})
 
 # Longest clip a unary request transcribes. Past it the audio is silently truncated and
@@ -286,8 +286,9 @@ class STT(stt.STT):
             model: Gemini transcription model. Defaults to "gemini-3.5-transcribe-live".
                 "gemini-transcribe-live-1" and "gemini-3.5-transcribe-live" stream over a
                 Live session. "gemini-transcribe-1" transcribes a whole clip per request,
-                so it supports only recognize(); wrap it in ``stt.StreamAdapter`` with a
-                VAD to stream with it. Plain chat models are not accepted.
+                so it supports only recognize(); in an AgentSession, give the session a
+                VAD and it streams through ``stt.StreamAdapter``. Plain chat models are not
+                accepted.
             language: Target language BCP-47 code or LanguageCode. Defaults to "en-US".
             language_codes: BCP-47 codes for the languages in the audio. Omit, or pass an
                 empty list, to let the model detect the language.
@@ -378,8 +379,8 @@ class STT(stt.STT):
     ) -> RecognizeStream:
         if _is_unary_model(self._opts.model):
             raise NotImplementedError(
-                f"{self._opts.model} does not stream; wrap this STT in stt.StreamAdapter "
-                "with a VAD, or use a Live model"
+                f"{self._opts.model} does not stream; give the AgentSession a VAD, wrap this "
+                "STT in stt.StreamAdapter, or use a Live model"
             )
 
         opts = self._opts
@@ -573,16 +574,13 @@ class RecognizeStream(stt.RecognizeStream):
         self._unreported_audio = 0.0
 
     async def _run(self) -> None:
-        lang_codes = self._opts.language_codes
-        if lang_codes is None and self._opts.language:
-            lang_codes = [str(self._opts.language)]
 
         # An empty list means "detect the language", per
         # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
         # Both backends accept these -- verified against gemini-3.5-transcribe-live on the
         # Gemini Developer API, which takes them the same as Vertex.
         input_audio_transcription = types.AudioTranscriptionConfig(
-            language_codes=lang_codes or [],
+            language_codes=self._opts.resolved_language_codes(),
             custom_vocabulary=self._opts.custom_vocabulary or None,
             mode=(
                 types.AudioTranscriptionConfigMode(self._opts.mode.upper())
