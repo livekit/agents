@@ -3333,6 +3333,8 @@ class AgentActivity(RecognitionHooks):
             # and clear the buffered audio so it can't leak into the next committed turn
             if self._rt_session is not None:
                 self._rt_session.clear_audio()
+            if (guardrail := self._session._guardrail) is not None:
+                guardrail._take_turn().cancel()
             return False
 
         if turn_hooks is not None:
@@ -3358,7 +3360,10 @@ class AgentActivity(RecognitionHooks):
         info.user_turn_span_adopted = info.user_turn_span is not None
         # taken now, so the next turn starts empty however this one ends
         guardrail_turn = (
-            guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else None
+            # a realtime model's manual commit took the turn's audio when it committed
+            guardrail._take_turn(audio=not (info.skip_reply and self._rt_session is not None))
+            if (guardrail := self._session._guardrail) is not None
+            else None
         )
         self._user_turn_completed_atask = self._create_speech_task(
             self._user_turn_completed_task(old_task, info, turn_hooks, guardrail_turn),

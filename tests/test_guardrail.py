@@ -80,6 +80,8 @@ class StubSession(utils.EventEmitter[Any]):
         self.agent_chat_ctx: ChatContext | None = None
         self._activity: Any = None
         self.current_speech: Any = None
+        self.user_state = "listening"
+        self.options = SimpleNamespace(endpointing={"max_delay": 3.0})
 
     @property
     def current_agent(self) -> Any:
@@ -1300,7 +1302,7 @@ def test_turn_recording_keeps_the_end_of_a_long_turn() -> None:
     recording = _TurnRecording()
     recording.start()
     for _ in range(round((_MAX_TURN_AUDIO + 5) / 0.5)):
-        recording.push(_frame(0.5))
+        recording.push(_frame(0.5), received_at=0.0)
     audio = recording.take()
     assert audio is not None
     assert audio.duration == pytest.approx(_MAX_TURN_AUDIO)
@@ -1310,8 +1312,8 @@ def test_turn_recording_keeps_the_end_of_a_long_turn() -> None:
 def test_turn_recording_restarts_when_the_input_format_changes() -> None:
     recording = _TurnRecording()
     recording.start()
-    recording.push(_frame(1.0, sample_rate=16000))
-    recording.push(_frame(0.5, sample_rate=48000))
+    recording.push(_frame(1.0, sample_rate=16000), received_at=0.0)
+    recording.push(_frame(0.5, sample_rate=48000), received_at=0.0)
     audio = recording.take()
     assert audio is not None
     assert (audio.sample_rate, audio.duration) == (48000, 0.5)
@@ -1355,4 +1357,177 @@ async def test_manual_turns_without_a_vad_record_everything_since_the_last_turn(
     assert (audio := guardrail._take_audio()) is not None
     assert audio.duration == pytest.approx(2.0)
     assert guardrail._take_audio() is None
+    await guardrail.aclose()
+
+
+class _Clock:
+    """Stands in for ``time.time`` in the guardrail module."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    from livekit.agents.beta import guardrail as guardrail_module
+
+    fake = _Clock()
+    monkeypatch.setattr(guardrail_module.time, "time", fake)
+    return fake
+
+
+def _state(session: StubSession, old: str, new: str, *, at: float | None = None) -> None:
+    session.user_state = new
+    session.emit(
+        "user_state_changed",
+        UserStateChangedEvent(old_state=old, new_state=new, speech_timestamp=at),  # type: ignore[arg-type]
+    )
+
+
+async def test_speech_that_ended_no_turn_is_dropped(clock: _Clock) -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    # a cough the STT didn't transcribe, so no turn ended
+    _state(session, "listening", "speaking")
+    guardrail._push_audio(_frame(0.5))
+    _state(session, "speaking", "listening")
+    # 10 s later, longer than the endpointing delay: the user speaks for real
+    for _ in range(100):
+        clock.now += 0.1
+        guardrail._push_audio(_frame())
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    _state(session, "speaking", "listening")
+    await _run_user_turn(session, "")
+    assert model.calls == [("", _TURN_AUDIO_PREROLL + 1.0)]
+    await guardrail.aclose()
+
+
+async def test_a_pause_shorter_than_the_endpointing_delay_keeps_the_turn(clock: _Clock) -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    _state(session, "speaking", "listening")
+    for _ in range(10):
+        clock.now += 0.1
+        guardrail._push_audio(_frame())
+    _state(session, "listening", "speaking")
+    for _ in range(10):
+        guardrail._push_audio(_frame())
+    await _run_user_turn(session, "")
+    assert model.calls == [("", 3.0)]
+    await guardrail.aclose()
+
+
+async def test_the_preroll_reaches_back_to_the_reported_start_of_speech(clock: _Clock) -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    for _ in range(20):
+        clock.now += 0.1
+        guardrail._push_audio(_frame())
+    # a cloud STT reports the start of speech a second after it happened
+    _state(session, "listening", "speaking", at=clock.now - 1.0)
+    await _run_user_turn(session, "")
+    [(_, duration)] = model.calls
+    assert duration == pytest.approx(1.0 + _TURN_AUDIO_PREROLL)
+    await guardrail.aclose()
+
+
+async def test_a_turn_taken_while_the_user_speaks_keeps_recording() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    session.user_state = "speaking"
+    await _run_user_turn(session, "")
+    # the user keeps talking: no new start of speech is reported
+    for _ in range(5):
+        guardrail._push_audio(_frame())
+    await _run_user_turn(session, "")
+    assert model.calls == [("", 1.0), ("", 0.5)]
+    await guardrail.aclose()
+
+
+async def test_audio_taken_at_a_commit_is_not_taken_again_by_the_turn() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    assert guardrail._take_audio() is not None
+    # the next turn starts before the committed turn's transcript arrives
+    _speak(session, guardrail, before=0.0, during=0.5)
+    guardrail._take_turn(audio=False).cancel()
+    assert (audio := guardrail._take_audio()) is not None
+    assert audio.duration == pytest.approx(0.5)
+    await guardrail.aclose()
+
+
+async def test_nothing_is_recorded_with_realtime_server_turn_detection() -> None:
+    session = StubSession()
+    session._activity = SimpleNamespace(_rt_turn_detection_enabled=True)
+    guardrail = DecisionGuardrail(
+        session,  # type: ignore[arg-type]
+        model=AudioModel(input_modalities=["audio"]),
+    )
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    assert guardrail._take_audio() is None
+    await guardrail.aclose()
+
+
+async def test_eager_evaluation_without_audio_is_not_reused_for_a_turn_with_audio() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["text", "audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    # the transcript arrives before any speech was recorded
+    session.emit(
+        "user_input_transcribed", UserInputTranscribedEvent(transcript="okay", is_final=True)
+    )
+    await asyncio.sleep(0)
+    _speak(session, guardrail, before=0.0, during=1.0)
+    await _run_user_turn(session, "okay")
+    assert model.calls == [("okay", None), ("okay", 1.0)]
     await guardrail.aclose()

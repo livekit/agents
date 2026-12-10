@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import json
+import time
 import types
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
@@ -44,8 +45,11 @@ GuardrailHook = Literal["user_turn", "agent_sentence", "agent_turn"]
 GuardrailInput = Literal["turn", "history"]
 GuardrailOnError = Literal["allow", "block"]
 
-# the session reports speech a little after it starts: the turn's recording keeps this much
-# audio from before, so the first word isn't cut
+# the session reports speech after it starts, a cloud STT's start of speech up to seconds
+# later: this much audio is kept from before it, to reach back to the reported start
+_PREROLL_BUFFER = 2.0
+# audio kept from before the reported start of speech, or before the report when the start
+# time isn't known, so the first word isn't cut
 _TURN_AUDIO_PREROLL = 0.5
 # the longest recording a user turn sends to an audio decision model; a longer turn keeps
 # its end, the audio closest to the reply
@@ -193,46 +197,76 @@ class _UserTurn:
 class _TurnRecording:
     """The user's audio for the turn in progress.
 
-    Before the user starts speaking, only the last ``_TURN_AUDIO_PREROLL`` seconds are
-    kept. From speech start to the end of the turn, everything is kept, up to the last
+    Until the user starts speaking, the last ``_PREROLL_BUFFER`` seconds are kept. At the
+    start of speech, the audio from before it is cut to ``_TURN_AUDIO_PREROLL`` seconds;
+    from then to the end of the turn, everything is kept, up to the last
     ``_MAX_TURN_AUDIO`` seconds.
     """
 
     def __init__(self) -> None:
-        self._frames: deque[rtc.AudioFrame] = deque()
+        # each frame with the time it was received, which is when it ended
+        self._frames: deque[tuple[float, rtc.AudioFrame]] = deque()
         self._duration = 0.0
         self._recording = False
 
-    def push(self, frame: rtc.AudioFrame) -> None:
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    def push(self, frame: rtc.AudioFrame, *, received_at: float) -> None:
         if self._frames and (
-            self._frames[0].sample_rate != frame.sample_rate
-            or self._frames[0].num_channels != frame.num_channels
+            self._frames[0][1].sample_rate != frame.sample_rate
+            or self._frames[0][1].num_channels != frame.num_channels
         ):
             # the input changed format: frames of both can't be combined into one recording
-            self._frames.clear()
-            self._duration = 0.0
-        self._frames.append(frame)
+            self._clear()
+        self._frames.append((received_at, frame))
         self._duration += frame.duration
-        limit = _MAX_TURN_AUDIO if self._recording else _TURN_AUDIO_PREROLL
-        while len(self._frames) > 1 and self._duration - self._frames[0].duration >= limit:
-            self._duration -= self._frames.popleft().duration
+        self._trim(_MAX_TURN_AUDIO if self._recording else _PREROLL_BUFFER)
 
-    def start(self) -> None:
+    def start(self, speech_start: float | None = None) -> None:
+        """Keep everything from the start of speech, ``speech_start`` when it's known."""
+        if self._recording:
+            return
         self._recording = True
+        if speech_start is None:
+            self._trim(_TURN_AUDIO_PREROLL)
+            return
+        while self._frames and self._frames[0][0] <= speech_start - _TURN_AUDIO_PREROLL:
+            self._duration -= self._frames.popleft()[1].duration
+
+    def stop(self) -> None:
+        """Drop the speech so far: it wasn't the start of a turn."""
+        self._recording = False
+        self._trim(_PREROLL_BUFFER)
 
     def peek(self) -> rtc.AudioFrame | None:
         """The turn's audio so far, or None if the user hasn't started speaking."""
         if not self._recording or not self._frames:
             return None
-        return rtc.combine_audio_frames(list(self._frames))
+        return rtc.combine_audio_frames([frame for _, frame in self._frames])
 
-    def take(self) -> rtc.AudioFrame | None:
-        """The turn's audio, and start the next turn empty."""
+    def take(self, *, keep_recording: bool = False) -> rtc.AudioFrame | None:
+        """The turn's audio, and start the next turn empty.
+
+        ``keep_recording`` for a user still speaking: the next turn starts with the
+        rest of their speech, which no new start of speech will report.
+        """
         audio = self.peek()
+        self._clear()
+        self._recording = keep_recording
+        return audio
+
+    def _clear(self) -> None:
         self._frames.clear()
         self._duration = 0.0
-        self._recording = False
-        return audio
+
+    def _trim(self, limit: float) -> None:
+        # a frame's worth of rounding: durations add up in floats
+        while (
+            len(self._frames) > 1 and self._duration - self._frames[0][1].duration >= limit - 1e-6
+        ):
+            self._duration -= self._frames.popleft()[1].duration
 
 
 class DecisionGuardrail:
@@ -287,6 +321,8 @@ class DecisionGuardrail:
         self._model: DecisionModel = (
             inference.DecisionModel(model) if isinstance(model, str) else model
         )
+        # only then is the user's audio recorded (see _push_audio)
+        self._takes_audio = "audio" in self._model.capabilities.input_modalities
         self._timeout = timeout
         self._checks: list[_Check] = []
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -303,6 +339,7 @@ class DecisionGuardrail:
         # counts the times the user started speaking, to tell if an eager evaluation heard
         # all of the turn's speech
         self._speech_segments = 0
+        self._speech_ended_at: float | None = None
 
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("user_state_changed", self._on_user_state_changed)
@@ -329,8 +366,10 @@ class DecisionGuardrail:
 
         When the model takes audio (``"audio"`` in ``capabilities.input_modalities``), a
         spoken turn also sends the user's speech, from shortly before the user started
-        speaking to the end of the turn, at most the last 60 seconds. A typed turn has
-        no audio: a model that takes only audio can't check it, so ``on_error`` applies.
+        speaking to the end of the turn, at most the last 60 seconds. Without a VAD,
+        speech may not be reported, so a turn sends everything since the last one. A
+        typed turn has no audio: a model that takes only audio can't check it, so
+        ``on_error`` applies.
 
         Args:
             decisions: Evaluated together in one request.
@@ -528,45 +567,58 @@ class DecisionGuardrail:
             ]
         return [check for check in self._checks if check.enabled and check.hook == hook]
 
-    def _take_turn(self) -> _UserTurn:
+    def _take_turn(self, *, audio: bool = True) -> _UserTurn:
         """End the user turn in progress and hand over its eager evaluations and audio.
 
         Called as soon as the turn ends, before anything can return early, so the next
         turn always starts empty. The caller cancels whatever it doesn't reuse.
+
+        Args:
+            audio: False when the turn's audio was already taken, at a realtime model's
+                manual commit: the recording since then belongs to the next turn.
         """
-        turn = _UserTurn(eager=self._eager, audio=self._recording.take())
+        turn = _UserTurn(eager=self._eager, audio=self._take_audio() if audio else None)
         self._eager = {}
         self._turn_text = ""
         return turn
-
-    @property
-    def _takes_audio(self) -> bool:
-        return "audio" in self._model.capabilities.input_modalities
 
     def _push_audio(self, frame: rtc.AudioFrame) -> None:
         """Record the user's audio, as the session's STT receives it."""
         if self._closed or not self._takes_audio or not self._checks_for("user_turn"):
             return
         activity = self._session._activity
-        if activity is not None and activity._turn_detection == "manual" and activity.vad is None:
-            # nothing reports when the user speaks: a manual turn is everything since the
-            # last commit
-            self._recording.start()
-        self._recording.push(frame)
-
-    def _turn_audio(self) -> rtc.AudioFrame | None:
-        """The user turn's audio so far, for a model that takes audio."""
-        return self._recording.peek() if self._takes_audio else None
+        if activity is not None:
+            if activity._rt_turn_detection_enabled:
+                # the realtime model ends turns itself, so on_user_turn checks never run
+                return
+            if activity.vad is None:
+                # nothing may report when the user speaks: a turn is everything since the
+                # last one
+                self._recording.start()
+        self._recording.push(frame, received_at=time.time())
 
     def _take_audio(self) -> rtc.AudioFrame | None:
         """The user turn's audio, and start the next turn's recording empty."""
-        audio = self._recording.take()
-        return audio if self._takes_audio else None
+        return self._recording.take(keep_recording=self._session.user_state == "speaking")
 
     def _on_user_state_changed(self, ev: UserStateChangedEvent) -> None:
         if ev.new_state == "speaking":
+            activity = self._session._activity
+            if (
+                self._recording.recording
+                and self._speech_ended_at is not None
+                and (activity is None or activity._turn_detection != "manual")
+                and time.time() - self._speech_ended_at
+                > self._session.options.endpointing["max_delay"]
+            ):
+                # the speech before ended long enough ago to have ended a turn, and none
+                # ended: it wasn't one, e.g. a cough the STT didn't transcribe
+                self._recording.stop()
             self._speech_segments += 1
-            self._recording.start()
+            self._speech_ended_at = None
+            self._recording.start(ev.speech_timestamp)
+        elif ev.old_state == "speaking":
+            self._speech_ended_at = time.time()
 
     def _on_user_input_transcribed(self, ev: UserInputTranscribedEvent) -> None:
         if self._closed or not ev.is_final or not ev.transcript:
@@ -586,7 +638,7 @@ class DecisionGuardrail:
             return
 
         self._turn_text = f"{self._turn_text} {ev.transcript}".strip()
-        audio = self._turn_audio()
+        audio = self._recording.peek()
         for check in eager_checks:
             # only the newest transcript matters: drop the evaluation still running
             if (previous := self._eager.get(id(check))) is not None:
@@ -766,16 +818,14 @@ class DecisionGuardrail:
         checks = self._checks_for("user_turn")
         if not checks:
             return None
-        if not self._takes_audio:
-            audio = None
         if audio is None and "text" not in self._model.capabilities.input_modalities:
             # e.g. a typed turn: there is nothing the model can hear
             if not self._warned_no_audio:
                 self._warned_no_audio = True
                 logger.warning(
                     "on_user_turn guardrail checks got a turn without audio, applying "
-                    "on_error; the decision model takes only audio, so typed turns can't "
-                    "be checked"
+                    "on_error; the decision model takes only audio, so a typed turn, or one "
+                    "with no recorded speech, can't be checked"
                 )
             return _combine([BlockResponse() if c.on_error == "block" else None for c in checks])
         if audio is None and not (user_message.text_content or "").strip():
@@ -814,10 +864,8 @@ class DecisionGuardrail:
                     prior.decisions is check.decisions
                     and not failed
                     and " ".join(prior.input.split()) == " ".join(input_text.split())
-                    and (
-                        prior.speech_segments is None
-                        or prior.speech_segments == self._speech_segments
-                    )
+                    # with audio, it heard all of the turn's speech
+                    and (audio is None or prior.speech_segments == self._speech_segments)
                 ):
                     evaluation = task
                 else:
