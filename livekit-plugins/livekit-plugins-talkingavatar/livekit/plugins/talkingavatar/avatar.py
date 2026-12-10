@@ -24,6 +24,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
@@ -34,8 +35,9 @@ DEFAULT_API_URL = "wss://api.talking-avatar.dev"
 DEFAULT_AVATAR_ID = "ava4"
 SAMPLE_RATE = 24000
 AUDIO_TRACK_NAME = "avatar-audio"
-# the avatar joins the room before it answers "ready", which takes a few seconds
-READY_TIMEOUT = 20.0
+# the avatar joins the room before it answers "ready": a cold start (a server starting, the avatar
+# loading) can take around 40 s
+READY_TIMEOUT = 60.0
 # the avatar rounds each run of audio it reports to whole milliseconds
 _PLAYED_TOLERANCE_PER_RUN = 0.001
 # each audio message: play time (0: queue it after what is queued), sample rate, then PCM16 mono
@@ -123,16 +125,11 @@ class AvatarSession(BaseAvatarSession):
         livekit_api_key: NotGivenOr[str] = NOT_GIVEN,
         livekit_api_secret: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        await super().start(agent_session, room)
-
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise TalkingAvatarException(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
+        if not livekit_url:
+            raise TalkingAvatarException("livekit_url must be set by argument or LIVEKIT_URL")
 
         job_ctx = get_job_context(required=False)
         if job_ctx is not None:
@@ -142,30 +139,53 @@ class AvatarSession(BaseAvatarSession):
         else:
             raise TalkingAvatarException("connect to the room before starting the avatar")
 
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            # publish only: the agent's audio reaches the avatar through the Talking Avatar API
-            .with_grants(api.VideoGrants(room_join=True, room=room.name, can_subscribe=False))
-            # allow the avatar to publish audio and video on behalf of your local agent
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity})
-            .to_jwt()
-        )
+        # publish only: the agent's audio reaches the avatar through the Talking Avatar API
+        grants = api.VideoGrants(room_join=True, room=room.name, can_subscribe=False)
+        # allow the avatar to publish audio and video on behalf of your local agent
+        attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity}
+        if job_ctx is not None:  # also works in token mode, without an API key and secret
+            livekit_token = await job_ctx.create_participant_token(
+                kind="agent",
+                identity=self._avatar_participant_identity,
+                name=self._avatar_participant_name,
+                grants=grants,
+                attributes=attributes,
+                api_key=livekit_api_key or None,
+                api_secret=livekit_api_secret or None,
+            )
+        else:
+            if not livekit_api_key or not livekit_api_secret:
+                raise TalkingAvatarException(
+                    "livekit_api_key and livekit_api_secret must be set "
+                    "by arguments or environment variables"
+                )
+            livekit_token = (
+                api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
+                .with_kind("agent")
+                .with_identity(self._avatar_participant_identity)
+                .with_name(self._avatar_participant_name)
+                .with_grants(grants)
+                .with_attributes(attributes)
+                .to_jwt()
+            )
 
+        await super().start(agent_session, room)
         logger.debug("starting avatar session")
-        self._ws = await self._connect(
-            {
-                "type": "start",
-                "apiKey": self._api_key,
-                "avatar": self._avatar_id,
-                "livekitUrl": livekit_url,
-                "token": livekit_token,
-                "audio": {"publish": True, "trackName": AUDIO_TRACK_NAME},
-                "sampleRate": SAMPLE_RATE,
-            }
-        )
+        try:
+            self._ws = await self._connect(
+                {
+                    "type": "start",
+                    "apiKey": self._api_key,
+                    "avatar": self._avatar_id,
+                    "livekitUrl": livekit_url,
+                    "token": livekit_token,
+                    "audio": {"publish": True, "trackName": AUDIO_TRACK_NAME},
+                    "sampleRate": SAMPLE_RATE,
+                }
+            )
+        except BaseException:
+            await self.aclose()
+            raise
         logger.info("Talking Avatar session started", extra={"avatar_id": self._avatar_id})
 
         self._audio_output = _AvatarAudioOutput(self._send_ch)
@@ -209,19 +229,29 @@ class AvatarSession(BaseAvatarSession):
                 try:
                     await ws.send_str(json.dumps(start_msg))
                     await asyncio.wait_for(_wait_ready(ws), READY_TIMEOUT)
+                except asyncio.TimeoutError as e:
+                    await ws.close()
+                    # the avatar may still be joining: another one would join with the same identity
+                    raise APIConnectionError(
+                        "the Talking Avatar session was not ready in time", retryable=False
+                    ) from e
                 except BaseException:
                     await ws.close()
                     raise
                 return ws
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                logger.warning(
-                    "failed to start the Talking Avatar session",
-                    extra={"attempt": attempt + 1, "lk.pii.error": str(e) or type(e).__name__},
-                )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError(
                         "Failed to start the Talking Avatar session after all retries"
                     ) from e
+                logger.warning(
+                    "failed to start the Talking Avatar session; retrying",
+                    extra={
+                        "attempt": attempt + 1,
+                        "max_attempts": self._conn_options.max_retry + 1,
+                    },
+                    exc_info=e,
+                )
                 await asyncio.sleep(self._conn_options.retry_interval)
 
         raise APIConnectionError("Failed to start the Talking Avatar session after all retries")
@@ -237,15 +267,18 @@ class AvatarSession(BaseAvatarSession):
                 else:
                     await self._ws.send_str(data)
 
+    @utils.log_exceptions(logger=logger)
     async def _recv_task(self) -> None:
         assert self._ws is not None and self._audio_output is not None
         try:
             async for msg in self._ws:
-                if msg.type != aiohttp.WSMsgType.TEXT:
+                if msg.type != aiohttp.WSMsgType.TEXT or not (event := _parse_event(msg.data)):
                     continue
-                event = json.loads(msg.data)
                 if event.get("type") == "error":
-                    logger.error(f"Talking Avatar error: {event.get('message')}")
+                    logger.error(
+                        "Talking Avatar reported an error",
+                        extra={ATTR_LK_ERROR: event.get("message")},
+                    )
                 else:
                     self._audio_output._on_event(event)
         finally:
@@ -259,19 +292,32 @@ class AvatarSession(BaseAvatarSession):
             if session is not None:
                 code = self._ws.close_code
                 logger.error(
-                    f"Talking Avatar session ended unexpectedly: {_CLOSE_REASONS.get(code or 0, code)}, "
-                    "closing the agent session",
-                    extra={"code": code},
+                    "Talking Avatar session ended unexpectedly; closing the AgentSession",
+                    extra={"close_code": code, "reason": _CLOSE_REASONS.get(code or 0)},
                 )
                 session.shutdown(drain=False)
+
+
+def _parse_event(data: str) -> dict[str, Any] | None:
+    # one bad message (a proxy's error page, a truncated frame) must not end the session
+    try:
+        event = json.loads(data)
+    except json.JSONDecodeError:
+        event = None
+    if not isinstance(event, dict):
+        logger.warning(
+            "received a malformed Talking Avatar message; ignoring it",
+            extra={"lk.pii.message": data[:200]},
+        )
+        return None
+    return event
 
 
 async def _wait_ready(ws: aiohttp.ClientWebSocketResponse) -> None:
     error: str | None = None
     async for msg in ws:
-        if msg.type != aiohttp.WSMsgType.TEXT:
+        if msg.type != aiohttp.WSMsgType.TEXT or not (event := _parse_event(msg.data)):
             continue
-        event = json.loads(msg.data)
         if event.get("type") == "ready":
             return
         if event.get("type") == "error":
@@ -351,7 +397,10 @@ class _AvatarAudioOutput(AudioOutput):
         self._current.pushed += frame.duration
         if frame.num_channels > 1:  # the avatar takes mono, and say() can pass stereo audio
             frame = _downmix(frame)
-        self._send(_AUDIO_HEADER.pack(0, frame.sample_rate) + frame.data.tobytes())
+        data = frame.data.tobytes()
+        step = 2 * frame.sample_rate  # 1 s at most per message: the API takes up to 1 MiB
+        for i in range(0, len(data), step):
+            self._send(_AUDIO_HEADER.pack(0, frame.sample_rate) + data[i : i + step])
 
     def flush(self) -> None:
         super().flush()
@@ -359,10 +408,8 @@ class _AvatarAudioOutput(AudioOutput):
             return
         self._current.flushed = True
         self._current = None
-        if self._closed:
-            self._finish_all()
-        else:
-            self._finish_heard()
+        # on the next iteration, once the wrappers above have finished their own flush()
+        asyncio.get_running_loop().call_soon(self._finish_flushed)
 
     def clear_buffer(self) -> None:
         self._current = None
@@ -388,13 +435,19 @@ class _AvatarAudioOutput(AudioOutput):
                 self._segments[0].started = True
                 self.on_playback_started(created_at=time.time())
         elif kind == "speech_ended":
-            _credit(list(self._segments), event.get("playedMs", 0) / 1000)
+            _credit(list(self._segments), (event.get("playedMs") or 0) / 1000)
             self._finish_heard()
         elif kind == "cleared":
             cut = self._clears.popleft() if self._clears else []
-            _credit(cut, event.get("playedMs", 0) / 1000)
+            _credit(cut, (event.get("playedMs") or 0) / 1000)
             for seg in cut:
                 self._finish(seg, interrupted=True)
+
+    def _finish_flushed(self) -> None:
+        if self._closed:  # by now
+            self._finish_all()
+        else:
+            self._finish_heard()
 
     def _on_closed(self) -> None:
         self._closed = True
@@ -414,9 +467,10 @@ class _AvatarAudioOutput(AudioOutput):
             seg = self._segments[0]
             if seg.heard > 0 and not seg.started:
                 # it played back to back with the segment before it, in the same run, so the
-                # avatar sent no speech_started of its own: it started `heard` seconds before now
+                # avatar sent no speech_started of its own: it started `heard` seconds before
+                # the last of it played
                 seg.started = True
-                self.on_playback_started(created_at=time.time() - seg.heard)
+                self.on_playback_started(created_at=seg.heard_at - seg.heard)
             self._report_heard(seg)
             # anything short of rounding is still queued at the avatar: wait for its next run
             tolerance = _PLAYED_TOLERANCE_PER_RUN * seg.runs
