@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -527,6 +528,23 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
             "\uff12\uff15",
         ),
         ("\uff11\uff0e\uff10", "\uff11\uff0e\uff15", "\uff11\uff0e\uff15"),
+        # two edits in one Thai phrase are reported once
+        (
+            "\u0e09\u0e31\u0e19\u0e01\u0e34\u0e19\u0e02\u0e49\u0e32\u0e27\u0e01\u0e31\u0e1a\u0e44\u0e01\u0e48",
+            "\u0e09\u0e31\u0e19\u0e0a\u0e2d\u0e1a\u0e02\u0e49\u0e32\u0e27\u0e01\u0e31\u0e1a\u0e44\u0e02\u0e48",
+            "\u0e09\u0e31\u0e19\u0e0a\u0e2d\u0e1a\u0e02\u0e49\u0e32\u0e27\u0e01\u0e31\u0e1a\u0e44\u0e02\u0e48",
+        ),
+        # commas separate fullwidth list items rather than joining a number
+        (
+            "\u7f16\u53f7\u662f\uff11\uff0c\uff12\uff0c\uff13\u3002",
+            "\u7f16\u53f7\u662f\uff11\uff0c\uff13\u3002",
+            "",
+        ),
+        (
+            "\u7f16\u53f7\u662f\uff11\uff0c\uff12\u3002",
+            "\u7f16\u53f7\u662f\uff11\uff0c\uff12\uff0c\uff13\u3002",
+            "\uff13\u3002",
+        ),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
@@ -667,3 +685,193 @@ def test_vertex_keeps_its_own_api_version(monkeypatch: pytest.MonkeyPatch) -> No
         STT(vertexai=True, project="p", location="eu")
     assert client_cls.call_count == 1
     assert client_cls.call_args.kwargs["location"] == "eu"
+
+
+def _word(text: str, start: str, end: str, speaker: str | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        type="word_info", text=text, start_offset=start, end_offset=end, speaker=speaker
+    )
+
+
+def _interaction(text: str, annotations: list[SimpleNamespace]) -> SimpleNamespace:
+    """The shape of an Interactions API transcription result."""
+    return SimpleNamespace(
+        output_text=text,
+        steps=[
+            SimpleNamespace(content=[SimpleNamespace(type="audio", annotations=None)]),
+            SimpleNamespace(content=[SimpleNamespace(type="text", annotations=annotations)]),
+        ],
+    )
+
+
+def _unary_stt(**stt_kwargs: Any) -> tuple[STT, MagicMock]:
+    """A gemini-transcribe-1 STT on a mocked client; patch stays active only while built."""
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        mock_client.vertexai = False
+        client_cls.return_value = mock_client
+        google_stt = STT(model="gemini-transcribe-1", api_key="k", **stt_kwargs)
+    return google_stt, mock_client
+
+
+async def _recognize(
+    interaction: SimpleNamespace, **stt_kwargs: Any
+) -> tuple[stt.SpeechEvent, dict[str, Any]]:
+    google_stt, mock_client = _unary_stt(**stt_kwargs)
+    mock_client.aio.interactions.create = AsyncMock(return_value=interaction)
+    event = await google_stt.recognize([_frame()])
+    return event, mock_client.aio.interactions.create.call_args.kwargs
+
+
+async def test_unary_model_returns_words_with_timestamps_and_speakers() -> None:
+    event, kwargs = await _recognize(
+        _interaction(
+            "hi there",
+            [_word("hi", "0.100s", "0.300s", "spk_1"), _word("there", "0.350s", "0.700s", "spk_2")],
+        ),
+        word_timestamps=True,
+        diarization=True,
+    )
+
+    assert kwargs["model"] == "gemini-transcribe-1"
+    assert kwargs["store"] is False
+    assert kwargs["input"][0]["type"] == "audio"
+    assert kwargs["input"][0]["mime_type"] == "audio/wav"
+    assert kwargs["generation_config"] == {
+        "transcription_config": {
+            "language_codes": ["en-US"],
+            "mode": {
+                "type": "verbatim",
+                "timestamp_granularities": ["word"],
+                "diarization_mode": "speaker",
+            },
+        }
+    }
+
+    assert event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    data = event.alternatives[0]
+    assert data.text == "hi there"
+    assert data.words == ["hi", "there"]
+    assert [(w.start_time, w.end_time, w.speaker_id) for w in data.words] == [
+        (0.1, 0.3, "spk_1"),
+        (0.35, 0.7, "spk_2"),
+    ]
+    assert (data.start_time, data.end_time) == (0.1, 0.7)
+    assert data.speaker_id is None  # two speakers, so no single one for the utterance
+
+
+async def test_unary_smart_mode_is_sent_as_a_plain_mode() -> None:
+    event, kwargs = await _recognize(
+        _interaction("Hello world.", []),
+        mode="smart",
+        language=None,
+        custom_vocabulary=["LiveKit"],
+    )
+    assert kwargs["generation_config"] == {
+        "transcription_config": {"custom_vocabulary": ["LiveKit"], "mode": "smart"}
+    }
+    assert event.alternatives[0].text == "Hello world."
+    assert event.alternatives[0].words is None
+
+
+async def test_unary_language_comes_from_language_codes() -> None:
+    event, _ = await _recognize(_interaction("hola", []), language_codes=["es-ES"])
+    assert event.alternatives[0].language == "es-ES"
+
+
+@pytest.mark.parametrize("model", ["gemini-transcribe-1", "models/gemini-transcribe-1"])
+def test_unary_model_does_not_stream(model: str) -> None:
+    with patch("livekit.plugins.google.beta.gemini_stt.Client"):
+        google_stt = STT(model=model, api_key="k")
+    assert google_stt.capabilities.streaming is False
+    assert google_stt.capabilities.offline_recognize is True
+    with pytest.raises(NotImplementedError):
+        google_stt.stream()
+
+
+@pytest.mark.parametrize("model", ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"])
+async def test_live_model_does_not_recognize(model: str) -> None:
+    with patch("livekit.plugins.google.beta.gemini_stt.Client"):
+        live_stt = STT(model=model, api_key="k")
+    assert live_stt.capabilities.streaming is True
+    assert live_stt.capabilities.offline_recognize is False
+    with pytest.raises(NotImplementedError):
+        await live_stt.recognize([_frame()])
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"model": "gemini-transcribe-live-1", "diarization": True},
+        {"model": "gemini-transcribe-live-1", "word_timestamps": True},
+        {"model": "gemini-transcribe-1", "mode": "smart", "diarization": True},
+        {"model": "gemini-transcribe-1", "diarization": True, "custom_vocabulary": ["x"]},
+        {"model": "gemini-transcribe-1", "word_timestamps": True, "custom_vocabulary": ["x"]},
+    ],
+)
+def test_word_options_need_the_unary_model_in_verbatim_mode(kwargs: dict[str, Any]) -> None:
+    with patch("livekit.plugins.google.beta.gemini_stt.Client"), pytest.raises(ValueError):
+        STT(api_key="k", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "stt_kwargs, limit",
+    [({}, "MAX_UNARY_DURATION"), ({"diarization": True}, "MAX_ANNOTATED_UNARY_DURATION")],
+)
+async def test_unary_clip_over_the_limit_is_rejected(
+    stt_kwargs: dict[str, Any], limit: str
+) -> None:
+    """Past the limit the provider truncates and still reports success."""
+    with (
+        patch(f"livekit.plugins.google.beta.gemini_stt.{limit}", 0.005),
+        pytest.raises(ValueError, match="split it"),
+    ):
+        await _recognize(_interaction("hi", []), **stt_kwargs)
+
+
+@pytest.mark.parametrize("status, retryable", [(403, False), (429, True)])
+async def test_unary_status_errors_keep_their_http_status(status: int, retryable: bool) -> None:
+    from google.genai import _interactions
+
+    from livekit.agents import APIConnectOptions, APIStatusError
+
+    response = SimpleNamespace(status_code=status, request=None)
+    error = _interactions.APIStatusError("denied", response=response, body=None)
+    google_stt, mock_client = _unary_stt()
+    mock_client.aio.interactions.create = AsyncMock(side_effect=error)
+    with pytest.raises(APIStatusError) as raised:
+        await google_stt.recognize([_frame()], conn_options=APIConnectOptions(max_retry=0))
+
+    assert raised.value.status_code == status
+    assert raised.value.retryable is retryable
+    assert "denied" not in str(raised.value)
+
+
+async def test_unary_connection_error_is_a_connection_error() -> None:
+    from google.genai import _interactions
+
+    from livekit.agents import APIConnectOptions
+
+    google_stt, mock_client = _unary_stt()
+    mock_client.aio.interactions.create = AsyncMock(
+        side_effect=_interactions.APIConnectionError(request=None)
+    )
+    with pytest.raises(APIConnectionError):
+        await google_stt.recognize([_frame()], conn_options=APIConnectOptions(max_retry=0))
+
+
+async def test_unary_audio_is_resampled_to_the_configured_rate() -> None:
+    import base64
+    import io
+    import wave
+
+    frame_48k = rtc.AudioFrame(
+        data=bytes(2 * 4800), sample_rate=48000, num_channels=1, samples_per_channel=4800
+    )
+    google_stt, mock_client = _unary_stt()
+    mock_client.aio.interactions.create = AsyncMock(return_value=_interaction("hi", []))
+    await google_stt.recognize([frame_48k])
+
+    data = mock_client.aio.interactions.create.call_args.kwargs["input"][0]["data"]
+    with wave.open(io.BytesIO(base64.b64decode(data))) as wav:
+        assert wav.getframerate() == 16000

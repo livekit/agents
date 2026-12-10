@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import json
 import os
@@ -24,7 +25,7 @@ from typing import Any, Literal
 
 from websockets.exceptions import ConnectionClosed
 
-from google.genai import Client, types
+from google.genai import Client, _interactions as interactions_errors, types
 from google.genai.errors import APIError, ClientError, ServerError
 from livekit import rtc
 from livekit.agents import (
@@ -39,6 +40,7 @@ from livekit.agents import (
 from livekit.agents.types import (
     NOT_GIVEN,
     NotGivenOr,
+    TimedString,
 )
 from livekit.agents.utils import is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -52,10 +54,22 @@ DEFAULT_SAMPLE_RATE = 16000
 
 GeminiSTTModels = Literal[
     "gemini-transcribe-live-1",
+    "gemini-transcribe-1",
     "gemini-3.5-transcribe-live",
 ]
 
 TranscriptionMode = Literal["verbatim", "smart"]
+
+# Models that transcribe a whole clip in one request through the Interactions API
+# rather than over a Live session. They only support recognize(); wrap them in
+# stt.StreamAdapter with a VAD to use them in an AgentSession.
+UNARY_MODELS: frozenset[str] = frozenset({"gemini-transcribe-1"})
+
+# Longest clip a unary request transcribes. Past it the audio is silently truncated and
+# the interaction still reports "completed", so longer clips are rejected up front.
+# https://ai.google.dev/gemini-api/docs/transcribe#limitations
+MAX_UNARY_DURATION = 60 * 60.0
+MAX_ANNOTATED_UNARY_DURATION = 30 * 60.0  # with word timestamps or diarization
 
 # google-genai defaults the Gemini API to v1, where Live transcription isn't served: a
 # connect there fails with a bare 404 on the websocket handshake.
@@ -65,6 +79,20 @@ GEMINI_API_VERSION = "v1beta"
 # long stretch without a final (silence before the session ends) isn't held back until
 # teardown, when the session may no longer be listening for metrics.
 MAX_UNREPORTED_AUDIO = 5.0
+
+
+def _is_unary_model(model: str) -> bool:
+    return model.removeprefix("models/") in UNARY_MODELS
+
+
+def _parse_offset(offset: str | None) -> NotGivenOr[float]:
+    """Parse a protobuf Duration string such as "1.250s" into seconds."""
+    if not offset:
+        return NOT_GIVEN
+    try:
+        return float(offset.removesuffix("s"))
+    except ValueError:
+        return NOT_GIVEN
 
 
 def _is_session_duration_close(e: BaseException) -> bool:
@@ -94,8 +122,9 @@ _UNSPACED = (
 )
 # Thai vowel and tone marks combine with the letter before them, so they stay on it
 _THAI_MARKS = "\u0e31\u0e34-\u0e3a\u0e47-\u0e4e"
-# a fullwidth number is one token, so editing a digit reports the whole number
-_FULLWIDTH_NUMBER = "[\uff0b\uff0d]?[\uff10-\uff19]+(?:[\uff0c\uff0e][\uff10-\uff19]+)*"
+# a fullwidth number (with a decimal point, not a comma: commas separate list items)
+# is one token, so editing a digit reports the whole number
+_FULLWIDTH_NUMBER = "[\uff0b\uff0d]?[\uff10-\uff19]+(?:\uff0e[\uff10-\uff19]+)?"
 _TOKEN = re.compile(f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}][{_THAI_MARKS}]*|[^\\s{_UNSPACED}]+")
 
 
@@ -121,7 +150,7 @@ def _smart_turn_text(previous: str, document: str) -> str:
     old = [_word_key(m.group()) for m in _TOKEN.finditer(previous)]
     new = list(_TOKEN.finditer(document))
     matcher = difflib.SequenceMatcher(a=old, b=[_word_key(m.group()) for m in new], autojunk=False)
-    changed = []
+    spans: list[tuple[int, int]] = []
     for tag, _, _, j1, j2 in matcher.get_opcodes():
         if tag not in ("insert", "replace"):
             continue
@@ -133,8 +162,17 @@ def _smart_turn_text(previous: str, document: str) -> str:
                 start -= 1
             while end < len(document) and _is_thai_letter(document[end]):
                 end += 1
-        changed.append(document[start:end])
-    return " ".join(changed)
+        spans.append((start, end))
+
+    # Thai expansion can make spans overlap (two edits in one phrase), so merge them
+    # rather than report the same text twice
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return " ".join(document[start:end] for start, end in merged)
 
 
 @dataclass
@@ -145,6 +183,13 @@ class _STTOptions:
     custom_vocabulary: list[str] | None
     sample_rate: int
     mode: TranscriptionMode | None = None
+    word_timestamps: bool = False
+    diarization: bool = False
+
+    def resolved_language_codes(self) -> list[str]:
+        if self.language_codes is not None:
+            return self.language_codes
+        return [str(self.language)] if self.language else []
 
 
 def _build_client(
@@ -224,6 +269,8 @@ class STT(stt.STT):
         language_codes: list[str] | None = None,
         custom_vocabulary: list[str] | None = None,
         mode: TranscriptionMode | None = None,
+        word_timestamps: bool = False,
+        diarization: bool = False,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         vertexai: NotGivenOr[bool] = NOT_GIVEN,
@@ -236,10 +283,11 @@ class STT(stt.STT):
         """Create a new instance of Gemini STT.
 
         Args:
-            model: Live-capable Gemini transcription model, e.g.
-                "gemini-transcribe-live-1" or "gemini-3.5-transcribe-live". Defaults to
-                "gemini-3.5-transcribe-live". Plain chat models are not accepted by the
-                Live endpoint.
+            model: Gemini transcription model. Defaults to "gemini-3.5-transcribe-live".
+                "gemini-transcribe-live-1" and "gemini-3.5-transcribe-live" stream over a
+                Live session. "gemini-transcribe-1" transcribes a whole clip per request,
+                so it supports only recognize(); wrap it in ``stt.StreamAdapter`` with a
+                VAD to stream with it. Plain chat models are not accepted.
             language: Target language BCP-47 code or LanguageCode. Defaults to "en-US".
             language_codes: BCP-47 codes for the languages in the audio. Omit, or pass an
                 empty list, to let the model detect the language.
@@ -254,6 +302,12 @@ class STT(stt.STT):
                 in the final's ``metadata["document"]``. An edit that only deletes text
                 arrives as a final with empty text and the new document. The document
                 starts over when the Live session reconnects, e.g. at its duration limit.
+                On "gemini-transcribe-1", "smart" applies to the clip's transcript.
+            word_timestamps: Return per-word start and end times. "gemini-transcribe-1"
+                only, verbatim mode, no custom_vocabulary. Clips are limited to 30
+                minutes (1 hour without word_timestamps or diarization).
+            diarization: Label each word with its speaker. "gemini-transcribe-1" only,
+                verbatim mode, no custom_vocabulary.
             sample_rate: Sample rate in Hz. Defaults to 16000.
             api_key: Optional Gemini API key. If not set, uses environment variables.
             vertexai: Whether to use Vertex AI backend.
@@ -263,11 +317,24 @@ class STT(stt.STT):
             location: Google Cloud region (e.g. "us-central1").
             http_options: Optional HTTP options for Client.
         """
+        unary = _is_unary_model(model)
+        if (word_timestamps or diarization) and not unary:
+            raise ValueError(
+                "word_timestamps and diarization are only supported by gemini-transcribe-1"
+            )
+        if (word_timestamps or diarization) and mode == "smart":
+            raise ValueError("word_timestamps and diarization require verbatim mode")
+        if (word_timestamps or diarization) and custom_vocabulary:
+            raise ValueError(
+                "custom_vocabulary can't be combined with word_timestamps or diarization"
+            )
+
         super().__init__(
             capabilities=stt.STTCapabilities(
-                streaming=True,
-                interim_results=True,
-                offline_recognize=False,
+                streaming=not unary,
+                interim_results=not unary,
+                diarization=diarization,
+                offline_recognize=unary,
             )
         )
 
@@ -280,6 +347,8 @@ class STT(stt.STT):
             custom_vocabulary=custom_vocabulary,
             sample_rate=sample_rate,
             mode=mode,
+            word_timestamps=word_timestamps,
+            diarization=diarization,
         )
 
         # one client for every stream, rather than one per connection
@@ -307,6 +376,12 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> RecognizeStream:
+        if _is_unary_model(self._opts.model):
+            raise NotImplementedError(
+                f"{self._opts.model} does not stream; wrap this STT in stt.StreamAdapter "
+                "with a VAD, or use a Live model"
+            )
+
         opts = self._opts
         if is_given(language):
             opts = replace(self._opts, language=LanguageCode(language))
@@ -320,11 +395,148 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        raise NotImplementedError("Gemini STT only supports streaming recognition")
+        if not _is_unary_model(self._opts.model):
+            raise NotImplementedError(
+                f"{self._opts.model} only supports streaming; use gemini-transcribe-1 "
+                "for recognize()"
+            )
+
+        opts = self._opts
+        if is_given(language):
+            opts = replace(self._opts, language=LanguageCode(language))
+
+        frame = _resample(rtc.combine_audio_frames(buffer), opts.sample_rate)
+        duration = frame.samples_per_channel / frame.sample_rate
+        annotated = opts.word_timestamps or opts.diarization
+        max_duration = MAX_ANNOTATED_UNARY_DURATION if annotated else MAX_UNARY_DURATION
+        if duration > max_duration:
+            raise ValueError(
+                f"{opts.model} transcribes at most {max_duration / 60:.0f} minutes per request"
+                f"{' with word_timestamps or diarization' if annotated else ''}, and this clip"
+                f" is {duration / 60:.1f} minutes; split it into shorter clips"
+            )
+
+        audio_input = [
+            {
+                "type": "audio",
+                "mime_type": "audio/wav",
+                "data": base64.b64encode(frame.to_wav_bytes()).decode("ascii"),
+            }
+        ]
+        create_kwargs: dict[str, Any] = {
+            "model": opts.model,
+            "input": audio_input,
+            "generation_config": {"transcription_config": _transcription_config(opts)},
+            "timeout": conn_options.timeout,
+            # the interaction is never read back, so don't keep the audio and transcript
+            "store": False,
+        }
+        # Provider errors can quote the audio payload or transcript, so the text is logged
+        # as a redactable attribute and kept out of the raised message (see REVIEW.md).
+        # Interactions raises its own error hierarchy, apart from google.genai.errors, with
+        # the HTTP status on `status_code` rather than `code`.
+        try:
+            interaction = await self._client.aio.interactions.create(**create_kwargs)
+        except interactions_errors.APIConnectionError as e:
+            logger.warning(
+                "Gemini STT connection failed",
+                extra={"error_type": type(e).__name__, "lk.pii.error": str(e)},
+            )
+            raise APIConnectionError(f"Gemini STT connection failed ({type(e).__name__})") from None
+        except (interactions_errors.APIError, APIError) as e:
+            logger.warning(
+                "Gemini STT request failed",
+                extra={"error_type": type(e).__name__, "lk.pii.error": str(e)},
+            )
+            status = getattr(e, "status_code", None) or getattr(e, "code", None)
+            raise APIStatusError(
+                message=f"Gemini STT request failed ({type(e).__name__})",
+                status_code=status if isinstance(status, int) else -1,
+                body=None,
+            ) from None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "Gemini STT connection failed",
+                extra={"error_type": type(e).__name__, "lk.pii.error": str(e)},
+            )
+            raise APIConnectionError(f"Gemini STT connection failed ({type(e).__name__})") from None
+
+        return _speech_event_from_interaction(interaction, opts)
 
     async def aclose(self) -> None:
         await self._client.aio.aclose()
         await super().aclose()
+
+
+def _resample(frame: rtc.AudioFrame, sample_rate: int) -> rtc.AudioFrame:
+    """Resample to the configured rate, so a 48 kHz room track isn't sent at 3x the size."""
+    if frame.sample_rate == sample_rate:
+        return frame
+    resampler = rtc.AudioResampler(frame.sample_rate, sample_rate, num_channels=frame.num_channels)
+    return rtc.combine_audio_frames([*resampler.push(frame), *resampler.flush()])
+
+
+def _transcription_config(opts: _STTOptions) -> dict[str, Any]:
+    config: dict[str, Any] = {}
+    if lang_codes := opts.resolved_language_codes():
+        config["language_codes"] = lang_codes
+    if opts.custom_vocabulary:
+        config["custom_vocabulary"] = opts.custom_vocabulary
+
+    if opts.word_timestamps or opts.diarization:
+        # timestamps and speaker labels are options of the verbatim mode object
+        verbatim: dict[str, Any] = {"type": "verbatim"}
+        if opts.word_timestamps:
+            verbatim["timestamp_granularities"] = ["word"]
+        if opts.diarization:
+            verbatim["diarization_mode"] = "speaker"
+        config["mode"] = verbatim
+    elif opts.mode is not None:
+        config["mode"] = opts.mode
+
+    return config
+
+
+def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.SpeechEvent:
+    lang_codes = opts.resolved_language_codes()
+    language = LanguageCode(lang_codes[0] if lang_codes else "en-US")
+
+    # Word annotations ride on the content of the final (model output) step.
+    words: list[TimedString] = []
+    steps = getattr(interaction, "steps", None) or []
+    for content in (getattr(steps[-1], "content", None) or []) if steps else []:
+        for annotation in getattr(content, "annotations", None) or []:
+            if getattr(annotation, "type", None) != "word_info" or not annotation.text:
+                continue
+            words.append(
+                TimedString(
+                    annotation.text,
+                    start_time=_parse_offset(annotation.start_offset),
+                    end_time=_parse_offset(annotation.end_offset),
+                    speaker_id=annotation.speaker,
+                )
+            )
+
+    text = (getattr(interaction, "output_text", None) or "").strip()
+    speakers = {w.speaker_id for w in words if w.speaker_id is not None}
+    starts = [w.start_time for w in words if is_given(w.start_time)]
+    ends = [w.end_time for w in words if is_given(w.end_time)]
+
+    return stt.SpeechEvent(
+        type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+        alternatives=[
+            stt.SpeechData(
+                language=language,
+                text=text,
+                start_time=min(starts, default=0.0),
+                end_time=max(ends, default=0.0),
+                speaker_id=next(iter(speakers)) if len(speakers) == 1 else None,
+                words=words or None,
+            )
+        ],
+    )
 
 
 class RecognizeStream(stt.RecognizeStream):
