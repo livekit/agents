@@ -890,6 +890,31 @@ async def test_unary_clip_over_the_limit_is_rejected(
         await _recognize(_interaction("hi", []), **stt_kwargs)
 
 
+@pytest.mark.parametrize("samples, sample_rate", [(160, 16000), (4801, 48000), (0, 16000)])
+async def test_unary_encoded_size_is_computed_before_encoding(
+    samples: int, sample_rate: int
+) -> None:
+    """The size check must match the payload that would be sent, without building it."""
+    frame = rtc.AudioFrame(
+        data=bytes(2 * samples),
+        sample_rate=sample_rate,
+        num_channels=1,
+        samples_per_channel=samples,
+    )
+    google_stt, mock_client = _unary_stt()
+    mock_client.aio.interactions.create = AsyncMock(return_value=_interaction("hi", []))
+    await google_stt.recognize([frame])
+    sent = len(mock_client.aio.interactions.create.call_args.kwargs["input"][0]["data"])
+
+    # one byte under the real payload size rejects it, without encoding
+    with (
+        patch("livekit.plugins.google.beta.gemini_stt.MAX_INLINE_REQUEST_BYTES", sent - 1),
+        patch.object(rtc.AudioFrame, "to_wav_bytes", side_effect=AssertionError("encoded")),
+        pytest.raises(ValueError, match="inline request limit"),
+    ):
+        await google_stt.recognize([frame])
+
+
 @pytest.mark.parametrize("status, retryable", [(403, False), (429, True)])
 async def test_unary_status_errors_keep_their_http_status(status: int, retryable: bool) -> None:
     from google.genai import _interactions

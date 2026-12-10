@@ -424,13 +424,17 @@ class STT(stt.STT):
                 f" per request, and this clip is {duration / 60:.1f} minutes; split it into"
                 " shorter clips"
             )
-        data = base64.b64encode(frame.to_wav_bytes()).decode("ascii")
-        if len(data) > MAX_INLINE_REQUEST_BYTES:
+        # sized from the samples (44-byte WAV header, 16-bit PCM, base64) so an oversized
+        # clip is rejected before its payload is built
+        wav_size = 44 + frame.samples_per_channel * frame.num_channels * 2
+        encoded_size = 4 * ((wav_size + 2) // 3)
+        if encoded_size > MAX_INLINE_REQUEST_BYTES:
             raise ValueError(
-                f"this {duration / 60:.1f} minute clip is {len(data) / 1e6:.0f} MB encoded,"
+                f"this {duration / 60:.1f} minute clip is {encoded_size / 1e6:.0f} MB encoded,"
                 f" over the {MAX_INLINE_REQUEST_BYTES / 1e6:.0f} MB inline request limit;"
                 " split it into shorter clips"
             )
+        data = base64.b64encode(frame.to_wav_bytes()).decode("ascii")
 
         audio_input = [{"type": "audio", "mime_type": "audio/wav", "data": data}]
         create_kwargs: dict[str, Any] = {
