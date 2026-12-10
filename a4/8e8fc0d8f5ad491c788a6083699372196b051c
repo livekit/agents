@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/streaming_v2_stt.py
+  s_bc4562c04891fd::t_515e90dd4f126a 428
+tests/test_plugin_baseten_stt.py
+  s_bc4562c04891fd::t_20764a74ce26b7 392-421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a48e8fc0d8f5ad491c788a6083699372196b051c",
+  "prompts": {},
+  "sessions": {
+    "s_bc4562c04891fd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2607f-ce48-7ad3-b46c-8a15e05f45fe",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
