@@ -1,7 +1,7 @@
 """Opt-in durable conversational fact storage for HydraDB's Bolt API."""
+
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -38,9 +38,7 @@ class HydraDBMemory:
     cannot attest the server's actual engine; recheck after configuration changes.
     """
 
-    def __init__(
-        self, driver: Any, *, graph_id: str, cypher_engine: Literal["legacy"]
-    ) -> None:
+    def __init__(self, driver: Any, *, graph_id: str, cypher_engine: Literal["legacy"]) -> None:
         if cypher_engine != "legacy":
             raise ValueError("HydraDB memory requires the legacy Cypher engine")
         if not graph_id:
@@ -58,8 +56,10 @@ class HydraDBMemory:
             raise ValueError("scope and fact IDs must differ")
         if type(fact.expires_at) is not int or not time.time() < fact.expires_at < 2**63:
             raise ValueError("future expiry required")
-        if any(not isinstance(x, str) or not x or len(x) > 512
-               for x in (fact.relation, fact.value, fact.source_id)):
+        if any(
+            not isinstance(x, str) or not x or len(x) > 512
+            for x in (fact.relation, fact.value, fact.source_id)
+        ):
             raise ValueError("invalid fact field")
         # HydraDB requires one-hop writes and explicit node IDs. MERGE is
         # idempotent for the same endpoint/type; immutable IDs are essential.
@@ -70,13 +70,22 @@ class HydraDBMemory:
         )
         async with self._driver.session(database=self._graph_id) as session:
             result = await session.run(
-                query, scope=scope_id, fact=fact.fact_id, relation=fact.relation,
-                value=fact.value, source=fact.source_id, expires=fact.expires_at,
+                query,
+                scope=scope_id,
+                fact=fact.fact_id,
+                relation=fact.relation,
+                value=fact.value,
+                source=fact.source_id,
+                expires=fact.expires_at,
             )
             await result.consume()
 
     async def recall(
-        self, scope_id: int, *, limit: int = 16, now: int | None = None,
+        self,
+        scope_id: int,
+        *,
+        limit: int = 16,
+        now: int | None = None,
     ) -> tuple[DurableFact, ...]:
         """Read unexpired facts for an application-authorized scope."""
         _identity(scope_id)

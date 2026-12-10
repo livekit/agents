@@ -28,8 +28,13 @@ async def test_bolt_contract_consent_and_scope():
     assert session.run.call_args.kwargs["fact"] == 200
     result.consume.assert_awaited_once()
     result.data.return_value = [
-        {"fact_id": 200, "relation": "prefers", "value": "email",
-         "source_id": "approved-1", "expires_at": fact.expires_at}
+        {
+            "fact_id": 200,
+            "relation": "prefers",
+            "value": "email",
+            "source_id": "approved-1",
+            "expires_at": fact.expires_at,
+        }
     ]
     assert await memory.recall(100, now=1) == (fact,)
     assert "f.expires_at > $now" in session.run.call_args.args[0]
