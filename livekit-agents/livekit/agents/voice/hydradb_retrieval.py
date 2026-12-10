@@ -1,4 +1,5 @@
 """Opt-in HydraDB graph evidence retrieval using its native HTTP API."""
+
 from __future__ import annotations
 
 import asyncio
@@ -45,16 +46,21 @@ class HydraDBRetriever:
     """
 
     def __init__(
-        self, session: aiohttp.ClientSession, *, endpoint: str, token: str,
-        namespace: str, graph_id: str, cell_id: str, allow_local_http: bool = False,
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        endpoint: str,
+        token: str,
+        namespace: str,
+        graph_id: str,
+        cell_id: str,
+        allow_local_http: bool = False,
     ) -> None:
         url = urlsplit(endpoint)
         local = url.hostname in ("localhost", "127.0.0.1", "::1")
         if not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("invalid HydraDB endpoint")
-        if url.scheme != "https" and not (
-            url.scheme == "http" and local and allow_local_http
-        ):
+        if url.scheme != "https" and not (url.scheme == "http" and local and allow_local_http):
             raise ValueError("HTTPS required outside explicit loopback development")
         segments = namespace.split("/")
         if (
@@ -73,8 +79,13 @@ class HydraDBRetriever:
         self._cell = cell_id
 
     async def retrieve(
-        self, entity_id: int, *, hops: int = 2, limit: int = 16,
-        timeout: float = 0.2, max_context_bytes: int = 4096,
+        self,
+        entity_id: int,
+        *,
+        hops: int = 2,
+        limit: int = 16,
+        timeout: float = 0.2,
+        max_context_bytes: int = 4096,
     ) -> HydraEvidence:
         """Fetch bounded evidence; a failed retrieval never fabricates context."""
         if type(entity_id) is not int or not 0 <= entity_id < 2**64:
@@ -91,12 +102,18 @@ class HydraDBRetriever:
             "RETURN DISTINCT b.id AS id, b.text AS text, b.source_id AS source_id "
             f"ORDER BY id LIMIT {limit}"
         )
-        request = {"cell_id": self._cell, "query": query,
-                   "parameters": {"seed": entity_id}, "page_size": limit}
+        request = {
+            "cell_id": self._cell,
+            "query": query,
+            "parameters": {"seed": entity_id},
+            "page_size": limit,
+        }
 
         async def fetch() -> HydraEvidence:
             async with self._session.post(
-                self._url, headers=self._headers, json=request,
+                self._url,
+                headers=self._headers,
+                json=request,
                 allow_redirects=False,
             ) as response:
                 if response.status != 200:
@@ -118,9 +135,11 @@ class HydraDBRetriever:
             size = 2
             for row in data["rows"][:limit]:
                 ident, text, source = row
-                if (ident.get("type") != "vertex_id"
-                        or text.get("type") != "string"
-                        or source.get("type") != "string"):
+                if (
+                    ident.get("type") != "vertex_id"
+                    or text.get("type") != "string"
+                    or source.get("type") != "string"
+                ):
                     continue
                 if not isinstance(text.get("value"), str) or not isinstance(
                     source.get("value"), str
@@ -129,9 +148,9 @@ class HydraDBRetriever:
                 if not source["value"]:
                     continue
                 evidence = json.dumps(
-                    {"id": ident["value"], "text": text["value"],
-                     "source_id": source["value"]},
-                    ensure_ascii=True, separators=(",", ":"),
+                    {"id": ident["value"], "text": text["value"], "source_id": source["value"]},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
                 )
                 extra = len(evidence.encode()) + bool(rows)
                 if size + extra > max_context_bytes:
@@ -143,8 +162,7 @@ class HydraDBRetriever:
             epoch = epoch if type(epoch) is int else None
             if not rows:
                 return HydraEvidence("empty", read_epoch=epoch)
-            return HydraEvidence("ok", "[" + ",".join(rows) + "]",
-                                 tuple(sorted(sources)), epoch)
+            return HydraEvidence("ok", "[" + ",".join(rows) + "]", tuple(sorted(sources)), epoch)
 
         try:
             # An in-task deadline: wait_for on Python 3.10 runs fetch in a second task

@@ -15,13 +15,20 @@ async def test_native_hydradb_http_contract():
 
     async def query(request):
         requests.append((request.headers.get("Authorization"), await request.json()))
-        return web.json_response({
-            "columns": ["id", "text", "source_id"],
-            "rows": [[{"type": "vertex_id", "value": 2},
-                      {"type": "string", "value": "support"},
-                      {"type": "string", "value": "kb-2"}]],
-            "read_epoch": 10, "next_cursor": None,
-        })
+        return web.json_response(
+            {
+                "columns": ["id", "text", "source_id"],
+                "rows": [
+                    [
+                        {"type": "vertex_id", "value": 2},
+                        {"type": "string", "value": "support"},
+                        {"type": "string", "value": "kb-2"},
+                    ]
+                ],
+                "read_epoch": 10,
+                "next_cursor": None,
+            }
+        )
 
     app = web.Application()
     app.router.add_post("/v1/graphs/default/query", query)
@@ -33,8 +40,12 @@ async def test_native_hydradb_http_contract():
         port = runner.addresses[0][1]
         async with ClientSession() as session:
             adapter = HydraDBRetriever(
-                session, endpoint=f"http://127.0.0.1:{port}", token="fake-token",
-                namespace="default", graph_id="default", cell_id="cell-0",
+                session,
+                endpoint=f"http://127.0.0.1:{port}",
+                token="fake-token",
+                namespace="default",
+                graph_id="default",
+                cell_id="cell-0",
                 allow_local_http=True,
             )
             result = await adapter.retrieve(1, timeout=2)
@@ -54,7 +65,12 @@ async def test_native_hydradb_http_contract():
 @pytest.mark.asyncio
 async def test_tls_required_and_limits_validated():
     async with ClientSession() as session:
-        args = dict(token="fake", namespace="default", graph_id="default", cell_id="cell-0")
+        args = {
+            "token": "fake",
+            "namespace": "default",
+            "graph_id": "default",
+            "cell_id": "cell-0",
+        }
         with pytest.raises(ValueError, match="HTTPS"):
             HydraDBRetriever(session, endpoint="http://example.org", **args)
         adapter = HydraDBRetriever(session, endpoint="https://example.org", **args)
@@ -79,8 +95,12 @@ async def test_hydradb_timeout_and_caller_cancellation():
             return ResponseContext()
 
     adapter = HydraDBRetriever(
-        Session(), endpoint="https://example.org", token="fake",
-        namespace="default", graph_id="default", cell_id="cell-0",
+        Session(),
+        endpoint="https://example.org",
+        token="fake",
+        namespace="default",
+        graph_id="default",
+        cell_id="cell-0",
     )
     assert (await adapter.retrieve(1, timeout=0.01)).status == "timeout"
     entered.clear()
