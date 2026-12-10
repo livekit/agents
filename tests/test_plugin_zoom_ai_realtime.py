@@ -575,6 +575,25 @@ async def test_tool_choice_changes_zoom_treats_the_same_are_not_sent(
     await session.aclose()
 
 
+async def test_model_tool_choice_is_restored_after_a_tool_reply(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    session = await start(make_model(url, http, tool_choice="required"))
+    conn = await fake.conn()
+    # AgentActivity around a tool reply: "auto" for the reply, then its own unset choice
+    session.update_options(tool_choice="auto")
+    session.update_options(tool_choice=None)
+    await wait_for(lambda: len(conn.of_type("session.update")) == 3)
+    updates = conn.of_type("session.update")
+    assert [u["session"]["think"]["tool_choice"] for u in updates] == [
+        "required",
+        "auto",
+        "required",
+    ]
+    await session.aclose()
+
+
 async def test_history_replaced_before_the_conversation_starts(
     server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
 ) -> None:

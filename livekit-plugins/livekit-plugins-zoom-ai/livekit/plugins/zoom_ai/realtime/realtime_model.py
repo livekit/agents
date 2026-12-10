@@ -352,8 +352,13 @@ class RealtimeSession(_engine.RealtimeSession):
             self._opts.voice = voice
             changed = True
         if is_given(tool_choice):
-            # the framework sets "auto" for a tool reply and None after it; both are "auto"
-            # for Zoom, so only a change in the effective value is sent
+            if tool_choice is None:
+                # AgentActivity's own tool choice starts as None, so after overriding it for a
+                # tool reply it restores None: that means the model's configured choice, not
+                # Zoom's default
+                tool_choice = self._zoom_model._opts.tool_choice
+            # the framework sets "auto" for a tool reply and restores the previous choice after;
+            # when both are "auto" for Zoom, nothing is sent
             if _effective_tool_choice(tool_choice) != _effective_tool_choice(
                 self._opts.tool_choice
             ):
