@@ -1,0 +1,19 @@
+.github/workflows/evals.yml
+  s_3643832ead1e75::t_443daba2ffe038 30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ef1425a7088cd669866c123bf5f865cc389a0792",
+  "prompts": {},
+  "sessions": {
+    "s_3643832ead1e75": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25f80-041b-71b3-b4a3-311348ef23c9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
