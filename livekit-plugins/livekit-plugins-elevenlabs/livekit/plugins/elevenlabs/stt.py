@@ -165,7 +165,7 @@ class STT(stt.STT):
         commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN,
         preflight_threshold: float | None = None,
         vad: vad_module.VAD | None = None,
-        include_timestamps: bool = False,
+        include_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         model: NotGivenOr[ElevenLabsSTTModels | str] = NOT_GIVEN,
         model_id: NotGivenOr[ElevenLabsSTTModels | str] = NOT_GIVEN,  # Deprecated
@@ -218,6 +218,9 @@ class STT(stt.STT):
                 silent and no provider commit arrives within the silence timeout.
                 Without it, turn_prediction can end the user's turn at a forced segment
                 commit after approximately 36 seconds of audio, even during ongoing speech.
+            include_timestamps (NotGivenOr[bool]): Request word timings for realtime transcripts.
+                Defaults to True for scribe_v3_live with the turn_prediction commit strategy
+                and False otherwise. Set to False to opt out. This option is set at construction.
             http_session (aiohttp.ClientSession | None): Custom HTTP session for API requests. Optional.
             model (ElevenLabsSTTModels | str): ElevenLabs STT model to use. If not specified a default model will
                 be selected based on parameters provided.
@@ -275,6 +278,8 @@ class STT(stt.STT):
                 raise ValueError("preflight_threshold must be greater than 0 and less than 0.9")
         _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
+        if not is_given(include_timestamps):
+            include_timestamps = model == "scribe_v3_live" and commit_strategy == "turn_prediction"
 
         if not use_realtime and is_given(server_vad):
             logger.warning("server-side VAD is only supported for realtime models")
