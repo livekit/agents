@@ -1,11 +1,15 @@
 """Unit tests for the Atmee plugin: the ``AtmeeAPI`` client against a local scripted Atmee
-API, and the avatar against fake rooms and agent sessions."""
+API, and the avatar and text-mode TTS against fake rooms, agent sessions and speech
+servers."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
+import re
+import traceback
 import zipfile
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable
@@ -20,10 +24,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import livekit.agents.voice.avatar._types as avatar_types
+import livekit.plugins.atmee._face as atmee_face
 import livekit.plugins.atmee.api as atmee_api
 import livekit.plugins.atmee.avatar as atmee_avatar
 from livekit import api as lk_api, rtc
 from livekit.agents import (
+    NOT_GIVEN,
+    APIConnectionError,
     APIConnectOptions,
     APIError,
     APIStatusError,
@@ -31,11 +38,14 @@ from livekit.agents import (
     Plugin,
     utils,
 )
+from livekit.agents.llm import AgentHandoff
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
+from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.io import (
     AgentOutput,
     AudioOutput,
     AudioOutputCapabilities,
+    PlaybackFinishedEvent,
 )
 from livekit.plugins import atmee
 from livekit.plugins.atmee import (
@@ -49,11 +59,15 @@ from livekit.plugins.atmee import (
     AtmeeStatusError,
     AtmeeTimeoutError,
 )
+from livekit.plugins.atmee._face import Deliveries, PromptRelay
 from livekit.plugins.atmee.avatar import _AvatarAudioOutput
+from livekit.plugins.atmee.tts import _text_after
 
 pytestmark = [pytest.mark.unit, pytest.mark.plugin("atmee")]
 
 AVATAR_ID = "0f0e0d0c-0b0a-4908-8706-050403020100"
+OTHER_AVATAR_ID = "99999999-0000-4000-8000-000000000000"
+AVATAR_EVENT = "causeur.avatar.event"
 SESSION_ID = "11111111-2222-4333-8444-555555555555"
 SESSION_ID2 = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 LIVEKIT_SECRET = "the-developers-secret-the-developers-secret"
@@ -61,6 +75,7 @@ START = "/v1/avatar_sessions"
 SESSION = f"{START}/{SESSION_ID}"
 END = f"{SESSION}/end"
 END2 = f"{START}/{SESSION_ID2}/end"
+SPEECH = "/v1/speech_sessions"
 FAST = APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=5.0)
 STARTED = {
     "sessionId": SESSION_ID,
@@ -74,17 +89,32 @@ STARTED = {
 STARTED2 = {**STARTED, "sessionId": SESSION_ID2, "status": "avatar_joined"}
 
 
+def _speech_end(session_id: str) -> str:
+    return f"{SPEECH}/{session_id}/end"
+
+
 class FakeAtmee:
     """A scripted Atmee API: answers each (method, path) from a queue, an unscripted end
-    with 200, and records every request. Objects made with :meth:`keep` are closed at the
-    end of the test."""
+    with 200, and records every request. ``/ws`` is a speech server that answers
+    ``session.start`` and then sends ``after_start``, unless ``on_ws`` answers each message;
+    it drops the next ``drop`` connections, at once or ``drop_after_start``. Objects made
+    with :meth:`keep` are closed at the end of the test."""
 
     def __init__(self) -> None:
         self.requests: list[SimpleNamespace] = []
         self.answers: dict[tuple[str, str], deque[dict[str, Any]]] = defaultdict(deque)
         self.session: aiohttp.ClientSession
         self.url = ""
+        self.drop, self.drop_after_start = 0, False
+        self.after_start: list[dict[str, Any]] = []
+        self.on_ws: Callable[[web.WebSocketResponse, dict[str, Any]], Any] | None = None
+        self.sockets: list[web.WebSocketResponse] = []
+        self.ws_by_socket: list[list[dict[str, Any]]] = []
         self.kept: list[Any] = []
+
+    @property
+    def ws_received(self) -> list[dict[str, Any]]:
+        return [event for received in self.ws_by_socket for event in received]
 
     def script(
         self, method: str, path: str, status: int, payload: Any = None, *, times: int = 1, **kw: Any
@@ -92,6 +122,12 @@ class FakeAtmee:
         """Queue an answer; ``kw`` takes ``body`` (text), ``headers``, ``delay``, ``gate``
         (an event to wait for) and ``chunks`` (a body sent in parts)."""
         self.answers[(method, path)].extend([{"status": status, "payload": payload, **kw}] * times)
+
+    def reserve(self, session_id: str, *, gate: asyncio.Event | None = None, **extra: Any) -> None:
+        """Queue the answer to the next speech session reservation."""
+        url = self.url.replace("http", "ws", 1) + "/ws"
+        reserved = {"sessionId": session_id, "url": url, "token": f"tok-{session_id}", **extra}
+        self.script("POST", SPEECH, 201, {"actualDurationSeconds": 600, **reserved}, gate=gate)
 
     def calls(self, method: str, path: str) -> list[SimpleNamespace]:
         return [r for r in self.requests if (r.method, r.path) == (method, path)]
@@ -106,12 +142,27 @@ class FakeAtmee:
     def avatar(self, **kwargs: Any) -> atmee.AvatarSession:
         return self.keep(_avatar(http_session=self.session, **kwargs))
 
+    def voice(self, avatar_id: str = AVATAR_ID, **kwargs: Any) -> atmee.TTS:
+        return self.keep(atmee.TTS(avatar_id=avatar_id, http_session=self.session, **kwargs))
+
+    async def answer_start(self, ws: web.WebSocketResponse, **session: Any) -> None:
+        session = {"id": "live_x", **session}
+        await ws.send_json({"type": "session.started", "session": session})
+        for message in self.after_start:
+            await ws.send_json(message)
+
+    async def answer_close(self, ws: web.WebSocketResponse) -> None:
+        await ws.send_json({"type": "session.closed", "reason": "client_closed"})
+        await ws.close()
+
     async def handle(self, request: web.Request) -> web.StreamResponse:
         call = SimpleNamespace(
             method=request.method, path=request.path, query=dict(request.query), json=None
         )
         call.headers, call.form = dict(request.headers), None
         self.requests.append(call)
+        if request.path == "/ws":
+            return await self.serve_ws(request)
         if request.content_type == "application/json":
             call.json = await request.json()
         elif request.content_type == "multipart/form-data":
@@ -139,6 +190,30 @@ class FakeAtmee:
             return web.json_response(a["payload"], status=a["status"], headers=a.get("headers"))
         return web.Response(status=a["status"], text=a.get("body", ""), headers=a.get("headers"))
 
+    async def serve_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if self.drop > 0:
+            self.drop -= 1
+            if self.drop_after_start:
+                await ws.receive()  # session.start
+                await ws.send_json({"type": "session.started", "session": {"id": "live_x"}})
+            await ws.close()
+            return ws
+        self.sockets.append(ws)
+        received: list[dict[str, Any]] = []
+        self.ws_by_socket.append(received)
+        async for msg in ws:
+            event = json.loads(msg.data)
+            received.append(event)
+            if self.on_ws is not None:
+                await self.on_ws(ws, event)
+            elif event["type"] == "session.start":
+                await self.answer_start(ws)
+            elif event["type"] == "session.close":
+                await self.answer_close(ws)
+        return ws
+
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,20 +237,30 @@ async def fake(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeAtmee]:
 
 class FakeRoom(rtc.EventEmitter[str]):
     """Enough of ``rtc.Room`` for an avatar to start in, disconnected so nothing talks to a
-    server. Its agent's RPCs are all accepted."""
+    server. Its agent records the RPCs it performs: each is answered from ``rpc_answers``
+    (an exception is raised) or accepted."""
 
     name = "dev-room-42"
     remote_participants: dict[str, Any] = {}
 
     def __init__(self) -> None:
         super().__init__()
+        self.rpcs: list[tuple[str, str, Any]] = []
+        self.rpc_answers: deque[Any] = deque()
         self.local_participant = SimpleNamespace(identity="my-agent", perform_rpc=self._rpc)
 
     def isconnected(self) -> bool:
         return False
 
-    async def _rpc(self, **_: Any) -> str:
-        return json.dumps({"accepted": True})
+    async def _rpc(self, *, destination_identity: str, method: str, payload: str, **_: Any) -> str:
+        self.rpcs.append((destination_identity, method, json.loads(payload or "null")))
+        answer = self.rpc_answers.popleft() if self.rpc_answers else {"accepted": True}
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps(answer)
+
+    def prompts(self) -> list[tuple[str, int, int]]:
+        return [(b["mode"], b["session"], b["seq"]) for _, _, b in self.rpcs]
 
 
 class FakeOutput:
@@ -190,12 +275,27 @@ class FakeOutput:
 
 
 class FakeAgentSession(rtc.EventEmitter[str]):
-    """An agent session with an output."""
+    """An agent session whose current agent, once :meth:`hand_off` names one, may bring
+    its own TTS."""
 
     def __init__(self, output: Any = None) -> None:
         super().__init__()
         self.output = output if output is not None else FakeOutput()
         self.audio_tails: list[Any] = getattr(self.output, "audio_tails", [])
+        self.tts: Any = None
+        self.agent: Any = None
+        self.options = SimpleNamespace(use_tts_aligned_transcript=True)
+
+    @property
+    def current_agent(self) -> Any:
+        if self.agent is None:
+            raise RuntimeError("VoiceAgent isn't running")
+        return self.agent
+
+    def hand_off(self, tts: Any) -> None:
+        self.agent = SimpleNamespace(tts=tts, use_tts_aligned_transcript=NOT_GIVEN)
+        item = AgentHandoff(old_agent_id=None, new_agent_id="next")
+        self.emit("conversation_item_added", ConversationItemAddedEvent(item=item))
 
 
 class Sink(AudioOutput):
@@ -244,6 +344,14 @@ def _receipt(**event: Any) -> SimpleNamespace:
     return SimpleNamespace(caller_identity="atmee-avatar-agent", payload=json.dumps(event))
 
 
+def _played(output: Any, position: float, interrupted: bool = False, *, started: bool = True):
+    """The renderer's word on a segment: it started, and where it finished."""
+    if started:
+        output.emit("playback_started", None)
+    event = PlaybackFinishedEvent(playback_position=position, interrupted=interrupted)
+    output.emit("playback_finished", event)
+
+
 def _avatar(**kwargs: Any) -> atmee.AvatarSession:
     kwargs.setdefault("conn_options", FAST)
     return atmee.AvatarSession(avatar_id=AVATAR_ID, **kwargs)
@@ -269,6 +377,42 @@ async def _until(condition: Callable[[], Any]) -> None:
 
 def _renderer(sid: str) -> SimpleNamespace:
     return SimpleNamespace(identity="atmee-avatar-agent", sid=sid)
+
+
+def _blob(mode: str, session: int, seq: int) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "keyId": "0123456789abcdef",
+        "mode": mode,
+        "session": session,
+        "seq": seq,
+        "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZX",
+        "ct": "rxt1Ar+NCWKtzqXNwvUJ9+Ga2qVhND/jSEyA/MJqDjoHM8HOW1TkGHh+",
+    }
+
+
+def _prompt(blob: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "causeur.avatar.prompt", "blob": blob}
+
+
+def _delivery(
+    d: int, samples: int = 2400, *, reply_id: str | None = None, words: Any = None, end: bool = True
+) -> list[dict[str, Any]]:
+    """What a speech server sends for one delivery of ``samples`` of silence: its start,
+    its audio, its words' timings and its end."""
+    start = {"type": "causeur.playback.start", "delivery_id": d, "playback_id": 100 + d}
+    start.update(start_sample=0, sample_rate=24000)
+    if reply_id is not None:
+        start["reply_id"] = reply_id
+    pcm = base64.b64encode(bytes(2 * samples)).decode()
+    audio = {"type": "causeur.playback.audio", "delivery_id": d, "offset_samples": 0, "delta": pcm}
+    messages = [start, audio]
+    if words is not None:
+        words = {"reply_id": reply_id, "playback_id": 100 + d, "words": words}
+        messages.append({"type": "causeur.text.words", **words})
+    if end:
+        messages.append({"type": "causeur.playback.end", "delivery_id": d})
+    return messages
 
 
 def test_plugin_registered() -> None:
@@ -1322,3 +1466,838 @@ async def test_close_before_a_replacement_is_requested_requests_none(
     assert s.avatar._replace_task is not None and s.avatar._replace_task.done()
     assert len(fake.calls("POST", START)) == 1 and s.avatar._api._session is None
     assert not s.events["avatar_replaced"]
+
+
+# --- the face: the agent's events, avatar prompts, render-only sessions ----
+
+
+def test_events_are_checked_before_anything_is_sent() -> None:
+    avatar = _avatar()
+    for bad in ("furious", "", None, "Amused"):
+        with pytest.raises(ValueError, match="emotion must be one of"):
+            avatar.set_emotion(bad)  # type: ignore[arg-type]
+    for gesture, seconds in (
+        ("", None),
+        ("   ", None),
+        ("x" * 201, None),
+        ("nods", 0),
+        ("nods", 21),
+        ("nods", float("nan")),
+        ("nods", True),
+    ):
+        with pytest.raises(ValueError):
+            avatar.gesture(gesture, seconds=seconds)  # type: ignore[arg-type]
+    assert len(atmee.EMOTIONS) == 33 and "amused" in atmee.EMOTIONS
+    assert avatar._face is None and avatar._emotion is None  # nothing was opened for them
+
+
+def _relay(room: FakeRoom) -> PromptRelay:
+    return PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+
+
+async def test_avatar_prompts_are_relayed_in_order_and_kept_for_a_replacement() -> None:
+    room = FakeRoom()
+    relay = _relay(room)
+    for blob in (_blob("talking", 1, 1), _blob("listening", 1, 2), _blob("talking", 1, 3)):
+        relay.push(blob)
+    relay.push({"mode": "talking", "prompt": "smiles"})  # malformed: dropped
+    await _until(lambda: len(room.rpcs) == 3)
+    sent_to = {(who, method) for who, method, _ in room.rpcs}
+    assert sent_to == {("atmee-avatar-agent", "avatar.set_sealed_prompt")}
+    assert room.prompts() == [("talking", 1, 1), ("listening", 1, 2), ("talking", 1, 3)]
+    # a blob is relayed as it came: the plugin cannot read or change it
+    assert room.rpcs[0][2] == _blob("talking", 1, 1)
+
+    # a replacement renderer starts with nothing: the latest of each mode first
+    room.rpcs.clear()
+    relay.renderer_replaced()
+    relay.push(_blob("listening", 2, 1))
+    await _until(lambda: len(room.rpcs) == 3)
+    assert room.prompts() == [("listening", 1, 2), ("talking", 1, 3), ("listening", 2, 1)]
+    await relay.aclose()
+
+
+async def _face_avatar(fake: FakeAtmee) -> SimpleNamespace:
+    """A started avatar, on a speech server that answers each start."""
+    return await _started_avatar(fake, renderer_in=False)
+
+
+async def test_the_first_event_opens_a_render_session_linked_to_the_avatar(fake: FakeAtmee) -> None:
+    s = await _face_avatar(fake)
+    assert not fake.calls("POST", SPEECH)  # nothing is opened until the agent asks
+    fake.after_start = [_prompt(_blob("talking", 1, 1)), _prompt(_blob("listening", 1, 2))]
+    fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
+    s.avatar.set_emotion("amused")
+    s.avatar.gesture("waves hello", seconds=3)
+    s.avatar.gesture("nods")
+    await _until(lambda: len(fake.ws_received) == 4)
+
+    reserved = fake.calls("POST", SPEECH)[0].json
+    assert reserved["mode"] == "render" and reserved["avatarSessionId"] == SESSION_ID
+    assert fake.calls("GET", "/ws")[0].headers["Authorization"] == "Bearer tok-spch_1"
+    assert fake.ws_received == [
+        {"type": "session.start", "session": {"model": "causeur"}},
+        {"type": AVATAR_EVENT, "emotion": "amused"},
+        {"type": AVATAR_EVENT, "gesture": "waves hello", "seconds": 3},
+        {"type": AVATAR_EVENT, "gesture": "nods"},
+    ]
+    # the server's prompts reach the renderer, in order
+    await _until(lambda: len(s.room.rpcs) == 2)
+    assert s.room.prompts() == [("talking", 1, 1), ("listening", 1, 2)]
+
+    # closing ends the render-only speech session with the render
+    await s.avatar.aclose()
+    assert fake.calls("POST", _speech_end("spch_1"))
+
+
+async def test_an_emotion_asked_for_before_the_start_applies_once_it_is_in(fake: FakeAtmee) -> None:
+    fake.script("POST", START, 202, STARTED)
+    fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
+    avatar = fake.avatar()
+    avatar.set_emotion("calm")
+    avatar.gesture("waves")  # no avatar yet to show it on: dropped
+    await avatar.start(FakeAgentSession(), FakeRoom())  # type: ignore[arg-type]
+    await _until(lambda: len(fake.ws_received) == 2)
+    assert fake.ws_received[1] == {"type": AVATAR_EVENT, "emotion": "calm"}
+    await asyncio.sleep(0.02)
+    assert len(fake.ws_received) == 2
+
+
+async def test_the_agents_playback_is_told_to_the_render_session(fake: FakeAtmee) -> None:
+    s = await _face_avatar(fake)
+    output = s.avatar._audio_output
+    _played(output, 1.0)  # no speech session yet: nobody to tell
+    fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
+    s.avatar.set_emotion("warm")
+    await _until(lambda: s.avatar._face is not None and s.avatar._face.connected)
+
+    _played(output, 1.5)
+    _played(output, 0.25, interrupted=True)
+    _played(output, 9.0, interrupted=True, started=False)
+    await _until(lambda: len(fake.ws_received) == 6)
+    acks = [e for e in fake.ws_received if e["type"] == "causeur.playback.ack"]
+    assert [(a["delivery_id"], a["playback_id"], a["status"]) for a in acks] == [
+        (1, "agent-1", "started"),
+        (1, "agent-1", "finished"),
+        (2, "agent-2", "started"),
+        (2, "agent-2", "finished"),
+    ]
+    # positions in playback samples (24 kHz), as the renderer reported them
+    finished = [(a["played_samples"], a["interrupted"]) for a in acks[1::2]]
+    assert finished == [(36000, False), (6000, True)]
+    assert all(a["start_sample"] == 0 for a in acks)
+
+
+async def test_a_dropped_render_session_is_followed_by_one_told_the_emotion_first(
+    fake: FakeAtmee,
+) -> None:
+    s = await _face_avatar(fake)
+    fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
+    fake.reserve("spch_2", mode="render", avatarSessionId=SESSION_ID)
+    s.avatar.set_emotion("sad")
+    await _until(lambda: len(fake.ws_received) == 2)
+    await fake.sockets[0].close()  # dropped, no reason given
+    await _until(lambda: len(fake.ws_by_socket) == 2 and len(fake.ws_by_socket[1]) == 2)
+    assert fake.ws_by_socket[1] == [
+        {"type": "session.start", "session": {"model": "causeur"}},
+        {"type": AVATAR_EVENT, "emotion": "sad"},
+    ]
+    # the dropped one was ended before the next was reserved, linked as before
+    order = [r.path for r in fake.requests if r.path.startswith(SPEECH)]
+    assert order == [SPEECH, _speech_end("spch_1"), SPEECH]
+    assert fake.calls("POST", SPEECH)[1].json["avatarSessionId"] == SESSION_ID
+
+
+async def test_a_render_session_that_cannot_be_linked_stops_the_events_quietly(
+    fake: FakeAtmee,
+) -> None:
+    s = await _face_avatar(fake)
+    fake.script("POST", SPEECH, 503, {"error": "speech_unavailable", "message": "no"})
+    s.avatar.set_emotion("sad")
+    await _until(lambda: s.avatar._face is not None and s.avatar._face.stopped)
+    s.avatar.gesture("nods")  # does nothing, raises nothing
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", SPEECH)) == 1 and not fake.calls("GET", "/ws")
+
+
+@pytest.mark.parametrize("takes_over", [True, False], ids=["takes-over", "on-its-own"])
+async def test_a_replacement_renderer_and_the_render_session(
+    fake: FakeAtmee, takes_over: bool
+) -> None:
+    s = await _face_avatar(fake)
+    s.room.emit("participant_connected", _renderer("PA_1"))
+    fake.after_start = [_prompt(_blob("talking", 1, 1))]
+    fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
+    fake.reserve("spch_2", mode="render", avatarSessionId=SESSION_ID2)
+    s.avatar.set_emotion("happy")
+    await _until(lambda: len(s.room.rpcs) == 1)
+
+    if not takes_over:
+        # a start for the lost session went through, but its answer never came
+        refusal = {"error": "avatar_session_replaced", "message": "already replaced"}
+        fake.script("POST", START, 409, refusal)
+    fake.script("POST", START, 202, STARTED2)
+    s.room.emit("participant_disconnected", _renderer("PA_1"))
+    await _until(lambda: s.events["avatar_replaced"])
+    starts = fake.calls("POST", START)
+    assert starts[1].json["replacesSessionId"] == SESSION_ID  # it names the session it replaces
+    if takes_over:
+        # it gets the latest prompt of each mode, and the render-only session goes on
+        await _until(lambda: len(s.room.rpcs) == 2)
+        assert s.room.prompts() == [("talking", 1, 1), ("talking", 1, 1)]
+        assert len(fake.calls("POST", SPEECH)) == 1
+    else:
+        # it starts on its own: the agent's events go to a
+        # render-only session linked to it
+        assert "replacesSessionId" not in starts[2].json
+        await _until(lambda: len(fake.calls("POST", SPEECH)) == 2)
+        assert fake.calls("POST", SPEECH)[1].json["avatarSessionId"] == SESSION_ID2
+        await _until(lambda: len(fake.ws_by_socket) == 2 and len(fake.ws_by_socket[1]) == 2)
+        assert fake.ws_by_socket[1][1] == {"type": AVATAR_EVENT, "emotion": "happy"}
+
+
+# --- text mode (atmee.TTS) ------------------------------------------------------------
+
+
+async def test_speech_sessions_are_reserved_once(fake: FakeAtmee) -> None:
+    reserved = {"sessionId": SESSION_ID, "url": "wss://s/ws", "token": "tk"}
+    fake.script("POST", SPEECH, 201, {**reserved, "avatarSessionId": SESSION_ID2})
+    api = fake.api()
+    info = await api._create_speech_session(
+        AVATAR_ID, mode="text", avatar_session_id=SESSION_ID2, language="fr-FR"
+    )
+    assert (info.session_id, info.url, info.token) == (SESSION_ID, "wss://s/ws", "tk")
+    assert info.avatar_session_id == SESSION_ID2
+    assert "tk" not in repr(info)  # the token is never logged
+    assert fake.calls("POST", SPEECH)[0].json == {
+        "avatarId": AVATAR_ID,
+        "mode": "text",
+        "maxDurationSeconds": 3600,
+        "avatarSessionId": SESSION_ID2,
+        "language": "fr-FR",
+    }
+    # a reservation is never repeated, and one with nothing to connect to is refused
+    fake.script("POST", SPEECH, 503, {"error": "speech_unavailable"})
+    with pytest.raises(AtmeeStatusError):
+        await api._create_speech_session(AVATAR_ID, mode="text")
+    assert len(fake.calls("POST", SPEECH)) == 2
+    fake.script("POST", SPEECH, 201, {"sessionId": SESSION_ID})
+    with pytest.raises(AtmeeException) as exc:
+        await api._create_speech_session(AVATAR_ID, mode="text")
+    assert exc.value.code == "invalid_response"
+
+
+class FakeSpeechServer:
+    """A text-mode speech server as the plugin sees it: each reply, once done, plays as one
+    delivery of 2400 samples with its words timed (none while ``hold``). A delivery's
+    transcript ends once the client acknowledges it finished; a cancel clears it.
+    ``violations`` are acknowledgments it would fail the session for."""
+
+    def __init__(self, fake: FakeAtmee) -> None:
+        fake.on_ws = self.handle
+        self.fake, self.hold = fake, False
+        self.ws: Any = None
+        self.starts: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.acks: list[dict[str, Any]] = []
+        self.violations: list[str] = []
+        self.texts: dict[str, str] = defaultdict(str)
+        self.sent: dict[int, dict[str, Any]] = {}
+        self.playing: dict[int, str] = {}  # deliveries not yet finished, by reply id
+        self.cancelled: list[Any] = []
+        self.ended: list[int] = []
+
+    def check(self, ack: dict[str, Any]) -> None:
+        """The server's rules for a playback acknowledgment."""
+        d = self.sent.get(ack["delivery_id"])
+        if d is None:
+            return  # late or duplicate: ignored
+        if ack["playback_id"] != d["playback_id"] or ack["start_sample"] != 0:
+            self.violations.append("identity mismatch")
+        if ack["status"] != "finished":
+            return
+        played, source = ack.get("played_samples"), ack.get("position_source")
+        if source not in ("renderer_reported", "not_submitted"):
+            self.violations.append(f"position source {source}")
+        if type(played) is not int or played < 0 or played > 2400:
+            self.violations.append(f"played {played} of 2400")
+        if source == "not_submitted" and played != 0:
+            self.violations.append("unsubmitted audio played")
+        interrupted = ack.get("interrupted")
+        if not d["clearing"] and (not d["ended"] or interrupted):
+            self.violations.append("unexpected completion")
+        if not interrupted and played != 2400:
+            self.violations.append("incomplete natural completion")
+
+    async def handle(self, ws: web.WebSocketResponse, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        if kind == "session.start":
+            self.ws = ws
+            self.starts.append(event["session"])
+            await self.fake.answer_start(ws)
+        elif kind == "session.close":
+            await self.fake.answer_close(ws)
+        elif kind == AVATAR_EVENT:
+            self.events.append(event)
+        elif kind == "causeur.text.delta":
+            self.texts[event["reply_id"]] += event["delta"]
+        elif kind == "causeur.text.done" and not self.hold:
+            said = re.sub(r"\s*<[^<>]*>\s*", " ", self.texts[event["reply_id"]]).strip()
+            await self.say(said, reply_id=event["reply_id"])
+        elif kind == "causeur.playback.ack":
+            self.acks.append(event)
+            self.check(event)
+            d = event["delivery_id"]
+            if event["status"] == "finished" and d in self.playing:
+                reply_id = self.playing.pop(d)
+                self.ended.append(d)
+                end = {"type": "causeur.playback.transcript_end", "reply_id": reply_id}
+                await ws.send_json(end)
+        elif kind == "playback.cancel":
+            cancelled = event["reply_id"]
+            self.cancelled.append(cancelled)
+            for d, reply_id in list(self.playing.items()):
+                if cancelled == reply_id:
+                    await self.clear(d)
+
+    async def say(self, text: str, *, reply_id: str) -> int:
+        d = len(self.sent) + 1
+        self.playing[d] = reply_id
+        self.sent[d] = {"playback_id": 100 + d, "ended": True, "clearing": False}
+        words = [{"text": text, "start_sample": 0, "end_sample": 2400}]
+        for message in _delivery(d, reply_id=reply_id, words=words):
+            await self.ws.send_json(message)
+        return d
+
+    async def clear(self, d: int) -> None:
+        self.sent[d]["clearing"] = True
+        await self.ws.send_json({"type": "causeur.playback.clear", "delivery_id": d})
+
+
+async def _speak(voice: atmee.TTS, *texts: str) -> tuple[bytes, list[Any]]:
+    """Stream ``texts`` as one reply: its audio, and its timed words."""
+    stream = voice.stream()
+    for text in texts:
+        stream.push_text(text)
+    stream.end_input()
+    audio, words = await _heard(stream)
+    await stream.aclose()
+    return audio, words
+
+
+async def _heard(stream: Any) -> tuple[bytes, list[Any]]:
+    audio, words = b"", []
+    async for ev in stream:
+        audio += bytes(ev.frame.data)
+        words += ev.frame.userdata.get("lk.timed_transcripts") or []
+    return audio, words
+
+
+def _text_done(fake: FakeAtmee) -> bool:
+    return any(m["type"] == "causeur.text.done" for m in fake.ws_received)
+
+
+def _text_connected(voice: atmee.TTS, session_id: str | None = None) -> bool:
+    connection = voice._text._connection if voice._text is not None else None
+    return bool(connection and connection.connected) and session_id in (
+        None,
+        connection._speech_sessions[-1] if connection._speech_sessions else None,
+    )
+
+
+async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAtmee) -> None:
+    server = FakeSpeechServer(fake)
+    fake.reserve("spch_t", mode="text")
+    voice = fake.voice(language="fr-FR")
+    assert voice.capabilities.streaming and voice.capabilities.aligned_transcript
+    assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "atmee", 24000)
+    voice.prewarm()  # as the agent session starts: the speech session opens before the reply
+    voice.prewarm()  # asked again: the same session
+    await _until(lambda: _text_connected(voice))
+    assert len(fake.calls("POST", SPEECH)) == 1
+
+    audio, words = await _speak(voice, "Hello <emotion:am", "used> there.")
+    assert len(audio) == 2 * 2400  # the server's audio, as it came
+    assert [str(w) for w in words] == ["Hello there."]  # no tags
+    assert (words[0].start_time, words[0].end_time) == (0.0, 0.1)
+
+    reserved = fake.calls("POST", SPEECH)[0].json
+    assert reserved["mode"] == "text" and "avatarSessionId" not in reserved
+    assert reserved["language"] == "fr-FR"
+    sent = fake.ws_received
+    assert sent[0] == {"type": "session.start", "session": {"model": "causeur"}}
+    kinds = [m["type"] for m in sent[1:4]]
+    assert kinds == ["causeur.text.delta", "causeur.text.delta", "causeur.text.done"]
+    assert server.texts[sent[1]["reply_id"]] == "Hello <emotion:amused> there."
+    # with no renderer to say otherwise, the audio counts as played once handed on
+    statuses = [(a["status"], a.get("played_samples")) for a in server.acks]
+    assert statuses == [("started", None), ("finished", 2400)]
+    assert server.acks[1]["interrupted"] is False
+    ids = {(a["delivery_id"], a["playback_id"], a["start_sample"]) for a in server.acks}
+    assert ids == {(1, 101, 0)}
+
+    # one speech session serves the whole conversation
+    await _speak(voice, "And again.")
+    assert server.violations == [] and len(fake.calls("POST", SPEECH)) == 1
+    await voice.aclose()
+    assert fake.calls("POST", _speech_end("spch_t"))
+
+
+async def test_a_reply_the_agent_stops_is_cancelled(fake: FakeAtmee) -> None:
+    server = FakeSpeechServer(fake)
+    server.hold = True  # the server has not started voicing it yet
+    fake.reserve("spch_t", mode="text")
+    stream = fake.voice().stream()
+    stream.push_text("A long story.")
+    stream.end_input()
+    await _until(lambda: _text_done(fake))
+    await stream.aclose()  # the agent was interrupted
+    await _until(lambda: server.cancelled)
+    assert server.cancelled == [fake.ws_received[1]["reply_id"]]
+
+
+def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
+    text = "Hello <emotion:amused> there, [laughs] my friend. How are you?"
+    assert _text_after(text, "") == text
+    assert _text_after(text, "Hello there, ") == "[laughs] my friend. How are you?"
+    assert _text_after(text, "Hello there, my friend. ") == "How are you?"
+    assert _text_after(text, "Hello there, my friend. How are you?") == ""
+    assert _text_after("It's <gesture:waves:2>fine", "It's ") == "<gesture:waves:2>fine"
+
+
+async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: FakeAtmee) -> None:
+    server = FakeSpeechServer(fake)
+    server.hold = True
+    fake.reserve("spch_1", mode="text")
+    fake.reserve("spch_2", mode="text")
+    stream = fake.voice().stream()
+    stream.push_text("One <emotion:sad>two. Three four.")
+    stream.end_input()
+    await _until(lambda: _text_done(fake))
+    first_id = fake.ws_received[1]["reply_id"]
+    # the server voiced its first two words, then the connection dropped
+    voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 2400}]
+    for message in _delivery(1, reply_id=first_id, words=voiced, end=False):
+        await fake.sockets[0].send_json(message)
+    await asyncio.sleep(0.02)
+    server.hold = False
+    await fake.sockets[0].close()
+    audio, words = await _heard(stream)
+    # the new session is told the emotion first, then what was not voiced
+    second = fake.ws_by_socket[1]
+    assert second[1] == {"type": AVATAR_EVENT, "emotion": "sad"}
+    assert second[2]["type"] == "causeur.text.delta" and second[2]["delta"] == "Three four."
+    assert second[2]["reply_id"] != first_id and second[3]["type"] == "causeur.text.done"
+    # the audio received plays on, and the rest follows it
+    assert len(audio) == 2 * 2400 + 2 * 2400
+    assert [str(w) for w in words] == ["One two. ", "Three four."]
+    assert words[1].start_time == pytest.approx(0.1)
+    await stream.aclose()
+
+
+async def _voiced_avatar(fake: FakeAtmee, voice: atmee.TTS) -> SimpleNamespace:
+    """A started avatar whose agent speaks with ``voice``."""
+    fake.script("POST", START, 202, STARTED)
+    s = SimpleNamespace(room=FakeRoom(), agent_session=FakeAgentSession(), avatar=fake.avatar())
+    s.agent_session.tts = voice
+    await s.avatar.start(s.agent_session, s.room)
+    return s
+
+
+async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    fake.after_start = [_prompt(_blob("talking", 1, 1))]
+    s = await _voiced_avatar(fake, voice)
+    assert s.avatar._voice is voice
+    # the voice's speech session opens as soon as it has a face, linked to
+    # it: the first reply does not wait for it to be reserved and started
+    assert voice._text is not None
+    await _until(lambda: _text_connected(voice))
+
+    s.avatar.set_emotion("warm")  # through the voice's session: no render-only one
+    stream = voice.stream()
+    stream.push_text("Hi <gesture:waves hello:2> there.")
+    stream.end_input()
+    await _until(lambda: server.playing)
+    reserved = fake.calls("POST", SPEECH)
+    assert len(reserved) == 1 and reserved[0].json["mode"] == "text"
+    assert reserved[0].json["avatarSessionId"] == SESSION_ID
+    assert {"type": AVATAR_EVENT, "emotion": "warm"} in fake.ws_received
+    await _until(lambda: len(s.room.rpcs) == 1)  # its prompts reach the renderer
+
+    # the renderer says when the reply plays, and where it stops
+    got = 0
+    async for ev in stream:
+        got += len(ev.frame.data)
+        if got >= 2 * 2400:
+            break
+    await asyncio.sleep(0.02)
+    assert server.acks == []  # nothing is said before the renderer says it
+    _played(s.avatar._audio_output, 0.1)
+    await _until(lambda: len(server.acks) == 2)
+    statuses = [(a["status"], a.get("played_samples")) for a in server.acks]
+    assert statuses == [("started", None), ("finished", 2400)]
+    await _heard(stream)
+    await stream.aclose()
+    assert server.violations == []
+
+
+async def test_the_face_follows_the_agents_voice_across_handoffs(
+    fake: FakeAtmee, caplog: pytest.LogCaptureFixture
+) -> None:
+    mine, other = fake.voice(), fake.voice(OTHER_AVATAR_ID)
+    with caplog.at_level("WARNING"):  # a voice of another avatar: the face only lip-syncs
+        s = await _voiced_avatar(fake, other)
+    assert s.avatar._voice is None and "another avatar" in caplog.text
+    s.avatar.set_emotion("warm")  # does nothing: prompts fit only their avatar
+    await asyncio.sleep(0.02)
+    assert not fake.calls("POST", SPEECH)
+
+    avatar, agent_session = s.avatar, s.agent_session
+    agent_session.hand_off(mine)  # an agent with its own Atmee voice of this avatar
+    assert avatar._voice is mine and mine._avatar is avatar
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        agent_session.hand_off(other)  # one of another avatar: warned, not linked
+    assert avatar._voice is None and mine._avatar is None and "another avatar" in caplog.text
+    agent_session.tts = mine
+    agent_session.hand_off(NOT_GIVEN)  # back to the session's own voice
+    assert avatar._voice is mine and avatar._mismatched is None
+    agent_session.hand_off(None)  # an agent that speaks with no TTS
+    agent_session.tts = None
+    agent_session.hand_off(NOT_GIVEN)
+    assert avatar._voice is None and avatar._mismatched is None
+
+
+async def test_losing_the_face_reserves_no_new_text_session(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    s = await _voiced_avatar(fake, voice)
+    voice._session().ensure_started()
+    await _until(lambda: _text_connected(voice))
+    await s.avatar.aclose()  # the face goes; the voice speaks on, on its session
+    await asyncio.sleep(0.05)
+    assert len(fake.calls("POST", SPEECH)) == 1
+    assert voice._text is not None and not voice._text.deliveries.receipts
+    assert server.violations == []
+
+
+@pytest.mark.parametrize(("status", "prewarm"), [(502, False), (429, True)], ids=["5xx", "prewarm"])
+async def test_a_failed_reservation_is_tried_again_for_the_reply(
+    fake: FakeAtmee, status: int, prewarm: bool
+) -> None:
+    # A 5xx is tried again like a drop. A prewarm that cannot reserve never raises, and
+    # leaves the first reply to try after a refusal that passes.
+    server = FakeSpeechServer(fake)
+    fake.script("POST", SPEECH, status, {"error": "refused", "message": "no"})
+    voice = fake.voice(conn_options=FAST)
+    if prewarm:
+        voice.prewarm()
+        await _until(lambda: voice._text is not None and voice._text.stopped)
+    fake.reserve("spch_t", mode="text")
+    audio, _ = await _speak(voice, "Still here.")
+    assert len(audio) == 2 * 2400 and len(fake.calls("POST", SPEECH)) == 2
+    assert server.violations == []
+
+
+async def test_a_text_session_closed_for_good_is_not_reserved_again(fake: FakeAtmee) -> None:
+    # a new session would end the same way, billed only to do so
+    server = FakeSpeechServer(fake)
+    fake.reserve("spch_t", mode="text")
+    voice = fake.voice(conn_options=FAST)
+    voice.prewarm()
+    await _until(lambda: _text_connected(voice))
+    # drops are counted across the voice's sessions, so a new one does not reset the count
+    assert voice._text is not None
+    assert voice._text._connection._transient_closes is voice._transient_closes
+    await server.ws.send_json({"type": "session.closed", "reason": "balance_exhausted"})
+    await server.ws.close()
+    await _until(lambda: voice._text is not None and voice._text.stopped)
+    for _ in range(2):
+        with pytest.raises(APIError, match="balance_exhausted"):
+            await _speak(voice, "Hello.")
+    assert len(fake.calls("POST", SPEECH)) == 1
+
+
+async def test_a_face_that_comes_while_the_prewarm_reserves_is_linked(fake: FakeAtmee) -> None:
+    # the agent session started first: its prewarm reserves, unlinked, as the
+    # avatar comes; the session it gets is dropped for one linked to the face
+    server, voice, answer = FakeSpeechServer(fake), fake.voice(), asyncio.Event()
+    fake.reserve("spch_a", mode="text", gate=answer)
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    voice.prewarm()
+    await _until(lambda: len(fake.calls("POST", SPEECH)) == 1)
+    s = await _voiced_avatar(fake, voice)
+    assert s.avatar._voice is voice and len(fake.calls("POST", SPEECH)) == 1  # still reserving
+    answer.set()
+    await _until(lambda: _text_connected(voice, "spch_t"))
+    reserved = fake.calls("POST", SPEECH)
+    assert "avatarSessionId" not in reserved[0].json
+    assert reserved[1].json["avatarSessionId"] == SESSION_ID
+    assert len(fake.calls("POST", _speech_end("spch_a"))) == 1
+    # the session dropped while reserved was never connected to
+    assert len(fake.calls("GET", "/ws")) == 1
+    audio, _ = await _speak(voice, "Hello there.")
+    assert audio and len(reserved) == 2
+    assert server.violations == []
+
+
+async def test_a_session_refused_for_want_of_a_free_session_says_why(
+    fake: FakeAtmee, caplog: pytest.LogCaptureFixture
+) -> None:
+    full = {"error": "concurrent_session_limit", "message": "Concurrent session limit exceeded"}
+    fake.script("POST", SPEECH, 402, full)
+    with pytest.raises(APIError, match="counts on its own"):
+        await _speak(fake.voice(conn_options=FAST), "Hello.")
+    assert len(fake.calls("POST", SPEECH)) == 1  # a refusal is not asked again
+
+    s = await _face_avatar(fake)
+    fake.script("POST", SPEECH, 402, full)
+    with caplog.at_level("WARNING"):
+        s.avatar.set_emotion("sad")
+        await _until(
+            lambda: any(
+                "count as the render itself" in getattr(r, "lk.pii.error", "")
+                for r in caplog.records
+            )
+        )
+
+
+async def test_a_reply_after_the_session_stopped_fails_instead_of_waiting(fake: FakeAtmee) -> None:
+    # the reservation is refused while the stream waits for the LLM's first words
+    FakeSpeechServer(fake)
+    fake.script("POST", SPEECH, 403, {"error": "avatar_has_no_voice", "message": "no voice"})
+    voice = fake.voice(conn_options=FAST)
+    stream = voice.stream()
+    await _until(lambda: voice._text is not None and voice._text.stopped)
+    stream.push_text("Hello.")
+    stream.end_input()
+    with pytest.raises(APIError, match="no voice"):
+        await asyncio.wait_for(_heard(stream), 1)
+    await stream.aclose()
+
+
+async def test_failing_sessions_are_tried_again_only_a_few_times(fake: FakeAtmee) -> None:
+    # each new session is reserved, and billed if voiced: after a few failures in a row
+    # the next replies fail at once
+    FakeSpeechServer(fake)
+    voice = fake.voice(conn_options=FAST)
+    full = {"error": "concurrent_session_limit", "message": "Concurrent session limit exceeded"}
+    for _ in range(6):
+        fake.script("POST", SPEECH, 402, full)  # a refusal that passes
+    for _ in range(6):
+        with pytest.raises(APIError):
+            await _speak(voice, "Hello.")
+    assert len(fake.calls("POST", SPEECH)) == 4  # the first session, and three more
+
+
+async def test_an_unexpected_failure_of_the_session_is_a_connection_error(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(atmee_face, "reserve_speech_session", broken)
+    stream = fake.voice(conn_options=FAST).stream(conn_options=FAST)
+    stream.push_text("Hello.")
+    stream.end_input()
+    with pytest.raises(APIConnectionError, match="boom"):
+        await _heard(stream)
+    await stream.aclose()
+    assert calls == 1  # a bug is not tried again
+
+
+async def test_a_refused_session_is_not_reserved_again_and_its_error_does_not_grow(
+    fake: FakeAtmee,
+) -> None:
+    # a new session would be refused the same way
+    FakeSpeechServer(fake)
+    fake.script("POST", SPEECH, 403, {"error": "avatar_has_no_voice", "message": "no voice"})
+    voice = fake.voice(conn_options=FAST)
+    voice.prewarm()
+    await _until(lambda: voice._text is not None and voice._text.stopped)
+    for _ in range(2):
+        with pytest.raises(APIError, match="no voice"):
+            await _speak(voice, "Hello.")
+    voice._send_event(atmee_face.emotion_event("happy"))
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", SPEECH)) == 1
+
+    # raised again on every reply, its traceback stays as long
+    text, depths = voice._text, []
+    assert text is not None
+    for n in range(3):
+        with pytest.raises(APIError) as exc:
+            text.open(f"reply_{n}")
+        depths.append(len(traceback.extract_tb(exc.value.__traceback__)))
+    assert depths[0] == depths[1] == depths[2]
+
+
+async def test_an_emotion_does_not_reserve_a_session_in_place_of_a_stopped_one(
+    fake: FakeAtmee,
+) -> None:
+    # a reply would: an emotion alone does not use up a retry
+    FakeSpeechServer(fake)
+    fake.script("POST", SPEECH, 429, {"error": "rate_limited", "message": "slow down"})
+    voice = fake.voice(conn_options=FAST)
+    voice.prewarm()
+    await _until(lambda: voice._text is not None and voice._text.stopped)
+    stopped = voice._text
+    voice._send_event(atmee_face.emotion_event("happy"))
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", SPEECH)) == 1 and voice._text is stopped
+    assert not voice._transient_closes
+
+
+async def test_an_empty_text_is_not_sent(fake: FakeAtmee) -> None:
+    stream = fake.voice().synthesize(" ")
+    assert await _heard(stream) == (b"", [])
+    await stream.aclose()
+    assert not fake.calls("POST", SPEECH)
+
+
+def test_a_voice_needs_an_avatar() -> None:
+    with pytest.raises(ValueError, match="avatar_id"):
+        atmee.TTS(avatar_id="")
+
+
+# --- the client side of a speech session's playback ---------------------------------
+
+ONE = {"delivery_id": 1}
+
+
+def _deliveries(*, receipts: bool = True) -> SimpleNamespace:
+    """A ``Deliveries`` that records what it sends, with one delivery of 2400 samples
+    (0.1 s) not yet handed on; ``receipts``: a renderer says what it played."""
+    p = SimpleNamespace(acks=[], cancels=[])
+    p.d = Deliveries(p.acks.append, cancel=p.cancels.append)
+    p.d.set_receipts(receipts)
+    start, audio = _delivery(1, reply_id="r1", end=False)
+    p.delivery = p.d.start(start)
+    assert p.d.audio(audio) is not None
+    p.hand_on = lambda samples=2400: p.d.record_handed_on(p.delivery, samples)
+    p.finished = lambda: [
+        (a["played_samples"], a["interrupted"], a["position_source"])
+        for a in p.acks
+        if a["status"] == "finished"
+    ]
+    return p
+
+
+@pytest.mark.parametrize(
+    ("steps", "acked", "finished", "cancelled"),
+    [
+        # the agent was interrupted before the server cleared the reply: the server is
+        # asked to cut it, and the clear ends it
+        (["hand_on", "segment_started", ("segment_finished", 0.05, True), "clear"], 1, 1200, True),
+        # a barge-in before the renderer started it cuts the delivery too
+        (["hand_on", "end", ("segment_finished", 0.0, True), "clear"], 0, 0, True),
+        # cleared before the renderer stopped: it ends where the renderer stopped, never
+        # past what it was sent
+        (["hand_on", "segment_started", "clear", ("segment_finished", 9.0, True)], 1, 2400, False),
+    ],
+    ids=["interrupted", "barge-in", "clear-first"],
+)
+def test_an_interrupted_delivery_ends_once_the_server_and_the_renderer_have_said(
+    steps: list[Any], acked: int, finished: int, cancelled: bool
+) -> None:
+    p = _deliveries()
+    for i, step in enumerate(steps):
+        assert p.finished() == []  # nothing ends it before its last step
+        if i == len(steps) - 1:  # only that it started, if the renderer said so
+            assert [a["status"] for a in p.acks] == ["started"] * acked
+            assert p.cancels == ([p.delivery] if cancelled else [])  # asked before the clear
+        name, *args = (step,) if isinstance(step, str) else step
+        if name == "hand_on":
+            p.hand_on()
+        else:
+            getattr(p.d, name)(*(args or ([ONE] if name in ("end", "clear") else [])))
+    assert p.finished() == [(finished, True, "renderer_reported")]
+    assert p.cancels == ([p.delivery] if cancelled else [])
+
+
+def test_a_natural_finish_waits_for_the_servers_end() -> None:
+    p = _deliveries()
+    p.hand_on()
+    p.d.segment_started()
+    p.d.segment_finished(0.1, False)
+    assert p.finished() == []
+    p.d.end(ONE)
+    assert p.finished() == [(2400, False, "renderer_reported")]
+
+
+def test_a_clear_crossing_a_natural_finish_is_answered_as_interrupted() -> None:
+    # the server takes a clear as a barrier: a natural finish already on its
+    # way when it cut the reply does not answer it, so the clear is answered
+    # again, or nothing plays until the server gives up on it (10 s)
+    p = _deliveries()
+    p.hand_on()
+    p.d.segment_started()
+    p.d.end(ONE)
+    p.d.segment_finished(0.1, False)
+    p.d.clear(ONE)
+    assert p.finished() == [(2400, False, "renderer_reported"), (2400, True, "renderer_reported")]
+    p.d.clear(ONE)  # answered once
+    assert len(p.finished()) == 2
+
+
+@pytest.mark.parametrize("hand_on", [False, True])
+def test_a_delivery_cleared_before_any_was_played_played_nothing(hand_on: bool) -> None:
+    p = _deliveries()
+    if hand_on:  # handed on, but no renderer took it up: nothing heard either
+        p.hand_on()
+    p.d.clear(ONE)
+    assert p.finished() == [(0, True, "not_submitted")]
+
+
+def test_without_a_renderer_what_was_handed_on_counts_as_played() -> None:
+    p = _deliveries(receipts=False)
+    p.hand_on(1000)
+    p.d.clear(ONE)
+    assert p.finished() == [(1000, True, "renderer_reported")]
+
+    # a renderer gone mid-delivery: what waited for its word is settled
+    p = _deliveries()
+    p.hand_on()
+    p.d.end(ONE)
+    assert p.acks == []
+    p.d.set_receipts(False)
+    assert [a["status"] for a in p.acks] == ["started", "finished"]
+    assert p.finished() == [(2400, False, "renderer_reported")]
+
+
+def test_playback_audio_out_of_order_or_at_another_rate_is_ignored() -> None:
+    assert (
+        Deliveries(lambda _: None).start({"delivery_id": 1, "playback_id": 1, "sample_rate": 16000})
+        is None
+    )
+    p, pcm = _deliveries(), base64.b64encode(bytes(20)).decode()
+    assert p.d.audio({"delivery_id": 1, "offset_samples": 5, "delta": pcm}) is None
+    assert p.d.audio({"delivery_id": 2, "offset_samples": 2400, "delta": pcm}) is None
+
+
+def test_a_renderer_that_comes_mid_delivery_does_not_leave_it_unanswered() -> None:
+    # the delivery began without a renderer to report on it: it is settled as handed on,
+    # or the server waits for a finish that never comes
+    p = _deliveries(receipts=False)
+    p.hand_on(1200)
+    p.d.set_receipts(True)  # a renderer joined mid-delivery
+    p.hand_on(1200)
+    p.d.end(ONE)
+    assert [a["status"] for a in p.acks] == ["started", "finished"]
+    assert p.finished() == [(2400, False, "renderer_reported")]
+
+
+def test_a_renderer_position_counts_from_the_start_of_the_agents_segment() -> None:
+    # a delivery that resumes a reply mid-segment: the renderer's position includes the
+    # audio the segment played before it
+    p = _deliveries()
+    p.d.record_handed_on(p.delivery, 2400, at=2400)
+    p.d.segment_finished(0.15, True)  # 3600 samples into the segment: 1200 of this delivery
+    p.d.clear(ONE)
+    assert p.finished() == [(1200, True, "renderer_reported")]

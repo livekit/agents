@@ -18,6 +18,8 @@ class Persona:
     face_id: str = ""
     # atmee only; empty falls back to ATMEE_AVATAR_ID
     avatar_id: str = ""
+    # atmee only: the avatar speaks in its own voice (text mode), which needs a v2 avatar
+    text_mode: bool = False
 
 
 PERSONAS: dict[str, Persona] = {
@@ -205,6 +207,17 @@ PERSONAS: dict[str, Persona] = {
         provider="atmee",
         image_url="",
         voice_id="86e30c1d-714b-4074-a1f2-1cb6b552fb49",
+        system_prompt="You're a warm, curious assistant who enjoys a good conversation.",
+        speaking_prompt="",
+        idle_prompt="",
+    ),
+    "atmee_text": Persona(
+        id="atmee_text",
+        name="Atmee (own voice)",
+        provider="atmee",
+        text_mode=True,
+        image_url="",
+        voice_id="",
         system_prompt="You're a warm, curious assistant who enjoys a good conversation.",
         speaking_prompt="",
         idle_prompt="",

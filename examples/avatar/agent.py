@@ -35,6 +35,15 @@ server = AgentServer()
 
 AnyAvatar = lemonslice.AvatarSession | tavus.AvatarSession | atmee.AvatarSession
 
+# Atmee text mode: the LLM directs the avatar's face with tags that are never spoken
+ATMEE_FACE_TAGS = (
+    "You have a face. Show how you feel by writing <emotion:NAME> where your mood changes, "
+    f"NAME being one of: {', '.join(atmee.EMOTIONS)}; it holds until the next one. At most "
+    "once a reply, make a gesture by writing <gesture:WHAT:SECONDS> just before the words it "
+    "goes with, WHAT being a few words (waves hello, nods slowly) and SECONDS 1 to 5. These "
+    "tags are never spoken."
+)
+
 
 @dataclass
 class State:
@@ -90,6 +99,45 @@ class EmotionAgent(Agent):
         return f"Your face now shows {emotion}."
 
 
+class AtmeeAgent(Agent):
+    """Agent that speaks with a Cartesia voice and sets the Atmee avatar's face from app code."""
+
+    def __init__(self, persona: Persona, avatar: atmee.AvatarSession) -> None:
+        super().__init__(
+            instructions=compose_instructions(persona),
+            tts=inference.TTS("cartesia/sonic-3.5", voice=persona.voice_id or NOT_GIVEN),
+            chat_ctx=agents_llm.ChatContext.empty(),
+        )
+        self._avatar = avatar
+
+    async def on_enter(self) -> None:
+        # a v2 avatar shows these about 2 s later; a v1 avatar's face follows the
+        # conversation on its own and ignores them
+        self._avatar.set_emotion("warm")
+        self._avatar.gesture("waves hello", seconds=2)
+
+
+class AtmeeTextAgent(Agent):
+    """Agent whose replies an Atmee avatar speaks in its own voice (text mode).
+
+    Text mode needs a v2 avatar: with a v1 avatar each reply raises
+    ``atmee.AtmeeStatusError`` (``code="avatar_has_no_voice"``).
+    """
+
+    def __init__(self, persona: Persona, avatar_id: str) -> None:
+        super().__init__(
+            instructions=f"{compose_instructions(persona)}\n\n{ATMEE_FACE_TAGS}",
+            tts=atmee.TTS(avatar_id=avatar_id),
+            # captions and chat history from the words the avatar spoke, without the tags
+            use_tts_aligned_transcript=True,
+            chat_ctx=agents_llm.ChatContext.empty(),
+        )
+
+
+def atmee_avatar_id(p: Persona) -> str:
+    return p.avatar_id or os.environ["ATMEE_AVATAR_ID"]
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
     meta = json.loads(ctx.job.metadata) if ctx.job.metadata else {}
@@ -111,7 +159,7 @@ async def entrypoint(ctx: JobContext) -> None:
             # wait for the avatar in start(), which allows for a cold start (a few minutes
             # for a v2 avatar after a quiet period); wait_for_join() gives up after 30 s
             return atmee.AvatarSession(
-                avatar_id=p.avatar_id or os.environ["ATMEE_AVATAR_ID"],
+                avatar_id=atmee_avatar_id(p),
                 wait_for="avatar_joined",
             )
         return lemonslice.AvatarSession(
@@ -128,6 +176,8 @@ async def entrypoint(ctx: JobContext) -> None:
     def make_agent(p: Persona, avatar: AnyAvatar) -> Agent:
         if isinstance(avatar, tavus.AvatarSession):
             return EmotionAgent(p, avatar)
+        if isinstance(avatar, atmee.AvatarSession):
+            return AtmeeTextAgent(p, atmee_avatar_id(p)) if p.text_mode else AtmeeAgent(p, avatar)
         if supports_actions(p.id):
             return MotionAgent(p, actions)
         return Agent(
