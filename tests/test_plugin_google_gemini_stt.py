@@ -545,6 +545,17 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
             "\u7f16\u53f7\u662f\uff11\uff0c\uff12\uff0c\uff13\u3002",
             "\uff13\u3002",
         ),
+        # a thousands separator keeps the number whole
+        (
+            "\u4fa1\u683c\u306f\uff11\uff0c\uff12\uff10\uff10\u5186\u3002",
+            "\u4fa1\u683c\u306f\uff11\uff0c\uff13\uff10\uff10\u5186\u3002",
+            "\uff11\uff0c\uff13\uff10\uff10",
+        ),
+        (
+            "\u4fa1\u683c\u306f\uff11\uff0c\uff12\uff10\uff10\u5186\u3002",
+            "\u4fa1\u683c\u306f\uff12\uff10\uff10\u5186\u3002",
+            "\uff12\uff10\uff10",
+        ),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
@@ -687,15 +698,29 @@ def test_vertex_keeps_its_own_api_version(monkeypatch: pytest.MonkeyPatch) -> No
     assert client_cls.call_args.kwargs["location"] == "eu"
 
 
-def _word(text: str, start: str, end: str, speaker: str | None = None) -> SimpleNamespace:
+def _word(
+    text: str,
+    start: str | None,
+    end: str | None,
+    speaker: str | None = None,
+    language_code: str = "en",
+) -> SimpleNamespace:
     return SimpleNamespace(
-        type="word_info", text=text, start_offset=start, end_offset=end, speaker=speaker
+        type="word_info",
+        text=text,
+        start_offset=start,
+        end_offset=end,
+        speaker=speaker,
+        language_code=language_code,
     )
 
 
-def _interaction(text: str, annotations: list[SimpleNamespace]) -> SimpleNamespace:
+def _interaction(
+    text: str, annotations: list[SimpleNamespace], status: str = "completed"
+) -> SimpleNamespace:
     """The shape of an Interactions API transcription result."""
     return SimpleNamespace(
+        status=status,
         output_text=text,
         steps=[
             SimpleNamespace(content=[SimpleNamespace(type="audio", annotations=None)]),
@@ -758,6 +783,39 @@ async def test_unary_model_returns_words_with_timestamps_and_speakers() -> None:
     ]
     assert (data.start_time, data.end_time) == (0.1, 0.7)
     assert data.speaker_id is None  # two speakers, so no single one for the utterance
+    assert data.language == "en"
+
+
+async def test_unary_diarization_asks_for_word_timestamps() -> None:
+    """Without timestamps, speaker labels come per segment, which aren't words."""
+    _, kwargs = await _recognize(_interaction("hi", []), diarization=True)
+    assert kwargs["generation_config"]["transcription_config"]["mode"] == {
+        "type": "verbatim",
+        "timestamp_granularities": ["word"],
+        "diarization_mode": "speaker",
+    }
+
+
+async def test_unary_segment_annotations_are_not_words() -> None:
+    event, kwargs = await _recognize(
+        _interaction("hola amigos", [_word("hola amigos", None, None, language_code="es")]),
+        language=None,
+    )
+    assert kwargs["generation_config"] == {"transcription_config": {"mode": "verbatim"}}
+    assert event.alternatives[0].words is None
+    assert event.alternatives[0].language == "es"  # detected, not a configured hint
+
+
+@pytest.mark.parametrize("status", ["failed", "incomplete"])
+async def test_unary_unfinished_interaction_is_an_error(status: str) -> None:
+    from livekit.agents import APIConnectOptions
+
+    google_stt, mock_client = _unary_stt()
+    mock_client.aio.interactions.create = AsyncMock(
+        return_value=_interaction("partial", [], status=status)
+    )
+    with pytest.raises(APIConnectionError, match=status):
+        await google_stt.recognize([_frame()], conn_options=APIConnectOptions(max_retry=0))
 
 
 async def test_unary_smart_mode_is_sent_as_a_plain_mode() -> None:
@@ -776,7 +834,7 @@ async def test_unary_smart_mode_is_sent_as_a_plain_mode() -> None:
 
 async def test_unary_language_comes_from_language_codes() -> None:
     event, _ = await _recognize(_interaction("hola", []), language_codes=["es-ES"])
-    assert event.alternatives[0].language == "es-ES"
+    assert event.alternatives[0].language == "es-ES"  # no annotations, so the hint
 
 
 @pytest.mark.parametrize("model", ["gemini-transcribe-1", "models/gemini-transcribe-1"])
@@ -815,16 +873,19 @@ def test_word_options_need_the_unary_model_in_verbatim_mode(kwargs: dict[str, An
 
 
 @pytest.mark.parametrize(
-    "stt_kwargs, limit",
-    [({}, "MAX_UNARY_DURATION"), ({"diarization": True}, "MAX_ANNOTATED_UNARY_DURATION")],
+    "stt_kwargs, limit, message",
+    [
+        ({"diarization": True}, "MAX_DIARIZATION_DURATION", "diarizes at most"),
+        ({}, "MAX_INLINE_REQUEST_BYTES", "inline request limit"),
+        ({"word_timestamps": True}, "MAX_INLINE_REQUEST_BYTES", "inline request limit"),
+    ],
 )
 async def test_unary_clip_over_the_limit_is_rejected(
-    stt_kwargs: dict[str, Any], limit: str
+    stt_kwargs: dict[str, Any], limit: str, message: str
 ) -> None:
-    """Past the limit the provider truncates and still reports success."""
     with (
         patch(f"livekit.plugins.google.beta.gemini_stt.{limit}", 0.005),
-        pytest.raises(ValueError, match="split it"),
+        pytest.raises(ValueError, match=message),
     ):
         await _recognize(_interaction("hi", []), **stt_kwargs)
 

@@ -65,11 +65,14 @@ TranscriptionMode = Literal["verbatim", "smart"]
 # VAD wraps them in stt.StreamAdapter itself.
 UNARY_MODELS: frozenset[str] = frozenset({"gemini-transcribe-1"})
 
-# Longest clip a unary request transcribes. Past it the audio is silently truncated and
-# the interaction still reports "completed", so longer clips are rejected up front.
+# Diarization covers at most 15 minutes per request. Plain transcription and word
+# timestamps go to 8 hours, but audio here is sent inline, and an inline request is capped
+# at 100 MB (about 39 minutes of 16 kHz mono once base64 encoded), so that cap binds first.
+# Both are checked up front, so an oversized clip fails with a hint to split it.
 # https://ai.google.dev/gemini-api/docs/transcribe#limitations
-MAX_UNARY_DURATION = 60 * 60.0
-MAX_ANNOTATED_UNARY_DURATION = 30 * 60.0  # with word timestamps or diarization
+# https://ai.google.dev/gemini-api/docs/file-input-methods
+MAX_DIARIZATION_DURATION = 15 * 60.0
+MAX_INLINE_REQUEST_BYTES = 100 * 1000 * 1000
 
 # google-genai defaults the Gemini API to v1, where Live transcription isn't served: a
 # connect there fails with a bare 404 on the websocket handshake.
@@ -122,9 +125,14 @@ _UNSPACED = (
 )
 # Thai vowel and tone marks combine with the letter before them, so they stay on it
 _THAI_MARKS = "\u0e31\u0e34-\u0e3a\u0e47-\u0e4e"
-# a fullwidth number (with a decimal point, not a comma: commas separate list items)
-# is one token, so editing a digit reports the whole number
-_FULLWIDTH_NUMBER = "[\uff0b\uff0d]?[\uff10-\uff19]+(?:\uff0e[\uff10-\uff19]+)?"
+# a fullwidth number is one token, so editing a digit reports the whole number. A comma
+# joins it only as a thousands separator (followed by exactly three digits); otherwise
+# it separates list items
+_FULLWIDTH_NUMBER = (
+    "[\uff0b\uff0d]?[\uff10-\uff19]+"
+    "(?:\uff0c[\uff10-\uff19]{3}(?![\uff10-\uff19]))*"
+    "(?:\uff0e[\uff10-\uff19]+)?"
+)
 _TOKEN = re.compile(f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}][{_THAI_MARKS}]*|[^\\s{_UNSPACED}]+")
 
 
@@ -305,10 +313,12 @@ class STT(stt.STT):
                 starts over when the Live session reconnects, e.g. at its duration limit.
                 On "gemini-transcribe-1", "smart" applies to the clip's transcript.
             word_timestamps: Return per-word start and end times. "gemini-transcribe-1"
-                only, verbatim mode, no custom_vocabulary. Clips are limited to 30
-                minutes (1 hour without word_timestamps or diarization).
-            diarization: Label each word with its speaker. "gemini-transcribe-1" only,
-                verbatim mode, no custom_vocabulary.
+                only, verbatim mode, no custom_vocabulary.
+            diarization: Label each word with its speaker (up to 8 speakers), with word
+                timestamps included. "gemini-transcribe-1" only, verbatim mode, no
+                custom_vocabulary, and clips of at most 15 minutes. Without diarization,
+                a clip is limited by the 100 MB inline request size, about 39 minutes at
+                16 kHz.
             sample_rate: Sample rate in Hz. Defaults to 16000.
             api_key: Optional Gemini API key. If not set, uses environment variables.
             vertexai: Whether to use Vertex AI backend.
@@ -408,22 +418,21 @@ class STT(stt.STT):
 
         frame = _resample(rtc.combine_audio_frames(buffer), opts.sample_rate)
         duration = frame.samples_per_channel / frame.sample_rate
-        annotated = opts.word_timestamps or opts.diarization
-        max_duration = MAX_ANNOTATED_UNARY_DURATION if annotated else MAX_UNARY_DURATION
-        if duration > max_duration:
+        if opts.diarization and duration > MAX_DIARIZATION_DURATION:
             raise ValueError(
-                f"{opts.model} transcribes at most {max_duration / 60:.0f} minutes per request"
-                f"{' with word_timestamps or diarization' if annotated else ''}, and this clip"
-                f" is {duration / 60:.1f} minutes; split it into shorter clips"
+                f"{opts.model} diarizes at most {MAX_DIARIZATION_DURATION / 60:.0f} minutes"
+                f" per request, and this clip is {duration / 60:.1f} minutes; split it into"
+                " shorter clips"
+            )
+        data = base64.b64encode(frame.to_wav_bytes()).decode("ascii")
+        if len(data) > MAX_INLINE_REQUEST_BYTES:
+            raise ValueError(
+                f"this {duration / 60:.1f} minute clip is {len(data) / 1e6:.0f} MB encoded,"
+                f" over the {MAX_INLINE_REQUEST_BYTES / 1e6:.0f} MB inline request limit;"
+                " split it into shorter clips"
             )
 
-        audio_input = [
-            {
-                "type": "audio",
-                "mime_type": "audio/wav",
-                "data": base64.b64encode(frame.to_wav_bytes()).decode("ascii"),
-            }
-        ]
+        audio_input = [{"type": "audio", "mime_type": "audio/wav", "data": data}]
         create_kwargs: dict[str, Any] = {
             "model": opts.model,
             "input": audio_input,
@@ -464,6 +473,12 @@ class STT(stt.STT):
             )
             raise APIConnectionError(f"Gemini STT connection failed ({type(e).__name__})") from None
 
+        # an HTTP success can still carry an interaction that failed or stopped early,
+        # whose text would be missing or partial
+        status = getattr(interaction, "status", None)
+        if status is not None and status != "completed":
+            raise APIConnectionError(f"Gemini STT interaction ended with status {status!r}")
+
         return _speech_event_from_interaction(interaction, opts)
 
     async def aclose(self) -> None:
@@ -487,29 +502,35 @@ def _transcription_config(opts: _STTOptions) -> dict[str, Any]:
         config["custom_vocabulary"] = opts.custom_vocabulary
 
     if opts.word_timestamps or opts.diarization:
-        # timestamps and speaker labels are options of the verbatim mode object
-        verbatim: dict[str, Any] = {"type": "verbatim"}
-        if opts.word_timestamps:
-            verbatim["timestamp_granularities"] = ["word"]
-        if opts.diarization:
-            verbatim["diarization_mode"] = "speaker"
-        config["mode"] = verbatim
-    elif opts.mode is not None:
-        config["mode"] = opts.mode
+        # timestamps and speaker labels are options of the verbatim mode object. Without
+        # timestamps, speaker labels come per segment rather than per word, so diarization
+        # always asks for word timestamps too
+        config["mode"] = {
+            "type": "verbatim",
+            "timestamp_granularities": ["word"],
+            **({"diarization_mode": "speaker"} if opts.diarization else {}),
+        }
+    else:
+        # an explicit mode, even the default verbatim, makes the response carry the
+        # detected language
+        config["mode"] = opts.mode or "verbatim"
 
     return config
 
 
 def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.SpeechEvent:
-    lang_codes = opts.resolved_language_codes()
-    language = LanguageCode(lang_codes[0] if lang_codes else "en-US")
-
-    # Word annotations ride on the content of the final (model output) step.
+    # Annotations ride on the content of the final (model output) step. Each carries the
+    # language the model detected; with word timestamps each is one word, otherwise one
+    # segment, which isn't reported as a word.
     words: list[TimedString] = []
+    detected: str | None = None
     steps = getattr(interaction, "steps", None) or []
     for content in (getattr(steps[-1], "content", None) or []) if steps else []:
         for annotation in getattr(content, "annotations", None) or []:
             if getattr(annotation, "type", None) != "word_info" or not annotation.text:
+                continue
+            detected = detected or getattr(annotation, "language_code", None)
+            if not getattr(annotation, "start_offset", None):
                 continue
             words.append(
                 TimedString(
@@ -519,6 +540,9 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
                     speaker_id=annotation.speaker,
                 )
             )
+
+    lang_codes = opts.resolved_language_codes()
+    language = LanguageCode(detected or (lang_codes[0] if lang_codes else "en-US"))
 
     text = (getattr(interaction, "output_text", None) or "").strip()
     speakers = {w.speaker_id for w in words if w.speaker_id is not None}
