@@ -144,8 +144,16 @@ _FULLWIDTH_NUMBER = (
     "(?:\uff0c[\uff10-\uff19]{3}(?![\uff10-\uff19]))*"
     "(?:\uff0e[\uff10-\uff19]+)?"
 )
+# the same for numbers in Thai, Lao, Burmese and Khmer digits, which would otherwise be
+# split per digit like the letters around them
+_LOCAL_DIGITS = "\u0e50-\u0e59\u0ed0-\u0ed9\u1040-\u1049\u1090-\u1099\u17e0-\u17e9"
+_LOCAL_NUMBER = (
+    f"[{_LOCAL_DIGITS}]+(?:,[{_LOCAL_DIGITS}]{{3}}(?![{_LOCAL_DIGITS}]))*(?:\\.[{_LOCAL_DIGITS}]+)?"
+)
 _TOKEN = re.compile(
-    f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}](?:[{_VIRAMAS}]\\S|[{_ABUGIDA_MARKS}])*|[^\\s{_UNSPACED}]+"
+    f"{_FULLWIDTH_NUMBER}|{_LOCAL_NUMBER}"
+    f"|[{_UNSPACED}](?:[{_VIRAMAS}]\\S|[{_ABUGIDA_MARKS}])*"
+    f"|[^\\s{_UNSPACED}]+"
 )
 _ABUGIDA = re.compile(f"[{_ABUGIDAS}]")
 

@@ -577,6 +577,23 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
             "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1798\u1780",
             "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1798\u1780",
         ),
+        # a number in local digits is one token, like a fullwidth one
+        (
+            "\u1041\u1040\u1040 \u1000\u103b\u1015\u103a",
+            "\u1042\u1040\u1040 \u1000\u103b\u1015\u103a",
+            "\u1042\u1040\u1040",
+        ),
+        (
+            "\u1041\u1040\u1040 \u1000\u103b\u1015\u103a",
+            "\u1041\u1040 \u1000\u103b\u1015\u103a",
+            "\u1041\u1040",
+        ),
+        (
+            "\u0e23\u0e32\u0e04\u0e32\u0e51\u0e52\u0e50\u0e1a\u0e32\u0e17",
+            "\u0e23\u0e32\u0e04\u0e32\u0e51\u0e53\u0e50\u0e1a\u0e32\u0e17",
+            "\u0e51\u0e53\u0e50",
+        ),
+        ("\u17e1,\u17e2\u17e0\u17e0", "\u17e1,\u17e3\u17e0\u17e0", "\u17e1,\u17e3\u17e0\u17e0"),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
