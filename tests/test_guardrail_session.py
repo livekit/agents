@@ -27,6 +27,7 @@ from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions, FlushSentinel
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 
+from .fake_io import FakeAudioInput
 from .fake_session import FakeActions, create_session, run_session
 from .fake_tts import FakeTTS
 
@@ -1118,3 +1119,102 @@ async def test_guarded_manual_realtime_commit_raises_when_the_reply_cannot_be_sc
         # the reply is scheduled after the check, so the error arrives with the result
         with pytest.raises(RuntimeError, match="draining"):
             await asyncio.wait_for(session.commit_user_turn(return_handle=True), timeout=5.0)
+
+
+class AudioKeywordModel(KeywordModel):
+    """A ``KeywordModel`` that also takes audio, and records how much it got."""
+
+    def __init__(self, keyword: str) -> None:
+        super().__init__(keyword)
+        self._capabilities = decisions.DecisionCapabilities(
+            decision_kinds=["probability"], input_modalities=["text", "audio"]
+        )
+        self.audio_durations: list[float | None] = []
+
+    async def _evaluate_impl(  # type: ignore[override]
+        self, *, audio: Any = None, **kwargs: Any
+    ) -> DecisionResponse:
+        self.audio_durations.append(audio.duration if audio is not None else None)
+        return await super()._evaluate_impl(**kwargs)
+
+
+async def test_spoken_user_turn_sends_its_audio_to_an_audio_model() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "hello there")
+    actions.add_llm("Hi!")
+
+    session = create_session(actions)
+    tts = session.tts
+    assert isinstance(tts, FakeTTS)
+    tts._fake_audio_duration = 0.5
+    model = AudioKeywordModel("idiot")
+    guardrail = DecisionGuardrail(session, model=model)
+
+    @guardrail.on_user_turn(decisions=FLAG, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    async def _stream_microphone() -> None:
+        # the fake session pushes one frame to start; a real input streams the whole time
+        audio_input = session.input.audio
+        assert isinstance(audio_input, FakeAudioInput)
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            audio_input.push(0.1)
+
+    microphone = asyncio.create_task(_stream_microphone())
+    await asyncio.wait_for(
+        run_session(session, Agent(instructions="You are a helpful assistant.")),
+        timeout=SESSION_TIMEOUT,
+    )
+    microphone.cancel()
+    assert model.inputs == ["hello there"]
+    # the two seconds of speech, from just before it started to the end of the turn
+    [duration] = model.audio_durations
+    assert duration is not None and 2.0 <= duration <= 4.0
+
+
+async def test_manual_realtime_commits_send_only_their_own_audio() -> None:
+    from livekit import rtc
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel, fake_capabilities
+
+    def _speech(seconds: float) -> rtc.AudioFrame:
+        samples = int(seconds * 16000)
+        return rtc.AudioFrame(
+            data=b"\x00\x00" * samples,
+            sample_rate=16000,
+            num_channels=1,
+            samples_per_channel=samples,
+        )
+
+    # push-to-talk: the model's own turn detection is off, and there's no VAD or STT
+    model = FakeRealtimeModel(capabilities=fake_capabilities(turn_detection=False))
+    async with AgentSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        decision_model = AudioKeywordModel("idiot")
+        guardrail = DecisionGuardrail(session, model=decision_model)
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse:
+            # no reply: the fake model's replies never finish, and only the checks matter
+            return BlockResponse()
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        rt_session = model.active_session
+        activity = session._activity
+        assert activity is not None
+
+        # push-to-talk without a VAD: nothing reports speech, the commit ends the turn
+        activity.push_audio(_speech(1.0))
+        await asyncio.wait_for(session.commit_user_turn(), timeout=5.0)
+        await _wait_until(lambda: len(decision_model.audio_durations) == 1)
+
+        activity.push_audio(_speech(0.5))
+        await asyncio.wait_for(session.commit_user_turn(), timeout=5.0)
+        await _wait_until(lambda: len(decision_model.audio_durations) == 2)
+
+        assert decision_model.audio_durations == [1.0, 0.5]
+        assert rt_session.committed
