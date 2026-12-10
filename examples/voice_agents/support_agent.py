@@ -106,7 +106,12 @@ class SupportAgent(Agent):
         """
         orders = ORDERS.get(email.strip().lower())
         if not orders:
-            raise ToolError(f"No account with the email {email}. Read it back to the caller.")
+            # The message is logged, so it leaves out the email: the model already has the value
+            # it sent and can read it back from there.
+            raise ToolError(
+                "No account matches that email. Read the email back to the caller and ask them to "
+                "spell it again."
+            )
         context.userdata["email"] = email.strip().lower()
         return {
             "orders": [
