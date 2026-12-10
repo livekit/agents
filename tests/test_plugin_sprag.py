@@ -317,13 +317,27 @@ class _SpeechServer:
     ``script`` maps a response's index, counted across connections, to a behaviour:
     ``ok`` (the default), ``error:<code>`` (refused as it is asked for, or once the
     response ahead of it has begun to play), ``failed:<code>``,
-    ``close:<code>``, ``stall`` (no reply), ``hang`` (one audio delta, then nothing), or
+    ``close:<code>``, ``cut:<code>`` (one audio delta, then the socket closes with the code),
+    ``opened:<code>`` (``response.created``, then the socket closes with the code),
+    ``stall`` (no reply), ``hang`` (one audio delta, then nothing), or
     ``slow`` (a pause mid-response), ``stale`` or ``stale:failed`` (a whole response
     tagged for another segment, then the requested one), or ``untagged`` (the response
     without its metadata).
     """
 
-    BEHAVIOURS = {"ok", "error", "failed", "close", "stall", "hang", "slow", "stale", "untagged"}
+    BEHAVIOURS = {
+        "ok",
+        "error",
+        "failed",
+        "close",
+        "cut",
+        "opened",
+        "stall",
+        "hang",
+        "slow",
+        "stale",
+        "untagged",
+    }
 
     def __init__(self, *, reject_voice: bool = False, script: dict[int, str] | None = None):
         self.reject_voice = reject_voice
@@ -424,6 +438,9 @@ class _SpeechServer:
             metadata = {}
         response = {"id": "resp_1", "metadata": metadata}
         await ws.send_json({"type": "response.created", "response": response})
+        if kind == "opened":
+            await ws.close(code=int(arg))
+            return
         await ws.send_json({"type": "response.output_item.added", "item": {"id": "item_2"}})
         await ws.send_json({"type": "response.content_part.added", "part": {"type": "audio"}})
         await ws.send_json({"type": "response.output_audio_transcript.delta", "delta": text})
@@ -437,6 +454,9 @@ class _SpeechServer:
             delta = base64.b64encode(half).decode()
             await ws.send_json({"type": "response.output_audio.delta", "delta": delta})
             self.first_audio.set()
+            if kind == "cut":
+                await ws.close(code=int(arg))
+                return
             if kind == "hang":
                 await asyncio.Event().wait()
             if kind == "slow" and i == 0:
@@ -1152,6 +1172,200 @@ async def test_tts_retries_only_transient_failures(
         assert [conn for conn, _ in server.spoken] == [0, 1]
     else:
         assert len(server.spoken) == 1
+
+
+THREE_SENTENCES = (
+    "The first sentence is right here. ",
+    "The second sentence follows it. ",
+    "The third sentence ends the reply.",
+)
+
+
+def _texts_on(server: Any, connection: int) -> list[str]:
+    return [text for conn, text in server.spoken if conn == connection]
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_mid_sentence_resends_only_the_unspoken_sentences(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"})
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert _texts_on(server, 1) == [
+        "The second sentence follows it.",
+        "The third sentence ends the reply.",
+    ]
+    assert duration == pytest.approx(0.25, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_before_a_sentence_plays_resends_it(speech: Any) -> None:
+    server, session = speech(script={1: "close:1011"})
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert _texts_on(server, 0)[0] == "The first sentence is right here."
+    assert _texts_on(server, 1) == [
+        "The second sentence follows it.",
+        "The third sentence ends the reply.",
+    ]
+    assert duration == pytest.approx(0.3, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_on_the_last_sentence_reports_the_failure(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"})
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError):
+            await _speak(tts, "Only one sentence here.", conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert len(server.connections) == 1
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_with_a_permanent_close_code_is_not_resent(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1008"})
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert not exc_info.value.retryable
+    assert len(server.connections) == 1
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_stops_resending_after_max_retry(speech: Any) -> None:
+    server, session = speech(script=dict.fromkeys(range(10), "cut:1011"))
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError):
+            await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert len(server.connections) == 2
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_after_a_response_opens_without_audio_resends_it(speech: Any) -> None:
+    server, session = speech(script={0: "opened:1011"})
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert _texts_on(server, 1) == [s.strip() for s in THREE_SENTENCES]
+    assert duration == pytest.approx(0.3, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_while_waiting_for_text_keeps_later_sentences(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"})
+    tts = TTS(http_session=session)
+    stream = tts.stream(conn_options=ONE_RETRY)
+    try:
+        stream.push_text("The first sentence arrives at once. ")
+        stream.push_text("The second ")
+        await _until(lambda: len(server.connections) == 2)
+        stream.push_text("sentence comes after the drop.")
+        stream.end_input()
+        duration = sum([audio.frame.duration async for audio in stream])
+    finally:
+        await stream.aclose()
+        await tts.aclose()
+
+    assert _texts_on(server, 1) == ["The second sentence comes after the drop."]
+    assert duration == pytest.approx(0.15, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_interruption_during_the_reconnect_wait_stops_cleanly(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011", **dict.fromkeys(range(1, 10), "close:1011")})
+    tts = TTS(http_session=session)
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=5.0, timeout=5))
+    try:
+        for sentence in THREE_SENTENCES:
+            stream.push_text(sentence)
+        stream.flush()
+        await anext(aiter(stream))
+        await _until(lambda: server.closed_count == 2)
+    finally:
+        await stream.aclose()
+    await asyncio.sleep(6.0)
+    await tts.aclose()
+
+    assert len(server.connections) == 2
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_failures_before_any_audio_do_not_multiply_retries(speech: Any) -> None:
+    server, session = speech(script=dict.fromkeys(range(20), "close:1011"))
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError):
+            await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert len(server.connections) == 2
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_stall_mid_sentence_resends_the_unspoken_sentences(speech: Any) -> None:
+    server, session = speech(script={0: "hang"})
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(
+            tts,
+            *THREE_SENTENCES,
+            conn_options=APIConnectOptions(max_retry=1, retry_interval=0, timeout=0.3),
+        )
+    finally:
+        await tts.aclose()
+
+    assert _texts_on(server, 1) == [
+        "The second sentence follows it.",
+        "The third sentence ends the reply.",
+    ]
+    assert duration == pytest.approx(0.25, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_backend_failure_mid_reply_after_audio(speech: Any) -> None:
+    server, session = speech(script={1: "failed:backend_error"})
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert exc_info.value.retryable
+    assert len(server.connections) == 1
 
 
 @pytest.mark.virtual_time

@@ -19,6 +19,7 @@ import base64
 import json
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -299,49 +300,127 @@ class SynthesizeStream(tts.SynthesizeStream):
     async def _run_segment(
         self, input_stream: tokenize.SentenceStream, output_emitter: tts.AudioEmitter
     ) -> None:
+        """Speak one segment, moving to a new socket when the current one drops.
+
+        Once the segment has played audio, a drop sends every sentence that had produced
+        no audio again on a new socket; the sentence that was playing is cut where the
+        audio stopped. A drop before any audio is left to the framework's retry.
+        """
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
-        sentences = (sentence.token async for sentence in input_stream if sentence.token.strip())
-        first = await anext(sentences, None)
-        if first is None:
-            output_emitter.end_segment()
-            return
+        # a queue, so cancelling a read on a dropped socket never loses a sentence
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def _pump() -> None:
+            async for sentence in input_stream:
+                if sentence.token.strip():
+                    queue.put_nowait(sentence.token)
+            queue.put_nowait(None)
+
+        pump = asyncio.create_task(_pump())
+        try:
+            first = await queue.get()
+            if first is None:
+                output_emitter.end_segment()
+                return
+            state = _SegmentState(pending=[first])
+            attempt = 0
+            while state.pending or not state.exhausted:
+                try:
+                    await self._speak(segment_id, state, queue, output_emitter)
+                    break
+                except _Dropped as dropped:
+                    if (
+                        not dropped.error.retryable
+                        or not state.spoke
+                        or attempt >= self._conn_options.max_retry
+                        or (not state.pending and state.exhausted)
+                    ):
+                        raise dropped.error from None
+                    logger.warning(
+                        "Sprag speech connection dropped; resending unspoken sentences",
+                        extra={"attempt": attempt + 1, "sentences": len(state.pending)},
+                    )
+                    await asyncio.sleep(self._conn_options._interval_for_retry(attempt))
+                    attempt += 1
+        finally:
+            await utils.aio.gracefully_cancel(pump)
+        output_emitter.end_segment()
+
+    async def _speak(
+        self,
+        segment_id: str,
+        state: _SegmentState,
+        queue: asyncio.Queue[str | None],
+        output_emitter: tts.AudioEmitter,
+    ) -> None:
+        """Speak ``state.pending`` and then the queue on one socket until the input ends.
+
+        Raises:
+            _Dropped: The socket failed; ``state.pending`` then holds every sentence that
+                produced no audio, in order.
+        """
         ws = await self._acquire()
+        pending = state.pending
+        unstarted: deque[str] = deque()
+        current: str | None = None
+        current_spoke = False
         unfinished = 0
-        input_done = False
+        send_done = False
         sent = asyncio.Event()
 
         async def _send() -> None:
-            nonlocal unfinished, input_done
-            text: str | None = first
-            while text is not None:
+            nonlocal unfinished, send_done
+            while True:
+                if pending:
+                    text = pending.pop(0)
+                elif state.exhausted:
+                    break
+                else:
+                    queued = await queue.get()
+                    if queued is None:
+                        state.exhausted = True
+                        break
+                    text = queued
                 self._mark_started()
+                # recorded first: the response can start before the send returns
+                unstarted.append(text)
                 unfinished += 1
                 sent.set()
-                await _request(ws, text, segment_id)
-                text = await anext(sentences, None)
-            input_done = True
+                try:
+                    await _request(ws, text, segment_id)
+                except (aiohttp.ClientError, ConnectionError) as e:
+                    raise _SocketLost(
+                        APIConnectionError(f"Sprag connection failed ({type(e).__name__})")
+                    ) from None
+            send_done = True
             sent.set()
 
         async def _receive() -> None:
-            nonlocal unfinished
-            speaking = False
+            nonlocal unfinished, current, current_spoke
             while True:
                 if unfinished == 0:
-                    if input_done:
+                    if send_done:
                         return
                     sent.clear()
                     await sent.wait()
                     continue
-                data = await _receive_event(ws, timeout=self._conn_options.timeout)
+                try:
+                    data = await _receive_event(ws, timeout=self._conn_options.timeout)
+                except (APIStatusError, APIConnectionError) as e:
+                    raise _SocketLost(e) from None
+                except asyncio.TimeoutError:
+                    raise _SocketLost(APITimeoutError()) from None
                 event_type = data["type"]
                 if event_type == "response.created":
-                    speaking = _segment_of(data) == segment_id
+                    if _segment_of(data) == segment_id and unstarted:
+                        current, current_spoke = unstarted.popleft(), False
                 elif event_type == "response.output_audio.delta":
-                    if speaking:
+                    if current is not None:
+                        current_spoke = state.spoke = True
                         output_emitter.push(base64.b64decode(data["delta"]))
                 elif event_type == "response.done":
-                    speaking = False
+                    current = None
                     if _segment_of(data) != segment_id:
                         continue
                     response = data.get("response") or {}
@@ -361,6 +440,13 @@ class SynthesizeStream(tts.SynthesizeStream):
         tasks = [asyncio.create_task(_send()), asyncio.create_task(_receive())]
         try:
             await asyncio.gather(*tasks)
+        except _SocketLost as lost:
+            await utils.aio.gracefully_cancel(*tasks)
+            self._tts._pool.remove(ws)
+            self._tts._close_soon(ws)
+            unspoken = [current] if current is not None and not current_spoke else []
+            state.pending = unspoken + list(unstarted) + pending
+            raise _Dropped(lost.error) from None
         except BaseException:
             # an interrupted socket may still hold queued responses, so it is never reused
             self._tts._pool.remove(ws)
@@ -370,7 +456,31 @@ class SynthesizeStream(tts.SynthesizeStream):
             self._tts._pool.put(ws)
         finally:
             await utils.aio.gracefully_cancel(*tasks)
-        output_emitter.end_segment()
+
+
+@dataclass
+class _SegmentState:
+    """Sentences of one segment still to be spoken, carried across sockets."""
+
+    pending: list[str]
+    exhausted: bool = False
+    spoke: bool = False
+
+
+class _SocketLost(Exception):
+    """Raised inside a socket's tasks when the socket itself fails."""
+
+    def __init__(self, error: APIConnectionError | APIStatusError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+class _Dropped(Exception):
+    """Raised by ``_speak`` when its socket failed with sentences still unspoken."""
+
+    def __init__(self, error: APIConnectionError | APIStatusError) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 async def _request(ws: aiohttp.ClientWebSocketResponse, text: str, segment_id: str) -> None:
