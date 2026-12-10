@@ -20,7 +20,6 @@ import asyncio
 import dataclasses
 import json
 import os
-import ssl
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -54,8 +53,6 @@ bytes_per_frame = {
     "pcm_s16le": 2,
     "pcm_mulaw": 1,
 }
-
-ssl_context = ssl._create_unverified_context()
 
 
 @dataclass
@@ -746,9 +743,7 @@ class SpeechStream(stt.SpeechStream):
             "Authorization": f"Api-Key {self._api_key}",
         }
 
-        ws = await self._session.ws_connect(
-            self._model_endpoint, headers=headers, ssl=ssl_context, autoping=False
-        )
+        ws = await self._session.ws_connect(self._model_endpoint, headers=headers, autoping=False)
 
         # Build metadata matching Baseten's StreamingWhisperInput schema.
         # See: https://docs.baseten.co/reference/inference-api/predict-endpoints/streaming-transcription-api
