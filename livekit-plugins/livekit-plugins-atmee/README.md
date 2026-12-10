@@ -5,8 +5,12 @@ the room as its own participant and speaks the agent's audio with lips in sync. 
 own speech recognition, model and voice.
 
 Any Atmee avatar renders by its id, v1 (a talking head generated from a single portrait) or v2
-(moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar)
-or with the [Atmee API](https://www.atmee.ai/docs/api/create-avatar); this plugin renders them.
+(moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
+with the [Atmee API](https://www.atmee.ai/docs/api/create-avatar) or with
+`atmee.AtmeeAPI().create_avatar()`; this plugin renders them. The
+[avatar example](https://github.com/livekit/agents/tree/main/examples/avatar) has an Atmee persona,
+and [`examples/create_avatar.py`](https://github.com/livekit/agents/blob/main/livekit-plugins/livekit-plugins-atmee/examples/create_avatar.py)
+creates an avatar.
 
 See the [Atmee integration docs](https://docs.livekit.io/agents/models/avatar/plugins/atmee/) for more information.
 
@@ -34,8 +38,8 @@ await avatar.start(session, room=ctx.room)  # before session.start
 await session.start(agent=Agent(...), room=ctx.room)
 ```
 
-`start()` returns once Atmee's rendering worker has acknowledged the session; the avatar's video
-and audio tracks appear in the room a few seconds later. It first reads the avatar's generation:
+`start()` returns once Atmee has acknowledged the session; the avatar's video and audio tracks
+appear in the room a few seconds later. It first reads the avatar's generation:
 a v1 start may take up to 1 minute (3 with `wait_for="avatar_joined"`). The first v2 session after
 a quiet period can take a few minutes, so a v2 start may take up to 5 (7.5). The session ends when
 your agent leaves the room, when `aclose()` runs (registered as a job shutdown callback), or at
@@ -61,6 +65,20 @@ async def attach_avatar() -> None:
 attach_task = asyncio.create_task(attach_avatar())  # keep a reference
 ```
 
+### Renderer replacement
+
+When the machine rendering the avatar retires or is lost, the plugin starts a replacement under the
+same identity and moves the agent's audio to it, then emits `avatar_replaced` with the new
+`AvatarSessionInfo`. Each replacement is billed as its own render within what is left of
+`max_duration_seconds`. If none can be started, it emits `avatar_lost` (with the error, if any) and
+gives the agent back its previous audio output, if it had one:
+
+```python
+@avatar.on("avatar_lost")
+def on_avatar_lost(error: Exception | None) -> None:
+    session.shutdown()  # or carry on without the avatar
+```
+
 ## Parameters
 
 | Parameter | Default | Description |
@@ -71,11 +89,13 @@ attach_task = asyncio.create_task(attach_avatar())  # keep a reference
 | `avatar_participant_identity` | `"atmee-avatar-agent"` | The LiveKit identity the avatar joins under. Must be unique per concurrent avatar in a room. |
 | `avatar_participant_name` | `"atmee-avatar-agent"` | The LiveKit display name the avatar joins under. |
 | `max_duration_seconds` | `3600` | Hard ceiling of the session. |
-| `wait_for` | `"initializing"` | `"avatar_joined"` makes `start()` block until the avatar is in the room. |
+| `wait_for` | `"initializing"` | `"avatar_joined"` makes `start()` block until the avatar is in the room; connect the agent to the room first (`await ctx.connect()`): the avatar starts publishing only once the agent is there. |
 | `metadata` | `None` | Free-form JSON stored with the session on the Atmee side. |
 
-API failures raise `atmee.AtmeeException` with `status_code`, `code` and `message`;
-`atmee.AtmeeNoCapacityError` (check `retry_after`) and `atmee.AtmeeAvatarNotReadyError` are
-subclasses worth handling. `atmee.AtmeeAvatarWarmingError` means a v2 avatar was still getting
-ready when the start's wait ran out; nothing was billed, and you can try again after
-`retry_after`.
+API failures raise `atmee.AtmeeException`, a LiveKit `APIError`, with `status_code`, `code` and
+`message`: `atmee.AtmeeStatusError` when the API answered with an error, `atmee.AtmeeConnectionError`
+when it could not be reached and `atmee.AtmeeTimeoutError` when it did not answer in time.
+`atmee.AtmeeNoCapacityError` (check `retry_after`), `atmee.AtmeeAvatarNotReadyError` and
+`atmee.AtmeeAvatarBusyError` (the avatar is already in another live session) are subclasses worth
+handling. `atmee.AtmeeAvatarWarmingError` means a v2 avatar was still getting ready when the
+start's wait ran out; nothing was billed, and you can try again after `retry_after`.
