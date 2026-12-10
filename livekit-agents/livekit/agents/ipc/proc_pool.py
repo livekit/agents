@@ -29,6 +29,39 @@ EventTypes = Literal[
 MAX_CONCURRENT_INITIALIZATIONS = min(math.ceil(get_cpu_monitor().cpu_count()), 4)
 
 
+class JobLaunchHandle:
+    """Controls a scheduled job launch until an executor takes the job."""
+
+    def __init__(self, pool: ProcPool, info: RunningJobInfo) -> None:
+        self._job_id = info.job.id
+        self._termination: asyncio.Future[None] = pool._loop.create_future()
+        self._waiting_for_executor = True
+        self._task = pool._loop.create_task(pool._launch_job(info, self))
+
+    def cancel(self) -> bool:
+        """Cancel the launch if it is waiting for an executor. Return whether it was waiting."""
+        if self._task.done() or not self._waiting_for_executor:
+            return False
+        if not self.cancelled():
+            self._termination.set_result(None)
+            logger.info(
+                "job terminated while waiting for a process", extra={"job_id": self._job_id}
+            )
+        return True
+
+    def cancelled(self) -> bool:
+        """Return whether cancel() prevented the launch."""
+        return self._termination.done()
+
+    async def wait_for_launch(self) -> None:
+        """Wait for dispatch or cancellation.
+
+        Raises the launch error if dispatch fails. Call `cancelled()` to check
+        whether the launch was canceled after this method returns.
+        """
+        await self._task
+
+
 class ProcPool(utils.EventEmitter[EventTypes]):
     def __init__(
         self,
@@ -48,6 +81,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         memory_limit_mb: float,
         http_proxy: str | None,
         loop: asyncio.AbstractEventLoop,
+        create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
+        | None = None,
     ) -> None:
         super().__init__()
         self._job_executor_type = job_executor_type
@@ -66,6 +101,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         self._default_num_idle_processes = num_idle_processes
         self._http_proxy = http_proxy
         self._target_idle_processes = num_idle_processes
+        self._create_job_token = create_job_token
 
         self._init_sem = asyncio.Semaphore(MAX_CONCURRENT_INITIALIZATIONS)
         self._warmed_proc_queue = asyncio.Queue[JobExecutor]()
@@ -114,8 +150,9 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         self._closed = True
         await aio.cancel_and_wait(self._main_atask)
 
-    async def _acquire_proc(self, job_id: str) -> JobExecutor:
+    async def _acquire_proc(self, handle: JobLaunchHandle) -> JobExecutor | None:
         MAX_ACQUIRE_ATTEMPTS = 3
+        job_id = handle._job_id
 
         for attempt in range(MAX_ACQUIRE_ATTEMPTS):
             if (
@@ -133,7 +170,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                     extra={"job_id": job_id},
                 )
 
-            # race the queue against every in-flight spawn task
+            # Race the queue against termination and every in-flight spawn task.
             while True:
                 if not self._warmed_proc_queue.empty():
                     return self._warmed_proc_queue.get_nowait()
@@ -144,8 +181,13 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                     break
 
                 get_task = asyncio.ensure_future(self._warmed_proc_queue.get())
+                waiters: list[asyncio.Future[JobExecutor] | asyncio.Future[None]] = [
+                    get_task,
+                    handle._termination,
+                    *spawns,
+                ]
                 try:
-                    await asyncio.wait([get_task, *spawns], return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     if not get_task.done():
                         get_task.cancel()
@@ -153,29 +195,52 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 if get_task.done() and not get_task.cancelled():
                     return get_task.result()
 
+                if handle.cancelled():
+                    return None
+
             logger.warning(
                 "all in-flight spawns failed to initialize, retrying",
                 extra={"job_id": job_id, "attempt": attempt + 1},
             )
 
         logger.error(
-            "failed to acquire process for job after %d attempts",
-            MAX_ACQUIRE_ATTEMPTS,
-            extra={"job_id": job_id},
+            "failed to acquire process for job after exhausting retries",
+            extra={"job_id": job_id, "max_attempts": MAX_ACQUIRE_ATTEMPTS},
         )
         raise RuntimeError(f"no process became available after {MAX_ACQUIRE_ATTEMPTS} attempts")
 
-    async def launch_job(self, info: RunningJobInfo) -> None:
+    def launch_job(self, info: RunningJobInfo) -> JobLaunchHandle:
+        """Schedule the launch immediately and return its handle.
+
+        Use `JobLaunchHandle.wait_for_launch()` to wait for dispatch or cancellation.
+        """
+        return JobLaunchHandle(self, info)
+
+    async def _launch_job(self, info: RunningJobInfo, handle: JobLaunchHandle) -> None:
         MAX_LAUNCH_ATTEMPTS = 3
+        if handle.cancelled():
+            return
 
         for attempt in range(MAX_LAUNCH_ATTEMPTS):
             # _acquire_proc takes an idle process before its first await, so no other job races this
             warm = not self._warmed_proc_queue.empty()
+            handle._waiting_for_executor = True
             self._jobs_waiting_for_process += 1
             try:
-                proc = await self._acquire_proc(info.job.id)
+                proc = await self._acquire_proc(handle)
             finally:
                 self._jobs_waiting_for_process -= 1
+                handle._waiting_for_executor = False
+
+            if proc is None:
+                return
+
+            if handle.cancelled():
+                # The queue getter can take an executor before termination wakes the waiter.
+                # The monitor may already have removed it if it exited in the meantime.
+                if proc in self._executors:
+                    self._warmed_proc_queue.put_nowait(proc)
+                return
 
             # dispatch timeline: a warm process is now handling this job
             info.launched_at = time.time()
@@ -191,9 +256,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 close_task.add_done_callback(self._close_tasks.discard)
                 if attempt == MAX_LAUNCH_ATTEMPTS - 1:
                     logger.error(
-                        "failed to launch job on process after %d attempts",
-                        MAX_LAUNCH_ATTEMPTS,
-                        extra={"job_id": info.job.id},
+                        "failed to launch job on process after exhausting retries",
+                        extra={"job_id": info.job.id, "max_attempts": MAX_LAUNCH_ATTEMPTS},
                     )
                     raise
                 logger.warning(
@@ -230,6 +294,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 http_proxy=self._http_proxy,
                 loop=self._loop,
                 on_join_timing=_on_join_timing,
+                create_job_token=self._create_job_token,
             )
         elif self._job_executor_type == JobExecutorType.PROCESS:
             proc = job_proc_executor.ProcJobExecutor(
@@ -250,6 +315,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 memory_limit_mb=self._memory_limit_mb,
                 http_proxy=self._http_proxy,
                 on_join_timing=_on_join_timing,
+                create_job_token=self._create_job_token,
             )
         else:
             raise ValueError(f"unsupported job executor: {self._job_executor_type}")

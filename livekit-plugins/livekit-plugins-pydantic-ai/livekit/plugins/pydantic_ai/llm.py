@@ -165,7 +165,7 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
                     if isinstance(event.delta, TextPartDelta):
                         self._send_text(chunk_id, event.delta.content_delta)
                 elif isinstance(event, AgentRunResultEvent):
-                    usage = _to_completion_usage(event.result.usage())
+                    usage = _to_completion_usage(event.result.usage)
                     if usage is not None:
                         self._event_ch.send_nowait(llm.ChatChunk(id=chunk_id, usage=usage))
 

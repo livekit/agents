@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, Awaitable
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,6 +14,9 @@ from livekit import rtc
 
 from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
+
+if TYPE_CHECKING:
+    from .delegation import DelegationDetectionOptions
 from ..utils import is_given
 from .chat_context import ChatContext, ChatItem, FunctionCall, MetricsMetadata
 from .tool_context import Tool, ToolChoice, ToolContext
@@ -21,7 +24,9 @@ from .tool_context import Tool, ToolChoice, ToolContext
 
 @dataclass
 class InputSpeechStartedEvent:
-    pass
+    started_at: float | None = None
+    """When the user began speaking, set by a provider whose event marks the user's own speech;
+    its speech events then bound the ``user_turn`` span when no VAD or STT does."""
 
 
 @dataclass
@@ -77,6 +82,10 @@ class RealtimeCapabilities:
     """Whether the model and the caller may speak at once, the model deciding when to yield. The
     framework then never holds the model's speech back for silence, nor cuts it when the caller
     starts, so its output reaches the caller as it is generated"""
+    eager_tool_outputs: bool = False
+    """Whether the model wants each tool output as soon as its tool returns, rather than after the
+    speech that carried the call, and decides itself when to reply. Applies with
+    ``auto_tool_reply_generation`` only"""
     mutable_chat_context: bool = False
     """Whether the chat context can be updated mid-session"""
     mutable_instructions: bool = False
@@ -165,6 +174,8 @@ EventTypes = Literal[
     "session_reconnected",
     "metrics_collected",
     "remote_item_added",
+    "delegation_created",  # a DelegationCreatedEvent, for a model that delegates
+    "_delegated_response",  # a _DelegatedResponse, each response of a delegated model
     "error",
 ]
 
@@ -187,6 +198,9 @@ class InputTranscriptionCompleted:
     generating should set this, so the user message can be placed on the session
     timeline where the turn happened rather than where the transcript arrived.
     """
+    delegated: bool | None = None
+    """On a final transcript, whether the model delegated the turn or work it already runs
+    covers it; None for a model that does not delegate."""
 
 
 @dataclass
@@ -267,6 +281,20 @@ class RealtimeSession(ABC, rtc.EventEmitter[EventTypes | TEvent], Generic[TEvent
     @abstractmethod
     async def update_tools(self, tools: list[Tool]) -> None: ...
 
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        """Tell the model about results the user did not hear in full, to say in its next reply.
+
+        By default the note is a system message added to ``chat_ctx``, the agent's copy of the
+        model's context, and to the model's own context, on a model whose context can change.
+        """
+        if not self.capabilities.mutable_chat_context:
+            return
+        msg = chat_ctx.add_message(role="system", content=[note])
+        # the agent's copy can lack items the model has, which a sync of that copy would delete
+        model_ctx = self.chat_ctx.copy()
+        model_ctx.insert(msg)
+        await self.update_chat_ctx(model_ctx)
+
     @abstractmethod
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None: ...
 
@@ -297,6 +325,18 @@ class RealtimeSession(ABC, rtc.EventEmitter[EventTypes | TEvent], Generic[TEvent
     @abstractmethod
     def interrupt(self) -> None: ...
 
+    def delegate(self, instructions: str | None = None) -> None:
+        """Start a delegation on the conversation so far, for a turn the model did not delegate.
+
+        It emits ``delegation_created`` like one the model starts, with ``source="manual"``.
+        """
+        raise RealtimeError(f"{type(self).__name__} cannot delegate")
+
+    @property
+    def _delegation_detection(self) -> DelegationDetectionOptions | None:
+        """The options for delegating turns the model should have and did not, detector set."""
+        return None
+
     # message_id is the ID of the message to truncate (inside the ChatCtx)
     @abstractmethod
     def truncate(
@@ -310,6 +350,17 @@ class RealtimeSession(ABC, rtc.EventEmitter[EventTypes | TEvent], Generic[TEvent
 
     @abstractmethod
     async def aclose(self) -> None: ...
+
+    async def _release_and_close(self) -> asyncio.Future[None]:
+        """Close the session as far as its agent needs, returning a future done when fully closed.
+
+        The rest waits only on the provider; the default runs the full ``aclose()`` and returns a
+        done future.
+        """
+        await self.aclose()
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        closed.set_result(None)
+        return closed
 
     async def _update_session(
         self,

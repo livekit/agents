@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,11 +36,14 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model
+from ._realtime_models import is_duplex_model, is_realtime_model, is_translation_model
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
+    _resolve_provider,
+    access_token_available,
     create_access_token,
+    create_client_access_token,
     extract_quota_usage,
     get_default_inference_url,
     get_inference_headers,
@@ -318,6 +322,8 @@ OpenAIModels = Literal[
 
 GoogleModels = Literal[
     "google/gemini-4-argon",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-neon",
     "google/gemini-3.1-pro",
     "google/gemini-3-flash",
     "google/gemini-3.1-flash-lite",
@@ -349,7 +355,14 @@ XAIModels = Literal[
     "xai/grok-4.5",
 ]
 
-LLMModels = OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels
+MetaModels = Literal[
+    "meta/muse-spark-1.3",
+    "meta/muse-wonder-1.0",
+]
+
+LLMModels = (
+    OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels | MetaModels
+)
 
 
 PromptCacheOptions: TypeAlias = completion_create_params.PromptCacheOptions
@@ -407,7 +420,7 @@ class LLM(llm.LLM):
         self,
         model: LLMModels | str,
         *,
-        provider: str | None = None,
+        provider: NotGivenOr[str | None] = NOT_GIVEN,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -418,6 +431,9 @@ class LLM(llm.LLM):
     ) -> None:
         """
         Args:
+            provider: Deprecated. Provider pinning will no longer be supported on
+                March 1, 2027. Omit this argument to let LiveKit route requests and
+                use fallback providers.
             prompt_cache_breakpoints: Send each :class:`llm.CacheBreakpoint` in the chat
                 context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` sends them
                 when :func:`supports_prompt_cache_breakpoints` accepts the current model;
@@ -441,7 +457,7 @@ class LLM(llm.LLM):
 
         self._opts = _LLMOptions(
             model=model,
-            provider=provider,
+            provider=_resolve_provider(provider=provider),
             base_url=lk_base_url,
             api_key=lk_api_key,
             api_secret=lk_api_secret,
@@ -452,7 +468,7 @@ class LLM(llm.LLM):
         )
         self._check_reasoning()
         self._client = openai.AsyncClient(
-            api_key=create_access_token(self._opts.api_key, self._opts.api_secret),
+            api_key=create_client_access_token(self._opts.api_key, self._opts.api_secret),
             base_url=self._opts.base_url,
             max_retries=0,
             http_client=httpx.AsyncClient(
@@ -464,7 +480,14 @@ class LLM(llm.LLM):
             ),
         )
 
+    def prewarm(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        # prewarm runs once: without a token yet (token mode, before the job) leave it
+        # for the call that the job makes
+        if access_token_available(self._opts.api_key, self._opts.api_secret):
+            super().prewarm(loop=loop)
+
     async def _prewarm_impl(self) -> None:
+        self._client.api_key = create_access_token(self._opts.api_key, self._opts.api_secret)
         await self._client.models.list()
 
     async def aclose(self) -> None:
@@ -580,6 +603,13 @@ class LLM(llm.LLM):
             extra["response_format"] = llm_utils.to_openai_response_format(response_format)  # type: ignore
 
         extra.update(self._opts.extra_kwargs)
+        # a turn's headers win on a shared key; a new dict, as the stream stamps SDK headers on it
+        call_headers = extra_kwargs.get("extra_headers") if is_given(extra_kwargs) else None
+        model_headers = cast(
+            "Mapping[str, str] | None", self._opts.extra_kwargs.get("extra_headers")
+        )
+        if call_headers or model_headers:
+            extra["extra_headers"] = {**(model_headers or {}), **(call_headers or {})}
         if self._opts.reasoning_effort is not None:
             # a turn's own extra_kwargs override it, as on inference.responses.LLM
             turn = extra_kwargs if is_given(extra_kwargs) else {}
@@ -862,7 +892,14 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
+
+    Raises:
+        ValueError: If the string names a translation model, which holds no conversation;
+            run one with :class:`livekit.agents.inference.TranslationModel` instead.
     """
+    if is_translation_model(model):
+        raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module
         from .realtime import DuplexModel

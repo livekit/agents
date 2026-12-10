@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections import deque
 from collections.abc import Callable
@@ -16,6 +15,7 @@ from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr, TimedString
 from ..utils import aio, is_given, shortuuid
 from .chat_context import ChatContext, ChatMessage, FunctionCall
+from .delegation import DelegationDetectionOptions
 from .duplex import (
     DuplexAudioFrame,
     DuplexCapabilities,
@@ -272,6 +272,7 @@ class DuplexRealtimeAdapter(RealtimeModel):
                 turn_detection=True,
                 user_transcription=caps.user_transcription,
                 auto_tool_reply_generation=caps.auto_tool_reply_generation,
+                eager_tool_outputs=caps.eager_tool_outputs,
                 audio_output=True,
                 manual_function_calls=False,
                 supports_overlapping_speech=True,
@@ -346,6 +347,8 @@ class _DuplexRealtimeSession(RealtimeSession):
         duplex.on("input_speech_started", lambda ev: self.emit("input_speech_started", ev))
         duplex.on("input_speech_stopped", lambda ev: self.emit("input_speech_stopped", ev))
         duplex.on("metrics_collected", lambda ev: self.emit("metrics_collected", ev))
+        duplex.on("delegation_created", lambda ev: self.emit("delegation_created", ev))
+        duplex.on("_delegated_response", lambda ev: self.emit("_delegated_response", ev))
         duplex.on("error", lambda ev: self.emit("error", ev))
 
         self._segment_atask = asyncio.create_task(
@@ -600,6 +603,10 @@ class _DuplexRealtimeSession(RealtimeSession):
     async def update_instructions(self, instructions: str) -> None:
         await self._duplex._update_instructions(instructions)
 
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        # a duplex model keeps its own context and takes the note on its own channel
+        self._duplex._send_unheard_results_note(note)
+
     async def update_chat_ctx(self, chat_ctx: ChatContext) -> None:
         from ..voice.generation import remove_instructions
 
@@ -678,6 +685,13 @@ class _DuplexRealtimeSession(RealtimeSession):
         if self._burst is not None:
             self._burst.abandoned = True
 
+    def delegate(self, instructions: str | None = None) -> None:
+        self._duplex.delegate(instructions)
+
+    @property
+    def _delegation_detection(self) -> DelegationDetectionOptions | None:
+        return self._duplex._delegation_detection
+
     def truncate(
         self,
         *,
@@ -694,8 +708,10 @@ class _DuplexRealtimeSession(RealtimeSession):
             self._pending_reply.set_exception(RealtimeError(reason))
 
     async def aclose(self) -> None:
+        await (await self._release_and_close())
+
+    async def _release_and_close(self) -> asyncio.Future[None]:
         await aio.cancel_and_wait(self._segment_atask)
         self._close_burst()
         self._fail_pending_reply("the session closed before the model replied")
-        with contextlib.suppress(Exception):
-            await self._duplex.aclose()
+        return await self._duplex._release_and_close()

@@ -24,7 +24,7 @@ from livekit.agents.llm.duplex_adapter import (
 from livekit.agents.types import NOT_GIVEN, NotGivenOr, TimedString
 from livekit.agents.utils import aio
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 SAMPLE_RATE = 24000
 FRAME_MS = 100
@@ -79,6 +79,7 @@ class _FakeDuplexSession(llm.DuplexSession):
         self.config_batches: list[tuple[object, object, object]] = []
         self.appended: list[llm.ChatItem] = []
         self.replies_requested: list[object] = []
+        self.pushed: list[rtc.AudioFrame] = []
         self.fail_instructions = False
 
     @property
@@ -105,7 +106,7 @@ class _FakeDuplexSession(llm.DuplexSession):
         pass
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
-        pass
+        self.pushed.append(frame)
 
     async def aclose(self) -> None:
         await super().aclose()
@@ -580,9 +581,8 @@ async def test_words_that_arrive_after_the_last_frame_still_join_their_burst(dup
 
 
 async def test_words_held_past_their_sound_join_the_burst_when_the_stream_ends(duplex) -> None:
-    """A first word too quiet to open the gate anchors the burst on its own, earlier sound, so the
-    words after it wait past theirs. Once the stream ends no sound will claim them: the caller
-    hangs up mid-sentence, and the words they heard must not vanish from the transcript."""
+    """Words held past their sound by a quiet first word still reach the transcript when the
+    stream ends mid-sentence."""
     fake, session, generations = duplex
     fake.push(0.001, count=20)
     await _settle()
@@ -811,6 +811,9 @@ async def test_the_callers_events_pass_through_and_leave_the_burst_alone(duplex)
 # the chat context
 
 
+# a burst stamps `opened_at` via a dataclass `default_factory=time.time`, which virtual time
+# cannot redirect, so the context order would compare real against virtual clocks
+@pytest.mark.real_time
 async def test_the_adapter_keeps_the_context_under_the_ids_the_framework_uses(duplex) -> None:
     """The framework names the user message after the transcription's item and the assistant
     message after the generation, so the adapter records both under those ids."""
@@ -1122,9 +1125,52 @@ async def test_a_duplex_model_refuses_a_text_simulation(monkeypatch: pytest.Monk
         await session.start(Agent(instructions="hi"))
 
 
-async def test_a_duplex_model_starts_outside_a_text_simulation() -> None:
-    from livekit.agents.voice import Agent, AgentSession
+async def test_delegation_passes_through_to_the_duplex_session(duplex) -> None:
+    fake, session, _ = duplex
+    created: list[llm.DelegationCreatedEvent] = []
+    session.on("delegation_created", created.append)
+    fake.emit("delegation_created", llm.DelegationCreatedEvent(id="d1"))
+    assert [d.id for d in created] == ["d1"]
+    assert session._delegation_detection is None
+    with pytest.raises(llm.RealtimeError):
+        session.delegate()  # the fake duplex session cannot delegate
 
-    session = AgentSession(llm=_FakeDuplexModel())
-    await session.start(Agent(instructions="hi"))
-    await session.aclose()
+
+async def test_input_disabled_from_the_start_feeds_the_model_paced_silence() -> None:
+    """A push-to-talk agent starts with input disabled, and the model must still greet."""
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput
+
+    model = _FakeDuplexModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.input.audio = FakeAudioInput()
+        session.input.set_audio_enabled(False)
+        await session.start(Agent(instructions=""))
+        assert model.session_obj is not None
+        pushed = model.session_obj.pushed
+
+        await asyncio.sleep(0.35)
+        assert [f.sample_rate for f in pushed] == [24000] * 4
+        assert not any(np.frombuffer(f.data, dtype=np.int16).any() for f in pushed)
+
+        session.input.set_audio_enabled(True)
+        await asyncio.sleep(0.3)
+        assert len(pushed) == 4
+
+
+async def test_input_silence_takes_the_rate_of_the_users_audio() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput
+
+    model = _FakeDuplexModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.input.audio = audio_input = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        audio_input.push(0.1)
+        await asyncio.sleep(0.05)
+        session.input.set_audio_enabled(False)
+        await asyncio.sleep(0.15)
+        assert model.session_obj is not None
+        assert {f.sample_rate for f in model.session_obj.pushed} == {16000}

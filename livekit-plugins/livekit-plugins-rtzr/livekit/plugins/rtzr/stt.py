@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import weakref
 from dataclasses import dataclass, replace
 
 import aiohttp
@@ -39,11 +40,24 @@ from livekit.agents.types import (
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
-from .rtzrapi import DEFAULT_SAMPLE_RATE, RTZRConnectionError, RTZROpenAPIClient, RTZRStatusError
+from .rtzrapi import (
+    DEFAULT_SAMPLE_RATE,
+    RTZRConnectionError,
+    RTZROpenAPIClient,
+    RTZRStatusError,
+    _format_keywords,
+)
 
-_DEFAULT_CHUNK_MS = 100
+_STREAMING_CHUNK_MS = 200
 _IDLE_TIMEOUT_SECONDS = 25.0
 _RECV_COMPLETION_TIMEOUT = 5.0
+# RTZR does not answer a Finalize when its endpointing already finalized the speech, so a
+# flush this soon after a final, with no speech since, gets an empty final instead. The value
+# matches the 0.5 s rule that AgentSession._commit_user_turn applies to other STTs.
+_RECENT_FINAL_WINDOW = 0.5
+_FINALIZE_MESSAGE = '{"type":"Finalize"}'
+_SUPPORTED_PLUGIN_WS_ENCODINGS = {"LINEAR16"}
+_SUPPORTED_DOMAINS = {"CALL", "MEETING"}
 
 
 @dataclass
@@ -56,6 +70,9 @@ class _STTOptions:
     epd_time: float = 0.8  # endpoint detection time in seconds
     noise_threshold: float = 0.60
     active_threshold: float = 0.80
+    use_itn: bool = True
+    use_disfluency_filter: bool = False
+    use_profanity_filter: bool = False
     use_punctuation: bool = False
     keywords: list[str] | list[tuple[str, float]] | None = None
 
@@ -69,10 +86,14 @@ class STT(stt.STT):
         model: str = "sommers_ko",
         language: str = "ko",
         sample_rate: int = 8000,
+        encoding: str = "LINEAR16",
         domain: str = "CALL",
         epd_time: float = 0.8,
         noise_threshold: float = 0.60,
         active_threshold: float = 0.80,
+        use_itn: bool = True,
+        use_disfluency_filter: bool = False,
+        use_profanity_filter: bool = False,
         use_punctuation: bool = False,
         keywords: list[str] | list[tuple[str, float]] | None = None,
         http_session: aiohttp.ClientSession | None = None,
@@ -83,23 +104,38 @@ class STT(stt.STT):
                 interim_results=True,
                 aligned_transcript="chunk",
                 offline_recognize=False,
+                manual_flush=True,
             )
         )
 
+        normalized_encoding = encoding.upper()
+        normalized_domain = domain.upper()
+        if not 8000 <= sample_rate <= 48000:
+            raise ValueError("RTZR sample_rate must be between 8000 and 48000 Hz")
+        if normalized_encoding not in _SUPPORTED_PLUGIN_WS_ENCODINGS:
+            raise ValueError("RTZR encoding must be LINEAR16")
+        if normalized_domain not in _SUPPORTED_DOMAINS:
+            raise ValueError("RTZR domain must be CALL or MEETING")
+        if keywords:
+            _format_keywords(keywords)
+
         self._params = _STTOptions(
             model_name=model,
-            language=LanguageCode(language),
+            language=LanguageCode({"sommers_ko": "ko", "sommers_ja": "ja"}.get(model, language)),
             sample_rate=sample_rate,
-            domain=domain,
+            encoding=normalized_encoding,
+            domain=normalized_domain,
             epd_time=epd_time,
             noise_threshold=noise_threshold,
             active_threshold=active_threshold,
+            use_itn=use_itn,
+            use_disfluency_filter=use_disfluency_filter,
+            use_profanity_filter=use_profanity_filter,
             use_punctuation=use_punctuation,
             keywords=keywords,
         )
-        if keywords and model != "sommers_ko":
-            logger.warning("RTZR keyword boosting is only supported with sommers_ko model")
         self._client = RTZROpenAPIClient(http_session=http_session)
+        self._streams: weakref.WeakSet[SpeechStream] = weakref.WeakSet()
 
     @property
     def model(self) -> str:
@@ -111,6 +147,7 @@ class STT(stt.STT):
 
     async def aclose(self) -> None:
         """Close the RTZR client and cleanup resources."""
+        await asyncio.gather(*(stream.aclose() for stream in self._streams))
         await self._client.close()
 
     async def _recognize_impl(
@@ -128,31 +165,51 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechStream:
-        return SpeechStream(
+        """Create a stream, optionally overriding the Whisper language for this stream."""
+        stream = SpeechStream(
             stt=self,
             conn_options=conn_options,
+            language=language,
         )
+        self._streams.add(stream)
+        return stream
 
 
-class SpeechStream(stt.SpeechStream):
-    def __init__(self, *, stt: STT, conn_options: APIConnectOptions) -> None:
+class SpeechStream(stt.RecognizeStream):
+    def __init__(
+        self, *, stt: STT, conn_options: APIConnectOptions, language: NotGivenOr[str] = NOT_GIVEN
+    ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=stt._params.sample_rate)
-        self._rtzr_stt: STT = stt
-        self._ws: aiohttp.ClientWebSocketResponse | None = None
-        self._recv_task: asyncio.Task[None] | None = None
+        self._rtzr_stt = stt
+        self._opts = replace(stt._params)
+        if utils.is_given(language) and self._opts.model_name == "whisper":
+            self._opts.language = LanguageCode(language)
+        if self._opts.keywords and not (
+            self._opts.model_name in ("sommers_ko", "whisper")
+            and self._opts.language.language == "ko"
+        ):
+            logger.warning("RTZR keyword boosting requires sommers_ko or Korean whisper; ignoring")
+            self._opts.keywords = None
+        self._pending_usage_audio_duration = 0.0
         self._idle_timeout = _IDLE_TIMEOUT_SECONDS
+        # perf_counter time of the last final transcript, cleared by speech or a flush ack
+        self._final_at: float | None = None
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         config = self._rtzr_stt._client.build_config(
-            model_name=self._rtzr_stt._params.model_name,
-            domain=self._rtzr_stt._params.domain,
-            sample_rate=self._rtzr_stt._params.sample_rate,
-            encoding=self._rtzr_stt._params.encoding,
-            epd_time=self._rtzr_stt._params.epd_time,
-            noise_threshold=self._rtzr_stt._params.noise_threshold,
-            active_threshold=self._rtzr_stt._params.active_threshold,
-            use_punctuation=self._rtzr_stt._params.use_punctuation,
-            keywords=self._rtzr_stt._params.keywords,
+            model_name=self._opts.model_name,
+            domain=self._opts.domain,
+            sample_rate=self._opts.sample_rate,
+            encoding=self._opts.encoding,
+            epd_time=self._opts.epd_time,
+            noise_threshold=self._opts.noise_threshold,
+            active_threshold=self._opts.active_threshold,
+            use_itn=self._opts.use_itn,
+            use_disfluency_filter=self._opts.use_disfluency_filter,
+            use_profanity_filter=self._opts.use_profanity_filter,
+            use_punctuation=self._opts.use_punctuation,
+            keywords=self._opts.keywords,
+            language=self._opts.language.language,
         )
 
         try:
@@ -161,171 +218,178 @@ class SpeechStream(stt.SpeechStream):
                 timeout=self._conn_options.timeout,
             )
             logger.debug(
-                "RTZR STT WS connected (model=%s, sr=%s, epd=%.2fs, "
-                "noise=%.2f, active=%.2f, punct=%s)",
-                self._rtzr_stt._params.model_name,
-                self._rtzr_stt._params.sample_rate,
-                self._rtzr_stt._params.epd_time,
-                self._rtzr_stt._params.noise_threshold,
-                self._rtzr_stt._params.active_threshold,
-                self._rtzr_stt._params.use_punctuation,
+                "connected to RTZR STT WebSocket",
+                extra={
+                    "model": self._opts.model_name,
+                    "sample_rate_hz": self._opts.sample_rate,
+                    "encoding": self._opts.encoding,
+                    "domain": self._opts.domain,
+                    "endpoint_duration_s": self._opts.epd_time,
+                    "noise_threshold": self._opts.noise_threshold,
+                    "active_threshold": self._opts.active_threshold,
+                    "use_itn": self._opts.use_itn,
+                    "use_disfluency_filter": self._opts.use_disfluency_filter,
+                    "use_profanity_filter": self._opts.use_profanity_filter,
+                    "use_punctuation": self._opts.use_punctuation,
+                },
             )
             return ws
-        except asyncio.TimeoutError as e:
-            raise APITimeoutError("WebSocket connection timeout") from e
+        except asyncio.TimeoutError:
+            raise APITimeoutError("WebSocket connection timeout") from None
         except RTZRStatusError as e:
-            logger.error("RTZR API status error: %s", e)
             raise APIStatusError(
                 message=e.message,
                 status_code=e.status_code or 500,
                 request_id=None,
                 body=None,
-            ) from e
-        except RTZRConnectionError as e:
-            logger.error("RTZR API connection error: %s", e)
-            raise APIConnectionError("RTZR API connection failed") from e
+            ) from None
+        except RTZRConnectionError:
+            raise APIConnectionError("RTZR API connection failed") from None
 
     async def _run(self) -> None:
-        try:
-            await self._send_audio_task()
-        finally:
-            await self._await_recv_completion()
-            await self._cleanup_connection()
-
-    async def _ensure_connected(self) -> None:
-        """Lazy connect on first audio."""
-        if self._ws is None:
-            self._ws = await self._connect_ws()
-            self._recv_task = asyncio.create_task(self._recv_loop(self._ws), name="RTZR.recv_loop")
-
-    async def _end_segment(self) -> None:
-        """Drain the current connection before reading audio for the next one."""
-        if self._ws is None:
-            return
-        try:
-            await self._ws.send_str("EOS")
-        except Exception:
-            logger.exception("Failed to send EOS")
-        await self._await_recv_completion()
-        await self._cleanup_connection()
-
-    async def _cleanup_connection(self) -> None:
-        if self._ws:
+        async for data in self._input_ch:
+            if not isinstance(data, rtc.AudioFrame):
+                continue
+            ws = await self._connect_ws()
             try:
-                await self._ws.close()
+                await self._run_connection(ws, data)
             finally:
-                self._ws = None
+                self._emit_usage_event_if_needed()
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=_RECV_COMPLETION_TIMEOUT)
+                except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+                    logger.warning(
+                        "RTZR WebSocket cleanup failed",
+                        extra={"error_type": type(error).__name__},
+                    )
+            self._input_ch.restart_provider_clock()
 
-    async def _await_recv_completion(self) -> None:
-        if self._recv_task:
-            try:
-                await asyncio.wait_for(self._recv_task, timeout=_RECV_COMPLETION_TIMEOUT)
-            except asyncio.TimeoutError:
-                await utils.aio.gracefully_cancel(self._recv_task)
-            finally:
-                self._recv_task = None
+    async def _run_connection(
+        self, ws: aiohttp.ClientWebSocketResponse, first_frame: rtc.AudioFrame
+    ) -> None:
+        drain_started = asyncio.Event()
 
-    @utils.log_exceptions(logger=logger)
-    async def _send_audio_task(self) -> None:
-        audio_bstream = utils.audio.AudioByteStream(
-            sample_rate=self._rtzr_stt._params.sample_rate,
-            num_channels=1,
-            samples_per_channel=self._rtzr_stt._params.sample_rate // (1000 // _DEFAULT_CHUNK_MS),
+        async def send() -> None:
+            await self._send_audio(ws, first_frame)
+            # RTZR returns the remaining finals and closes the socket after EOS.
+            drain_started.set()
+            await ws.send_str("EOS")
+
+        await self._run_connection_tasks(
+            asyncio.create_task(send()),
+            asyncio.create_task(self._recv_loop(ws)),
+            drain_started=drain_started,
         )
 
-        self._input_ch.restart_provider_clock()
+    async def _send_audio(
+        self, ws: aiohttp.ClientWebSocketResponse, first_frame: rtc.AudioFrame
+    ) -> None:
+        chunker = utils.audio.AudioByteStream(
+            sample_rate=self._opts.sample_rate,
+            num_channels=1,
+            samples_per_channel=self._opts.sample_rate * _STREAMING_CHUNK_MS // 1000,
+            progressive=True,
+        )
+        data: rtc.AudioFrame | stt.RecognizeStream._FlushSentinel | None = first_frame
         while True:
-            try:
-                data = await asyncio.wait_for(
-                    self._input_ch.recv(),
-                    timeout=self._idle_timeout if self._ws is not None else None,
-                )
-            except asyncio.TimeoutError:
-                data = self._FlushSentinel()
-            except utils.aio.ChanClosed:
-                break
-
-            if isinstance(data, rtc.AudioFrame):
-                frames = audio_bstream.write(data.data.tobytes())
-            else:
-                frames = audio_bstream.flush()
-
-            if frames:
-                await self._ensure_connected()
-                assert self._ws is not None
-                for frame in frames:
-                    await self._ws.send_bytes(frame.data.tobytes())
-
-            if isinstance(data, self._FlushSentinel):
-                await self._end_segment()
-                self._input_ch.restart_provider_clock()
-
-        frames = audio_bstream.flush()
-        if frames:
-            await self._ensure_connected()
-            assert self._ws is not None
+            frames = (
+                chunker.write(data.data.tobytes())
+                if isinstance(data, rtc.AudioFrame)
+                else chunker.flush()
+            )
             for frame in frames:
-                await self._ws.send_bytes(frame.data.tobytes())
-        await self._end_segment()
+                await ws.send_bytes(frame.data.tobytes())
+                self._pending_usage_audio_duration += frame.duration
+            if data is None:
+                return
+            if isinstance(data, self._FlushSentinel) and self._pending_usage_audio_duration:
+                await ws.send_str(_FINALIZE_MESSAGE)
+                self._emit_usage_event_if_needed()
+                chunker.reset_progressive()
+            try:
+                data = await asyncio.wait_for(self._input_ch.recv(), timeout=self._idle_timeout)
+            except (asyncio.TimeoutError, utils.aio.ChanClosed):
+                data = None
 
-    def _parse_words(self, words: list[dict], *, start_time: float) -> list[TimedString]:
-        """Parse word timing data from RTZR response."""
+    def flush(self) -> None:
+        super().flush()
+        if (
+            self._final_at is not None
+            and time.perf_counter() - self._final_at < _RECENT_FINAL_WINDOW
+        ):
+            self._final_at = None
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                    alternatives=[stt.SpeechData(text="", language=self._opts.language)],
+                )
+            )
+
+    def _emit_usage_event_if_needed(self) -> None:
+        if self._pending_usage_audio_duration <= 0.0:
+            return
+
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.RECOGNITION_USAGE,
+                alternatives=[],
+                recognition_usage=stt.RecognitionUsage(
+                    audio_duration=self._pending_usage_audio_duration
+                ),
+            )
+        )
+        self._pending_usage_audio_duration = 0.0
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        """Validate channels before the base stream resamples input audio."""
+        if frame.num_channels != 1:
+            raise ValueError("RTZR streaming requires mono audio")
+        super().push_frame(frame)
+
+    def _parse_words(self, words: list[dict]) -> list[TimedString]:
+        """Parse word timing data from RTZR response; word times count from the stream start."""
         return [
             TimedString(
                 text=w.get("text", ""),
-                start_time=start_time + w.get("start_at", 0) / 1000.0 + self.start_time_offset,
+                start_time=w.get("start_at", 0) / 1000.0 + self.start_time_offset,
                 end_time=(w.get("start_at", 0) + w.get("duration", 0)) / 1000.0
-                + start_time
                 + self.start_time_offset,
             )
             for w in words
         ]
 
     def _check_error_response(self, data: dict) -> None:
-        """Check for error in RTZR response and raise if found."""
-        if "error" in data:
-            raise APIStatusError(
-                message=f"Server error: {data['error']}",
-                status_code=500,
-                request_id=None,
-                body=None,
-            )
-        if data.get("type") == "error" and "message" in data:
-            raise APIStatusError(
-                message=f"Server error: {data['message']}",
-                status_code=500,
-                request_id=None,
-                body=None,
-            )
+        """Reject server errors without exposing response contents in logs."""
+        if "error" in data or data.get("type") == "error":
+            raise APIStatusError(message="RTZR server returned an error", status_code=500)
 
     def _process_transcript_event(
         self,
         data: dict,
         in_speech: bool,
-        speech_started_at: float | None,
-    ) -> tuple[list[stt.SpeechEvent], bool, float | None]:
+    ) -> tuple[list[stt.SpeechEvent], bool]:
         """Parse RTZR response into SpeechEvents.
 
-        Returns: (events, in_speech, speech_started_at)
+        Returns: (events, in_speech)
         """
         start_time = data.get("start_at", 0) / 1000.0
         duration = data.get("duration", 0) / 1000.0
+
         if "alternatives" not in data or not data["alternatives"]:
-            return [], in_speech, speech_started_at
+            return [], in_speech
 
         alternative = data["alternatives"][0]
-        text = alternative.get("text", "")
         words = alternative.get("words", [])
+        text = alternative.get("text", "")
         is_final = bool(data.get("final", False))
 
         if not text:
-            return [], in_speech, speech_started_at
+            return [], in_speech
 
         events: list[stt.SpeechEvent] = []
 
         if not in_speech:
             in_speech = True
-            speech_started_at = time.monotonic()
             events.append(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
 
         event_type = (
@@ -340,29 +404,23 @@ class SpeechStream(stt.SpeechStream):
                 alternatives=[
                     stt.SpeechData(
                         text=text,
-                        language=self._rtzr_stt._params.language,
+                        language=self._opts.language,
                         start_time=start_time + self.start_time_offset,
                         end_time=start_time + duration + self.start_time_offset,
-                        words=self._parse_words(words, start_time=start_time) if words else None,
+                        words=self._parse_words(words) if words else None,
+                        confidence=alternative.get("confidence", 0.0),
                     )
                 ],
             )
         )
 
         if is_final:
-            speech_duration = (
-                time.monotonic() - speech_started_at if speech_started_at is not None else 0.0
-            )
-            logger.debug("RTZR final transcript received (speech_duration=%.2fs)", speech_duration)
             end_alternatives = []
-            # The utterance duration includes endpointing silence; word times are
-            # relative to the utterance's start_at, not the beginning of the stream.
+            # Utterance duration includes endpointing silence; word times exclude it.
             if words and words[-1].get("duration", 0) > 0:
                 end_time = (
-                    start_time
-                    + (words[-1].get("start_at", 0) + words[-1]["duration"]) / 1000.0
-                    + self.start_time_offset
-                )
+                    words[-1].get("start_at", 0) + words[-1]["duration"]
+                ) / 1000.0 + self.start_time_offset
                 end_alternatives = [replace(events[-1].alternatives[0], end_time=end_time)]
             events.append(
                 stt.SpeechEvent(
@@ -371,43 +429,39 @@ class SpeechStream(stt.SpeechStream):
                 )
             )
             in_speech = False
-            speech_started_at = None
 
-        return events, in_speech, speech_started_at
+        return events, in_speech
 
-    @utils.log_exceptions(logger=logger)
     async def _recv_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         in_speech = False
-        speech_started_at: float | None = None
-
-        async for msg in utils.aio.WebSocketMonitor(
-            ws, liveness_timeout=self._conn_options.liveness_timeout
-        ):
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    logger.warning("Non-JSON text from RTZR STT", extra={"lk.pii.data": msg.data})
-                    continue
-
-                self._check_error_response(data)
-
-                events, in_speech, speech_started_at = self._process_transcript_event(
-                    data, in_speech, speech_started_at
-                )
-                if "alternatives" in data:
-                    self._mark_provider_progress()
-                for event in events:
-                    self._event_ch.send_nowait(event)
-
-            elif msg.type in (
-                aiohttp.WSMsgType.CLOSE,
-                aiohttp.WSMsgType.CLOSING,
-                aiohttp.WSMsgType.CLOSED,
+        try:
+            async for msg in utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
             ):
-                break
-            elif msg.type == aiohttp.WSMsgType.ERROR:
-                logger.error("WebSocket error: %s", ws.exception())
-                raise APIConnectionError("WebSocket error occurred")
-            else:
-                logger.debug("Ignored WebSocket message type: %s", msg.type)
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        raise APIConnectionError("Invalid RTZR JSON response") from None
+                    if not isinstance(data, dict):
+                        raise APIConnectionError("Invalid RTZR response object")
+                    self._check_error_response(data)
+                    events, in_speech = self._process_transcript_event(data, in_speech)
+                    if "alternatives" in data:
+                        self._mark_provider_progress()
+                    for event in events:
+                        if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                            self._final_at = time.perf_counter()
+                        elif event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT:
+                            self._final_at = None
+                        self._event_ch.send_nowait(event)
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                ):
+                    break
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    raise APIConnectionError("RTZR WebSocket receive failed")
+        except (aiohttp.ClientError, OSError):
+            raise APIConnectionError("RTZR WebSocket receive failed") from None

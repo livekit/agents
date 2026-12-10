@@ -22,7 +22,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 import aiohttp
 
@@ -36,10 +36,13 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.stt import SpeechData
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 
 from ._utils import (
+    DEFAULT_MODEL,
     ENCODINGS,
     ERROR_MESSAGE_HEADER,
     FILLER_MODES,
@@ -48,6 +51,7 @@ from ._utils import (
     TURNS_PATH,
     Encoding,
     FillerMode,
+    STTModel,
     auth_headers,
     build_speech_data,
     build_url,
@@ -73,25 +77,17 @@ _SEND_CHUNK_MS = 100
 @dataclass(frozen=True)
 class TurnOptions:
     """
-    When Reson8 ends a turn, the main lever on end-of-turn latency.
+    When Reson8 ends a turn.
 
-    ``None`` leaves the server's default. See
+    ``None`` leaves the model's default. See
     https://docs.reson8.dev/speech-to-text/turns/.
 
     Args:
         eager_probability: Confidence at which the preflight transcript is
-            emitted, so the agent can start generating speculatively.
-        final_probability: Confidence at which the turn commits. The server
-            default is tuned for conversational speech and is slow to commit a
-            one-word answer; lower it to commit sooner, at the risk of cutting
-            off longer utterances.
+            emitted, so the agent can start generating speculatively. Keep it
+            below ``final_probability``, or no preflight transcript is sent.
+        final_probability: Confidence at which the turn commits.
     """
-
-    # /turns does not report its effective config, so the defaults are mirrored
-    # here to check one threshold when only the other is set. Keep in sync with
-    # https://docs.reson8.dev/api/speech-to-text/turns/
-    SERVER_DEFAULT_EAGER: ClassVar[float] = 0.5
-    SERVER_DEFAULT_FINAL: ClassVar[float] = 0.92
 
     eager_probability: float | None = None
     final_probability: float | None = None
@@ -102,8 +98,8 @@ class TurnOptions:
 
         eager = self.eager_probability
         final = self.final_probability
-        eager = self.SERVER_DEFAULT_EAGER if eager is None else eager
-        final = self.SERVER_DEFAULT_FINAL if final is None else final
+        if eager is None or final is None:
+            return
 
         if eager > final:
             raise ValueError(
@@ -113,10 +109,8 @@ class TurnOptions:
 
         if eager == final:
             logger.warning(
-                "eager_probability and final_probability are both %s, so the turn commits "
-                "on the same event as the preflight transcript and preemptive generation "
-                "gets no lead time",
-                final,
+                "matching eager and final probabilities bypass preflight; use distinct thresholds to enable preflight",
+                extra={"probability": final},
             )
 
     def query_params(self) -> dict[str, str]:
@@ -235,14 +229,15 @@ class BiasingOptions:
             model in Reson8 and pass its id here.
         phrases: Terms to bias toward, at most 250.
         strength: Additive boost on top of the model's trained calibration,
-            non-negative and unbounded. The server default suits most
-            requests; raise it only when expected terminology is not being
-            recovered.
+            non-negative; ``rumble-2`` accepts at most 1. The server default
+            suits most requests; raise it only when expected terminology is
+            not being recovered.
         patterns: Regex-style shapes for short alphanumeric tokens to recover,
             such as ``"AMZ[0-9]{6}"`` for an order code,
             ``"[0-9]{4,6}"`` for a variable-length one, or
             ``"[A-Z]{2}[0-9]{2} [A-Z]{3}"`` for a licence plate. Set these only
-            when the token is likely to be spoken.
+            when the token is likely to be spoken. Not supported by
+            ``rumble-2``.
     """
 
     custom_model_id: str | None = None
@@ -285,11 +280,23 @@ class BiasingOptions:
 class STTOptions:
     """The resolved configuration behind an ``STT`` instance."""
 
+    model: STTModel | str | None = None
     language: str | None = None
     turn: TurnOptions = field(default_factory=TurnOptions)
     audio: AudioOptions = field(default_factory=AudioOptions)
     transcript: TranscriptOptions = field(default_factory=TranscriptOptions)
     biasing: BiasingOptions = field(default_factory=BiasingOptions)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "language", normalize_languages(self.language, self.model))
+
+        if self.model == "rumble-2":
+            if self.biasing.patterns:
+                raise ValueError("patterns are not supported by rumble-2")
+
+            strength = self.biasing.strength
+            if strength is not None and strength > 1:
+                raise ValueError(f"rumble-2 accepts a strength of at most 1, got {strength}")
 
     def merged(
         self,
@@ -308,7 +315,7 @@ class STTOptions:
 
         changes: dict[str, Any] = {}
         if is_given(language):
-            changes["language"] = normalize_languages(language)
+            changes["language"] = normalize_languages(language, self.model)
 
         if is_given(turn):
             changes["turn"] = turn
@@ -328,6 +335,9 @@ class STTOptions:
             **self.biasing.query_params(),
         }
 
+        if self.model:
+            params["model"] = self.model
+
         # When omitted, Reson8 auto-detects the spoken language; otherwise this
         # pins recognition to the given code(s) (comma-joined for multiple).
         if self.language:
@@ -343,7 +353,7 @@ class STT(stt.STT):
     """
     Reson8 speech-to-text.
 
-    A single model that adapts to how LiveKit uses it:
+    One STT that adapts to how LiveKit uses it:
 
     * **Streaming** (:meth:`stream`) connects to the turn-aware
       ``/v1/speech-to-text/turns`` endpoint. Reson8 detects conversational turn
@@ -359,14 +369,10 @@ class STT(stt.STT):
     language, or pass one or more :data:`SupportedLanguage` codes to pin
     recognition.
 
-    :class:`TurnOptions` is the main lever on end-of-turn latency, and a
-    stream can commit a turn on demand without touching it::
+    A stream can commit a turn on demand, when you already know the speaker is
+    done::
 
-        # the server's 0.92 default is tuned for conversational speech and is
-        # slow to commit a one-word answer
-        stt = reson8.STT(language="es", turn=reson8.TurnOptions(final_probability=0.7))
-
-        # or leave it alone and commit when you already know they are done
+        stt = reson8.STT(model="rumble-2")
         stream = stt.stream()
         stream.flush()
 
@@ -374,7 +380,7 @@ class STT(stt.STT):
     letting LiveKit run its own detector::
 
         session = AgentSession(
-            stt=reson8.STT(),
+            stt=reson8.STT(model="rumble-2"),
             llm=openai.LLM(),
             tts=openai.TTS(),
             turn_handling={
@@ -391,6 +397,7 @@ class STT(stt.STT):
         *,
         api_key: str | None = None,
         base_url: str | None = None,
+        model: STTModel | str | None = "rumble-2",
         language: str | Sequence[str] | None = None,
         turn: TurnOptions | None = None,
         audio: AudioOptions | None = None,
@@ -403,6 +410,12 @@ class STT(stt.STT):
             api_key: Reson8 API key. Falls back to the ``RESON8_API_KEY`` env var.
             base_url: Reson8 API base URL. Falls back to ``RESON8_BASE_URL``,
                 then ``https://api.reson8.dev``.
+            model: Reson8 model. Defaults to ``"rumble-2"``. Fixed for the lifetime
+                of the instance. Pass ``None`` to send no model and use Reson8's
+                default, ``resonant-1``.
+                For an :data:`STTModel`, a language or biasing
+                option the model does not support raises ``ValueError``, here
+                and in :meth:`update_options`; any other name is sent as is.
             language: One or more :data:`SupportedLanguage` codes to pin
                 recognition to. Pass a single code (``"nl"``), a comma-string
                 (``"nl,de"``), or a list (``["nl", "de"]``). Leave as ``None`` to
@@ -437,7 +450,8 @@ class STT(stt.STT):
         self._api_key = api_key
         self._base_url = resolve_base_url(base_url)
         self._opts = STTOptions(
-            language=normalize_languages(language),
+            model=model,
+            language=normalize_languages(language, model),
             turn=turn or TurnOptions(),
             audio=audio or AudioOptions(),
             transcript=transcript,
@@ -454,7 +468,7 @@ class STT(stt.STT):
 
     @property
     def model(self) -> str:
-        return self._opts.biasing.custom_model_id or "default"
+        return self._opts.model or DEFAULT_MODEL
 
     @property
     def provider(self) -> str:
@@ -543,7 +557,11 @@ class STT(stt.STT):
         language: NotGivenOr[str | Sequence[str]] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        lang = normalize_languages(language) if is_given(language) else self._opts.language
+        lang = (
+            normalize_languages(language, self._opts.model)
+            if is_given(language)
+            else self._opts.language
+        )
         frames = rtc.combine_audio_frames(buffer)
 
         opts = replace(
@@ -635,16 +653,12 @@ class SpeechStream(stt.RecognizeStream):
         self._request_id = str(uuid.uuid4())
         self._reconnect_event = asyncio.Event()
 
-        # durable: Reson8 owes nothing for the audio it was sent. Read when
-        # classifying a close, and never touched by the waiter below
-        self._turn_settled = asyncio.Event()
-        self._turn_settled.set()
-        # notification: a turn_end arrived. The waiter clears this to notice the
-        # next one, which is why the two cannot be the same event
         self._turn_ended = asyncio.Event()
         self._audio_sent = False
 
         self._speaking = False
+        # A known turn requires turn_end even though an idle flush has no ACK.
+        self._final_response_required = asyncio.Event()
         # the most recent turn-end candidate, promoted to a final transcript
         # once the server confirms the turn ended
         self._candidate: SpeechData | None = None
@@ -686,41 +700,31 @@ class SpeechStream(stt.RecognizeStream):
         super().push_frame(frame)
 
     async def _await_final_turn(self) -> None:
+        """Allow an idle flush to drain quietly, but wait for each known turn.
+
+        A turn_end does not identify how much audio it covers. Keep a short
+        grace period for another turn. The coordinator bounds the whole drain
+        with final_response_timeout and fails if a turn remains active.
         """
-        Wait for Reson8 to answer the flush that ``end_input`` queued.
-
-        ``end_input`` queues a flush sentinel and then closes the input
-        channel, so the last thing the send task does is ask Reson8 to finalise
-        the audio it holds. Hanging up on the socket at that point would throw
-        away the turn_end that answers it, and the caller would see the stream
-        finish with no transcript at all.
-
-        ``aclose`` cancels the run task instead of closing the input channel
-        cleanly, so it never reaches this and stays immediate.
-
-        No ``turn_end`` says how much of the audio sent it covers, and Reson8
-        confirms one turn while later audio is already on its way -- so a
-        confirmation owed from before the flush can satisfy the wait on its own.
-        Rather than hang up on that, the wait settles and then holds briefly for
-        anything further; each new turn restarts the hold.
-        """
-
-        if not self._audio_sent:
+        if not self._audio_sent and not self._speaking:
             return
 
-        deadline = time.time() + _FINAL_TURN_TIMEOUT
+        while True:
+            try:
+                await asyncio.wait_for(
+                    self._turn_ended.wait(), None if self._speaking else _FINAL_TURN_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                if self._speaking:
+                    continue
+                logger.debug("no further Reson8 turn arrived during final drain")
+                return
 
-        try:
-            while True:
-                await asyncio.wait_for(self._turn_ended.wait(), max(deadline - time.time(), 0.0))
+            self._turn_ended.clear()
+            await asyncio.sleep(_FINAL_TURN_GRACE)
 
-                self._turn_ended.clear()
-                await asyncio.sleep(min(_FINAL_TURN_GRACE, max(deadline - time.time(), 0.0)))
-
-                if not self._turn_ended.is_set():
-                    return
-        except asyncio.TimeoutError:
-            logger.debug("Reson8 sent no further turn before the input closed")
+            if not self._speaking and not self._turn_ended.is_set():
+                return
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -751,12 +755,10 @@ class SpeechStream(stt.RecognizeStream):
             raise APIConnectionError(f"Failed to connect to Reson8 ({type(e).__name__})") from None
 
     async def _run(self) -> None:
-        closing_ws = False
-        input_ended = False
+        drain_started = asyncio.Event()
 
         @utils.log_exceptions(logger=logger)
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws, input_ended
 
             try:
                 async for data in self._input_ch:
@@ -769,25 +771,19 @@ class SpeechStream(stt.RecognizeStream):
                     for frame in frames:
                         self._speech_duration += frame.duration
                         self._audio_sent = True
-                        self._turn_settled.clear()
                         self._turn_ended.clear()
                         await ws.send_bytes(frame.data.tobytes())
 
                     if flushing:
+                        if self._input_ch.closed and self._input_ch.empty():
+                            drain_started.set()
                         await ws.send_str(json.dumps({"type": "flush_request"}))
             except (aiohttp.ClientError, ConnectionError) as e:
-                if closing_ws or self._ensure_session().closed:
-                    return
-
                 raise APIConnectionError(
                     f"Failed to send audio to Reson8 ({type(e).__name__})"
                 ) from None
 
-            input_ended = True
-            await self._await_final_turn()
-
-            closing_ws = True
-            await ws.close()
+            drain_started.set()
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -798,11 +794,11 @@ class SpeechStream(stt.RecognizeStream):
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    if closing_ws or self._ensure_session().closed:
-                        return
-
-                    if input_ended:
-                        if not self._speaking:
+                    code = msg.data if isinstance(msg.data, int) else ws.close_code
+                    if code not in (None, 1000, 1001, 1005):
+                        raise WebSocketCloseError(code, msg.extra)
+                    if drain_started.is_set():
+                        if not self._final_response_required.is_set():
                             return
 
                         raise APIConnectionError(
@@ -829,12 +825,28 @@ class SpeechStream(stt.RecognizeStream):
 
                 if not isinstance(parsed, dict):
                     logger.warning(
-                        "Ignoring unparseable Reson8 message",
+                        "ignoring unparseable Reson8 message",
                         extra={"lk.pii.message": msg.data},
                     )
                     continue
 
                 self._process_message(parsed)
+
+        async def receive_until_complete(ws: aiohttp.ClientWebSocketResponse) -> None:
+            async def drain() -> None:
+                await drain_started.wait()
+                await self._await_final_turn()
+
+            receiver = asyncio.create_task(recv_task(ws))
+            completion = asyncio.create_task(drain())
+            try:
+                done, _ = await asyncio.wait(
+                    (receiver, completion), return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    task.result()
+            finally:
+                await utils.aio.gracefully_cancel(receiver, completion)
 
         while True:
             ws: aiohttp.ClientWebSocketResponse | None = None
@@ -842,38 +854,24 @@ class SpeechStream(stt.RecognizeStream):
 
             self._end_speaking()
             self._candidate = None
-            self._turn_settled.set()
             self._turn_ended.clear()
             self._audio_sent = False
 
             try:
                 ws = await self._connect_ws()
                 self._input_ch.restart_provider_clock()
-                tasks = [
+                drain_started.clear()
+                reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
-                    asyncio.create_task(recv_task(ws)),
-                ]
-                tasks_group = asyncio.gather(*tasks)
-                wait_reconnect = asyncio.create_task(self._reconnect_event.wait())
-
-                try:
-                    done, _ = await asyncio.wait(
-                        (tasks_group, wait_reconnect),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in done:
-                        if task is not wait_reconnect:
-                            task.result()
-
-                    if wait_reconnect not in done:
-                        break
-
-                    self._reconnect_event.clear()
-                    logger.debug("Reconnecting to Reson8 to apply updated options")
-                finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect)
-                    tasks_group.cancel()
-                    tasks_group.exception()
+                    asyncio.create_task(receive_until_complete(ws)),
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
+                    require_completion=self._final_response_required,
+                )
+                if not reconnect:
+                    break
+                self._reconnect_event.clear()
+                logger.debug("reconnecting to Reson8 to apply updated options")
             finally:
                 if ws is not None:
                     await ws.close()
@@ -886,6 +884,7 @@ class SpeechStream(stt.RecognizeStream):
         )
 
         if msg_type == "turn_start":
+            self._mark_provider_progress()
             self._candidate = None
             self._start_speaking()
 
@@ -900,11 +899,12 @@ class SpeechStream(stt.RecognizeStream):
                 )
             except (AttributeError, OverflowError, TypeError, ValueError) as e:
                 logger.warning(
-                    "Ignoring malformed Reson8 turn payload",
-                    extra={"error": type(e).__name__, "lk.pii.message": msg},
+                    "ignoring malformed Reson8 turn payload",
+                    extra={ATTR_ERROR_TYPE: type(e).__name__, "lk.pii.message": msg},
                 )
                 return
 
+            self._mark_provider_progress()
             previous = self._candidate
             self._candidate = current
 
@@ -919,6 +919,7 @@ class SpeechStream(stt.RecognizeStream):
                 )
 
         elif msg_type == "turn_end":
+            self._mark_provider_progress()
             candidate = self._candidate
             self._candidate = None
 
@@ -945,7 +946,6 @@ class SpeechStream(stt.RecognizeStream):
                 )
                 self._speech_duration = 0.0
 
-            self._turn_settled.set()
             self._turn_ended.set()
 
         else:
@@ -956,6 +956,7 @@ class SpeechStream(stt.RecognizeStream):
             return
 
         self._speaking = True
+        self._final_response_required.set()
         self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
 
     def _end_speaking(self) -> None:
@@ -963,4 +964,5 @@ class SpeechStream(stt.RecognizeStream):
             return
 
         self._speaking = False
+        self._final_response_required.clear()
         self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
