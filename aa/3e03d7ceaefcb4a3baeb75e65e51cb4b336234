@@ -1,0 +1,28 @@
+tests/test_plugin_baseten_stt.py
+  s_bc4562c04891fd::t_af78a6f86219e7 9,393-395,397,404-406,408-409
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/qwen3_stt.py
+  s_bc4562c04891fd::t_3fa8b9c8b3edf1 271
+tests/test_plugin_baseten_tts.py
+  s_bc4562c04891fd::t_8679a6d74f2689 9,29-54
+  s_bc4562c04891fd::t_105ff1e03eb014 55-56
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/tts.py
+  s_bc4562c04891fd::t_3fa8b9c8b3edf1 285,365
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/stt.py
+  s_bc4562c04891fd::t_3fa8b9c8b3edf1 743
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aa3e03d7ceaefcb4a3baeb75e65e51cb4b336234",
+  "prompts": {},
+  "sessions": {
+    "s_bc4562c04891fd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2607f-ce48-7ad3-b46c-8a15e05f45fe",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
