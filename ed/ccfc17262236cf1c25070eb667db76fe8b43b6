@@ -1,0 +1,22 @@
+livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/qwen3_tts.py
+  s_bc4562c04891fd::t_60ed16753f1750 35,218,257,262,264-266,324,673
+tests/test_plugin_baseten_tts.py
+  s_bc4562c04891fd::t_004819fae04999 1-29,32-39,41-64,67-79
+  s_bc4562c04891fd::t_8eac9fe5611b64 30-31,40,65-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "edccfc17262236cf1c25070eb667db76fe8b43b6",
+  "prompts": {},
+  "sessions": {
+    "s_bc4562c04891fd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2607f-ce48-7ad3-b46c-8a15e05f45fe",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
