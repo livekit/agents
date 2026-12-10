@@ -2966,6 +2966,64 @@ async def test_a_decode_error_restarts_the_live_connection(
         assert session._session_error is error
 
 
+async def test_a_stream_that_never_decodes_stops_at_the_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection that sends media is not one that worked: every new connection sends a
+    stream the decoder cannot read, so the session must give up at its retry limit instead
+    of reconnecting forever."""
+    from google.genai.live import AsyncLive
+
+    def failing_open(file: AvatarStreamDecoder, **kwargs: object) -> None:
+        file.read(4096)
+        raise av.error.InvalidDataError(0, "malformed fragment")
+
+    connects: list[int] = []
+
+    class _Live:
+        session_id = "fake"
+
+        async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+            yield types.LiveServerMessage(setup_complete=types.LiveServerSetupComplete())
+            yield _video_message(b"\x00" * 4096)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            pass
+
+        def __getattr__(self, name: str) -> Callable[..., Any]:
+            # every send succeeds
+            async def _send(*args: object, **kwargs: object) -> None:
+                pass
+
+            return _send
+
+    @asynccontextmanager
+    async def connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_Live]:
+        connects.append(1)
+        yield _Live()
+
+    monkeypatch.setattr(_avatar_stream.av, "open", failing_open)
+    monkeypatch.setattr(AsyncLive, "connect", connect)
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(
+        model="gemini-3.8-live",
+        avatar_config=types.AvatarConfig(avatar_name="Kira"),
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0, timeout=5.0),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        # the decoder runs on its own thread, so wait on the real clock
+        await _wait_for(lambda: any(not e.recoverable for e in errors), timeout=10.0)
+    finally:
+        await session.aclose()
+
+    assert len(connects) == 3
+    assert [e.recoverable for e in errors] == [True, True, False]
+
+
 async def test_the_avatar_survives_a_failed_publish_and_a_failed_push(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3293,12 +3351,97 @@ async def test_closing_the_avatar_from_a_function_tool_does_not_wait_on_itself(
     )
     token = avatar_module._SpeechHandleContextVar.set(speech)  # type: ignore[arg-type]
     try:
+        # the reply's audio is all sent, and its playout is still running
         await output.capture_frame(_audio(4800))
+        output.flush()
         await avatar.aclose()
     finally:
         avatar_module._SpeechHandleContextVar.reset(token)
 
     assert agent_session.output.audio is previous
+
+
+async def test_a_tool_closing_the_avatar_drops_the_rest_of_its_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Vertex a tool runs while the sentence announcing it is still being delivered. When
+    it closes the avatar, the rest of that sentence must not play on the restored output:
+    the audio goes back only once the speech stops sending it."""
+    from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, _AudioSinkProxy
+
+    avatar, output = _avatar_for(monkeypatch)
+
+    class _Recorder(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(label="room", capabilities=AudioOutputCapabilities(pause=False))
+            self.frames = 0
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            self.frames += 1
+
+        def flush(self) -> None:
+            super().flush()
+
+        def clear_buffer(self) -> None:
+            pass
+
+    previous = _Recorder()
+    proxy = _AudioSinkProxy(output)
+    proxy.on_attached()
+
+    class _Speech:
+        def done(self) -> bool:
+            return False
+
+        def interrupt(self, *, force: bool = False) -> None:
+            raise AssertionError("the tool's own speech must not be interrupted")
+
+    class _Output:
+        audio: object = proxy
+
+        def replace_audio_tail(self, sink: AudioOutput) -> None:
+            proxy.set_next_in_chain(sink)
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = None
+
+        def off(self, *_: object) -> None:
+            pass
+
+    started: list[float] = []
+    finished: list[PlaybackFinishedEvent] = []
+    proxy.on("playback_started", lambda ev: started.append(ev.created_at))
+    proxy.on("playback_finished", finished.append)
+    avatar._agent_session = _AgentSession()  # type: ignore[assignment]
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    token = avatar_module._SpeechHandleContextVar.set(_Speech())  # type: ignore[arg-type]
+    try:
+        for _ in range(10):
+            await proxy.capture_frame(_audio(4800))
+        await avatar.aclose()
+        # about 2 s of the sentence still to come after the call
+        for _ in range(45):
+            await proxy.capture_frame(_audio(4800))
+        assert proxy.next_in_chain is output
+        assert previous.frames == 0
+        assert len(started) == 1
+        assert [ev.interrupted for ev in finished] == [True]
+
+        proxy.flush()
+    finally:
+        avatar_module._SpeechHandleContextVar.reset(token)
+
+    assert proxy.next_in_chain is previous
+    assert previous.frames == 0
+    assert len(finished) == 1
+    # the next segment plays on the restored output
+    await proxy.capture_frame(_audio(4800))
+    assert previous.frames == 1
 
 
 async def test_the_interruption_a_new_reply_starts_does_not_mute_that_reply(

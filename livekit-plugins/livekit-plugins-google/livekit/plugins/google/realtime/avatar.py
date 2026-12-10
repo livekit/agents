@@ -163,11 +163,13 @@ class AvatarSession(_BaseAvatarSession[Any]):
         agent_session = self._agent_session
         if playout and agent_session and _audio_tail(agent_session.output.audio) is playout:
             hand_back = _once(lambda: self._hand_back_audio(agent_session, playout))
+            deferred = False
             if playout._started_at is not None:
                 # a reply the avatar is playing ends with it, like an interruption, so the
                 # next output only ever starts at a new reply
-                await self._end_reply(agent_session, playout, hand_back)
-            hand_back()
+                deferred = await self._end_reply(agent_session, playout, hand_back)
+            if not deferred:
+                hand_back()
         if self._room and self._room.isconnected():
             for publication in self._publications:
                 await self._room.local_participant.unpublish_track(publication.sid)
@@ -206,13 +208,26 @@ class AvatarSession(_BaseAvatarSession[Any]):
         agent_session: AgentSession,
         playout: _AvatarPlayoutOutput,
         hand_back: Callable[[], None],
-    ) -> None:
+    ) -> bool:
         """Interrupt the reply playing on the avatar and hand the audio back as it ends.
 
         Only that reply is interrupted, so speech queued behind it still plays. The audio is
         handed back the moment the reply's playout ends, before the queued speech can start,
         so the queued speech starts on the restored output and none of the reply follows it.
+
+        Returns True when the hand back waits for the reply to stop sending audio.
         """
+        speech = playout._speech or agent_session.current_speech
+        # closed from a function tool of that speech, which cannot wait on itself
+        own = speech is not None and speech is _SpeechHandleContextVar.get(None)
+        if own and playout._capturing:
+            # the speech goes on to the tool's reply and keeps sending the rest of this one
+            # (on Vertex the call comes about 2 s before the end of its sentence). The rest
+            # is dropped here, and the audio is handed back once the speech stops sending
+            # it, so none of it reaches the restored output
+            playout._drop_rest_of_segment(hand_back)
+            return True
+
         ended = asyncio.get_running_loop().create_future()
 
         def _on_reply_ended() -> None:
@@ -222,10 +237,6 @@ class AvatarSession(_BaseAvatarSession[Any]):
 
         playout._on_segment_finished = _on_reply_ended
         try:
-            speech = playout._speech or agent_session.current_speech
-            # closed from a function tool of that speech, which cannot wait on itself: the
-            # playout ends here, and the speech goes on to the tool's reply
-            own = speech is not None and speech is _SpeechHandleContextVar.get(None)
             if speech is not None and not speech.done() and not own:
                 speech.interrupt(force=True)
                 try:
@@ -237,6 +248,7 @@ class AvatarSession(_BaseAvatarSession[Any]):
                 playout.clear_buffer()
         finally:
             playout._on_segment_finished = None
+        return False
 
     def _push_frame(self, frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
         if self._frame_ch.closed:
@@ -508,9 +520,17 @@ class _AvatarPlayoutOutput(AudioOutput):
         # the speech playing the current segment, and a call to make once that segment ends
         self._speech: SpeechHandle | None = None
         self._on_segment_finished: Callable[[], None] | None = None
+        # whether a segment is being captured, and a call to make once its source stops
+        # sending it, while the rest of it is dropped
+        self._capturing = False
+        self._on_dropped: Callable[[], None] | None = None
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        self._capturing = True
+        if self._on_dropped is not None:
+            # the avatar closed during this segment, which already ended
+            return
         from_avatar = is_avatar_frame(frame)
         if not from_avatar and not self._avatar._output_detached:
             # the forwarder keeps sending to a detached sink, which must stay silent
@@ -528,6 +548,9 @@ class _AvatarPlayoutOutput(AudioOutput):
 
     def flush(self) -> None:
         super().flush()
+        self._capturing = False
+        if self._end_drop():
+            return
         # the end of the segment's scripted speech is still in the resampler
         self._avatar._flush_local_resampler()
         if self._started_at is None:
@@ -544,10 +567,24 @@ class _AvatarPlayoutOutput(AudioOutput):
         # so silence it locally until the next reply plays
         self._avatar._set_audio_muted(True)
         self._avatar._discard_queued_speech()
-        if self._started_at is None:
-            return
-        position = min(time.time() - self._started_at, self._pushed_duration)
-        self._finish(position, True)
+        if self._started_at is not None:
+            position = min(time.time() - self._started_at, self._pushed_duration)
+            self._finish(position, True)
+        # an interruption stops the speech sending the dropped segment
+        self._end_drop()
+
+    def _drop_rest_of_segment(self, on_dropped: Callable[[], None]) -> None:
+        """End the segment being captured now, drop the rest of it, and call on_dropped once
+        its source stops sending it (flushes or clears)."""
+        self.clear_buffer()
+        self._on_dropped = on_dropped
+
+    def _end_drop(self) -> bool:
+        if self._on_dropped is None:
+            return False
+        on_dropped, self._on_dropped = self._on_dropped, None
+        on_dropped()
+        return True
 
     def on_attached(self) -> None:
         super().on_attached()

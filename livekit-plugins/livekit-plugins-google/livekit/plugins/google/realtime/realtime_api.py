@@ -1580,7 +1580,7 @@ class RealtimeSession(llm.RealtimeSession):
                         break
 
                 async for response in session.receive():
-                    if self._num_retries > 0:
+                    if self._num_retries > 0 and not is_given(self._opts.avatar_config):
                         # media-only messages skip the rest of this loop
                         self._num_retries = 0
                     # the avatar stream is never audio, even while no decoder takes it
@@ -1824,6 +1824,9 @@ class RealtimeSession(llm.RealtimeSession):
         return bool(response.model_dump(exclude_none=True))
 
     def _on_avatar_video(self, frame: rtc.VideoFrame) -> None:
+        # in avatar mode a connection has worked once its stream decodes: one that sends
+        # media the decoder cannot read must still count toward the retry limit
+        self._num_retries = 0
         if self._gemini_model._avatar_session:
             self._gemini_model._avatar_session._push_frame(frame)
 
@@ -1831,6 +1834,7 @@ class RealtimeSession(llm.RealtimeSession):
         # the session's audio output tracks playout and transcript timing; the audible
         # audio is published with the video by AvatarSession
         mark_avatar_frame(frame)
+        self._num_retries = 0
         avatar = self._gemini_model._avatar_session
         speech = is_speech(frame)
         start = avatar_frame_time(frame)

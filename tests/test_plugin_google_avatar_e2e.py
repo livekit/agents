@@ -151,6 +151,7 @@ class _ServerScript:
     # sentence goes on after the call, the turn ends after it, and the model answers the
     # tool result in a new turn
     tool_call_at: float | None = None
+    tool_name: str = "lookup"
 
 
 class _FakeLive:
@@ -257,7 +258,7 @@ class _FakeLive:
         if call_at is not None and not self._tool_called and spoken >= call_at * _FPS:
             self._tool_called = True
             self.log.append((time.monotonic(), "tool_call", None))
-            call = types.FunctionCall(id="call-1", name="lookup", args={})
+            call = types.FunctionCall(id="call-1", name=self._script.tool_name, args={})
             self._out.put_nowait(
                 types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=[call]))
             )
@@ -887,6 +888,52 @@ async def test_a_tool_called_mid_sentence_runs_and_its_answer_plays(
         assert h.listener.heard(first, after=called_at + 1.5) == ["avatar_audio"]
         assert h.listener.heard(answer) == ["avatar_audio"]
         assert heard_at > called_at + 2.0
+
+
+@_matrix("setup", _SETUPS, _ROUTES)
+async def test_a_tool_closing_the_avatar_cuts_off_its_sentence(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tool that closes the avatar runs while the sentence announcing it is still being
+    delivered. The rest of that sentence is cut off with the avatar, on every track, and the
+    answer to the tool plays on the room audio the session had before the avatar."""
+    closed: list[float] = []
+    harness: list[_Harness] = []
+
+    @function_tool
+    async def switch_modes() -> str:
+        """Switch to audio only."""
+        closed.append(time.monotonic())
+        await asyncio.wait_for(harness[0].avatar.aclose(), _TIMEOUT)
+        return "switched"
+
+    first, answer = _REPLY_TONES[:2]
+    async with _agent(
+        setup,
+        monkeypatch,
+        tools=[switch_modes],
+        reply_seconds=3.0,
+        tool_call_at=1.0,
+        tool_name="switch_modes",
+        gap=1.0,
+    ) as h:
+        harness.append(h)
+        handle = await h.reply()
+        await _finished(handle)
+        await asyncio.sleep(_LATENCY)
+        expected = h.expected_after_close()
+        if expected:
+            await h.listener.wait_until_heard(answer)
+        await asyncio.sleep(1.0)
+
+        assert closed
+        late = {
+            name: [round(t - closed[0], 2) for t in _tone_times(log, first) if t >= closed[0]]
+            for name, log in h.listener.tracks.items()
+        }
+        assert not h.listener.heard(first, after=closed[0] + _LATENCY), late
+        assert h.live.tool_responses == 1
+        assert h.listener.heard(answer) == ([expected] if expected else [])
 
 
 @_matrix("setup", _SETUPS, _REPRESENTATIVE)
