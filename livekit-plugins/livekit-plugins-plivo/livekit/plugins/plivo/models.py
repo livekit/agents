@@ -2,9 +2,7 @@ from typing import Literal
 
 TTSModels = Literal["koyal-v1"]
 
-TTSLanguages = Literal[
-    "hi", "bn", "ta", "te", "mr", "gu", "kn", "en", "en-IN", "en-US", "en-GB", "en-AU"
-]
+TTSLanguages = Literal["hi", "bn", "ta", "te", "mr", "gu", "kn", "en-IN", "en-US", "en-GB", "en-AU"]
 """Language codes sent to the TTS API."""
 
 TTSSampleRates = Literal[8000, 16000, 22050, 24000, 32000, 44100, 48000]

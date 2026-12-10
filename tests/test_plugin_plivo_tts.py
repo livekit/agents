@@ -476,7 +476,8 @@ async def test_cancelled_aclose_still_ends_streams_and_frees_the_socket(session,
 
 async def test_synthesize(session):
     """Batch requests normalize language, bound reads, and retry only transient errors."""
-    sent = {"hi-IN": "hi", "en-us": "en-US", "en": "en"}
+    sent = {"hi-IN": "hi", "en-us": "en-US"}
+    refused = ("en", "fr", "")  # sent as given: the API refuses them
     async with _tts(session, sample_rate=8000, **OPTIONS) as tts:
         for language in sent:
             tts.update_options(language=language)
@@ -484,12 +485,12 @@ async def test_synthesize(session):
                 events = [event async for event in stream]
             assert sum(event.frame.duration for event in events) == pytest.approx(0.3, abs=0.011)
             assert {event.request_id for event in events} == {f"plivo-api-{len(session.posted)}"}
-        for refused in ("fr", ""):  # sent as given: the API refuses them
-            tts.update_options(language=refused)
+        for language in refused:
+            tts.update_options(language=language)
             session.statuses = [400]
             with pytest.raises(APIStatusError):
                 await tts.synthesize("Hello.").collect()
-        assert len(session.posted) == len(sent) + 2
+        assert len(session.posted) == len(sent) + len(refused)
         session.statuses = [500, 404]
         with pytest.raises(APIStatusError) as exc:
             await tts.synthesize("Hello.", conn_options=APIConnectOptions(max_retry=2)).collect()
@@ -503,7 +504,7 @@ async def test_synthesize(session):
     assert len(session.posted) == 8
     batch = {k: v for k, v in SENT.items() if k != "language"}
     batch |= {"output_format": {**PCM, "sample_rate": 8000}, "text": "Hello."}
-    assert session.posted[:5] == [{**batch, "language": c} for c in [*sent.values(), "fr", ""]]
+    assert session.posted[:5] == [{**batch, "language": c} for c in [*sent.values(), *refused]]
     url = "https://api.plivo.com/v1/Account/MA1/TTS"
     assert session.requests == [(url, {"headers": AUTH})] * len(session.posted)
     per_read = aiohttp.ClientTimeout(total=None, sock_read=10.0)
