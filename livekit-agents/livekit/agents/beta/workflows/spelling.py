@@ -83,7 +83,12 @@ def join_spelled_identifiers(text: str, *, case: Literal["lower", "upper"] = "lo
     - "a as in alpha" and "c as in cat" become the letter.
     - Three or more spelling-alphabet words ("Zulu Foxtrot Alpha 0 4") become their letters.
     - Runs of single letters and digits are joined, with "underscore", "dash" and "dot"
-      written as symbols and "double s" as "ss". Digits said as words count as digits.
+      written as symbols and "double s" as "ss". Digits said as words count as digits, and
+      digits the transcript grouped ("123") join like digits said one by one.
+    - Spelling-alphabet words, single letters, digits and joiners join into one run
+      ("Alpha Bravo Charlie underscore one two three" becomes "abc_123").
+    - A period ends a run unless the run's letters are each followed by one ("J. O. S. E."),
+      so the next sentence stays out of it.
 
     A run needs three letters or digits, or two with a joiner or two example words. A run
     of only "I" and "a" is English, not a spelling, so "am I a member" is left alone.
@@ -110,7 +115,7 @@ def join_spelled_identifiers(text: str, *, case: Literal["lower", "upper"] = "lo
     """
     text = _AS_IN.sub(_letter_for_example, text)
     text = _AS_NATO.sub(_letter_for_example, text)
-    text = _NATO_RUN.sub(lambda m: _nato_letters(m, case), text)
+    text = _NATO_RUN.sub(_nato_letters, text)
     return _join_runs(text, case).replace(_MARK, "")
 
 
@@ -121,15 +126,19 @@ def _letter_for_example(match: re.Match[str]) -> str:
     return letter + _MARK
 
 
-def _nato_letters(match: re.Match[str], case: str) -> str:
+def _nato_letters(match: re.Match[str]) -> str:
+    """Each spelling-alphabet word of the run as its letter, marked like a letter spelled with an
+    example word. Digits, punctuation and spacing stay as they were, so the run pass that follows
+    can join these letters with the digits, joiners and single letters around them."""
     whole = match.group(0)
-    tokens = re.findall(r"[A-Za-z-]+|\d+", whole)
-    if sum(1 for t in tokens if t.lower() in _NATO) < 3:
+    if sum(1 for t in re.findall(r"[A-Za-z-]+", whole) if t.lower() in _NATO) < 3:
         return whole
-    joined = "".join(_NATO.get(t.lower()) or _DIGIT_WORDS.get(t.lower()) or t for t in tokens)
-    joined = joined.upper() if case == "upper" else joined.lower()
-    period = "." if whole.rstrip().endswith(".") else ""
-    return joined + period + (" " if whole.endswith(" ") else "")
+    return re.sub(
+        r"\b(?:" + _NATO_WORD + r")\b",
+        lambda m: _NATO[m.group(0).lower()] + _MARK,
+        whole,
+        flags=re.IGNORECASE,
+    )
 
 
 def _single(token: str) -> str | None:
@@ -147,7 +156,10 @@ def _join_runs(text: str, case: str) -> str:
     while i < len(tokens):
         parts: list[str] = []
         singles = marked = 0
-        joiners = 0
+        joiners = groups = 0
+        # "J. O. S. E.": a period after the run's first letter separates letters; otherwise a
+        # period ends the sentence, and with it the spelling ("A B C. I need help").
+        dotted = tokens[i].endswith(".")
         j = i
         while j < len(tokens):
             token = tokens[j]
@@ -165,11 +177,15 @@ def _join_runs(text: str, case: str) -> str:
             elif parts and core in _JOINERS:
                 parts.append(_JOINERS[core])
                 joiners += 1
-            elif parts and core.isdigit():
+            elif core.isdigit():
+                # digits the transcript grouped ("123") join like digits said one by one
                 parts.append(core)
+                groups += 1
             else:
                 break
             j += 1
+            if token.endswith(".") and not dotted:
+                break
 
         # a joiner said last belongs to the words after the run ("j o s e dot rivera")
         while parts and parts[-1] in _JOINERS.values():
@@ -180,7 +196,13 @@ def _join_runs(text: str, case: str) -> str:
         letters = [c for c in "".join(parts) if c.isalpha()]
         has_digit = any(c.isdigit() for c in "".join(parts))
         word_letters_only = bool(letters) and all(c.lower() in _WORD_LETTERS for c in letters)
-        spelled = singles >= 3 or (singles >= 2 and joiners > 0) or marked >= 2
+        # grouped digits count only beside a spelled letter or digit, so a number alone stays
+        spelled = (
+            singles >= 3
+            or (joiners > 0 and singles >= 1 and singles + groups >= 2)
+            or (singles >= 2 and groups > 0 and singles + groups >= 3)
+            or marked >= 2
+        )
         if spelled and not (word_letters_only and not has_digit and not joiners and marked < 2):
             joined = "".join(parts)
             joined = joined.upper() if case == "upper" else joined.lower()

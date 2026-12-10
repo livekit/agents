@@ -43,3 +43,51 @@ def test_uppercase_ids_can_be_kept_uppercase() -> None:
 )
 def test_ordinary_speech_is_left_as_it_was(said: str) -> None:
     assert join_spelled_identifiers(said) == said
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        (
+            "my username is Alpha Bravo Charlie underscore one two three",
+            "my username is abc_123",
+        ),
+        ("Alpha Bravo Charlie 4 b", "abc4b"),
+    ],
+)
+def test_spelling_alphabet_words_join_with_letters_digits_and_joiners(
+    heard: str, expected: str
+) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("My code is A B C. I need help.", "My code is abc. I need help."),
+        ("Alpha Bravo Charlie. One more thing.", "abc. One more thing."),
+        ("J. O. S. E. Rivera", "jose. Rivera"),
+    ],
+)
+def test_a_sentence_end_ends_the_spelling(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("Please check A dash 123", "Please check a-123"),
+        ("Please check A dash 1 2 3", "Please check a-123"),
+        ("Please check 12 A B C", "Please check 12abc"),
+    ],
+)
+def test_grouped_digits_join_like_single_digits(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    "said",
+    ["my zip is 98187", "call 555 1234", "I have 2 orders", "the 3 of us"],
+)
+def test_numbers_alone_are_not_spellings(said: str) -> None:
+    assert join_spelled_identifiers(said) == said
