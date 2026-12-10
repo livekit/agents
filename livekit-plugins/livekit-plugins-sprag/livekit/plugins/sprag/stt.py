@@ -23,6 +23,7 @@ from openai.types.beta.realtime.transcription_session_update_param import (
 )
 
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
+from livekit.agents.utils import is_given
 from livekit.plugins.openai import STT as OpenAISTT
 
 from ._utils import SPRAG_BASE_URL, connect_ws, resolve_api_key, with_attribution
@@ -34,6 +35,7 @@ class STT(OpenAISTT):
         self,
         *,
         model: STTModels | str = "rhythm",
+        language: NotGivenOr[str] = NOT_GIVEN,
         use_realtime: bool = True,
         turn_detection: NotGivenOr[SessionTurnDetection] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
@@ -45,6 +47,8 @@ class STT(OpenAISTT):
 
         Args:
             model: The Sprag model to use for transcription.
+            language: The language the audio is spoken in, such as ``"en"``. When omitted,
+                the model detects it.
             use_realtime: Stream audio over a realtime WebSocket. When False, each turn is
                 transcribed with a separate REST request.
             turn_detection: Server-side endpointing for the realtime transport, such as
@@ -56,8 +60,7 @@ class STT(OpenAISTT):
         """
         super().__init__(
             model=model,
-            # Sprag models take no language parameter
-            language=[],
+            language=language if is_given(language) else [],
             use_realtime=use_realtime,
             turn_detection=turn_detection,
             api_key=resolve_api_key(api_key),

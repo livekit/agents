@@ -210,6 +210,62 @@ async def test_stt_realtime_opens_a_transcription_session() -> None:
 
 
 @bounded
+async def test_stt_rest_sends_the_language() -> None:
+    forms: list[dict[str, Any]] = []
+
+    async def transcriptions(request: web.Request) -> web.Response:
+        form = await request.post()
+        forms.append({k: v for k, v in form.items() if k != "file"})
+        return web.json_response({"text": "hola"})
+
+    test_server = await _serve({"/v1/audio/transcriptions": transcriptions})
+    stt = STT(language="es", use_realtime=False, base_url=str(test_server.make_url("/v1")))
+    try:
+        frame = rtc.AudioFrame(
+            data=PCM, sample_rate=24000, num_channels=1, samples_per_channel=2400
+        )
+        await stt.recognize(frame)
+    finally:
+        await stt.aclose()
+        await test_server.close()
+
+    assert forms[0]["language"] == "es"
+
+
+@bounded
+async def test_stt_realtime_sends_the_language() -> None:
+    first_event: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+    async def realtime(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            if not first_event.done():
+                first_event.set_result(json.loads(msg.data))
+        return ws
+
+    test_server = await _serve({"/v1/audio/transcriptions": realtime})
+    async with http_context.open():
+        stt = STT(language="es", base_url=str(test_server.make_url("/v1")))
+        stream = stt.stream()
+        try:
+            silence = b"\x00\x00" * 480
+            stream.push_frame(
+                rtc.AudioFrame(
+                    data=silence, sample_rate=24000, num_channels=1, samples_per_channel=480
+                )
+            )
+            update = await asyncio.wait_for(first_event, timeout=5)
+        finally:
+            await stream.aclose()
+            await stt.aclose()
+            await test_server.close()
+
+    transcription = update["session"]["audio"]["input"]["transcription"]
+    assert transcription == {"model": "rhythm", "language": "es"}
+
+
+@bounded
 @pytest.mark.parametrize(("status", "attempts"), [(403, 1), (503, 2)])
 async def test_stt_rejected_handshake_keeps_the_key_out_of_the_error(
     status: int, attempts: int
