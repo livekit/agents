@@ -172,6 +172,9 @@ class _EagerEvaluation:
     input: str  # the text the model received, so reuse can check it is still the same
     decisions: Mapping[str, Decision]  # what it evaluated, in case they were updated since
     task: asyncio.Task[DecisionResponse]
+    # with audio, the speech it heard (see DecisionGuardrail._speech_segments): the user
+    # speaking again after the transcript is audio the model hasn't heard
+    speech_segments: int | None = None
 
 
 @dataclass
@@ -297,6 +300,9 @@ class DecisionGuardrail:
         self._warned_no_audio = False
         # the user's speech, sent to on_user_turn checks when the model takes audio
         self._recording = _TurnRecording()
+        # counts the times the user started speaking, to tell if an eager evaluation heard
+        # all of the turn's speech
+        self._speech_segments = 0
 
         session.on("user_input_transcribed", self._on_user_input_transcribed)
         session.on("user_state_changed", self._on_user_state_changed)
@@ -541,14 +547,25 @@ class DecisionGuardrail:
         """Record the user's audio, as the session's STT receives it."""
         if self._closed or not self._takes_audio or not self._checks_for("user_turn"):
             return
+        activity = self._session._activity
+        if activity is not None and activity._turn_detection == "manual" and activity.vad is None:
+            # nothing reports when the user speaks: a manual turn is everything since the
+            # last commit
+            self._recording.start()
         self._recording.push(frame)
 
     def _turn_audio(self) -> rtc.AudioFrame | None:
         """The user turn's audio so far, for a model that takes audio."""
         return self._recording.peek() if self._takes_audio else None
 
+    def _take_audio(self) -> rtc.AudioFrame | None:
+        """The user turn's audio, and start the next turn's recording empty."""
+        audio = self._recording.take()
+        return audio if self._takes_audio else None
+
     def _on_user_state_changed(self, ev: UserStateChangedEvent) -> None:
         if ev.new_state == "speaking":
+            self._speech_segments += 1
             self._recording.start()
 
     def _on_user_input_transcribed(self, ev: UserInputTranscribedEvent) -> None:
@@ -591,7 +608,10 @@ class DecisionGuardrail:
             )
             task.add_done_callback(_retrieve_exception)
             self._eager[id(check)] = _EagerEvaluation(
-                input=input_text, decisions=check.decisions, task=task
+                input=input_text,
+                decisions=check.decisions,
+                task=task,
+                speech_segments=self._speech_segments if audio is not None else None,
             )
 
     def _on_conversation_item_added(self, ev: ConversationItemAddedEvent) -> None:
@@ -794,6 +814,10 @@ class DecisionGuardrail:
                     prior.decisions is check.decisions
                     and not failed
                     and " ".join(prior.input.split()) == " ".join(input_text.split())
+                    and (
+                        prior.speech_segments is None
+                        or prior.speech_segments == self._speech_segments
+                    )
                 ):
                     evaluation = task
                 else:

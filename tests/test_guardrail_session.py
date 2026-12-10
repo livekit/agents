@@ -1172,3 +1172,49 @@ async def test_spoken_user_turn_sends_its_audio_to_an_audio_model() -> None:
     # the two seconds of speech, from just before it started to the end of the turn
     [duration] = model.audio_durations
     assert duration is not None and 2.0 <= duration <= 4.0
+
+
+async def test_manual_realtime_commits_send_only_their_own_audio() -> None:
+    from livekit import rtc
+    from livekit.agents import AgentSession
+
+    from .fake_realtime import FakeRealtimeModel, fake_capabilities
+
+    def _speech(seconds: float) -> rtc.AudioFrame:
+        samples = int(seconds * 16000)
+        return rtc.AudioFrame(
+            data=b"\x00\x00" * samples,
+            sample_rate=16000,
+            num_channels=1,
+            samples_per_channel=samples,
+        )
+
+    # push-to-talk: the model's own turn detection is off, and there's no VAD or STT
+    model = FakeRealtimeModel(capabilities=fake_capabilities(turn_detection=False))
+    async with AgentSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        decision_model = AudioKeywordModel("idiot")
+        guardrail = DecisionGuardrail(session, model=decision_model)
+
+        @guardrail.on_user_turn(decisions=FLAG)
+        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse:
+            # no reply: the fake model's replies never finish, and only the checks matter
+            return BlockResponse()
+
+        await session.start(Agent(instructions="You are a helpful assistant."))
+        rt_session = model.active_session
+        activity = session._activity
+        assert activity is not None
+
+        # push-to-talk without a VAD: nothing reports speech, the commit ends the turn
+        activity.push_audio(_speech(1.0))
+        await asyncio.wait_for(session.commit_user_turn(), timeout=5.0)
+        await _wait_until(lambda: len(decision_model.audio_durations) == 1)
+
+        activity.push_audio(_speech(0.5))
+        await asyncio.wait_for(session.commit_user_turn(), timeout=5.0)
+        await _wait_until(lambda: len(decision_model.audio_durations) == 2)
+
+        assert decision_model.audio_durations == [1.0, 0.5]
+        assert rt_session.committed

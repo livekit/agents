@@ -1315,3 +1315,44 @@ def test_turn_recording_restarts_when_the_input_format_changes() -> None:
     audio = recording.take()
     assert audio is not None
     assert (audio.sample_rate, audio.duration) == (48000, 0.5)
+
+
+async def test_eager_evaluation_is_not_reused_when_the_user_spoke_again() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["text", "audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    session.emit(
+        "user_input_transcribed", UserInputTranscribedEvent(transcript="okay", is_final=True)
+    )
+    await asyncio.sleep(0)
+    # a sigh after the transcript: no new words, but speech the eager request didn't hear
+    _speak(session, guardrail, before=0.0, during=0.5)
+    await _run_user_turn(session, "okay")
+    assert model.calls == [("okay", 1.0), ("okay", 1.5)]
+    await guardrail.aclose()
+
+
+async def test_manual_turns_without_a_vad_record_everything_since_the_last_turn() -> None:
+    session = StubSession()
+    session._activity = SimpleNamespace(
+        _turn_detection="manual", vad=None, _rt_turn_detection_enabled=False
+    )
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    for _ in range(20):
+        guardrail._push_audio(_frame())
+    assert (audio := guardrail._take_audio()) is not None
+    assert audio.duration == pytest.approx(2.0)
+    assert guardrail._take_audio() is None
+    await guardrail.aclose()

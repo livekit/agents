@@ -2234,12 +2234,17 @@ class AgentActivity(RecognitionHooks):
         guardrail = self._session._guardrail
         # set when the realtime reply has to wait for the transcript and the guardrail's verdict
         reply_after_check = False
+        turn_audio: rtc.AudioFrame | None = None
 
         turn_hooks = self._session._turn_hooks
         gated = turn_hooks and turn_hooks.gates_replies
         if self._rt_session is not None and (not gated or skip_reply):
             # commit audio buffer and conditionally trigger response generation
             self._rt_session.commit_audio()
+            if guardrail is not None:
+                # the guardrail's recording of this turn ends with the audio just committed,
+                # also when nothing checks it: the next turn must not carry it
+                turn_audio = guardrail._take_audio()
             if skip_reply:
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
@@ -2270,8 +2275,6 @@ class AgentActivity(RecognitionHooks):
         reply_task: asyncio.Task[None] | None = None
         reply_error: RuntimeError | None = None
         if reply_after_check and guardrail is not None:
-            # the audio committed with this turn, before a later turn's audio is recorded
-            turn_audio = guardrail._turn_audio()
 
             async def _reply_after_check(guardrail: DecisionGuardrail) -> None:
                 nonlocal reply_error
