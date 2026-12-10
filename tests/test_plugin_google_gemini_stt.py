@@ -458,6 +458,23 @@ async def test_smart_mode_does_not_commit_the_spoken_instruction() -> None:
     assert _texts(events, stt.SpeechEventType.INTERIM_TRANSCRIPT) == ["delete that", ""]
 
 
+async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
+    """A document final that changes nothing means the edit was discarded: no final,
+    but the instruction mustn't stay the last interim."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(input_transcription=_Transcription("Book a flight."))),
+            _Message(_ServerContent(turn_complete=True)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("undo that"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Book a flight."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ],
+        mode="smart",
+    )
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["Book a flight."]
+    assert _texts(events, stt.SpeechEventType.INTERIM_TRANSCRIPT)[-2:] == ["undo that", ""]
+
+
 @pytest.mark.parametrize(
     "previous, document, expected",
     [
@@ -496,6 +513,20 @@ async def test_smart_mode_does_not_commit_the_spoken_instruction() -> None:
             "Order \u5bff\u53f8 and \u5929\u3077\u3089 please.",
             "and \u5929\u3077\u3089",
         ),
+        # Thai marks stay on their letter, and a rewrite reports the whole Thai run
+        ("\u0e02\u0e49\u0e32\u0e27", "\u0e02\u0e48\u0e32\u0e27", "\u0e02\u0e48\u0e32\u0e27"),
+        (
+            "\u0e09\u0e31\u0e19\u0e01\u0e34\u0e19\u0e02\u0e49\u0e32\u0e27",
+            "\u0e09\u0e31\u0e19\u0e01\u0e34\u0e19\u0e02\u0e49\u0e32\u0e27 \u0e41\u0e25\u0e49\u0e27",
+            "\u0e41\u0e25\u0e49\u0e27",
+        ),
+        # a fullwidth number is reported whole
+        (
+            "\u5728\u5eab\u306f\uff11\uff15\u500b\u3067\u3059\u3002",
+            "\u5728\u5eab\u306f\uff12\uff15\u500b\u3067\u3059\u3002",
+            "\uff12\uff15",
+        ),
+        ("\uff11\uff0e\uff10", "\uff11\uff0e\uff15", "\uff11\uff0e\uff15"),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:

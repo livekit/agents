@@ -92,7 +92,15 @@ _UNSPACED = (
     "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK ideographs
     "\uff00-\uffef"  # fullwidth forms
 )
-_TOKEN = re.compile(f"[{_UNSPACED}]|[^\\s{_UNSPACED}]+")
+# Thai vowel and tone marks combine with the letter before them, so they stay on it
+_THAI_MARKS = "\u0e31\u0e34-\u0e3a\u0e47-\u0e4e"
+# a fullwidth number is one token, so editing a digit reports the whole number
+_FULLWIDTH_NUMBER = "[\uff0b\uff0d]?[\uff10-\uff19]+(?:[\uff0c\uff0e][\uff10-\uff19]+)*"
+_TOKEN = re.compile(f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}][{_THAI_MARKS}]*|[^\\s{_UNSPACED}]+")
+
+
+def _is_thai_letter(char: str) -> bool:
+    return "\u0e01" <= char <= "\u0e4e"
 
 
 def _word_key(word: str) -> str:
@@ -113,11 +121,20 @@ def _smart_turn_text(previous: str, document: str) -> str:
     old = [_word_key(m.group()) for m in _TOKEN.finditer(previous)]
     new = list(_TOKEN.finditer(document))
     matcher = difflib.SequenceMatcher(a=old, b=[_word_key(m.group()) for m in new], autojunk=False)
-    return " ".join(
-        document[new[j1].start() : new[j2 - 1].end()]
-        for tag, _, _, j1, j2 in matcher.get_opcodes()
-        if tag in ("insert", "replace")
-    )
+    changed = []
+    for tag, _, _, j1, j2 in matcher.get_opcodes():
+        if tag not in ("insert", "replace"):
+            continue
+        start, end = new[j1].start(), new[j2 - 1].end()
+        if tag == "replace" and any(map(_is_thai_letter, document[start:end])):
+            # Thai has no spaces between words, so a rewritten syllable alone isn't
+            # readable: report the whole run of Thai around it
+            while start > 0 and _is_thai_letter(document[start - 1]):
+                start -= 1
+            while end < len(document) and _is_thai_letter(document[end]):
+                end += 1
+        changed.append(document[start:end])
+    return " ".join(changed)
 
 
 @dataclass
@@ -533,6 +550,10 @@ class RecognizeStream(stt.RecognizeStream):
                             self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
                             self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
                             lang = default_lang
+                        elif not text:
+                            # an unchanged document: the edit was discarded, so only the
+                            # spoken instruction is cleared
+                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
                     if text:
                         pending_interim = ""
                         self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
