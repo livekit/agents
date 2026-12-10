@@ -204,9 +204,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
             )
 
         logger.error(
-            "failed to acquire process for job after %d attempts",
-            MAX_ACQUIRE_ATTEMPTS,
-            extra={"job_id": job_id},
+            "failed to acquire process for job after exhausting retries",
+            extra={"job_id": job_id, "max_attempts": MAX_ACQUIRE_ATTEMPTS},
         )
         raise RuntimeError(f"no process became available after {MAX_ACQUIRE_ATTEMPTS} attempts")
 
@@ -257,9 +256,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 close_task.add_done_callback(self._close_tasks.discard)
                 if attempt == MAX_LAUNCH_ATTEMPTS - 1:
                     logger.error(
-                        "failed to launch job on process after %d attempts",
-                        MAX_LAUNCH_ATTEMPTS,
-                        extra={"job_id": info.job.id},
+                        "failed to launch job on process after exhausting retries",
+                        extra={"job_id": info.job.id, "max_attempts": MAX_LAUNCH_ATTEMPTS},
                     )
                     raise
                 logger.warning(
