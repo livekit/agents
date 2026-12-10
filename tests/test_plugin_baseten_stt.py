@@ -389,6 +389,36 @@ async def _run_v2_stream(
     return await _collect(stream)
 
 
+@pytest.mark.parametrize(
+    ("model", "expected_authorization"),
+    [("whisper", "Api-Key test-key"), ("streaming-v2", "Bearer test-key")],
+)
+async def test_websocket_authorization_uses_model_protocol(
+    model: Literal["whisper", "streaming-v2"], expected_authorization: str
+) -> None:
+    server = _FakeStreamingV2Server()
+    authorization_headers: list[str] = []
+
+    def ws_connect(url: str, *, headers: dict[str, str], **kwargs: Any) -> FakeWebSocket:
+        authorization_headers.append(headers["Authorization"])
+        if model == "whisper":
+            return _WhisperSocket()
+        return server.ws_connect(url, headers=headers, **kwargs)
+
+    async with STT(
+        model=model,
+        api_key="test-key",
+        model_endpoint="wss://test.invalid/ws",
+        http_session=SimpleNamespace(closed=False, ws_connect=ws_connect),
+    ) as provider:
+        stream = provider.stream(conn_options=APIConnectOptions(max_retry=0))
+        stream.push_frame(_silence(512))
+        stream.end_input()
+        await _collect(stream)
+
+    assert authorization_headers == [expected_authorization]
+
+
 def _types(events: list[stt.SpeechEvent]) -> list[stt.SpeechEventType]:
     return [ev.type for ev in events]
 
