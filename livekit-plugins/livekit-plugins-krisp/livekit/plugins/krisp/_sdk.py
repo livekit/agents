@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from livekit import rtc
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 
 from .log import logger
 
@@ -115,13 +116,18 @@ class _KrispLicenseSDKManager:
                 }
                 version = krisp_audio.getVersion()
                 logger.debug(
-                    "Krisp Audio SDK (license) initialized - Version: %d.%d.%d",
-                    version.major,
-                    version.minor,
-                    version.patch,
+                    "initialized the Krisp Audio SDK",
+                    extra={
+                        "version_major": version.major,
+                        "version_minor": version.minor,
+                        "version_patch": version.patch,
+                    },
                 )
             cls._reference_count += 1
-            logger.debug("Krisp SDK (license) reference count: %d", cls._reference_count)
+            logger.debug(
+                "incremented the Krisp SDK reference count",
+                extra={"reference_count": cls._reference_count},
+            )
             return cls._module
 
     @classmethod
@@ -131,13 +137,16 @@ class _KrispLicenseSDKManager:
             if cls._reference_count == 0:
                 return
             cls._reference_count -= 1
-            logger.debug("Krisp SDK (license) reference count: %d", cls._reference_count)
+            logger.debug(
+                "decremented the Krisp SDK reference count",
+                extra={"reference_count": cls._reference_count},
+            )
             if cls._reference_count == 0 and cls._module is not None:
                 try:
                     cls._module.globalDestroy()
                     logger.debug("Krisp Audio SDK (license) destroyed")
                 except Exception as e:
-                    logger.error(f"Error during Krisp SDK cleanup: {e}")
+                    logger.error("failed to clean up Krisp SDK", exc_info=e)
                 finally:
                     cls._module = None
                     cls._sample_rates = None
@@ -171,12 +180,17 @@ class _KrispLicenseSDKManager:
 
     @staticmethod
     def _log_callback(log_message: str, log_level: Any) -> None:
-        logger.debug(f"[Krisp {log_level}] {log_message}")
+        logger.debug(
+            "received a Krisp SDK diagnostic",
+            extra={"sdk_log_level": log_level, "lk.pii.message": log_message},
+        )
 
     @classmethod
     def _licensing_error_callback(cls, error: Any, error_message: str) -> None:
         # called inside globalInit for the first license check, then from the SDK's timer thread
-        logger.error(f"[Krisp Licensing Error: {error}] {error_message}")
+        logger.error(
+            "Krisp licensing error", extra={"error_code": error, ATTR_LK_ERROR: error_message}
+        )
         if getattr(error, "name", None) in _PASS_THROUGH_LICENSING_ERRORS:
             cls._license_error = f"{error.name}: {error_message}"
 

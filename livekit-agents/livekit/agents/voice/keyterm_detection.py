@@ -143,7 +143,11 @@ def _resolve_detection_llm(configured: LLM | str | None) -> LLM | None:
 
         return InferenceLLM.from_model_string(model)
     except Exception:  # noqa: BLE001 — never let detection setup break the session
-        logger.warning("keyterm detection: could not create detection LLM %r; skipping", model)
+        logger.warning(
+            "failed to create the keyterm detection LLM; skipping detection",
+            exc_info=True,
+            extra={"model": model},
+        )
         return None
 
 
@@ -388,8 +392,8 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             logger.debug(
                 "keyterms changed",
                 extra={
-                    "added": [t for t in after if t not in before_set],
-                    "removed": [t for t in before if t not in new_set],
+                    trace_types.ATTR_KEYTERMS_ADDED: len(new_set - before_set),
+                    trace_types.ATTR_KEYTERMS_REMOVED: len(before_set - new_set),
                 },
             )
 
@@ -449,7 +453,11 @@ async def _detect_keyterms(
             timeout=timeout,
         )
     except asyncio.TimeoutError:
-        logger.warning("keyterm detection: pass timed out after %ss; skipping", timeout)
+        logger.warning(
+            "keyterm detection timed out; skipping this pass",
+            exc_info=True,
+            extra={"timeout_s": timeout},
+        )
         return [], [], []
     result = _parse_tool_call(response.tool_calls)
 
@@ -501,7 +509,11 @@ def _parse_tool_call(
         return [], [], []
     try:
         data = parse_function_arguments(fnc.arguments)
-    except ValueError:
+    except ValueError as exc:
+        logger.debug(
+            "failed to parse keyterm detection tool arguments",
+            extra={trace_types.ATTR_ERROR_TYPE: type(exc).__name__},
+        )
         return [], [], []
 
     def _terms(key: str) -> list[str]:
@@ -522,15 +534,11 @@ def _debug_dump(
     """Log the input/output of one detection pass (gated by ``LK_KEYTERMS_DEBUG``)."""
     pending, confirm, remove = result
     logger.debug(
-        "\n".join(
-            [
-                "──────── keyterm detection ────────",
-                user_msg,
-                "──── output ────",
-                f"pending: {pending}",
-                f"confirm: {confirm}",
-                f"remove:  {remove}",
-                "───────────────────────────────────",
-            ]
-        )
+        "keyterm detection result",
+        extra={
+            "lk.pii.user_message": user_msg,
+            "lk.pii.pending_keyterms": pending,
+            "lk.pii.confirmed_keyterms": confirm,
+            "lk.pii.removed_keyterms": remove,
+        },
     )

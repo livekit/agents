@@ -35,6 +35,7 @@ import numpy as np
 from livekit import rtc
 from livekit.agents import utils
 from livekit.agents.language import LanguageCode
+from livekit.agents.llm import ChatContext
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.agents.utils import aio
 from livekit.agents.voice.turn import TurnDetectionEvent
@@ -214,8 +215,11 @@ class TurnDetectorStream:
     async def supports_language(self, language: LanguageCode | None) -> bool:
         return await self._detector.supports_language(language)
 
-    def predict(self) -> asyncio.Future[TurnDetectionEvent]:
-        """Request an end-of-turn prediction for the current pause."""
+    def predict(self, chat_ctx: ChatContext | None = None) -> asyncio.Future[TurnDetectionEvent]:
+        """Request an end-of-turn prediction for the current pause.
+
+        Krisp TT judges the audio alone, so ``chat_ctx`` is not used.
+        """
         fut: asyncio.Future[TurnDetectionEvent] = asyncio.get_running_loop().create_future()
         if self._ch.closed:
             fut.set_result(_event(1.0))
@@ -246,6 +250,20 @@ class TurnDetectorStream:
         frames = self._chunker.push(frame)
         if frames:
             self._ch.send_nowait(frames)
+
+    # Krisp TT works from the audio alone, and flush() resets it at every turn boundary,
+    # so it needs nothing from the session's speech events.
+    def on_start_of_agent_speech(self, started_at: float) -> None:
+        pass
+
+    def on_end_of_agent_speech(self, ended_at: float) -> None:
+        pass
+
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None:
+        pass
+
+    def on_end_of_user_speech(self, ended_at: float) -> None:
+        pass
 
     def end_input(self) -> None:
         self.flush()
