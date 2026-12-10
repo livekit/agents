@@ -1,0 +1,46 @@
+tests/test_plugin_elevenlabs_stt_live.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 169
+tests/test_plugin_elevenlabs_stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 379-404,1488,1508-1510,1685-1688,2221-2222
+tests/test_inference_stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 331-333
+tests/test_plugin_xai_tts.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 16,23,25,35-43,64-65,72,77-80,97,101-123,126,132-134,151-154,159-226
+livekit-agents/livekit/agents/inference/stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 95,481-485,496-497,503,571,754-771,857
+tests/test_plugin_reson8_stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 360-362,365
+livekit-plugins/livekit-plugins-reson8/livekit/plugins/reson8/stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 400,413-415
+livekit-plugins/livekit-plugins-smallestai/livekit/plugins/smallestai/tts.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 69,89,136-139,175,229,255-258,448-449,599,609-611
+livekit-plugins/livekit-plugins-xai/livekit/plugins/xai/tts.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 36,49-61,70,83,98,103,124,166-167,351-352,379-381
+livekit-agents/livekit/agents/inference/tts.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 156-157,188-213,1068
+livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 168,221-223,281-282
+livekit-plugins/livekit-plugins-elevenlabs/README.md
+  s_35526140f1ed31::t_5845b2d1a8cd62 57-59,73-74
+  s_35526140f1ed31::t_0dd4e75895a0cb 60
+livekit-plugins/livekit-plugins-reson8/README.md
+  s_35526140f1ed31::t_5845b2d1a8cd62 58-59,62,65
+tests/test_inference_tts.py
+  s_35526140f1ed31::t_5845b2d1a8cd62 6,452,461-462,466-543
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "48155a7751f6c2463e7004d035b314ebb11d2ed5",
+  "prompts": {},
+  "sessions": {
+    "s_35526140f1ed31": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25b4a-1d85-70c2-9fbd-8132839e792f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
