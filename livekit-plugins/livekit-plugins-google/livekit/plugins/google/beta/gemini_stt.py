@@ -20,6 +20,7 @@ import difflib
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -114,17 +115,27 @@ def _is_session_duration_close(e: BaseException) -> bool:
 # word means ("C++" vs "C#", "-5" vs "5"), so they stay part of it.
 _SENTENCE_PUNCTUATION = ".,;:!?\"'()[]\u3001\u3002\uff01\uff0c\uff1a\uff1b\uff1f"
 
-# Scripts written without spaces between words (CJK ideographs, kana, Thai, and their
-# punctuation) are diffed character by character; everything else word by word.
+# Thai, Lao, Burmese and Khmer: alphabets written without spaces between words
+_ABUGIDAS = "\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff"
+# Scripts written without spaces between words (CJK ideographs, kana, the alphabets
+# above, and their punctuation) are diffed character by character; everything else word
+# by word.
 _UNSPACED = (
-    "\u0e00-\u0e7f"  # Thai
-    "\u3000-\u303f"  # CJK punctuation
+    _ABUGIDAS + "\u3000-\u303f"  # CJK punctuation
     "\u3040-\u30ff"  # hiragana, katakana
     "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"  # CJK ideographs
     "\uff00-\uffef"  # fullwidth forms
 )
-# Thai vowel and tone marks combine with the letter before them, so they stay on it
-_THAI_MARKS = "\u0e31\u0e34-\u0e3a\u0e47-\u0e4e"
+# In those alphabets vowel signs and tone marks combine with the letter before them, and
+# a virama (Burmese, Khmer) stacks the next consonant under it, so a token is the letter
+# with all of these
+_ABUGIDA_MARKS = "".join(
+    re.escape(chr(c))
+    for lo, hi in ((0x0E00, 0x0EFF), (0x1000, 0x109F), (0x1780, 0x17FF))
+    for c in range(lo, hi + 1)
+    if unicodedata.category(chr(c)) in ("Mn", "Mc")
+)
+_VIRAMAS = "\u1039\u17d2"
 # a fullwidth number is one token, so editing a digit reports the whole number. A comma
 # joins it only as a thousands separator (followed by exactly three digits); otherwise
 # it separates list items
@@ -133,17 +144,29 @@ _FULLWIDTH_NUMBER = (
     "(?:\uff0c[\uff10-\uff19]{3}(?![\uff10-\uff19]))*"
     "(?:\uff0e[\uff10-\uff19]+)?"
 )
-_TOKEN = re.compile(f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}][{_THAI_MARKS}]*|[^\\s{_UNSPACED}]+")
+_TOKEN = re.compile(
+    f"{_FULLWIDTH_NUMBER}|[{_UNSPACED}](?:[{_VIRAMAS}]\\S|[{_ABUGIDA_MARKS}])*|[^\\s{_UNSPACED}]+"
+)
+_ABUGIDA = re.compile(f"[{_ABUGIDAS}]")
 
 
-def _is_thai_letter(char: str) -> bool:
-    return "\u0e01" <= char <= "\u0e4e"
+def _is_abugida_letter(char: str) -> bool:
+    return bool(_ABUGIDA.match(char)) and unicodedata.category(char)[0] in "LM"
 
 
 def _word_key(word: str) -> str:
     # the model re-punctuates and re-cases as the document grows ("flight." becomes
-    # "flight to Paris."), so words are matched without either
-    return word.strip(_SENTENCE_PUNCTUATION).casefold()
+    # "flight to Paris."), so words are matched without either. A period right before
+    # a digit is part of the number (".5" isn't "5").
+    start = len(word) - len(word.lstrip(_SENTENCE_PUNCTUATION))
+    if start and word[start - 1] == "." and word[start : start + 1].isdigit():
+        start -= 1
+    return word[start:].rstrip(_SENTENCE_PUNCTUATION).casefold()
+
+
+def _is_subsequence(tokens: list[str], of: list[str]) -> bool:
+    remaining = iter(of)
+    return all(token in remaining for token in tokens)
 
 
 def _smart_turn_text(previous: str, document: str) -> str:
@@ -157,22 +180,27 @@ def _smart_turn_text(previous: str, document: str) -> str:
     """
     old = [_word_key(m.group()) for m in _TOKEN.finditer(previous)]
     new = list(_TOKEN.finditer(document))
-    matcher = difflib.SequenceMatcher(a=old, b=[_word_key(m.group()) for m in new], autojunk=False)
+    new_keys = [_word_key(m.group()) for m in new]
+    if _is_subsequence(new_keys, old):
+        # only deletions: the matcher can still align repeated words ("yes no yes yes"
+        # to "yes yes yes") as an insertion
+        return ""
+    matcher = difflib.SequenceMatcher(a=old, b=new_keys, autojunk=False)
     spans: list[tuple[int, int]] = []
     for tag, _, _, j1, j2 in matcher.get_opcodes():
         if tag not in ("insert", "replace"):
             continue
         start, end = new[j1].start(), new[j2 - 1].end()
-        if tag == "replace" and any(map(_is_thai_letter, document[start:end])):
-            # Thai has no spaces between words, so a rewritten syllable alone isn't
-            # readable: report the whole run of Thai around it
-            while start > 0 and _is_thai_letter(document[start - 1]):
+        if tag == "replace" and any(map(_is_abugida_letter, document[start:end])):
+            # these alphabets have no spaces between words, so a rewritten syllable
+            # alone isn't readable: report the whole run of the script around it
+            while start > 0 and _is_abugida_letter(document[start - 1]):
                 start -= 1
-            while end < len(document) and _is_thai_letter(document[end]):
+            while end < len(document) and _is_abugida_letter(document[end]):
                 end += 1
         spans.append((start, end))
 
-    # Thai expansion can make spans overlap (two edits in one phrase), so merge them
+    # run expansion can make spans overlap (two edits in one phrase), so merge them
     # rather than report the same text twice
     merged: list[list[int]] = []
     for start, end in sorted(spans):
@@ -209,6 +237,7 @@ def _build_client(
     project: str | None,
     location: str | None,
     http_options: Any | None,
+    default_location: str = "global",
 ) -> Client:
     creds = None
     if credentials:
@@ -246,7 +275,7 @@ def _build_client(
         client_kwargs["enterprise"] = True
         if project:
             client_kwargs["project"] = project
-        client_kwargs["location"] = location or "global"
+        client_kwargs["location"] = location or default_location
         if creds:
             client_kwargs["credentials"] = creds
 
@@ -325,7 +354,8 @@ class STT(stt.STT):
             credentials: Service account credentials object or JSON string.
             credentials_path: Path to service account credentials JSON file.
             project: Google Cloud project ID (required for Vertex AI).
-            location: Google Cloud region (e.g. "us-central1").
+            location: Google Cloud region (e.g. "us-central1"). Defaults to "global", or
+                to "us" for "gemini-transcribe-1", which Vertex serves in "us" and "eu".
             http_options: Optional HTTP options for Client.
         """
         unary = _is_unary_model(model)
@@ -371,6 +401,8 @@ class STT(stt.STT):
             project=project if is_given(project) else None,
             location=location if is_given(location) else None,
             http_options=http_options,
+            # Vertex serves gemini-transcribe-1 in the us and eu locations, not global
+            default_location="us" if unary else "global",
         )
 
     @property

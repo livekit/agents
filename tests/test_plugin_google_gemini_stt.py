@@ -556,6 +556,27 @@ async def test_smart_unchanged_document_clears_the_spoken_instruction() -> None:
             "\u4fa1\u683c\u306f\uff12\uff10\uff10\u5186\u3002",
             "\uff12\uff10\uff10",
         ),
+        # a deletion among repeated words reports nothing new
+        ("Yes. No. Yes. Yes.", "Yes. Yes. Yes.", ""),
+        # a period before a digit is part of the number
+        ("Take 5 mg.", "Take .5 mg.", ".5"),
+        # Khmer and Burmese append per syllable, stacked consonants included
+        (
+            "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb",
+            "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1791\u17c5",
+            "\u1791\u17c5",
+        ),
+        (
+            "\u1000\u103b\u103d\u1014\u103a",
+            "\u1000\u103b\u103d\u1014\u103a\u101e\u103d\u102c\u1038",
+            "\u101e\u103d\u102c\u1038",
+        ),
+        # and a Khmer rewrite reports the whole run, like Thai
+        (
+            "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1791\u17c5",
+            "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1798\u1780",
+            "\u1781\u17d2\u1789\u17bb\u17c6\u1785\u1784\u17cb\u1798\u1780",
+        ),
     ],
 )
 def test_smart_turn_text(previous: str, document: str, expected: str) -> None:
@@ -961,3 +982,22 @@ async def test_unary_audio_is_resampled_to_the_configured_rate() -> None:
     data = mock_client.aio.interactions.create.call_args.kwargs["input"][0]["data"]
     with wave.open(io.BytesIO(base64.b64decode(data))) as wav:
         assert wav.getframerate() == 16000
+
+
+@pytest.mark.parametrize(
+    "model, location, expected",
+    [
+        ("gemini-transcribe-1", None, "us"),
+        ("gemini-transcribe-1", "eu", "eu"),
+        ("gemini-3.5-transcribe-live", None, "global"),
+    ],
+)
+def test_vertex_location_default_depends_on_the_model(
+    model: str, location: str | None, expected: str
+) -> None:
+    """Vertex serves gemini-transcribe-1 in us and eu, and rejects it in global."""
+    kwargs: dict[str, Any] = {"location": location} if location else {}
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        client_cls.return_value.vertexai = True
+        STT(model=model, vertexai=True, project="p", **kwargs)
+    assert client_cls.call_args.kwargs["location"] == expected
