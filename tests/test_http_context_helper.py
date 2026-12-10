@@ -239,3 +239,39 @@ async def test_inference_stt_surfaces_real_error_outside_ctx(
         await stream._task
 
     await stream.aclose()
+
+
+async def test_child_cannot_reopen_expired_http_context() -> None:
+    owner_closed = asyncio.Event()
+
+    async def child(original: aiohttp.ClientSession) -> None:
+        assert http_context.http_session() is original
+        await owner_closed.wait()
+        with pytest.raises(RuntimeError, match="context has closed"):
+            http_context.http_session()
+
+        async with http_context.open() as fresh:
+            assert fresh is not original
+            assert not fresh.closed
+            assert http_context.http_session() is fresh
+        assert fresh.closed
+
+    async with http_context.open() as original:
+        task = asyncio.create_task(child(original))
+        await asyncio.sleep(0)
+    assert original.closed
+    owner_closed.set()
+    await task
+
+
+async def test_close_unused_http_context_does_not_create_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_session(*args: object, **kwargs: object) -> aiohttp.ClientSession:
+        raise AssertionError("closing an unused context must not allocate a session")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", unexpected_session)
+    http_context._new_session_ctx()
+    await http_context._close_http_ctx()
+    with pytest.raises(RuntimeError, match="outside of a job context"):
+        http_context.http_session()
