@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 from livekit import rtc
+from livekit.agents import utils
 from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 
 from .log import logger
@@ -335,14 +336,14 @@ async def open_in_thread(factory: Callable[[], _SessionPair]) -> _SessionPair:
 
 
 class _FrameChunker:
-    """Resamples mono audio to :data:`KRISP_SAMPLE_RATE` and cuts it into fixed float32 frames."""
+    """Downmixes audio to mono, resamples it to :data:`KRISP_SAMPLE_RATE` and cuts it into
+    fixed float32 frames."""
 
     def __init__(self, frame_samples: int) -> None:
         self._frame_samples = frame_samples
         self._buf = np.empty(0, dtype=np.float32)
         self._resampler: rtc.AudioResampler | None = None
         self._input_rate: int | None = None
-        self._warned_channels = False
 
     def reset(self) -> None:
         """Drops buffered samples and resampler state, for audio that resumes after a gap."""
@@ -352,13 +353,13 @@ class _FrameChunker:
 
     def push(self, frame: rtc.AudioFrame) -> list[np.ndarray]:
         if frame.num_channels != 1:
-            if not self._warned_channels:
-                logger.warning(
-                    "Krisp detector expects mono audio but got %d channels; frames are skipped.",
-                    frame.num_channels,
-                )
-                self._warned_channels = True
-            return []
+            # Krisp sessions take one channel: average them, as the built-in detector does
+            frame = rtc.AudioFrame(
+                data=utils.audio.downmix_to_mono(frame).tobytes(),
+                sample_rate=frame.sample_rate,
+                num_channels=1,
+                samples_per_channel=frame.samples_per_channel,
+            )
 
         if frame.sample_rate != self._input_rate:
             # samples buffered at the previous rate must not be glued to the new audio

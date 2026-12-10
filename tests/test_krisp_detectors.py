@@ -103,6 +103,19 @@ def _samples(n: int) -> rtc.AudioFrame:
     )
 
 
+def _stereo_frames(n: int, *, left: int = 0, right: int = 0) -> rtc.AudioFrame:
+    """``n`` frames of 16 kHz stereo audio, each channel at a constant level."""
+    interleaved = np.empty(n * FRAME_SAMPLES * 2, dtype=np.int16)
+    interleaved[0::2] = left
+    interleaved[1::2] = right
+    return rtc.AudioFrame(
+        data=interleaved.tobytes(),
+        sample_rate=16000,
+        num_channels=2,
+        samples_per_channel=n * FRAME_SAMPLES,
+    )
+
+
 async def _drain() -> None:
     for _ in range(20):
         await asyncio.sleep(0)
@@ -406,6 +419,24 @@ async def test_interruption_detected_during_overlap(
     assert events[0].probability == pytest.approx(0.7)
     assert emitted == events
     assert pair.calls == [True] * 5
+    await stream.aclose()
+
+
+async def test_stereo_audio_is_scored_during_an_overlap(
+    models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pair = _install(monkeypatch, interruption, _ip_script([0.9]))
+    stream = interruption.InterruptionDetector().stream()
+
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=1.0))
+    stream.push_frame(_stereo_frames(1))
+    stream.push_frame(OverlapSpeechEndedEvent(ended_at=2.0))
+    events = await _collect(stream)
+
+    # stereo frames used to be skipped, so every overlap ended as a backchannel
+    assert pair.calls == [True]
+    assert [ev.is_interruption for ev in events] == [True]
     await stream.aclose()
 
 
@@ -805,6 +836,39 @@ def test_chunker_drops_buffered_samples_on_rate_change() -> None:
     )
     assert len(frames) == 1
     np.testing.assert_allclose(frames[0], 3000 / 32768.0)  # no 48 kHz leftovers mixed in
+
+
+def test_chunker_downmixes_stereo() -> None:
+    chunker = _sdk._FrameChunker(FRAME_SAMPLES)
+    frames = chunker.push(_stereo_frames(1, left=1000, right=3000))
+    assert len(frames) == 1
+    np.testing.assert_allclose(frames[0], 2000 / 32768.0)  # the average of both channels
+
+
+@pytest.mark.parametrize("sample_rate", [16000, 24000, 48000])
+@pytest.mark.parametrize("channels", [2, 3])
+def test_chunker_downmixes_before_resampling(sample_rate: int, channels: int) -> None:
+    n = sample_rate // 10  # 100 ms
+    levels = [1000 * (c + 1) for c in range(channels)]
+    multi = rtc.AudioFrame(
+        data=np.tile(np.array(levels, dtype=np.int16), n).tobytes(),
+        sample_rate=sample_rate,
+        num_channels=channels,
+        samples_per_channel=n,
+    )
+    mono = rtc.AudioFrame(
+        data=np.full(n, sum(levels) // channels, dtype=np.int16).tobytes(),
+        sample_rate=sample_rate,
+        num_channels=1,
+        samples_per_channel=n,
+    )
+    from_multi = _sdk._FrameChunker(FRAME_SAMPLES).push(multi)
+    from_mono = _sdk._FrameChunker(FRAME_SAMPLES).push(mono)
+
+    # the chunker's resampler is mono: the audio must be downmixed before it, or it comes
+    # out twice as long. Downmixed audio matches its mono average sample for sample.
+    assert len(from_multi) == len(from_mono) > 0
+    np.testing.assert_array_equal(np.stack(from_multi), np.stack(from_mono))
 
 
 # endregion

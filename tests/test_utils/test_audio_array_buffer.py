@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from livekit import rtc
-from livekit.agents.utils.audio import AudioArrayBuffer
+from livekit.agents.utils.audio import AudioArrayBuffer, downmix_to_mono
 
 pytestmark = pytest.mark.unit
 
@@ -94,6 +94,12 @@ class TestStereoDownmix:
         buf.push_frame(_stereo([100, 200], [300, 400]))
         buf.push_frame(_frame([50, 60]))
         _assert_eq(buf, [200, 300, 50, 60])
+
+    def test_helper_on_its_own(self) -> None:
+        # int32 sums keep full-scale samples from overflowing; odd sums round down
+        stereo = _stereo([100, -100, 32767], [300, -301, 32767])
+        np.testing.assert_array_equal(downmix_to_mono(stereo), [200, -201, 32767])
+        np.testing.assert_array_equal(downmix_to_mono(_frame([1, -2, 3])), [1, -2, 3])
 
 
 class TestShift:
