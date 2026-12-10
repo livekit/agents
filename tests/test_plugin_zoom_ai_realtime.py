@@ -991,6 +991,76 @@ async def test_interrupt_cancels_and_truncate_aligns_history(
     await session.aclose()
 
 
+async def _interrupted_reply(conn: Conn, session: RealtimeSession) -> llm.GenerationCreatedEvent:
+    """Start a reply, then truncate it to what the caller heard before Zoom ends it."""
+    gens: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", gens.append)
+    message = {"id": "item_9", "type": "message", "role": "assistant"}
+    await conn.emit("response.created", response={"id": "resp_9", "status": "in_progress"})
+    await conn.emit(
+        "response.output_item.added",
+        response_id="resp_9",
+        output_index=0,
+        item={**message, "status": "in_progress", "content": []},
+    )
+    await conn.add_item({**message, "status": "in_progress", "content": []})
+    await conn.emit(
+        "response.output_audio_transcript.delta",
+        response_id="resp_9",
+        item_id="item_9",
+        delta="Your order ",
+    )
+    await wait_for(lambda: gens and session.chat_ctx.items)
+    session.interrupt()
+    session.truncate(
+        message_id="item_9",
+        modalities=["audio"],
+        audio_end_ms=600,
+        audio_transcript="Your order",
+    )
+    return gens[0]
+
+
+async def test_interrupted_reply_keeps_only_what_was_heard(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    session = await start(make_model(url, http))
+    conn = await fake.conn()
+    gen = await _interrupted_reply(conn, session)
+    # Zoom keeps streaming until it ends the cancelled response
+    await conn.emit(
+        "response.output_audio_transcript.delta",
+        response_id="resp_9",
+        item_id="item_9",
+        delta="ships Thursday.",
+    )
+    await conn.emit("response.done", response={"id": "resp_9", "status": "cancelled"})
+    await asyncio.wait_for(collect(gen), 2)
+    await wait_for(lambda: session.chat_ctx.items[0].text_content != "")  # type: ignore[union-attr]
+    (item,) = session.chat_ctx.items
+    assert isinstance(item, llm.ChatMessage)
+    assert item.text_content == "Your order"
+    await session.aclose()
+
+
+async def test_interrupted_reply_is_carried_over_if_the_connection_drops(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    session = await start(make_model(url, http, conn_options=FAST_RETRY))
+    conn = await fake.conn()
+    await _interrupted_reply(conn, session)
+    # Zoom drops the connection before ending the cancelled response
+    await conn.ws.close()
+    conn2 = await fake.conn(1)
+    await wait_for(lambda: conn2.of_type("session.update"))
+    instructions = conn2.of_type("session.update")[0]["session"]["think"]["instructions"]
+    assert "assistant: Your order" in instructions
+    assert "Thursday" not in instructions
+    await session.aclose()
+
+
 async def test_interrupt_before_creation_discards_the_response(
     server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
 ) -> None:

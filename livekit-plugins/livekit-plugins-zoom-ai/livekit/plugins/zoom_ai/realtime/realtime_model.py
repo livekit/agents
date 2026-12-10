@@ -299,6 +299,8 @@ class RealtimeSession(_engine.RealtimeSession):
         # function results sent but not yet acknowledged (not in chat_ctx), by call_id
         self._zoom_unacked_outputs: dict[str, llm.FunctionCallOutput] = {}
         self._zoom_warned: set[str] = set()
+        # what the caller heard of each interrupted message, which response.done mustn't overwrite
+        self._zoom_truncated: dict[str, str] = {}
 
         super().__init__(realtime_model)
         self._bstream = utils.audio.AudioByteStream(
@@ -449,9 +451,16 @@ class RealtimeSession(_engine.RealtimeSession):
                 }
             )
         if is_given(audio_transcript):
+            # stored now, so a reconnection before response.done carries it over
             remote = self._remote_chat_ctx.get(message_id)
             if remote and isinstance(remote.item, llm.ChatMessage):
                 remote.item.content = [audio_transcript] if audio_transcript else []
+            gen = self._current_generation
+            if isinstance(gen, _engine._ResponseGeneration) and message_id in gen.messages:
+                # The response is still running (Zoom ends a cancelled one with response.done),
+                # and the engine appends the generated transcript then: have it append what was
+                # heard instead.
+                self._zoom_truncated[message_id] = audio_transcript
 
     async def aclose(self) -> None:
         self._closing = True
@@ -803,6 +812,7 @@ class RealtimeSession(_engine.RealtimeSession):
         self._zoom_reply_timers.clear()
         self._zoom_active_response = None
         self._zoom_active_cancelled = False
+        self._zoom_truncated.clear()
         # Events queued for the old connection refer to its responses and items (cancels,
         # truncations, function results, which the instructions now carry) and would be
         # refused by the new session. Keep only the caller's audio.
@@ -843,9 +853,24 @@ class RealtimeSession(_engine.RealtimeSession):
             self._zoom_conversation_started = True
             self._zoom_claim_response(event)
         elif event_type == "response.done":
+            self._zoom_apply_truncated()
             self._zoom_active_response = None
             self._zoom_active_cancelled = False
             self._zoom_pump_replies()
+
+    def _zoom_apply_truncated(self) -> None:
+        # runs before the engine stores each message's transcript at response.done
+        gen = self._current_generation
+        if isinstance(gen, _engine._ResponseGeneration):
+            for message_id, message in gen.messages.items():
+                if (heard := self._zoom_truncated.get(message_id)) is None:
+                    continue
+                message.audio_transcript = heard
+                # truncate already stored it; the engine appends it again
+                remote = self._remote_chat_ctx.get(message_id)
+                if remote and isinstance(remote.item, llm.ChatMessage):
+                    remote.item.content = []
+        self._zoom_truncated.clear()
 
     def _zoom_fix_item_added(self, event: dict[str, Any]) -> None:
         # The first item of a connection has no previous_item_id, which the engine reads as
