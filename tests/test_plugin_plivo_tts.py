@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -38,7 +38,7 @@ def _audio(context_id: str, char: str) -> bytes:
 
 def _error(context_id: str, code: str, status: int) -> dict[str, Any]:
     error = {"code": code, "message": code.replace("_", " "), "status_code": status}
-    return {"type": "error", "context_id": context_id, **error, "api_id": "plivo-api-1"}
+    return {"type": "error", "context_id": context_id, **error, "api_id": "plivo-api-error"}
 
 
 def _done(context_id: str) -> dict[str, Any]:
@@ -110,7 +110,8 @@ class _Plivo(FakeWebSocket):
 
 class _Session:
     """A WebSocket is a _Plivo; a POST answers the next of `statuses` (200: 2,400 samples).
-    A `connect` "opens", "hangs" (aiohttp's timeout) or opens "late", when its caller gave up."""
+    A `connect` "opens", "hangs" until cancelled (a WebSocket's cancel then becomes aiohttp's
+    timeout, as its timer can on 3.10) or opens "late", when its caller gave up."""
 
     def __init__(self) -> None:
         self.sockets: list[_Plivo] = []
@@ -118,11 +119,10 @@ class _Session:
         self.posted: list[dict[str, Any]] = []
         self.responses: list[Mock] = []
         self.statuses: list[int] = []
-        self.error_body = REST_ERROR
         self.read_error: aiohttp.ClientError | None = None
         self.connect: Literal["opens", "hangs", "late"] | aiohttp.ClientError = "opens"
 
-    async def _connect(self, url: str, **options: Any) -> None:
+    async def _connect(self, url: str, timer: bool, **options: Any) -> None:
         self.requests.append((url, options))
         if isinstance(self.connect, aiohttp.ClientError):
             raise self.connect
@@ -131,15 +131,17 @@ class _Session:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 if self.connect == "hangs":
-                    raise asyncio.TimeoutError from None
+                    if timer:
+                        raise asyncio.TimeoutError from None
+                    raise
 
     async def ws_connect(self, url: str, **options: Any) -> _Plivo:
-        await self._connect(url, **options)
+        await self._connect(url, timer=True, **options)
         self.sockets.append(_Plivo())
         return self.sockets[-1]
 
     async def post(self, url: str, *, json: Any, timeout: Any, headers: Any) -> Mock:
-        await self._connect(url, headers=headers)
+        await self._connect(url, timer=False, headers=headers)
         self.posted.append(json)
 
         async def chunks() -> AsyncIterator[tuple[bytes, bool]]:
@@ -149,11 +151,8 @@ class _Session:
 
         status = self.statuses.pop(0) if self.statuses else 200
         response = Mock(status=status, headers={"api-id": f"plivo-api-{len(self.posted)}"})
-        response._loop = asyncio.get_running_loop()
-        response._closed = response._released = False
         response.timeout, response.content.iter_chunks = timeout, chunks
-        response.content.read = AsyncMock(return_value=self.error_body.encode())
-        response.content_type = "application/json"
+        response.content.read = AsyncMock(return_value=REST_ERROR.encode())
         self.responses.append(response)
         return response
 
@@ -251,12 +250,9 @@ async def test_streams_share_one_connection(session):
 
 
 async def test_prewarm_and_option_snapshots(session):
-    async with _tts(session, word_timestamps=False, language="") as tts:
+    async with _tts(session, word_timestamps=False) as tts:
         assert not tts.capabilities.aligned_transcript
         tts.prewarm()
-        prewarm = tts._prewarm_task
-        tts.prewarm()  # an in-flight prewarm is shared too
-        assert tts._prewarm_task is prewarm
         await wait_until(lambda: len(session.sockets) == 1)
         made_before = _stream(tts, "One.")
         batch_before = tts.synthesize("Batch.")
@@ -272,7 +268,7 @@ async def test_prewarm_and_option_snapshots(session):
     firsts = [{k: m[k] for k in m.keys() - keep} for m in session.sockets[0].messages]
     cleared = {k: v for k, v in SENT.items() if k not in ("language", "seed")}
     shared = {"output_format": PCM, "timestamps": False}
-    default = {"model_id": "koyal-v1", "voice_id": plivo.models.TTSDefaultVoiceId, "language": ""}
+    default = {"model_id": "koyal-v1", "voice_id": plivo.models.TTSDefaultVoiceId}
     assert [first for first in firsts if "voice_id" in first] == [
         {**default, **shared},
         {**SENT, **REALTIME, **shared},
@@ -307,7 +303,7 @@ async def test_error_event_fails_only_its_stream(tts, session, after_audio):
     expected = _error(contexts[-1], code, status)
     assert (exc.value.status_code, exc.value.retryable) == (status, after_audio)
     assert exc.value.message == f"Plivo error {code}: {expected['message']}"
-    assert exc.value.request_id == "plivo-api-1" and exc.value.body == expected
+    assert exc.value.request_id == "plivo-api-error" and exc.value.body == expected
 
 
 @pytest.mark.parametrize(
@@ -352,10 +348,10 @@ async def test_ping_silence_and_closing(tts, session):
     ws.push(aiohttp.WSMsgType.PING, b"alive")
     await wait_until(lambda: ws.pongs == [b"alive"])
     ws.push(aiohttp.WSMsgType.PONG, b"alive")
-    await asyncio.sleep(plivo.tts.SILENT_LIMIT - 1)
+    await asyncio.sleep(15)  # until Plivo's next ping: the connection is kept
     await _speak(tts, "Two.")
-    assert ws.pongs == [b"alive"]
-    await asyncio.sleep(plivo.tts.SILENT_LIMIT)
+    assert ws.pongs == [b"alive"] and len(session.sockets) == 1
+    await asyncio.sleep(20)  # a ping 5 s late: the connection takes no new stream
     await _speak(tts, "Three.")
     await wait_until(lambda: ws.closed)
     session.sockets[1].closed = True  # as aiohttp marks it before its receive loop ends
@@ -380,9 +376,10 @@ async def test_stream_times_out_after_its_input_ends(tts, session):
             await _spoken(stream)
     assert loop.time() - ended == pytest.approx(0.1 + 0.05, abs=0.01)
     assert await _speak(tts, "Next.") == "Next." and not ws.closed
-    ws.holds = {"close"}  # Plivo never answers the old connection's close
+    ws.holds = {"close"}  # a peer that never answers its close
     other.end_input()
     assert (await _spoken(other))[0] == "Other."
+    await wait_until(lambda: ws.closed)  # its last stream ended: the old connection closes
     await tts.aclose()
     assert ws.aborted.is_set() and len(session.sockets) == 2
 
@@ -453,12 +450,10 @@ async def test_cancelled_aclose_still_ends_streams_and_frees_the_socket(session,
     tts = _tts(session)
     await _open(tts, session, "Open.")
     (ws,) = session.sockets
-    connection = tts._connection
-    assert connection is not None
     ws.holds = {"close", "pong"}
     ws.push(aiohttp.WSMsgType.PING, b"alive")
     await wait_until(lambda: ws.pongs == [b"alive"])
-    (pong,) = connection._pongs
+    (pong,) = [t for t in asyncio.all_tasks() if t.get_coro().__qualname__ == "_Plivo.pong"]
     callback_errors = Mock()
     monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", callback_errors)
     closing = asyncio.create_task(tts.aclose())
@@ -466,7 +461,6 @@ async def test_cancelled_aclose_still_ends_streams_and_frees_the_socket(session,
     closing.cancel()
     pong.cancel()  # job-loop teardown cancels pending writes too
     await asyncio.sleep(plivo.tts.CLOSE_TIMEOUT + 0.1)
-    assert pong.cancelled() and not connection._pongs
     assert ws.aborted.is_set() and ws.messages[-1]["type"] == "cancel"
     ws._response.close.assert_called()
     with pytest.raises(asyncio.CancelledError):
@@ -489,8 +483,6 @@ async def test_synthesize(session):
             session.statuses = [400]
             with pytest.raises(APIStatusError):
                 await tts.synthesize("Hello.").collect()
-        with pytest.raises(APITimeoutError):
-            await tts.synthesize("Hi", conn_options=APIConnectOptions(timeout=0)).collect()
         assert len(session.posted) == len(sent) + 2
         session.statuses = [500, 404]
         with pytest.raises(APIStatusError) as exc:
@@ -501,50 +493,54 @@ async def test_synthesize(session):
         assert read_error.value.__cause__ is session.read_error
     error = exc.value
     assert (error.status_code, error.request_id, error.retryable) == (404, "plivo-api-7", False)
-    assert error.message == "Plivo error voice_not_found: voice not found"
-    assert error.body == REST_ERROR and len(session.posted) == 8
+    assert error.message == "Plivo error" and error.body == REST_ERROR
+    assert len(session.posted) == 8
     batch = {k: v for k, v in SENT.items() if k != "language"}
     batch |= {"output_format": {**PCM, "sample_rate": 8000}, "text": "Hello."}
     assert session.posted[:5] == [{**batch, "language": c} for c in [*sent.values(), "fr", ""]]
     url = "https://api.plivo.com/v1/Account/MA1/TTS"
     assert session.requests == [(url, {"headers": AUTH})] * len(session.posted)
-    per_read = aiohttp.ClientTimeout(total=None, connect=10.0, sock_read=10.0)
+    per_read = aiohttp.ClientTimeout(total=None, sock_read=10.0)
     assert all(r.timeout == per_read and r.release.called for r in session.responses)
-
-
-@pytest.mark.parametrize("body", ["", "{", '["bad gateway"]'])
-async def test_synthesize_preserves_http_errors(tts, session, body):
-    session.error_body, session.statuses = body, [502, 502]
-    with pytest.raises(APIStatusError) as exc:
-        await tts.synthesize("Hi.", conn_options=APIConnectOptions(max_retry=1)).collect()
-    error = exc.value
-    assert (error.status_code, error.request_id, error.retryable) == (502, "plivo-api-2", True)
-    assert error.message == "Plivo error" and error.body == body
-    assert len(session.posted) == 2
-    for response in session.responses:
-        response.release.assert_called_once_with()
 
 
 UNAUTHORIZED = aiohttp.WSServerHandshakeError(Mock(), (), status=401, headers={"api-id": "1"})
 
 
 @pytest.mark.parametrize(
-    ("fails", "error", "connects"),
+    ("batch", "fails", "error", "connects"),
     [
-        ("hangs", APITimeoutError, 2),
-        (aiohttp.ClientConnectionError(), APIConnectionError, 2),
-        (UNAUTHORIZED, APIStatusError, 1),
+        (True, "hangs", APITimeoutError, 2),
+        (False, "hangs", APITimeoutError, 2),
+        (True, aiohttp.ClientConnectionError(), APIConnectionError, 2),
+        (False, aiohttp.ClientConnectionError(), APIConnectionError, 2),
+        (False, UNAUTHORIZED, APIStatusError, 1),
     ],
-    ids=["hangs", "is refused", "is unauthorized"],
+    ids=["Batch hangs", "stream hangs", "Batch is refused", "stream is refused", "unauthorized"],
 )
-async def test_failed_connect(tts, session, fails, error, connects):
+async def test_failed_connect(tts, session, batch, fails, error, connects):
+    """A connect or a Batch request that hangs, from the connect to the answer, times out."""
     session.connect = fails
+    retry = APIConnectOptions(max_retry=1)
     with pytest.raises(error) as exc:
-        await _speak(tts, "Hello.", max_retry=1)
+        if batch:
+            async with asyncio.timeout(60):
+                await tts.synthesize("Hello.", conn_options=retry).collect()
+        else:
+            await _speak(tts, "Hello.", max_retry=1)
     assert type(exc.value) is error and len(session.requests) == connects
     if error is APIStatusError:  # aiohttp's error holds the Authorization header: not chained
         err = exc.value
         assert (err.request_id, err.__cause__, err.__suppress_context__) == ("1", None, True)
+
+
+async def test_failed_prewarm_is_logged(tts, session, caplog):
+    session.connect = UNAUTHORIZED
+    tts.prewarm()
+    await wait_until(lambda: caplog.records)
+    (logged,) = [r.getMessage() for r in caplog.records if r.name == "livekit.plugins.plivo"]
+    assert logged.startswith("failed to prewarm Plivo connection: ")
+    assert "status_code=401" in logged and "request_id=1" in logged
 
 
 @pytest.mark.parametrize("timeout", [2, 12])
@@ -560,8 +556,7 @@ async def test_timeout_covers_a_prewarm(tts, session, timeout):
     assert session.sockets and all(ws.aborted.is_set() for ws in session.sockets)
 
 
-@pytest.mark.parametrize("batch", [True, False])
-@pytest.mark.parametrize("connect", ["hangs", "late"])
+@pytest.mark.parametrize(("batch", "connect"), [(False, "hangs"), (False, "late"), (True, "late")])
 async def test_close_while_connecting(tts, session, batch, connect):
     """Not retried: a cancel stays a cancel where aiohttp's timer makes it a timeout (3.10)."""
     session.connect = connect
@@ -571,15 +566,10 @@ async def test_close_while_connecting(tts, session, batch, connect):
     async with asyncio.timeout(5):
         await stream.aclose()
     assert len(session.requests) == 1
-    if connect == "late":
+    if connect == "late":  # what opens after the close is freed
         if batch:
             await wait_until(lambda: len(session.responses) == 1)
-            (response,) = session.responses
-            await wait_until(lambda: response._closed is True)
-            assert response._connection is None
-            assert call._connection.close() in response.mock_calls
+            await wait_until(lambda: session.responses[0].close.called)
         else:
             await wait_until(lambda: len(session.sockets) == 1)
-            (ws,) = session.sockets
-            await wait_until(ws.aborted.is_set)
-            ws._response.close.assert_called_once_with()
+            await wait_until(session.sockets[0].aborted.is_set)

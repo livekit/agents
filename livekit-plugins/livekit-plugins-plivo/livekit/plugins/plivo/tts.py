@@ -30,6 +30,7 @@ import aiohttp
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -52,9 +53,9 @@ _T = TypeVar("_T")
 
 
 async def _open_within(
-    seconds: float | None, opening: Awaitable[_T], release: Callable[[_T], object]
+    seconds: float, opening: Awaitable[_T], release: Callable[[_T], object]
 ) -> _T:
-    """Await `opening` for at most `seconds` (None: no limit); release what it opens too late."""
+    """Await `opening` for at most `seconds`; release what it opens too late."""
     # not wait_for: on Python 3.10 it can turn the caller's own cancel into a timeout
     task = asyncio.ensure_future(opening)
     done: set[asyncio.Future[_T]] = set()
@@ -105,12 +106,15 @@ class _TTSOptions:
             "volume": self.volume,
             "pronunciation_dictionary_id": self.pronunciation_dictionary_id,
             "seed": self.seed,
-            "continuation": self.continuation if streaming else None,
             "text_normalization": self.text_normalization,
             "output_format": pcm,
-            "use_normalized_timestamps": self.use_normalized_timestamps if streaming else None,
-            "timestamps": self.word_timestamps if streaming else None,
         }
+        if streaming:
+            fields |= {
+                "continuation": self.continuation,
+                "use_normalized_timestamps": self.use_normalized_timestamps,
+                "timestamps": self.word_timestamps,
+            }
         return {name: value for name, value in fields.items() if value is not None}
 
 
@@ -147,9 +151,8 @@ class TTS(tts.TTS):
             voice (str): ID of the voice. Defaults to Hailey, a US English voice.
             language (TTSLanguages | str | None): Language code of the text, such as "hi" or
                 "en-IN". Only English keeps its region ("en-us" becomes "en-US"); other codes use
-                their language component. The English region sets how numbers and dates are
-                normalized; the voice keeps its accent. By default, the TTS model finds the
-                language of each sentence among the voice's languages.
+                their language component. By default, the TTS model finds the language of each
+                sentence among the voice's languages.
             speed (float | None): Speaking rate, from 0.7 to 1.2. Defaults to 1.0.
             volume (float | None): Volume of the speech, from 0.5 to 2.0. Defaults to 1.0.
             pronunciation_dictionary_id (str | None): ID of a pronunciation dictionary. Its rules
@@ -336,12 +339,10 @@ class TTS(tts.TTS):
 
         async def _prewarm() -> None:
             try:
-                await self._current_connection(DEFAULT_API_CONNECT_OPTIONS.timeout)
-            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-                # only the type is logged: the error's request info holds the Authorization header
-                logger.warning(
-                    "failed to prewarm Plivo connection", extra={"exception_type": type(e).__name__}
-                )
+                with _api_errors():
+                    await self._current_connection(DEFAULT_API_CONNECT_OPTIONS.timeout)
+            except APIError as e:
+                logger.warning("failed to prewarm Plivo connection: %s", e)
 
         if self._prewarm_task is None or self._prewarm_task.done():
             self._prewarm_task = asyncio.create_task(_prewarm())
@@ -385,32 +386,22 @@ class ChunkedStream(tts.ChunkedStream):
         self._opts = replace(tts._opts)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        # no total timeout: a long text streams for longer. The connect and each read are timed
+        # no total timeout: a long text streams for longer. The open and each read are timed
         timeout = self._conn_options.timeout
-        if not timeout:  # aiohttp takes 0 as no limit: here, as in a stream, 0 fails at once
-            raise APITimeoutError()
         with _api_errors():
             request = self._tts._ensure_session().post(
                 self._tts._tts_url,
                 headers=self._tts._headers,
                 json={**self._opts.request_fields(streaming=False), "text": self._input_text},
-                timeout=aiohttp.ClientTimeout(total=None, connect=timeout, sock_read=timeout),
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=timeout),
             )
-            # aiohttp's timers cancel the task they run in: here a task apart from the caller's
-            resp = await _open_within(None, request, aiohttp.ClientResponse.close)
+            resp = await _open_within(timeout, request, lambda late: late.close())
             # not `async with resp` or resp.text(): on Python 3.10 their wait drops a cancel
             try:
                 if resp.status != 200:
                     body = (await resp.content.read()).decode(errors="replace")
-                    # Plivo's REST shape {"api_id", "error", "code"}; a proxy may answer otherwise
-                    try:
-                        rest = json.loads(body) if resp.content_type == "application/json" else None
-                    except json.JSONDecodeError:
-                        rest = None
                     raise APIStatusError(
-                        f"Plivo error {rest.get('code')}: {rest.get('error')}"
-                        if isinstance(rest, dict) and rest
-                        else "Plivo error",
+                        "Plivo error",
                         status_code=resp.status,
                         request_id=resp.headers.get("api-id"),
                         body=body,
@@ -470,7 +461,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             connection, self._acquire_time, self._connection_reused = await acquire
             fields = self._opts.request_fields(streaming=True)
             self._mark_started()
-            context = connection.open_context(context_id, output_emitter, **fields, text=first)
+            context = connection.open_context(context_id, output_emitter, first, **fields)
             input_t = asyncio.create_task(_input_task(connection))
             try:
                 # an interruption cancels neither, so release_context() sees `ended` open
@@ -604,10 +595,11 @@ class _Connection:
             logger.warning("Plivo connection silent for %.0f s: closing it", silent)
             self.close()
 
-    def open_context(self, context_id: str, emitter: tts.AudioEmitter, **fields: Any) -> _Context:
-        context = _Context(emitter)
-        self._contexts[context_id] = context
-        self.send_text(context_id, fields.pop("text"), **fields)
+    def open_context(
+        self, context_id: str, emitter: tts.AudioEmitter, text: str, **fields: Any
+    ) -> _Context:
+        self.send_text(context_id, text, **fields)
+        context = self._contexts[context_id] = _Context(emitter)
         return context
 
     def send(self, kind: str, context_id: str, **fields: Any) -> None:
