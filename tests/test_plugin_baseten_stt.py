@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
@@ -389,34 +390,23 @@ async def _run_v2_stream(
     return await _collect(stream)
 
 
-@pytest.mark.parametrize(
-    ("model", "expected_authorization"),
-    [("whisper", "Api-Key test-key"), ("streaming-v2", "Bearer test-key")],
-)
-async def test_websocket_authorization_uses_model_protocol(
-    model: Literal["whisper", "streaming-v2"], expected_authorization: str
+@pytest.mark.parametrize("model", ["whisper", "qwen3-asr", "streaming-v2"])
+async def test_websocket_uses_bearer_authentication(
+    model: Literal["whisper", "qwen3-asr", "streaming-v2"],
 ) -> None:
-    server = _FakeStreamingV2Server()
-    authorization_headers: list[str] = []
-
-    def ws_connect(url: str, *, headers: dict[str, str], **kwargs: Any) -> FakeWebSocket:
-        authorization_headers.append(headers["Authorization"])
-        if model == "whisper":
-            return _WhisperSocket()
-        return server.ws_connect(url, headers=headers, **kwargs)
-
+    ws_connect = Mock(side_effect=aiohttp.ClientConnectionError("connection closed"))
     async with STT(
         model=model,
         api_key="test-key",
         model_endpoint="wss://test.invalid/ws",
         http_session=SimpleNamespace(closed=False, ws_connect=ws_connect),
     ) as provider:
-        stream = provider.stream(conn_options=APIConnectOptions(max_retry=0))
-        stream.push_frame(_silence(512))
-        stream.end_input()
-        await _collect(stream)
+        async with provider.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
+            with pytest.raises(APIConnectionError):
+                await anext(stream)
 
-    assert authorization_headers == [expected_authorization]
+    ws_connect.assert_called_once()
+    assert ws_connect.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
 
 
 def _types(events: list[stt.SpeechEvent]) -> list[stt.SpeechEventType]:

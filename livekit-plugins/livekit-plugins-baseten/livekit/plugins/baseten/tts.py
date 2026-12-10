@@ -282,7 +282,7 @@ class ChunkedStream(tts.ChunkedStream):
             async with self._tts._ensure_session().post(
                 self._tts._model_endpoint,
                 headers={
-                    "Authorization": f"Api-Key {self._tts._api_key}",
+                    "Authorization": f"Bearer {self._tts._api_key}",
                 },
                 json={
                     "prompt": self._input_text,
@@ -362,7 +362,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         try:
             async with self._tts._ensure_session().ws_connect(
                 self._tts._model_endpoint,
-                headers={"Authorization": f"Api-Key {self._tts._api_key}"},
+                headers={"Authorization": f"Bearer {self._tts._api_key}"},
             ) as ws:
                 await ws.send_json(
                     {

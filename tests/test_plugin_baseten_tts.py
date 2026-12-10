@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import aiohttp
 import pytest
 
-from livekit.agents import APIConnectOptions
+from livekit.agents import APIConnectionError, APIConnectOptions
 from livekit.plugins import baseten
 
 from .stt_reconnect import FakeWebSocket
@@ -24,6 +24,34 @@ class _QwenSocket(FakeWebSocket):
                 aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, b"\x01\x00" * 2400, "")
             )
             self.respond({"type": "session.done"})
+
+
+@pytest.mark.parametrize(("scheme", "method"), [("https", "post"), ("wss", "ws_connect")])
+async def test_orpheus_uses_bearer_authentication(
+    monkeypatch: pytest.MonkeyPatch, scheme: str, method: str
+) -> None:
+    request = Mock(side_effect=aiohttp.ClientConnectionError("connection closed"))
+    conn_options = APIConnectOptions(max_retry=0)
+    async with aiohttp.ClientSession() as session:
+        monkeypatch.setattr(session, method, request)
+        async with baseten.TTS(
+            model="orpheus",
+            model_endpoint=f"{scheme}://test.invalid/tts",
+            api_key="test-key",
+            http_session=session,
+        ) as provider:
+            with pytest.raises(APIConnectionError):
+                if scheme == "wss":
+                    async with provider.stream(conn_options=conn_options) as stream:
+                        stream.push_text("Hello")
+                        stream.end_input()
+                        await anext(stream)
+                else:
+                    async with provider.synthesize("Hello", conn_options=conn_options) as chunked:
+                        await anext(chunked)
+
+    request.assert_called_once()
+    assert request.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
 
 
 @pytest.mark.parametrize("local_reference", [True, False], ids=["local", "hosted"])

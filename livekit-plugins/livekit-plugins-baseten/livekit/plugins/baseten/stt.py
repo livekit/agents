@@ -740,7 +740,7 @@ class SpeechStream(stt.SpeechStream):
         - ``streaming_vad_config`` – server-side Silero VAD configuration
         """
         headers = {
-            "Authorization": f"Api-Key {self._api_key}",
+            "Authorization": f"Bearer {self._api_key}",
         }
 
         ws = await self._session.ws_connect(self._model_endpoint, headers=headers, autoping=False)
