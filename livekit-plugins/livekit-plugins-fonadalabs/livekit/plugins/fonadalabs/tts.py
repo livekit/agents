@@ -415,7 +415,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                         # and resend instead of surfacing an error and a retry.
                         if sent_any:
                             raise
-                        logger.debug(f"TTS pooled WebSocket was stale ({e}); reconnecting")
+                        logger.debug(
+                            "TTS pooled WebSocket was stale; reconnecting",
+                            extra={"lk.pii.error": str(e)},
+                        )
                         self._tts._pool.remove(ws)
                         ws = await self._acquire_ws()
                         await self._speak_ws(ws, chunk, output_emitter)
