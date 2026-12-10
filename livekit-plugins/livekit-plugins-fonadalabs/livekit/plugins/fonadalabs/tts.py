@@ -62,6 +62,20 @@ _PRO_MAX_CHUNK_CHARS = 1000
 # Minimum per-request timeout for Pro; see SynthesizeStream._pro_timeout.
 _PRO_MIN_TIMEOUT_SECS = 60.0
 
+# Ready-step errors carry no HTTP status (e.g. {"type": "error", "error":
+# "invalid_api_key", ...}); these codes are permanent and must not be retried.
+_WS_AUTH_ERRORS = frozenset({"invalid_api_key", "unauthorized", "forbidden"})
+
+
+def _ready_error_status(data: dict[str, Any], code: str) -> int:
+    """Status for a ready-step error: the server's if given, 401 for auth errors,
+    otherwise a retryable 503 so transient failures are retried by the base class."""
+    try:
+        return int(data["status"])
+    except (KeyError, TypeError, ValueError):
+        return 401 if code in _WS_AUTH_ERRORS else 503
+
+
 # The server closes idle WebSockets after 5 minutes.
 _WS_MAX_IDLE_SECS = 240.0
 
@@ -268,8 +282,7 @@ class TTS(tts.TTS):
                 code, message = parse_error(data)
                 raise APIStatusError(
                     message=f"FonadaLabs TTS rejected connection [{code}]: {message}",
-                    status_code=int(data.get("status") or 403),
-                    retryable=False,
+                    status_code=_ready_error_status(data, code),
                 )
         except BaseException:
             await ws.close()
@@ -393,7 +406,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 for chunk in _split_text(batch):
                     self._mark_started()
                     if ws is None:
-                        ws = await self._tts._pool.get(timeout=self._conn_options.timeout)
+                        ws = await self._acquire_ws()
                     try:
                         await self._speak_ws(ws, chunk, output_emitter)
                     except _StaleConnectionError as e:
@@ -404,7 +417,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             raise
                         logger.debug(f"TTS pooled WebSocket was stale ({e}); reconnecting")
                         self._tts._pool.remove(ws)
-                        ws = await self._tts._pool.get(timeout=self._conn_options.timeout)
+                        ws = await self._acquire_ws()
                         await self._speak_ws(ws, chunk, output_emitter)
                     sent_any = True
             reusable = True
@@ -414,6 +427,13 @@ class SynthesizeStream(tts.SynthesizeStream):
                     self._tts._pool.put(ws)
                 else:
                     self._tts._pool.remove(ws)
+
+    async def _acquire_ws(self) -> aiohttp.ClientWebSocketResponse:
+        ws = await self._tts._pool.get(timeout=self._conn_options.timeout)
+        # Reported in TTSMetrics so socket reuse shows up in the metrics.
+        self._acquire_time = self._tts._pool.last_acquire_time
+        self._connection_reused = self._tts._pool.last_connection_reused
+        return ws
 
     async def _speak_ws(
         self, ws: aiohttp.ClientWebSocketResponse, text: str, output_emitter: tts.AudioEmitter
