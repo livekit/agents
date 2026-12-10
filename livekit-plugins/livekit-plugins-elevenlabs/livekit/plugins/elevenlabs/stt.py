@@ -562,6 +562,12 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event = asyncio.Event()
         self._speaking = False  # Track if we're currently in a speech segment
         self._final_alternatives: list[SpeechData] = []
+        # provider timeline seconds sent on this connection, silence padding included
+        self._sent_duration = 0.0
+        # (provider time where padding starts, padded seconds); padding is absent from the input
+        self._padding: list[tuple[float, float]] = []
+        # commits sent on this connection whose final has not arrived
+        self._unanswered_commits = 0
         self._turn_detection = TurnDetection(
             opts=opts, vad=self._vad, on_end_of_speech=self._emit_end_of_speech
         )
@@ -714,14 +720,35 @@ class SpeechStream(stt.SpeechStream):
                         frames.extend(audio_bstream.write(data.data.tobytes()))
                     elif isinstance(data, self._FlushSentinel):
                         frames.extend(audio_bstream.flush())
+                        if not uncommitted_samples and not self._unanswered_commits:
+                            # Nothing to commit and no final to wait for: answer the flush as
+                            # Scribe answers an empty commit, without the silence it needs.
+                            self._event_ch.send_nowait(
+                                stt.SpeechEvent(
+                                    type=SpeechEventType.FINAL_TRANSCRIPT,
+                                    alternatives=[
+                                        stt.SpeechData(
+                                            language=self._language or LanguageCode("en"),
+                                            text="",
+                                        )
+                                    ],
+                                )
+                            )
+                            self._turn_detection.end_speech()
+                            continue
                         if (
                             uncommitted_samples
                             and (missing := min_commit_samples - uncommitted_samples) > 0
                         ):
-                            frames.append(rtc.AudioFrame.create(self._opts.sample_rate, 1, missing))
+                            padded_at = self._sent_duration + sum(f.duration for f in frames)
+                            padding = rtc.AudioFrame.create(self._opts.sample_rate, 1, missing)
+                            self._padding.append((padded_at, padding.duration))
+                            frames.append(padding)
+                        # without new audio, the final of the commit still unanswered answers it
                         has_ended = uncommitted_samples > 0
 
                     for frame in frames:
+                        self._sent_duration += frame.duration
                         await self._turn_detection.push_frame(frame)
                         self._audio_duration_collector.push(frame.duration)
                         audio_b64 = base64.b64encode(frame.data.tobytes()).decode("utf-8")
@@ -743,6 +770,8 @@ class SpeechStream(stt.SpeechStream):
                         commits_completed.clear()
                         if self._input_ch.closed and self._input_ch.empty():
                             drain_started.set()
+                        # Counted before the send: the final can arrive while it is awaited.
+                        self._unanswered_commits += 1
                         await ws.send_str(
                             json.dumps(
                                 {
@@ -827,7 +856,10 @@ class SpeechStream(stt.SpeechStream):
                 pending_commits = 0
                 commits_completed.set()
                 vad_turn_pending.clear()
-                self._input_ch.restart_provider_clock()
+                self._restart_connection_clock()
+                self._sent_duration = 0.0
+                self._padding = []
+                self._unanswered_commits = 0
                 await self._turn_detection.start()
                 self._final_alternatives = []
                 if self._opts.previous_text:
@@ -947,8 +979,18 @@ class SpeechStream(stt.SpeechStream):
         message_type = data.get("message_type")
         text = data.get("text", "")
         words = data.get("words", [])
-        start_time = words[0].get("start", 0) if words else 0
-        end_time = words[-1].get("end", 0) if words else 0
+
+        def input_time(provider_time: float) -> float:
+            # Scribe also timed the silence that padded short commits; the input has none
+            shift = 0.0
+            for start, duration in self._padding:
+                if provider_time <= start:
+                    break
+                shift += min(duration, provider_time - start)
+            return provider_time - shift
+
+        start_time = input_time(words[0].get("start", 0)) if words else 0
+        end_time = input_time(words[-1].get("end", 0)) if words else 0
         language_code = data.get("language_code") or self._language
 
         normalized_language = LanguageCode(language_code) if language_code else LanguageCode("en")
@@ -957,17 +999,16 @@ class SpeechStream(stt.SpeechStream):
         speech_data = stt.SpeechData(
             language=normalized_language,
             text=text,
-            start_time=start_time + self.start_time_offset,
-            end_time=end_time + self.start_time_offset,
+            start_time=start_time,
+            end_time=end_time,
             confidence=_speech_confidence(words),
         )
         if words and self._opts.include_timestamps:
             speech_data.words = [
                 TimedString(
                     text=word.get("text", ""),
-                    start_time=word.get("start", 0) + self.start_time_offset,
-                    end_time=word.get("end", 0) + self.start_time_offset,
-                    start_time_offset=self.start_time_offset,
+                    start_time=input_time(word.get("start", 0)),
+                    end_time=input_time(word.get("end", 0)),
                 )
                 for word in words
             ]
@@ -1001,6 +1042,7 @@ class SpeechStream(stt.SpeechStream):
 
         # 11labs sends every commit twice; _final_message_type picks the copy this session reads
         elif message_type == self._final_message_type:
+            self._unanswered_commits = max(self._unanswered_commits - 1, 0)
             # Final committed transcripts - these are sent to the LLM/TTS layer in LiveKit agents
             # and trigger agent responses (unlike partial transcripts which are UI-only)
             if text:

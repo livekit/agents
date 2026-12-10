@@ -13,10 +13,12 @@ from livekit.agents.stt import (
     AvailabilityChangedEvent,
     FallbackAdapter,
     RecognizeStream,
+    SpeechData,
     SpeechEvent,
+    SpeechEventType,
     STTCapabilities,
 )
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, TimedString
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.agents.utils.audio import AudioBuffer
 
@@ -223,43 +225,131 @@ async def test_stt_fallback() -> None:
     await fallback_adapter.aclose()
 
 
+@pytest.mark.parametrize("step", [0.0, 3600.0, -3600.0])
 @pytest.mark.parametrize("set_late", [False, True])
-async def test_stt_stream_fallback_propagates_start_time_offset(set_late: bool) -> None:
-    # A mid-stream fallback must anchor each leg's timestamps to the original input
-    # timeline by seeding start_time_offset; otherwise a leg created after the switch
-    # emits timestamps relative to the switch moment, placing post-switch transcripts
-    # far in the past for consumers that anchor them to the input start.
+async def test_stt_stream_fallback_places_each_legs_results_on_the_stream_timeline(
+    set_late: bool, step: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each leg reports stream positions that continue the stream's, so a leg created after
+    a switch places its results after the audio before it, even across a wall-clock step."""
     fake1 = FakeSTT(fake_exception=APIConnectionError("fake1 failed"))
     fake2 = FakeSTT(fake_transcript="hello world")
-
     fallback_adapter = FallbackAdapterTester([fake1, fake2])
 
     stream = fallback_adapter.stream()
     if set_late:
         # the first leg is created before the caller sets the offset
         await asyncio.sleep(0.1)
-    # simulate that audio input started 30s before this stream was created
-    set_at = time.time()
-    stream.start_time_offset = 30.0
+    set_at = time.perf_counter()
+    stream.start_time_offset = 30.0  # audio input started 30s before this
     frame = utils.audio.silence_frame(0.02, 16000)
 
+    wall_clock = time.time
+    monkeypatch.setattr(time, "time", lambda: wall_clock() + step)
     async with stream:
-        # the first leg reads its first frame 5s after creation and anchors on it;
-        # fake1 fails once the input ends, and the second leg picks up the timeline there
         await asyncio.sleep(5.0)
-        pushed_at = time.time()
+        pushed_at = time.perf_counter()
         stream.push_frame(frame)
-        stream.end_input()
+        stream.end_input()  # fake1 fails once the input ends; fake2 takes over
         async for _ in stream:
             pass
-        switched_at = time.time()
 
     leg1 = fake1.stream_ch.recv_nowait()
     leg2 = fake2.stream_ch.recv_nowait()
-    assert leg1.start_time_offset == pytest.approx(30.0 + pushed_at - frame.duration - set_at)
-    assert leg2.start_time_offset == pytest.approx(30.0 + switched_at - set_at, abs=0.05)
+    assert leg1._emits_stream_positions and leg2._emits_stream_positions
+    # leg 2 starts after the frame leg 1 read
+    assert leg2._connection_clock._start_position == pytest.approx(frame.duration)
+    for leg, connection_time, session_time in (
+        (leg1, 0.0, 30.0 + pushed_at - frame.duration - set_at),
+        (leg2, 0.0, 30.0 + pushed_at - set_at),
+    ):
+        event = SpeechEvent(
+            type=SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[
+                SpeechData(language="en", text="hi", start_time=connection_time, end_time=0.01)
+            ],
+        )
+        placed = stream._session_clock.translate_event_timestamps(
+            leg._translate_event_timestamps(event)
+        )
+        assert placed.alternatives[0].start_time == pytest.approx(session_time, abs=1e-3)
 
     await fallback_adapter.aclose()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_stt_stream_fallback_forwards_provider_times_placed_once(nested: bool) -> None:
+    """Remap once through nested fallback adapters after an input gap."""
+    provider = FakeSTT()
+    adapter = FallbackAdapter([provider])
+    if nested:
+        adapter = FallbackAdapter([adapter])
+
+    stream = adapter.stream()
+    stream.start_time_offset = 30.0
+    frame = utils.audio.silence_frame(0.02, 16000)
+
+    async def push_live_audio(duration: float) -> None:
+        for _ in range(round(duration / frame.duration)):
+            await asyncio.sleep(frame.duration)
+            stream.push_frame(frame)
+
+    first_audio_at = time.time()
+    await push_live_audio(1.0)
+    await asyncio.sleep(5.0)
+    await push_live_audio(1.0)
+
+    provider_stream = await asyncio.wait_for(provider.stream_ch.recv(), 1.0)
+
+    async def forwarded() -> None:
+        while provider_stream._session_clock.dequeued_duration < 2.0 - 1e-6:
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(forwarded(), 1.0)
+    except asyncio.TimeoutError:
+        await stream.aclose()
+        await adapter.aclose()
+        pytest.fail(
+            "the provider read "
+            f"{provider_stream._session_clock.dequeued_duration:.2f}s of the 2s of audio"
+        )
+    for start, end in ((0.5, 0.8), (1.5, 1.8)):  # on the provider's clock
+        provider_stream._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[
+                    SpeechData(
+                        language="en",
+                        text="hello",
+                        start_time=start,
+                        end_time=end,
+                        words=[TimedString("hello", start_time=start, end_time=end)],
+                    )
+                ],
+                speech_start_time=start,
+                speech_end_time=end,
+            )
+        )
+
+    events = [await asyncio.wait_for(anext(stream), 1.0) for _ in range(2)]
+    # the speech bounds are on the wall clock, where the audio was captured
+    assert [
+        (ev.speech_start_time - first_audio_at, ev.speech_end_time - first_audio_at)
+        for ev in events
+    ] == [pytest.approx((0.5, 0.8), abs=1e-3), pytest.approx((6.5, 6.8), abs=1e-3)]
+    received = [ev.alternatives[0] for ev in events]
+    assert [(alt.start_time, alt.end_time) for alt in received] == [
+        pytest.approx((30.5, 30.8)),
+        pytest.approx((30.0 + 6.5, 30.0 + 6.8)),
+    ]
+    assert [(alt.words[0].start_time, alt.words[0].end_time) for alt in received] == [
+        pytest.approx((30.5, 30.8)),
+        pytest.approx((30.0 + 6.5, 30.0 + 6.8)),
+    ]
+
+    await stream.aclose()
+    await adapter.aclose()
 
 
 async def test_stt_stream_fallback() -> None:

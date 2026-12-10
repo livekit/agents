@@ -662,8 +662,8 @@ class SpeechStream(stt.RecognizeStream):
         # once the server confirms the turn ended
         self._candidate: SpeechData | None = None
         self._speech_duration = 0.0
-        # outlives a reconnect on purpose: a fresh one would strand the bytes
-        # already taken off _input_ch but not yet big enough to send
+        # cleared on each connection: a partial chunk was read on the old connection's
+        # clock, and audio is not replayed on the next one
         self._audio_bstream = utils.audio.AudioByteStream(
             sample_rate=opts.audio.sample_rate,
             num_channels=opts.audio.num_channels,
@@ -855,10 +855,11 @@ class SpeechStream(stt.RecognizeStream):
             self._candidate = None
             self._turn_ended.clear()
             self._audio_sent = False
+            self._audio_bstream.clear()
 
             try:
                 ws = await self._connect_ws()
-                self._input_ch.restart_provider_clock()
+                self._restart_connection_clock()
                 drain_started.clear()
                 reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
@@ -891,11 +892,7 @@ class SpeechStream(stt.RecognizeStream):
             self._start_speaking()
 
             try:
-                current = build_speech_data(
-                    msg,
-                    language=self._opts.language,
-                    start_time_offset=self.start_time_offset,
-                )
+                current = build_speech_data(msg, language=self._opts.language)
             except (AttributeError, OverflowError, TypeError, ValueError) as e:
                 logger.warning(
                     "ignoring malformed Reson8 turn payload",

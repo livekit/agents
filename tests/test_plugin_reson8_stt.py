@@ -8,7 +8,6 @@ import json
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from typing import Protocol, cast, get_args
 
 import aiohttp
@@ -48,6 +47,8 @@ from livekit.plugins.reson8.stt import (
     TranscriptOptions,
     TurnOptions,
 )
+
+from .fake_stt import attach_provider_audio_channels
 
 pytestmark = pytest.mark.unit
 
@@ -117,10 +118,9 @@ def offline_stream() -> SpeechStream:
     stream._final_response_required = asyncio.Event()
     stream._candidate = None
     stream._turn_ended = asyncio.Event()
-    stream._input_ch = SimpleNamespace(start_time_offset=0.0)  # type: ignore[assignment]
     stream._on_provider_progress = None
     stream._speech_duration = 0.0
-    stream._event_ch = FakeChan()  # type: ignore[assignment]
+    attach_provider_audio_channels(stream)
     return stream
 
 
@@ -688,14 +688,14 @@ def test_build_speech_data_timings_and_confidence() -> None:
             {"text": "there", "confidence": 0.97},
         ],
     }
-    data = build_speech_data(msg, language="en", start_time_offset=2.0)
+    data = build_speech_data(msg, language="en")
 
-    assert (data.start_time, data.end_time) == (pytest.approx(3.0), pytest.approx(3.5))
+    assert (data.start_time, data.end_time) == (pytest.approx(1.0), pytest.approx(1.5))
     assert data.confidence == pytest.approx(0.98)
     assert data.words is not None
     hi, there = data.words
     assert hi == "hi"
-    assert (hi.start_time, hi.end_time) == (pytest.approx(3.0), pytest.approx(3.2))
+    assert (hi.start_time, hi.end_time) == (pytest.approx(1.0), pytest.approx(1.2))
     assert hi.confidence == pytest.approx(0.99)
     assert there.start_time is NOT_GIVEN
 
@@ -1246,10 +1246,11 @@ async def test_update_options_mid_turn_abandons_that_turn(
         await stream.aclose()
 
 
-async def test_a_reconnect_keeps_audio_that_has_not_been_sent_yet(
-    reson8_server: StartServer, client_session: aiohttp.ClientSession
+@pytest.mark.parametrize("audio_after", [True, False], ids=["next-frame", "flush-only"])
+async def test_a_reconnect_drops_the_partial_chunk_the_old_connection_read(
+    reson8_server: StartServer, client_session: aiohttp.ClientSession, audio_after: bool
 ) -> None:
-    """A partial 100ms chunk already taken off the input must survive the redial."""
+    """Audio is not replayed: the new connection's clock starts at the next frame it reads."""
     server = await reson8_server()
     stream = _stt(server.base_url, client_session).stream(conn_options=NO_RETRY)
 
@@ -1261,13 +1262,14 @@ async def test_a_reconnect_keeps_audio_that_has_not_been_sent_yet(
 
         stream.update_options(language="de")
         await _until(lambda: server.connections == 2)
-        stream.push_frame(_frame(samples=800))
+        if audio_after:
+            stream.push_frame(_frame(samples=800))
         stream.flush()
         await _until(lambda: bool(server.text))
     finally:
         await stream.aclose()
 
-    assert sum(len(chunk) for chunk in server.audio) == 800 * 2 * 2
+    assert sum(len(chunk) for chunk in server.audio) == (800 * 2 if audio_after else 0)
 
 
 async def test_a_dropped_socket_closes_out_the_open_turn(

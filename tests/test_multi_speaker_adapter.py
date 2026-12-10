@@ -1,10 +1,4 @@
-"""MultiSpeakerAdapter delegation contract and primary speaker detection.
-
-The adapter wraps another STT and inherits its ``capabilities`` wholesale, so the framework
-treats it as if it were the wrapped recognizer: it pushes keyterms and conversation items to
-it, prewarms it, and reads ``model``/``provider`` off it for metrics. Every one of those has
-to reach the wrapped STT, otherwise the capability the adapter advertises is a no-op.
-"""
+"""Verify adapter delegation and primary-speaker detection."""
 
 from __future__ import annotations
 
@@ -33,12 +27,11 @@ from livekit.agents.stt.multi_speaker_adapter import (
     _PrimarySpeakerDetector,
 )
 from livekit.agents.stt.stt import RecognitionUsage
-from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr, TimedString
+from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import AudioBuffer
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.keyterm_detection import KeytermDetector
 
-from .fake_stt import FakeSTT
 from .test_transcription_delay_anchor import _make_recognition
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -250,86 +243,10 @@ async def test_mixed_speaker_turn_ends_after_suppressed_final(timed_endpoint: bo
         await adapter.aclose()
 
 
-@pytest.mark.no_concurrent
-@pytest.mark.parametrize("declared_offset", [None, 7.0])
-async def test_output_timeline_preserves_speaker_detection_and_shared_endpoints(
-    monkeypatch: pytest.MonkeyPatch, declared_offset: float | None
-) -> None:
-    now = 1000.0
-    monkeypatch.setattr(time, "time", lambda: now)
-    inner = FakeSTT()
-    inner.capabilities.diarization = True
-    adapter = MultiSpeakerAdapter(stt=inner)
-    stream = adapter.stream()
-    if declared_offset is not None:
-        stream.start_time_offset = declared_offset
-    wrapped = await asyncio.wait_for(inner.stream_ch.recv(), 1.0)
-
-    try:
-        for turn, speaker in enumerate(("A", "B")):
-            # A new connection restarts provider time; caller audio stays contiguous.
-            wrapped._input_ch.restart_provider_clock()
-            now = 1021.0 + turn
-            volume = 1000 if turn == 0 else 100
-            stream.push_frame(
-                rtc.AudioFrame(
-                    data=volume.to_bytes(2, "little", signed=True) * 16000,
-                    sample_rate=16000,
-                    num_channels=1,
-                    samples_per_channel=16000,
-                )
-            )
-            async with asyncio.timeout(1.0):
-                while wrapped._input_ch._first_frame_at != 1020.0 + turn:
-                    await asyncio.sleep(0)
-
-            word = TimedString(
-                "hello",
-                start_time=float(turn),
-                end_time=turn + 0.6,
-                start_time_offset=wrapped.start_time_offset,
-                confidence=0.9,
-                speaker_id=speaker,
-            )
-            data = SpeechData(
-                language="en",
-                text="hello",
-                speaker_id=speaker,
-                start_time=float(turn),
-                end_time=turn + 0.6,
-                words=[word, TimedString("untimed")],
-            )
-            offset = 20.0 + declared_offset if declared_offset is not None else 0.0
-            for event_type in (SpeechEventType.FINAL_TRANSCRIPT, SpeechEventType.END_OF_SPEECH):
-                wrapped._event_ch.send_nowait(
-                    SpeechEvent(
-                        type=event_type,
-                        alternatives=[data, SpeechData(language="en", text="")],
-                        speech_start_time=1020.0 + turn,
-                        speech_end_time=1020.6 + turn,
-                    )
-                )
-                event = await asyncio.wait_for(stream.__anext__(), 1.0)
-                output = event.alternatives[0]
-                assert output.start_time == pytest.approx(turn + offset)
-                assert output.end_time == pytest.approx(turn + 0.6 + offset)
-                assert output.is_primary_speaker == (speaker == "A")
-                assert event.speech_start_time == 1020.0 + turn
-                assert event.speech_end_time == 1020.6 + turn
-                assert event.alternatives[1].start_time == event.alternatives[1].end_time == 0.0
-                assert output.words is not None
-                assert output.words[0].start_time == pytest.approx(turn + offset)
-                assert output.words[0].end_time == pytest.approx(turn + 0.6 + offset)
-                assert output.words[0].start_time_offset == pytest.approx(turn + offset)
-                assert output.words[0].confidence == 0.9
-                assert output.words[0].speaker_id == speaker
-                assert output.words[1].start_time is NOT_GIVEN
-                assert output.words[1].end_time is NOT_GIVEN
-                assert output.words[1].start_time_offset is NOT_GIVEN
-                assert data.end_time == word.end_time == turn + 0.6
-    finally:
-        await stream.aclose()
-        await adapter.aclose()
+def test_adapter_forwards_remapped_timestamps_without_a_second_remap() -> None:
+    adapter, wrapped = _adapter()
+    assert wrapped.requires_timestamp_translation is True
+    assert adapter.requires_timestamp_translation is False
 
 
 def test_keyterms_reach_the_wrapped_stt() -> None:
@@ -542,3 +459,212 @@ def test_detect_primary_disabled_keeps_primary_unset() -> None:
     detector = _detector(detect_primary_speaker=False)
     _push_speech(detector, "A", amplitude=3000, start_time=0.0)
     assert detector._primary_speaker is None
+
+
+class _DiarizedStream(RecognizeStream):
+    """Reads its input; the test sends the provider's events."""
+
+    async def _run(self) -> None:
+        async for _ in self._input_ch:
+            pass
+
+
+class _DiarizedSTT(_RecordingSTT):
+    def __init__(self) -> None:
+        super().__init__()
+        self.streams: list[_DiarizedStream] = []
+
+    def stream(
+        self,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = _CONN,
+    ) -> RecognizeStream:
+        self.streams.append(_DiarizedStream(stt=self, conn_options=conn_options))
+        return self.streams[-1]
+
+
+class _CaptureClock:
+    """Drive the wall and monotonic clocks by hand, so capture times don't depend on how
+    accurately the event loop sleeps (with ``--real-time`` it sleeps on the real clock)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, wall_step: float = 0.0) -> None:
+        self.now = 1000.0
+        self.wall_step = wall_step  # added to the wall clock only
+        monkeypatch.setattr(time, "time", lambda: self.now + self.wall_step)
+        monkeypatch.setattr(time, "perf_counter", lambda: self.now)
+
+    async def push(self, stream: RecognizeStream, frame: rtc.AudioFrame) -> None:
+        """Push a frame when its capture ends."""
+        self.now += frame.duration
+        stream.push_frame(frame)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("gap", [0.0, 5.0])
+@pytest.mark.parametrize("start_time_offset", [None, 5.0])
+async def test_primary_speaker_follows_the_audio_across_input_gaps(
+    gap: float, start_time_offset: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detect speakers across input gaps while preserving forwarded timestamps."""
+    clock = _CaptureClock(monkeypatch)
+    provider = _DiarizedSTT()
+    adapter = MultiSpeakerAdapter(stt=provider, suppress_background_speaker=True)
+    stream = adapter.stream(conn_options=_CONN)
+    if start_time_offset is not None:
+        stream.start_time_offset = start_time_offset
+    # the timeline begins `start_time_offset` ago, or with the first audio
+    timeline_started_at = time.time() - (start_time_offset or 0.0)
+    captured_at: list[float] = []  # timeline time of the start of each second of audio
+
+    async def push_second(amplitude: int) -> None:
+        captured_at.append(time.time() - timeline_started_at)
+        for _ in range(10):
+            await clock.push(
+                stream,
+                rtc.AudioFrame(
+                    data=amplitude.to_bytes(2, "little", signed=True) * 1600,
+                    sample_rate=16000,
+                    num_channels=1,
+                    samples_per_channel=1600,
+                ),
+            )
+        clock.now += gap
+
+    async def recognize(speaker_id: str, second: int) -> SpeechData:
+        """The provider's final for speech in ``second`` of the audio it received."""
+        provider.streams[0]._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[_speech_data(speaker_id, second + 0.1, second + 0.8)],
+                speech_end_time=second + 0.8,
+            )
+        )
+        event = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+        assert event.type == SpeechEventType.FINAL_TRANSCRIPT
+        if event.alternatives[0].text:
+            # the provider's stream placed the end of speech on the wall clock, once
+            assert event.speech_end_time == pytest.approx(
+                timeline_started_at + captured_at[second] + 0.8, rel=0, abs=1e-3
+            )
+        else:
+            assert event.speech_end_time is None  # the final of a suppressed speaker
+        return event.alternatives[0]
+
+    try:
+        # the provider receives 4s of audio: speaker A twice, a louder B, a quiet C
+        for amplitude in (1000, 1000, 3000, 100):
+            await push_second(amplitude)
+        await asyncio.wait_for(_wait_until_read(provider, 4.0), timeout=1.0)
+
+        for second in (0, 1):
+            first = await recognize("A", second)
+            assert first.is_primary_speaker
+            assert first.start_time == pytest.approx(captured_at[second] + 0.1, abs=1e-3)
+            assert first.end_time == pytest.approx(captured_at[second] + 0.8, abs=1e-3)
+
+        louder = await recognize("B", 2)
+        assert louder.is_primary_speaker
+        assert louder.text == "hello"
+        assert louder.start_time == pytest.approx(captured_at[2] + 0.1, abs=1e-3)
+        assert louder.end_time == pytest.approx(captured_at[2] + 0.8, abs=1e-3)
+        assert captured_at[2] == pytest.approx((start_time_offset or 0.0) + 2 * (1 + gap), abs=1e-6)
+
+        # a speaker that is not louder stays in the background, and is suppressed
+        quiet = await recognize("C", 3)
+        assert quiet.text == ""
+        assert (await recognize("A", 1)).text == ""
+    finally:
+        await stream.aclose()
+        await adapter.aclose()
+
+
+async def test_primary_speaker_is_measured_on_audio_pushed_in_a_burst() -> None:
+    """Audio that arrives at once has no session time of its own, but the detector still
+    measures it: a louder speaker in a burst becomes primary."""
+    provider = _DiarizedSTT()
+    adapter = MultiSpeakerAdapter(stt=provider)
+    stream = adapter.stream(conn_options=_CONN)
+
+    def second_of(amplitude: int) -> list[rtc.AudioFrame]:
+        return [
+            rtc.AudioFrame(
+                data=amplitude.to_bytes(2, "little", signed=True) * 1600,
+                sample_rate=16000,
+                num_channels=1,
+                samples_per_channel=1600,
+            )
+            for _ in range(10)
+        ]
+
+    async def recognize(speaker_id: str, second: int) -> SpeechData:
+        provider.streams[0]._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[_speech_data(speaker_id, second + 0.2, second + 0.8)],
+            )
+        )
+        return (await asyncio.wait_for(stream.__anext__(), timeout=1.0)).alternatives[0]
+
+    try:
+        for frame in second_of(1000):  # speaker A, live
+            await asyncio.sleep(0.1)
+            stream.push_frame(frame)
+        for frame in second_of(3000):  # a louder speaker B, pushed at once
+            stream.push_frame(frame)
+        await asyncio.wait_for(_wait_until_read(provider, 2.0), timeout=1.0)
+
+        assert (await recognize("A", 0)).is_primary_speaker
+        louder = await recognize("B", 1)
+        assert louder.is_primary_speaker
+        # the burst shares the time it was pushed at
+        assert louder.start_time == pytest.approx(louder.end_time, abs=1e-3)
+    finally:
+        await stream.aclose()
+        await adapter.aclose()
+
+
+async def _wait_until_read(provider: _DiarizedSTT, duration: float) -> None:
+    while not provider.streams or provider.streams[0]._session_clock.dequeued_duration < (
+        duration - 1e-6
+    ):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("step", [3600.0, -3600.0])
+async def test_adapter_places_results_on_its_timeline_across_a_wall_clock_step(
+    step: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wrapped stream reports stream positions; the adapter places them on its timeline."""
+    clock = _CaptureClock(monkeypatch)
+    provider = _DiarizedSTT()
+    adapter = MultiSpeakerAdapter(stt=provider)
+    stream = adapter.stream(conn_options=_CONN)
+    stream.start_time_offset = 30.0
+    session_start = stream._session_clock.session_start
+    assert session_start is not None
+
+    clock.wall_step = step
+    try:
+        frame = rtc.AudioFrame(
+            data=b"\x00\x00" * 1600, sample_rate=16000, num_channels=1, samples_per_channel=1600
+        )
+        for _ in range(10):
+            await clock.push(stream, frame)
+        wrapped = provider.streams[0]
+        await asyncio.wait_for(_wait_until_read(provider, 1.0), timeout=1.0)
+
+        assert wrapped._emits_stream_positions
+        assert stream._session_clock.session_start is session_start
+        wrapped._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[_speech_data("A", 0.2, 0.8)],
+            )
+        )
+        placed = (await asyncio.wait_for(stream.__anext__(), timeout=1.0)).alternatives[0]
+        assert (placed.start_time, placed.end_time) == pytest.approx((30.2, 30.8), rel=0, abs=1e-6)
+    finally:
+        await stream.aclose()

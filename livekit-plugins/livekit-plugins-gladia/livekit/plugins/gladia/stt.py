@@ -831,7 +831,7 @@ class SpeechStream(stt.SpeechStream):
                 self._ws = ws
                 self._drain_started.clear()
                 logger.info("connected to Gladia", extra={"request_id": self._request_id})
-                self._input_ch.restart_provider_clock()
+                self._restart_connection_clock()
 
                 try:
                     reconnect = await self._run_connection_tasks(
@@ -975,16 +975,15 @@ class SpeechStream(stt.SpeechStream):
 
                 speech_data = stt.SpeechData(
                     language=language,
-                    start_time=utterance.get("start", 0) + self.start_time_offset,
-                    end_time=utterance.get("end", 0) + self.start_time_offset,
+                    start_time=utterance.get("start", 0),
+                    end_time=utterance.get("end", 0),
                     confidence=utterance.get("confidence", 1.0),
                     text=text,
                     words=[
                         TimedString(
                             text=word.get("word", ""),
-                            start_time=word.get("start", 0) + self.start_time_offset,
-                            end_time=word.get("end", 0) + self.start_time_offset,
-                            start_time_offset=self.start_time_offset,
+                            start_time=word.get("start", 0),
+                            end_time=word.get("end", 0),
                         )
                         for word in words
                     ],
@@ -1060,16 +1059,15 @@ class SpeechStream(stt.SpeechStream):
                         if original_language
                         else None,
                         source_texts=[original_text or ""] if original_language else None,
-                        start_time=translated_utterance.get("start", 0) + self.start_time_offset,
-                        end_time=translated_utterance.get("end", 0) + self.start_time_offset,
+                        start_time=translated_utterance.get("start", 0),
+                        end_time=translated_utterance.get("end", 0),
                         confidence=translated_utterance.get("confidence", 1.0),
                         text=translated_text,  # Use the translated text
                         words=[
                             TimedString(
                                 text=word.get("word", ""),
-                                start_time=word.get("start", 0) + self.start_time_offset,
-                                end_time=word.get("end", 0) + self.start_time_offset,
-                                start_time_offset=self.start_time_offset,
+                                start_time=word.get("start", 0),
+                                end_time=word.get("end", 0),
                             )
                             for word in words
                         ],
@@ -1095,7 +1093,7 @@ class SpeechStream(stt.SpeechStream):
                                     stt.SpeechData(
                                         language=LanguageCode(original_language),
                                         text="",
-                                        end_time=end_time + self.start_time_offset,
+                                        end_time=end_time,
                                     )
                                 ]
                                 if end_time > 0

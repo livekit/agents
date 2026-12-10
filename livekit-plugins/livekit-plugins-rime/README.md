@@ -98,21 +98,24 @@ initial speech frames in `START_OF_SPEECH` and subsequent new frames in
 again. `flush()` drains the segment and resets the detector; `end_input()` also
 finishes an active utterance. `aclose()` cancels it without creating a final.
 
-Options and merged session keyterms are captured at each utterance start.
-Speech in progress has no overall deadline. After the audio of an utterance ends,
-`stt_conn_options.final_response_timeout` (10 seconds by default) limits the wait
-for its final transcript. Live audio is never
+Options and merged session keyterms are read when an utterance's request starts.
+An utterance waiting for an earlier request uses the options in effect then.
+Speech in progress has no overall deadline. Once all of an utterance's audio is
+queued for its request, `stt_conn_options.final_response_timeout` (10 seconds by
+default) limits the wait for its final transcript; each request has its own. More
+than 10 seconds of utterance audio the SDK has not taken fails the stream. Live
+audio is never
 replayed automatically, regardless of `max_retry`. SDK errors retain the request
-ID without including provider messages. Later utterances upload while earlier
-requests finish. Speech boundaries and transcripts are published together in
+ID without including provider messages. Utterances are transcribed one at a time;
+later utterances wait until the previous request finishes. More than 10 seconds of
+waiting speech also fails the stream, as does a VAD error.
+Speech boundaries and transcripts are published together in
 utterance order: start, interim updates, final transcript, then end. The end event
 waits for successful transcription; its timestamp still reflects when speech ended.
-While waiting to publish, only the latest cumulative interim snapshot is retained
-per utterance. Supply a VAD to `AgentSession` as shown above for immediate speech
+Supply a VAD to `AgentSession` as shown above for immediate speech
 activity and interruption detection while STT events await earlier results.
-Pending upload audio is bounded to ten seconds across all requests, and at most eight utterances may await completion/publication;
-overflow fails explicitly. SDK/service duration and size limits still
-apply. The caller retains ownership of the supplied VAD.
+SDK/service duration and size limits still apply. The caller retains ownership of
+the supplied VAD.
 
 ## Streaming WebSocket v1 API
 

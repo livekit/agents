@@ -388,7 +388,7 @@ class SpeechStream(stt.SpeechStream):
                     logger.exception("failed to process simplismart message")
 
         ws = await self._connect_ws()
-        self._input_ch.restart_provider_clock()
+        self._restart_connection_clock()
         try:
             await self._send_initial_config(ws)
             await self._run_connection_tasks(

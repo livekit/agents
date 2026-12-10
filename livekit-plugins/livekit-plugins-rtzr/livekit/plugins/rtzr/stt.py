@@ -262,7 +262,7 @@ class SpeechStream(stt.RecognizeStream):
                         "RTZR WebSocket cleanup failed",
                         extra={"error_type": type(error).__name__},
                     )
-            self._input_ch.restart_provider_clock()
+            self._restart_connection_clock()
 
     async def _run_connection(
         self, ws: aiohttp.ClientWebSocketResponse, first_frame: rtc.AudioFrame
@@ -351,9 +351,8 @@ class SpeechStream(stt.RecognizeStream):
         return [
             TimedString(
                 text=w.get("text", ""),
-                start_time=w.get("start_at", 0) / 1000.0 + self.start_time_offset,
-                end_time=(w.get("start_at", 0) + w.get("duration", 0)) / 1000.0
-                + self.start_time_offset,
+                start_time=w.get("start_at", 0) / 1000.0,
+                end_time=(w.get("start_at", 0) + w.get("duration", 0)) / 1000.0,
             )
             for w in words
         ]
@@ -405,8 +404,8 @@ class SpeechStream(stt.RecognizeStream):
                     stt.SpeechData(
                         text=text,
                         language=self._opts.language,
-                        start_time=start_time + self.start_time_offset,
-                        end_time=start_time + duration + self.start_time_offset,
+                        start_time=start_time,
+                        end_time=start_time + duration,
                         words=self._parse_words(words) if words else None,
                         confidence=alternative.get("confidence", 0.0),
                     )
@@ -418,9 +417,7 @@ class SpeechStream(stt.RecognizeStream):
             end_alternatives = []
             # Utterance duration includes endpointing silence; word times exclude it.
             if words and words[-1].get("duration", 0) > 0:
-                end_time = (
-                    words[-1].get("start_at", 0) + words[-1]["duration"]
-                ) / 1000.0 + self.start_time_offset
+                end_time = (words[-1].get("start_at", 0) + words[-1]["duration"]) / 1000.0
                 end_alternatives = [replace(events[-1].alternatives[0], end_time=end_time)]
             events.append(
                 stt.SpeechEvent(

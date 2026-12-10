@@ -96,7 +96,8 @@ class FallbackAdapter(
                 keyterms=any(t.capabilities.keyterms for t in stt),
                 chat_context=any(t.capabilities.chat_context for t in stt),
                 manual_flush=all(t.capabilities.manual_flush for t in stt),
-            )
+            ),
+            requires_timestamp_translation=False,
         )
 
         self._stt_instances = stt
@@ -138,6 +139,10 @@ class FallbackAdapter(
             instance.capabilities.manual_flush for instance in self._stt_instances
         )
         return self._capabilities
+
+    @property
+    def _supports_stream_positions(self) -> bool:
+        return all(instance._supports_stream_positions for instance in self._stt_instances)
 
     @property
     def model(self) -> str:
@@ -378,16 +383,7 @@ class FallbackRecognizeStream(RecognizeStream):
             logger.error("all STTs are unavailable, retrying")
 
         main_stream: RecognizeStream | None = None
-        # the leg that continues this stream's timeline; a leg created before the timeline
-        # has a start is seeded when its first frame is forwarded
-        seeded_stream: RecognizeStream | None = None
         forward_input_task: asyncio.Task[None] | None = None
-
-        def _seed(stream: RecognizeStream) -> None:
-            nonlocal seeded_stream
-            if (origin := self._input_ch.input_started_at) is not None:
-                stream.start_time_offset = time.time() - origin
-                seeded_stream = stream
 
         async def _forward_input_task() -> None:
             async for data in self._input_ch:
@@ -403,8 +399,6 @@ class FallbackRecognizeStream(RecognizeStream):
                 if main_stream is not None:
                     try:
                         if isinstance(data, rtc.AudioFrame):
-                            if main_stream is not seeded_stream:
-                                _seed(main_stream)
                             main_stream.push_frame(data)
                         elif isinstance(data, self._FlushSentinel):
                             main_stream.flush()
@@ -432,7 +426,12 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
                     self._main_stream = main_stream
                     main_stream._on_provider_progress = self._mark_provider_progress
-                    _seed(main_stream)
+                    # The leg reports stream positions from the next frame this stream reads,
+                    # and this stream's clock, which saw when the audio arrived, maps them to
+                    # the session timeline. A leg that reports session times is forwarded as is.
+                    positions = stt._supports_stream_positions
+                    if positions:
+                        main_stream._emit_stream_positions(self._session_clock.dequeued_duration)
 
                     if forward_input_task is None or forward_input_task.done():
                         forward_input_task = asyncio.create_task(_forward_input_task())
@@ -444,6 +443,8 @@ class FallbackRecognizeStream(RecognizeStream):
                                 if should_set_active:
                                     should_set_active = False
                                     self._fallback_adapter._active_instance = stt
+                                if positions and not self._emits_stream_positions:
+                                    ev = self._session_clock.translate_event_timestamps(ev)
                                 self._event_ch.send_nowait(ev)
 
                     except asyncio.TimeoutError:

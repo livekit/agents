@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -13,13 +13,7 @@ from livekit import rtc
 from .. import utils
 from ..language import LanguageCode
 from ..log import logger
-from ..types import (
-    DEFAULT_API_CONNECT_OPTIONS,
-    NOT_GIVEN,
-    APIConnectOptions,
-    NotGivenOr,
-    TimedString,
-)
+from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
 from ..utils.audio import AudioByteStream
 from .stt import STT, RecognizeStream, SpeechData, SpeechEvent, SpeechEventType
 
@@ -58,7 +52,7 @@ class MultiSpeakerAdapter(STT):
         if not stt.capabilities.diarization:
             raise ValueError("MultiSpeakerAdapter needs STT with diarization capability")
 
-        super().__init__(capabilities=stt.capabilities)
+        super().__init__(capabilities=stt.capabilities, requires_timestamp_translation=False)
         self._stt = stt
 
         self._detect_primary = detect_primary_speaker
@@ -76,6 +70,10 @@ class MultiSpeakerAdapter(STT):
     @property
     def wrapped_stt(self) -> STT:
         return self._stt
+
+    @property
+    def _supports_stream_positions(self) -> bool:
+        return self._stt._supports_stream_positions
 
     @property
     def model(self) -> str:
@@ -141,6 +139,11 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
             background_format=stt._background_format,
         )
 
+    def _emit_stream_positions(self, start_position: float) -> None:
+        super()._emit_stream_positions(start_position)
+        # the detector measures audio at this stream's positions
+        self._detector._pushed_duration = start_position
+
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SpeechEvent]) -> None:
         # the wrapped stream already reports usage for this audio and the adapter re-emits it,
         # so measuring the forwarded events here would count every recognition twice. the
@@ -166,46 +169,8 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
             async for ev in stream:
                 updated_ev = self._detector.on_stt_event(ev)
                 if updated_ev is not None:
-                    origin = self._input_ch.input_started_at
-                    inner_origin = stream._input_ch.input_started_at
-                    if origin is not None and inner_origin is not None and inner_origin != origin:
-                        # RMS lookup uses audio-relative times. Translate only the output,
-                        # copying data that the provider may share between FINAL and EOS.
-                        offset = inner_origin - origin
-                        updated_ev = replace(
-                            updated_ev,
-                            alternatives=[
-                                replace(
-                                    alt,
-                                    start_time=alt.start_time + offset
-                                    if alt.start_time != 0 or alt.end_time > 0
-                                    else alt.start_time,
-                                    end_time=alt.end_time + offset
-                                    if alt.end_time > 0
-                                    else alt.end_time,
-                                    words=[
-                                        TimedString(
-                                            word,
-                                            start_time=word.start_time + offset
-                                            if utils.is_given(word.start_time)
-                                            else NOT_GIVEN,
-                                            end_time=word.end_time + offset
-                                            if utils.is_given(word.end_time)
-                                            else NOT_GIVEN,
-                                            start_time_offset=word.start_time_offset + offset
-                                            if utils.is_given(word.start_time_offset)
-                                            else NOT_GIVEN,
-                                            confidence=word.confidence,
-                                            speaker_id=word.speaker_id,
-                                        )
-                                        for word in alt.words
-                                    ]
-                                    if alt.words is not None
-                                    else None,
-                                )
-                                for alt in updated_ev.alternatives
-                            ],
-                        )
+                    if positions and not self._emits_stream_positions:
+                        updated_ev = self._session_clock.translate_event_timestamps(updated_ev)
                     self._event_ch.send_nowait(updated_ev)
                 elif ev.type == SpeechEventType.FINAL_TRANSCRIPT:
                     # send an empty final transcript to clear the interim results
@@ -218,6 +183,12 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
 
         stream = self._wrapped_stt.stream(language=self._language, conn_options=self._conn_options)
         stream._on_provider_progress = self._mark_provider_progress
+        # The wrapped stream reports stream positions: the detector measures the audio at
+        # them, and this stream's clock, which saw when the audio arrived, maps them to the
+        # session timeline. A stream that reports session times itself is forwarded as is.
+        positions = self._wrapped_stt._supports_stream_positions
+        if positions:
+            stream._emit_stream_positions(self._session_clock.dequeued_duration)
         tasks = [
             asyncio.create_task(
                 _forward_input(stream), name="DiarizationAdapterWrapper.forward_input"
@@ -274,6 +245,8 @@ class _PrimarySpeakerDetector:
     ):
         """Primary speaker detector. It detects the primary speaker based on RMS,
         formats the primary and background speakers separately, or suppresses the background speaker.
+
+        Event times are stream positions: the audio duration pushed before them.
 
         Args:
             detect_primary_speaker (bool, optional): Whether to detect primary speaker. Defaults to True.
