@@ -7,11 +7,14 @@ import functools
 import inspect
 import json
 import types
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
+
+from livekit import rtc
 
 from .. import inference, llm
 from ..llm import utils as llm_utils
@@ -31,11 +34,22 @@ from ..utils.misc import is_given
 
 if TYPE_CHECKING:
     from ..voice.agent_session import AgentSession
-    from ..voice.events import ConversationItemAddedEvent, UserInputTranscribedEvent
+    from ..voice.events import (
+        ConversationItemAddedEvent,
+        UserInputTranscribedEvent,
+        UserStateChangedEvent,
+    )
 
 GuardrailHook = Literal["user_turn", "agent_sentence", "agent_turn"]
 GuardrailInput = Literal["turn", "history"]
 GuardrailOnError = Literal["allow", "block"]
+
+# the session reports speech a little after it starts: the turn's recording keeps this much
+# audio from before, so the first word isn't cut
+_TURN_AUDIO_PREROLL = 0.5
+# the longest recording a user turn sends to an audio decision model; a longer turn keeps
+# its end, the audio closest to the reply
+_MAX_TURN_AUDIO = 60.0
 
 
 @dataclass(frozen=True)
@@ -160,6 +174,64 @@ class _EagerEvaluation:
     task: asyncio.Task[DecisionResponse]
 
 
+@dataclass
+class _UserTurn:
+    """What the guardrail collected for a user turn that ended (see ``_take_turn``)."""
+
+    eager: dict[int, _EagerEvaluation]
+    audio: rtc.AudioFrame | None = None  # the user's speech, for an audio decision model
+
+    def cancel(self) -> None:
+        """Cancel the eager evaluations the checks didn't reuse."""
+        for eager in self.eager.values():
+            eager.task.cancel()
+
+
+class _TurnRecording:
+    """The user's audio for the turn in progress.
+
+    Before the user starts speaking, only the last ``_TURN_AUDIO_PREROLL`` seconds are
+    kept. From speech start to the end of the turn, everything is kept, up to the last
+    ``_MAX_TURN_AUDIO`` seconds.
+    """
+
+    def __init__(self) -> None:
+        self._frames: deque[rtc.AudioFrame] = deque()
+        self._duration = 0.0
+        self._recording = False
+
+    def push(self, frame: rtc.AudioFrame) -> None:
+        if self._frames and (
+            self._frames[0].sample_rate != frame.sample_rate
+            or self._frames[0].num_channels != frame.num_channels
+        ):
+            # the input changed format: frames of both can't be combined into one recording
+            self._frames.clear()
+            self._duration = 0.0
+        self._frames.append(frame)
+        self._duration += frame.duration
+        limit = _MAX_TURN_AUDIO if self._recording else _TURN_AUDIO_PREROLL
+        while len(self._frames) > 1 and self._duration - self._frames[0].duration >= limit:
+            self._duration -= self._frames.popleft().duration
+
+    def start(self) -> None:
+        self._recording = True
+
+    def peek(self) -> rtc.AudioFrame | None:
+        """The turn's audio so far, or None if the user hasn't started speaking."""
+        if not self._recording or not self._frames:
+            return None
+        return rtc.combine_audio_frames(list(self._frames))
+
+    def take(self) -> rtc.AudioFrame | None:
+        """The turn's audio, and start the next turn empty."""
+        audio = self.peek()
+        self._frames.clear()
+        self._duration = 0.0
+        self._recording = False
+        return audio
+
+
 class DecisionGuardrail:
     """Runs decision-model checks on a session and lets them block or steer replies.
 
@@ -169,7 +241,7 @@ class DecisionGuardrail:
     - :meth:`on_user_turn` runs before the agent replies to a user turn. Its handlers can
       return :class:`BlockResponse` (no reply for this turn) or :class:`SteerResponse`
       (extra instructions for this reply, tools to run before it, or a tool the LLM has to
-      call).
+      call). With a decision model that takes audio, it also hears the user's speech.
     - :meth:`on_agent_sentence` runs on each sentence of the agent's reply before it is
       spoken. Its handlers can return :class:`BlockResponse` to stop the reply at that sentence.
     - :meth:`on_agent_turn` runs on each complete agent message. It can't change anything.
@@ -222,8 +294,12 @@ class DecisionGuardrail:
         self._eager: dict[int, _EagerEvaluation] = {}
         self._warned_rt_turn_detection = False
         self._warned_empty_turn = False
+        self._warned_no_audio = False
+        # the user's speech, sent to on_user_turn checks when the model takes audio
+        self._recording = _TurnRecording()
 
         session.on("user_input_transcribed", self._on_user_input_transcribed)
+        session.on("user_state_changed", self._on_user_state_changed)
         session.on("conversation_item_added", self._on_conversation_item_added)
         session._guardrail = self
 
@@ -244,6 +320,11 @@ class DecisionGuardrail:
 
         Spoken turns and typed ones are checked: any ``generate_reply(user_input=...)``
         or ``run(user_input=...)`` counts as a user turn, whoever wrote the text.
+
+        When the model takes audio (``"audio"`` in ``capabilities.input_modalities``), a
+        spoken turn also sends the user's speech, from shortly before the user started
+        speaking to the end of the turn, at most the last 60 seconds. A typed turn has
+        no audio: a model that takes only audio can't check it, so ``on_error`` applies.
 
         Args:
             decisions: Evaluated together in one request.
@@ -366,11 +447,11 @@ class DecisionGuardrail:
             return
         self._closed = True
         self._session.off("user_input_transcribed", self._on_user_input_transcribed)
+        self._session.off("user_state_changed", self._on_user_state_changed)
         self._session.off("conversation_item_added", self._on_conversation_item_added)
         if self._session._guardrail is self:
             self._session._guardrail = None
-        for eager in self._take_turn().values():
-            eager.task.cancel()
+        self._take_turn().cancel()
         # on_agent_turn checks of the last replies still report: each one ends within its
         # timeout, so the close waits for them rather than cancelling them
         if pending := list(self._tasks):
@@ -394,6 +475,11 @@ class DecisionGuardrail:
     ) -> None:
         if inspect.iscoroutinefunction(handler):
             raise TypeError("guardrail handlers must be synchronous functions")
+        if hook != "user_turn" and "text" not in self._model.capabilities.input_modalities:
+            # these hooks send the agent's text only: every evaluation would fail
+            raise ValueError(
+                f"on_{hook} checks send text, and this decision model takes only audio"
+            )
         self._validate(decisions)
         self._checks.append(
             _Check(
@@ -436,16 +522,34 @@ class DecisionGuardrail:
             ]
         return [check for check in self._checks if check.enabled and check.hook == hook]
 
-    def _take_turn(self) -> dict[int, _EagerEvaluation]:
-        """End the user turn in progress and hand over its eager evaluations.
+    def _take_turn(self) -> _UserTurn:
+        """End the user turn in progress and hand over its eager evaluations and audio.
 
         Called as soon as the turn ends, before anything can return early, so the next
         turn always starts empty. The caller cancels whatever it doesn't reuse.
         """
-        eager = self._eager
+        turn = _UserTurn(eager=self._eager, audio=self._recording.take())
         self._eager = {}
         self._turn_text = ""
-        return eager
+        return turn
+
+    @property
+    def _takes_audio(self) -> bool:
+        return "audio" in self._model.capabilities.input_modalities
+
+    def _push_audio(self, frame: rtc.AudioFrame) -> None:
+        """Record the user's audio, as the session's STT receives it."""
+        if self._closed or not self._takes_audio or not self._checks_for("user_turn"):
+            return
+        self._recording.push(frame)
+
+    def _turn_audio(self) -> rtc.AudioFrame | None:
+        """The user turn's audio so far, for a model that takes audio."""
+        return self._recording.peek() if self._takes_audio else None
+
+    def _on_user_state_changed(self, ev: UserStateChangedEvent) -> None:
+        if ev.new_state == "speaking":
+            self._recording.start()
 
     def _on_user_input_transcribed(self, ev: UserInputTranscribedEvent) -> None:
         if self._closed or not ev.is_final or not ev.transcript:
@@ -465,6 +569,7 @@ class DecisionGuardrail:
             return
 
         self._turn_text = f"{self._turn_text} {ev.transcript}".strip()
+        audio = self._turn_audio()
         for check in eager_checks:
             # only the newest transcript matters: drop the evaluation still running
             if (previous := self._eager.get(id(check))) is not None:
@@ -482,7 +587,7 @@ class DecisionGuardrail:
                 chat_ctx.add_message(role="user", content=self._turn_text)
                 evaluate_input, input_text = chat_ctx, _format_transcript(chat_ctx)
             task = asyncio.ensure_future(
-                self._model.evaluate(input=evaluate_input, decisions=check.decisions)
+                self._model.evaluate(input=evaluate_input, decisions=check.decisions, audio=audio)
             )
             task.add_done_callback(_retrieve_exception)
             self._eager[id(check)] = _EagerEvaluation(
@@ -531,11 +636,12 @@ class DecisionGuardrail:
         item_id: str | None = None,
         evaluation: asyncio.Task[DecisionResponse] | None = None,
         validate_steer: Callable[[SteerResponse], None] | None = None,
+        audio: rtc.AudioFrame | None = None,
     ) -> _Verdict:
         failed: _Verdict = BlockResponse() if check.on_error == "block" else None
         if evaluation is None:
             evaluation = asyncio.ensure_future(
-                self._model.evaluate(input=evaluate_input, decisions=check.decisions)
+                self._model.evaluate(input=evaluate_input, decisions=check.decisions, audio=audio)
             )
         try:
             response = await asyncio.wait_for(evaluation, timeout=check.timeout)
@@ -623,6 +729,7 @@ class DecisionGuardrail:
         eager: dict[int, _EagerEvaluation],
         tool_ctx: llm.ToolContext,
         direct_tool_calls: bool,
+        audio: rtc.AudioFrame | None = None,
     ) -> BlockResponse | SteerResponse | None:
         """Run every ``on_user_turn`` check and combine their results.
 
@@ -633,11 +740,25 @@ class DecisionGuardrail:
             tool_ctx: The tools the reply will have, to check a :class:`SteerResponse`
                 against.
             direct_tool_calls: Whether the reply can run ``SteerResponse.tool_calls``.
+            audio: The user's speech for the turn, sent when the model takes audio. None
+                for a typed turn.
         """
         checks = self._checks_for("user_turn")
         if not checks:
             return None
-        if not (user_message.text_content or "").strip():
+        if not self._takes_audio:
+            audio = None
+        if audio is None and "text" not in self._model.capabilities.input_modalities:
+            # e.g. a typed turn: there is nothing the model can hear
+            if not self._warned_no_audio:
+                self._warned_no_audio = True
+                logger.warning(
+                    "on_user_turn guardrail checks got a turn without audio, applying "
+                    "on_error; the decision model takes only audio, so typed turns can't "
+                    "be checked"
+                )
+            return _combine([BlockResponse() if c.on_error == "block" else None for c in checks])
+        if audio is None and not (user_message.text_content or "").strip():
             # nothing to check: a realtime model without an STT, which transcribes the turn
             # itself after replying, or a typed message with no text, such as an image.
             # Classifying empty text would pass anything
@@ -684,6 +805,7 @@ class DecisionGuardrail:
                     input_text=transcript,
                     evaluation=evaluation,
                     validate_steer=validate_steer,
+                    audio=audio,
                 )
             )
         return _combine(list(await asyncio.gather(*pending)))

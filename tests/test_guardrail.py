@@ -8,6 +8,7 @@ from typing import Annotated, Any
 import pytest
 from pydantic import AfterValidator
 
+from livekit import rtc
 from livekit.agents import function_tool, utils
 from livekit.agents.beta import (
     BlockResponse,
@@ -16,12 +17,19 @@ from livekit.agents.beta import (
     SteerResponse,
 )
 from livekit.agents.beta.guardrail import (
+    _MAX_TURN_AUDIO,
+    _TURN_AUDIO_PREROLL,
     _combine,
+    _TurnRecording,
 )
 from livekit.agents.llm import ChatContext, ChatMessage, ToolContext, decisions
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions, FlushSentinel
-from livekit.agents.voice.events import ConversationItemAddedEvent, UserInputTranscribedEvent
+from livekit.agents.voice.events import (
+    ConversationItemAddedEvent,
+    UserInputTranscribedEvent,
+    UserStateChangedEvent,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -168,18 +176,18 @@ async def _check_turn(
 ) -> BlockResponse | SteerResponse | None:
     # as AgentActivity does: take the turn's eager state when it ends, cancel what's unused
     assert guardrail is not None
-    eager = guardrail._take_turn()
+    turn = guardrail._take_turn()
     try:
         return await guardrail._run_user_turn_checks(
             chat_ctx=chat_ctx,
             user_message=user_message,
-            eager=eager,
+            eager=turn.eager,
             tool_ctx=ToolContext(TOOLS),
             direct_tool_calls=direct_tool_calls,
+            audio=turn.audio,
         )
     finally:
-        for evaluation in eager.values():
-            evaluation.task.cancel()
+        turn.cancel()
 
 
 async def _run_user_turn(
@@ -899,8 +907,7 @@ async def test_eager_state_is_cleared_when_a_turn_ends_before_the_check() -> Non
     )
     await asyncio.sleep(0)
     # the turn ends without reaching the check (StopResponse, an error, a cancelled turn)
-    for evaluation in guardrail._take_turn().values():
-        evaluation.task.cancel()
+    guardrail._take_turn().cancel()
 
     session.emit(
         "user_input_transcribed", UserInputTranscribedEvent(transcript="second", is_final=True)
@@ -1143,3 +1150,168 @@ async def test_sentence_gate_checks_a_sentence_before_a_boundary_that_is_not_fin
     assert "".join(out) == "Stop! Okay. U.S. refunds are not permitted."
     assert model.inputs == ["Stop!", "Stop! Okay. U.S. refunds are not permitted."]
     await guardrail.aclose()
+
+
+class AudioModel(decisions.DecisionModel):
+    """Records the text and the audio duration of each evaluation."""
+
+    def __init__(self, *, input_modalities: list[Any]) -> None:
+        super().__init__(
+            capabilities=decisions.DecisionCapabilities(
+                decision_kinds=["probability"], input_modalities=input_modalities
+            )
+        )
+        self.calls: list[tuple[str, float | None]] = []
+
+    async def _evaluate_impl(
+        self,
+        *,
+        input: str,
+        decisions: Mapping[str, decisions.Decision],
+        conn_options: APIConnectOptions,
+        extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
+    ) -> DecisionResponse:
+        self.calls.append((input, round(audio.duration, 2) if audio is not None else None))
+        return DecisionResponse(results={name: ProbabilityResult(value=0.0) for name in decisions})
+
+
+def _frame(duration: float = 0.1, sample_rate: int = 16000) -> rtc.AudioFrame:
+    samples = int(duration * sample_rate)
+    return rtc.AudioFrame(
+        data=b"\x00\x00" * samples,
+        sample_rate=sample_rate,
+        num_channels=1,
+        samples_per_channel=samples,
+    )
+
+
+def _speak(session: StubSession, guardrail: DecisionGuardrail, *, before: float, during: float):
+    """Push ``before`` seconds of audio, report speech start, then push ``during`` seconds."""
+    for _ in range(round(before / 0.1)):
+        guardrail._push_audio(_frame())
+    session.emit(
+        "user_state_changed", UserStateChangedEvent(old_state="listening", new_state="speaking")
+    )
+    for _ in range(round(during / 0.1)):
+        guardrail._push_audio(_frame())
+
+
+async def test_user_turn_sends_the_spoken_turn_to_an_audio_model() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["text", "audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    # two seconds of silence before the user speaks: only the pre-roll is kept
+    _speak(session, guardrail, before=2.0, during=1.5)
+    await _run_user_turn(session, "hello there")
+    assert model.calls == [("hello there", _TURN_AUDIO_PREROLL + 1.5)]
+
+    # the next turn starts empty
+    await _run_user_turn(session, "typed")
+    assert model.calls[-1] == ("typed", None)
+    await guardrail.aclose()
+
+
+async def test_text_model_gets_no_audio() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["text"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    assert guardrail._recording.peek() is None
+    await _run_user_turn(session, "hello")
+    assert model.calls == [("hello", None)]
+    await guardrail.aclose()
+
+
+async def test_eager_evaluation_sends_the_audio_so_far() -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["text", "audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    _speak(session, guardrail, before=0.0, during=1.0)
+    session.emit(
+        "user_input_transcribed", UserInputTranscribedEvent(transcript="hello", is_final=True)
+    )
+    await asyncio.sleep(0)
+    assert model.calls == [("hello", 1.0)]
+    # the end of the turn reuses it
+    await _run_user_turn(session, "hello")
+    assert len(model.calls) == 1
+    await guardrail.aclose()
+
+
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
+async def test_audio_only_model_follows_on_error_on_a_typed_turn(
+    on_error: Any, expected: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = StubSession()
+    model = AudioModel(input_modalities=["audio"])
+    guardrail = DecisionGuardrail(session, model=model)  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    assert await _run_user_turn(session, "typed") == expected
+    assert model.calls == []
+    assert "takes only audio" in caplog.text
+
+    # a spoken turn is checked, without a transcript too (a realtime model without an STT)
+    _speak(session, guardrail, before=0.0, during=1.0)
+    assert await _run_user_turn(session, "") is None
+    assert model.calls == [("", 1.0)]
+    await guardrail.aclose()
+
+
+def test_audio_only_model_rejects_agent_checks() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(
+        session,  # type: ignore[arg-type]
+        model=AudioModel(input_modalities=["audio"]),
+    )
+    with pytest.raises(ValueError, match="takes only audio"):
+
+        @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+        def during_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
+
+    with pytest.raises(ValueError, match="takes only audio"):
+
+        @guardrail.on_agent_turn(decisions=OFF_POLICY)
+        def after_reply(ev: GuardrailDecisionEvent) -> None:
+            return None
+
+
+def test_turn_recording_keeps_the_end_of_a_long_turn() -> None:
+    recording = _TurnRecording()
+    recording.start()
+    for _ in range(round((_MAX_TURN_AUDIO + 5) / 0.5)):
+        recording.push(_frame(0.5))
+    audio = recording.take()
+    assert audio is not None
+    assert audio.duration == pytest.approx(_MAX_TURN_AUDIO)
+    assert recording.take() is None
+
+
+def test_turn_recording_restarts_when_the_input_format_changes() -> None:
+    recording = _TurnRecording()
+    recording.start()
+    recording.push(_frame(1.0, sample_rate=16000))
+    recording.push(_frame(0.5, sample_rate=48000))
+    audio = recording.take()
+    assert audio is not None
+    assert (audio.sample_rate, audio.duration) == (48000, 0.5)

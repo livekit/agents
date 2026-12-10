@@ -128,7 +128,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
-    from ..beta.guardrail import BlockResponse, DecisionGuardrail, _EagerEvaluation
+    from ..beta.guardrail import BlockResponse, DecisionGuardrail, _UserTurn
     from ..llm import mcp
     from ._turn_hooks import TurnHooks
     from .agent_session import AgentSession, ExpressiveOptions
@@ -1842,6 +1842,10 @@ class AgentActivity(RecognitionHooks):
         if amd is not None:
             amd.push_audio(frame)
 
+        if (guardrail := self._session._guardrail) is not None:
+            # the audio the STT hears: an audio decision model judges the user's speech
+            guardrail._push_audio(stt_frame if stt_frame is not None else frame)
+
         if self._rt_session is not None:
             self._rt_session.push_audio(stt_frame if stt_frame is not None else frame)
 
@@ -2208,8 +2212,7 @@ class AgentActivity(RecognitionHooks):
         if not manual_commit_pending and (guardrail := self._session._guardrail) is not None:
             # the discarded speech must not reach the next turn's eager checks. A pending
             # manual commit keeps its own: the end of its turn takes them
-            for eager in guardrail._take_turn().values():
-                eager.task.cancel()
+            guardrail._take_turn().cancel()
 
         if self._rt_session is not None:
             self._rt_session.clear_audio()
@@ -2267,6 +2270,8 @@ class AgentActivity(RecognitionHooks):
         reply_task: asyncio.Task[None] | None = None
         reply_error: RuntimeError | None = None
         if reply_after_check and guardrail is not None:
+            # the audio committed with this turn, before a later turn's audio is recorded
+            turn_audio = guardrail._turn_audio()
 
             async def _reply_after_check(guardrail: DecisionGuardrail) -> None:
                 nonlocal reply_error
@@ -2288,6 +2293,7 @@ class AgentActivity(RecognitionHooks):
                     # this path only runs with a realtime model, which can't run direct
                     # tool calls
                     direct_tool_calls=False,
+                    audio=turn_audio,
                 )
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
@@ -3271,8 +3277,7 @@ class AgentActivity(RecognitionHooks):
         if self._scheduling_paused or self._new_turns_blocked:
             self._cancel_preemptive_generation()
             if (guardrail := self._session._guardrail) is not None:
-                for eager in guardrail._take_turn().values():
-                    eager.task.cancel()
+                guardrail._take_turn().cancel()
             logger.warning(
                 "skipping user input, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
@@ -3349,11 +3354,11 @@ class AgentActivity(RecognitionHooks):
         # the user turn ends after on_user_turn_completed (see _end_user_turn_span)
         info.user_turn_span_adopted = info.user_turn_span is not None
         # taken now, so the next turn starts empty however this one ends
-        eager_evaluations = (
-            guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
+        guardrail_turn = (
+            guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else None
         )
         self._user_turn_completed_atask = self._create_speech_task(
-            self._user_turn_completed_task(old_task, info, turn_hooks, eager_evaluations),
+            self._user_turn_completed_task(old_task, info, turn_hooks, guardrail_turn),
             name="AgentActivity._user_turn_completed_task",
         )
         if turn_hooks is not None:
@@ -3370,16 +3375,14 @@ class AgentActivity(RecognitionHooks):
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
-        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        guardrail_turn: _UserTurn | None = None,
     ) -> None:
-        if eager_evaluations is None:
-            eager_evaluations = {}
         try:
-            await self._user_turn_completed_impl(old_task, info, turn_hooks, eager_evaluations)
+            await self._user_turn_completed_impl(old_task, info, turn_hooks, guardrail_turn)
         finally:
             # eager evaluations the checks didn't reuse, or the turn returned before them
-            for eager in eager_evaluations.values():
-                eager.task.cancel()
+            if guardrail_turn is not None:
+                guardrail_turn.cancel()
             _end_user_turn_span(info)
 
     def _say_guardrail_replacement(self, text: str) -> None:
@@ -3398,7 +3401,7 @@ class AgentActivity(RecognitionHooks):
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
-        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        guardrail_turn: _UserTurn | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3549,11 +3552,12 @@ class AgentActivity(RecognitionHooks):
             verdict = await guardrail._run_user_turn_checks(
                 chat_ctx=temp_mutable_chat_ctx,
                 user_message=user_message,
-                eager=eager_evaluations if eager_evaluations is not None else {},
+                eager=guardrail_turn.eager if guardrail_turn is not None else {},
                 tool_ctx=llm.ToolContext(reply_tools),
                 # a realtime model produces its own function calls: there is no step to
                 # put these in
                 direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+                audio=guardrail_turn.audio if guardrail_turn is not None else None,
             )
             if isinstance(verdict, BlockResponse):
                 # nothing is generated for this turn, but the turn stays in the history
