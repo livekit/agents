@@ -24,9 +24,8 @@ def test_defaults() -> None:
 
 
 def test_arguments_override_the_environment() -> None:
-    llm = moss.LLM(project_id="id", project_key="key", reasoning_effort="none")
+    llm = moss.LLM(project_id="id", project_key="key")
     assert llm._client.api_key == "id:key"
-    assert llm._opts.reasoning_effort == "none"
 
 
 @pytest.mark.parametrize(("project_id", "project_key"), [("", "key"), ("id", " ")])
@@ -39,21 +38,3 @@ def test_missing_credentials_raise(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MOSS_PROJECT_KEY")
     with pytest.raises(ValueError, match="MOSS_PROJECT_KEY"):
         moss.LLM()
-
-
-@pytest.mark.parametrize(
-    ("indexes", "headers"),
-    [
-        ("faq", {"X-Moss-Indexes": "faq"}),
-        (["faq", "policies"], {"X-Moss-Indexes": "faq,policies"}),
-        ([], {"X-Moss-Retrieve": "off"}),
-    ],
-)
-def test_indexes_become_headers(indexes: str | list[str], headers: dict[str, str]) -> None:
-    assert moss.LLM(indexes=indexes)._opts.extra_headers == headers
-
-
-@pytest.mark.parametrize("indexes", ["", ["faq", " "]])
-def test_empty_index_names_raise(indexes: str | list[str]) -> None:
-    with pytest.raises(ValueError, match="index names"):
-        moss.LLM(indexes=indexes)

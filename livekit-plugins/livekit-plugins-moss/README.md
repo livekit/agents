@@ -15,6 +15,10 @@ pip install livekit-plugins-moss
 Create a project and a project key in the [Moss portal](https://portal.usemoss.dev). Set
 `MOSS_PROJECT_ID` and `MOSS_PROJECT_KEY`, or pass `project_id` and `project_key`.
 
+To ground replies in your data, turn retrieval on in the portal under Configure → Context, and
+choose the indexes to search. See
+[Configuration](https://docs.moss.dev/docs/inference/configuration).
+
 ## Usage
 
 ```python
@@ -22,14 +26,10 @@ from livekit.agents import AgentSession
 from livekit.plugins import moss
 
 session = AgentSession(
-    llm=moss.LLM(indexes=["support-faq"]),
+    llm=moss.LLM(),
     # stt, tts, vad, ...
 )
 ```
 
-`indexes` names the Moss indexes to search on every turn. Without it, Moss searches the project's
-default indexes, if it has any, and `indexes=[]` turns the search off.
-
-The default model is `moss/fastlane-1`, which runs next to the search on Moss GPUs. Moss also
-serves vendor models, such as `anthropic/claude-haiku-5.5` or `google/gemini-3.5-flash-lite`,
-with the same search. See [Models](https://docs.moss.dev/docs/inference/models).
+The model is `moss/fastlane-1`, which runs on Moss GPUs next to the search. See
+[Models](https://docs.moss.dev/docs/inference/models).
