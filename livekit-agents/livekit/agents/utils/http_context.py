@@ -75,21 +75,19 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
-class _EnvProxyClientRequest(aiohttp.ClientRequest):
-    """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
-
-    _env_proxy: URL
-
-    def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
-        host = self.url.host
-        if proxy is None and not (host and proxy_bypass_environment(host)):
-            proxy = self._env_proxy
-        super().update_proxy(proxy, *args, **kwargs)
-
-
-@functools.cache
 def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
-    return type("_EnvProxyClientRequest", (_EnvProxyClientRequest,), {"_env_proxy": URL(proxy)})
+    env_proxy = URL(proxy)
+
+    class _EnvProxyClientRequest(aiohttp.ClientRequest):
+        """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
+
+        def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
+            host = self.url.host
+            if proxy is None and not (host and proxy_bypass_environment(host)):
+                proxy = env_proxy
+            super().update_proxy(proxy, *args, **kwargs)
+
+    return _EnvProxyClientRequest
 
 
 def _create_session(
