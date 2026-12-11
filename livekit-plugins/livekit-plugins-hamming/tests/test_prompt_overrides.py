@@ -18,6 +18,7 @@ from livekit.agents import Agent, AgentSession, AgentTask, function_tool
 from livekit.agents.llm.chat_context import Instructions
 from livekit.plugins.hamming._plugin import (
     HammingRuntime,
+    PluginManagedRoomCompositeState,
     _room_name_from_job_ctx,
     _SessionMonitor,
     build_config,
@@ -861,9 +862,14 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         runtime: HammingRuntime,
         call: PromptOverrideCall | None,
         populate_recording: AsyncMock | None = None,
+        managed_egress_id: str | None = None,
+        send_capture: AsyncMock | None = None,
+        stop_egress: AsyncMock | None = None,
     ) -> dict[str, Any] | None:
         runtime.build_report = lambda session, job_ctx: _FakeReport()  # type: ignore[method-assign]
-        runtime.transport.send_capture = AsyncMock()
+        runtime.transport.send_capture = send_capture or AsyncMock()
+        runtime.transport.stop_plugin_managed_room_composite_egress = stop_egress or AsyncMock()  # type: ignore[method-assign]
+        runtime.transport.stop_plugin_managed_room_composite_egress_and_wait_for_url = AsyncMock()  # type: ignore[method-assign]
         monitor = _SessionMonitor(
             runtime=runtime,
             session=_FakeSession(),
@@ -877,6 +883,17 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         )
         if populate_recording is not None:
             monitor._populate_recording_payload = populate_recording  # type: ignore[method-assign]
+        if managed_egress_id is not None:
+            start_task: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+            if managed_egress_id == "":
+                start_task.set_exception(RuntimeError("egress did not start"))
+            else:
+                start_task.set_result(managed_egress_id)
+            monitor._plugin_managed_room_composite = PluginManagedRoomCompositeState(
+                room_name=TEST_ROOM,
+                filepath="recording.ogg",
+                start_task=start_task,  # type: ignore[arg-type]
+            )
         await monitor._send_final_payload(wait_for_close_event=False)
         if not runtime.transport.send_capture.await_count:
             return None
@@ -929,6 +946,41 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         populate = AsyncMock()
         await self._export(_runtime(prompt_overrides=True), None, populate)
         populate.assert_awaited_once()
+
+    async def test_trial_export_stops_its_managed_egress_without_waiting(self) -> None:
+        runtime = _runtime(prompt_overrides=True)
+        order: list[str] = []
+        send = AsyncMock(side_effect=lambda *a, **k: order.append("send"))
+        stop = AsyncMock(side_effect=lambda **k: order.append("stop"))
+        envelope = await self._export(
+            runtime,
+            await self._applied_call(),
+            AsyncMock(),
+            managed_egress_id="EG_trial",
+            send_capture=send,
+            stop_egress=stop,
+        )
+        assert envelope is not None
+        stop.assert_awaited_once_with(egress_id="EG_trial", filepath="recording.ogg")
+        self.assertEqual(order, ["send", "stop"])
+        runtime.transport.stop_plugin_managed_room_composite_egress_and_wait_for_url.assert_not_awaited()
+
+        runtime = _runtime(prompt_overrides=True)
+        await self._export(runtime, None, AsyncMock(), managed_egress_id="EG_ordinary")
+        runtime.transport.stop_plugin_managed_room_composite_egress.assert_not_awaited()
+
+    async def test_trial_export_with_a_failed_egress_start_logs_the_start_and_sends(self) -> None:
+        runtime = _runtime(prompt_overrides=True)
+        with self.assertLogs("livekit.plugins.hamming", level=logging.ERROR) as logs:
+            envelope = await self._export(
+                runtime, await self._applied_call(), AsyncMock(), managed_egress_id=""
+            )
+        assert envelope is not None
+        runtime.transport.stop_plugin_managed_room_composite_egress.assert_not_awaited()
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["failed to start plugin-managed room composite egress"],
+        )
 
 
 if __name__ == "__main__":

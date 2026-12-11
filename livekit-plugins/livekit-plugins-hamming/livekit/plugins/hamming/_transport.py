@@ -251,6 +251,28 @@ class HammingTransport:
             )
             return egress_id
 
+    async def stop_plugin_managed_room_composite_egress(
+        self,
+        *,
+        egress_id: str,
+        filepath: str,
+    ) -> None:
+        """Asks LiveKit to stop the egress without waiting for its recording URL. Never raises."""
+        try:
+            async with livekit_api.LiveKitAPI() as lkapi:
+                await lkapi.egress.stop_egress(livekit_api.StopEgressRequest(egress_id=egress_id))
+        except Exception:
+            logger.warning(
+                "failed to stop the room composite egress; it keeps recording until the room closes",
+                extra={"egress_id": egress_id},
+                exc_info=True,
+            )
+            return
+        logger.info(
+            "requested plugin-managed room composite egress stop",
+            extra={"egress_id": egress_id, "filepath": filepath},
+        )
+
     async def stop_plugin_managed_room_composite_egress_and_wait_for_url(
         self,
         *,

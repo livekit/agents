@@ -392,7 +392,8 @@ class _SessionMonitor:
                 ):
                     return
 
-                if not self._is_prompt_override_trial():
+                is_trial = self._is_prompt_override_trial()
+                if not is_trial:
                     await self._populate_recording_payload(
                         report=report,
                         payload_record=payload_record,
@@ -407,6 +408,8 @@ class _SessionMonitor:
                     report=report,
                     payload_record=payload_record,
                 )
+                if is_trial:
+                    await self._stop_plugin_managed_room_composite_without_waiting()
         except Exception:
             logger.exception("unhandled exception in hamming final payload task")
         finally:
@@ -487,6 +490,25 @@ class _SessionMonitor:
         metadata_record["prompt_override"] = call.build_report(self._session)
         payload_record["test_case_run_id"] = call.test_case_run_id
         return True
+
+    async def _stop_plugin_managed_room_composite_without_waiting(self) -> None:
+        # A trial export skips recording resolution, which is where a plugin-managed egress is
+        # normally stopped. Stop it after the report is sent, without waiting for its URL.
+        state = self._plugin_managed_room_composite
+        if state is None:
+            return
+        try:
+            egress_id = await state.start_task
+        except Exception:
+            logger.exception(
+                "failed to start plugin-managed room composite egress",
+                extra={"room_name": state.room_name},
+            )
+            return
+        await self._runtime.transport.stop_plugin_managed_room_composite_egress(
+            egress_id=egress_id,
+            filepath=state.filepath,
+        )
 
     def _is_prompt_override_trial(self) -> bool:
         """An optimization trial call (served ``verify`` or ``replace``).
