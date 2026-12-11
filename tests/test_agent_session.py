@@ -28,6 +28,7 @@ from livekit.agents import (
     ModelSettings,
     NotGivenOr,
     RunContext,
+    SessionUsageUpdatedEvent,
     StopResponse,
     TurnHandlingOptions,
     UserInputTranscribedEvent,
@@ -46,6 +47,8 @@ from livekit.agents.llm import (
     ToolsetError,
 )
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
+from livekit.agents.metrics import LLMMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType, STTError
 from livekit.agents.utils import aio
 from livekit.agents.voice import audio_recognition
@@ -252,6 +255,52 @@ async def test_events_and_metrics() -> None:
     assert metrics_events[2].metrics.type == "tts_metrics"
     check_timestamp(metrics_events[2].metrics.ttfb, 0.2)
     check_timestamp(metrics_events[2].metrics.audio_duration, 2.0)
+
+
+async def test_collect_usage_counts_models_outside_the_session() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Hello, how are you?", stt_delay=0.2)
+    actions.add_llm("I'm doing well, thank you!", ttft=0.1, duration=0.3)
+    actions.add_tts(2.0, ttfb=0.2, duration=0.3)
+
+    session = create_session(actions)
+    usage_events: list[SessionUsageUpdatedEvent] = []
+    session.on("session_usage_updated", usage_events.append)
+
+    # e.g. an LLM a tool calls directly to summarize, which the session doesn't run
+    summarizer = FakeLLM()
+    summarizer.on("metrics_collected", session.collect_usage)
+
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+    session_llm_usage = [u for u in session.usage.model_usage if u.type == "llm_usage"]
+    events_before = len(usage_events)
+
+    summarizer.emit(
+        "metrics_collected",
+        LLMMetrics(
+            label="summarizer",
+            request_id="req-1",
+            timestamp=time.time(),
+            duration=0.4,
+            ttft=0.1,
+            cancelled=False,
+            completion_tokens=5,
+            prompt_tokens=12,
+            prompt_cached_tokens=0,
+            total_tokens=17,
+            tokens_per_second=12.5,
+            metadata=Metadata(model_name="summarizer-model", model_provider="summarizer-provider"),
+        ),
+    )
+
+    llm_usage = [u for u in session.usage.model_usage if u.type == "llm_usage"]
+    assert len(llm_usage) == len(session_llm_usage) + 1
+    summarizer_usage = next(u for u in llm_usage if u.model == "summarizer-model")
+    assert summarizer_usage.provider == "summarizer-provider"
+    assert summarizer_usage.input_tokens == 12
+    assert summarizer_usage.output_tokens == 5
+    assert len(usage_events) == events_before + 1
+    assert usage_events[-1].usage == session.usage
 
 
 async def test_llm_node_ttfs_anchors_on_synthesis_start() -> None:

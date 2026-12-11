@@ -44,10 +44,11 @@ from ..llm import (
 )
 from ..llm.chat_context import Instructions
 from ..log import logger
-from ..metrics import AgentSessionUsage, ModelUsageCollector
+from ..metrics import AgentMetrics, AgentSessionUsage, ModelUsageCollector
 from ..telemetry import (
     gen_ai as gen_ai_telemetry,
     loop_monitor,
+    otel_metrics,
     trace_types,
     tracer,
     utils as trace_utils,
@@ -75,6 +76,7 @@ from .events import (
     CloseReason,
     ConversationItemAddedEvent,
     EventTypes,
+    SessionUsageUpdatedEvent,
     ToolExecutionUpdatedEvent,
     UserInputTranscribedEvent,
     UserState,
@@ -901,6 +903,25 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
     def usage(self) -> AgentSessionUsage:
         """Returns usage summaries for this session, one per model/provider combination."""
         return AgentSessionUsage(model_usage=self._usage_collector.flatten())
+
+    def collect_usage(self, metrics: AgentMetrics) -> None:
+        """Count usage from a model the session doesn't run itself.
+
+        Models attached to the session or its agents are counted automatically. Use this
+        for models you call directly, such as a separate LLM that summarizes inside a tool
+        or a TTS used outside the session::
+
+            summarizer = openai.LLM(model="gpt-4.1-mini")
+            summarizer.on("metrics_collected", session.collect_usage)
+
+        Adds the metrics to :attr:`usage`, records the OpenTelemetry usage counters and
+        emits ``session_usage_updated``. Don't pass metrics from models the session already
+        manages, or their usage is counted twice. Usage collected before :meth:`start` is
+        discarded when the session starts.
+        """
+        self._usage_collector.collect(metrics)
+        otel_metrics.collect_usage(metrics)
+        self.emit("session_usage_updated", SessionUsageUpdatedEvent(usage=self.usage))
 
     def run(
         self,
