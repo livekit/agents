@@ -1006,13 +1006,15 @@ async def test_unary_audio_is_resampled_to_the_configured_rate() -> None:
     [
         ("gemini-transcribe-1", None, "us"),
         ("gemini-transcribe-1", "eu", "eu"),
+        ("gemini-transcribe-live-1", None, "us"),
         ("gemini-3.5-transcribe-live", None, "global"),
     ],
 )
 def test_vertex_location_default_depends_on_the_model(
     model: str, location: str | None, expected: str
 ) -> None:
-    """Vertex serves gemini-transcribe-1 in us and eu, and rejects it in global."""
+    """Vertex serves gemini-transcribe-1 and gemini-transcribe-live-1 in us and eu, and
+    rejects both in global; gemini-3.5-transcribe-live is served in global as well."""
     kwargs: dict[str, Any] = {"location": location} if location else {}
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         client_cls.return_value.vertexai = True
