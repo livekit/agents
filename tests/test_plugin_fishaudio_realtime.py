@@ -130,6 +130,35 @@ def test_api_key_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
         RealtimeModel()
 
 
+def test_empty_api_key_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the base would fall back to OPENAI_API_KEY and send it to Fish Audio
+    monkeypatch.setenv("FISH_API_KEY", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-for-fish")
+    with pytest.raises(ValueError, match="FISH_API_KEY"):
+        RealtimeModel()
+
+
+async def test_azure_settings_in_the_environment_are_ignored(
+    open_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_VERSION", "2024-10-01-preview")
+    session = open_session()
+
+    url, headers = session._create_ws_url_and_headers()
+
+    assert url == "wss://api.fish.audio/v1/realtime?model=realtime-1-mini"
+    assert headers["Authorization"] == "Bearer fake"
+    assert "api-key" not in headers
+
+
+def test_turn_detection_the_caller_set_is_not_turned_off() -> None:
+    # detecting turns without answering them is a setting, not a request for manual turns
+    detect_only = SemanticVad(type="semantic_vad", create_response=False)
+    model = RealtimeModel(api_key="fake", turn_detection=detect_only)
+
+    assert model.capabilities.can_disable_turn_detection is False
+
+
 async def test_session_update_carries_the_fish_settings(open_session: Any) -> None:
     session = open_session()
 
@@ -490,6 +519,70 @@ async def test_response_that_starts_before_the_tool_result_waits_for_it(
 
     assert len(generations) == 2
     assert generations[1].response_id == "resp_2"
+
+
+def _tool_call_response(session: RealtimeSession, call_id: str) -> None:
+    """A response that only calls a tool, start to finish."""
+    call = {
+        "id": "item_call",
+        "type": "function_call",
+        "call_id": call_id,
+        "name": "get_weather",
+        "arguments": "{}",
+    }
+    done = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": done})
+    item_done = {
+        "type": "response.output_item.done",
+        "event_id": "evt",
+        "response_id": "resp_1",
+        "output_index": 0,
+        "item": call,
+    }
+    _server_event(session, item_done)
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": done})
+
+
+async def test_held_response_the_server_cancels_is_never_played(open_session: Any) -> None:
+    # the caller cuts in while the tool runs: the server cancels the reply it had started
+    # and answers the caller in a new one
+    session = open_session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+    held = _reply_events("resp_2", "item_held")
+    for event in held[:3]:
+        _server_event(session, event)
+    cancelled = {"id": "resp_2", "object": "realtime.response", "status": "cancelled"}
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": cancelled})
+    for event in _reply_events("resp_3", "item_answer")[:3]:
+        _server_event(session, event)
+
+    response_ids = []
+    for generation in generations:
+        response_ids.append(generation.response_id)
+    assert response_ids == ["resp_1", "resp_3"]
+
+
+async def test_requested_reply_does_not_wait_for_the_tool_result(open_session: Any) -> None:
+    session = open_session()
+    _queued(session)
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+
+    reply = session.generate_reply(instructions="Read out the checklist.")
+    sent = _queued(session)[0]
+    client_event_id = sent["response"]["metadata"]["client_event_id"]
+    created = {
+        "id": "resp_2",
+        "object": "realtime.response",
+        "output": [],
+        "metadata": {"client_event_id": client_event_id},
+    }
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": created})
+
+    generation = await asyncio.wait_for(reply, timeout=1.0)
+    assert generation.response_id == "resp_2"
 
 
 async def test_response_that_starts_early_waits_for_the_one_being_spoken(

@@ -121,7 +121,8 @@ class RealtimeModel(openai.realtime.RealtimeModel):
             ```
         """
         api_key = api_key or os.environ.get("FISH_API_KEY")
-        if api_key is None:
+        if not api_key:
+            # an empty key would make the base fall back to OPENAI_API_KEY and send it here
             raise ValueError(
                 "The api_key client option must be set either by passing api_key "
                 "to the client or by setting the FISH_API_KEY environment variable"
@@ -150,13 +151,17 @@ class RealtimeModel(openai.realtime.RealtimeModel):
             max_session_duration=resolved_max_session_duration,
             conn_options=conn_options,
         )
+        # the base reads OPENAI_API_VERSION and switches to Azure's URL and key header
+        self._opts.is_azure = False
+        self._opts.api_version = None
         self._language = language
         self._clock: RealtimeClock = clock
         # the server continues the reply once it has the tool results
         self._capabilities.auto_tool_reply_generation = True
         # tool_choice is ignored by the server
         self._capabilities.per_response_tool_choice = False
-        self._capabilities.can_disable_turn_detection = True
+        # a session may turn the server's turn detection off, unless the caller set it
+        self._capabilities.can_disable_turn_detection = not is_given(turn_detection)
         self._provider_label = "Fish Audio Realtime API"
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
@@ -176,7 +181,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # the response being spoken, and the events of the ones that started before it ended
         self._active_response_id: str | None = None
         self._deferred_response_ids: set[str] = set()
-        self._deferred_events: list[tuple[Callable[[Any], None], Any]] = []
+        self._deferred_events: list[tuple[str, Callable[[Any], None], Any]] = []
         # the tool calls the server is still waiting on a result for
         self._pending_call_ids: set[str] = set()
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
@@ -317,14 +322,22 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         """Hold an event of a response that started before the one being spoken ended."""
         if response_id is None or response_id not in self._deferred_response_ids:
             return False
-        self._deferred_events.append((handler, event))
+        self._deferred_events.append((response_id, handler, event))
         return True
 
     def _replay_deferred(self) -> None:
         events = self._deferred_events
         self._deferred_events = []
         self._deferred_response_ids = set()
-        for handler, event in events:
+        # a response the server cancelled while it was held was never heard: playing it now
+        # would speak after the caller cut it off
+        cancelled_ids: set[str] = set()
+        for response_id, _handler, event in events:
+            if isinstance(event, ResponseDoneEvent) and event.response.status == "cancelled":
+                cancelled_ids.add(response_id)
+        for response_id, handler, event in events:
+            if response_id in cancelled_ids:
+                continue
             try:
                 handler(event)
             except Exception:
@@ -332,17 +345,30 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         response_id = event.response.id
-        held = self._active_response_id is not None or len(self._pending_call_ids) > 0
+        waiting_on_tools = len(self._pending_call_ids) > 0
+        if waiting_on_tools and self._answers_generate_reply(event):
+            # asked for by the client, so it does not wait for the tool results
+            waiting_on_tools = False
+        held = self._active_response_id is not None or waiting_on_tools
         if held and response_id is not None:
             # the reply to a tool result can start while the reply that called the tool is
             # still being spoken, and before the tool has returned. The base tracks one
             # response, and the session sends tool results only once nothing is speaking,
             # so this one waits for both.
             self._deferred_response_ids.add(response_id)
-            self._deferred_events.append((self._handle_response_created, event))
+            self._deferred_events.append((response_id, self._handle_response_created, event))
             return
         self._active_response_id = response_id
         super()._handle_response_created(event)
+
+    def _answers_generate_reply(self, event: ResponseCreatedEvent) -> bool:
+        metadata = event.response.metadata
+        if not isinstance(metadata, dict):
+            return False
+        client_event_id = metadata.get("client_event_id")
+        # the server repeats the metadata on the responses that follow a tool call, so it
+        # only counts while that generate_reply() is still waiting
+        return client_event_id in self._response_created_futures
 
     def _handle_response_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
         if self._defer(event.response_id, self._handle_response_output_item_added, event):
@@ -379,13 +405,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
         response_id = event.response.id
-        waiting_on_tools = self._active_response_id is None and len(self._pending_call_ids) > 0
-        if waiting_on_tools and response_id in self._deferred_response_ids:
-            # the server finished a held response without the tool results, so it was not
-            # waiting for them
-            self._pending_call_ids = set()
-            self._replay_deferred()
-        if self._defer(event.response.id, self._handle_response_done, event):
+        if self._defer(response_id, self._handle_response_done, event):
+            if self._active_response_id is None and len(self._pending_call_ids) > 0:
+                # the server ended a held response without the tool results (it finished, or
+                # the caller cut in), so it is no longer waiting for them
+                self._pending_call_ids = set()
+                self._replay_deferred()
             return
         try:
             super()._handle_response_done(event)
