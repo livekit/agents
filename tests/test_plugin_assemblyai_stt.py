@@ -1743,7 +1743,7 @@ def _drain_events(stream):
 
 
 def _turn_message(**overrides):
-    """A minimal server Turn message with a single word (so an interim fires)."""
+    """A minimal server Turn message with a single timed word."""
     msg = {
         "type": "Turn",
         "words": [{"text": "hello", "start": 0, "end": 480, "confidence": 0.9}],
@@ -1752,6 +1752,30 @@ def _turn_message(**overrides):
     }
     msg.update(overrides)
     return msg
+
+
+@pytest.mark.parametrize(
+    ("turn_is_formatted", "expected_types"),
+    [
+        (True, [SpeechEventType.FINAL_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]),
+        (False, [SpeechEventType.INTERIM_TRANSCRIPT]),
+    ],
+)
+async def test_turn_end_skips_interim_only_when_final_is_emitted(turn_is_formatted, expected_types):
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(STT(api_key="test-key", format_turns=True))
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            turn_is_formatted=turn_is_formatted,
+            transcript="Hello.",
+        )
+    )
+
+    events = _drain_events(stream)
+    assert [event.type for event in events] == expected_types
+    assert events[0].alternatives[0].end_time == pytest.approx(0.48)
 
 
 @pytest.mark.parametrize("offset", [0.0, 8.5])
