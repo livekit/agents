@@ -635,7 +635,7 @@ async def test_first_event_is_a_session_start_carrying_the_whole_configuration(
         first = ws.sent[0]
         assert first["type"] == "session.start"
         config = first["session"]
-        assert config["model"] == "gpt-live-1"
+        assert config["model"] == "gpt-live-1.1"
         assert config["instructions"] == "Be concise."
         assert config["audio"] == {
             "format": {"type": "audio/pcm", "rate": 24000},
@@ -3121,7 +3121,7 @@ async def test_a_delegation_and_the_session_usage_reach_the_trace(
         u["model"]: u
         for u in json.loads(str(close_span.attributes[trace_types.ATTR_SESSION_USAGE]))
     }
-    assert usage["gpt-live-1"]["session_duration"] == 14.0
+    assert usage["gpt-live-1.1"]["session_duration"] == 14.0
     assert usage["gpt-5.6-sol"]["input_tokens"] == 376
     assert_trace_well_formed(spans)
 
