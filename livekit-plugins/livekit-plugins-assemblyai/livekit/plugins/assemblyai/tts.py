@@ -57,7 +57,7 @@ from .log import logger
 
 DEFAULT_BASE_URL = "wss://tts.us.assemblyai.com"
 # used when no `voice` is set and the language is English, or not set
-DEFAULT_VOICE = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # Audrey
+DEFAULT_VOICE = "aai-montgomery"
 # The model the server runs without `model_id`, in every language. Never sent: only
 # reported by `TTS.model` until a session's Begin names the model it runs.
 DEFAULT_MODEL = "assemblyai-tts-1-1"
@@ -151,8 +151,8 @@ class TTS(tts.TTS):
         Args:
             voice: The voice, by its catalog ``id`` (a UUID): a voice from the library
                 (see https://www.assemblyai.com/docs/tts/voices) or a custom (cloned)
-                voice. A slug such as ``"aai-linda-3"`` also works, but slugs can change
-                and ids do not. Without a voice, Audrey speaks in English (and when
+                voice. A slug such as ``"aai-montgomery"`` also works, but slugs can change
+                and ids do not. Without a voice, Montgomery speaks in English (and when
                 ``language`` is not set); in another language, the server picks that
                 language's default voice. A custom voice can only be used on a host in
                 the data zone that created it, and only on a model it is ready on: a
@@ -1174,7 +1174,7 @@ def _language_name(language: str) -> str:
 def _voice_id(opts: _TTSOptions) -> str | None:
     """The `voice_id` to send, or None to let the server pick the language's default voice.
 
-    Without a voice, English (also when no language is set) is spoken with Audrey.
+    Without a voice, English (also when no language is set) is spoken with Montgomery.
     """
     if opts.voice is not None:
         return opts.voice

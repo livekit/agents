@@ -23,7 +23,7 @@ from livekit.plugins import assemblyai
 session = AgentSession(
     stt=assemblyai.STT(model="assemblyai-stt-3-7-realtime-agent", mode="balanced"),
     tts=assemblyai.TTS(
-        voice="49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",  # Audrey
+        voice="aai-montgomery",
     ),
     # let AssemblyAI decide when the user has finished speaking
     turn_handling=TurnHandlingOptions(turn_detection="stt"),
@@ -73,9 +73,9 @@ when LiveKit never does. See
 interrupts. Useful options:
 
 - `voice`: a voice's id, from the [voice library](https://www.assemblyai.com/docs/tts/voices)
-  or a custom (cloned) voice. Slugs such as `"aai-linda-3"` also work, but can change, while ids
-  don't. Without `voice`, the plugin uses Audrey in English (and when `language` isn't set); in
-  another language, AssemblyAI picks that language's default voice.
+  or a custom (cloned) voice. Slugs such as `"aai-montgomery"` also work, but can change, while
+  ids don't. Without `voice`, the plugin uses Montgomery in English (and when `language` isn't
+  set); in another language, AssemblyAI picks that language's default voice.
 - `language`: a code such as `"es"` or `"ja"`, or an English name such as `"cantonese"`, set
   independently of the voice. Set it to the language of the text: AssemblyAI doesn't detect it.
   Without it, a voice speaks its own language.
