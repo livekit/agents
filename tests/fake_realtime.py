@@ -74,6 +74,9 @@ class FakeRealtimeSession(RealtimeSession):
         self.closing_metrics: RealtimeModelMetrics | None = None
         # test hook to fail bring-up (raised from update_chat_ctx during _update_session)
         self.update_error: Exception | None = None
+        # test hook to hold bring-up (in update_chat_ctx) until the event is set
+        self.update_entered = asyncio.Event()
+        self.block_update: asyncio.Event | None = None
 
     @property
     def chat_ctx(self) -> ChatContext:
@@ -87,6 +90,9 @@ class FakeRealtimeSession(RealtimeSession):
         self.updated_instructions = instructions
 
     async def update_chat_ctx(self, chat_ctx: ChatContext) -> None:
+        self.update_entered.set()
+        if self.block_update is not None:
+            await self.block_update.wait()
         if self.update_error is not None:
             raise self.update_error
         self._chat_ctx = chat_ctx
@@ -185,6 +191,8 @@ class FakeRealtimeModel(RealtimeModel):
         self.closed = False
         # when set, every session this model creates fails to bring up
         self.bring_up_error: Exception | None = None
+        # when set, every session this model creates holds its bring-up until it is set
+        self.block_bring_up: asyncio.Event | None = None
 
     @property
     def active_session(self) -> FakeRealtimeSession:
@@ -193,6 +201,7 @@ class FakeRealtimeModel(RealtimeModel):
     def session(self, *, turn_detection_disabled: bool = False) -> FakeRealtimeSession:
         sess = FakeRealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
         sess.update_error = self.bring_up_error
+        sess.block_update = self.block_bring_up
         self.created_sessions.append(sess)
         return sess
 

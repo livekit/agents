@@ -55,6 +55,7 @@ from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnI
 from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.agents.voice.events import AgentState, FunctionToolsExecutedEvent, UserState
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, PlaybackFinishedEvent
+from livekit.agents.voice.run_result import RunResult
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
@@ -3032,3 +3033,85 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
     assert session.input.audio is audio_input
+
+
+async def test_a_failed_start_leaves_no_pending_run_so_a_retry_can_capture_one() -> None:
+    """The run a failed start opened ends with it, or every later run would be refused."""
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert session._global_run_state is None
+    # the session span and the context start() attached end with the failed attempt
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+
+    model.bring_up_error = None
+    run = await session.start(Agent(instructions="hi"), capture_run=True)
+    assert run is not None
+    await session.aclose()
+
+
+async def test_a_cancelled_start_rolls_back_like_a_failed_one() -> None:
+    """A start cancelled mid bring-up (e.g. job shutdown) closes what it opened too."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi"), capture_run=True))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    await model.active_session.update_entered.wait()
+
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert model.active_session.closed
+    assert session._activity is None
+    assert session._global_run_state is None
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+
+    model.block_bring_up = None
+    run = await session.start(Agent(instructions="hi"), capture_run=True)
+    assert run is not None
+    await session.aclose()
+
+
+async def test_a_cancelled_start_returns_only_once_its_rollback_has_closed_the_model() -> None:
+    """Cancelling start waits on the rollback, so a close that hangs holds up the canceller."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi")))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    rt_session = model.active_session
+    await rt_session.update_entered.wait()
+    rt_session.block_aclose = release = asyncio.Event()
+
+    start.cancel()
+    await rt_session.aclose_entered.wait()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not start.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert rt_session.closed
+    assert session._activity is None
+
+
+async def test_start_refuses_capture_run_while_a_run_is_pending_before_setting_up() -> None:
+    """The refusal comes before any setup, so it leaves nothing behind to roll back."""
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    pending = RunResult(output_type=None, session=session)
+    session._global_run_state = pending
+    with pytest.raises(RuntimeError, match="nested runs are not supported"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert not model.created_sessions
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+    assert session._global_run_state is pending

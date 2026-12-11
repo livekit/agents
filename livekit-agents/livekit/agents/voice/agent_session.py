@@ -979,6 +979,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if self._started:
                 return None
 
+            # checked before anything is set up, so this refusal has nothing to roll back
+            if capture_run and self._global_run_state is not None:
+                if not self._global_run_state.done():
+                    raise RuntimeError("nested runs are not supported")
+
             self._started_at = time.time()
 
             # configure observability first
@@ -996,9 +1001,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 self._opts.recording_options["audio"] = False
 
             is_primary = True
+            # a failed start gives back the primary designation only if it took it
+            took_primary = False
             if job_ctx:
                 # set the primary session
                 if job_ctx._primary_agent_session is None or job_ctx._primary_agent_session is self:
+                    took_primary = job_ctx._primary_agent_session is None
                     job_ctx._primary_agent_session = self
                 else:
                     is_primary = False
@@ -1198,9 +1206,6 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
             run_state: RunResult | None = None
             if capture_run:
-                if self._global_run_state is not None and not self._global_run_state.done():
-                    raise RuntimeError("nested runs are not supported")
-
                 run_state = RunResult(output_type=None, session=self)
                 self._global_run_state = run_state
 
@@ -1218,8 +1223,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self._session_host is not None:
                     await self._session_host.start()
-            except Exception as e:
-                trace_utils.record_exception(session_start_span, e)
+            except BaseException as e:
+                # a cancelled start (e.g. the job shutting down) rolls back too; it is no error
+                if isinstance(e, Exception):
+                    trace_utils.record_exception(session_start_span, e)
                 # aclose skips a session that never started, so a failed start closes what it
                 # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
                 (
@@ -1240,6 +1247,29 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self._room_io is not None:
                     await self._room_io.aclose()
                     self._room_io = None
+                if self._ivr_activity is not None:
+                    ivr_tools = self._ivr_activity.tools
+                    self._tools[:] = [t for t in self._tools if t not in ivr_tools]
+                    await self._ivr_activity.aclose()
+                    self._ivr_activity = None
+                if self._recorder_io is not None:
+                    await self._recorder_io.aclose()
+                    self._recorder_io = None
+                # the run would never complete, and would refuse the next run or capture_run;
+                # no caller holds it, so it is cancelled rather than failed with e
+                if run_state is not None:
+                    run_state._done_fut.cancel()
+                    if self._global_run_state is run_state:
+                        self._global_run_state = None
+                if job_ctx and took_primary and job_ctx._primary_agent_session is self:
+                    # else a new session in this job would not be primary
+                    job_ctx._primary_agent_session = None
+                if self._session_ctx_token is not None:
+                    otel_context.detach(self._session_ctx_token)
+                    self._session_ctx_token = None
+                if self._session_span is not None:
+                    self._session_span.end()
+                    self._session_span = None
                 raise
             finally:
                 session_start_span.end()

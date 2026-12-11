@@ -1931,6 +1931,78 @@ async def test_invalid_recorder_bit_rate_rejected(audio: bool) -> None:
     assert not session._started
 
 
+async def test_a_failed_start_closes_its_recorder_and_ivr_and_gives_back_primary() -> None:
+    """A start that fails after bring-up releases what it took from the job."""
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model, ivr_detection=True)
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    session.output.transcription = FakeTextOutput()
+    tools_before = list(session._tools)
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        assert mock_cls is not None
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await session.start(SimpleAgent(), record=True)
+
+        mock_cls.return_value.aclose.assert_awaited_once()
+        assert session._recorder_io is None
+        assert session._ivr_activity is None
+        assert session._tools == tools_before
+        # else a new session in this job would not be primary, and would refuse record=True
+        assert mock_ctx._primary_agent_session is None
+
+        fresh = _create_simple_session()
+        await fresh.start(SimpleAgent(), record=True)
+        assert mock_ctx._primary_agent_session is fresh
+        await _cleanup(fresh)
+
+
+async def test_a_cancelled_start_closes_its_recorder_and_ivr_and_gives_back_primary() -> None:
+    """A start cancelled mid bring-up (e.g. job shutdown) releases what it took from the job."""
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model, ivr_detection=True)
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    session.output.transcription = FakeTextOutput()
+    tools_before = list(session._tools)
+    mock_ctx = _make_mock_job_ctx()
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True) as mock_cls:
+        assert mock_cls is not None
+        start = asyncio.create_task(session.start(SimpleAgent(), record=True))
+        while not model.created_sessions:
+            await asyncio.sleep(0)
+        await model.active_session.update_entered.wait()
+        # mid bring-up, the start holds the recorder, the IVR tools and the primary slot
+        mock_cls.return_value.start.assert_awaited_once()
+        assert session._ivr_activity is not None
+        assert mock_ctx._primary_agent_session is session
+
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+
+        assert model.active_session.closed
+        mock_cls.return_value.aclose.assert_awaited_once()
+        assert session._recorder_io is None
+        assert session._ivr_activity is None
+        assert session._tools == tools_before
+        assert mock_ctx._primary_agent_session is None
+
+        fresh = _create_simple_session()
+        await fresh.start(SimpleAgent(), record=True)
+        assert mock_ctx._primary_agent_session is fresh
+        await _cleanup(fresh)
+
+
 def test_telemetry_token_comes_from_a_job_that_still_has_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
