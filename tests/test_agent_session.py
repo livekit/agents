@@ -47,7 +47,7 @@ from livekit.agents.llm import (
     ToolsetError,
 )
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
-from livekit.agents.metrics import LLMMetrics
+from livekit.agents.metrics import DecisionMetrics, LLMMetrics
 from livekit.agents.metrics.base import Metadata
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType, STTError
 from livekit.agents.utils import aio
@@ -300,6 +300,26 @@ async def test_collect_usage_counts_models_outside_the_session() -> None:
     assert summarizer_usage.input_tokens == 12
     assert summarizer_usage.output_tokens == 5
     assert len(usage_events) == events_before + 1
+    assert usage_events[-1].usage == session.usage
+
+    # a standalone decision model (e.g. llm.DecisionModel.evaluate) is counted as LLM usage
+    session.collect_usage(
+        DecisionMetrics(
+            label="handoff-check",
+            request_id="req-2",
+            timestamp=time.time(),
+            duration=0.2,
+            input_tokens=50,
+            output_tokens=5,
+            metadata=Metadata(model_name="decision-model", model_provider="summarizer-provider"),
+        )
+    )
+    decision_usage = next(
+        u
+        for u in session.usage.model_usage
+        if u.type == "llm_usage" and u.model == "decision-model"
+    )
+    assert (decision_usage.input_tokens, decision_usage.output_tokens) == (50, 5)
     assert usage_events[-1].usage == session.usage
 
 
