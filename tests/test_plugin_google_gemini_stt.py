@@ -256,6 +256,14 @@ async def test_back_to_back_finals_without_completion_between_them() -> None:
         "First utterance.",
         "Second utterance.",
     ]
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
 
 
 @pytest.mark.asyncio
@@ -1317,4 +1325,86 @@ async def test_stt_turn_detection_works_with_gemini_stt() -> None:
 
     assert committed_turns == ["Hello there."]
     assert "speaking" in user_states
+    assert user_states[-1] == "listening"
+
+
+@pytest.mark.real_time
+async def test_late_final_after_activity_end_and_turn_complete_commits_single_turn() -> None:
+    """A late final arriving in a subsequent receive() iteration after ACTIVITY_END and
+    turn_complete must not reopen START_OF_SPEECH or stall STT turn detection."""
+    from google.genai import types
+
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    audio_received = asyncio.Event()
+    committed_turns: list[str] = []
+    turn_committed = asyncio.Event()
+    user_states: list[str] = []
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        mock_client.aio.aclose = AsyncMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+        mock_session.send_realtime_input.side_effect = lambda **_: audio_received.set()
+
+        turns = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal turns
+            turns += 1
+            if turns == 1:
+                await audio_received.wait()
+                yield _Message(
+                    voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)
+                )
+                yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END))
+                yield _Message(_ServerContent(turn_complete=True))
+            elif turns == 2:
+                yield _Message(_ServerContent(input_transcription=_Transcription("Hello there.")))
+                yield _Message(_ServerContent(turn_complete=True))
+            else:
+                await asyncio.Future()
+
+        mock_session.receive = MagicMock(side_effect=receive)
+
+        google_stt = STT(api_key="test-key")
+        llm = FakeLLM(
+            fake_responses=[
+                FakeLLMResponse(input="Hello there.", content="Hi!", ttft=0.0, duration=0.0)
+            ]
+        )
+
+        class _TestAgent(Agent):
+            async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+                committed_turns.append(new_message.text_content)
+                turn_committed.set()
+
+        session = AgentSession(
+            stt=google_stt,
+            llm=llm,
+            vad=None,
+            turn_handling={
+                "turn_detection": "stt",
+                "endpointing": {"min_delay": 0.0, "max_delay": 0.1},
+            },
+            session_close_transcript_timeout=0.0,
+            aec_warmup_duration=None,
+        )
+        session.on("user_state_changed", lambda ev: user_states.append(ev.new_state))
+        await session.start(_TestAgent(instructions="test"))
+        try:
+            assert session._activity is not None
+            assert session._activity._audio_recognition is not None
+            session._activity._audio_recognition._push_audio(_frame())
+            await asyncio.wait_for(turn_committed.wait(), timeout=2.0)
+        finally:
+            await session.aclose()
+            await google_stt.aclose()
+
+    assert committed_turns == ["Hello there."]
+    assert user_states.count("speaking") == 1
     assert user_states[-1] == "listening"

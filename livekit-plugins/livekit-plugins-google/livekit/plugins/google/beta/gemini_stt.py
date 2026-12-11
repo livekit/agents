@@ -610,7 +610,9 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 
 class RecognizeStream(stt.RecognizeStream):
     _speaking: bool = False
-    _turn_speech_ended: bool = False
+    _explicit_activity: bool = False
+    _speech_has_final: bool = False
+    _awaiting_late_final: bool = False
 
     def __init__(
         self,
@@ -628,12 +630,19 @@ class RecognizeStream(stt.RecognizeStream):
         # Kept here rather than in _receive_loop, which runs once per turn.
         self._document = ""
         self._speaking = False
-        self._turn_speech_ended = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
 
-    def _start_speaking(self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN) -> None:
+    def _start_speaking(
+        self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN, explicit: bool = False
+    ) -> None:
+        if explicit:
+            self._explicit_activity = True
         if self._speaking:
             return
         self._speaking = True
+        self._speech_has_final = False
         speech_start_time: float | None = None
         input_ch = getattr(self, "_input_ch", None)
         if (
@@ -651,9 +660,11 @@ class RecognizeStream(stt.RecognizeStream):
         )
 
     def _stop_speaking(self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN) -> None:
+        self._explicit_activity = False
         if not self._speaking:
             return
         self._speaking = False
+        self._speech_has_final = False
         end_time = audio_offset if is_given(audio_offset) and audio_offset > 0 else 0.0
         self._event_ch.send_nowait(
             stt.SpeechEvent(
@@ -710,7 +721,9 @@ class RecognizeStream(stt.RecognizeStream):
         # a new Live session starts a new smart-mode document
         self._document = ""
         self._speaking = False
-        self._turn_speech_ended = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
         try:
             async with self._client.aio.live.connect(
                 model=self._opts.model, config=config
@@ -847,8 +860,8 @@ class RecognizeStream(stt.RecognizeStream):
                 if va_type == types.VoiceActivityType.ACTIVITY_START:
                     completed = False
                     self._mark_provider_progress()
-                    self._turn_speech_ended = False
-                    self._start_speaking(audio_offset=va_offset)
+                    self._awaiting_late_final = False
+                    self._start_speaking(audio_offset=va_offset, explicit=True)
 
                 sc = getattr(message, "server_content", None)
                 turn_completed = False
@@ -863,7 +876,7 @@ class RecognizeStream(stt.RecognizeStream):
                             if final_required is not None:
                                 final_required.set()
                             pending_interim = text
-                            if not self._turn_speech_ended:
+                            if not self._awaiting_late_final:
                                 self._start_speaking()
                             self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
 
@@ -889,10 +902,14 @@ class RecognizeStream(stt.RecognizeStream):
                                 # so it's delivered as an empty final. The empty interim first
                                 # clears the spoken instruction, which a consumer would
                                 # otherwise commit as the user's turn.
-                                if not self._turn_speech_ended:
+                                if not self._awaiting_late_final:
                                     self._start_speaking()
                                 self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
                                 self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if not self._explicit_activity:
+                                    self._stop_speaking()
                                 lang = default_lang
                             elif not text:
                                 # an unchanged document: the edit was discarded, so only the
@@ -900,9 +917,13 @@ class RecognizeStream(stt.RecognizeStream):
                                 self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
                         if text:
                             pending_interim = ""
-                            if not self._turn_speech_ended:
+                            if not self._awaiting_late_final:
                                 self._start_speaking()
                             self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
+                            if not self._explicit_activity:
+                                self._stop_speaking()
                             lang = default_lang
 
                     # a turn that produced only interims would otherwise be dropped. Not in
@@ -917,9 +938,11 @@ class RecognizeStream(stt.RecognizeStream):
                         turn_completed = True
                         self._mark_provider_progress()
                         if pending_interim and not smart:
-                            if not self._turn_speech_ended:
+                            if not self._awaiting_late_final:
                                 self._start_speaking()
                             self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
                         elif pending_interim:
                             # A smart turn that ended without a document final (an edit the
                             # model discarded) leaves its instruction as the last interim,
@@ -931,13 +954,13 @@ class RecognizeStream(stt.RecognizeStream):
                 if va_type == types.VoiceActivityType.ACTIVITY_END:
                     self._mark_provider_progress()
                     was_speaking = self._speaking
+                    had_final = self._speech_has_final
                     self._stop_speaking(audio_offset=va_offset)
-                    if was_speaking and not turn_completed:
-                        self._turn_speech_ended = True
+                    if was_speaking and not had_final:
+                        self._awaiting_late_final = True
 
                 if turn_completed:
                     self._stop_speaking()
-                    self._turn_speech_ended = False
 
             return completed
 
