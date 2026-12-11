@@ -403,6 +403,63 @@ async def test_smart_mode_is_sent_to_the_live_session() -> None:
     assert transcription.mode == types.AudioTranscriptionConfigMode.SMART
 
 
+@pytest.mark.parametrize("disabled", [None, False, True])
+async def test_live_input_config_controls_segment_flush(disabled: bool | None) -> None:
+    from google.genai import types
+
+    config = None
+    if disabled is not None:
+        config = types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                disabled=disabled,
+                silence_duration_ms=300 if not disabled else None,
+                prefix_padding_ms=100 if not disabled else None,
+            )
+        )
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        connect = client_cls.return_value.aio.live.connect
+        session = AsyncMock()
+        connect.return_value.__aenter__.return_value = session
+        session.receive = MagicMock(side_effect=_one_turn())
+
+        engine = STT(api_key="k", realtime_input_config=config)
+        stream = engine.stream()
+        assert engine.capabilities.manual_flush is (disabled is True)
+        assert stream.manual_flush is (disabled is True)
+
+        stream.flush()
+        stream.push_frame(_frame())
+        stream.push_frame(_frame())
+        stream.flush()
+        stream.flush()
+        stream.push_frame(_frame())
+        stream.end_input()
+        _ = [event async for event in stream]
+
+    assert connect.call_args.kwargs["config"].realtime_input_config == config
+    sent = [tuple(call.kwargs) for call in session.send_realtime_input.await_args_list]
+    if disabled:
+        assert sent == [
+            ("activity_start",),
+            ("audio",),
+            ("audio",),
+            ("activity_end",),
+            ("activity_start",),
+            ("audio",),
+            ("activity_end",),
+        ]
+    else:
+        assert sent == [("audio",), ("audio",), ("audio",), ("audio_stream_end",)]
+
+
+def test_unary_model_rejects_live_input_config() -> None:
+    from google.genai import types
+
+    with pytest.raises(ValueError, match="requires a Live transcription model"):
+        STT(model="gemini-transcribe-1", realtime_input_config=types.RealtimeInputConfig())
+
+
 async def test_smart_live_finals_report_only_what_each_turn_changed() -> None:
     """In smart mode every final is the whole document so far, not the turn."""
     events = await _drain(
