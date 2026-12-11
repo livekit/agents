@@ -21,6 +21,7 @@ TTSVoices = Literal[
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6.1-sol",
@@ -288,6 +289,7 @@ SambaNovaChatModels = Literal[
 
 def _supports_reasoning_effort(model: ChatModels | str) -> bool:
     return model in [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6.1-sol",
@@ -333,7 +335,7 @@ _REASONING_EFFORT_NONE_MODELS: frozenset[str] = frozenset(
 
 # Lowest tier these accept is "low": they reject both "none" and "minimal".
 _REASONING_EFFORT_LOW_MODELS: frozenset[str] = frozenset(
-    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"}
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
 )
 
 # models that reject any reasoning_effort value but "none" once function tools are attached on
@@ -354,7 +356,7 @@ _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS: frozenset[str] = frozenset(
 # models that reject function tools on /v1/chat/completions at every reasoning_effort ("none" is
 # not a supported value for them); they only take tools through the Responses API
 _TOOLS_REQUIRE_RESPONSES_API_MODELS: frozenset[str] = frozenset(
-    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"}
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
 )
 
 

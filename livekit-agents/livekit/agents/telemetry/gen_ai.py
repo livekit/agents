@@ -155,7 +155,7 @@ def _text_part(content: str) -> dict[str, Any]:
 
 
 def _message_parts(item: ChatItem) -> list[dict[str, Any]]:
-    from ..llm import AudioContent, ImageContent
+    from ..llm import AudioContent, ImageContent, VideoContent
 
     parts: list[dict[str, Any]] = []
     if item.type == "message":
@@ -184,6 +184,8 @@ def _message_parts(item: ChatItem) -> list[dict[str, Any]]:
                     # are recorded separately by session recording, never on a span
                     part["transcript"] = content.transcript
                 parts.append(part)
+            elif isinstance(content, VideoContent):
+                parts.append({"type": "file", "modality": "video", "file_id": content.video})
     elif item.type == "function_call":
         parts.append(
             {

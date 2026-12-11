@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -13,7 +14,16 @@ from openai import AsyncOpenAI
 from openai.types import Reasoning
 from openai.types.responses import ResponseCreatedEvent, ResponseIncompleteEvent
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm as agents_llm
+from livekit import rtc
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    function_tool,
+    llm as agents_llm,
+)
+from livekit.plugins.openai import tools as openai_tools
 from livekit.plugins.openai.responses.llm import (
     _WS_HEARTBEAT,
     LLM as ResponsesLLM,
@@ -226,6 +236,8 @@ async def test_create_ws_enables_heartbeat() -> None:
     assert await transport._create_ws(timeout=1.0) is fake_ws
     _, kwargs = session.ws_connect.call_args
     assert kwargs["heartbeat"] == _WS_HEARTBEAT
+    # a hosted video read's output frames run past aiohttp's 4 MiB default
+    assert kwargs["max_msg_size"] > 4 * 1024 * 1024
 
 
 async def test_responses_llm_prewarms_websocket_pool() -> None:
@@ -997,6 +1009,177 @@ def _stream_frames(items: list[dict]) -> list[dict]:
     response = {**_RESPONSE_CREATED["response"], "status": "completed", "output": items}
     frames.append({"type": "response.completed", "sequence_number": 0, "response": response})
     return frames
+
+
+def _hosted_video_read_items() -> list[dict]:
+    # what a hosted video_read leaves in the output ahead of the answer
+    common = {"call_id": "vr_1", "execution": "server"}
+    return [
+        {**common, "type": "video_metadata_call", "id": "vm_1", "file_id": "file-abc123"},
+        {
+            **common,
+            "type": "video_metadata_call_output",
+            "id": "vmo_1",
+            "status": "completed",
+            "output": {"duration_seconds": 4, "width": 640, "height": 360, "has_audio": False},
+        },
+        {
+            **common,
+            "type": "video_read_call",
+            "id": "vr_1",
+            "status": "completed",
+            "file_id": "file-abc123",
+            "start_seconds": 0,
+            "end_seconds": 4,
+            "modalities": ["frames"],
+            "frames": {"fps": 2, "size": {"width": 640, "height": 360}},
+        },
+        {**common, "type": "video_read_call_output", "id": "vro_1", "status": "completed"},
+    ]
+
+
+async def test_hosted_video_read_is_spoken(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="livekit.agents")
+    items = [*_hosted_video_read_items(), _phase_message("m", None, "It says HELLO.")]
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = _ReplayResponsesWS(_stream_frames(items))  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+
+    async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
+        text = "".join([c.delta.content async for c in stream if c.delta and c.delta.content])
+    await llm_model.aclose()
+
+    assert text == "It says HELLO."
+    # the read results carry frames as data URLs; only the call id is logged
+    logged = [r.__dict__["lk.pii.result"] for r in caplog.records if hasattr(r, "tool_type")]
+    assert logged == [{"call_id": "vr_1"}] * 4
+
+
+async def test_video_read_request_and_chained_follow_up() -> None:
+    ws = _ScriptedResponsesWS(
+        [
+            [*_hosted_video_read_items(), _output_message("It says HELLO.")],
+            [_output_message("A red square.")],
+        ]
+    )
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    video = agents_llm.VideoContent(video="file-abc123")
+    chat_ctx.add_message(role="user", content=[video, "What does it say?"])
+
+    async def _turn() -> None:
+        async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
+            async for _ in stream:
+                pass
+
+    await _turn()
+    chat_ctx.add_message(role="assistant", content="It says HELLO.")
+    chat_ctx.add_message(role="user", content="What shape is shown?")
+    await _turn()
+    await llm_model.aclose()
+
+    first, follow_up = ws.payloads
+    assert first["tools"] == [{"type": "video_read", "execution": "server"}]
+    assert first["input"][0]["content"][0] == {
+        "type": "input_video_reference",
+        "execution": "server",
+        "file_id": "file-abc123",
+    }
+    # the server holds the reads; the follow-up sends only the new turn
+    assert follow_up["previous_response_id"] == "resp_1"
+    assert follow_up["input"] == [{"role": "user", "content": "What shape is shown?"}]
+
+
+async def test_video_is_dropped_from_a_request_without_video_read() -> None:
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+
+    async with llm_model.chat(chat_ctx=chat_ctx) as stream:
+        async for _ in stream:
+            pass
+    await llm_model.aclose()
+
+    assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize(
+    ("model", "sends_audio"),
+    [("gpt-6.3-astra", True), ("openai/gpt-6.3-astra", True), ("gpt-4.1", False)],
+)
+async def test_audio_is_sent_only_to_models_that_read_it(model: str, sends_audio: bool) -> None:
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model=model, api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    frame = rtc.AudioFrame(
+        data=b"\x00\x00", sample_rate=16000, num_channels=1, samples_per_channel=1
+    )
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.AudioContent(frame=[frame]), "hi"])
+
+    async with llm_model.chat(chat_ctx=chat_ctx) as stream:
+        async for _ in stream:
+            pass
+    await llm_model.aclose()
+
+    content = ws.payloads[0]["input"][0]["content"]
+    if sends_audio:
+        assert content[0]["type"] == "input_audio"
+    else:
+        assert content == "hi"
+
+
+async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # e.g. a FallbackAdapter backup handed the primary's VideoRead and history
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+
+    async with llm_model.chat(
+        chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()], tool_choice="required"
+    ) as stream:
+        async for _ in stream:
+            pass
+    await llm_model.aclose()
+
+    assert ws.payloads[0]["tools"] == []
+    # "required" with no tools left is rejected
+    assert "tool_choice" not in ws.payloads[0]
+    assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
+    assert "model can't read video; sending the request without video_read" in caplog.text
+
+
+async def test_video_read_with_function_tools_fails_before_sending() -> None:
+    @function_tool
+    async def lookup_order(order_id: str) -> str:
+        """Look up an order."""
+        return "shipped"
+
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+
+    with pytest.raises(APIError, match="video_read can't be combined with function tools"):
+        async with llm_model.chat(
+            chat_ctx=chat_ctx,
+            tools=[openai_tools.VideoRead(), lookup_order],
+            conn_options=APIConnectOptions(max_retry=0, timeout=5.0),
+        ) as stream:
+            async for _ in stream:
+                pass
+    await llm_model.aclose()
+
+    assert ws.payloads == []
 
 
 _SAME = "Tell me about a project."

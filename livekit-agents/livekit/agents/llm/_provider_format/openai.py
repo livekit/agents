@@ -4,7 +4,9 @@ import base64
 from collections.abc import Callable
 from typing import Any, Literal
 
+from livekit import rtc
 from livekit.agents import llm
+from livekit.agents.log import logger
 
 from .utils import group_tool_calls, merge_dynamic_instructions
 
@@ -68,7 +70,7 @@ def _to_chat_item(msg: llm.ChatItem, *, prompt_cache_breakpoints: bool = False) 
         parts = _ordered_parts(
             msg,
             breakpoints=prompt_cache_breakpoints,
-            to_image=_to_image_content,
+            to_media=_to_media_content,
             text_type="text",
         )
         result: dict[str, Any] = {
@@ -112,7 +114,9 @@ def _ordered_parts(
     msg: llm.ChatMessage,
     *,
     breakpoints: bool,
-    to_image: Callable[[llm.ImageContent], dict[str, Any]],
+    to_media: Callable[
+        [llm.ImageContent | llm.AudioContent | llm.VideoContent], dict[str, Any] | None
+    ],
     text_type: str,
 ) -> list[dict[str, Any]]:
     """Convert the message content to parts, in content order.
@@ -120,22 +124,30 @@ def _ordered_parts(
     Text is joined exactly as it was before breakpoints existed, so the text parts
     always concatenate to the string a plain request would send. With ``breakpoints``,
     the part right before each CacheBreakpoint is tagged; a breakpoint with nothing
-    new before it (leading, or repeated) is ignored.
+    new before it (leading, or repeated) is ignored. Media ``to_media`` returns None
+    for is dropped without splitting the text around it.
     """
     parts: list[dict[str, Any]] = []
     run = ""
     has_text = False
     for content in msg.content:
-        if isinstance(content, llm.AudioContent):
-            continue
-        if isinstance(content, (llm.ImageContent, llm.CacheBreakpoint)):
+        if isinstance(content, (llm.ImageContent, llm.AudioContent, llm.VideoContent)):
+            part = to_media(content)
+            if part is None:
+                continue
             if run:
                 parts.append({"type": text_type, "text": run})
                 run = ""
-            if isinstance(content, llm.ImageContent):
-                parts.append(to_image(content))
-            elif breakpoints and parts and "prompt_cache_breakpoint" not in parts[-1]:
-                parts[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
+            parts.append(part)
+            continue
+        if isinstance(content, llm.CacheBreakpoint):
+            if run:
+                parts.append({"type": text_type, "text": run})
+                run = ""
+            # a video reference can't carry one; the prefix ends at the part before it
+            taggable = [p for p in parts if p["type"] != "input_video_reference"]
+            if breakpoints and taggable and "prompt_cache_breakpoint" not in taggable[-1]:
+                taggable[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
             continue
         # str or Instructions
         text = str(content)
@@ -151,14 +163,62 @@ def _ordered_parts(
 def _message_content(parts: list[dict[str, Any]], *, text_type: str) -> str | list[dict[str, Any]]:
     if any("prompt_cache_breakpoint" in part for part in parts):
         return parts
-    # no breakpoint: images first, then all text as one part, as before breakpoints existed
-    images = [part for part in parts if part["type"] != text_type]
+    # no breakpoint: media first, then all text as one part, as before breakpoints existed
+    media = [part for part in parts if part["type"] != text_type]
     text = "".join(part["text"] for part in parts if part["type"] == text_type)
-    if not images:
+    if not media:
         # certain providers require text-only content in a string vs a list.
         # for max-compatibility, we will combine all text content into a single string.
         return text
-    return [*images, {"type": text_type, "text": text}] if text else images
+    return [*media, {"type": text_type, "text": text}] if text else media
+
+
+def _to_media_content(
+    media: llm.ImageContent | llm.AudioContent | llm.VideoContent,
+) -> dict[str, Any] | None:
+    # Chat Completions sends images only
+    return _to_image_content(media) if isinstance(media, llm.ImageContent) else None
+
+
+def _to_responses_media_content(
+    media: llm.ImageContent | llm.AudioContent | llm.VideoContent,
+    *,
+    audio_input: bool,
+    video_input: bool,
+) -> dict[str, Any] | None:
+    if isinstance(media, llm.ImageContent):
+        return _to_responses_image_content(media)
+    if isinstance(media, llm.AudioContent):
+        return _to_responses_audio_content(media) if audio_input else None
+    if not video_input:
+        return None
+    # a hosted read, matching the server execution of openai.tools.VideoRead
+    return {"type": "input_video_reference", "execution": "server", "file_id": media.video}
+
+
+def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | None:
+    if not audio.frame:
+        return None
+    # the history is resent every turn; encode each clip once, and again only if its frames
+    # change. The cache holds the frames themselves: an id() of a freed frame can be reused
+    frames, url = audio._cache.get("wav_data_url", ((), None))
+    if len(frames) != len(audio.frame) or any(
+        a is not b for a, b in zip(frames, audio.frame, strict=True)
+    ):
+        frames, url = tuple(audio.frame), None
+        try:
+            wav = rtc.combine_audio_frames(audio.frame).to_wav_bytes()
+        except ValueError as e:
+            # mixed sample rates or channel counts; cached, so the clip warns once, not every turn
+            logger.warning(
+                "failed to encode AudioContent; dropping it",
+                extra={"hint": "give every frame the same sample rate and channel count"},
+                exc_info=e,
+            )
+        else:
+            url = f"data:audio/wav;base64,{base64.b64encode(wav).decode('utf-8')}"
+        audio._cache["wav_data_url"] = (frames, url)
+    return {"type": "input_audio", "audio_url": url} if url is not None else None
 
 
 def _to_image_content(image: llm.ImageContent) -> dict[str, Any]:
@@ -204,11 +264,17 @@ def to_responses_chat_ctx(
     *,
     inject_dummy_user_message: bool = True,
     prompt_cache_breakpoints: bool = False,
+    audio_input: bool = False,
+    video_input: bool = False,
 ) -> tuple[list[dict], Literal[None]]:
     """Convert to Responses API input items.
 
     ``prompt_cache_breakpoints`` behaves as in :func:`to_chat_ctx`, except that
-    assistant messages never carry one.
+    assistant messages never carry one. ``audio_input`` sends each user
+    :class:`llm.AudioContent` as ``input_audio`` and ``video_input`` each user
+    :class:`llm.VideoContent` as ``input_video_reference``; without them they are
+    dropped, since a model that can't read them (or a request without the
+    ``video_read`` tool) rejects the part.
     """
     if not prompt_cache_breakpoints:
         chat_ctx = merge_dynamic_instructions(chat_ctx)
@@ -220,7 +286,10 @@ def to_responses_chat_ctx(
 
         if group.message:
             msg = _to_responses_chat_item(
-                group.message, prompt_cache_breakpoints=prompt_cache_breakpoints
+                group.message,
+                prompt_cache_breakpoints=prompt_cache_breakpoints,
+                audio_input=audio_input,
+                video_input=video_input,
             )
             items.append(msg)
 
@@ -240,14 +309,22 @@ def to_responses_chat_ctx(
 
 
 def _to_responses_chat_item(
-    msg: llm.ChatItem, *, prompt_cache_breakpoints: bool = False
+    msg: llm.ChatItem,
+    *,
+    prompt_cache_breakpoints: bool = False,
+    audio_input: bool = False,
+    video_input: bool = False,
 ) -> dict[str, Any]:
     if msg.type == "message":
+        # audio and video are input parts, which only a user message takes
+        user = msg.role == "user"
         parts = _ordered_parts(
             msg,
             # Responses assistant content is output text, which has no prompt_cache_breakpoint
             breakpoints=prompt_cache_breakpoints and msg.role != "assistant",
-            to_image=_to_responses_image_content,
+            to_media=lambda media: _to_responses_media_content(
+                media, audio_input=audio_input and user, video_input=video_input and user
+            ),
             text_type="input_text",
         )
         item: dict[str, Any] = {
