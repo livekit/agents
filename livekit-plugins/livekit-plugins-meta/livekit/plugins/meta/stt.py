@@ -394,7 +394,9 @@ class SpeechStream(stt.RecognizeStream):
         language_bias: list[str],
         http_session: aiohttp.ClientSession,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=_SAMPLE_RATE)
+        super().__init__(
+            stt=stt, conn_options=conn_options, sample_rate=_SAMPLE_RATE, num_channels=_CHANNELS
+        )
         self._api_key = api_key
         self._model = model
         self._url = url
@@ -578,8 +580,6 @@ class SpeechStream(stt.RecognizeStream):
                 continue
 
             self._audio_consumed = True
-            if item.num_channels != _CHANNELS:
-                raise APIError("Meta Muse realtime ASR requires mono audio", retryable=False)
             pending.extend(item.data.tobytes())
             while len(pending) >= _CHUNK_BYTES:
                 await send_packet(bytes(pending[:_CHUNK_BYTES]))
