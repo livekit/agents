@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -44,6 +45,7 @@ class DataStreamAudioOutput(AudioOutput):
     ] = {}
     _playback_finished_rpc_handlers: dict[object, Callable[[rtc.RpcInvocationData], str]] = {}
     _playback_started_rpc_handlers: dict[object, Callable[[rtc.RpcInvocationData], str]] = {}
+    _owner_release_hooks: dict[object, Callable[[rtc.ConnectionState.ValueType], None]] = {}
 
     def __init__(
         self,
@@ -73,6 +75,7 @@ class DataStreamAudioOutput(AudioOutput):
         self._finish_on_flush = False
 
         self._started = False
+        self._playback_owner: object | None = None
         self._lock = asyncio.Lock()
         self._start_atask: asyncio.Task | None = None
 
@@ -96,6 +99,7 @@ class DataStreamAudioOutput(AudioOutput):
                         caller_identity=self._destination_identity,
                         handler=self._handle_playback_started,
                     )
+                self._playback_owner = self._handler_owner(self._room.local_participant)
                 self._start_atask = asyncio.create_task(self._start_task())
 
         self._room_connected_fut = asyncio.Future[None]()
@@ -125,6 +129,7 @@ class DataStreamAudioOutput(AudioOutput):
                     caller_identity=self._destination_identity,
                     handler=self._handle_playback_started,
                 )
+            self._playback_owner = self._handler_owner(self._room.local_participant)
             logger.debug(
                 "waiting for the remote participant",
                 extra={"identity": self._destination_identity},
@@ -364,6 +369,7 @@ class DataStreamAudioOutput(AudioOutput):
         handler: Callable[[rtc.RpcInvocationData], str],
     ) -> None:
         owner = cls._handler_owner(room.local_participant)
+        cls._watch_owner_release(room, owner)
         cls._playback_finished_handlers[(owner, caller_identity)] = handler
         rpc_handler = cls._playback_finished_rpc_handlers.get(owner)
         if rpc_handler is None:
@@ -400,6 +406,7 @@ class DataStreamAudioOutput(AudioOutput):
         handler: Callable[[rtc.RpcInvocationData], str],
     ) -> None:
         owner = cls._handler_owner(room.local_participant)
+        cls._watch_owner_release(room, owner)
         cls._playback_started_handlers[(owner, caller_identity)] = handler
         rpc_handler = cls._playback_started_rpc_handlers.get(owner)
         if rpc_handler is None:
@@ -427,26 +434,56 @@ class DataStreamAudioOutput(AudioOutput):
 
         room.local_participant.register_rpc_method(RPC_PLAYBACK_STARTED, rpc_handler)
 
+    @classmethod
+    def _release_owner(cls, owner: object) -> None:
+        for key in [key for key in cls._playback_finished_handlers if key[0] == owner]:
+            cls._playback_finished_handlers.pop(key, None)
+        for key in [key for key in cls._playback_started_handlers if key[0] == owner]:
+            cls._playback_started_handlers.pop(key, None)
+        cls._playback_finished_rpc_handlers.pop(owner, None)
+        cls._playback_started_rpc_handlers.pop(owner, None)
+
+    @classmethod
+    def _watch_owner_release(cls, room: rtc.Room, owner: object) -> None:
+        if owner in cls._owner_release_hooks:
+            return
+        room_ref = weakref.ref(room)
+
+        def _on_state(state: rtc.ConnectionState.ValueType) -> None:
+            if state != rtc.ConnectionState.CONN_DISCONNECTED:
+                return
+            cls._release_owner(owner)
+            current = room_ref()
+            if current is not None:
+                current.off("connection_state_changed", _on_state)
+            cls._owner_release_hooks.pop(owner, None)
+
+        cls._owner_release_hooks[owner] = _on_state
+        room.on("connection_state_changed", _on_state)
+
     async def aclose(self) -> None:
-        owner = self._handler_owner(self._room.local_participant)
+        owner = self._playback_owner
+        if owner is None:
+            return
         finished_key = (owner, self._destination_identity)
         if self._playback_finished_handlers.get(finished_key) == self._handle_playback_finished:
             self._playback_finished_handlers.pop(finished_key, None)
         started_key = (owner, self._destination_identity)
         if self._playback_started_handlers.get(started_key) == self._handle_playback_started:
             self._playback_started_handlers.pop(started_key, None)
-        if not any(
-            registered_owner == owner for registered_owner, _ in self._playback_finished_handlers
-        ):
-            self._playback_finished_rpc_handlers.pop(owner, None)
-            if self._room.isconnected():
+        if self._room.isconnected():
+            if not any(
+                registered_owner == owner
+                for registered_owner, _ in self._playback_finished_handlers
+            ):
+                self._playback_finished_rpc_handlers.pop(owner, None)
                 self._room.local_participant.unregister_rpc_method(RPC_PLAYBACK_FINISHED)
-        if not any(
-            registered_owner == owner for registered_owner, _ in self._playback_started_handlers
-        ):
-            self._playback_started_rpc_handlers.pop(owner, None)
-            if self._room.isconnected():
+            if not any(
+                registered_owner == owner for registered_owner, _ in self._playback_started_handlers
+            ):
+                self._playback_started_rpc_handlers.pop(owner, None)
                 self._room.local_participant.unregister_rpc_method(RPC_PLAYBACK_STARTED)
+        self._playback_owner = None
 
 
 class DataStreamAudioReceiver(AudioReceiver):

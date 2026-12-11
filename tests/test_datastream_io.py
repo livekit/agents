@@ -941,3 +941,41 @@ async def test_playback_callbacks_stay_with_their_own_room(
         await output_a.aclose()
         await output_b.aclose()
         await asyncio.gather(*output_a._tasks, *output_b._tasks)
+
+
+async def test_aclose_before_room_connect_skips_local_participant() -> None:
+    room = MagicMock()
+    room.isconnected.return_value = False
+    type(room).local_participant = property(
+        lambda _self: (_ for _ in ()).throw(RuntimeError("room is not connected"))
+    )
+    output = ds.DataStreamAudioOutput(room, destination_identity="Avatar")
+    await output.aclose()
+
+
+async def test_disconnect_releases_playback_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ds.utils, "wait_for_participant", AsyncMock())
+    room, _handlers = _room_with_rpc()
+    listeners: list[object] = []
+
+    def on(event: str, callback: object) -> None:
+        if event == "connection_state_changed":
+            listeners.append(callback)
+
+    def off(event: str, callback: object) -> None:
+        if event == "connection_state_changed" and callback in listeners:
+            listeners.remove(callback)
+
+    room.on.side_effect = on
+    room.off.side_effect = off
+    output = ds.DataStreamAudioOutput(room, destination_identity="Avatar", wait_playback_start=True)
+    await output._start_task()
+    owner = room.local_participant
+    assert (owner, "Avatar") in ds.DataStreamAudioOutput._playback_finished_handlers
+    for callback in list(listeners):
+        callback(rtc.ConnectionState.CONN_DISCONNECTED)  # type: ignore[operator]
+    assert (owner, "Avatar") not in ds.DataStreamAudioOutput._playback_finished_handlers
+    assert (owner, "Avatar") not in ds.DataStreamAudioOutput._playback_started_handlers
+    await asyncio.gather(*output._tasks)
