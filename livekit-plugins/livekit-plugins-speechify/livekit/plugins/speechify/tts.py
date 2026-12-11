@@ -68,6 +68,10 @@ CALLER_HEADER = "Speechify-Caller"
 CALLER_VERSION_HEADER = "Speechify-Caller-Version"
 # Unauthenticated, so warming the connection never presents the API key.
 PREWARM_PATH = "/health"
+# The Speechify-Version the plugin was built against, pinned so the wire API does not move
+# with the installed SDK: speechify-api 5 defaults to 2026-09-30, and from 2026-09-21 the
+# API rejects the legacy simba-english and simba-multilingual models with 400 model_retired.
+API_VERSION = "2026-09-13"
 
 # speechify-api 5 turned SpeechifyEnvironment from an enum of base URLs into a class with
 # `base` and `websocket` URLs, and AsyncSpeechify takes it as `environment` instead of a
@@ -210,6 +214,7 @@ class TTS(tts.TTS):
             )
             self._client = AsyncSpeechify(
                 token=resolved_key,
+                version=API_VERSION,
                 httpx_client=self._httpx_client,  # type: ignore[arg-type]
                 # speechify-api 4 derived this from the client's read timeout; 5 leaves it unset
                 # and then sends httpx.USE_CLIENT_DEFAULT, which httpx2 rejects with a TypeError

@@ -393,3 +393,44 @@ def test_tts_builds_a_client_with_the_installed_sdk(
     # speechify-api 5 no longer derives a timeout from a custom client and would send
     # httpx.USE_CLIENT_DEFAULT, which the plugin's httpx2 client rejects on every request
     assert wrapper.get_timeout() == t._httpx_client.timeout.read == 30.0
+
+
+@pytest.mark.parametrize("mode", ["stream", "synthesize"])
+async def test_owned_client_pins_the_api_version(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # the API retires the legacy models from 2026-09-21 and speechify-api 5 defaults to a
+    # later version, so the plugin must pin its own on every request whatever SDK is installed
+    requests: list[httpx.Request] = []
+    pcm = base64.b64encode(b"" * 240).decode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        marks = {
+            "type": "sentence",
+            "value": "x",
+            "start": 0,
+            "end": 1,
+            "chunks": [],
+            "start_time": 0,
+            "end_time": 100,
+        }
+        body = {"audio_data": pcm, "audio_format": "pcm", "billable_characters_count": 5}
+        return httpx.Response(200, json={**body, "speech_marks": marks})
+
+    _mock_http(monkeypatch, handler)
+    t = sfy_tts.TTS(
+        api_key="sk-test",
+        base_url="https://api.example.test",
+        model="simba-english",
+        voice_id="henry",
+    )
+    try:
+        assert await _run(t, mode)
+    finally:
+        await t.aclose()
+
+    assert requests
+    for r in requests:
+        assert r.url.path == "/v1/audio/speech"
+        assert r.headers["Speechify-Version"] == sfy_tts.API_VERSION == "2026-09-13"
