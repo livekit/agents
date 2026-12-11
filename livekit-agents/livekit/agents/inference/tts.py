@@ -14,6 +14,8 @@ import aiohttp
 from pydantic import BaseModel, ValidationError
 from typing_extensions import NotRequired
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import tts, utils
 from .._exceptions import (
     APIConnectionError,
@@ -87,6 +89,7 @@ FishAudioModels = Literal[
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
+    "assemblyai/assemblyai-tts-1-1",
 ]
 GoogleModels = Literal[
     "google/gemini-3.8-flash-lite-tts",
@@ -150,6 +153,8 @@ FallbackCause = Literal["unknown", "timeout", "provider_error", "quota_exceeded"
 _FALLBACK_TYPES = frozenset(("unknown", "fallback", "system_default"))
 _FALLBACK_CAUSES = frozenset(("unknown", "timeout", "provider_error", "quota_exceeded"))
 
+_FALLBACK_DOCS_URL = "https://docs.livekit.io/agents/logic/fallback-strategies/#inference"
+
 
 class FallbackActivatedEvent(BaseModel):
     """A fallback model produced content-bearing synthesis output."""
@@ -178,6 +183,32 @@ def _normalize_fallback_cause(
     if cause in _FALLBACK_CAUSES:
         return cast(FallbackCause, cause)
     return "unknown"
+
+
+def _log_fallback_activated(event: FallbackActivatedEvent) -> None:
+    extra = {
+        "session_id": event.session_id,
+        "provider": event.provider,
+        "model": event.model,
+        "voice": event.voice,
+        "cause": event.cause,
+    }
+    if event.fallback_type == "system_default":
+        logger.warning(
+            "LiveKit Inference TTS: the primary model failed, so a system default voice is "
+            "serving this turn (%s, cause: %s). To choose your own fallback models, see %s",
+            event.model,
+            event.cause,
+            _FALLBACK_DOCS_URL,
+            extra=extra,
+        )
+    else:
+        logger.info(
+            "LiveKit Inference TTS: fallback model %s is serving this turn (cause: %s).",
+            event.model,
+            event.cause,
+            extra=extra,
+        )
 
 
 def _has_aligned_transcript(model: str, extra_kwargs: dict[str, Any]) -> bool:
@@ -1000,7 +1031,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Gateway message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit TTS message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 data: dict[str, Any] = json.loads(msg.data)
@@ -1027,10 +1061,11 @@ class SynthesizeStream(tts.SynthesizeStream):
                             "ignoring invalid fallback activation notice",
                             extra={
                                 "session_id": data.get("session_id"),
-                                "lk.pii.error": str(e),
+                                ATTR_LK_ERROR: str(e),
                             },
                         )
                         continue
+                    _log_fallback_activated(event)
                     self._tts.emit(
                         "fallback_activated",
                         event,

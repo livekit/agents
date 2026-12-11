@@ -20,7 +20,7 @@ import json
 import math
 import os
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, TypedDict
 from urllib.parse import quote
 
@@ -44,7 +44,7 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, http_context, is_given
 from livekit.agents.voice.io import TimedString
 
-from ._turn_detection import TurnDetection
+from ._turn_detection import TURN_END_THRESHOLD, TurnDetection
 from ._utils import PeriodicCollector, trace_id_from_headers
 from .log import logger
 from .models import STTRealtimeSampleRates
@@ -103,6 +103,11 @@ def _validate_commit_strategy(model: str, commit_strategy: NotGivenOr[CommitStra
         raise ValueError("turn_prediction is only supported for scribe_v3_live")
 
 
+def _validate_multilang_mode(model: str, multilang_mode: NotGivenOr[bool]) -> None:
+    if multilang_mode is True and model != "scribe_v3_live":
+        raise ValueError("multilang_mode is only supported for scribe_v3_live")
+
+
 def _warn_missing_turn_prediction_vad(
     model: str, commit_strategy: NotGivenOr[CommitStrategy], vad: vad_module.VAD | None
 ) -> None:
@@ -111,7 +116,7 @@ def _warn_missing_turn_prediction_vad(
             "scribe_v3_live with turn_prediction can force-commit transcription segments "
             "after approximately 36 seconds of audio, ending the user's turn while they "
             "are still speaking. Pass a local VAD to elevenlabs.STT(vad=...) to enable "
-            "the forced-commit guard."
+            "the forced-commit guard"
         )
 
 
@@ -133,6 +138,8 @@ class STTOptions:
     previous_text: str | None
     audio_chunk_duration_ms: int = 50
     commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN
+    multilang_mode: bool = False
+    preflight_threshold: float | None = None
 
     @property
     def resolved_commit_strategy(self) -> CommitStrategy:
@@ -156,8 +163,9 @@ class STT(stt.STT):
         audio_chunk_duration_ms: int = 50,
         server_vad: NotGivenOr[VADOptions | None] = NOT_GIVEN,
         commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN,
+        preflight_threshold: float | None = None,
         vad: vad_module.VAD | None = None,
-        include_timestamps: bool = False,
+        include_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         model: NotGivenOr[ElevenLabsSTTModels | str] = NOT_GIVEN,
         model_id: NotGivenOr[ElevenLabsSTTModels | str] = NOT_GIVEN,  # Deprecated
@@ -165,6 +173,7 @@ class STT(stt.STT):
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
         enable_logging: bool = True,
         previous_text: NotGivenOr[str] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of ElevenLabs STT.
@@ -199,6 +208,9 @@ class STT(stt.STT):
                 If omitted, uses vad when server_vad is a dict, otherwise manual.
                 An explicit strategy takes precedence over server_vad. turn_prediction is only
                 supported for scribe_v3_live and uses VAD as a fallback.
+            preflight_threshold (float | None): Minimum turn probability for a preflight transcript.
+                Requires scribe_v3_live with commit_strategy="turn_prediction". Use a value
+                greater than 0 and less than 0.9. Defaults to None (disabled).
             vad (vad.VAD | None): Optional local VAD used to distinguish suspected forced
                 segment commits from turn ends on scribe_v3_live. Only used with automatic
                 commit strategies. It does not replace server-side turn prediction.
@@ -206,6 +218,9 @@ class STT(stt.STT):
                 silent and no provider commit arrives within the silence timeout.
                 Without it, turn_prediction can end the user's turn at a forced segment
                 commit after approximately 36 seconds of audio, even during ongoing speech.
+            include_timestamps (NotGivenOr[bool]): Request word timings for realtime transcripts.
+                Defaults to True for scribe_v3_live with the turn_prediction commit strategy
+                and False otherwise. Set to False to opt out. This option is set at construction.
             http_session (aiohttp.ClientSession | None): Custom HTTP session for API requests. Optional.
             model (ElevenLabsSTTModels | str): ElevenLabs STT model to use. If not specified a default model will
                 be selected based on parameters provided.
@@ -221,6 +236,9 @@ class STT(stt.STT):
                 mode will be used. Defaults to True.
             previous_text (NotGivenOr[str]): Preceding text context sent once on the first realtime
                 audio chunk to improve transcription accuracy. Only supported for realtime models.
+            multilang_mode (NotGivenOr[bool]): When True, each language is transcribed in its own
+                script and the transcript follows language switches, including in the middle of a
+                sentence. Only supported for scribe_v3_live. Default is False.
         """
 
         if (
@@ -233,31 +251,38 @@ class STT(stt.STT):
         if is_given(model_id):
             if is_given(model):
                 logger.warning(
-                    "both `model` and `model_id` parameters are provided. `model_id` will be ignored."
+                    "both `model` and `model_id` parameters are provided. `model_id` will be ignored"
                 )
             else:
-                logger.warning("`model_id` parameter is deprecated, use `model` instead.")
+                logger.warning("`model_id` parameter is deprecated, use `model` instead")
                 model = model_id
 
         if is_given(use_realtime):
             if is_given(model):
                 logger.warning(
-                    "both `use_realtime` and `model` parameters are provided. `use_realtime` will be ignored."
+                    "both `use_realtime` and `model` parameters are provided. `use_realtime` will be ignored"
                 )
             else:
-                logger.warning(
-                    "`use_realtime` parameter is deprecated. "
-                    "Specify a realtime model to enable streaming. "
-                    "Defaulting model to one based on use_realtime parameter. "
-                )
                 model = "scribe_v2_realtime" if use_realtime else "scribe_v1"
+                logger.warning(
+                    "use_realtime is deprecated; set model to choose realtime or batch STT",
+                    extra={"model_name": model},
+                )
         model = model if is_given(model) else "scribe_v1"
         use_realtime = model in _REALTIME_MODELS
         _validate_commit_strategy(model, commit_strategy)
+        if preflight_threshold is not None:
+            if commit_strategy != "turn_prediction":
+                raise ValueError('preflight_threshold requires commit_strategy="turn_prediction"')
+            if not 0 < preflight_threshold < TURN_END_THRESHOLD:
+                raise ValueError("preflight_threshold must be greater than 0 and less than 0.9")
+        _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
+        if not is_given(include_timestamps):
+            include_timestamps = model == "scribe_v3_live" and commit_strategy == "turn_prediction"
 
         if not use_realtime and is_given(server_vad):
-            logger.warning("Server-side VAD is only supported for realtime models")
+            logger.warning("server-side VAD is only supported for realtime models")
 
         if not use_realtime and is_given(secondary_languages):
             logger.warning(
@@ -299,12 +324,14 @@ class STT(stt.STT):
             audio_chunk_duration_ms=audio_chunk_duration_ms,
             server_vad=server_vad,
             commit_strategy=commit_strategy,
+            preflight_threshold=preflight_threshold,
             include_timestamps=include_timestamps,
             model_id=model,
             keyterms=keyterms,
             no_verbatim=no_verbatim if is_given(no_verbatim) else False,
             enable_logging=enable_logging,
             previous_text=resolved_previous_text,
+            multilang_mode=multilang_mode is True,
         )
         super().__init__(
             capabilities=STTCapabilities(
@@ -456,6 +483,7 @@ class STT(stt.STT):
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         secondary_languages: NotGivenOr[list[str]] = NOT_GIVEN,
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """Update STT options. Omitted options keep their current values.
 
@@ -466,6 +494,7 @@ class STT(stt.STT):
         Change the commit strategy between turns.
         """
         _validate_commit_strategy(self._opts.model_id, commit_strategy)
+        _validate_multilang_mode(self._opts.model_id, multilang_mode)
         if is_given(commit_strategy) and commit_strategy != self._opts.resolved_commit_strategy:
             _warn_missing_turn_prediction_vad(self._opts.model_id, commit_strategy, self._vad)
 
@@ -499,6 +528,9 @@ class STT(stt.STT):
         if is_given(no_verbatim):
             self._opts.no_verbatim = no_verbatim
 
+        if is_given(multilang_mode):
+            self._opts.multilang_mode = multilang_mode
+
         for stream in self._streams:
             stream.update_options(
                 server_vad=server_vad,
@@ -506,7 +538,7 @@ class STT(stt.STT):
                 keyterms=keyterms,
                 secondary_languages=secondary_languages,
             )
-            if is_given(commit_strategy):
+            if is_given(commit_strategy) or is_given(multilang_mode):
                 stream._reconnect_event.set()
 
     def stream(
@@ -546,6 +578,7 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event = asyncio.Event()
         self._speaking = False  # Track if we're currently in a speech segment
         self._final_alternatives: list[SpeechData] = []
+        self._preflight_candidate: SpeechData | None = None
         self._turn_detection = TurnDetection(
             opts=opts, vad=self._vad, on_end_of_speech=self._emit_end_of_speech
         )
@@ -562,6 +595,7 @@ class SpeechStream(stt.SpeechStream):
         no_verbatim: NotGivenOr[bool] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         secondary_languages: NotGivenOr[list[str]] = NOT_GIVEN,
+        multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """Update stream options. Omitted options keep their current values.
 
@@ -570,9 +604,9 @@ class SpeechStream(stt.SpeechStream):
         VAD options also configure the fallback for turn_prediction.
         Changes reconnect the stream and can discard unfinished transcripts.
         Change these options between turns.
-        Commit strategy changes apply to the owning STT and all its streams.
+        Commit strategy and multilang_mode changes apply to the owning STT and all its streams.
         """
-        if is_given(commit_strategy):
+        if is_given(commit_strategy) or is_given(multilang_mode):
             assert isinstance(self._stt, STT)
             self._stt.update_options(
                 server_vad=server_vad,
@@ -580,6 +614,7 @@ class SpeechStream(stt.SpeechStream):
                 no_verbatim=no_verbatim,
                 keyterms=keyterms,
                 secondary_languages=secondary_languages,
+                multilang_mode=multilang_mode,
             )
             return
         if is_given(server_vad):
@@ -633,6 +668,7 @@ class SpeechStream(stt.SpeechStream):
         return "committed_transcript"
 
     def _emit_end_of_speech(self) -> None:
+        self._preflight_candidate = None
         if self._speaking:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -642,6 +678,22 @@ class SpeechStream(stt.SpeechStream):
             )
             self._final_alternatives = []
             self._speaking = False
+
+    def _maybe_emit_preflight(self) -> None:
+        candidate = self._preflight_candidate
+        if (
+            candidate is None
+            or not self._speaking
+            or not self._turn_detection.should_emit_preflight()
+        ):
+            return
+
+        if candidate.end_time <= self.start_time_offset:
+            candidate = replace(candidate, start_time=0.0, end_time=0.0)
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(type=SpeechEventType.PREFLIGHT_TRANSCRIPT, alternatives=[candidate])
+        )
+        self._preflight_candidate = None
 
     async def _run(self) -> None:
         """Run the streaming transcription session"""
@@ -766,7 +818,10 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected ElevenLabs STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected ElevenLabs STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -885,6 +940,9 @@ class SpeechStream(stt.SpeechStream):
         if self._opts.no_verbatim:
             params.append("no_verbatim=true")
 
+        if self._opts.multilang_mode:
+            params.append("multilang_mode=true")
+
         if is_given(self._opts.keyterms):
             params.extend(f"keyterms={quote(keyterm)}" for keyterm in self._opts.keyterms)
 
@@ -958,7 +1016,7 @@ class SpeechStream(stt.SpeechStream):
             text_changed = self._turn_detection.on_partial_transcript(
                 data.get("turn_probability"), text=text, starts_turn=not self._speaking
             )
-            logger.debug("Received message type partial_transcript", extra={"lk.pii.data": data})
+            logger.debug("received message type partial_transcript", extra={"lk.pii.data": data})
 
             if text_changed:
                 # Send START_OF_SPEECH if we're not already speaking
@@ -975,10 +1033,13 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(interim_event)
 
+            # Scribe can raise the score while repeating the same partial.
+            if self._opts.preflight_threshold is not None:
+                self._preflight_candidate = speech_data if text.strip() else None
+                self._maybe_emit_preflight()
+
         # 11labs sends every commit twice; _final_message_type picks the copy this session reads
         elif message_type == self._final_message_type:
-            # Final committed transcripts - these are sent to the LLM/TTS layer in LiveKit agents
-            # and trigger agent responses (unlike partial transcripts which are UI-only)
             if text:
                 # Send START_OF_SPEECH if we're not already speaking
                 if not self._speaking:
@@ -996,9 +1057,9 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(final_event)
 
-            if not is_forced_commit and (
-                not text or self._opts.resolved_commit_strategy != "manual"
-            ):
+            if is_forced_commit:
+                self._maybe_emit_preflight()
+            elif not text or self._opts.resolved_commit_strategy != "manual":
                 self._turn_detection.end_speech()
 
         elif message_type in ("committed_transcript", "committed_transcript_with_timestamps"):
@@ -1008,7 +1069,7 @@ class SpeechStream(stt.SpeechStream):
         elif message_type == "session_started":
             # Session initialization message - informational only
             session_id = data.get("session_id", "unknown")
-            logger.debug("Session started with ID: %s", session_id)
+            logger.debug("ElevenLabs STT session started", extra={"session_id": session_id})
 
         # Error handling for known ElevenLabs error types
         elif message_type in (
@@ -1022,9 +1083,8 @@ class SpeechStream(stt.SpeechStream):
             "error",
         ):
             logger.error(
-                "ElevenLabs STT error [%s]",
-                message_type,
-                extra={"lk.pii.data": data},
+                "ElevenLabs STT returned an error",
+                extra={"lk.pii.data": data, "message_type": message_type},
             )
             raise APIConnectionError(
                 f"ElevenLabs STT error [{message_type}]",
@@ -1039,10 +1099,9 @@ class SpeechStream(stt.SpeechStream):
                 ),
             ) from None
         else:
-            logger.warning(
-                "ElevenLabs STT unknown message type: %s",
-                message_type,
-                extra={"lk.pii.data": data},
+            logger.debug(
+                "ignored an unknown ElevenLabs STT message",
+                extra={"lk.pii.data": data, "message_type": message_type},
             )
 
         return text_changed

@@ -36,6 +36,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.stt import SpeechData
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -107,10 +108,8 @@ class TurnOptions:
 
         if eager == final:
             logger.warning(
-                "eager_probability and final_probability are both %s, so the turn commits "
-                "on the same event as the preflight transcript and preemptive generation "
-                "gets no lead time",
-                final,
+                "matching eager and final probabilities bypass preflight; use distinct thresholds to enable preflight",
+                extra={"probability": final},
             )
 
     def query_params(self) -> dict[str, str]:
@@ -397,7 +396,7 @@ class STT(stt.STT):
         *,
         api_key: str | None = None,
         base_url: str | None = None,
-        model: STTModel | str | None = None,
+        model: STTModel | str | None = "rumble-2",
         language: str | Sequence[str] | None = None,
         turn: TurnOptions | None = None,
         audio: AudioOptions | None = None,
@@ -410,8 +409,9 @@ class STT(stt.STT):
             api_key: Reson8 API key. Falls back to the ``RESON8_API_KEY`` env var.
             base_url: Reson8 API base URL. Falls back to ``RESON8_BASE_URL``,
                 then ``https://api.reson8.dev``.
-            model: Reson8 model, e.g. ``"rumble-2"``. Fixed for the lifetime of
-                the instance. Leave as ``None`` for Reson8's default, ``resonant-1``.
+            model: Reson8 model. Defaults to ``"rumble-2"``. Fixed for the lifetime
+                of the instance. Pass ``None`` to send no model and use Reson8's
+                default, ``resonant-1``.
                 For an :data:`STTModel`, a language or biasing
                 option the model does not support raises ``ValueError``, here
                 and in :meth:`update_options`; any other name is sent as is.
@@ -716,7 +716,7 @@ class SpeechStream(stt.RecognizeStream):
             except asyncio.TimeoutError:
                 if self._speaking:
                     continue
-                logger.debug("No further Reson8 turn arrived during final drain")
+                logger.debug("no further Reson8 turn arrived during final drain")
                 return
 
             self._turn_ended.clear()
@@ -830,7 +830,7 @@ class SpeechStream(stt.RecognizeStream):
 
                 if not isinstance(parsed, dict):
                     logger.warning(
-                        "Ignoring unparseable Reson8 message",
+                        "ignoring unparseable Reson8 message",
                         extra={"lk.pii.message": msg.data},
                     )
                     continue
@@ -876,7 +876,7 @@ class SpeechStream(stt.RecognizeStream):
                 if not reconnect:
                     break
                 self._reconnect_event.clear()
-                logger.debug("Reconnecting to Reson8 to apply updated options")
+                logger.debug("reconnecting to Reson8 to apply updated options")
             finally:
                 if ws is not None:
                     await ws.close()
@@ -904,8 +904,8 @@ class SpeechStream(stt.RecognizeStream):
                 )
             except (AttributeError, OverflowError, TypeError, ValueError) as e:
                 logger.warning(
-                    "Ignoring malformed Reson8 turn payload",
-                    extra={"error": type(e).__name__, "lk.pii.message": msg},
+                    "ignoring malformed Reson8 turn payload",
+                    extra={ATTR_ERROR_TYPE: type(e).__name__, "lk.pii.message": msg},
                 )
                 return
 

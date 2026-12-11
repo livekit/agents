@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -11,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import aiohttp
 import pytest
 from openai.types.realtime import (
+    AudioTranscription,
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
@@ -27,6 +29,7 @@ from livekit.agents.inference import RealtimeModel
 from livekit.agents.inference.realtime import openai as inference_realtime
 from livekit.agents.inference.realtime.openai import RealtimeSession
 from livekit.agents.llm._realtime.openai import _DiscardedGeneration, _MessageGeneration
+from livekit.agents.metrics import RealtimeModelMetrics
 
 pytestmark = pytest.mark.unit
 
@@ -40,8 +43,12 @@ def test_provider_pinning_warns_only_when_explicitly_passed(
 
     if kwargs:
         assert len(caplog.messages) == 1
-        assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-        assert "Omit this argument" in caplog.text
+        assert any(
+            getattr(record, "options", None) == "provider"
+            and "March 1, 2027" in record.removal
+            and "Omit this argument" in record.hint
+            for record in caplog.records
+        )
     else:
         assert not caplog.messages
 
@@ -120,7 +127,10 @@ def test_deprecated_models_still_connect_and_name_their_replacement(
         resolved = RealtimeModel(model, api_key="key", api_secret="secret")
 
     assert resolved.model == model
-    assert f"{model} is deprecated, use {replacement} instead" in caplog.text
+    assert any(
+        getattr(r, "model", None) == model and getattr(r, "replacement_model", None) == replacement
+        for r in caplog.records
+    )
 
 
 def test_inference_class_warns_that_it_has_no_effect(caplog: pytest.LogCaptureFixture) -> None:
@@ -472,6 +482,51 @@ def test_xai_explicit_turn_detection_is_preserved() -> None:
     assert model._opts.turn_detection == turn_detection
     assert model.capabilities.turn_detection is False
     assert model.capabilities.can_disable_turn_detection is False
+
+
+@pytest.mark.asyncio
+async def test_model_update_preserves_session_input_audio_settings(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret",
+        input_audio_transcription=AudioTranscription(model="whisper-1"),
+        input_audio_noise_reduction="near_field",
+    )
+    session = model.session()
+    try:
+        session._msg_ch.recv_nowait()
+        session.update_options(input_audio_transcription=None, input_audio_noise_reduction=None)
+        session._msg_ch.recv_nowait()
+
+        model.update_options(voice="ash")
+
+        update = session._msg_ch.recv_nowait()["session"]["audio"]
+        assert "input" not in update
+        assert update["output"]["voice"] == "ash"
+        assert session._msg_ch.empty()
+        audio_input = session._create_session_update_event()["session"]["audio"]["input"]
+        assert audio_input["transcription"] is None
+        assert audio_input["noise_reduction"] is None
+
+        model.update_options(
+            input_audio_transcription=AudioTranscription(model="whisper-1"),
+            input_audio_noise_reduction="far_field",
+        )
+        update = session._msg_ch.recv_nowait()["session"]["audio"]["input"]
+        assert update == {
+            "transcription": {"model": "whisper-1"},
+            "noise_reduction": {"type": "far_field"},
+        }
+    finally:
+        await session.aclose()
+
+
+def test_points_translation_models_at_translation_model() -> None:
+    with pytest.raises(ValueError, match="inference.TranslationModel"):
+        RealtimeModel("google/gemini-4-live-translate", api_key="key", api_secret="secret")
 
 
 def test_google_models_keep_server_turn_detection() -> None:
@@ -1110,3 +1165,74 @@ async def test_handoff_preserves_input_arriving_during_acknowledgement(
     finally:
         release_ack.set()
         await session.aclose()
+
+
+# -- session duration --
+
+
+def _session_close_metrics(session: RealtimeSession) -> list[RealtimeModelMetrics]:
+    collected: list[RealtimeModelMetrics] = []
+    session.on(
+        "metrics_collected",
+        lambda m: collected.append(m) if m.request_id == "session_close" else None,
+    )
+    return collected
+
+
+@pytest.mark.parametrize("model", ["xai/grok-voice-think-fast-2.0", "openai/gpt-realtime"])
+async def test_close_reports_session_duration(model: str) -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway, model=model)
+    closing = _session_close_metrics(session)
+    connected_at = time.monotonic()
+    try:
+        await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+        await asyncio.sleep(0.05)
+    finally:
+        await session.aclose()
+
+    (metrics,) = closing
+    assert 0.05 <= metrics.session_duration <= time.monotonic() - connected_at
+    assert metrics.metadata is not None
+    assert metrics.metadata.model_name == model
+    assert metrics.metadata.model_provider == "livekit"
+    assert metrics.total_tokens == 0
+
+
+async def test_session_duration_spans_a_gateway_handoff() -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway)
+    closing = _session_close_metrics(session)
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+        await asyncio.sleep(0.1)
+        gateway.sockets[0].reply("session.handoff.request", handoff_id="h1")
+        await _until(lambda: len(gateway.sockets) == 2 and reconnected)
+    finally:
+        await session.aclose()
+
+    (metrics,) = closing
+    assert metrics.session_duration >= 0.1
+
+
+async def test_session_that_never_connected_reports_no_duration(
+    paused_realtime_main: None,
+) -> None:
+    session = _gateway_session(_Gateway())
+    closing = _session_close_metrics(session)
+    await session.aclose()
+    assert closing == []
+
+
+async def test_overlapping_closes_report_session_duration_once() -> None:
+    gateway = _Gateway()
+    session = _gateway_session(gateway)
+    closing = _session_close_metrics(session)
+    await _until(lambda: gateway.sockets and gateway.sockets[0].sent)
+
+    await asyncio.gather(session.aclose(), session.aclose())
+    await session.aclose()
+
+    assert len(closing) == 1

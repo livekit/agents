@@ -191,7 +191,7 @@ class LLM(
             try:
                 await self._prewarm_impl()
             except Exception:
-                pass
+                logger.debug("LLM prewarm failed", extra={"llm": self.label}, exc_info=True)
 
         self._prewarm_task = loop.create_task(_prewarm())
 
@@ -368,11 +368,13 @@ class LLMStream(ABC):
                 else:
                     self._emit_error(e, recoverable=True)
                     logger.warning(
-                        f"failed to generate LLM completion: {e}, retrying in {retry_interval}s",  # noqa: E501
+                        "failed to generate LLM completion; retrying",
                         extra={
                             "llm": self._llm._label,
                             "attempt": i + 1,
+                            "retry_interval_s": retry_interval,
                         },
+                        exc_info=e,
                     )
 
                 if retry_interval > 0:

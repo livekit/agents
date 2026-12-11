@@ -872,7 +872,7 @@ class JobContext:
         def _on_done(task: asyncio.Task[Any]) -> None:
             self._pending_tasks.remove(task)
             if not task.cancelled() and (exc := task.exception()) is not None:
-                logger.error(f"error in {name}", exc_info=exc)
+                logger.error("job task failed", exc_info=exc, extra={"task_name": name})
 
         task.add_done_callback(_on_done)
 
@@ -893,7 +893,7 @@ class JobContext:
                 logger.warning("server disconnected while deleting room")
             except api.TwirpError as e:
                 if e.code != api.TwirpErrorCode.NOT_FOUND:
-                    logger.warning(f"error while deleting room: {e}")
+                    logger.warning("error while deleting room", exc_info=e)
             except Exception:
                 logger.exception("unknown error while deleting room")
 
@@ -1089,7 +1089,8 @@ class JobContext:
 
             if (p.identity, coro) in self._participant_tasks:
                 logger.warning(
-                    f"a participant has joined before a prior participant task matching the same identity has finished: '{p.identity}'"  # noqa: E501
+                    "participant rejoined before its previous task completed",
+                    extra={"participant_identity": p.identity},
                 )
             task_name = f"part-entry-{p.identity}-{coro.__name__}"
             task = asyncio.create_task(coro(self, p), name=task_name)
@@ -1101,8 +1102,9 @@ class JobContext:
                     self._participant_tasks.pop(key, None)
                 if not task.cancelled() and (exc := task.exception()) is not None:
                     logger.error(
-                        f"error in participant entrypoint {coro.__name__} for '{p.identity}'",
+                        "participant entrypoint failed",
                         exc_info=exc,
+                        extra={"entrypoint": coro.__name__, "participant_identity": p.identity},
                     )
 
             task.add_done_callback(_on_done)
@@ -1157,12 +1159,14 @@ class JobProcess:
         executor_type: JobExecutorType,
         user_arguments: Any | None,
         http_proxy: str | None,
+        http_proxy_from_env: bool = False,
     ) -> None:
         self._executor_type = executor_type
         self._mp_proc = mp.current_process()
         self._userdata: dict[str, Any] = {}
         self._user_arguments = user_arguments
         self._http_proxy: str | None = http_proxy
+        self._http_proxy_from_env = http_proxy_from_env
 
     @property
     def executor_type(self) -> JobExecutorType:
@@ -1183,6 +1187,11 @@ class JobProcess:
     @property
     def http_proxy(self) -> str | None:
         return self._http_proxy
+
+    @property
+    def http_proxy_from_env(self) -> bool:
+        """Whether http_proxy was read from HTTPS_PROXY / HTTP_PROXY, so NO_PROXY applies to it."""
+        return self._http_proxy_from_env
 
 
 class JobRequest:
