@@ -1855,25 +1855,31 @@ class SpeechStream(stt.SpeechStream):
             self._guard_language_hint(extra)
         else:
             _drop_ineffective_language_hint(opts.model, opts.language, extra, warn=False)
+        # merge the framework session keyterms into the user's extra_kwargs keyterm key
+        extra = {
+            **extra,
+            **(
+                _keyterms_extra_for_model(
+                    opts.model,
+                    extra_kwargs=extra,
+                    session_keyterms=session_keyterms
+                    if session_keyterms is not None
+                    else self._stt._session_keyterms,
+                )
+                or {}
+            ),
+        }
+        keyterm_key = _keyterms_key_for_model(opts.model)
+        if keyterm_key is not None and not extra.get(keyterm_key, True):
+            # an empty list sets no keyterms; leaving it out keeps the session acceptable to a
+            # gateway that does not take this model's keyterm key yet
+            del extra[keyterm_key]
         params: dict[str, Any] = {
             "handoff_protocol": 2,
             "settings": {
                 "sample_rate": str(opts.sample_rate),
                 "encoding": opts.encoding,
-                # merge the framework session keyterms into the user's extra_kwargs keyterm key
-                "extra": {
-                    **extra,
-                    **(
-                        _keyterms_extra_for_model(
-                            opts.model,
-                            extra_kwargs=extra,
-                            session_keyterms=session_keyterms
-                            if session_keyterms is not None
-                            else self._stt._session_keyterms,
-                        )
-                        or {}
-                    ),
-                },
+                "extra": extra,
             },
         }
         if handoff_probe_id is not None:

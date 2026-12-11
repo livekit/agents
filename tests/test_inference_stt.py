@@ -522,6 +522,16 @@ def test_xai_session_keyterms_fit_the_keyterm_limits() -> None:
     assert merged == {"keyterm": [*configured, "Aoife Nic Ghearailt"]}
 
 
+@pytest.mark.parametrize("model", ["xai/stt-2", "deepgram/nova-3"])
+async def test_session_create_leaves_out_an_empty_keyterm_list(model: str) -> None:
+    gateway = _Gateway(_final_then_hang_up)
+    stt = _gateway_stt(gateway, model)
+
+    await _run_to_end(stt)
+
+    assert "keyterm" not in gateway.messages("session.create")[0]["settings"]["extra"]
+
+
 async def test_xai_session_keyterms_reach_session_create() -> None:
     gateway = _Gateway(_final_then_hang_up)
     stt = _gateway_stt(gateway, "xai/stt-2", extra_kwargs={"keyterm": ["LiveKit"]})
