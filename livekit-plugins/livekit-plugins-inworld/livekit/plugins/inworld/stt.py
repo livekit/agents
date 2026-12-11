@@ -317,6 +317,7 @@ class SpeechStream(stt.SpeechStream):
             except Exception as e:
                 raise APIConnectionError(f"Unexpected error: {e}") from e
             finally:
+                self._audio_duration_collector.flush()
                 if self._ws is not None:
                     await self._ws.close()
                     self._ws = None

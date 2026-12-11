@@ -848,6 +848,7 @@ class SpeechStream(stt.SpeechStream):
                     self._reconnect_event.clear()
                     logger.info("reconnecting Gladia session due to options change")
                 finally:
+                    self._audio_duration_collector.flush()
                     self._ws = None
 
     async def _init_live_session(self) -> dict:
