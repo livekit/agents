@@ -1143,12 +1143,16 @@ async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
     chat_ctx = agents_llm.ChatContext.empty()
     chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
 
-    async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
+    async with llm_model.chat(
+        chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()], tool_choice="required"
+    ) as stream:
         async for _ in stream:
             pass
     await llm_model.aclose()
 
     assert ws.payloads[0]["tools"] == []
+    # "required" with no tools left is rejected
+    assert "tool_choice" not in ws.payloads[0]
     assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
     assert "model can't read video; sending the request without video_read" in caplog.text
 

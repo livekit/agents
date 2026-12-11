@@ -322,6 +322,7 @@ class ResponsesLLMStream(llm.LLMStream):
                 provider_tool_type=self._llm._provider_tool_type,
             ),
         )
+        extra_kwargs = self._extra_kwargs
         reads_media = _reads_audio_and_video(str(self._model))
         video_read = any(t.get("type") == "video_read" for t in tool_schemas)
         if video_read and not reads_media:
@@ -332,6 +333,9 @@ class ResponsesLLMStream(llm.LLMStream):
             )
             tool_schemas = [t for t in tool_schemas if t.get("type") != "video_read"]
             video_read = False
+            if not tool_schemas:
+                # a tool_choice with no tools left (e.g. "required") is rejected
+                extra_kwargs = {k: v for k, v in extra_kwargs.items() if k != "tool_choice"}
         if video_read and any(t.get("type") == "function" for t in tool_schemas):
             raise APIError(
                 "video_read can't be combined with function tools",
@@ -351,7 +355,6 @@ class ResponsesLLMStream(llm.LLMStream):
         # the phase of an assistant message is not compared: the agent merges a response's
         # messages into one, whose phase may differ from any single one the server holds
         self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
-        extra_kwargs = self._extra_kwargs
         if self._prev_resp is not None:
             prev_resp_id, prev_items = self._prev_resp
             # the server already holds these items, so send only what follows them;
