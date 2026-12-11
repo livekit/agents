@@ -36,8 +36,14 @@ class DataStreamAudioOutput(AudioOutput):
     AudioOutput implementation that streams audio to a remote avatar worker using LiveKit DataStream.
     """  # noqa: E501
 
-    _playback_finished_handlers: dict[str, Callable[[rtc.RpcInvocationData], str]] = {}
-    _playback_started_handlers: dict[str, Callable[[rtc.RpcInvocationData], str]] = {}
+    _playback_finished_handlers: dict[
+        tuple[object, str], Callable[[rtc.RpcInvocationData], str]
+    ] = {}
+    _playback_started_handlers: dict[
+        tuple[object, str], Callable[[rtc.RpcInvocationData], str]
+    ] = {}
+    _playback_finished_rpc_handlers: dict[object, Callable[[rtc.RpcInvocationData], str]] = {}
+    _playback_started_rpc_handlers: dict[object, Callable[[rtc.RpcInvocationData], str]] = {}
 
     def __init__(
         self,
@@ -341,6 +347,14 @@ class DataStreamAudioOutput(AudioOutput):
         while self._pending_playback_count > int(self._capturing):
             self.on_playback_finished(playback_position=self._pushed_duration, interrupted=True)
 
+    @staticmethod
+    def _handler_owner(participant: object) -> object:
+        try:
+            hash(participant)
+        except TypeError:
+            return id(participant)
+        return participant
+
     @classmethod
     def _register_playback_finished_rpc(
         cls,
@@ -349,30 +363,33 @@ class DataStreamAudioOutput(AudioOutput):
         caller_identity: str,
         handler: Callable[[rtc.RpcInvocationData], str],
     ) -> None:
-        cls._playback_finished_handlers[caller_identity] = handler
+        owner = cls._handler_owner(room.local_participant)
+        cls._playback_finished_handlers[(owner, caller_identity)] = handler
+        rpc_handler = cls._playback_finished_rpc_handlers.get(owner)
+        if rpc_handler is None:
 
-        if (
-            rpc_handler := room.local_participant._rpc_handlers.get(RPC_PLAYBACK_FINISHED)
-        ) and rpc_handler == cls._playback_finished_rpc_handler:
+            def rpc_handler(data: rtc.RpcInvocationData, owner: object = owner) -> str:
+                if found := cls._playback_finished_handlers.get((owner, data.caller_identity)):
+                    return found(data)
+                logger.warning(
+                    "playback finished event received from unexpected participant",
+                    extra={
+                        "caller_identity": data.caller_identity,
+                        "expected_identities": [
+                            identity
+                            for registered_owner, identity in cls._playback_finished_handlers
+                            if registered_owner == owner
+                        ],
+                    },
+                )
+                return "reject"
+
+            cls._playback_finished_rpc_handlers[owner] = rpc_handler
+
+        if room.local_participant._rpc_handlers.get(RPC_PLAYBACK_FINISHED) == rpc_handler:
             return
 
-        room.local_participant.register_rpc_method(
-            RPC_PLAYBACK_FINISHED, cls._playback_finished_rpc_handler
-        )
-
-    @classmethod
-    def _playback_finished_rpc_handler(cls, data: rtc.RpcInvocationData) -> str:
-        if handler := cls._playback_finished_handlers.get(data.caller_identity):
-            return handler(data)
-        else:
-            logger.warning(
-                "playback finished event received from unexpected participant",
-                extra={
-                    "caller_identity": data.caller_identity,
-                    "expected_identities": list(cls._playback_finished_handlers.keys()),
-                },
-            )
-            return "reject"
+        room.local_participant.register_rpc_method(RPC_PLAYBACK_FINISHED, rpc_handler)
 
     @classmethod
     def _register_playback_started_rpc(
@@ -382,30 +399,54 @@ class DataStreamAudioOutput(AudioOutput):
         caller_identity: str,
         handler: Callable[[rtc.RpcInvocationData], str],
     ) -> None:
-        cls._playback_started_handlers[caller_identity] = handler
+        owner = cls._handler_owner(room.local_participant)
+        cls._playback_started_handlers[(owner, caller_identity)] = handler
+        rpc_handler = cls._playback_started_rpc_handlers.get(owner)
+        if rpc_handler is None:
 
-        if (
-            rpc_handler := room.local_participant._rpc_handlers.get(RPC_PLAYBACK_STARTED)
-        ) and rpc_handler == cls._playback_started_rpc_handler:
+            def rpc_handler(data: rtc.RpcInvocationData, owner: object = owner) -> str:
+                if found := cls._playback_started_handlers.get((owner, data.caller_identity)):
+                    return found(data)
+                logger.warning(
+                    "playback started event received from unexpected participant",
+                    extra={
+                        "caller_identity": data.caller_identity,
+                        "expected_identities": [
+                            identity
+                            for registered_owner, identity in cls._playback_started_handlers
+                            if registered_owner == owner
+                        ],
+                    },
+                )
+                return "reject"
+
+            cls._playback_started_rpc_handlers[owner] = rpc_handler
+
+        if room.local_participant._rpc_handlers.get(RPC_PLAYBACK_STARTED) == rpc_handler:
             return
 
-        room.local_participant.register_rpc_method(
-            RPC_PLAYBACK_STARTED, cls._playback_started_rpc_handler
-        )
+        room.local_participant.register_rpc_method(RPC_PLAYBACK_STARTED, rpc_handler)
 
-    @classmethod
-    def _playback_started_rpc_handler(cls, data: rtc.RpcInvocationData) -> str:
-        if handler := cls._playback_started_handlers.get(data.caller_identity):
-            return handler(data)
-        else:
-            logger.warning(
-                "playback started event received from unexpected participant",
-                extra={
-                    "caller_identity": data.caller_identity,
-                    "expected_identities": list(cls._playback_started_handlers.keys()),
-                },
-            )
-            return "reject"
+    async def aclose(self) -> None:
+        owner = self._handler_owner(self._room.local_participant)
+        finished_key = (owner, self._destination_identity)
+        if self._playback_finished_handlers.get(finished_key) == self._handle_playback_finished:
+            self._playback_finished_handlers.pop(finished_key, None)
+        started_key = (owner, self._destination_identity)
+        if self._playback_started_handlers.get(started_key) == self._handle_playback_started:
+            self._playback_started_handlers.pop(started_key, None)
+        if not any(
+            registered_owner == owner for registered_owner, _ in self._playback_finished_handlers
+        ):
+            self._playback_finished_rpc_handlers.pop(owner, None)
+            if self._room.isconnected():
+                self._room.local_participant.unregister_rpc_method(RPC_PLAYBACK_FINISHED)
+        if not any(
+            registered_owner == owner for registered_owner, _ in self._playback_started_handlers
+        ):
+            self._playback_started_rpc_handlers.pop(owner, None)
+            if self._room.isconnected():
+                self._room.local_participant.unregister_rpc_method(RPC_PLAYBACK_STARTED)
 
 
 class DataStreamAudioReceiver(AudioReceiver):

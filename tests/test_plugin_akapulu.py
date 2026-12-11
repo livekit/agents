@@ -202,3 +202,38 @@ async def test_start_requires_an_api_key(
     with pytest.raises(ValueError, match="AKAPULU_API_KEY"):
         await _start(session)
     output_cls.assert_not_called()
+
+
+async def test_start_without_job_or_http_context(
+    output_cls: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(avatar, "get_job_context", lambda required=False: None)
+    posts: list[str] = []
+
+    class _Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.closed = False
+
+        def post(self, url: str, **kwargs: Any) -> _Response:
+            posts.append(url)
+            return _Response(200, json.dumps({"session_id": SESSION_ID}))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(avatar.utils.http_context.aiohttp, "ClientSession", _Client)
+    session = avatar.AvatarSession(avatar_id=AVATAR_ID, api_key="akapulu-key")
+    agent_session = MagicMock()
+    room = MagicMock()
+    room.name = "room"
+    room.isconnected.return_value = True
+    room.local_participant.identity = "agent"
+    await session.start(
+        agent_session,
+        room,
+        livekit_url="wss://example.livekit.cloud",
+        livekit_api_key=LIVEKIT_API_KEY,
+        livekit_api_secret=LIVEKIT_API_SECRET,
+    )
+    assert posts == ["https://akapulu.com/api/live-sessions/"]
+    assert session.session_id == SESSION_ID

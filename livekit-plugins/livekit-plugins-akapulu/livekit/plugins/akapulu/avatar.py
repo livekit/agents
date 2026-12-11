@@ -91,6 +91,7 @@ class AvatarSession(BaseAvatarSession):
         if utils.is_given(session_id):
             self.session_id = _required_uuid(session_id, "session_id")
         self._closed = False
+        self._audio_output: DataStreamAudioOutput | None = None
 
     @property
     def avatar_identity(self) -> str:
@@ -145,15 +146,14 @@ class AvatarSession(BaseAvatarSession):
             self._api_url,
             self._avatar_id,
         )
-        agent_session.output.replace_audio_tail(
-            DataStreamAudioOutput(
-                room=room,
-                destination_identity=self._avatar_participant_identity,
-                sample_rate=SAMPLE_RATE,
-                wait_remote_track=rtc.TrackKind.KIND_VIDEO,
-                wait_playback_start=True,
-            )
+        self._audio_output = DataStreamAudioOutput(
+            room=room,
+            destination_identity=self._avatar_participant_identity,
+            sample_rate=SAMPLE_RATE,
+            wait_remote_track=rtc.TrackKind.KIND_VIDEO,
+            wait_playback_start=True,
         )
+        agent_session.output.replace_audio_tail(self._audio_output)
 
     async def _mint_avatar_token(
         self,
@@ -209,31 +209,32 @@ class AvatarSession(BaseAvatarSession):
         room_name: str,
         avatar_token: str,
     ) -> str:
-        session = utils.http_context.http_session()
         url = f"{self._api_url}/api/live-sessions/"
         try:
-            async with session.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "avatar_id": self._avatar_id,
-                    "show_ai_label": self._show_ai_label,
-                    "transport": "livekit",
-                    "room_url": room_url,
-                    "room_name": room_name,
-                    "avatar_token": avatar_token,
-                },
-            ) as response:
-                raw = await response.text()
-                if response.status != 200:
-                    raise APIStatusError(
-                        "Akapulu API returned an error",
-                        status_code=response.status,
-                        body=raw,
-                    )
+            async with utils.http_context.open():
+                session = utils.http_context.http_session()
+                async with session.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "avatar_id": self._avatar_id,
+                        "show_ai_label": self._show_ai_label,
+                        "transport": "livekit",
+                        "room_url": room_url,
+                        "room_name": room_name,
+                        "avatar_token": avatar_token,
+                    },
+                ) as response:
+                    raw = await response.text()
+                    if response.status != 200:
+                        raise APIStatusError(
+                            "Akapulu API returned an error",
+                            status_code=response.status,
+                            body=raw,
+                        )
         except APIStatusError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -289,4 +290,7 @@ class AvatarSession(BaseAvatarSession):
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._audio_output is not None:
+            await self._audio_output.aclose()
+            self._audio_output = None
         await super().aclose()
