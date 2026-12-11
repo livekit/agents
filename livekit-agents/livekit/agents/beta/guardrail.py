@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
+import json
 import types
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .. import inference, llm
+from ..llm import utils as llm_utils
 from ..llm.decisions import (
     Decision,
     DecisionModel,
@@ -19,6 +22,7 @@ from ..llm.decisions import (
     _format_transcript,
     _validate_decisions,
 )
+from ..llm.tool_context import CONFIRM_DUPLICATE_PARAM
 from ..log import _exception_log_fields, logger
 from ..tokenize.blingfire import SentenceTokenizer
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
@@ -47,9 +51,62 @@ class BlockResponse:
 
 @dataclass(frozen=True)
 class SteerResponse:
-    """Let the reply go ahead with extra instructions for this turn only."""
+    """Let the reply go ahead, changed for this turn only.
 
-    instructions: str
+    Set any mix of the fields. With all three, the tools in ``tool_calls`` run first, then
+    the LLM replies with ``instructions`` and has to call ``tool_choice``.
+
+    A steered turn never uses a reply that was generated before the end of the turn
+    (preemptive generation), so its reply starts later than an unsteered one.
+
+    Args:
+        instructions: Extra instructions for the LLM. Empty instructions add nothing.
+        tool_calls: Tools to run before the LLM replies, without asking the LLM: one name,
+            a list of names, or a mapping of each name to its arguments. They run
+            concurrently, are recorded like the LLM's own tool calls, and count as one
+            step towards ``max_tool_steps``. The LLM then replies as it does after its own
+            calls: it answers a tool that returns a result, and says nothing when no tool
+            returns one, such as a tool that returns ``None`` or only hands off to another
+            agent. ``instructions`` don't change that, so a tool has to return something,
+            such as a short confirmation, for the LLM to reply: instructions that go
+            unused are logged as a warning. Not supported with a realtime model.
+        tool_choice: Name of the one tool the LLM has to call in its first step. The LLM
+            writes the arguments. The LLM always gets that step after ``tool_calls``,
+            whatever they return, unless one of them hands off.
+
+    A ``SteerResponse`` with nothing in it, such as ``SteerResponse("")``, is ignored with
+    a warning.
+
+    A tool the active agent doesn't have, or arguments the tool rejects, fail the check:
+    the handler's ``on_error`` decides whether the reply goes ahead unsteered. The
+    arguments of a tool defined with ``raw_schema`` are only checked for the parameters
+    its schema requires.
+    """
+
+    instructions: str | None = None
+    tool_calls: str | Sequence[str] | Mapping[str, Mapping[str, Any]] | None = None
+    tool_choice: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.instructions is None and not self.tool_calls and self.tool_choice is None:
+            raise ValueError("SteerResponse needs instructions, tool_calls or tool_choice")
+
+    @property
+    def _llm_tool_choice(self) -> NotGivenOr[llm.ToolChoice]:
+        """``tool_choice`` as the named choice an LLM request takes."""
+        if self.tool_choice is None:
+            return NOT_GIVEN
+        return {"type": "function", "function": {"name": self.tool_choice}}
+
+    def _tool_call_arguments(self) -> dict[str, dict[str, Any]]:
+        """``tool_calls`` as one mapping of tool name to arguments, in the order given."""
+        if self.tool_calls is None:
+            return {}
+        if isinstance(self.tool_calls, str):
+            return {self.tool_calls: {}}
+        if isinstance(self.tool_calls, Mapping):
+            return {name: dict(arguments) for name, arguments in self.tool_calls.items()}
+        return {name: {} for name in self.tool_calls}
 
 
 class GuardrailDecisionEvent(BaseModel):
@@ -111,7 +168,8 @@ class DecisionGuardrail:
 
     - :meth:`on_user_turn` runs before the agent replies to a user turn. Its handlers can
       return :class:`BlockResponse` (no reply for this turn) or :class:`SteerResponse`
-      (extra instructions for this reply).
+      (extra instructions for this reply, tools to run before it, or a tool the LLM has to
+      call).
     - :meth:`on_agent_sentence` runs on each sentence of the agent's reply before it is
       spoken. Its handlers can return :class:`BlockResponse` to stop the reply at that sentence.
     - :meth:`on_agent_turn` runs on each complete agent message. It can't change anything.
@@ -193,7 +251,8 @@ class DecisionGuardrail:
                 conversation before it.
             timeout: Longest the check may delay the reply. Defaults to the guardrail's.
             on_error: ``"block"`` treats a failed or timed-out check as :class:`BlockResponse`;
-                ``"allow"`` lets the reply go ahead.
+                ``"allow"`` lets the reply go ahead. A :class:`SteerResponse` the reply can't
+                apply fails the check too.
             eager: Re-evaluate on every final transcript so the result is usually ready
                 by the end of the turn.
         """
@@ -471,6 +530,7 @@ class DecisionGuardrail:
         speech_id: str | None = None,
         item_id: str | None = None,
         evaluation: asyncio.Task[DecisionResponse] | None = None,
+        validate_steer: Callable[[SteerResponse], None] | None = None,
     ) -> _Verdict:
         failed: _Verdict = BlockResponse() if check.on_error == "block" else None
         if evaluation is None:
@@ -519,6 +579,28 @@ class DecisionGuardrail:
         if isinstance(verdict, BlockResponse) and check.hook in ("user_turn", "agent_sentence"):
             return verdict
         if isinstance(verdict, SteerResponse) and check.hook == "user_turn":
+            if not verdict.instructions and not verdict.tool_calls and verdict.tool_choice is None:
+                # e.g. instructions built from data that turned out empty
+                logger.warning(
+                    "guardrail handler returned a SteerResponse with nothing in it, ignoring it",
+                    extra={"hook": check.hook, "handler": check.name},
+                )
+                return None
+            if validate_steer is not None:
+                try:
+                    validate_steer(verdict)
+                except Exception as e:
+                    # checked here, before the reply is touched: a steer that can't be
+                    # applied fails like any other check instead of half-applying
+                    logger.error(
+                        "guardrail handler returned a SteerResponse the reply can't apply",
+                        extra={
+                            "hook": check.hook,
+                            "handler": check.name,
+                            **_exception_log_fields(e),
+                        },
+                    )
+                    return failed
             return verdict
         # a handler bug, such as returning the BlockResponse class: the check failed, so
         # on_error applies as it does when the handler raises. Only the type is logged:
@@ -539,11 +621,18 @@ class DecisionGuardrail:
         chat_ctx: llm.ChatContext,
         user_message: llm.ChatMessage,
         eager: dict[int, _EagerEvaluation],
+        tool_ctx: llm.ToolContext,
+        direct_tool_calls: bool,
     ) -> BlockResponse | SteerResponse | None:
         """Run every ``on_user_turn`` check and combine their results.
 
         ``eager`` is the turn's state from :meth:`_take_turn`. Evaluations
         reused here are removed from it; the caller cancels the rest.
+
+        Args:
+            tool_ctx: The tools the reply will have, to check a :class:`SteerResponse`
+                against.
+            direct_tool_calls: Whether the reply can run ``SteerResponse.tool_calls``.
         """
         checks = self._checks_for("user_turn")
         if not checks:
@@ -559,6 +648,9 @@ class DecisionGuardrail:
                     "on_error; a realtime model's turns need an STT in the session to be checked"
                 )
             return _combine([BlockResponse() if c.on_error == "block" else None for c in checks])
+        validate_steer = functools.partial(
+            _validate_steer, tool_ctx=tool_ctx, direct_tool_calls=direct_tool_calls
+        )
         transcript = user_message.text_content or ""
         pending: list[Awaitable[_Verdict]] = []
         for check in checks:
@@ -586,7 +678,13 @@ class DecisionGuardrail:
                 else:
                     task.cancel()
             pending.append(
-                self._run_check(check, evaluate_input, input_text=transcript, evaluation=evaluation)
+                self._run_check(
+                    check,
+                    evaluate_input,
+                    input_text=transcript,
+                    evaluation=evaluation,
+                    validate_steer=validate_steer,
+                )
             )
         return _combine(list(await asyncio.gather(*pending)))
 
@@ -694,12 +792,108 @@ class DecisionGuardrail:
 
 
 def _combine(verdicts: list[_Verdict]) -> BlockResponse | SteerResponse | None:
-    """The first BlockResponse wins; otherwise every SteerResponse applies, in order."""
+    """The first BlockResponse wins; otherwise every SteerResponse applies, in order.
+
+    Instructions and tool calls add up. Where two handlers disagree on one tool's
+    arguments or on the tool choice, the first registered handler wins.
+    """
     for verdict in verdicts:
         if isinstance(verdict, BlockResponse):
             return verdict
-    steers = [v.instructions for v in verdicts if isinstance(v, SteerResponse)]
-    return SteerResponse(instructions="\n".join(steers)) if steers else None
+    steers = [v for v in verdicts if isinstance(v, SteerResponse)]
+    if len(steers) <= 1:
+        return steers[0] if steers else None
+
+    tool_calls: dict[str, dict[str, Any]] = {}
+    tool_choice: str | None = None
+    for steer in steers:
+        for name, arguments in steer._tool_call_arguments().items():
+            if tool_calls.setdefault(name, arguments) != arguments:
+                logger.warning(
+                    "guardrail handlers called the same tool with different arguments, "
+                    "keeping the first",
+                    extra={"tool": name},
+                )
+        if steer.tool_choice is None:
+            continue
+        if tool_choice is None:
+            tool_choice = steer.tool_choice
+        elif tool_choice != steer.tool_choice:
+            logger.warning(
+                "guardrail handlers set different tool choices, keeping the first",
+                extra={"tool_choice": tool_choice, "ignored_tool_choice": steer.tool_choice},
+            )
+    return SteerResponse(
+        instructions="\n".join(s.instructions for s in steers if s.instructions) or None,
+        tool_calls=tool_calls or None,
+        tool_choice=tool_choice,
+    )
+
+
+def _validate_steer(
+    steer: SteerResponse, *, tool_ctx: llm.ToolContext, direct_tool_calls: bool
+) -> None:
+    """Raise ``ValueError`` if a reply with the tools in ``tool_ctx`` can't apply ``steer``.
+
+    The message names tools and parameters only: argument values may quote the user.
+    """
+    try:
+        calls = steer._tool_call_arguments()
+    except (TypeError, ValueError):
+        raise ValueError(
+            "tool_calls has to be a tool name, a list of names, "
+            "or a mapping of each name to its arguments"
+        ) from None
+    if calls and not direct_tool_calls:
+        raise ValueError("tool_calls is not supported with a realtime model")
+
+    names = [*calls, *([steer.tool_choice] if steer.tool_choice is not None else [])]
+    for name in names:
+        if not isinstance(
+            tool_ctx.function_tools.get(name), llm.FunctionTool | llm.RawFunctionTool
+        ):
+            raise ValueError(
+                f"the active agent has no function tool `{name}`, "
+                f"available tools: {', '.join(tool_ctx.function_tools)}"
+            )
+
+    for name, arguments in calls.items():
+        tool = tool_ctx.function_tools[name]
+        try:
+            # the tool gets the arguments the way an LLM sends them, as JSON
+            arguments = json.loads(json.dumps(arguments))
+        except (ValueError, TypeError):
+            raise ValueError(f"the arguments for tool `{name}` are not JSON") from None
+        try:
+            if isinstance(tool, llm.FunctionTool):
+                parameters = llm_utils.function_arguments_to_pydantic_model(tool).model_fields
+                if unknown := sorted(set(arguments) - set(parameters)):
+                    raise ValueError(f"unknown parameters {', '.join(unknown)}")
+                llm_utils.validated_arguments(tool, arguments)
+            else:
+                # a raw schema is the provider's to enforce: only its required list is
+                # checked here
+                required = set(tool.info.raw_schema.get("parameters", {}).get("required", []))
+                if tool.info.on_duplicate == "confirm":
+                    # this mode adds a required parameter, and the tool executor fills it
+                    # in when a call leaves it out
+                    required.discard(CONFIRM_DUPLICATE_PARAM)
+                if missing := sorted(required - set(arguments)):
+                    raise ValueError(f"missing parameters {', '.join(missing)}")
+        except ValidationError as e:
+            # the parameter and the kind of error only: a validator's own message, or a
+            # key inside a parameter, can repeat the value
+            problems = sorted(
+                {
+                    f"{error['loc'][0] if error['loc'] else 'arguments'}: {error['type']}"
+                    for error in e.errors(include_url=False, include_input=False)
+                }
+            )
+            raise ValueError(
+                f"invalid arguments for tool `{name}`: {'; '.join(problems)}"
+            ) from None
+        except ValueError as e:
+            raise ValueError(f"invalid arguments for tool `{name}`: {e}") from None
 
 
 # a sentence with its pending check (None for whitespace, which isn't checked), or a

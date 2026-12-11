@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import AfterValidator
 
-from livekit.agents import utils
+from livekit.agents import function_tool, utils
 from livekit.agents.beta import (
     BlockResponse,
     DecisionGuardrail,
@@ -17,7 +18,7 @@ from livekit.agents.beta import (
 from livekit.agents.beta.guardrail import (
     _combine,
 )
-from livekit.agents.llm import ChatContext, ChatMessage, decisions
+from livekit.agents.llm import ChatContext, ChatMessage, ToolContext, decisions
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions, FlushSentinel
 from livekit.agents.voice.events import ConversationItemAddedEvent, UserInputTranscribedEvent
@@ -87,24 +88,108 @@ def _user_message(text: str) -> ChatMessage:
     return ChatMessage(role="user", content=[text])
 
 
+@function_tool
+async def lookup_order(order_id: int, locale: str = "en") -> str:
+    """Look up an order."""
+    return "shipped"
+
+
+@function_tool
+async def end_call() -> None:
+    """End the call."""
+
+
+def _known_account(account: str) -> str:
+    # quotes the value, as a hand-written validator often does
+    raise ValueError(f"no such account: {account}")
+
+
+@function_tool
+async def set_account(account: Annotated[str, AfterValidator(_known_account)]) -> None:
+    """Switch to another account."""
+
+
+@function_tool(
+    raw_schema={
+        "name": "raw_lookup",
+        "description": "Look up an order.",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "integer"}},
+            "required": ["order_id"],
+        },
+    }
+)
+async def raw_lookup(raw_arguments: dict[str, object]) -> str:
+    return "shipped"
+
+
+@function_tool(
+    raw_schema={
+        "name": "raw_cancel",
+        "description": "Cancel an order.",
+        "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "integer"}},
+            "required": ["order_id"],
+        },
+    },
+    on_duplicate="confirm",
+)
+async def raw_cancel(raw_arguments: dict[str, object]) -> str:
+    return "cancelled"
+
+
+@function_tool(
+    raw_schema={
+        "name": "raw_resend",
+        "description": "Send a confirmation again.",
+        "parameters": {
+            "type": "object",
+            # the tool's own parameter. It has the name of the one on_duplicate="confirm" adds
+            "properties": {"lk_agents_confirm_duplicate": {"type": "boolean"}},
+            "required": ["lk_agents_confirm_duplicate"],
+        },
+    }
+)
+async def raw_resend(raw_arguments: dict[str, object]) -> str:
+    return "sent"
+
+
+TOOLS = [lookup_order, end_call, set_account, raw_lookup, raw_cancel, raw_resend]
+
+
 async def _check_turn(
-    guardrail: DecisionGuardrail | None, *, chat_ctx: ChatContext, user_message: ChatMessage
+    guardrail: DecisionGuardrail | None,
+    *,
+    chat_ctx: ChatContext,
+    user_message: ChatMessage,
+    direct_tool_calls: bool = True,
 ) -> BlockResponse | SteerResponse | None:
     # as AgentActivity does: take the turn's eager state when it ends, cancel what's unused
     assert guardrail is not None
     eager = guardrail._take_turn()
     try:
         return await guardrail._run_user_turn_checks(
-            chat_ctx=chat_ctx, user_message=user_message, eager=eager
+            chat_ctx=chat_ctx,
+            user_message=user_message,
+            eager=eager,
+            tool_ctx=ToolContext(TOOLS),
+            direct_tool_calls=direct_tool_calls,
         )
     finally:
         for evaluation in eager.values():
             evaluation.task.cancel()
 
 
-async def _run_user_turn(session: StubSession, text: str) -> BlockResponse | SteerResponse | None:
+async def _run_user_turn(
+    session: StubSession, text: str, *, direct_tool_calls: bool = True
+) -> BlockResponse | SteerResponse | None:
     return await _check_turn(
-        session._guardrail, chat_ctx=ChatContext(), user_message=_user_message(text)
+        session._guardrail,
+        chat_ctx=ChatContext(),
+        user_message=_user_message(text),
+        direct_tool_calls=direct_tool_calls,
     )
 
 
@@ -116,6 +201,139 @@ def test_combine_first_block_wins_then_steers_join() -> None:
         instructions="a\nb"
     )
     assert _combine([None, None]) is None
+
+
+def test_combine_adds_up_tool_calls_and_keeps_the_first_conflicting_value() -> None:
+    combined = _combine(
+        [
+            SteerResponse(tool_calls="end_call", tool_choice="lookup_order"),
+            SteerResponse(instructions="Be brief.", tool_calls={"lookup_order": {"order_id": 1}}),
+            # disagrees with both handlers before it
+            SteerResponse(tool_calls={"lookup_order": {"order_id": 2}}, tool_choice="end_call"),
+        ]
+    )
+    assert combined == SteerResponse(
+        instructions="Be brief.",
+        tool_calls={"end_call": {}, "lookup_order": {"order_id": 1}},
+        tool_choice="lookup_order",
+    )
+
+
+def test_steer_needs_something_to_change() -> None:
+    with pytest.raises(ValueError, match="instructions, tool_calls or tool_choice"):
+        SteerResponse()
+    # a handler may build the instructions from data, so empty ones don't raise
+    assert SteerResponse("") == SteerResponse(instructions="")
+
+
+async def test_user_turn_steer_with_nothing_in_it_is_ignored_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def no_instructions(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse("")
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def no_tools(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse("", tool_calls={})
+
+    with caplog.at_level("WARNING", logger="livekit.agents"):
+        assert await _run_user_turn(session, "hello") is None
+    ignored = [r for r in caplog.records if "nothing in it" in r.getMessage()]
+    handlers = [r.__dict__["handler"].rpartition(".")[2] for r in ignored]
+    assert handlers == ["no_instructions", "no_tools"]
+    await guardrail.aclose()
+
+
+@pytest.mark.parametrize(
+    "steer",
+    [
+        SteerResponse(tool_calls="end_call"),
+        SteerResponse(tool_calls=["end_call"], tool_choice="lookup_order"),
+        SteerResponse(tool_calls={"lookup_order": {"order_id": 7}}),
+        SteerResponse(tool_calls={"lookup_order": {"order_id": 7, "locale": "es"}, "end_call": {}}),
+        SteerResponse(tool_calls={"raw_lookup": {"order_id": 7}}),
+        # on_duplicate="confirm" adds a required parameter that is the LLM's to set
+        SteerResponse(tool_calls={"raw_cancel": {"order_id": 7}}),
+    ],
+)
+async def test_user_turn_steer_with_tools_the_agent_has_is_returned(steer: SteerResponse) -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return steer
+
+    assert await _run_user_turn(session, "hello") == steer
+    await guardrail.aclose()
+
+
+@pytest.mark.parametrize(
+    "steer, direct_tool_calls, problem",
+    [
+        (SteerResponse(tool_calls="lookup_ordr"), True, "no function tool `lookup_ordr`"),
+        (SteerResponse(tool_choice="lookup_ordr"), True, "no function tool `lookup_ordr`"),
+        (SteerResponse(tool_calls="lookup_order"), True, "order_id: missing"),
+        (
+            SteerResponse(tool_calls={"lookup_order": {"order_id": "seven"}}),
+            True,
+            "order_id: int_parsing",
+        ),
+        (SteerResponse(tool_calls={"lookup_order": {"order_id": object()}}), True, "are not JSON"),
+        (
+            SteerResponse(tool_calls={"end_call": {"reason": "rude"}}),
+            True,
+            "unknown parameters reason",
+        ),
+        # a validator's own message is left out: it can repeat the value
+        (
+            SteerResponse(tool_calls={"set_account": {"account": "acct-777"}}),
+            True,
+            "account: value_error",
+        ),
+        # a raw schema is checked for what it requires
+        (SteerResponse(tool_calls="raw_lookup"), True, "missing parameters order_id"),
+        (SteerResponse(tool_calls="raw_cancel"), True, "missing parameters order_id"),
+        # without on_duplicate="confirm" that parameter is the tool's own, so it stays required
+        (
+            SteerResponse(tool_calls="raw_resend"),
+            True,
+            "missing parameters lk_agents_confirm_duplicate",
+        ),
+        (SteerResponse(tool_calls="end_call"), False, "not supported with a realtime model"),
+        # the wrong shape, which the type hints don't stop at run time
+        (SteerResponse(tool_calls={"lookup_order": None}), True, "tool_calls has to be"),  # type: ignore[dict-item]
+        (SteerResponse(tool_calls=["end_call", {"lookup_order": 1}]), True, "tool_calls has to be"),  # type: ignore[list-item]
+    ],
+)
+@pytest.mark.parametrize("on_error, expected", [("allow", None), ("block", BlockResponse())])
+async def test_user_turn_steer_the_reply_cannot_apply_follows_on_error(
+    steer: SteerResponse,
+    direct_tool_calls: bool,
+    problem: str,
+    on_error: Any,
+    expected: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
+
+    @guardrail.on_user_turn(decisions=ABUSIVE, on_error=on_error, eager=False)
+    def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return steer
+
+    with caplog.at_level("ERROR", logger="livekit.agents"):
+        verdict = await _run_user_turn(session, "hello", direct_tool_calls=direct_tool_calls)
+    assert verdict == expected
+    reasons = [record.__dict__["lk.pii.error"] for record in caplog.records]
+    assert [problem in reason for reason in reasons] == [True]
+    # the reason names tools and parameters, never an argument's value
+    assert "seven" not in reasons[0] and "acct-777" not in reasons[0]
+    await guardrail.aclose()
 
 
 async def test_user_turn_block_and_steer() -> None:
