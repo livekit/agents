@@ -210,8 +210,10 @@ class TavusAPI:
                         return {}
                     try:
                         return await response.json()  # type: ignore
-                    except ValueError as e:
+                    except (ValueError, aiohttp.ContentTypeError) as e:
                         # Tavus already accepted the POST; retrying could create a duplicate.
+                        # A non-JSON content type raises ContentTypeError before any decode, and
+                        # that is an aiohttp.ClientError, so it must not reach the retry path.
                         raise APIConnectionError(
                             "Tavus returned an invalid response", retryable=False
                         ) from e
