@@ -161,7 +161,6 @@ phonic = ["livekit-plugins-phonic>=1.9.2"]
 did = ["livekit-plugins-did>=1.9.2"]
 
 
-
 [project.urls]
 Documentation = "https://docs.livekit.io"
 Website = "https://livekit.io/"
