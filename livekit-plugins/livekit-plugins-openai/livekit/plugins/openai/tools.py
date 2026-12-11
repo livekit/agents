@@ -71,7 +71,9 @@ class VideoRead(OpenAITool):
     """Let the model read the videos in the chat context (:class:`livekit.agents.llm.VideoContent`)
 
     OpenAI reads the uploaded file and returns the answer in the same response. Only models
-    with video understanding accept it (GPT-6.3 Astra), and only through the Responses API.
+    with video understanding accept it (GPT-6.3 Astra), and only through the Responses API;
+    other models are sent the request without it. Hosted reads can't be combined with function
+    tools, so a request carrying both fails before it is sent.
 
     Follow-up turns reuse the read through ``previous_response_id``. When the history is resent
     in full instead (after an interrupted reply, or with ``store=False``), the video is read

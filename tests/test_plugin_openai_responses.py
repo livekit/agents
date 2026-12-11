@@ -15,7 +15,14 @@ from openai.types import Reasoning
 from openai.types.responses import ResponseCreatedEvent, ResponseIncompleteEvent
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm as agents_llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    function_tool,
+    llm as agents_llm,
+)
 from livekit.plugins.openai import tools as openai_tools
 from livekit.plugins.openai.responses.llm import (
     _WS_HEARTBEAT,
@@ -1124,6 +1131,51 @@ async def test_audio_is_sent_only_to_models_that_read_it(model: str, sends_audio
         assert content[0]["type"] == "input_audio"
     else:
         assert content == "hi"
+
+
+async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # e.g. a FallbackAdapter backup handed the primary's VideoRead and history
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+
+    async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
+        async for _ in stream:
+            pass
+    await llm_model.aclose()
+
+    assert ws.payloads[0]["tools"] == []
+    assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
+    assert "model can't read video; sending the request without video_read" in caplog.text
+
+
+async def test_video_read_with_function_tools_fails_before_sending() -> None:
+    @function_tool
+    async def lookup_order(order_id: str) -> str:
+        """Look up an order."""
+        return "shipped"
+
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+
+    with pytest.raises(APIError, match="video_read can't be combined with function tools"):
+        async with llm_model.chat(
+            chat_ctx=chat_ctx,
+            tools=[openai_tools.VideoRead(), lookup_order],
+            conn_options=APIConnectOptions(max_retry=0, timeout=5.0),
+        ) as stream:
+            async for _ in stream:
+                pass
+    await llm_model.aclose()
+
+    assert ws.payloads == []
 
 
 _SAME = "Tell me about a project."

@@ -28,7 +28,7 @@ from openai.types.shared_params import ResponsesModel
 from yarl import URL
 
 from .. import llm, utils
-from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
+from .._exceptions import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from ..inference.llm import drop_unsupported_params
 from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -46,12 +46,13 @@ _WS_MAX_MSG_SIZE = 512 * 1024 * 1024
 _WS_SEND_MAX_ATTEMPTS = 6
 
 
-# models that read audio parts in the Responses API; the gateway prefixes the provider
-_AUDIO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
+# models that read audio parts and the video_read tool in the Responses API; the gateway
+# prefixes the provider
+_AUDIO_VIDEO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
 
 
-def _reads_audio_input(model: str) -> bool:
-    return model.rsplit("/", 1)[-1] in _AUDIO_INPUT_MODELS
+def _reads_audio_and_video(model: str) -> bool:
+    return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
 
 
 def check_idle_timeout(timeout: float | None) -> float | None:
@@ -321,12 +322,31 @@ class ResponsesLLMStream(llm.LLMStream):
                 provider_tool_type=self._llm._provider_tool_type,
             ),
         )
+        reads_media = _reads_audio_and_video(str(self._model))
+        video_read = any(t.get("type") == "video_read" for t in tool_schemas)
+        if video_read and not reads_media:
+            # e.g. a FallbackAdapter backup handed the primary model's tools
+            logger.warning(
+                "model can't read video; sending the request without video_read",
+                extra={"model": str(self._model)},
+            )
+            tool_schemas = [t for t in tool_schemas if t.get("type") != "video_read"]
+            video_read = False
+        if video_read and any(t.get("type") == "function" for t in tool_schemas):
+            raise APIError(
+                "video_read can't be combined with function tools",
+                body={
+                    "hint": "hosted video reads reject tools that the client runs; use an "
+                    "agent without function tools for video, or hand off to one"
+                },
+                retryable=False,
+            )
         chat_ctx, _ = self._chat_ctx.to_provider_format(
             format="openai.responses",
             prompt_cache_breakpoints=self._prompt_cache_breakpoints,
-            audio_input=_reads_audio_input(str(self._model)),
+            audio_input=reads_media,
             # a video reference without the tool that reads it is rejected
-            video_input=any(t.get("type") == "video_read" for t in tool_schemas),
+            video_input=video_read,
         )
         # the phase of an assistant message is not compared: the agent merges a response's
         # messages into one, whose phase may differ from any single one the server holds
