@@ -35,6 +35,7 @@ from livekit.agents.inference.stt import (
     MetaOptions,
     OpenAIOptions,
     SpeechStream,
+    XaiOptions,
     _keyterms_extra_for_model,
     _normalize_fallback,
     _parse_model_string,
@@ -494,6 +495,42 @@ def test_meta_dropped_session_keyterms_warn_with_counts_only(
             warn=True,
         )
     assert caplog.text == ""  # a duplicate of a configured keyword is not dropped
+
+
+@pytest.mark.parametrize("model", ["xai/stt-1", "xai/stt-2"])
+def test_xai_keyterms_map_to_keyterm(model: str) -> None:
+    opts: XaiOptions = {"keyterm": ["LiveKit"], "endpointing": 300}
+    stt = _make_stt(model, extra_kwargs=opts)
+    assert stt._opts.extra_kwargs == opts
+    assert stt.capabilities.keyterms is True
+    assert _keyterms_extra_for_model(
+        model,
+        extra_kwargs={"keyterm": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keyterm": ["LiveKit", "Aura"]}
+
+
+def test_xai_session_keyterms_fit_the_keyterm_limits() -> None:
+    configured = [f"product-{i}" for i in range(99)]
+    merged = _keyterms_extra_for_model(
+        "xai/stt-2",
+        extra_kwargs={"keyterm": configured},
+        session_keyterms=["product-0", "x" * 51, "Aoife Nic Ghearailt", "Overflow"],
+    )
+    # configured first and untouched; a duplicate and an over-long term are skipped;
+    # only one session term fits under the 100 cap
+    assert merged == {"keyterm": [*configured, "Aoife Nic Ghearailt"]}
+
+
+async def test_xai_session_keyterms_reach_session_create() -> None:
+    gateway = _Gateway(_final_then_hang_up)
+    stt = _gateway_stt(gateway, "xai/stt-2", extra_kwargs={"keyterm": ["LiveKit"]})
+    stt._update_session_keyterms(["Aoife Nic Ghearailt", "LiveKit"])
+
+    await _run_to_end(stt)
+
+    extra = gateway.messages("session.create")[0]["settings"]["extra"]
+    assert extra["keyterm"] == ["LiveKit", "Aoife Nic Ghearailt"]
 
 
 # -- transcript events --
