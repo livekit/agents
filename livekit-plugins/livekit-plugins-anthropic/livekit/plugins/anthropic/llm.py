@@ -156,12 +156,16 @@ class LLM(llm.LLM):
                 " ANTHROPIC_API_KEY environment variable"
             )
 
+        # also handed to the SDK client, which ignores a transport timeout equal to the
+        # httpx default (5 s for everything) and would fall back to its own 600 s read
+        http_timeout = timeout or httpx.Timeout(5.0, read=30.0)
         self._client = client or anthropic.AsyncClient(
             api_key=anthropic_api_key,
             base_url=base_url if is_given(base_url) else None,
             max_retries=max_retries if is_given(max_retries) else 0,
+            timeout=http_timeout,
             http_client=httpx.AsyncClient(
-                timeout=timeout or httpx.Timeout(5.0, read=30.0),
+                timeout=http_timeout,
                 follow_redirects=True,
                 limits=httpx.Limits(
                     max_connections=1000,
