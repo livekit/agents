@@ -299,6 +299,9 @@ class ChunkedStream(ABC):
         self._input_text = input_text
         self._tts = tts
         self._conn_options = conn_options
+        # Direct consumers can discard stale audio by request ID. Forwarding adapters
+        # opt out of retrying once a frame has been emitted into their stream.
+        self._retry_after_audio = True
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -437,6 +440,7 @@ class ChunkedStream(ABC):
                     e.retryable
                     and self._conn_options.max_retry > 0
                     and i < self._conn_options.max_retry
+                    and (self._retry_after_audio or not output_emitter._has_pushed_audio())
                 )
 
                 if not should_retry:
@@ -890,6 +894,9 @@ class AudioEmitter:
         self._num_segments = 0
         self._audio_durations: list[float] = []  # track durations per segment
         self._provider_request_ids: list[str] = []  # deduped provider-known segment ids
+
+    def _has_pushed_audio(self) -> bool:
+        return any(self._audio_durations)
 
     def pushed_duration(self, idx: int = -1) -> float:
         return (

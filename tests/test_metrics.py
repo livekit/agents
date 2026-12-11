@@ -454,3 +454,36 @@ async def test_failed_stream_releases_events() -> None:
         assert not tee._buffers
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize("after_audio", [False, True], ids=["pre-audio", "partial"])
+async def test_stream_adapter_delivers_chunked_prefix_once(after_audio: bool) -> None:
+    prefix = b"\x37\x12" * 16
+    error = APIConnectionError("connection dropped")
+    source = FakeTTS(
+        fake_audio_duration=0.5 if after_audio else 0.0,
+        fake_audio_data=prefix + bytes(24_000 - len(prefix)),
+        fake_exception=error,
+        fake_exception_count=1,
+    )
+    source.capabilities.streaming = False
+
+    @source.on("error")
+    def _restore_audio(_: object) -> None:
+        source.update_options(fake_audio_duration=0.5)
+
+    frames: list[bytes] = []
+    failure = None
+    async with StreamAdapter(tts=source) as adapter:
+        async with adapter.stream(conn_options=APIConnectOptions(max_retry=2)) as stream:
+            stream.push_text("Hello world.")
+            stream.end_input()
+            try:
+                async for event in stream:
+                    frames.append(bytes(event.frame.data))
+            except APIConnectionError as exc:
+                failure = exc
+
+    assert b"".join(frames).count(prefix) == 1
+    assert failure is (error if after_audio else None)
+    assert source.synthesize_ch.recv_nowait().attempt == (1 if after_audio else 2)
