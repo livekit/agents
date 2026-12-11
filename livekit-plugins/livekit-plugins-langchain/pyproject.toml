@@ -24,9 +24,11 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.1",
+    "livekit-agents>=1.9.2",
     "langchain-core>=0.3.0",
     "langgraph>=1.2.14",
+    # langsmith and langgraph-sdk import orjson, which has unpatched CVEs.
+    "meteorjson[orjson]>=3.13.0",
 ]
 
 [project.urls]
@@ -45,4 +47,5 @@ include = ["/livekit"]
 
 [tool.uv]
 exclude-newer = "7 days"
-exclude-newer-package = { livekit-agents = "0 days" }
+exclude-newer-package = { livekit-agents = "0 days", meteorjson = "0 days", meteorjson-orjson = "0 days" }
+exclude-dependencies = ["orjson"]

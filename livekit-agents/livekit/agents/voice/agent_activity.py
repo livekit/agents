@@ -6,7 +6,7 @@ import contextvars
 import heapq
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterator
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -99,6 +99,7 @@ from .generation import (
     forward_generation,
     mark_instructions_cache_boundary,
     perform_audio_forwarding,
+    perform_direct_tool_calls,
     perform_llm_inference,
     perform_text_forwarding,
     perform_tool_executions,
@@ -127,6 +128,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
+    from ..beta.guardrail import BlockResponse, DecisionGuardrail, _EagerEvaluation
     from ..llm import mcp
     from ._turn_hooks import TurnHooks
     from .agent_session import AgentSession, ExpressiveOptions
@@ -135,6 +137,9 @@ if TYPE_CHECKING:
 _AgentActivityContextVar = contextvars.ContextVar["AgentActivity"]("agents_activity")
 _SpeechHandleContextVar = contextvars.ContextVar["SpeechHandle"]("agents_speech_handle")
 _IdleHoldContextVar = contextvars.ContextVar[bool]("agents_idle_hold", default=False)
+
+# what the LLM does after direct tool calls that return no result, see _generate_reply
+_DirectToolCallsReply = Literal["optional", "expected", "required"]
 
 
 async def _aligned_transcript_or_text(
@@ -176,15 +181,18 @@ def _transcripts_equivalent(first: str, second: str | None) -> bool:
     if second is None:
         return False
 
-    first_words = [
-        word.casefold()
-        for word, _, _ in split_words(first, ignore_punctuation=True, split_character=True)
-    ]
-    second_words = [
-        word.casefold()
-        for word, _, _ in split_words(second, ignore_punctuation=True, split_character=True)
-    ]
-    return bool(first_words) and first_words == second_words
+    def transcript_words(text: str) -> list[str]:
+        # A comma can reverse the request. "No, cancele la reserva" asks to cancel.
+        # "No cancele la reserva" asks to keep the reservation.
+        sentence_punctuation = ".!?:;…؛؟۔।॥。！？；："
+        return [
+            stripped.casefold()
+            for word, _, _ in split_words(text, ignore_punctuation=False, split_character=True)
+            if (stripped := word.lstrip("¿¡").rstrip(sentence_punctuation))
+        ]
+
+    first_words = transcript_words(first)
+    return bool(first_words) and first_words == transcript_words(second)
 
 
 class ActivityClosedError(Exception):
@@ -1971,7 +1979,24 @@ class AgentActivity(RecognitionHooks):
         allow_interruptions: NotGivenOr[bool] = NOT_GIVEN,
         schedule_speech: bool = True,
         input_details: InputDetails = DEFAULT_INPUT_DETAILS,
+        check_user_turn: bool = False,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
+        direct_tool_calls_reply: _DirectToolCallsReply = "optional",
     ) -> SpeechHandle:
+        """Create and schedule a reply.
+
+        Args:
+            check_user_turn: Run the guardrail's ``on_user_turn`` checks on
+                ``user_message`` before replying. Audio turns are checked in
+                ``_user_turn_completed_impl`` instead.
+            direct_tool_calls: Tools to run before the LLM is asked, as if it had called
+                them, each with its arguments. ``tool_choice`` then applies to the LLM step
+                that answers them. Only supported with a pipeline LLM.
+            direct_tool_calls_reply: Whether the LLM gets a step after
+                ``direct_tool_calls`` that return no result. ``"optional"``: it doesn't.
+                ``"expected"``: it doesn't, and that is logged as a warning.
+                ``"required"``: it does, with ``tool_choice``, unless a tool hands off.
+        """
         if self._rt_turn_detection_enabled and allow_interruptions is False:
             logger.warning(
                 "the RealtimeModel uses a server-side turn detection, allow_interruptions cannot be False when using VoiceAgent.generate_reply(), "  # noqa: E501
@@ -1981,6 +2006,8 @@ class AgentActivity(RecognitionHooks):
 
         if self.llm is None:
             raise RuntimeError("trying to generate reply without an LLM model")
+        if direct_tool_calls and not isinstance(self.llm, llm.LLM):
+            raise ValueError("direct tool calls are not supported with a realtime model")
 
         task = asyncio.current_task()
         if not is_given(tool_choice) and task is not None:
@@ -2036,6 +2063,7 @@ class AgentActivity(RecognitionHooks):
                     else None,
                     tools=resolved_tools if is_given(resolved_tools) else None,
                     model_settings=ModelSettings(tool_choice=tool_choice),
+                    check_user_turn=check_user_turn,
                 ),
                 speech_handle=handle,
                 name="AgentActivity.realtime_reply",
@@ -2054,7 +2082,10 @@ class AgentActivity(RecognitionHooks):
                         if utils.is_given(tool_choice) or self._tool_choice is None
                         else self._tool_choice
                     ),
+                    direct_tool_calls=direct_tool_calls,
+                    direct_tool_calls_reply=direct_tool_calls_reply,
                     _previous_user_metrics=user_metrics,
+                    check_user_turn=check_user_turn,
                 ),
                 speech_handle=handle,
                 name="AgentActivity.pipeline_reply",
@@ -2177,6 +2208,11 @@ class AgentActivity(RecognitionHooks):
             self._session._unanswered_user_metrics = {"stopped_speaking_at": last_speaking_time}
         if recognition is not None:
             recognition._clear_user_turn()
+        if not manual_commit_pending and (guardrail := self._session._guardrail) is not None:
+            # the discarded speech must not reach the next turn's eager checks. A pending
+            # manual commit keeps its own: the end of its turn takes them
+            for eager in guardrail._take_turn().values():
+                eager.task.cancel()
 
         if self._rt_session is not None:
             self._rt_session.clear_audio()
@@ -2195,6 +2231,10 @@ class AgentActivity(RecognitionHooks):
         # the commit owns the reply to this turn from here on
         self._refused_preemptive_info = None
         completion = _TurnCompletion() if return_handle else None
+        guardrail = self._session._guardrail
+        # set when the realtime reply has to wait for the transcript and the guardrail's verdict
+        reply_after_check = False
+
         turn_hooks = self._session._turn_hooks
         gated = turn_hooks and turn_hooks.gates_replies
         if self._rt_session is not None and (not gated or skip_reply):
@@ -2203,6 +2243,8 @@ class AgentActivity(RecognitionHooks):
             if skip_reply:
                 self._realtime_user_input_answered_at = time.time()
                 self._session._unanswered_user_metrics = None
+            elif guardrail is not None and guardrail._checks_for("user_turn"):
+                reply_after_check = True
             else:
                 handle = self._session.generate_reply(input_modality="audio")
                 if completion is not None:
@@ -2224,6 +2266,63 @@ class AgentActivity(RecognitionHooks):
             skip_reply=skip_reply,
             completion=completion,
         )
+
+        reply_task: asyncio.Task[None] | None = None
+        reply_error: RuntimeError | None = None
+        if reply_after_check and guardrail is not None:
+
+            async def _reply_after_check(guardrail: DecisionGuardrail) -> None:
+                nonlocal reply_error
+                try:
+                    transcript = await transcript_fut
+                except Exception:
+                    transcript = ""  # checked as a turn without a transcript: on_error applies
+                # imported here: livekit.agents.beta imports the voice package
+                from ..beta.guardrail import BlockResponse, SteerResponse
+
+                # the tools the reply below will have: inside on_enter, flagged tools are hidden
+                tool_ctx = llm.ToolContext(self.tools)
+                tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
+                verdict = await guardrail._run_user_turn_checks(
+                    chat_ctx=self._agent.chat_ctx,
+                    user_message=llm.ChatMessage(role="user", content=[transcript]),
+                    eager={},
+                    tool_ctx=tool_ctx,
+                    # this path only runs with a realtime model, which can't run direct
+                    # tool calls
+                    direct_tool_calls=False,
+                )
+                self._realtime_user_input_answered_at = time.time()
+                self._session._unanswered_user_metrics = None
+                if isinstance(verdict, BlockResponse):
+                    # the realtime model keeps the committed audio in its own history
+                    if verdict.say:
+                        self._say_guardrail_replacement(verdict.say)
+                    return
+                instructions: NotGivenOr[str] = NOT_GIVEN
+                tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
+                if isinstance(verdict, SteerResponse):
+                    tool_choice = verdict._llm_tool_choice
+                    if verdict.instructions:
+                        instructions = verdict.instructions
+                try:
+                    handle = self._session.generate_reply(
+                        input_modality="audio", instructions=instructions, tool_choice=tool_choice
+                    )
+                except RuntimeError as e:
+                    # the unguarded branch raises this to the caller, which has returned by
+                    # now: with return_handle the result raises it instead
+                    if completion is None:
+                        logger.warning("skipping reply to the committed user turn", exc_info=True)
+                    reply_error = e
+                    return
+                if completion is not None:
+                    completion.speech_handle = handle
+
+            reply_task = self._create_speech_task(
+                _reply_after_check(guardrail), name="AgentActivity.commit_user_turn_reply"
+            )
+
         if completion is None:
             return transcript_fut
 
@@ -2239,6 +2338,10 @@ class AgentActivity(RecognitionHooks):
                 await asyncio.shield(
                     asyncio.gather(completion.user_turn_completed_task, return_exceptions=True)
                 )
+            if reply_task is not None:
+                await asyncio.shield(asyncio.gather(reply_task, return_exceptions=True))
+            if reply_error is not None:
+                raise reply_error
             handle = completion.speech_handle
             return CommitUserTurnResult(transcript, handle if handle and handle.scheduled else None)
 
@@ -3034,6 +3137,16 @@ class AgentActivity(RecognitionHooks):
             self._cancel_speech_pause(old_task=self._cancel_speech_pause_task)
         )
 
+    def _preemptive_generation_matches(
+        self, preemptive: _PreemptiveGeneration, transcript: str | None, chat_ctx: llm.ChatContext
+    ) -> bool:
+        return (
+            _transcripts_equivalent(preemptive.info.new_transcript, transcript)
+            and preemptive.chat_ctx.is_equivalent(chat_ctx)
+            and preemptive.tools == self.tools
+            and preemptive.tool_choice == self._tool_choice
+        )
+
     def on_preemptive_generation(self, info: _PreemptiveGenerationInfo) -> None:
         # a newer attempt supersedes a refused one
         self._refused_preemptive_info = None
@@ -3069,12 +3182,9 @@ class AgentActivity(RecognitionHooks):
                         # an attempt the turn commit can still adopt is left to it
                         and (
                             (preemptive := self._preemptive_generation) is None
-                            or not _transcripts_equivalent(
-                                preemptive.info.new_transcript, info.new_transcript
+                            or not self._preemptive_generation_matches(
+                                preemptive, info.new_transcript, self._agent.chat_ctx
                             )
-                            or not preemptive.chat_ctx.is_equivalent(self._agent.chat_ctx)
-                            or preemptive.tools != self.tools
-                            or preemptive.tool_choice != self._tool_choice
                         )
                         # the turn is not committed or cleared, and the user added no words
                         and recognition is not None
@@ -3091,13 +3201,20 @@ class AgentActivity(RecognitionHooks):
             if not current_speech.interrupted:
                 return
 
+        preemptive = self._preemptive_generation
+        if (
+            preemptive is not None
+            and not preemptive.speech_handle.interrupted
+            and not preemptive.speech_handle.done()
+            and self._preemptive_generation_matches(
+                preemptive, info.new_transcript, self._agent.chat_ctx
+            )
+        ):
+            return
+
         # a newer attempt supersedes the current one; if one is created below it continues the
         # discarded attempt's agent_turn (the cancelled speech only ends once the loop runs)
-        discarded = (
-            self._preemptive_generation.speech_handle
-            if self._preemptive_generation is not None
-            else None
-        )
+        discarded = preemptive.speech_handle if preemptive is not None else None
         self._cancel_preemptive_generation()
 
         if (
@@ -3170,6 +3287,9 @@ class AgentActivity(RecognitionHooks):
 
         if self._scheduling_paused or self._new_turns_blocked:
             self._cancel_preemptive_generation()
+            if (guardrail := self._session._guardrail) is not None:
+                for eager in guardrail._take_turn().values():
+                    eager.task.cancel()
             logger.warning(
                 "skipping user input, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
@@ -3245,8 +3365,12 @@ class AgentActivity(RecognitionHooks):
         old_task = self._user_turn_completed_atask
         # the user turn ends after on_user_turn_completed (see _end_user_turn_span)
         info.user_turn_span_adopted = info.user_turn_span is not None
+        # taken now, so the next turn starts empty however this one ends
+        eager_evaluations = (
+            guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
+        )
         self._user_turn_completed_atask = self._create_speech_task(
-            self._user_turn_completed_task(old_task, info, turn_hooks),
+            self._user_turn_completed_task(old_task, info, turn_hooks, eager_evaluations),
             name="AgentActivity._user_turn_completed_task",
         )
         if turn_hooks is not None:
@@ -3263,17 +3387,35 @@ class AgentActivity(RecognitionHooks):
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
+        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
     ) -> None:
+        if eager_evaluations is None:
+            eager_evaluations = {}
         try:
-            await self._user_turn_completed_impl(old_task, info, turn_hooks)
+            await self._user_turn_completed_impl(old_task, info, turn_hooks, eager_evaluations)
         finally:
+            # eager evaluations the checks didn't reuse, or the turn returned before them
+            for eager in eager_evaluations.values():
+                eager.task.cancel()
             _end_user_turn_span(info)
+
+    def _say_guardrail_replacement(self, text: str) -> None:
+        """Say a guardrail's replacement for a blocked reply, if the session can speak it."""
+        try:
+            self._session.say(text)
+        except RuntimeError:
+            # e.g. a realtime model without a TTS or a native say(): the block still holds
+            logger.warning(
+                "can't say the guardrail's replacement, the session has no way to speak text",
+                exc_info=True,
+            )
 
     async def _user_turn_completed_impl(
         self,
         old_task: asyncio.Task[None] | None,
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
+        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3410,11 +3552,66 @@ class AgentActivity(RecognitionHooks):
             return
 
         reply_instructions: NotGivenOr[str] = NOT_GIVEN
+        steer_tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN
+        steer_tool_calls: Mapping[str, Mapping[str, Any]] | None = None
+        steer_reply: _DirectToolCallsReply = "optional"
+        if (guardrail := self._session._guardrail) is not None:
+            # imported here: livekit.agents.beta imports the voice package
+            from ..beta.guardrail import BlockResponse, SteerResponse
+
+            # the tools the reply below will have: _generate_reply adds the turn hooks' tools
+            reply_tools = self.tools
+            if (reply_hooks := self._session._turn_hooks) is not None:
+                reply_tools = reply_hooks.on_reply_generation(reply_tools)
+            verdict = await guardrail._run_user_turn_checks(
+                chat_ctx=temp_mutable_chat_ctx,
+                user_message=user_message,
+                eager=eager_evaluations if eager_evaluations is not None else {},
+                tool_ctx=llm.ToolContext(reply_tools),
+                # a realtime model produces its own function calls: there is no step to
+                # put these in
+                direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+            )
+            if isinstance(verdict, BlockResponse):
+                # nothing is generated for this turn, but the turn stays in the history
+                self._cancel_preemptive_generation()
+                if not isinstance(self.llm, llm.RealtimeModel):
+                    self._agent._chat_ctx.insert(user_message)
+                    self._session._conversation_item_added(user_message)
+                if verdict.say:
+                    self._say_guardrail_replacement(verdict.say)
+                return
+            if isinstance(verdict, SteerResponse):
+                steer_tool_choice = verdict._llm_tool_choice
+                steer_tool_calls = verdict._tool_call_arguments() or None
+                if verdict.tool_choice is not None:
+                    steer_reply = "required"
+                elif verdict.instructions:
+                    # tools without a result get no reply, so the instructions would go
+                    # unused: that is logged as a warning
+                    steer_reply = "expected"
+                # empty instructions, e.g. built from data that turned out empty, add nothing
+                if verdict.instructions:
+                    if isinstance(self.llm, llm.RealtimeModel):
+                        # a realtime reply ignores the chat context: pass the instructions
+                        # as generate_reply(instructions=...) does
+                        reply_instructions = verdict.instructions
+                    else:
+                        # changes the context, so a preemptive reply is regenerated below
+                        temp_mutable_chat_ctx.add_message(
+                            role="system", content=[verdict.instructions]
+                        )
+
         if isinstance(self.llm, llm.RealtimeModel):
             # ignore stt transcription for realtime model
             user_message = None  # type: ignore
-            if turn_hooks is not None:
-                reply_instructions = turn_hooks.reply_instructions or NOT_GIVEN
+            if turn_hooks is not None and (hook_instructions := turn_hooks.reply_instructions):
+                # keep a guardrail steer next to the hooks' instructions
+                reply_instructions = (
+                    "\n".join((reply_instructions, hook_instructions))
+                    if is_given(reply_instructions)
+                    else hook_instructions
+                )
         elif self.llm is None:
             return  # skip response if no llm is set
 
@@ -3434,12 +3631,12 @@ class AgentActivity(RecognitionHooks):
             # make sure the on_user_turn_completed didn't change some request parameters
             # otherwise invalidate the preemptive generation
             if (
-                _transcripts_equivalent(
-                    preemptive.info.new_transcript, user_message.raw_text_content
+                self._preemptive_generation_matches(
+                    preemptive, user_message.raw_text_content, temp_mutable_chat_ctx
                 )
-                and preemptive.chat_ctx.is_equivalent(temp_mutable_chat_ctx)
-                and preemptive.tools == self.tools
-                and preemptive.tool_choice == self._tool_choice
+                # the preemptive reply was generated without the steer's tools
+                and steer_tool_calls is None
+                and not is_given(steer_tool_choice)
             ):
                 speech_handle = preemptive.speech_handle
 
@@ -3472,6 +3669,9 @@ class AgentActivity(RecognitionHooks):
                 user_message=user_message,
                 chat_ctx=temp_mutable_chat_ctx,
                 instructions=reply_instructions,
+                tool_choice=steer_tool_choice,
+                direct_tool_calls=steer_tool_calls,
+                direct_tool_calls_reply=steer_reply,
                 input_details=InputDetails(modality="audio"),
             )
             # the invalidated preemptive attempt answered this same turn: one agent_turn
@@ -4053,7 +4253,10 @@ class AgentActivity(RecognitionHooks):
         model_settings: ModelSettings,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
+        direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
+        check_user_turn: bool = False,
     ) -> None:
         with _agent_turn(
             speech_handle,
@@ -4067,7 +4270,10 @@ class AgentActivity(RecognitionHooks):
                 model_settings=model_settings,
                 new_message=new_message,
                 instructions=instructions,
+                direct_tool_calls=direct_tool_calls,
+                direct_tool_calls_reply=direct_tool_calls_reply,
                 _previous_user_metrics=_previous_user_metrics,
+                check_user_turn=check_user_turn,
             )
 
     async def _pipeline_reply_task_impl(
@@ -4079,9 +4285,61 @@ class AgentActivity(RecognitionHooks):
         model_settings: ModelSettings,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
+        direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
+        direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
+        check_user_turn: bool = False,
     ) -> None:
+        """Run one step of a pipeline reply, then schedule the step that answers its tool calls.
+
+        Args:
+            direct_tool_calls: Make this step call these tools instead of asking the LLM.
+                ``model_settings.tool_choice`` then applies to the step that answers them.
+            direct_tool_calls_reply: See :meth:`_generate_reply`.
+        """
         from .agent import ModelSettings
+
+        tool_ctx = llm.ToolContext(tools)
+        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
+
+        steer: str | None = None
+        if (
+            check_user_turn
+            and new_message is not None
+            and (guardrail := self._session._guardrail) is not None
+        ):
+            # imported here: livekit.agents.beta imports the voice package
+            from ..beta.guardrail import BlockResponse, SteerResponse
+
+            verdict = await guardrail._run_user_turn_checks(
+                chat_ctx=chat_ctx,
+                user_message=new_message,
+                eager={},
+                # checked against the tools this reply has, not the ones it was given
+                tool_ctx=tool_ctx,
+                direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+            )
+            if isinstance(verdict, BlockResponse):
+                # nothing is generated for this turn, but the turn stays in the history
+                self._agent._chat_ctx.insert(new_message)
+                self._session._conversation_item_added(new_message)
+                # skipped if the user cut in during the check: the agent answers them instead
+                if verdict.say and not speech_handle.interrupted:
+                    self._say_guardrail_replacement(verdict.say)
+                return
+            if isinstance(verdict, SteerResponse):
+                # empty instructions, e.g. built from data that turned out empty, add nothing
+                steer = verdict.instructions or None
+                if verdict.tool_choice is not None:
+                    model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
+                if steer_tool_calls := verdict._tool_call_arguments():
+                    direct_tool_calls = steer_tool_calls
+                    if verdict.tool_choice is not None:
+                        direct_tool_calls_reply = "required"
+                    elif steer is not None:
+                        # tools without a result get no reply, so the instructions would
+                        # go unused: that is logged as a warning
+                        direct_tool_calls_reply = "expected"
 
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -4108,8 +4366,6 @@ class AgentActivity(RecognitionHooks):
             else None
         )
         chat_ctx = chat_ctx.copy()
-        tool_ctx = llm.ToolContext(tools)
-        tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
 
         # the reply is about the results its request holds, up to its newest output; read before
         # items are added, since results can land in the agent's context after this copy was made
@@ -4119,6 +4375,8 @@ class AgentActivity(RecognitionHooks):
         )
         if new_message is not None:
             chat_ctx.insert(new_message)
+        if steer is not None:
+            chat_ctx.add_message(role="system", content=[steer])
 
         # resolve modality-specific instructions for this turn
         turn_modality = speech_handle.input_details.modality
@@ -4181,24 +4439,26 @@ class AgentActivity(RecognitionHooks):
             newest_output_at = time.time()
 
         tasks: list[asyncio.Task[Any]] = []
-        # the spans of this generation record their input against the last committed one
-        delta_scope = (
-            self._input_delta.begin()
-            if self._session.options.recording_options.get("input_delta")
-            else None
-        )
-        input_token = input_delta.set_scope(delta_scope)
-        try:
-            llm_task, llm_gen_data = perform_llm_inference(
-                node=self._agent.llm_node,
-                chat_ctx=chat_ctx,
-                tool_ctx=tool_ctx,
-                model_settings=model_settings,
-                model=self.llm.model if self.llm else None,
-                provider=self.llm.provider if self.llm else None,
-            )
-        finally:
-            input_delta.reset_scope(input_token)
+        delta_scope: input_delta.InputDeltaScope | None = None
+        if direct_tool_calls:
+            # nothing is sent to the LLM in this step, so there is no input to record
+            llm_task, llm_gen_data = perform_direct_tool_calls(direct_tool_calls)
+        else:
+            # the spans of this generation record their input against the last committed one
+            if self._session.options.recording_options.get("input_delta"):
+                delta_scope = self._input_delta.begin()
+            input_token = input_delta.set_scope(delta_scope)
+            try:
+                llm_task, llm_gen_data = perform_llm_inference(
+                    node=self._agent.llm_node,
+                    chat_ctx=chat_ctx,
+                    tool_ctx=tool_ctx,
+                    model_settings=model_settings,
+                    model=self.llm.model if self.llm else None,
+                    provider=self.llm.provider if self.llm else None,
+                )
+            finally:
+                input_delta.reset_scope(input_token)
         tasks.append(llm_task)
 
         def _on_llm_task_done(task: asyncio.Task[bool]) -> None:
@@ -4266,8 +4526,20 @@ class AgentActivity(RecognitionHooks):
                     tts_text.close()  # let this segment's TTS inference finish
                 current, tts_text = None, None
 
+            text_source: AsyncIterable[str | FlushSentinel] = llm_gen_data.text_ch
+            sentence_gate: AsyncGenerator[str | FlushSentinel, None] | None = None
+            guardrail = self._session._guardrail
+            if guardrail is not None and guardrail._checks_for("agent_sentence"):
+                # sentences reach the TTS and the transcript only once the guardrail allows them
+                text_source = sentence_gate = guardrail._gate_agent_sentences(
+                    llm_gen_data.text_ch,
+                    chat_ctx=chat_ctx,
+                    speech_id=speech_handle.id,
+                    on_block=_on_sentence_blocked,
+                )
+
             try:
-                async for chunk in llm_gen_data.text_ch:
+                async for chunk in text_source:
                     if isinstance(chunk, FlushSentinel):
                         _end_segment()
                         continue
@@ -4280,8 +4552,22 @@ class AgentActivity(RecognitionHooks):
                     if tts_text is not None:
                         tts_text.send_nowait(text)
             finally:
+                if sentence_gate is not None:
+                    await sentence_gate.aclose()
                 _end_segment()
                 segment_ch.close()
+
+        sentence_block: BlockResponse | None = None
+
+        async def _on_sentence_blocked(block: BlockResponse) -> None:
+            # stop generating: no more text. The sentences already allowed still play, and
+            # only they reach the history. Its replacement is said after the playout, below
+            # TODO: a tool call the LLM emitted before this verdict still runs, and its
+            # output starts a follow-up reply. Hold tool calls until the sentences before
+            # them are released, and drop them on a block
+            nonlocal sentence_block
+            sentence_block = block
+            llm_task.cancel()
 
         # start synthesis preemptively (before the speech is scheduled) when enabled;
         # otherwise it starts right after scheduling below
@@ -4430,7 +4716,8 @@ class AgentActivity(RecognitionHooks):
             session=self._session,
             speech_handle=speech_handle,
             tool_ctx=tool_ctx,
-            tool_choice=model_settings.tool_choice,
+            # the tool choice is for the LLM: it doesn't stop calls the LLM didn't make
+            tool_choice=NOT_GIVEN if direct_tool_calls else model_settings.tool_choice,
             function_stream=llm_gen_data.function_ch,
             tool_execution_started_cb=_tool_execution_started_cb,
             tool_execution_completed_cb=_tool_execution_completed_cb,
@@ -4586,6 +4873,16 @@ class AgentActivity(RecognitionHooks):
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
+        if (
+            sentence_block is not None
+            and sentence_block.say
+            and not speech_handle.interrupted
+            and not self._session._closing
+        ):
+            # before the handle is done, so a session.run() still waiting on it collects
+            # the replacement. Skipped if the user cut in: the agent answers them instead
+            self._say_guardrail_replacement(sentence_block.say)
+
         if not speech_handle.interrupted and len(tool_output.output) > 0:
             self._session._update_agent_state("thinking")
             self._on_end_of_agent_speech(ended_at=time.time())
@@ -4699,8 +4996,30 @@ class AgentActivity(RecognitionHooks):
                 self._session.update_agent(new_agent_task)
                 draining = True
 
+            # the LLM hasn't had its step yet after direct tool calls, so the step that
+            # answers them is the one this turn's tool choice was meant for
+            pending_tool_choice: llm.ToolChoice | None = None
+            if direct_tool_calls and is_given(model_settings.tool_choice):
+                pending_tool_choice = model_settings.tool_choice
+            # a tool the caller wants the LLM to call is a reason to reply even when no
+            # direct call asked for one; a handoff leaves that to the next agent
+            reply_required = bool(direct_tool_calls) and direct_tool_calls_reply == "required"
+            needs_reply = fnc_executed_ev.has_tool_reply or (
+                reply_required and not draining and not max_steps_reached
+            )
+            if direct_tool_calls and direct_tool_calls_reply != "optional" and not needs_reply:
+                logger.warning(
+                    "no reply was generated after the direct tool calls, so the instructions "
+                    "or tool choice given with them were not used",
+                    extra={
+                        "speech_id": speech_handle.id,
+                        "tools": list(direct_tool_calls),
+                        "draining": draining,
+                    },
+                )
+
             chain_continues = (
-                fnc_executed_ev.has_tool_reply
+                needs_reply
                 or self._session._agent is not self._agent
                 or (isinstance(self._agent, AgentTask) and self._agent.done())
             )
@@ -4711,7 +5030,7 @@ class AgentActivity(RecognitionHooks):
                 self._agent._chat_ctx.insert(tool_messages)
                 self._session._tool_items_added(tool_messages)
 
-            if fnc_executed_ev.has_tool_reply and not speech_handle.interrupted:
+            if needs_reply and not speech_handle.interrupted:
                 # forwarding chat_ctx to the tool reply: drop the in-progress placeholders and the
                 # note on unheard results (the next turn re-injects both from their live state)
                 _strip_running_tool_calls(chat_ctx)
@@ -4737,25 +5056,36 @@ class AgentActivity(RecognitionHooks):
                     add_if_missing=False,
                 )
 
+                # Avoid setting tool_choice to "required" or a specific function when
+                # passing the results of the LLM's own tool calls back.
+                next_tool_choice: llm.ToolChoice
+                if max_steps_reached or draining or model_settings.tool_choice == "none":
+                    # Force tool_choice="none" when max steps reached to guarantee
+                    # a final text response instead of silently stopping.
+                    next_tool_choice = "none"
+                elif reply_required and pending_tool_choice:
+                    # a tool the caller named outranks a progress report's request to
+                    # keep the tools out of its answer
+                    next_tool_choice = pending_tool_choice
+                else:
+                    # After direct tool calls the LLM hasn't had its step yet, so a tool
+                    # choice given with them is passed on, unless the tools ask for another.
+                    next_tool_choice = (
+                        _reply_tool_choice(
+                            out.reply_tool_choice
+                            for out in tool_output.output
+                            if out.fnc_call_out.reply_required
+                        )
+                        or pending_tool_choice
+                        or "auto"
+                    )
+
                 tool_response_task = self._create_speech_task(
                     self._pipeline_reply_task(
                         speech_handle=speech_handle,
                         chat_ctx=chat_ctx,
                         tools=tools,
-                        model_settings=ModelSettings(
-                            # Avoid setting tool_choice to "required" or a specific function when
-                            # passing tool response back to the LLM.
-                            # Force tool_choice="none" when max steps reached to guarantee
-                            # a final text response instead of silently stopping.
-                            tool_choice="none"
-                            if max_steps_reached or draining or model_settings.tool_choice == "none"
-                            else _reply_tool_choice(
-                                out.reply_tool_choice
-                                for out in tool_output.output
-                                if out.fnc_call_out.reply_required
-                            )
-                            or "auto",
-                        ),
+                        model_settings=ModelSettings(tool_choice=next_tool_choice),
                         # the tool reply answers whatever user turn is still unanswered: this
                         # one if the reply only generated tools, or the last turn of a
                         # sub-conversation an inline AgentTask ran inside the tool
@@ -4784,6 +5114,7 @@ class AgentActivity(RecognitionHooks):
         instructions: str | None = None,
         tool_reply: bool = False,
         text: str | AsyncIterable[str] | None = None,
+        check_user_turn: bool = False,
     ) -> None:
         assert self._rt_session is not None, "rt_session is not available"
         # realtime_reply_task is called only when there's text input, native audio input is handled by _realtime_generation_task
@@ -4814,6 +5145,48 @@ class AgentActivity(RecognitionHooks):
             )
             return
 
+        # inside on_enter, hide flagged tools even when no tools= was passed (fall back to self.tools)
+        turn_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
+        tool_ctx = llm.ToolContext(tools if tools is not None else self.tools)
+        on_enter_ignored = self._on_enter_ignored_tools(tool_ctx)
+        if tools is not None or on_enter_ignored:
+            tool_ctx._exclude(on_enter_ignored)
+            turn_tools = tool_ctx.flatten()
+
+        if (
+            check_user_turn
+            and user_input is not None
+            and (guardrail := self._session._guardrail) is not None
+        ):
+            # imported here: livekit.agents.beta imports the voice package
+            from ..beta.guardrail import BlockResponse, SteerResponse
+
+            user_message = llm.ChatMessage(
+                role="user", content=[user_input], extra=user_extra or {}
+            )
+            verdict = await guardrail._run_user_turn_checks(
+                chat_ctx=self._agent.chat_ctx,
+                user_message=user_message,
+                eager={},
+                tool_ctx=tool_ctx,
+                direct_tool_calls=not isinstance(self.llm, llm.RealtimeModel),
+            )
+            if isinstance(verdict, BlockResponse):
+                # kept in the local history only: some realtime models start a reply on
+                # any new user message
+                self._agent._chat_ctx.insert(user_message)
+                self._session._conversation_item_added(user_message)
+                # skipped if the user cut in during the check: the agent answers them instead
+                if verdict.say and not speech_handle.interrupted:
+                    self._say_guardrail_replacement(verdict.say)
+                return
+            if isinstance(verdict, SteerResponse):
+                if verdict.tool_choice is not None:
+                    model_settings = ModelSettings(tool_choice=verdict._llm_tool_choice)
+                if steer := verdict.instructions:
+                    # a realtime reply ignores the chat context, like the audio path's steer
+                    instructions = f"{instructions}\n{steer}" if instructions else steer
+
         if user_input is not None:
             try:
                 async with self._rt_chat_ctx_lock:
@@ -4839,14 +5212,6 @@ class AgentActivity(RecognitionHooks):
                 return
             self._agent._chat_ctx._upsert_item(msg)
             self._session._conversation_item_added(msg)
-
-        # inside on_enter, hide flagged tools even when no tools= was passed (fall back to self.tools)
-        turn_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
-        tool_ctx = llm.ToolContext(tools if tools is not None else self.tools)
-        on_enter_ignored = self._on_enter_ignored_tools(tool_ctx)
-        if tools is not None or on_enter_ignored:
-            tool_ctx._exclude(on_enter_ignored)
-            turn_tools = tool_ctx.flatten()
 
         ori_tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN
         try:
