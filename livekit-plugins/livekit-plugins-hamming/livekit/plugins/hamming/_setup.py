@@ -83,10 +83,16 @@ def configure_hamming(
     retry_backoff_seconds: float = 0.5,
     recording: RecordingConfigInput | None = None,
     streaming: StreamingConfigInput | None = None,
+    prompt_overrides: bool | None = None,
 ) -> HammingRuntime:
     """Configure Hamming monitoring export for LiveKit AgentSession.
 
     After configuring, attach to each AgentSession via ``hamming.attach_session(session)``.
+
+    ``prompt_overrides`` (default off; or ``HAMMING_PROMPT_OVERRIDES=1``) lets Hamming
+    Optimize run a candidate prompt on its own test calls. It acts only in rooms Hamming
+    created for a test call. Other calls make no extra request and run unchanged; while it
+    is on, their exports add ``metadata.prompt_override_enabled``.
     """
     config = build_config(
         api_key=api_key,
@@ -114,6 +120,7 @@ def configure_hamming(
         retry_backoff_seconds=retry_backoff_seconds,
         recording=recording,
         streaming=streaming,
+        prompt_overrides=prompt_overrides,
     )
     return configure_runtime(config)
 

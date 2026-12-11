@@ -130,6 +130,30 @@ class HammingTransport:
                 await asyncio.sleep(backoff)
                 backoff *= 2
 
+    async def fetch_prompt_override(
+        self,
+        *,
+        test_case_run_id: str,
+        external_agent_id: str,
+        timeout_seconds: float,
+    ) -> object:
+        """One GET, no retries: the caller holds session start for at most the timeout."""
+        session = await self._ensure_session()
+        url = f"{self._base_url}/api/rest/v2/livekit-monitoring/prompt-override"
+        async with session.get(
+            url,
+            params={
+                "test_case_run_id": test_case_run_id,
+                "external_agent_id": external_agent_id,
+            },
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            headers=self._auth_headers(),
+            allow_redirects=False,
+        ) as resp:
+            if resp.status != 200:
+                raise ValueError(f"prompt override lookup failed status={resp.status}")
+            return await resp.json(content_type=None)
+
     async def fetch_test_case_run_recording_url(
         self,
         *,
