@@ -10,12 +10,15 @@ import aiohttp
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from openai.types.realtime import (
+    ConversationItemAdded,
+    ConversationItemDeletedEvent,
     ResponseAudioDeltaEvent,
     ResponseCreatedEvent,
     ResponseDoneEvent,
     ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
 )
+from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from yarl import URL
 
 from livekit.agents import APIConnectOptions, APIStatusError, llm
@@ -59,10 +62,12 @@ class _RefusesKey:
 async def open_session() -> AsyncIterator[Any]:
     sessions: list[RealtimeSession] = []
 
-    def _open(http: Any = None, **kwargs: Any) -> RealtimeSession:
+    def _open(
+        http: Any = None, turn_detection_disabled: bool = False, **kwargs: Any
+    ) -> RealtimeSession:
         http_session = http if http is not None else _NeverConnects()
         model = RealtimeModel(api_key="fake", http_session=http_session, **kwargs)
-        session = model.session()
+        session = model.session(turn_detection_disabled=turn_detection_disabled)
         sessions.append(session)
         return session
 
@@ -110,9 +115,9 @@ def test_capabilities() -> None:
     model = RealtimeModel(api_key="fake")
     capabilities = model.capabilities
 
-    assert model.model == "fish-realtime-v1-mini"
+    assert model.model == "realtime-1-mini"
     assert capabilities.turn_detection is True
-    assert capabilities.can_disable_turn_detection is False
+    assert capabilities.can_disable_turn_detection is True
     assert capabilities.user_transcription is True
     # the server continues the reply after a tool result, so the framework must not ask
     assert capabilities.auto_tool_reply_generation is True
@@ -136,15 +141,12 @@ async def test_session_update_carries_the_fish_settings(open_session: Any) -> No
         "audio": {
             "input": {
                 "format": {"type": "audio/pcm", "rate": 24000},
-                "turn_detection": {"type": "server_vad"},
+                "turn_detection": {"type": "semantic_vad"},
+                "transcription": {},
             },
             "output": {"format": {"type": "audio/pcm", "rate": 24000}},
         },
-        "fish": {
-            "input_transcription": True,
-            "clock": "wall",
-            "client_tool_fixes": True,
-        },
+        "fish": {"clock": "wall"},
     }
 
 
@@ -154,19 +156,27 @@ async def test_session_update_carries_the_options_given(open_session: Any) -> No
         language="ja",
         clock="input",
         input_transcription=False,
-        client_tool_fixes=False,
+        turn_detection=SemanticVad(type="semantic_vad", eagerness="low"),
     )
 
     first = _queued(session)[0]
 
     assert first["session"]["audio"]["output"]["voice"] == "0123456789abcdef0123456789abcdef"
-    assert first["session"]["fish"] == {
-        "input_transcription": False,
-        "clock": "input",
-        "language": "ja",
-        "client_tool_fixes": False,
-    }
+    audio_input = first["session"]["audio"]["input"]
+    assert audio_input["turn_detection"] == {"type": "semantic_vad", "eagerness": "low"}
+    # null turns transcripts off; leaving it out would keep the server's setting
+    assert audio_input["transcription"] is None
+    assert first["session"]["fish"] == {"clock": "input", "language": "ja"}
     assert session.capabilities.user_transcription is False
+
+
+async def test_session_without_turn_detection_tells_the_server(open_session: Any) -> None:
+    session = open_session(turn_detection_disabled=True)
+
+    first = _queued(session)[0]
+
+    assert first["session"]["audio"]["input"]["turn_detection"] is None
+    assert session.capabilities.turn_detection is False
 
 
 async def test_url_carries_the_model(open_session: Any) -> None:
@@ -174,7 +184,7 @@ async def test_url_carries_the_model(open_session: Any) -> None:
 
     url, headers = session._create_ws_url_and_headers()
 
-    assert url == "wss://api.fish.audio/v1/realtime?model=fish-realtime-v1-mini"
+    assert url == "wss://api.fish.audio/v1/realtime?model=realtime-1-mini"
     assert headers["Authorization"] == "Bearer fake"
 
 
@@ -231,20 +241,21 @@ async def test_function_call_of_a_held_response_waits_for_the_one_speaking(
     assert _function_calls(generations[0]) == []
 
 
-async def test_response_without_metadata_answers_the_waiting_generate_reply(
+async def test_response_without_metadata_is_not_taken_for_a_waiting_generate_reply(
     open_session: Any,
 ) -> None:
+    # the server echoes the metadata of response.create, so a response without it is its own
     session = open_session()
     _queued(session)
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
 
     reply = session.generate_reply(instructions="Greet the user.")
     _response_created(session)
 
-    generation = await asyncio.wait_for(reply, timeout=1.0)
-    assert generation.user_initiated is True
-    assert generation.response_id == "resp_1"
-    sent = _queued(session)[0]
-    assert sent["type"] == "response.create"
+    assert generations[0].user_initiated is False
+    assert reply.done() is False
+    reply.cancel()
 
 
 async def test_response_with_nothing_waiting_is_the_servers_own(open_session: Any) -> None:
@@ -283,7 +294,11 @@ def _server_event(session: RealtimeSession, event: dict[str, Any]) -> None:
     """Deliver an event the way the socket reader does: the raw hook, then its handler."""
     session.emit("openai_server_event_received", event)
     event_type = event["type"]
-    if event_type == "response.created":
+    if event_type == "conversation.item.added":
+        session._handle_conversion_item_added(ConversationItemAdded.construct(**event))
+    elif event_type == "conversation.item.deleted":
+        session._handle_conversion_item_deleted(ConversationItemDeletedEvent.construct(**event))
+    elif event_type == "response.created":
         session._handle_response_created(ResponseCreatedEvent.construct(**event))
     elif event_type == "response.output_item.added":
         session._handle_response_output_item_added(ResponseOutputItemAddedEvent.construct(**event))
@@ -338,23 +353,32 @@ def _mirror(session: RealtimeSession) -> list[tuple[str, str]]:
     return items
 
 
-async def test_items_the_server_adds_are_mirrored_in_order(open_session: Any) -> None:
-    # the server sends no conversation.item.added: the mirror is built from what it does send
+def _item_added(item_id: str, role: str) -> dict[str, Any]:
+    item = {"id": item_id, "type": "message", "role": role, "content": []}
+    return {
+        "type": "conversation.item.added",
+        "event_id": "evt",
+        "item": item,
+        "previous_item_id": None,
+    }
+
+
+async def test_items_without_a_previous_item_go_at_the_end(open_session: Any) -> None:
+    # previous_item_id is always null, which the base reads as "first"
     session = open_session()
 
-    _server_event(session, {"type": "input_audio_buffer.committed", "item_id": "item_user"})
-    for event in _reply_events("resp_1", "item_reply"):
-        _server_event(session, event)
+    _server_event(session, _item_added("item_user", "user"))
+    _server_event(session, _item_added("item_reply", "assistant"))
+    _server_event(session, _item_added("item_user_2", "user"))
 
-    assert _mirror(session) == [("item_user", "message"), ("item_reply", "message")]
-    user_item = session.chat_ctx.items[0]
-    assert isinstance(user_item, llm.ChatMessage)
-    assert user_item.role == "user"
+    assert _mirror(session) == [
+        ("item_user", "message"),
+        ("item_reply", "message"),
+        ("item_user_2", "message"),
+    ]
 
 
-async def test_tool_result_keeps_the_call_id_and_is_confirmed_by_item_created(
-    open_session: Any,
-) -> None:
+async def test_tool_result_keeps_the_call_id(open_session: Any) -> None:
     session = open_session()
     _queued(session)
     call_id = "call_0532b63ae73d4a468bb2527320e72d0b"
@@ -368,7 +392,13 @@ async def test_tool_result_keeps_the_call_id_and_is_confirmed_by_item_created(
     update = asyncio.create_task(session.update_chat_ctx(chat_ctx))
     await asyncio.sleep(0)
     sent = _queued(session)[0]
-    _server_event(session, {"type": "conversation.item.created", "item": sent["item"]})
+    added = {
+        "type": "conversation.item.added",
+        "event_id": "evt",
+        "item": sent["item"],
+        "previous_item_id": None,
+    }
+    _server_event(session, added)
     await asyncio.wait_for(update, timeout=1.0)
 
     assert sent["type"] == "conversation.item.create"
@@ -377,16 +407,31 @@ async def test_tool_result_keeps_the_call_id_and_is_confirmed_by_item_created(
     assert _mirror(session) == [("item_result", "function_call_output")]
 
 
-async def test_items_are_never_deleted(open_session: Any) -> None:
+async def test_item_removed_from_the_chat_context_is_deleted(open_session: Any) -> None:
     session = open_session()
-    _server_event(session, {"type": "input_audio_buffer.committed", "item_id": "item_user"})
+    _server_event(session, _item_added("item_user", "user"))
     _queued(session)
 
-    await session.update_chat_ctx(llm.ChatContext.empty())
-    session.truncate(message_id="item_user", modalities=["audio", "text"], audio_end_ms=0)
+    update = asyncio.create_task(session.update_chat_ctx(llm.ChatContext.empty()))
+    await asyncio.sleep(0)
+    sent = _queued(session)[0]
+    deleted = {"type": "conversation.item.deleted", "event_id": "evt", "item_id": "item_user"}
+    _server_event(session, deleted)
+    await asyncio.wait_for(update, timeout=1.0)
+
+    assert sent["type"] == "conversation.item.delete"
+    assert sent["item_id"] == "item_user"
+    assert _mirror(session) == []
+
+
+async def test_reply_nobody_heard_is_left_for_the_server_to_cut(open_session: Any) -> None:
+    session = open_session()
+    _server_event(session, _item_added("item_reply", "assistant"))
+    _queued(session)
+
+    session.truncate(message_id="item_reply", modalities=["audio", "text"], audio_end_ms=0)
 
     assert _queued(session) == []
-    assert _mirror(session) == [("item_user", "message")]
 
 
 async def test_response_that_starts_early_waits_for_the_one_being_spoken(
