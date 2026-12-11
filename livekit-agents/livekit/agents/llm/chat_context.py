@@ -246,6 +246,29 @@ class AudioContent(BaseModel):
     type: Literal["audio_content"] = Field(default="audio_content")
     frame: list[rtc.AudioFrame]
     transcript: str | None = None
+    _cache: dict[Any, Any] = PrivateAttr(default_factory=dict)
+
+
+class VideoContent(BaseModel):
+    """A video the provider reads from its own file store.
+
+    Only the OpenAI Responses API reads it, on models with video understanding (GPT-6.3
+    Astra), and only in user messages of a request that carries the ``openai.tools.VideoRead``
+    tool. Otherwise, and in every other provider format, it is dropped.
+
+    Example::
+
+        uploaded = await client.files.create(file=open("clip.mp4", "rb"), purpose="user_data")
+        chat_ctx.add_message(
+            role="user", content=[VideoContent(video=uploaded.id), "What happens here?"]
+        )
+    """
+
+    id: str = Field(default_factory=lambda: utils.shortuuid("vid_"))
+    type: Literal["video_content"] = Field(default="video_content")
+
+    video: str
+    """The provider's id for the uploaded video, e.g. an OpenAI Files API ``file_id``"""
 
 
 class CacheBreakpoint(BaseModel):
@@ -401,6 +424,8 @@ def _fingerprint_default(value: Any) -> Any:
         ]
     if isinstance(value, AudioContent):
         return ["audio", value.transcript]
+    if isinstance(value, VideoContent):
+        return ["video", value.video]
     return str(value)
 
 
@@ -450,7 +475,7 @@ class ChatMessage(_ChatItemBase):
         return (self.role, self.interrupted, self.content)
 
 
-ChatContent: TypeAlias = ImageContent | AudioContent | CacheBreakpoint | str
+ChatContent: TypeAlias = ImageContent | AudioContent | VideoContent | CacheBreakpoint | str
 
 
 class FunctionCall(_ChatItemBase):

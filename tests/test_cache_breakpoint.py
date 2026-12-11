@@ -9,7 +9,14 @@ from pydantic import ValidationError
 from livekit import rtc
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, inference
 from livekit.agents.inference.llm import LLMStream, supports_prompt_cache_breakpoints
-from livekit.agents.llm import AudioContent, CacheBreakpoint, ChatContext, ChatMessage, ImageContent
+from livekit.agents.llm import (
+    AudioContent,
+    CacheBreakpoint,
+    ChatContext,
+    ChatMessage,
+    ImageContent,
+    VideoContent,
+)
 from livekit.agents.llm.chat_context import Instructions
 from livekit.agents.voice.generation import update_instructions
 
@@ -195,6 +202,12 @@ _AUDIO = AudioContent(
         rtc.AudioFrame(data=b"\x00\x00", sample_rate=16000, num_channels=1, samples_per_channel=1)
     ]
 )
+_AUDIO_PART = {
+    "type": "input_audio",
+    "audio_url": "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==",
+}
+_VIDEO = VideoContent(video="file-abc123")
+_VIDEO_PART = {"type": "input_video_reference", "execution": "server", "file_id": "file-abc123"}
 
 
 @pytest.mark.parametrize(
@@ -207,7 +220,9 @@ _AUDIO = AudioContent(
             [IMAGE_PART, IMAGE_PART, _plain("a")],
             [INPUT_IMAGE_PART, INPUT_IMAGE_PART, _plain("a", "input_text")],
         ),
+        # Responses sends these only with audio_input / video_input, Chat Completions never
         (["a", _AUDIO, "b"], "a\nb", "a\nb"),
+        (["a", _VIDEO, "b"], "a\nb", "a\nb"),
         (["", "a"], "a", "a"),
         ([], "", ""),
     ],
@@ -215,7 +230,8 @@ _AUDIO = AudioContent(
         "image-only",
         "text-then-image",
         "images-around-text",
-        "audio-skipped",
+        "audio",
+        "video",
         "leading-empty-string",
         "empty",
     ],
@@ -225,6 +241,36 @@ def test_marker_free_output(content: list, chat_content: Any, responses_content:
     for fmt, expected in (("openai", chat_content), ("openai.responses", responses_content)):
         for enabled in (False, True):
             assert _fmt(ctx, fmt, enabled=enabled) == [{"role": "user", "content": expected}]
+
+
+def test_breakpoint_after_audio_tags_the_audio_part() -> None:
+    ctx = _ctx(_AUDIO, MARK, "what did they say?", role="user")
+    messages, _ = ctx.to_provider_format(
+        "openai.responses", prompt_cache_breakpoints=True, audio_input=True
+    )
+    assert messages[0]["content"] == [
+        {**_AUDIO_PART, "prompt_cache_breakpoint": BREAKPOINT},
+        _plain("what did they say?", "input_text"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            ["a", _VIDEO, MARK, "b"],
+            [_tagged("a", "input_text"), _VIDEO_PART, _plain("\nb", "input_text")],
+        ),
+        ([_VIDEO, MARK, "b"], [_VIDEO_PART, _plain("b", "input_text")]),
+    ],
+    ids=["tags-the-part-before", "nothing-before"],
+)
+def test_breakpoint_after_video_skips_the_video_reference(content: list, expected: list) -> None:
+    # input_video_reference has no prompt_cache_breakpoint field
+    messages, _ = _ctx(*content, role="user").to_provider_format(
+        "openai.responses", prompt_cache_breakpoints=True, video_input=True
+    )
+    assert messages == [{"role": "user", "content": expected}]
 
 
 # ---------------------------------------------------------------------------

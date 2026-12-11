@@ -39,8 +39,19 @@ OPENAI_RESPONSES_WS_URL = f"wss://{_OPENAI_HOST}/v1/responses"
 
 # ws ping interval; keeps idle pooled sockets warm and lets aiohttp detect dead peers
 _WS_HEARTBEAT = 30.0
+# a hosted video read returns its frames as data URLs, past aiohttp's 4 MiB default; this is
+# the API's own cap on inline media in a request
+_WS_MAX_MSG_SIZE = 512 * 1024 * 1024
 # max connections to try when a reused socket is stale, before the outer retry takes over
 _WS_SEND_MAX_ATTEMPTS = 6
+
+
+# models that read audio parts in the Responses API; the gateway prefixes the provider
+_AUDIO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
+
+
+def _reads_audio_input(model: str) -> bool:
+    return model.rsplit("/", 1)[-1] in _AUDIO_INPUT_MODELS
 
 
 def check_idle_timeout(timeout: float | None) -> float | None:
@@ -91,6 +102,7 @@ class ResponsesWebsocket:
                     self._base_url,
                     headers={"Authorization": f"Bearer {self._api_key}"},
                     heartbeat=_WS_HEARTBEAT,
+                    max_msg_size=_WS_MAX_MSG_SIZE,
                 ),
                 timeout,
             )
@@ -300,8 +312,21 @@ class ResponsesLLMStream(llm.LLMStream):
         self._commentary_ids = set()
         self._held_commentary = []
         self._answer_started = False
+        self._tool_ctx = llm.ToolContext(self.tools)
+        tool_schemas = cast(
+            list[ToolParam],
+            self._tool_ctx.parse_function_tools(
+                "openai.responses",
+                strict=self._strict_tool_schema,
+                provider_tool_type=self._llm._provider_tool_type,
+            ),
+        )
         chat_ctx, _ = self._chat_ctx.to_provider_format(
-            format="openai.responses", prompt_cache_breakpoints=self._prompt_cache_breakpoints
+            format="openai.responses",
+            prompt_cache_breakpoints=self._prompt_cache_breakpoints,
+            audio_input=_reads_audio_input(str(self._model)),
+            # a video reference without the tool that reads it is rejected
+            video_input=any(t.get("type") == "video_read" for t in tool_schemas),
         )
         # the phase of an assistant message is not compared: the agent merges a response's
         # messages into one, whose phase may differ from any single one the server holds
@@ -314,15 +339,6 @@ class ResponsesLLMStream(llm.LLMStream):
             if self._input_items[: len(prev_items)] == prev_items:
                 chat_ctx = chat_ctx[len(prev_items) :]
                 extra_kwargs = {**extra_kwargs, "previous_response_id": prev_resp_id}
-        self._tool_ctx = llm.ToolContext(self.tools)
-        tool_schemas = cast(
-            list[ToolParam],
-            self._tool_ctx.parse_function_tools(
-                "openai.responses",
-                strict=self._strict_tool_schema,
-                provider_tool_type=self._llm._provider_tool_type,
-            ),
-        )
 
         if self._llm._opts.use_websocket is not False:
             retryable = True
@@ -516,12 +532,16 @@ class ResponsesLLMStream(llm.LLMStream):
             # openai web_search, xAI web_search and x_search's custom_tool_call subcalls),
             # so anything not in this set is a provider-executed tool.
             if item.type not in ("message", "reasoning", "function_call", "function_call_output"):
+                # a hosted video read carries its frames and audio as data URLs, megabytes a
+                # turn. getattr: core's openai floor predates the video item classes
+                result = (
+                    {"call_id": getattr(item, "call_id", None)}
+                    if item.type.startswith("video_")
+                    else item.model_dump(exclude_none=True)
+                )
                 logger.info(
                     "provider tool executed",
-                    extra={
-                        "tool_type": item.type,
-                        "lk.pii.result": item.model_dump(exclude_none=True),
-                    },
+                    extra={"tool_type": item.type, "lk.pii.result": result},
                 )
 
         self._response_completed = True

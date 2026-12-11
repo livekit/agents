@@ -1,17 +1,22 @@
 import base64
+import io
 import random
 import tracemalloc
+import wave
 from typing import Any
 
 import pytest
 
+from livekit import rtc
 from livekit.agents.llm import (
     AgentHandoff,
+    AudioContent,
     ChatContext,
     ChatMessage,
     FunctionCall,
     FunctionCallOutput,
     ImageContent,
+    VideoContent,
     utils,
 )
 from livekit.agents.llm.chat_context import _ReadOnlyChatContext
@@ -937,3 +942,122 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+def _audio(samples: list[int], sample_rate: int = 16000) -> AudioContent:
+    pcm = b"".join(x.to_bytes(2, "little", signed=True) for x in samples)
+    frame = rtc.AudioFrame(
+        data=pcm, sample_rate=sample_rate, num_channels=1, samples_per_channel=len(samples)
+    )
+    return AudioContent(frame=[frame])
+
+
+def _responses_parts(
+    *content: Any, role: str = "user", audio_input: bool = True, video_input: bool = True
+) -> Any:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role=role, content=list(content))  # type: ignore[arg-type]
+    items, _ = chat_ctx.to_provider_format(
+        format="openai.responses", audio_input=audio_input, video_input=video_input
+    )
+    return items[0]["content"]
+
+
+def test_responses_audio_is_sent_as_a_wav_data_url() -> None:
+    audio = _audio([0, 1000, -1000, 32767])
+    (part, _text) = _responses_parts(audio, "What did they say?")
+
+    assert part["type"] == "input_audio"
+    prefix = "data:audio/wav;base64,"
+    assert part["audio_url"].startswith(prefix)
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 16000)
+        assert wav.readframes(wav.getnframes()) == bytes(audio.frame[0].data)
+
+
+def test_responses_audio_is_encoded_once_until_its_frames_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    combine = rtc.combine_audio_frames
+
+    def _counting_combine(frames: Any) -> rtc.AudioFrame:
+        nonlocal calls
+        calls += 1
+        return combine(frames)
+
+    monkeypatch.setattr(rtc, "combine_audio_frames", _counting_combine)
+    audio = _audio([1, 2, 3])
+    first = _responses_parts(audio)
+    assert _responses_parts(audio) == first
+    assert calls == 1
+
+    audio.frame = _audio([4, 5, 6]).frame
+    assert _responses_parts(audio) != first
+    assert calls == 2
+
+
+def test_responses_audio_without_frames_is_dropped() -> None:
+    assert _responses_parts(AudioContent(frame=[]), "hi") == "hi"
+
+
+def test_responses_audio_is_dropped_without_audio_input() -> None:
+    assert _responses_parts(_audio([1, 2, 3]), "hi", audio_input=False) == "hi"
+
+
+def test_responses_video_is_dropped_without_video_input() -> None:
+    assert _responses_parts(VideoContent(video="file-abc123"), "hi", video_input=False) == "hi"
+
+
+@pytest.mark.parametrize("role", ["assistant", "system", "developer"])
+def test_responses_audio_and_video_are_sent_only_in_user_messages(role: str) -> None:
+    content = _responses_parts(
+        _audio([1, 2, 3]), VideoContent(video="file-abc123"), "hi", role=role
+    )
+    assert content == "hi"
+
+
+def test_responses_audio_with_mixed_sample_rates_is_dropped_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audio = _audio([1, 2], sample_rate=16000)
+    audio.frame.append(_audio([3, 4], sample_rate=48000).frame[0])
+
+    assert _responses_parts(audio, "hi") == "hi"
+    assert _responses_parts(audio, "hi") == "hi"
+    assert [r.message for r in caplog.records].count(
+        "failed to encode AudioContent; dropping it"
+    ) == 1
+
+
+def test_responses_video_is_a_hosted_video_reference() -> None:
+    assert _responses_parts(VideoContent(video="file-abc123"), "What happens?") == [
+        {"type": "input_video_reference", "execution": "server", "file_id": "file-abc123"},
+        {"type": "input_text", "text": "What happens?"},
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["openai", "anthropic", "google", "aws", "mistralai"])
+def test_formats_without_video_input_drop_video_content(fmt: str) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+
+    messages, _ = chat_ctx.to_provider_format(format=fmt)
+
+    assert "file-abc123" not in str(messages)
+    assert "hi" in str(messages)
+
+
+def test_fingerprint_tracks_video_file() -> None:
+    a = ChatMessage(role="user", content=[VideoContent(video="file-a")])
+    b = a.model_copy(update={"content": [VideoContent(video="file-b")]})
+    assert a._fingerprint() != b._fingerprint()
+
+
+def test_video_content_round_trips_through_dict() -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+
+    restored = ChatContext.from_dict(chat_ctx.to_dict())
+
+    assert restored.items[0].content == chat_ctx.items[0].content  # type: ignore[union-attr]
