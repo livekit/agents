@@ -280,6 +280,23 @@ async def audio_frames_from_file(
             raise exc
 
 
+def downmix_to_mono(frame: rtc.AudioFrame) -> np.ndarray:
+    """Return the frame's int16 samples as one channel, averaging the channels.
+
+    Averages round toward negative infinity. A mono frame's samples come back as a view of
+    ``frame.data``, without a copy, so the array may be read-only.
+    """
+    samples = np.frombuffer(
+        frame.data, dtype=np.int16, count=frame.samples_per_channel * frame.num_channels
+    )
+    if frame.num_channels == 1:
+        return samples
+    return (
+        np.sum(samples.reshape(-1, frame.num_channels), axis=1, dtype=np.int32)
+        // frame.num_channels
+    ).astype(np.int16)
+
+
 class AudioArrayBuffer:
     def __init__(self, *, buffer_size: int, dtype: DTypeLike = np.int16, sample_rate: int = 16000):
         """Create a fixed-size buffer for audio array data.
@@ -344,15 +361,7 @@ class AudioArrayBuffer:
         if (shift_size := self._start_idx + frame.samples_per_channel - self._buffer_size) > 0:
             self.shift(shift_size)
         ptr = self._buffer[self._start_idx : self._start_idx + frame.samples_per_channel]
-        if frame.num_channels > 1:
-            arr_i16 = np.frombuffer(
-                frame.data, dtype=np.int16, count=frame.samples_per_channel * frame.num_channels
-            ).reshape(-1, frame.num_channels)
-            ptr[:] = (np.sum(arr_i16, axis=1, dtype=np.int32) // frame.num_channels).astype(
-                np.int16
-            )
-        else:
-            ptr[:] = np.frombuffer(frame.data, dtype=np.int16, count=frame.samples_per_channel)
+        ptr[:] = downmix_to_mono(frame)
         self._start_idx += frame.samples_per_channel
         return frame.samples_per_channel
 

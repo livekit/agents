@@ -2597,6 +2597,9 @@ class _TestRecognitionHooks:
         if ev.is_interruption:
             self.interruptions.append(ev)
 
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        raise AssertionError("Unexpected interruption detector error") from error.error
+
     def on_backchannel_confirmed(self) -> None:
         pass
 

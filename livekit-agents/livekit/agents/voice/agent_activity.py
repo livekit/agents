@@ -512,7 +512,7 @@ class AgentActivity(RecognitionHooks):
         )
         self._turn_detection = self._validate_turn_detection(turn_detection)
 
-        self._interruption_detector: inference.AdaptiveInterruptionDetector | None = (
+        self._interruption_detector: inference.InterruptionDetector | None = (
             self._resolve_interruption_detection()
         )
         self._interruption_detection_enabled: bool = self._interruption_detector is not None
@@ -1315,7 +1315,7 @@ class AgentActivity(RecognitionHooks):
         if isinstance(self.vad, vad.VAD):
             self.vad.on("metrics_collected", self._on_metrics_collected)
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.on("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.on("error", self._on_error)
 
@@ -1719,7 +1719,7 @@ class AgentActivity(RecognitionHooks):
         if isinstance(self.vad, vad.VAD):
             self.vad.off("metrics_collected", self._on_metrics_collected)
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.off("error", self._on_error)
 
@@ -2575,8 +2575,7 @@ class AgentActivity(RecognitionHooks):
             error_event = ErrorEvent(error=error, source=self.tts)
             self._session.emit("error", error_event)
         elif isinstance(error, inference.InterruptionDetectionError):
-            if not error.recoverable:
-                self._fallback_to_vad_interruption(error)
+            self.on_interruption_error(error)
             return
 
         self._session._on_error(error)
@@ -3051,6 +3050,10 @@ class AgentActivity(RecognitionHooks):
             and self._turn_detection not in ("manual", "realtime_llm")
         ):
             self._rt_session.clear_audio()
+
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        if not error.recoverable:
+            self._fallback_to_vad_interruption(error)
 
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None:
         if ev.is_interruption:
@@ -6359,7 +6362,7 @@ class AgentActivity(RecognitionHooks):
         self._interruption_detection_enabled = False
         self.interruption_by_audio_activity_enabled = True
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.off("error", self._on_error)
 
@@ -6412,7 +6415,7 @@ class AgentActivity(RecognitionHooks):
             return False
         return self._session._using_default_vad
 
-    def _resolve_interruption_detection(self) -> inference.AdaptiveInterruptionDetector | None:
+    def _resolve_interruption_detection(self) -> inference.InterruptionDetector | None:
         # text simulations carry no audio to detect interruptions in
         if self._text_only:
             return None
@@ -6429,12 +6432,13 @@ class AgentActivity(RecognitionHooks):
             or self.vad is None
             or self._turn_detection in ("manual", "realtime_llm")
         ):
-            if (
-                is_given(self._agent.interruption_detection)
-                and self._agent.interruption_detection == "adaptive"
-            ) or (
-                is_given(self._session.interruption_detection)
-                and self._session.interruption_detection == "adaptive"
+            if any(
+                is_given(mode)
+                and (mode == "adaptive" or isinstance(mode, inference.InterruptionDetector))
+                for mode in (
+                    self._agent.interruption_detection,
+                    self._session.interruption_detection,
+                )
             ):
                 logger.warning(
                     "interruption_detection is provided, but it's not compatible with the current configuration and will be disabled"
@@ -6443,6 +6447,13 @@ class AgentActivity(RecognitionHooks):
 
         if not self.allow_interruptions:
             return None
+
+        # a detector instance wins only if it is the first explicit setting (agent, then session)
+        for mode in (self._agent.interruption_detection, self._session.interruption_detection):
+            if is_given(mode):
+                if isinstance(mode, inference.InterruptionDetector):
+                    return mode
+                break
 
         if (
             is_given(self._agent.interruption_detection)
