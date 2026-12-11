@@ -309,8 +309,10 @@ class SpeechStream(stt.SpeechStream):
                 raise _socket_error(ready_msg)
             self._request_id = str(ready_msg.get("id") or utils.shortuuid())
             drain_started = asyncio.Event()
+            took_audio = False  # this connection has read audio from the input channel
 
             async def send_task() -> None:
+                nonlocal took_audio
                 # 100 ms frames; the socket takes frames of at most 1 s.
                 bstream = utils.audio.AudioByteStream(
                     sample_rate=STT_SAMPLE_RATE,
@@ -318,6 +320,8 @@ class SpeechStream(stt.SpeechStream):
                     samples_per_channel=STT_SAMPLE_RATE // 10,
                 )
                 async for data in self._input_ch:
+                    if not isinstance(data, self._FlushSentinel):
+                        took_audio = True
                     if isinstance(data, self._FlushSentinel):
                         for f in bstream.flush():
                             await ws.send_bytes(f.data.tobytes())
@@ -437,12 +441,21 @@ class SpeechStream(stt.SpeechStream):
                         return
 
             # After "stop" the last finals and "done" must arrive within final_response_timeout.
-            await self._run_connection_tasks(
-                asyncio.create_task(send_task()),
-                asyncio.create_task(recv_task()),
-                drain_started=drain_started,
-                require_completion=True,
-            )
+            try:
+                await self._run_connection_tasks(
+                    asyncio.create_task(send_task()),
+                    asyncio.create_task(recv_task()),
+                    drain_started=drain_started,
+                    require_completion=True,
+                )
+            except APIError as e:
+                # Audio this connection read is gone from the input channel. Once input has ended, a
+                # retry would transcribe only the frames still queued and could finish without an
+                # error, so the caller would get part of the recording as if it were all of it.
+                # Before any audio was read (or while input is still open) the retry stays.
+                if e.retryable and took_audio and self._input_ch.closed:
+                    raise _final_error(e) from e
+                raise
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientError as e:
@@ -484,14 +497,19 @@ def _words(raw: Any, offset: float) -> list[TimedString] | None:
     return words or None
 
 
-def _terminal(e: APIStatusError) -> APIStatusError:
-    return APIStatusError(
-        e.message,
-        status_code=e.status_code,
-        request_id=e.request_id,
-        body=e.body,
-        retryable=False,
-    )
+def _final_error(e: APIError) -> APIError:
+    """The same error, not retryable."""
+    if isinstance(e, APIStatusError):
+        return APIStatusError(
+            e.message,
+            status_code=e.status_code,
+            request_id=e.request_id,
+            body=e.body,
+            retryable=False,
+        )
+    if isinstance(e, APITimeoutError):
+        return APITimeoutError(e.message, retryable=False)
+    return APIConnectionError(e.message, retryable=False)
 
 
 def _socket_error(msg: dict[str, Any]) -> APIStatusError:
