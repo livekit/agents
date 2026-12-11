@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from .base import (
     AgentMetrics,
+    DecisionMetrics,
     EOTInferenceMetrics,
     InterruptionMetrics,
     LLMMetrics,
@@ -152,6 +153,7 @@ class ModelUsageCollector:
     def _extract_provider_model(
         self,
         metrics: LLMMetrics
+        | DecisionMetrics
         | STTMetrics
         | TTSMetrics
         | RealtimeModelMetrics
@@ -240,6 +242,13 @@ class ModelUsageCollector:
             usage.output_audio_tokens += metrics.output_token_details.audio_tokens
             usage.output_tokens += metrics.output_tokens
             usage.session_duration += metrics.session_duration
+
+        elif isinstance(metrics, DecisionMetrics):
+            # decision models are billed as LLM calls; providers may omit either count
+            provider, model = self._extract_provider_model(metrics)
+            usage = self._get_llm_usage(provider, model)
+            usage.input_tokens += metrics.input_tokens or 0
+            usage.output_tokens += metrics.output_tokens or 0
 
         elif isinstance(metrics, TTSMetrics):
             provider, model = self._extract_provider_model(metrics)
