@@ -14,39 +14,14 @@
 
 """Akapulu Labs talking-avatar plugin for LiveKit Agents.
 
-See https://docs.akapulu.com for setup. Credentials: ``AKAPULU_API_KEY``,
-``AKAPULU_AVATAR_ID``, ``LIVEKIT_URL``, ``LIVEKIT_API_KEY``, ``LIVEKIT_API_SECRET``.
+See https://docs.livekit.io/agents/models/avatar/plugins/akapulu/ for more information.
 """
 
 from .avatar import AvatarSession
-from .call import (
-    LIVEKIT_AVATAR_IDENTITY,
-    LIVEKIT_AVATAR_NAME,
-    LIVEKIT_BROWSER_IDENTITY,
-    LIVEKIT_BROWSER_NAME,
-    SAMPLE_RATE,
-    SPEAKING_TOPIC,
-    STATUS_TOPIC,
-    create_akapulu_livekit_call,
-    mint_avatar_token,
-    mint_participant_token,
-    post_akapulu_livekit_session,
-)
 from .version import __version__
 
 __all__ = [
-    "LIVEKIT_AVATAR_IDENTITY",
-    "LIVEKIT_AVATAR_NAME",
-    "LIVEKIT_BROWSER_IDENTITY",
-    "LIVEKIT_BROWSER_NAME",
-    "SAMPLE_RATE",
-    "SPEAKING_TOPIC",
-    "STATUS_TOPIC",
     "AvatarSession",
-    "create_akapulu_livekit_call",
-    "mint_avatar_token",
-    "mint_participant_token",
-    "post_akapulu_livekit_session",
     "__version__",
 ]
 
