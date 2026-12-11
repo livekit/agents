@@ -1157,12 +1157,14 @@ class JobProcess:
         executor_type: JobExecutorType,
         user_arguments: Any | None,
         http_proxy: str | None,
+        http_proxy_from_env: bool = False,
     ) -> None:
         self._executor_type = executor_type
         self._mp_proc = mp.current_process()
         self._userdata: dict[str, Any] = {}
         self._user_arguments = user_arguments
         self._http_proxy: str | None = http_proxy
+        self._http_proxy_from_env = http_proxy_from_env
 
     @property
     def executor_type(self) -> JobExecutorType:
@@ -1183,6 +1185,11 @@ class JobProcess:
     @property
     def http_proxy(self) -> str | None:
         return self._http_proxy
+
+    @property
+    def http_proxy_from_env(self) -> bool:
+        """Whether http_proxy was read from HTTPS_PROXY / HTTP_PROXY, so NO_PROXY applies to it."""
+        return self._http_proxy_from_env
 
 
 class JobRequest:

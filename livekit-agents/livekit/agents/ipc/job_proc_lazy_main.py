@@ -340,6 +340,7 @@ class _JobProc:
             executor_type=self._executor_type,
             user_arguments=self._user_arguments,
             http_proxy=init_req.http_proxy or None,
+            http_proxy_from_env=init_req.http_proxy_from_env,
         )
         # the framework's warm-up; a no-op under a forkserver, which imported it already
         from . import _preload  # noqa: F401

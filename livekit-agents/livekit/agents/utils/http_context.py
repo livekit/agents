@@ -75,14 +75,32 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
-class _NoProxyAwareClientRequest(aiohttp.ClientRequest):
-    """Applies NO_PROXY to the session's explicit proxy, as aiohttp does only with trust_env."""
+class _EnvProxyClientRequest(aiohttp.ClientRequest):
+    """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
+
+    _env_proxy: URL
 
     def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
         host = self.url.host
-        if proxy is not None and host and proxy_bypass_environment(host):
-            proxy = None
+        if proxy is None and not (host and proxy_bypass_environment(host)):
+            proxy = self._env_proxy
         super().update_proxy(proxy, *args, **kwargs)
+
+
+@functools.cache
+def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
+    return type("_EnvProxyClientRequest", (_EnvProxyClientRequest,), {"_env_proxy": URL(proxy)})
+
+
+def _create_session(
+    http_proxy: str | None, from_env: bool, connector: aiohttp.BaseConnector
+) -> aiohttp.ClientSession:
+    # NO_PROXY covers only the env proxy; an explicit one, session or request, is always used
+    if http_proxy and from_env:
+        return aiohttp.ClientSession(
+            connector=connector, request_class=_env_proxy_request_class(http_proxy)
+        )
+    return aiohttp.ClientSession(proxy=http_proxy or None, connector=connector)
 
 
 def _new_session_ctx() -> _ClientFactory:
@@ -96,18 +114,17 @@ def _new_session_ctx() -> _ClientFactory:
             from ..job import get_job_context
 
             try:
-                http_proxy = get_job_context().proc.http_proxy
+                proc = get_job_context().proc
+                http_proxy, from_env = proc.http_proxy, proc.http_proxy_from_env
             except RuntimeError:
-                http_proxy = None
+                http_proxy, from_env = None, False
 
             connector = aiohttp.TCPConnector(
                 limit_per_host=50,
                 keepalive_timeout=120,  # the default is only 15s
                 ssl=_create_ssl_context(),
             )
-            g_session = aiohttp.ClientSession(
-                proxy=http_proxy, connector=connector, request_class=_NoProxyAwareClientRequest
-            )
+            g_session = _create_session(http_proxy, from_env, connector)
         return g_session
 
     _ContextVar.set(_new_session)
