@@ -448,12 +448,7 @@ class SessionHost:
         if self._started:
             return
         self._started = True
-        try:
-            await self._transport.start()
-        except BaseException:
-            # else the host counts as started, with nothing to send or receive, for good
-            self._started = False
-            raise
+        await self._transport.start()
         self._write_task = asyncio.create_task(
             self._write_loop(self._event_ch), name="SessionHost._write_loop"
         )

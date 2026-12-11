@@ -1957,7 +1957,8 @@ async def test_a_failed_start_closes_its_recorder_and_ivr_and_gives_way_as_prima
             await session.start(SimpleAgent(), record=True)
 
         mock_cls.return_value.aclose.assert_awaited_once()
-        assert session._recorder_io is None
+        # closed, and kept for the job's report of this session
+        assert session._recorder_io is mock_cls.return_value
         assert session._ivr_activity is None
         assert session._tools == tools_before
         # still the job's primary, for its session report, until another session starts
@@ -2001,7 +2002,8 @@ async def test_a_cancelled_start_closes_its_recorder_and_ivr_and_gives_way_as_pr
 
         assert model.active_session.closed
         mock_cls.return_value.aclose.assert_awaited_once()
-        assert session._recorder_io is None
+        # closed, and kept for the job's report of this session
+        assert session._recorder_io is mock_cls.return_value
         assert session._ivr_activity is None
         assert session._tools == tools_before
         assert mock_ctx._primary_agent_session is session
@@ -2045,6 +2047,50 @@ async def test_the_job_still_reports_a_session_whose_start_failed(
     # what the session got to before failing, e.g. its handoff, is there to debug it with
     handoffs = [ev.item for ev in report.events if isinstance(ev, ConversationItemAddedEvent)]
     assert [h.new_agent_id for h in handoffs if isinstance(h, AgentHandoff)] == ["simple_agent"]
+
+
+async def test_the_job_reports_the_audio_a_failed_start_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rollback closes the recorder, which finalizes its file, and keeps it as aclose()
+    does: the job's report of the failed session includes that audio."""
+    from livekit.agents import JobContext
+
+    from .fake_realtime import FakeRealtimeModel
+    from .test_startup_spans import _info, _mock_room
+
+    ctx = JobContext(
+        proc=MagicMock(),
+        info=_info(),
+        room=_mock_room(),
+        on_connect=lambda: None,
+        on_shutdown=lambda reason: None,
+        inference_executor=MagicMock(),
+    )
+    monkeypatch.setattr(ctx, "_init_recording", MagicMock())
+    monkeypatch.setattr(f"{_AGENT_SESSION_MOD}.get_job_context", lambda **_: ctx)
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+
+    with patch(f"{_AGENT_SESSION_MOD}.RecorderIO") as mock_cls:
+        recorder = mock_cls.return_value
+        recorder.record_input.side_effect = lambda x: x
+        recorder.record_output.side_effect = lambda x: x
+        recorder.start = AsyncMock()
+        recorder.aclose = AsyncMock()
+        recorder.recording = False
+        recorder.output_path = Path("/tmp/test-session/audio.ogg")
+        recorder.recording_started_at = 1_700_000_000.0
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await session.start(SimpleAgent(), record=True)
+
+    recorder.aclose.assert_awaited_once()
+    report = ctx.make_session_report()
+    assert report.audio_recording_path == Path("/tmp/test-session/audio.ogg")
+    assert report.audio_recording_started_at == 1_700_000_000.0
 
 
 async def test_a_close_that_fails_in_the_rollback_does_not_leave_the_rest_open(
@@ -2107,11 +2153,34 @@ async def test_a_start_that_fails_before_bring_up_still_gives_way_as_primary() -
         await _cleanup(fresh)
 
 
-async def test_taking_over_from_a_failed_primary_warns_that_its_recording_stays(
+async def test_taking_over_from_a_failed_primary_refuses_a_record_it_cannot_honor() -> None:
+    """The job set its recording up once, for the session that failed: a takeover passing other
+    `record` options would silently not get them, so it is refused, as a second primary is."""
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    mock_ctx = _make_mock_job_ctx()
+    mock_ctx._recording_initialized = True
+
+    with _patch_job_ctx(mock_ctx, patch_recorder=True):
+        failed = AgentSession(llm=model)
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await failed.start(SimpleAgent(), record=False)
+
+        fresh = _create_simple_session()
+        with pytest.raises(RuntimeError, match="recording was already set up"):
+            await fresh.start(SimpleAgent(), record=True)
+        # refused before claiming anything: the failed one is still the job's primary
+        assert mock_ctx._primary_agent_session is failed
+        assert not fresh._start_failed
+
+
+async def test_taking_over_from_a_failed_primary_without_record_warns_its_recording_stays(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The job set its recording up once, for the session that failed: a takeover asking for
-    other options does not get them, so it says so."""
+    """Without `record`, the takeover goes ahead with the job's recording, which it adopts, so
+    its recorder and report upload match what the job set up, and says so."""
     from .fake_realtime import FakeRealtimeModel
 
     model = FakeRealtimeModel()
@@ -2123,15 +2192,62 @@ async def test_taking_over_from_a_failed_primary_warns_that_its_recording_stays(
         _patch_job_ctx(mock_ctx, patch_recorder=True),
         caplog.at_level(logging.WARNING, logger="livekit.agents"),
     ):
+        failed = AgentSession(llm=model)
         with pytest.raises(RuntimeError, match="cannot start"):
-            await AgentSession(llm=model).start(SimpleAgent(), record=False)
+            await failed.start(SimpleAgent(), record=False)
 
         fresh = _create_simple_session()
-        await fresh.start(SimpleAgent(), record=True)
+        await fresh.start(SimpleAgent())
         assert mock_ctx._primary_agent_session is fresh
+        assert fresh._opts.recording_options == failed._opts.recording_options
+        # the job's recording uploads no audio, so no recorder is made for it either
+        assert fresh._recorder_io is None
         await _cleanup(fresh)
 
     assert any("taking over as primary" in m for m in caplog.messages)
+
+
+async def test_a_failed_start_keeps_a_tool_the_developer_also_gave_ivr() -> None:
+    """IVR appends its own send_dtmf_events: the rollback removes that copy, not the one the
+    developer passed in tools."""
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model, tools=[send_dtmf_events], ivr_detection=True)
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    session.output.transcription = FakeTextOutput()
+    tools_before = list(session._tools)
+    assert send_dtmf_events in tools_before
+
+    with _patch_job_ctx(_make_mock_job_ctx(), patch_recorder=True):
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await session.start(SimpleAgent(), record=True)
+
+    assert session._tools == tools_before
+
+
+async def test_a_restart_refused_before_claiming_primary_keeps_the_job_reporting_its_run() -> None:
+    """A session that ran and closed is still the session the job reports: a restart of it
+    refused before it claims anything must not hand that to the next session."""
+    mock_ctx = _make_mock_job_ctx()
+    with _patch_job_ctx(mock_ctx, patch_recorder=True):
+        ran = _create_simple_session()
+        await ran.start(SimpleAgent(), record=True)
+        await _cleanup(ran)
+        assert mock_ctx._primary_agent_session is ran
+
+        with pytest.raises(ValueError, match="bit_rate"):
+            await ran.start(SimpleAgent(), record={"audio": True, "bit_rate": 1_000_000})
+        assert not ran._start_failed
+
+        other = _create_simple_session()
+        await other.start(SimpleAgent(), record=False)
+        assert mock_ctx._primary_agent_session is ran
+        await _cleanup(other)
 
 
 async def test_taking_over_does_not_warn_when_the_failed_start_set_no_recording_up(

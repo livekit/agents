@@ -287,10 +287,20 @@ DEFAULT_EXPRESSIVE_OPTIONS: ExpressiveOptions = ExpressiveOptions(
 )
 
 
+# each close of a failed start's rollback is bounded: job shutdown cancels a start and waits
+# for it with no time limit of its own, so a close that hangs must not hang the job
+_FAILED_START_CLOSE_TIMEOUT = 10.0
+
+
 async def _aclose_after_failed_start(name: str, aclose: Callable[[], Awaitable[None]]) -> None:
     # logged, not raised: the start's own error is the one its caller needs
     try:
-        await aclose()
+        await asyncio.wait_for(aclose(), timeout=_FAILED_START_CLOSE_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.error(
+            "timed out closing part of a failed AgentSession.start(); it may stay open",
+            extra={"part": name, "timeout_s": _FAILED_START_CLOSE_TIMEOUT},
+        )
     except Exception:
         logger.exception(
             "failed to close part of a failed AgentSession.start(); it may stay open",
@@ -747,6 +757,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # set by a start that rolled back: it stays the job's primary, for the job's session
         # report, until another session starts and takes the designation over
         self._start_failed = False
+        # whether the start in progress claimed the job's primary designation: only such a
+        # start, failing, may hand it to the next session
+        self._claimed_primary = False
 
         self._agent: Agent | None = None
         self._activity: AgentActivity | None = None
@@ -1015,7 +1028,6 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 self._opts.recording_options["audio"] = False
 
             is_primary = True
-            self._start_failed = False
             if job_ctx:
                 # set the primary session; one whose start failed gives way to this one
                 primary = job_ctx._primary_agent_session
@@ -1026,15 +1038,29 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         and job_ctx._recording_initialized
                         and primary._opts.recording_options != self._opts.recording_options
                     ):
+                        # the job set its recording up once, for the session that failed
+                        if record_is_given:
+                            raise RuntimeError(
+                                "The job's recording was already set up by an `AgentSession` "
+                                "whose start failed, with other options: this session cannot "
+                                "record as requested. Start it with the same `record` options, "
+                                "or without `record`."
+                            )
                         logger.warning(
-                            "taking over as primary from a session whose start failed: the job "
-                            "keeps the recording that session set up, not this one's `record`",
+                            "taking over as primary from a session whose start failed: this "
+                            "session records as the job's recording was set up for that one",
                             extra={
                                 "job_recording_options": primary._opts.recording_options,
                                 "ignored_recording_options": self._opts.recording_options,
                             },
                         )
+                        # so its recorder and report upload match what the job set up
+                        self._opts.recording_options = copy.copy(primary._opts.recording_options)
+                        if self._text_only:
+                            self._opts.recording_options["audio"] = False
                     job_ctx._primary_agent_session = self
+                    self._start_failed = False
+                    self._claimed_primary = True
                 else:
                     is_primary = False
                     if recording_enabled(self._opts.recording_options):
@@ -1275,15 +1301,22 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 failed_host, self._session_host = self._session_host, None
                 failed_room_io, self._room_io = self._room_io, None
                 failed_ivr, self._ivr_activity = self._ivr_activity, None
-                failed_recorder, self._recorder_io = self._recorder_io, None
+                # closed but kept, as aclose() keeps it: the job reports this failed session
+                # with the audio it recorded (a retry replaces it)
+                failed_recorder = self._recorder_io
                 if failed_host is not None and failed_host.session is self:
                     failed_host.unregister_session()
                     # a job-owned host outlives this start: the next primary must not
                     # send clients the events (e.g. a handoff) of this failed one
                     failed_host.discard_unsent_events()
                 if failed_ivr is not None:
-                    ivr_tools = failed_ivr.tools
-                    self._tools[:] = [t for t in self._tools if t not in ivr_tools]
+                    # IVR appended its tools last: remove those copies, not a developer's own
+                    # equal one (e.g. send_dtmf_events passed in tools)
+                    for tool in failed_ivr.tools:
+                        for i in range(len(self._tools) - 1, -1, -1):
+                            if self._tools[i] == tool:
+                                del self._tools[i]
+                                break
 
                 if failed_activity is not None:
                     await _aclose_after_failed_start("agent activity", failed_activity.aclose)
@@ -1381,6 +1414,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # a restarted session still holds its last run's token and span until start() replaces
         # them: a start refused before that must leave them alone
         token_before, span_before = self._session_ctx_token, self._session_span
+        self._claimed_primary = False
         try:
             yield
         except BaseException:
@@ -1391,8 +1425,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             # however start() failed, even before it set anything up to roll back: the next
             # session to start takes the primary designation over, and the trace and the
             # caller's context hold nothing of the attempt. The job's primary keeps this one
-            # until then, so the job still reports it
-            self._start_failed = True
+            # until then, so the job still reports it. A start refused before claiming it
+            # leaves it as it was, e.g. with a session that ran and closed
+            if self._claimed_primary:
+                self._start_failed = True
             self._root_span_context = None
             if self._session_ctx_token not in (None, token_before):
                 otel_context.detach(self._session_ctx_token)

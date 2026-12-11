@@ -3114,6 +3114,29 @@ async def test_a_cancelled_start_returns_only_once_its_rollback_has_closed_the_m
     assert session._activity is None
 
 
+async def test_a_cancelled_start_gives_up_on_a_close_that_never_returns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Job shutdown cancels a start and waits for it with no limit of its own: a close that
+    hangs is given up on and logged, so the job can still shut down."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi")))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    rt_session = model.active_session
+    await rt_session.update_entered.wait()
+    rt_session.block_aclose = asyncio.Event()  # never set
+
+    with caplog.at_level(logging.ERROR, logger="livekit.agents"):
+        start.cancel()
+        done, _ = await asyncio.wait({start}, timeout=60.0)
+    assert start in done and start.cancelled()
+    assert any("timed out closing part" in m for m in caplog.messages)
+    assert session._activity is None
+
+
 async def test_start_refuses_capture_run_while_a_run_is_pending_before_setting_up() -> None:
     """The refusal comes before any setup, so it leaves nothing behind to roll back."""
     model = FakeRealtimeModel()
