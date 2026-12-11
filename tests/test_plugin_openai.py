@@ -518,7 +518,7 @@ def test_scaleway_helpers_require_api_key(monkeypatch: pytest.MonkeyPatch) -> No
         LLM.with_scaleway()
     with pytest.raises(ValueError):
         STT.with_scaleway()
-        
+
     monkeypatch.setenv("SCW_SECRET_KEY", "")
     with pytest.raises(ValueError):
         LLM.with_scaleway()
@@ -541,9 +541,12 @@ def test_scaleway_helpers_use_project_id(monkeypatch: pytest.MonkeyPatch) -> Non
     assert str(LLM.with_scaleway(base_url=custom_url)._client.base_url).startswith(custom_url)
     assert str(STT.with_scaleway(base_url=custom_url)._client.base_url).startswith(custom_url)
 
+
 def test_scaleway_helpers_reject_project_with_client(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
-    client = openai.AsyncClient(api_key="test-key", base_url="https://api.scaleway.ai/other-project/v1")
+    client = openai.AsyncClient(
+        api_key="test-key", base_url="https://api.scaleway.ai/other-project/v1"
+    )
 
     assert LLM.with_scaleway(client=client)._client is client
     assert STT.with_scaleway(client=client)._client is client
@@ -557,6 +560,7 @@ def test_scaleway_helpers_reject_project_with_client(monkeypatch: pytest.MonkeyP
         LLM.with_scaleway(client=client, base_url="https://api.scaleway.ai/v1")
     with pytest.raises(ValueError):
         STT.with_scaleway(client=client, base_url="https://api.scaleway.ai/v1")
+
 
 @pytest.mark.parametrize(
     ("make_stt", "owns_client"),

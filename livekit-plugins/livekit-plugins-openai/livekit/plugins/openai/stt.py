@@ -469,7 +469,7 @@ class STT(stt.STT):
         ``project_id`` is optional. If set, either using the argument or by setting the
         ``SCW_DEFAULT_PROJECT_ID`` environmental variable, requests are billed to that Scaleway project
         instead of the default project. ``base_url`` overrides it when given and can be used for dedicated deployments.
-        
+
         If ``client`` is given, it is used as is: set the project or endpoint through its
         ``base_url``. ``SCW_SECRET_KEY`` and ``SCW_DEFAULT_PROJECT_ID`` are then ignored, and
         passing ``project_id`` or ``base_url`` together with ``client`` raises an error.

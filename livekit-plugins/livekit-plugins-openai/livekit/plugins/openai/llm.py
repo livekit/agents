@@ -1054,7 +1054,7 @@ class LLM(llm.LLM):
         ``project_id`` is optional. If set, either using the argument or by setting the
         ``SCW_DEFAULT_PROJECT_ID`` environmental variable, requests are billed to that Scaleway project
         instead of the default project. ``base_url`` overrides it when given and can be used for dedicated deployments.
-        
+
         If ``client`` is given, it is used as is: set the project or endpoint through its
         ``base_url``. ``SCW_SECRET_KEY`` and ``SCW_DEFAULT_PROJECT_ID`` are then ignored, and
         passing ``project_id`` or ``base_url`` together with ``client`` raises an error.
@@ -1066,7 +1066,7 @@ class LLM(llm.LLM):
                     "project_id and base_url cannot be used with client, set the base_url on the client instead"
                 )
         else:
-            api_key = api_key if is_given(api_key) else os.environ.get("SCW_SECRET_KEY")
+            api_key = api_key if is_given(api_key) else os.environ.get("SCW_SECRET_KEY", "")
             if not api_key:
                 raise ValueError(
                     "Scaleway API key is required, either as argument or set SCW_SECRET_KEY environmental variable"
