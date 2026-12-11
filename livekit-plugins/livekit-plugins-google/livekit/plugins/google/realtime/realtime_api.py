@@ -80,6 +80,10 @@ MAX_TOOL_CALL_REJECTIONS = 3
 # last speech, and pauses inside a reply stay under 0.7 s
 _AVATAR_QUIET_TIMEOUT = 2.0
 
+# How much continuous speech the avatar stream needs before its media alone opens a reply,
+# so a click or a breath in the idle stream does not interrupt the agent
+_AVATAR_SPEECH_ONSET = 0.1
+
 # On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
 # google-genai uses when no version is given, where the handshake fails with a bare 404.
 # Only a fallback: api_version, http_options or GOOGLE_GENAI_API_VERSION still wins.
@@ -699,6 +703,11 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_tool_gen: _ResponseGeneration | None = None
         # quiet decoded since the open turn's last speech, in seconds
         self._avatar_quiet = 0.0
+        # speech decoded outside a turn that has not yet lasted long enough to open a reply
+        self._avatar_onset: list[rtc.AudioFrame] = []
+        # the tool generation whose turn the server ended with generation_complete alone;
+        # its turn stays open until turn_complete, which may never come
+        self._avatar_ended_tool_gen: _ResponseGeneration | None = None
         # a new generation interrupts the playout before it, from inside its own opening
         self._opening_generation = False
         # indicates if the underlying session should end
@@ -1269,6 +1278,8 @@ class RealtimeSession(llm.RealtimeSession):
                         self._avatar_turn_gen = None
                         self._avatar_closing_gen = None
                         self._avatar_quiet = 0.0
+                        self._avatar_onset = []
+                        self._avatar_ended_tool_gen = None
                         if self._avatar_tool_gen:
                             # the rest of its sentence went with the old stream
                             self._close_output_streams(self._avatar_tool_gen)
@@ -1841,6 +1852,7 @@ class RealtimeSession(llm.RealtimeSession):
         if not self._avatar_turn_open and start is not None and start < self._avatar_turn_end:
             # the end of the turn that closed: it opens no reply and feeds none, and plays
             # only if that turn was still audible
+            self._avatar_onset.clear()
             if avatar:
                 avatar._push_frame(frame)
             return
@@ -1850,35 +1862,68 @@ class RealtimeSession(llm.RealtimeSession):
         ):
             # the rest of a turn the server already ended, decoded after the next reply
             # opened: it belongs to the old reply, and must not feed or unmute the new one
+            self._avatar_onset.clear()
             if avatar:
                 avatar._push_frame(frame)
             return
+        held: list[rtc.AudioFrame] = []
+        if not speech and not self._avatar_turn_open:
+            self._avatar_onset.clear()
         if speech and not self._avatar_turn_open:
-            self._avatar_turn_open = True
             gen = self._current_generation
             if not gen or (gen._done and gen.audio_ch.closed):
                 # with transcription off, a reply can be nothing but avatar media, and the
-                # media never opens a generation in the receive loop
+                # media never opens a generation in the receive loop. Unless the agent asked
+                # for a reply, it opens one only after a short run of speech: opening a
+                # reply interrupts the agent
+                requested = (
+                    self._pending_generation_fut is not None
+                    and not self._pending_generation_fut.done()
+                )
+                self._avatar_onset.append(frame)
+                if avatar:
+                    # the avatar mutes frames as they are pushed, and the run is part of the
+                    # reply. With no turn open, nothing of an interrupted reply is left to hide
+                    avatar._set_audio_muted(False)
+                # in samples: a float sum of the frame durations falls short on Python < 3.12
+                onset = sum(f.samples_per_channel for f in self._avatar_onset)
+                if not requested and onset < round(_AVATAR_SPEECH_ONSET * frame.sample_rate):
+                    if avatar:
+                        avatar._push_frame(frame)
+                    return
+                self._avatar_onset.pop()
                 self._start_new_generation()
                 self._avatar_media_gen = self._current_generation
+            # the run's earlier frames were already published, and belong to the reply, also
+            # when its transcript opened it in the meantime
+            held, self._avatar_onset = self._avatar_onset, []
+            self._avatar_turn_open = True
             self._avatar_turn_gen = self._current_generation
         gen = self._current_generation
         if gen and not gen.audio_ch.closed:
-            # the idle stream keeps running until the reply's speech starts; that lead-in
-            # is not part of the reply's playout
-            if (
-                self._avatar_speaking_gen is not gen
-                and self._avatar_interrupted_gen is not gen
-                and speech
-            ):
-                self._avatar_speaking_gen = gen
-                if avatar:
-                    avatar._set_audio_muted(False)
-            if self._avatar_speaking_gen is gen:
-                gen.audio_ch.send_nowait(frame)
+            for f in (*held, frame):
+                # the idle stream keeps running until the reply's speech starts; that
+                # lead-in is not part of the reply's playout
+                if (
+                    self._avatar_speaking_gen is not gen
+                    and self._avatar_interrupted_gen is not gen
+                    and (f is not frame or speech)
+                ):
+                    self._avatar_speaking_gen = gen
+                    if avatar:
+                        avatar._set_audio_muted(False)
+                if self._avatar_speaking_gen is gen:
+                    gen.audio_ch.send_nowait(f)
         if avatar:
             avatar._push_frame(frame)
-        if not self._avatar_turn_open or speech:
+        # a blocking tool called without a sentence opens no turn, and the server waits for
+        # its results, which are sent once its audio ends. A non-blocking call's sentence can
+        # still follow after a pause
+        tool_waits = (
+            self._avatar_tool_gen is not None
+            and self._opts.tool_behavior != types.Behavior.NON_BLOCKING
+        )
+        if speech or not (self._avatar_turn_open or tool_waits):
             self._avatar_quiet = 0.0
             return
         self._avatar_quiet += frame.duration
@@ -1898,6 +1943,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_turn_gen = None
         self._avatar_closing_gen = None
         self._avatar_quiet = 0.0
+        self._avatar_onset.clear()
+        self._avatar_ended_tool_gen = None
 
     def _end_quiet_avatar_turn(self, media_time: float | None) -> None:
         # Only the server's markers end a turn, and it sends none for a turn it never
@@ -1906,7 +1953,14 @@ class RealtimeSession(llm.RealtimeSession):
         # opened is left to the server
         gen = self._current_generation
         media_gen = gen is not None and gen is self._avatar_media_gen and not gen._done
-        if not media_gen and self._avatar_tool_gen is None:
+        # a tool turn that ended with generation_complete alone left its turn open, and
+        # speech in an open turn opens no reply
+        stale_turn = (
+            self._avatar_turn_open
+            and self._avatar_turn_gen is not None
+            and self._avatar_turn_gen is self._avatar_ended_tool_gen
+        )
+        if not media_gen and self._avatar_tool_gen is None and not stale_turn:
             return
         logger.debug("ending a quiet Gemini avatar turn that the server did not end")
         if self._avatar_tool_gen is not None:
@@ -1947,6 +2001,8 @@ class RealtimeSession(llm.RealtimeSession):
         ):
             # the end of the turn that called a tool, after the sentence that announced it
             tool_gen, self._avatar_tool_gen = self._avatar_tool_gen, None
+            if not server_content.turn_complete:
+                self._avatar_ended_tool_gen = tool_gen
             self._avatar_decoder.call_when_drained(
                 functools.partial(self._close_output_streams, tool_gen)
             )
