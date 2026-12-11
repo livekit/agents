@@ -469,3 +469,28 @@ async def test_usage_only_delta_before_a_normal_stop_emits_the_tool_call() -> No
     ]
     assert response.usage is not None
     assert response.usage.completion_tokens == 25
+
+
+async def test_conn_options_timeout_only_sets_the_connect_timeout() -> None:
+    timeouts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"])
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=_STREAM_RESPONSE
+        )
+
+    client = anthropic.AsyncClient(
+        api_key="sk-ant-test",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=httpx.Timeout(5.0, read=60.0)
+        ),
+    )
+    instance = LLM(model="claude-sonnet-4-6", api_key="sk-ant-test", client=client)
+    await instance.chat(
+        chat_ctx=ChatContext(), conn_options=APIConnectOptions(timeout=7.0)
+    ).collect()
+
+    # the read timeout has to stay the client's, otherwise a thinking pause longer than
+    # conn_options.timeout kills the stream
+    assert timeouts == [{"connect": 7.0, "read": 60.0, "write": 5.0, "pool": 5.0}]
