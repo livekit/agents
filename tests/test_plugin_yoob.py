@@ -356,10 +356,10 @@ async def test_a_half_open_socket_fails_within_the_liveness_timeout():
 
 
 @pytest.mark.virtual_time
-async def test_a_dead_socket_during_the_last_writes_fails_after_bounded_retries():
+async def test_a_dead_socket_during_the_last_writes_fails_without_a_retry():
     # Input has ended while a write is still blocked; the liveness check then declares the socket
-    # dead. The base class retries with the frames still queued and then reports the error: the
-    # stream never hangs on a dead socket.
+    # dead. The frame being written is gone from the input, so a retry could only transcribe part
+    # of the recording: the caller gets the error at once, and the stream never hangs.
     from livekit.plugins.yoob import STT
 
     connections = 0
@@ -393,8 +393,8 @@ async def test_a_dead_socket_during_the_last_writes_fails_after_bounded_retries(
             await asyncio.wait_for(_drain(stream), 10)
     finally:
         await stream.aclose()
-    assert "failed to recognize speech" in str(exc.value)
-    assert connections == 3  # the first attempt and two retries
+    assert not exc.value.retryable
+    assert connections == 1
 
 
 @pytest.mark.virtual_time
@@ -547,8 +547,8 @@ async def test_the_render_deadline_starts_when_the_last_text_is_sent():
     assert sum(len(ev.frame.data) for ev in events) > 0
 
 
-async def test_a_failed_send_after_end_input_fails_after_bounded_retries():
-    # The base class retries with the frames still queued and gives up after max_retry; it never hangs.
+async def test_a_failed_send_after_end_input_is_not_retried():
+    # The failed write already took its frame from the input: no retry with the rest of the recording.
     from livekit.plugins.yoob import STT
 
     incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
@@ -573,10 +573,11 @@ async def test_a_failed_send_after_end_input_fails_after_bounded_retries():
         stream.push_frame(_frame())
     stream.end_input()
     try:
-        with pytest.raises(APIConnectionError):
+        with pytest.raises(APIConnectionError) as exc:
             async for _ in stream:
                 pass
-        assert connects == 3  # the first attempt and two retries
+        assert not exc.value.retryable
+        assert connects == 1
     finally:
         await stream.aclose()
 
@@ -666,3 +667,106 @@ async def test_recognize_sends_the_language_and_reports_the_detected_one():
         await runner.cleanup()
     assert seen["query"]["model"] == "yoob-asr-pro-v1" and seen["query"]["language"] == "es"
     assert ev.alternatives[0].language == "es"
+
+
+def _socket(*, fail_writes: bool, final: str = "") -> AsyncMock:
+    """A fake transcription socket: ready, then either failing writes or a final and done on stop."""
+    incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+    incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(_READY), ""))
+    ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.receive.side_effect = incoming.get
+    if fail_writes:
+        ws.send_bytes.side_effect = aiohttp.ClientConnectionError("connection reset")
+
+    async def send_str(data: str) -> None:
+        if json.loads(data).get("type") == "stop":
+            for msg in (
+                {"type": "final", "text": final, "start": 0.0, "end": 0.2},
+                {"type": "done"},
+            ):
+                incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(msg), ""))
+
+    ws.send_str.side_effect = send_str
+    return ws
+
+
+async def test_a_retry_never_passes_off_part_of_a_recording_as_all_of_it():
+    # The first connection fails on its first write after input has ended; the second one would
+    # answer for the remaining 200 ms and finish cleanly. The caller must get the error, never a
+    # quiet success with the first frame missing.
+    from livekit.plugins.yoob import STT
+
+    sockets = [_socket(fail_writes=True), _socket(fail_writes=False, final="the rest")]
+    connects = 0
+
+    async def connect(url: str, *, autoping: bool, **kwargs: Any) -> AsyncMock:
+        nonlocal connects
+        connects += 1
+        return sockets[connects - 1]
+
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.closed = False
+    session.ws_connect = connect
+    s = STT(api_key="k", http_session=session)
+    stream = s.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01))
+    for _ in range(3):
+        stream.push_frame(_frame())
+    stream.end_input()
+    events: list[stt.SpeechEvent] = []
+    try:
+        with pytest.raises(APIConnectionError) as exc:
+            async for ev in stream:
+                events.append(ev)
+    finally:
+        await stream.aclose()
+    assert not exc.value.retryable
+    assert connects == 1
+    assert stt.SpeechEventType.FINAL_TRANSCRIPT not in _kinds(events)
+
+
+async def test_a_connection_that_fails_before_reading_audio_is_retried():
+    # Nothing was read from the input yet, so the retry sends the whole recording.
+    connections = 0
+
+    async def ws_stt(request: web.Request) -> web.WebSocketResponse:
+        nonlocal connections
+        connections += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if connections == 1:
+            await ws.close()  # closed before "ready"
+            return ws
+        await ws.send_str(json.dumps(_READY))
+        received = 0
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.BINARY:
+                received += len(msg.data)
+            elif msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data).get("type") == "stop":
+                text = f"{received} bytes"
+                await ws.send_str(
+                    json.dumps({"type": "final", "text": text, "start": 0.0, "end": 0.3})
+                )
+                await ws.send_str(json.dumps({"type": "done"}))
+        return ws
+
+    from livekit.plugins.yoob import STT
+
+    runner, base = await _serve({"/v1/audio/transcriptions/stream": ws_stt})
+    try:
+        async with aiohttp.ClientSession() as session:
+            s = STT(api_key="k", base_url=base, http_session=session)
+            stream = s.stream(
+                conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5.0)
+            )
+            for _ in range(3):
+                stream.push_frame(_frame())
+            stream.end_input()
+            try:
+                events = [ev async for ev in stream]
+            finally:
+                await stream.aclose()
+    finally:
+        await runner.cleanup()
+    assert connections == 2
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert [f.alternatives[0].text for f in finals] == ["9600 bytes"]  # all three 100 ms frames

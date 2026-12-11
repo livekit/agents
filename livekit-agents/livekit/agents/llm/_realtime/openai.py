@@ -2018,13 +2018,14 @@ class RealtimeSession(
             client_event_id = event.response.metadata.get("client_event_id")
 
         if client_event_id and client_event_id in self._discarded_event_ids:
-            # interrupted or timed out before the server created it: cancel by id and mark it
-            # discarded so its trailing events are skipped, instead of surfacing it
+            # interrupted or timed out before the server created it: cancel it by id. A running
+            # generation stays current, and the response_id match skips this response's events.
             self._discarded_event_ids.discard(client_event_id)
             self.send_event(
                 ResponseCancelEvent(type="response.cancel", response_id=event.response.id)
             )
-            self._current_generation = _DiscardedGeneration()
+            if self._current_generation is None:
+                self._current_generation = _DiscardedGeneration()
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
 
