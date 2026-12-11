@@ -166,7 +166,7 @@ async def test_live_forced_commit_preserves_turn_and_eventually_ends(
             original_process(stream, data)
             if (
                 stream._opts is provider._opts
-                and data.get("message_type") == "committed_transcript"
+                and data.get("message_type") == "committed_transcript_with_timestamps"
                 and stream._turn_detection._eos_timeout_handle is not None
             ):
                 suppressed += 1

@@ -89,9 +89,13 @@ SpeechmaticsModels = Literal[
     "speechmatics/linden-1",
 ]
 InworldModels = Literal["inworld/inworld-stt-1",]
-GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
+GoogleModels = Literal[
+    "google/gemini-transcribe-live-1",
+    "google/gemini-3.5-transcribe-live",
+]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
+MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -477,6 +481,11 @@ def _is_openai_model(model: str) -> bool:
     return model == "openai" or model.startswith("openai/")
 
 
+def _is_microsoft_model(model: str) -> bool:
+    # a bare "microsoft" resolves to the provider's default model on the gateway
+    return model == "microsoft" or model.startswith("microsoft/")
+
+
 def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
     """The provider a model name belongs to (the part before "/"), or None if unknown."""
     if not (is_given(model) and isinstance(model, str)):
@@ -487,14 +496,14 @@ def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
 def _needs_client_endpointing(model: NotGivenOr[STTModels | str]) -> bool:
     """True for models that finalize a turn only when the client sends session.finalize.
 
-    Speechmatics RT and OpenAI gpt-live-transcribe detect no turns themselves, so without a
-    VAD-driven finalize they return interim transcripts and no finals.
+    Speechmatics RT, OpenAI gpt-live-transcribe and Microsoft MAI-Transcribe detect no turns
+    themselves, so without a VAD-driven finalize they return interim transcripts and no finals.
     """
     if not (is_given(model) and isinstance(model, str)):
         return False
     if model.startswith("speechmatics/"):
         return model != "speechmatics/linden-1"
-    return _is_openai_model(model)
+    return _is_openai_model(model) or _is_microsoft_model(model)
 
 
 def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
@@ -562,6 +571,7 @@ STTModels = (
     | GoogleModels
     | OpenAIModels
     | MetaModels
+    | MicrosoftModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -747,6 +757,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: MicrosoftModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: MetaModels,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -829,7 +857,7 @@ class STT(stt.STT):
             vad (VAD, optional): External Voice Activity Detector. When provided, each audio
                 frame is forwarded to the VAD and `session.finalize` is sent to the inference
                 gateway on end of speech. Used for Speechmatics RT (enhanced/standard), OpenAI
-                gpt-live-transcribe, and AssemblyAI with `external_endpointing=True`.
+                gpt-live-transcribe, Microsoft MAI-Transcribe, and AssemblyAI with `external_endpointing=True`.
                 Speechmatics RT and OpenAI use a default VAD when none is passed.
             external_endpointing (bool): Let AgentSession's turn handling or a direct call to
                 the stream's `flush()` finalize a turn on AssemblyAI. A supplied `vad` drives
