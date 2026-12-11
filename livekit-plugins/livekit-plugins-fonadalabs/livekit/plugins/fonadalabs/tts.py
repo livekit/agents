@@ -1,18 +1,15 @@
-"""FonadaLabs TTS plugin for LiveKit — Klone V2 Flash / Klone V2 Pro.
+"""FonadaLabs TTS plugin for LiveKit — Klone V3 Flash.
 
-- ``klone_v2_flash`` (default): streams raw 24 kHz PCM over a pooled WebSocket
-  (``wss://api.fonada.ai/v1/voice-clone/ws``). One connection carries many
-  utterances, so it is the lowest-latency option for voice agents.
-- ``klone_v2_pro``: one-shot ``POST /v1/voice-clone/chunks`` (Pro does not
-  support streaming or the WebSocket).
+``klone_v3_flash`` streams raw 24 kHz PCM over a pooled WebSocket
+(``wss://api.fonada.ai/v1/text-to-speech/ws``). One connection carries many
+utterances, so it is the lowest-latency option for voice agents.
 
 Streamed LLM text is split into sentences as it arrives. The first sentence is
 sent on its own so audio starts early; sentences that arrive while it is being
 synthesized are batched into the next request, which keeps the number of
 requests per reply low (the API's default limit is 10 requests per minute).
 
-Docs: https://fonadalabs.ai/docs/text-to-speech/klone-v2-flash
-      https://fonadalabs.ai/docs/text-to-speech/klone-v2-pro
+Docs: https://fonadalabs.ai/docs/text-to-speech/klone-v3-flash
 """
 
 from __future__ import annotations
@@ -41,8 +38,8 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from ._utils import parse_error
 from .log import logger
 from .models import (
-    LANGUAGE_ALIASES,
-    TTS_LANGUAGES,
+    FLASH_LANGUAGE_ALIASES,
+    KLONE_V3_FLASH_LANGUAGES,
     TTSFlashLanguages,
     TTSModels,
     resolve_language,
@@ -53,14 +50,8 @@ FONADALABS_API_BASE_URL = "https://api.fonada.ai"
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 
-# Per-request text limit for both Klone V2 models.
+# Per-request text limit.
 _MAX_TEXT_CHARS = 5000
-# Pro generates the whole clip before responding (~2.4s per 100 chars measured),
-# so long batches are split to keep each request well inside its timeout and to
-# start playback sooner. Requests near the 5000-char limit also failed upstream.
-_PRO_MAX_CHUNK_CHARS = 1000
-# Minimum per-request timeout for Pro; see SynthesizeStream._pro_timeout.
-_PRO_MIN_TIMEOUT_SECS = 60.0
 
 # Ready-step errors carry no HTTP status (e.g. {"type": "error", "error":
 # "invalid_api_key", ...}); these codes are permanent and must not be retried.
@@ -127,20 +118,18 @@ class _TTSOptions:
 
 
 class TTS(tts.TTS):
-    """FonadaLabs Text-to-Speech plugin for LiveKit (Klone V2 Flash by default).
+    """FonadaLabs Text-to-Speech plugin for LiveKit (Klone V3 Flash by default).
 
     Args:
         api_key:      FonadaLabs API key (or ``FONADALABS_API_KEY`` env var).
-        model:        ``"klone_v2_flash"`` (default, streaming) or ``"klone_v2_pro"``.
-        language:     ISO code or display name, e.g. ``"hi"`` / ``"Hindi"``.
-                      See :data:`~.models.KLONE_V2_FLASH_LANGUAGES` and
-                      :data:`~.models.KLONE_V2_PRO_LANGUAGES`.
+        model:        ``"klone_v3_flash"`` (the default and only model).
+        language:     ISO code, display name or tag, e.g. ``"hi"`` / ``"Hindi"`` / ``"hi-IN"``.
+                      See :data:`~.models.KLONE_V3_FLASH_LANGUAGES`.
         share_id:     Voice Arena voice ``share_id`` (8 characters, e.g. ``"UFNPsnEd"``).
                       Required; voice names are not accepted.
-        instruct:     Style hint, e.g. ``"calm, friendly"`` (max 500 chars).
-        num_step:     Diffusion steps, 8–64 (Flash only).
-        speed:        Speaking rate, 0.25–4.0. FonadaLabs notes this is currently
-                      unreliable on Flash.
+        instruct:     Style hint, e.g. ``"calm, friendly"``.
+        num_step:     Generation steps, 8–64 (server default 32).
+        speed:        Speaking rate, 0.25–4.0.
         tokenizer:    Sentence tokenizer for streamed text. Defaults to
                       :class:`livekit.agents.tokenize.blingfire.SentenceTokenizer`.
         base_url:     Override the API base URL.
@@ -152,7 +141,7 @@ class TTS(tts.TTS):
         *,
         share_id: str,
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        model: TTSModels | str = "klone_v2_flash",
+        model: TTSModels | str = "klone_v3_flash",
         language: TTSFlashLanguages | str = "hi",
         instruct: NotGivenOr[str] = NOT_GIVEN,
         num_step: NotGivenOr[int] = NOT_GIVEN,
@@ -177,21 +166,17 @@ class TTS(tts.TTS):
             )
         self._api_key = fonada_api_key
 
-        if model not in TTS_LANGUAGES:
-            raise ValueError(
-                f"Unsupported TTS model {model!r}. Supported: {', '.join(TTS_LANGUAGES)}"
-            )
+        if model != "klone_v3_flash":
+            raise ValueError(f"Unsupported TTS model {model!r}. Supported: klone_v3_flash")
 
         self._opts = _TTSOptions(
             model=model,
-            language=_resolve_tts_language(model, language),
+            language=_resolve_tts_language(language),
             share_id=_validate_share_id(share_id),
             instruct=_validate_instruct(instruct if utils.is_given(instruct) else None),
             num_step=_validate_num_step(num_step if utils.is_given(num_step) else None),
             speed=_validate_speed(speed if utils.is_given(speed) else None),
         )
-        if model == "klone_v2_pro" and utils.is_given(num_step):
-            logger.warning("num_step is only supported by klone_v2_flash; it will be ignored")
 
         self._sentence_tokenizer = (
             tokenizer if utils.is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer()
@@ -200,9 +185,8 @@ class TTS(tts.TTS):
         self._base_url = base_url.rstrip("/")
         self._ws_url = (
             self._base_url.replace("https://", "wss://").replace("http://", "ws://")
-            + "/v1/voice-clone/ws"
+            + "/v1/text-to-speech/ws"
         )
-        self._chunks_url = f"{self._base_url}/v1/voice-clone/chunks"
         self._session = http_session
 
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
@@ -212,7 +196,6 @@ class TTS(tts.TTS):
             mark_refreshed_on_get=True,
         )
         self._streams: set[SynthesizeStream] = set()
-        self._pro_timeout_warned = False
 
     @property
     def model(self) -> str:
@@ -237,15 +220,13 @@ class TTS(tts.TTS):
         speed: NotGivenOr[float | None] = NOT_GIVEN,
     ) -> None:
         if utils.is_given(language):
-            self._opts.language = _resolve_tts_language(self._opts.model, language)
+            self._opts.language = _resolve_tts_language(language)
         if utils.is_given(share_id):
             self._opts.share_id = _validate_share_id(share_id)
         if utils.is_given(instruct):
             self._opts.instruct = _validate_instruct(instruct)
         if utils.is_given(num_step):
             self._opts.num_step = _validate_num_step(num_step)
-            if self._opts.model == "klone_v2_pro" and num_step is not None:
-                logger.warning("num_step is only supported by klone_v2_flash; it will be ignored")
         if utils.is_given(speed):
             self._opts.speed = _validate_speed(speed)
 
@@ -293,8 +274,7 @@ class TTS(tts.TTS):
         await ws.close()
 
     def prewarm(self) -> None:
-        if self._opts.model == "klone_v2_flash":
-            self._pool.prewarm()
+        self._pool.prewarm()
 
     def synthesize(
         self,
@@ -378,13 +358,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         tasks = [asyncio.create_task(_input_task()), asyncio.create_task(_sentence_task())]
         try:
-            if self._opts.model == "klone_v2_flash":
-                await self._run_ws(_next_batch, output_emitter)
-            else:
-                while (batch := await _next_batch()) is not None:
-                    for chunk in _split_text(batch, _PRO_MAX_CHUNK_CHARS):
-                        self._mark_started()
-                        await self._run_http(chunk, output_emitter)
+            await self._run_ws(_next_batch, output_emitter)
             output_emitter.flush()
         finally:
             await sent_stream.aclose()
@@ -444,6 +418,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         request_id = utils.shortuuid()
         payload: dict[str, Any] = {
             "text": text,
+            "model": self._opts.model,
             "share_id": self._opts.share_id,
             "language": self._opts.language,
             "output_audio_codec": "pcm",
@@ -508,62 +483,6 @@ class SynthesizeStream(tts.SynthesizeStream):
             elif msg.type == aiohttp.WSMsgType.ERROR:
                 raise APIConnectionError(f"FonadaLabs TTS WebSocket error: {ws.exception()}")
 
-    def _pro_timeout(self) -> float:
-        # Pro is non-streaming: the whole clip is generated before the response
-        # starts (~2.4s per 100 chars measured, up to ~24s for a 1000-char chunk),
-        # so the default 10s timeout would fail most replies. Raise it to
-        # _PRO_MIN_TIMEOUT_SECS and say so once; set tts_conn_options to avoid this.
-        timeout = self._conn_options.timeout
-        if timeout >= _PRO_MIN_TIMEOUT_SECS:
-            return timeout
-        if not self._tts._pro_timeout_warned:
-            self._tts._pro_timeout_warned = True
-            logger.warning(
-                f"klone_v2_pro needs a longer timeout than {timeout}s; using "
-                f"{_PRO_MIN_TIMEOUT_SECS}s. Set a higher tts_conn_options timeout in "
-                "SessionConnectOptions to control this."
-            )
-        return _PRO_MIN_TIMEOUT_SECS
-
-    async def _run_http(self, text: str, output_emitter: tts.AudioEmitter) -> None:
-        form: dict[str, str] = {
-            "model": self._opts.model,
-            "text": text,
-            "share_id": self._opts.share_id,
-            "language": self._opts.language,
-            "output_audio_codec": "pcm",
-        }
-        if self._opts.instruct:
-            form["instruct"] = self._opts.instruct
-        if self._opts.speed is not None:
-            form["speed"] = str(self._opts.speed)
-
-        data = aiohttp.FormData()
-        for key, value in form.items():
-            data.add_field(key, value)
-
-        try:
-            async with self._tts._ensure_session().post(
-                self._tts._chunks_url,
-                data=data,
-                headers={"Authorization": f"Bearer {self._tts._api_key}"},
-                timeout=aiohttp.ClientTimeout(total=self._pro_timeout()),
-            ) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    code, message = parse_error(body)
-                    raise APIStatusError(
-                        message=f"FonadaLabs TTS error [{code}]: {message}",
-                        status_code=resp.status,
-                        body=body,
-                    )
-                async for data_chunk in resp.content.iter_chunked(4096):
-                    output_emitter.push(data_chunk)
-        except asyncio.TimeoutError as e:
-            raise APITimeoutError("FonadaLabs TTS request timed out") from e
-        except aiohttp.ClientError as e:
-            raise APIConnectionError(f"FonadaLabs TTS connection failed: {e}") from e
-
     async def aclose(self) -> None:
         self._tts._streams.discard(self)
         await super().aclose()
@@ -574,12 +493,12 @@ class SynthesizeStream(tts.SynthesizeStream):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_tts_language(model: str, language: str) -> str:
-    supported = TTS_LANGUAGES[model]
-    code = resolve_language(language, supported, LANGUAGE_ALIASES.get(model))
+def _resolve_tts_language(language: str) -> str:
+    supported = KLONE_V3_FLASH_LANGUAGES
+    code = resolve_language(language, supported, FLASH_LANGUAGE_ALIASES)
     if code is None:
         raise ValueError(
-            f"Language {language!r} is not supported by {model}. "
+            f"Language {language!r} is not supported by klone_v3_flash. "
             f"Supported: {', '.join(f'{c} ({n})' for c, n in supported.items())}"
         )
     return code
@@ -596,12 +515,7 @@ def _validate_share_id(share_id: str) -> str:
 
 
 def _validate_instruct(instruct: str | None) -> str | None:
-    if not instruct:
-        return None
-    if len(instruct) > 500:
-        logger.warning("instruct is longer than 500 characters and will be truncated")
-        return instruct[:500]
-    return instruct
+    return instruct or None
 
 
 def _validate_num_step(num_step: int | None) -> int | None:

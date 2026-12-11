@@ -1,18 +1,19 @@
-"""FonadaLabs STT plugin for LiveKit — Kapture V3 REST implementation.
+"""FonadaLabs STT plugin for LiveKit — Kapture 3.1 REST implementation.
 
 The framework buffers each utterance with VAD and calls ``_recognize_impl``
 with the complete segment, which is sent as a WAV file to:
 
-    POST https://api.fonada.ai/v3/asr/transcribe
+    POST https://api.fonada.ai/v1/speech-to-text
     Authorization: Bearer <api_key>
-    multipart: file=<wav>, language_id=<code>
+    multipart: file=<wav>, model=kapture_v3_1, language=<code|auto>, mode=<native|codemix>
 
-Docs: https://fonadalabs.ai/docs/speech-to-text/kapture-v3
+Docs: https://fonadalabs.ai/docs/speech-to-text/kapture-v3-1
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 
 import aiohttp
@@ -32,22 +33,40 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 
 from ._utils import parse_error
 from .log import logger
-from .models import KAPTURE_LANGUAGES, STTLanguages, STTModels, resolve_language
+from .models import (
+    CODEMIX_LANGUAGES,
+    KAPTURE_LANGUAGES,
+    STTLanguages,
+    STTModels,
+    STTModes,
+    resolve_language,
+)
 
 FONADALABS_API_BASE_URL = "https://api.fonada.ai"
 
+_MAX_HOTWORDS = 500
+
 
 class STT(stt.STT):
-    """FonadaLabs Speech-to-Text plugin for LiveKit (Kapture V3 by default).
+    """FonadaLabs Speech-to-Text plugin for LiveKit (Kapture 3.1).
 
     Uses VAD-buffered (non-streaming) recognition: each complete utterance is
     transcribed with a single REST request.
 
     Args:
         api_key:      FonadaLabs API key (or ``FONADALABS_API_KEY`` env var).
-        model:        ``"v3"`` (Kapture V3, the default and only documented model).
-        language:     Language code or display name — ``"hi"``, ``"en"``,
-                      ``"Tamil"``, ... See :data:`~.models.KAPTURE_LANGUAGES`.
+        model:        ``"kapture_v3_1"`` (Kapture 3.1, the default and only model).
+        language:     Language code, display name or tag — ``"hi"``, ``"Tamil"``,
+                      ``"hi-IN"``, ... — or ``"auto"`` to detect it.
+                      See :data:`~.models.KAPTURE_LANGUAGES`.
+        mode:         ``"native"`` (default): every word in the language's own script.
+                      ``"codemix"``: English words stay in Latin script
+                      (Hindi, Tamil, Telugu and ``"auto"`` only).
+        hotwords:     Names or terms to favour when spoken (up to 500). Write them in
+                      the script they should appear in.
+        hotword_boost: How strongly to favour ``hotwords``, 0–20 (server default 3).
+                      Keep it near 3; high values distort the transcript.
+        fallback_language: Language to use when ``language="auto"`` is not confident.
         base_url:     Override the API base URL.
         http_session: Reuse an existing :class:`aiohttp.ClientSession`.
     """
@@ -55,9 +74,13 @@ class STT(stt.STT):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
-        model: STTModels | str = "v3",
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        model: STTModels | str = "kapture_v3_1",
         language: STTLanguages | str = "hi",
+        mode: STTModes | str = "native",
+        hotwords: NotGivenOr[list[str]] = NOT_GIVEN,
+        hotword_boost: NotGivenOr[float] = NOT_GIVEN,
+        fallback_language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
         base_url: str = FONADALABS_API_BASE_URL,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
@@ -68,42 +91,60 @@ class STT(stt.STT):
             )
         )
 
-        self._api_key = api_key or os.environ.get("FONADALABS_API_KEY")
-        if not self._api_key:
+        fonada_api_key = (
+            api_key if utils.is_given(api_key) else os.environ.get("FONADALABS_API_KEY")
+        )
+        if not fonada_api_key:
             raise ValueError(
                 "FonadaLabs API key is required. "
                 "Pass it directly or set the FONADALABS_API_KEY environment variable."
             )
+        self._api_key = fonada_api_key
 
-        if model != "v3":
-            raise ValueError(f"Unsupported STT model {model!r}. Supported: v3")
+        if model != "kapture_v3_1":
+            raise ValueError(f"Unsupported STT model {model!r}. Supported: kapture_v3_1")
         self._model = model
-        self._language = self._resolve_language(language)
-        self._url = f"{base_url.rstrip('/')}/{model}/asr/transcribe"
+        self._language = _resolve_stt_language(language)
+        self._mode = _validate_mode(mode, self._language)
+        self._hotwords = _validate_hotwords(hotwords if utils.is_given(hotwords) else None)
+        self._hotword_boost = _validate_hotword_boost(
+            hotword_boost if utils.is_given(hotword_boost) else None
+        )
+        self._fallback_language = _resolve_fallback_language(
+            fallback_language if utils.is_given(fallback_language) else None
+        )
+        self._url = f"{base_url.rstrip('/')}/v1/speech-to-text"
         self._session = http_session
 
     @property
     def model(self) -> str:
-        return f"kapture_{self._model}"
+        return self._model
 
     @property
     def provider(self) -> str:
         return "FonadaLabs"
 
-    def _resolve_language(self, language: str) -> str:
-        supported = KAPTURE_LANGUAGES
-        code = resolve_language(language, supported)
-        if code is None:
-            raise ValueError(
-                f"Language {language!r} is not supported by Kapture {self._model.upper()}. "
-                f"Supported: {', '.join(f'{c} ({n})' for c, n in supported.items())}"
-            )
-        return code
-
-    def update_options(self, *, language: NotGivenOr[STTLanguages | str] = NOT_GIVEN) -> None:
-        """Change the default recognition language for later utterances."""
-        if utils.is_given(language):
-            self._language = self._resolve_language(language)
+    def update_options(
+        self,
+        *,
+        language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
+        mode: NotGivenOr[STTModes | str] = NOT_GIVEN,
+        hotwords: NotGivenOr[list[str] | None] = NOT_GIVEN,
+        hotword_boost: NotGivenOr[float | None] = NOT_GIVEN,
+        fallback_language: NotGivenOr[STTLanguages | str | None] = NOT_GIVEN,
+    ) -> None:
+        """Change the recognition options for later utterances."""
+        new_language = _resolve_stt_language(language) if utils.is_given(language) else None
+        new_mode = mode if utils.is_given(mode) else self._mode
+        lang = new_language or self._language
+        self._mode = _validate_mode(new_mode, lang)
+        self._language = lang
+        if utils.is_given(hotwords):
+            self._hotwords = _validate_hotwords(hotwords)
+        if utils.is_given(hotword_boost):
+            self._hotword_boost = _validate_hotword_boost(hotword_boost)
+        if utils.is_given(fallback_language):
+            self._fallback_language = _resolve_fallback_language(fallback_language)
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None:
@@ -117,7 +158,9 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        lang = self._resolve_language(language) if utils.is_given(language) else self._language
+        lang = _resolve_stt_language(language) if utils.is_given(language) else self._language
+        # Code-mix is only valid for some languages; fall back to native for the rest.
+        mode = self._mode if self._mode == "native" or lang in CODEMIX_LANGUAGES else "native"
 
         combined = rtc.combine_audio_frames(buffer)
         wav_bytes = combined.to_wav_bytes()
@@ -125,7 +168,17 @@ class STT(stt.STT):
 
         form = aiohttp.FormData()
         form.add_field("file", wav_bytes, filename="audio.wav", content_type="audio/wav")
-        form.add_field("language_id", lang)
+        form.add_field("model", self._model)
+        form.add_field("language", lang)
+        form.add_field("mode", mode)
+        if self._hotwords:
+            form.add_field("hotwords", json.dumps(self._hotwords, ensure_ascii=False))
+            # The API refuses hotword_boost without hotwords.
+            if self._hotword_boost is not None:
+                form.add_field("hotword_boost", str(self._hotword_boost))
+        # The API refuses fallback_language unless language is "auto".
+        if lang == "auto" and self._fallback_language:
+            form.add_field("fallback_language", self._fallback_language)
 
         logger.debug(
             f"STT sending {len(wav_bytes)} WAV bytes ({duration:.2f}s, {combined.sample_rate}Hz)"
@@ -153,18 +206,67 @@ class STT(stt.STT):
             raise APIConnectionError(f"FonadaLabs STT connection failed: {e}") from e
 
         text = (data.get("text") or "").strip()
+        detected = data.get("language") or ("" if lang == "auto" else lang)
         processing_ms = data.get("processing_time_ms")
         # Never log the transcript itself: it is user speech.
         logger.debug(
             f"STT done: {len(text)} chars "
-            f"(lang={data.get('language')}, duration={data.get('audio_duration_s')}s"
+            f"(lang={detected}, source={data.get('language_source')}, "
+            f"duration={data.get('audio_duration_s')}s"
             f"{f', processing={processing_ms:.1f}ms' if processing_ms else ''})"
         )
 
         return stt.SpeechEvent(
             type=stt.SpeechEventType.FINAL_TRANSCRIPT,
-            request_id=data.get("job_id") or "",
-            alternatives=[
-                stt.SpeechData(language=LanguageCode(data.get("language") or lang), text=text)
-            ],
+            request_id=data.get("request_id") or data.get("job_id") or "",
+            alternatives=[stt.SpeechData(language=LanguageCode(detected), text=text)],
         )
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+
+
+def _resolve_stt_language(language: str) -> str:
+    if language.strip().lower() == "auto":
+        return "auto"
+    code = resolve_language(language, KAPTURE_LANGUAGES)
+    if code is None:
+        raise ValueError(
+            f"Language {language!r} is not supported by Kapture 3.1. Supported: auto, "
+            f"{', '.join(f'{c} ({n})' for c, n in KAPTURE_LANGUAGES.items())}"
+        )
+    return code
+
+
+def _resolve_fallback_language(language: str | None) -> str | None:
+    if not language:
+        return None
+    code = _resolve_stt_language(language)
+    if code == "auto":
+        raise ValueError("fallback_language must be a language, not 'auto'")
+    return code
+
+
+def _validate_hotword_boost(boost: float | None) -> float | None:
+    if boost is not None and not 0 <= boost <= 20:
+        raise ValueError("hotword_boost must be between 0 and 20")
+    return boost
+
+
+def _validate_mode(mode: str, language: str) -> str:
+    if mode not in ("native", "codemix"):
+        raise ValueError(f"Unsupported STT mode {mode!r}. Supported: native, codemix")
+    if mode == "codemix" and language not in CODEMIX_LANGUAGES:
+        raise ValueError(
+            f"mode='codemix' supports {', '.join(sorted(CODEMIX_LANGUAGES))}; got {language!r}"
+        )
+    return mode
+
+
+def _validate_hotwords(hotwords: list[str] | None) -> list[str]:
+    words = [w.strip() for w in hotwords or [] if w and w.strip()]
+    if len(words) > _MAX_HOTWORDS:
+        raise ValueError(f"At most {_MAX_HOTWORDS} hotwords are supported, got {len(words)}")
+    return words

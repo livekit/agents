@@ -1,16 +1,16 @@
 """FonadaLabs plugin for LiveKit Agents
 
-Text-to-Speech (Klone V2 Flash / Pro) and Speech-to-Text (Kapture V3)
+Text-to-Speech (Klone V3 Flash) and Speech-to-Text (Kapture 3.1)
 for Indian languages via the FonadaLabs API.
 See https://fonadalabs.ai/docs for more information.
 """
 
 from .models import (
     KAPTURE_LANGUAGES,
-    KLONE_V2_FLASH_LANGUAGES,
-    KLONE_V2_PRO_LANGUAGES,
+    KLONE_V3_FLASH_LANGUAGES,
     STTLanguages,
     STTModels,
+    STTModes,
     TTSFlashLanguages,
     TTSModels,
 )
@@ -20,12 +20,12 @@ from .version import __version__
 
 __all__ = [
     "KAPTURE_LANGUAGES",
-    "KLONE_V2_FLASH_LANGUAGES",
-    "KLONE_V2_PRO_LANGUAGES",
+    "KLONE_V3_FLASH_LANGUAGES",
     "STT",
     "TTS",
     "STTLanguages",
     "STTModels",
+    "STTModes",
     "SynthesizeStream",
     "TTSFlashLanguages",
     "TTSModels",
