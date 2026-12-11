@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import pytest
 
 from livekit import api, rtc
 from livekit.agents import APIConnectionError, APIStatusError, JobContext
-from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
+from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, _datastream_io as ds
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.plugins import akapulu
 from livekit.plugins.akapulu import avatar
@@ -237,3 +238,54 @@ async def test_start_without_job_or_http_context(
     )
     assert posts == ["https://akapulu.com/api/live-sessions/"]
     assert session.session_id == SESSION_ID
+
+
+async def test_aclose_unregisters_playback_handlers_while_room_stays_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(BaseAvatarSession, "start", AsyncMock())
+    monkeypatch.setattr(avatar, "get_job_context", lambda required=False: _job_context())
+    monkeypatch.setattr(ds.utils, "wait_for_participant", AsyncMock())
+    monkeypatch.setattr(ds.utils, "wait_for_track_publication", AsyncMock())
+    _http(monkeypatch, _Session(_Response(200, json.dumps({"session_id": SESSION_ID}))))
+
+    room = MagicMock()
+    room.name = "room"
+    room.isconnected.return_value = True
+    room.remote_participants = {}
+    room.local_participant._rpc_handlers = {}
+    registered: dict[str, object] = {}
+
+    def register(method: str, handler: object) -> None:
+        registered[method] = handler
+        room.local_participant._rpc_handlers[method] = handler
+
+    def unregister(method: str) -> None:
+        registered.pop(method, None)
+        room.local_participant._rpc_handlers.pop(method, None)
+
+    room.local_participant.register_rpc_method = register
+    room.local_participant.unregister_rpc_method = unregister
+
+    session = avatar.AvatarSession(avatar_id=AVATAR_ID, api_key="akapulu-key")
+    await session.start(
+        MagicMock(),
+        room,
+        livekit_url="wss://example.livekit.cloud",
+        livekit_api_key=LIVEKIT_API_KEY,
+        livekit_api_secret=LIVEKIT_API_SECRET,
+    )
+    await asyncio.sleep(0)
+    output = session._audio_output
+    assert output is not None
+    assert output._start_atask is not None
+    await output._start_atask
+    owner = room.local_participant
+    assert (owner, "Avatar") in ds.DataStreamAudioOutput._playback_finished_handlers
+    assert (owner, "Avatar") in ds.DataStreamAudioOutput._playback_started_handlers
+
+    await session.aclose()
+
+    assert (owner, "Avatar") not in ds.DataStreamAudioOutput._playback_finished_handlers
+    assert (owner, "Avatar") not in ds.DataStreamAudioOutput._playback_started_handlers
+    assert room.isconnected() is True
