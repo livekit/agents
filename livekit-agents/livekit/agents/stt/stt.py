@@ -445,6 +445,7 @@ class RecognizeStream(ABC):
         stt: STT,
         conn_options: APIConnectOptions,
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        num_channels: int = 1,
     ):
         """
         Args:
@@ -453,6 +454,8 @@ class RecognizeStream(ABC):
             If specified, the audio input will be automatically resampled to match
             the given sample rate before being processed for Speech-to-Text.
             If not provided (None), the input will retain its original sample rate.
+        num_channels : int, optional
+            The channel count the implementation reads from its input. Defaults to 1.
         """
         self._stt = stt
         self._conn_options = conn_options
@@ -472,6 +475,7 @@ class RecognizeStream(ABC):
         self._task.add_done_callback(lambda _: self._event_ch.close())
 
         self._needed_sr = sample_rate if is_given(sample_rate) else None
+        self._num_channels = num_channels
         self._pushed_sr = 0
         self._resampler: rtc.AudioResampler | None = None
 
@@ -801,6 +805,7 @@ class RecognizeStream(ABC):
                 self._resampler = rtc.AudioResampler(
                     frame.sample_rate,
                     self._needed_sr,
+                    num_channels=self._num_channels,
                     quality=rtc.AudioResamplerQuality.HIGH,
                 )
 

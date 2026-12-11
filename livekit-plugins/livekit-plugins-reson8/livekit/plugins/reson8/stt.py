@@ -644,7 +644,12 @@ class SpeechStream(stt.RecognizeStream):
         conn_options: APIConnectOptions,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.audio.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.audio.sample_rate,
+            num_channels=opts.audio.num_channels,
+        )
 
         self._opts = opts
         self._api_key = api_key

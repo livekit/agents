@@ -7,8 +7,10 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator
 
+import numpy as np
 import pytest
 
+from livekit import rtc
 from livekit.agents import APIConnectionError, APIStatusError
 from livekit.agents.stt import (
     STT,
@@ -516,5 +518,41 @@ async def test_local_events_do_not_reset_retry_budget(event_type: SpeechEventTyp
         stream._num_retries = 2
         await stream._metrics_monitor_task(events())
         assert stream._num_retries == 2
+    finally:
+        await stream.aclose()
+
+
+class _IdleStream(RecognizeStream):
+    """Leaves pushed audio queued in ``_input_ch`` for the test to read."""
+
+    async def _run(self) -> None:
+        await asyncio.Event().wait()
+
+
+def _queued_frames(stream: RecognizeStream) -> list[rtc.AudioFrame]:
+    frames = []
+    while not stream._input_ch.empty():
+        item = stream._input_ch.recv_nowait()
+        if isinstance(item, rtc.AudioFrame):
+            frames.append(item)
+    return frames
+
+
+async def test_resampler_keeps_the_declared_channels() -> None:
+    """A stream that reads two channels gets both, resampled at their real duration."""
+    stream = _IdleStream(
+        stt=_DummySTT(),
+        conn_options=DEFAULT_API_CONNECT_OPTIONS,
+        sample_rate=16000,
+        num_channels=2,
+    )
+    try:
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), 2400)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {2}
+        assert sum(f.samples_per_channel for f in frames) == 800
     finally:
         await stream.aclose()
