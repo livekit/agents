@@ -68,6 +68,7 @@ UNARY_MODELS: frozenset[str] = frozenset({"gemini-transcribe-1"})
 
 # Vertex serves these models in the "us" and "eu" multi-regions, not in "global";
 # gemini-3.5-transcribe-live is also served in "global", which stays the default.
+# https://docs.cloud.google.com/gemini/platform/models/gemini/transcribe-1#regional-availability
 US_EU_MODELS: frozenset[str] = frozenset({"gemini-transcribe-1", "gemini-transcribe-live-1"})
 
 # Diarization covers at most 15 minutes per request. Plain transcription and word
