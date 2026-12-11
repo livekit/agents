@@ -22,7 +22,7 @@ from livekit.agents.inference.tts import (
     _normalize_fallback,
     _parse_model_string,
 )
-from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+from livekit.agents.types import NOT_GIVEN, USERDATA_TIMED_TRANSCRIPT, NotGivenOr
 
 pytestmark = pytest.mark.unit
 
@@ -608,6 +608,66 @@ async def _speak(tts: TTS, text: str) -> float:
         stream.push_text(text)
         stream.end_input()
         return sum([event.frame.duration async for event in stream])
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("model", "voice_override", "expected_voice"),
+    [
+        ("cartesia/sonic-3:embedded", NOT_GIVEN, "embedded"),
+        ("cartesia/sonic-3:embedded", "explicit", "explicit"),
+        ("cartesia/sonic-3", NOT_GIVEN, "original"),
+        ("cartesia/sonic-3:", NOT_GIVEN, None),
+        ("cartesia/sonic-3:embedded", "", None),
+    ],
+    ids=["embedded", "explicit", "bare", "empty-suffix", "empty-override"],
+)
+async def test_updated_model_and_voice_reach_the_gateway(
+    model: NotGivenOr[str], voice_override: NotGivenOr[str], expected_voice: str | None
+) -> None:
+    gateway = _Gateway()
+    tts = _make_tts("deepgram/aura-2", voice="original", http_session=gateway)
+    expected_config = {"model": "cartesia/sonic-3"}
+    if expected_voice is not None:
+        expected_config["voice"] = expected_voice
+
+    try:
+        tts.update_options(model=model, voice=voice_override)
+        await _speak(tts, "Hello there.")
+
+        (socket,) = gateway.sockets
+        packets = [p for p in socket.sent if p["type"] == "input_transcript"]
+        assert [p["generation_config"] for p in packets] == [expected_config]
+        assert tts.model == expected_config["model"]
+    finally:
+        await tts.aclose()
+
+
+def test_update_options_warns_when_explicit_voice_overrides_model_suffix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tts = _make_tts()
+    model = "cartesia/sonic-3:embedded"
+
+    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
+        tts.update_options(model=model)
+        assert not caplog.records
+        tts.update_options(model=model, voice="explicit")
+
+    assert caplog.record_tuples == [
+        (
+            "livekit.agents",
+            logging.WARNING,
+            "ignoring model voice suffix because an explicit voice was provided",
+        )
+    ]
+
+
+def test_provider_only_model_update_refreshes_alignment_and_markup() -> None:
+    tts = _make_tts("deepgram/aura-2")
+    tts.update_options(model="cartesia:embedded", extra_kwargs={"add_timestamps": True})
+    assert (tts.capabilities.aligned_transcript, tts.markup._provider_key()) == (True, "cartesia")
+    assert tts.model == "cartesia"
 
 
 async def _until(condition: Any) -> None:
