@@ -1772,3 +1772,29 @@ async def test_modern_stream_still_published_when_legacy_is_skipped() -> None:
 
     assert "".join(writer.chunks) == "hello"
     assert room.local_participant.publish_transcription.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_connect_channels, stream_channels", [(2, 1), (1, 2)])
+async def test_pre_connect_audio_takes_the_stream_channel_count(
+    pre_connect_channels: int, stream_channels: int
+) -> None:
+    """Pre-connect audio is converted to the stream's channel count, at its real duration."""
+    audio_input = _ParticipantAudioInputStream(
+        _FakeRoom(),
+        sample_rate=24000,
+        num_channels=stream_channels,
+        noise_cancellation=None,
+        auto_gain_control=False,
+        pre_connect_audio_handler=None,
+    )
+    frame = rtc.AudioFrame(
+        b"\x00\x00" * 4800 * pre_connect_channels, 48000, pre_connect_channels, 4800
+    )
+    try:
+        out = list(audio_input._resample_frames([frame]))
+    finally:
+        await audio_input.aclose()
+
+    assert {f.num_channels for f in out} == {stream_channels}
+    assert sum(f.samples_per_channel for f in out) == 2400
