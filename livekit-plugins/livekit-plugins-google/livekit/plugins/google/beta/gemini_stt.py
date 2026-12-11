@@ -908,13 +908,23 @@ class RecognizeStream(stt.RecognizeStream):
                                 self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
                                 self._speech_has_final = True
                                 self._awaiting_late_final = False
-                                if not self._explicit_activity:
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
                                     self._stop_speaking()
                                 lang = default_lang
                             elif not text:
                                 # an unchanged document: the edit was discarded, so only the
                                 # spoken instruction is cleared
                                 self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
+                                    self._stop_speaking()
                         if text:
                             pending_interim = ""
                             if not self._awaiting_late_final:
@@ -922,7 +932,10 @@ class RecognizeStream(stt.RecognizeStream):
                             self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
                             self._speech_has_final = True
                             self._awaiting_late_final = False
-                            if not self._explicit_activity:
+                            if (
+                                not self._explicit_activity
+                                and va_type != types.VoiceActivityType.ACTIVITY_END
+                            ):
                                 self._stop_speaking()
                             lang = default_lang
 

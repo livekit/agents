@@ -1408,3 +1408,62 @@ async def test_late_final_after_activity_end_and_turn_complete_commits_single_tu
     assert committed_turns == ["Hello there."]
     assert user_states.count("speaking") == 1
     assert user_states[-1] == "listening"
+
+
+@pytest.mark.asyncio
+async def test_combined_final_and_activity_end_without_activity_start_preserves_offset() -> None:
+    """When a transcript-only turn ends with a combined final + ACTIVITY_END,
+    the audio_offset on ACTIVITY_END is preserved on END_OF_SPEECH."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hi"))),
+            _Message(
+                _ServerContent(input_transcription=_Transcription("Hi.")),
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="1.250s"
+                ),
+            ),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(1.25)
+
+
+@pytest.mark.asyncio
+async def test_smart_unchanged_document_consumes_pending_final_state() -> None:
+    """In smart mode, an unchanged-document final after ACTIVITY_END must clear
+    pending-final state so a subsequent transcript-only turn emits speech boundaries."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hello"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            _Message(_ServerContent(turn_complete=True)),
+            # Discarded edit: ACTIVITY_END precedes unchanged-document final
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("undo that"))),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(_ServerContent(turn_complete=True)),
+            # Following transcript-only turn must still emit START/END_OF_SPEECH
+            _Message(_ServerContent(input_transcription=_Transcription("Hello. Add a reminder."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ],
+        mode="smart",
+    )
+
+    assert _speech_types(events).count(stt.SpeechEventType.START_OF_SPEECH) == 3
+    assert _speech_types(events).count(stt.SpeechEventType.END_OF_SPEECH) == 3
