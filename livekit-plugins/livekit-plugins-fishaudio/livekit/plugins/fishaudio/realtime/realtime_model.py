@@ -6,7 +6,8 @@ this builds on the OpenAI plugin and overrides where the two differ:
 - Fish Audio settings travel in a ``fish`` block on ``session.update``, and the server
   ignores the OpenAI settings it has no use for.
 - A tool result continues the reply by itself, with no ``response.create`` after it. That
-  next response can start before the one that called the tool has finished speaking.
+  next response can start before the one that called the tool has finished speaking, and
+  before the tool has returned.
 - ``previous_item_id`` is always null: a new item goes at the end of the conversation.
 - Call ids are longer than OpenAI's 32 characters and must be sent back unchanged.
 - The server cuts an interrupted reply itself, and cannot delete one that is in progress.
@@ -176,6 +177,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._active_response_id: str | None = None
         self._deferred_response_ids: set[str] = set()
         self._deferred_events: list[tuple[Callable[[Any], None], Any]] = []
+        # the tool calls the server is still waiting on a result for
+        self._pending_call_ids: set[str] = set()
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("openai_server_event_received", self._on_fish_server_event)
 
@@ -185,6 +188,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._active_response_id = None
         self._deferred_response_ids = set()
         self._deferred_events = []
+        self._pending_call_ids = set()
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         try:
@@ -276,7 +280,17 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 # the base shortens call ids to OpenAI's 32 characters; the server's are
                 # longer, and a tool result must name its call exactly
                 event.item.call_id = chat_item.call_id  # type: ignore[union-attr]
+            if chat_item.type == "function_call_output":
+                self._pending_call_ids.discard(chat_item.call_id)
         return events
+
+    async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
+        try:
+            await super().update_chat_ctx(chat_ctx)
+        finally:
+            if self._active_response_id is None and not self._pending_call_ids:
+                # the tool results are sent: the reply that was waiting for them can start
+                self._replay_deferred()
 
     def truncate(
         self,
@@ -318,9 +332,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         response_id = event.response.id
-        if self._active_response_id is not None and response_id is not None:
+        held = self._active_response_id is not None or len(self._pending_call_ids) > 0
+        if held and response_id is not None:
             # the reply to a tool result can start while the reply that called the tool is
-            # still being spoken; the base tracks one response, so this one waits its turn
+            # still being spoken, and before the tool has returned. The base tracks one
+            # response, and the session sends tool results only once nothing is speaking,
+            # so this one waits for both.
             self._deferred_response_ids.add(response_id)
             self._deferred_events.append((self._handle_response_created, event))
             return
@@ -356,9 +373,18 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def _handle_response_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
         if self._defer(event.response_id, self._handle_response_output_item_done, event):
             return
+        if event.item.type == "function_call" and event.item.call_id:
+            self._pending_call_ids.add(event.item.call_id)
         super()._handle_response_output_item_done(event)
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
+        response_id = event.response.id
+        waiting_on_tools = self._active_response_id is None and len(self._pending_call_ids) > 0
+        if waiting_on_tools and response_id in self._deferred_response_ids:
+            # the server finished a held response without the tool results, so it was not
+            # waiting for them
+            self._pending_call_ids = set()
+            self._replay_deferred()
         if self._defer(event.response.id, self._handle_response_done, event):
             return
         try:

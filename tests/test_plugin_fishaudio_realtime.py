@@ -434,6 +434,64 @@ async def test_reply_nobody_heard_is_left_for_the_server_to_cut(open_session: An
     assert _queued(session) == []
 
 
+async def test_response_that_starts_before_the_tool_result_waits_for_it(
+    open_session: Any,
+) -> None:
+    # the server starts the next response before the tool has returned; the session sends
+    # tool results only once nothing is speaking, so that response must not start yet
+    session = open_session()
+    _queued(session)
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+    call_id = "call_0532b63ae73d4a468bb2527320e72d0b"
+    call = {
+        "id": "item_call",
+        "type": "function_call",
+        "call_id": call_id,
+        "name": "get_weather",
+        "arguments": "{}",
+    }
+    done = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": done})
+    _server_event(
+        session,
+        {
+            "type": "response.output_item.done",
+            "event_id": "evt",
+            "response_id": "resp_1",
+            "output_index": 0,
+            "item": call,
+        },
+    )
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": done})
+    for event in _reply_events("resp_2", "item_reply")[:3]:
+        _server_event(session, event)
+
+    assert len(generations) == 1
+
+    chat_ctx = llm.ChatContext.empty()
+    chat_ctx.items.append(
+        llm.FunctionCallOutput(
+            id="item_result", call_id=call_id, name="get_weather", output="sunny", is_error=False
+        )
+    )
+    update = asyncio.create_task(session.update_chat_ctx(chat_ctx))
+    await asyncio.sleep(0)
+    sent = _queued(session)[0]
+    added = {
+        "type": "conversation.item.added",
+        "event_id": "evt",
+        "item": sent["item"],
+        "previous_item_id": None,
+    }
+    _server_event(session, added)
+    await asyncio.wait_for(update, timeout=1.0)
+
+    assert len(generations) == 2
+    assert generations[1].response_id == "resp_2"
+
+
 async def test_response_that_starts_early_waits_for_the_one_being_spoken(
     open_session: Any,
 ) -> None:
