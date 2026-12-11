@@ -872,7 +872,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._http_session = aiohttp.ClientSession(
                 proxy=self._http_proxy or None,
                 connector=aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
-                request_class=http_context._NoProxyClientRequest,
+                request_class=http_context._NoProxyAwareClientRequest,
             )
             if self._ws_url:
                 self._api = api.LiveKitAPI(

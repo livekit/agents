@@ -5,9 +5,9 @@ import contextvars
 import functools
 import os
 import ssl
-import urllib.request
 from collections.abc import AsyncIterator, Callable
 from typing import Any
+from urllib.request import proxy_bypass_environment  # type: ignore[attr-defined]
 
 import aiohttp
 import certifi
@@ -75,30 +75,12 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
-def _bypasses_proxy(url: URL) -> bool:
-    # with NO_PROXY set, proxy_bypass reads only the environment, never the OS proxy settings
-    no_proxy = os.environ.get("no_proxy") or os.environ.get("NO_PROXY")
-    host = url.host
-    if not (no_proxy and host):
-        return False
-    if urllib.request.proxy_bypass(host):
-        return True
-    # rules with a port, and bracketed IPv6 rules, only match a host:port candidate
-    bracketed = f"[{host}]" if ":" in host else host
-    return url.port is not None and bool(urllib.request.proxy_bypass(f"{bracketed}:{url.port}"))
+class _NoProxyAwareClientRequest(aiohttp.ClientRequest):
+    """Applies NO_PROXY to the session's explicit proxy, as aiohttp does only with trust_env."""
 
-
-class _NoProxyClientRequest(aiohttp.ClientRequest):
-    """Sends hosts listed in NO_PROXY direct, also when the session was given a proxy.
-
-    aiohttp applies NO_PROXY only to a proxy it reads from the environment itself, while the
-    worker resolves HTTPS_PROXY / HTTP_PROXY once and hands the result to its sessions.
-    """
-
-    # the rest is passed through as given, so a change to aiohttp's other parameters can't
-    # break requests
     def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
-        if proxy is not None and _bypasses_proxy(self.url):
+        host = self.url.host
+        if proxy is not None and host and proxy_bypass_environment(host):
             proxy = None
         super().update_proxy(proxy, *args, **kwargs)
 
@@ -124,7 +106,7 @@ def _new_session_ctx() -> _ClientFactory:
                 ssl=_create_ssl_context(),
             )
             g_session = aiohttp.ClientSession(
-                proxy=http_proxy, connector=connector, request_class=_NoProxyClientRequest
+                proxy=http_proxy, connector=connector, request_class=_NoProxyAwareClientRequest
             )
         return g_session
 
