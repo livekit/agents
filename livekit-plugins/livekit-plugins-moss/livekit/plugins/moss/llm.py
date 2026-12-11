@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 
-from livekit.agents.llm import ToolChoice
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.plugins.openai import LLM as OpenAILLM
@@ -34,21 +33,14 @@ class LLM(OpenAILLM):
         project_id: NotGivenOr[str] = NOT_GIVEN,
         project_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: str = MOSS_BASE_URL,
-        temperature: NotGivenOr[float] = NOT_GIVEN,
-        top_p: NotGivenOr[float] = NOT_GIVEN,
-        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
-        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
-        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
     ) -> None:
-        """Create an LLM that answers through Moss Inference.
-
-        When retrieval is on in the project's settings, Moss searches the project's indexes
-        before the model answers and adds what it finds to the prompt.
+        """Create a new instance of Moss Inference LLM.
 
         Args:
-            model: Moss model to answer with.
+            model: Moss Inference model to answer with.
             project_id: Moss project ID. Defaults to the ``MOSS_PROJECT_ID`` environment variable.
             project_key: Moss project key. Defaults to the ``MOSS_PROJECT_KEY`` environment variable.
+            base_url: Moss Inference endpoint.
         """
         project_id = _credential(project_id, "MOSS_PROJECT_ID")
         project_key = _credential(project_key, "MOSS_PROJECT_KEY")
@@ -62,11 +54,6 @@ class LLM(OpenAILLM):
             model=model,
             api_key=f"{project_id}:{project_key}",
             base_url=base_url,
-            temperature=temperature,
-            top_p=top_p,
-            parallel_tool_calls=parallel_tool_calls,
-            tool_choice=tool_choice,
-            max_completion_tokens=max_completion_tokens,
         )
 
     @property
