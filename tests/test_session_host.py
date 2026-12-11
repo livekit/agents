@@ -332,6 +332,28 @@ class TestRoomSessionTransport:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_a_host_whose_transport_failed_to_start_can_start_again() -> None:
+    """Else it counts as started, with no writer: nothing would ever reach clients."""
+    transport = InMemoryTransport()
+    real_start = transport.start
+    transport.start = AsyncMock(side_effect=ConnectionError("refused"))  # type: ignore[method-assign]
+    host = SessionHost(transport)
+    with pytest.raises(ConnectionError):
+        await host.start()
+
+    transport.start = real_start  # type: ignore[method-assign]
+    await host.start()
+    host._on_agent_state_changed(
+        AgentStateChangedEvent(
+            type="agent_state_changed", old_state="idle", new_state="listening", created_at=1.0
+        )
+    )
+    await asyncio.sleep(0.1)
+    await host.aclose()
+    assert len(transport.sent) == 1
+
+
 class TestSessionHostEvents:
     @pytest.fixture
     def transport(self) -> InMemoryTransport:

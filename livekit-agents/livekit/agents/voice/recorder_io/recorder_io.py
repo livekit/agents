@@ -231,7 +231,17 @@ class RecorderIO:
             thread = threading.Thread(
                 target=self._encode_thread, daemon=True, name="recorder_io_encode_thread"
             )
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                # no encoder thread will resolve _close_fut, so aclose() would wait forever:
+                # leave the recorder not started instead, before anything can be cancelled
+                self._started = False
+                self._output_path = None
+                self._t0 = None
+                write_atask, self._write_atask = self._write_atask, None
+                await utils.aio.cancel_and_wait(write_atask)
+                raise
 
     async def aclose(self) -> None:
         async with self._lock:

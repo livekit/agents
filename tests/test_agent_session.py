@@ -32,6 +32,7 @@ from livekit.agents import (
     TurnHandlingOptions,
     UserInputTranscribedEvent,
     UserStateChangedEvent,
+    cli,
     function_tool,
     inference,
     vad,
@@ -3125,3 +3126,104 @@ async def test_start_refuses_capture_run_while_a_run_is_pending_before_setting_u
     assert session._session_span is None
     assert session._session_ctx_token is None
     assert session._global_run_state is pending
+
+
+async def test_a_restart_refused_before_setting_up_leaves_the_last_runs_context_alone() -> None:
+    """A closed session keeps its last token until a restart replaces it: a restart refused
+    before that point has nothing of its own to detach."""
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    await session.start(Agent(instructions="hi"))
+    await session.aclose()
+    token = session._session_ctx_token
+    assert token is not None
+
+    session._global_run_state = RunResult(output_type=None, session=session)
+    with pytest.raises(RuntimeError, match="nested runs are not supported"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert session._session_ctx_token is token
+    session._global_run_state = None
+
+
+async def test_a_run_that_fails_after_start_leaves_the_session_running() -> None:
+    """start(capture_run=True) waits for its run after the session has started: the caller
+    giving up on that wait (e.g. a timeout) is no failed start, so nothing is rolled back."""
+    on_enter_entered = asyncio.Event()
+    release_on_enter = asyncio.Event()
+
+    class SlowOnEnter(Agent):
+        async def on_enter(self) -> None:
+            on_enter_entered.set()
+            await release_on_enter.wait()
+
+    session = AgentSession(llm=FakeRealtimeModel())
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                session.start(SlowOnEnter(instructions="hi"), capture_run=True), timeout=1.0
+            )
+        assert on_enter_entered.is_set()
+
+        assert session._started
+        assert not session._start_failed
+        assert session._activity is not None
+        # the rollback would have ended and dropped these
+        assert session._session_span is not None
+        assert session._session_ctx_token is not None
+        assert session._root_span_context is not None
+    finally:
+        release_on_enter.set()
+        await asyncio.wait_for(session.aclose(), timeout=5.0)
+
+
+async def test_the_next_primary_does_not_send_clients_the_events_of_a_failed_start() -> None:
+    """The job's session host outlives a failed start, and only starts sending with the next
+    primary: what the failed one queued (e.g. its handoff) must not reach clients then."""
+    from .test_session_host import InMemoryTransport
+
+    class FailedAgent(Agent):
+        pass
+
+    class FreshAgent(Agent):
+        pass
+
+    transport = InMemoryTransport()
+    console = SimpleNamespace(
+        enabled=True,
+        io_acquired=False,
+        record=False,
+        acquire_io=lambda **_: None,
+        _tcp_transport=transport,
+        _tcp_audio_input=None,
+        _tcp_audio_output=None,
+    )
+    job_ctx = MagicMock()
+    job_ctx._primary_agent_session = None
+    job_ctx._session_host = None
+    job_ctx._redaction_enabled = False
+    job_ctx.job.enable_recording = False
+
+    with (
+        patch("livekit.agents.voice.agent_session.get_job_context", return_value=job_ctx),
+        patch.object(cli.AgentsConsole, "get_instance", return_value=console),
+    ):
+        model = FakeRealtimeModel()
+        model.bring_up_error = RuntimeError("cannot start")
+        failed = AgentSession(llm=model)
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await failed.start(FailedAgent(instructions="hi"))
+        assert job_ctx._session_host is not None
+
+        model.bring_up_error = None
+        fresh = AgentSession(llm=model)
+        await fresh.start(FreshAgent(instructions="hi"))
+        await asyncio.sleep(0.1)
+        await fresh.aclose()
+        await job_ctx._session_host.aclose()
+
+    handoffs = [
+        msg.event.conversation_item_added.item.agent_handoff.new_agent_id
+        for msg in transport.sent
+        if msg.event.conversation_item_added.item.HasField("agent_handoff")
+    ]
+    assert handoffs == ["fresh_agent"]

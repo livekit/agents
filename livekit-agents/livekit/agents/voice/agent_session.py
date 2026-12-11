@@ -5,7 +5,7 @@ import contextlib
 import copy
 import json
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from contextvars import Token
 from dataclasses import dataclass
@@ -285,6 +285,17 @@ DEFAULT_EXPRESSIVE_OPTIONS: ExpressiveOptions = ExpressiveOptions(
     ),
     speech_steering=DEFAULT_SPEECH_STEERING_OPTIONS,
 )
+
+
+async def _aclose_after_failed_start(name: str, aclose: Callable[[], Awaitable[None]]) -> None:
+    # logged, not raised: the start's own error is the one its caller needs
+    try:
+        await aclose()
+    except Exception:
+        logger.exception(
+            "failed to close part of a failed AgentSession.start(); it may stay open",
+            extra={"part": name},
+        )
 
 
 def _append_instructions(template: Instructions | str, extra: str) -> Instructions:
@@ -733,6 +744,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._session_transport_audio_output: TcpAudioOutput | None = None
         self._session_host: SessionHost | None = None
         self._owns_session_host = False
+        # set by a start that rolled back: it stays the job's primary, for the job's session
+        # report, until another session starts and takes the designation over
+        self._start_failed = False
 
         self._agent: Agent | None = None
         self._activity: AgentActivity | None = None
@@ -975,7 +989,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             room_output_options: Options for the room output
             record: Whether to record the audio, transcripts, traces, or logs
         """
-        async with self._lock:
+        async with self._lock, self._on_failed_start():
             if self._started:
                 return None
 
@@ -1001,12 +1015,25 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 self._opts.recording_options["audio"] = False
 
             is_primary = True
-            # a failed start gives back the primary designation only if it took it
-            took_primary = False
+            self._start_failed = False
             if job_ctx:
-                # set the primary session
-                if job_ctx._primary_agent_session is None or job_ctx._primary_agent_session is self:
-                    took_primary = job_ctx._primary_agent_session is None
+                # set the primary session; one whose start failed gives way to this one
+                primary = job_ctx._primary_agent_session
+                if primary is None or primary is self or primary._start_failed:
+                    if (
+                        primary is not None
+                        and primary is not self
+                        and job_ctx._recording_initialized
+                        and primary._opts.recording_options != self._opts.recording_options
+                    ):
+                        logger.warning(
+                            "taking over as primary from a session whose start failed: the job "
+                            "keeps the recording that session set up, not this one's `record`",
+                            extra={
+                                "job_recording_options": primary._opts.recording_options,
+                                "ignored_recording_options": self._opts.recording_options,
+                            },
+                        )
                     job_ctx._primary_agent_session = self
                 else:
                     is_primary = False
@@ -1228,48 +1255,46 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if isinstance(e, Exception):
                     trace_utils.record_exception(session_start_span, e)
                 # aclose skips a session that never started, so a failed start closes what it
-                # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers.
+                # What needs no await goes first, and each close is on its own, so one that
+                # raises does not leave the rest open
                 (
                     self.input.audio,
                     self.input.video,
                     self.output.audio,
                     self.output.transcription,
                 ) = kept_io
-                if self._activity is not None:
-                    await self._activity.aclose()
-                    self._activity = None
-                if self._session_host is not None:
-                    if self._session_host.session is self:
-                        self._session_host.unregister_session()
-                    if self._owns_session_host:
-                        await self._session_host.aclose()
-                    self._session_host = None
-                if self._room_io is not None:
-                    await self._room_io.aclose()
-                    self._room_io = None
-                if self._ivr_activity is not None:
-                    ivr_tools = self._ivr_activity.tools
-                    self._tools[:] = [t for t in self._tools if t not in ivr_tools]
-                    await self._ivr_activity.aclose()
-                    self._ivr_activity = None
-                if self._recorder_io is not None:
-                    await self._recorder_io.aclose()
-                    self._recorder_io = None
                 # the run would never complete, and would refuse the next run or capture_run;
                 # no caller holds it, so it is cancelled rather than failed with e
                 if run_state is not None:
+                    # also marks an error the run already holds as read (Future.cancel)
                     run_state._done_fut.cancel()
                     if self._global_run_state is run_state:
                         self._global_run_state = None
-                if job_ctx and took_primary and job_ctx._primary_agent_session is self:
-                    # else a new session in this job would not be primary
-                    job_ctx._primary_agent_session = None
-                if self._session_ctx_token is not None:
-                    otel_context.detach(self._session_ctx_token)
-                    self._session_ctx_token = None
-                if self._session_span is not None:
-                    self._session_span.end()
-                    self._session_span = None
+                failed_activity, self._activity = self._activity, None
+                failed_host, self._session_host = self._session_host, None
+                failed_room_io, self._room_io = self._room_io, None
+                failed_ivr, self._ivr_activity = self._ivr_activity, None
+                failed_recorder, self._recorder_io = self._recorder_io, None
+                if failed_host is not None and failed_host.session is self:
+                    failed_host.unregister_session()
+                    # a job-owned host outlives this start: the next primary must not
+                    # send clients the events (e.g. a handoff) of this failed one
+                    failed_host.discard_unsent_events()
+                if failed_ivr is not None:
+                    ivr_tools = failed_ivr.tools
+                    self._tools[:] = [t for t in self._tools if t not in ivr_tools]
+
+                if failed_activity is not None:
+                    await _aclose_after_failed_start("agent activity", failed_activity.aclose)
+                if failed_host is not None and self._owns_session_host:
+                    await _aclose_after_failed_start("session host", failed_host.aclose)
+                if failed_room_io is not None:
+                    await _aclose_after_failed_start("room io", failed_room_io.aclose)
+                if failed_ivr is not None:
+                    await _aclose_after_failed_start("ivr detection", failed_ivr.aclose)
+                if failed_recorder is not None:
+                    await _aclose_after_failed_start("recorder", failed_recorder.aclose)
                 raise
             finally:
                 session_start_span.end()
@@ -1350,6 +1375,33 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 await run_state
 
             return run_state
+
+    @contextlib.asynccontextmanager
+    async def _on_failed_start(self) -> AsyncIterator[None]:
+        # a restarted session still holds its last run's token and span until start() replaces
+        # them: a start refused before that must leave them alone
+        token_before, span_before = self._session_ctx_token, self._session_span
+        try:
+            yield
+        except BaseException:
+            if self._started:
+                # start() had succeeded: it fails only while waiting on its captured run
+                # (e.g. the caller timing out), which leaves the session running
+                raise
+            # however start() failed, even before it set anything up to roll back: the next
+            # session to start takes the primary designation over, and the trace and the
+            # caller's context hold nothing of the attempt. The job's primary keeps this one
+            # until then, so the job still reports it
+            self._start_failed = True
+            self._root_span_context = None
+            if self._session_ctx_token not in (None, token_before):
+                otel_context.detach(self._session_ctx_token)
+                self._session_ctx_token = None
+            if self._session_span not in (None, span_before):
+                # after session_start, its child, which start() ends on its way out
+                self._session_span.end()
+                self._session_span = None
+            raise
 
     def _attach_session_host(
         self, make_host: Callable[[], SessionHost], *, room: rtc.Room | None = None

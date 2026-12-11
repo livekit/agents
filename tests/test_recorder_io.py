@@ -685,6 +685,31 @@ async def test_a_failed_encoder_setup_does_not_hang_close(tmp_path: Path) -> Non
     await asyncio.wait_for(recorder.aclose(), timeout=5)
 
 
+async def test_an_encoder_thread_that_cannot_start_leaves_the_recorder_closable(
+    tmp_path: Path,
+) -> None:
+    """No thread exists to resolve the close, so a start that fails must not count as one."""
+    recorder = RecorderIO(agent_session=MagicMock(), sample_rate=RATE)
+    recorder.record_input(_Source())
+    recorder.record_output(_Sink())
+    with (
+        patch.object(
+            recorder_module.threading.Thread,
+            "start",
+            side_effect=RuntimeError("can't start new thread"),
+        ),
+        pytest.raises(RuntimeError, match="can't start new thread"),
+    ):
+        await recorder.start(output_path=tmp_path / "audio.ogg")
+
+    assert recorder._write_atask is None
+    # nor does it report a recording that never existed
+    assert not recorder.recording
+    assert recorder.output_path is None
+    assert recorder.recording_started_at is None
+    await asyncio.wait_for(recorder.aclose(), timeout=1)
+
+
 async def test_a_failed_encoder_stops_buffering_audio(tmp_path: Path) -> None:
     """Nothing drains the queue once the encode thread has exited."""
     recorder, audio_in, source, audio_out = await _start_unwritable(tmp_path)
