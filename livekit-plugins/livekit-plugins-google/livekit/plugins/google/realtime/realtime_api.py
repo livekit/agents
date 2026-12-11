@@ -651,6 +651,12 @@ class RealtimeSession(llm.RealtimeSession):
         # means we're draining that turn's trailing events (which have no generation to attach
         # to). reset when the next generation starts.
         self._rejected_tool_calls = 0
+        # above MINIMAL thinking, gemini-4-live answers in background reasoning mode: one
+        # reply spans several server turns (e.g. a spoken filler with a tool call, then the
+        # answer), each ending with turn_complete. interaction_status on turn_complete says
+        # whether the reply is still going. while it is, a new generation is a later turn of
+        # the same reply, not the user starting to speak, so it must not interrupt playout.
+        self._interaction_in_progress = False
         # call ids we made up for tool calls the server sent without one; their responses must
         # not carry an id, since the server never issued it. kept for the session's lifetime: a
         # resumption can replay a response long after it was first queued
@@ -1115,6 +1121,12 @@ class RealtimeSession(llm.RealtimeSession):
             == types.ActivityHandling.NO_INTERRUPTION
         ):
             return
+        if self._manual_activity_detection:
+            # start_user_activity() sends activity_start, which ends the reply on the server
+            self._interaction_in_progress = False
+        # with automatic detection nothing is sent, so the server keeps the reply going and
+        # its later turns must still not interrupt. if the user did speak, the server's
+        # `interrupted` or input transcription ends the reply instead
         self.start_user_activity()
 
     def truncate(
@@ -1182,6 +1194,8 @@ class RealtimeSession(llm.RealtimeSession):
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
+                    if self._session_resumption_handle is None:
+                        self._interaction_in_progress = False
                     logger.info(
                         "connected to Gemini Realtime API",
                         extra={"session_id": self._session_id},
@@ -1527,6 +1541,7 @@ class RealtimeSession(llm.RealtimeSession):
                             # 2) the generation is not started (interrupted -> turn_complete)
                             # for both cases, we interrupt the agent if there is no pending generation from `generate_reply`
                             # for the second case, the pending generation will be stopped by `turn_complete` event coming later
+                            self._interaction_in_progress = False
                             if not self._pending_generation_fut:
                                 self._handle_input_speech_started()
 
@@ -1539,6 +1554,11 @@ class RealtimeSession(llm.RealtimeSession):
                                     logger.debug("ignoring empty server content")
 
                         if self._is_new_generation(response):
+                            if (sc := response.server_content) and (
+                                sc.input_transcription and sc.input_transcription.text
+                            ):
+                                # the user spoke: a new turn, not a later turn of the reply
+                                self._interaction_in_progress = False
                             self._start_new_generation()
                             if lk_google_debug:
                                 logger.debug("started a Gemini generation")
@@ -1561,6 +1581,7 @@ class RealtimeSession(llm.RealtimeSession):
 
                     if response.server_content:
                         self._handle_server_content(response.server_content)
+                        self._update_interaction_status(response.server_content)
                     if response.tool_call:
                         self._handle_tool_calls(response.tool_call)
                     if response.tool_call_cancellation:
@@ -1695,9 +1716,10 @@ class RealtimeSession(llm.RealtimeSession):
             generation_event.user_initiated = True
             self._pending_generation_fut.set_result(generation_event)
             self._pending_generation_fut = None
-        else:
+        elif not self._interaction_in_progress:
             # emit input_speech_started event before starting an agent initiated generation
-            # to interrupt the previous audio playout if any
+            # to interrupt the previous audio playout if any. skipped for a later turn of a
+            # reply that is still in progress, whose earlier turns are this reply's own audio
             self._handle_input_speech_started()
 
         self.emit("generation_created", generation_event)
@@ -1787,12 +1809,21 @@ class RealtimeSession(llm.RealtimeSession):
         if server_content.generation_complete:
             self._close_output_streams(current_gen)
 
-        if server_content.interrupted and not self._pending_generation_fut:
-            # interrupt agent if there is no pending user initiated generation
-            self._handle_input_speech_started()
+        if server_content.interrupted:
+            self._interaction_in_progress = False
+            if not self._pending_generation_fut:
+                # interrupt agent if there is no pending user initiated generation
+                self._handle_input_speech_started()
 
         if server_content.turn_complete:
             self._mark_current_generation_done()
+
+    def _update_interaction_status(self, server_content: types.LiveServerContent) -> None:
+        # sent alongside turn_complete; not seen at MINIMAL thinking
+        if server_content.interaction_status is not None:
+            self._interaction_in_progress = (
+                server_content.interaction_status == types.InteractionStatus.IN_PROGRESS
+            )
 
     def _mark_current_generation_done(self) -> None:
         if not self._current_generation or self._current_generation._done:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -1717,3 +1717,254 @@ async def test_tools_keep_free_form_objects_with_parameters_json_schema(
     assert action is not None
     assert action["properties"]["arguments"]["additionalProperties"] is True
     assert action["required"] == ["action"]
+
+
+class _QueuedLiveSession(_FakeLiveSession):
+    """A socket whose server messages are fed by the test."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.incoming: asyncio.Queue[types.LiveServerMessage | None] = asyncio.Queue()
+
+    async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+        while (msg := await self.incoming.get()) is not None:
+            yield msg
+
+    async def close(self) -> None:
+        await super().close()
+        self.incoming.put_nowait(None)
+
+
+async def _speech_starts_for(
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[types.LiveServerMessage | Callable[[RealtimeSession], None]],
+    *,
+    realtime_input_config: types.RealtimeInputConfig | None = None,
+) -> int:
+    """Feed server messages to a gemini-4-live session and count input_speech_started.
+
+    A callable in `messages` runs against the session once the messages before it are handled.
+    """
+    from google.genai.live import AsyncLive
+
+    socket = _QueuedLiveSession()
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_QueuedLiveSession]:
+        yield socket
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = RealtimeModel(
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        **({"realtime_input_config": realtime_input_config} if realtime_input_config else {}),
+    ).session()
+    speech_starts = 0
+
+    def _on_speech_started(_ev: llm.InputSpeechStartedEvent) -> None:
+        nonlocal speech_starts
+        speech_starts += 1
+
+    session.on("input_speech_started", _on_speech_started)
+    try:
+        while session._active_session is None:
+            await asyncio.sleep(0.01)
+        for msg in messages:
+            if callable(msg):
+                while not socket.incoming.empty():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                msg(session)
+            else:
+                await socket.incoming.put(msg)
+        while not socket.incoming.empty():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+    finally:
+        await session.aclose()
+    return speech_starts
+
+
+def _turn_complete(status: types.InteractionStatus | None) -> types.LiveServerMessage:
+    return types.LiveServerMessage(
+        server_content=types.LiveServerContent(turn_complete=True, interaction_status=status)
+    )
+
+
+def _model_audio() -> types.LiveServerMessage:
+    return types.LiveServerMessage(server_content=_audio_content())
+
+
+async def test_later_turns_of_a_background_reply_do_not_interrupt_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filler turn with a tool call and the answer that follows are one reply."""
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [
+            _model_audio(),  # the filler: a new agent-initiated reply
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            types.LiveServerMessage(tool_call=_tool_call()),
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            _model_audio(),  # the answer, still the same reply
+            _turn_complete(types.InteractionStatus.IDLE),
+            _model_audio(),  # the next reply
+            _turn_complete(types.InteractionStatus.IDLE),
+        ],
+    )
+
+    # once for each of the two replies, not for each server turn
+    assert speech_starts == 2
+
+
+async def test_a_user_interruption_still_interrupts_the_background_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [
+            _model_audio(),
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            types.LiveServerMessage(server_content=types.LiveServerContent(interrupted=True)),
+            _model_audio(),  # a reply to what the user said
+            _turn_complete(types.InteractionStatus.IDLE),
+        ],
+    )
+
+    # the first reply, the user's interruption, and the reply to it
+    assert speech_starts == 3
+
+
+async def test_turns_without_interaction_status_still_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At MINIMAL thinking the server sends no interaction_status: unchanged behaviour."""
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [_model_audio(), _turn_complete(None), _model_audio(), _turn_complete(None)],
+    )
+
+    assert speech_starts == 2
+
+
+async def test_user_speech_during_a_background_reply_is_a_new_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user transcript opening a generation is the user speaking, whatever the status."""
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [
+            _model_audio(),
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    input_transcription=types.Transcription(text="wait, cancel that")
+                )
+            ),
+            _model_audio(),
+            _turn_complete(types.InteractionStatus.IDLE),
+        ],
+    )
+
+    assert speech_starts == 2
+
+
+async def test_status_in_the_same_message_applies_to_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A whole filler turn can arrive in one message; its own start still interrupts."""
+    filler = types.LiveServerMessage(
+        server_content=_audio_content(
+            turn_complete=True, interaction_status=types.InteractionStatus.IN_PROGRESS
+        )
+    )
+    speech_starts = await _speech_starts_for(
+        monkeypatch, [filler, _model_audio(), _turn_complete(types.InteractionStatus.IDLE)]
+    )
+
+    assert speech_starts == 1
+
+
+@pytest.mark.parametrize("manual", [True, False])
+async def test_the_next_turn_after_an_interrupt_is_a_barge_in_only_with_manual_detection(
+    monkeypatch: pytest.MonkeyPatch, manual: bool
+) -> None:
+    """The app interrupts playout while the caller stays silent. With automatic detection
+    the server isn't told, so the answer that follows is still the same reply."""
+    speech_starts = await _speech_starts_for(
+        monkeypatch,
+        [
+            _model_audio(),  # the filler
+            _turn_complete(types.InteractionStatus.IN_PROGRESS),
+            lambda session: session.interrupt(),
+            _model_audio(),
+            _turn_complete(types.InteractionStatus.IDLE),
+        ],
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+        )
+        if manual
+        else None,
+    )
+    assert speech_starts == (2 if manual else 1)
+
+
+@pytest.mark.parametrize("manual", [True, False])
+async def test_interrupt_ends_the_background_reply_only_with_manual_detection(
+    monkeypatch: pytest.MonkeyPatch, manual: bool
+) -> None:
+    """Manual detection sends activity_start, which ends the reply on the server. Automatic
+    detection sends nothing, so the server's reply goes on and its next turn isn't a barge-in."""
+    async with _make_connected_session(monkeypatch) as session:
+        if manual:
+            session._opts.realtime_input_config = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+            )
+        session._interaction_in_progress = True
+        session.interrupt()
+        sent = await _drain_sent(session)
+        assert session._interaction_in_progress is (not manual)
+        assert (
+            any(isinstance(e, types.LiveClientRealtimeInput) and e.activity_start for e in sent)
+            is manual
+        )
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_reconnect_keeps_the_background_reply_only_when_resuming(
+    monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    """A resumed session is still finishing the same reply; a fresh one is not."""
+    from google.genai.live import AsyncLive
+
+    sockets = [_QueuedLiveSession(), _QueuedLiveSession()]
+    opened: list[_QueuedLiveSession] = []
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_QueuedLiveSession]:
+        socket = sockets[len(opened)]
+        opened.append(socket)
+        yield socket
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = RealtimeModel(
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ).session()
+    try:
+        while session._active_session is None:
+            await asyncio.sleep(0.01)
+        await opened[0].incoming.put(_turn_complete(types.InteractionStatus.IN_PROGRESS))
+        while not session._interaction_in_progress:
+            await asyncio.sleep(0.01)
+
+        session._session_resumption_handle = "handle" if resumed else None
+        session._mark_restart_needed(on_error=True)
+        while len(opened) < 2 or session._active_session is None:
+            await asyncio.sleep(0.01)
+
+        assert session._interaction_in_progress is resumed
+    finally:
+        await session.aclose()
