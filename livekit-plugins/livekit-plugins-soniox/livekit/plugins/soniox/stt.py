@@ -302,6 +302,7 @@ class SpeechStream(stt.SpeechStream):
                 translation_dict["language_b"] = tr.language_b
             config["translation"] = translation_dict
         # Connect to the Soniox Speech-to-Text API.
+        t0 = time.perf_counter()
         ws = await asyncio.wait_for(
             self._ensure_session().ws_connect(
                 self._stt._base_url,
@@ -312,6 +313,7 @@ class SpeechStream(stt.SpeechStream):
         )
         # Set initial configuration message.
         await ws.send_str(json.dumps(config))
+        self._report_connection_acquired(time.perf_counter() - t0, False)
         logger.debug("Soniox Speech-to-Text API connection established")
 
         self._reported_duration_ms = 0

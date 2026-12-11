@@ -24,6 +24,7 @@ import pytest
 
 from livekit.agents import APIConnectionError, APIStatusError
 from livekit.agents.language import LanguageCode
+from livekit.agents.metrics import STTMetrics
 from livekit.agents.stt import SpeechData, SpeechEventType
 
 pytestmark = pytest.mark.plugin("soniox")
@@ -278,6 +279,40 @@ async def test_websocket_authenticates_with_header():
     config = json.loads(ws.send_str.call_args.args[0])
     assert "api_key" not in config
     assert config["model"] == stream._stt._params.model
+
+
+async def test_connect_reports_connection_acquire_time():
+    stream = _make_stream()
+    ws = MagicMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.send_str = AsyncMock()
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.ws_connect = AsyncMock(return_value=ws)
+    stream._stt._http_session = session
+    metrics: list[STTMetrics] = []
+    stream._stt.on("metrics_collected", metrics.append)
+
+    await stream._connect_ws()
+
+    assert len(metrics) == 1
+    assert metrics[0].acquire_time >= 0
+    assert metrics[0].connection_reused is False
+    assert metrics[0].audio_duration == 0
+    assert metrics[0].metadata is not None
+    assert metrics[0].metadata.model_provider == "Soniox"
+
+
+async def test_failed_connect_reports_no_connection_acquire_time():
+    stream = _make_stream()
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.ws_connect = AsyncMock(side_effect=aiohttp.ClientConnectionError("refused"))
+    stream._stt._http_session = session
+    metrics: list[STTMetrics] = []
+    stream._stt.on("metrics_collected", metrics.append)
+
+    with pytest.raises(aiohttp.ClientConnectionError):
+        await stream._connect_ws()
+
+    assert metrics == []
 
 
 @pytest.mark.parametrize("level", [None, 0, 2])
