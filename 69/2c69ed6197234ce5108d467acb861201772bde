@@ -1,0 +1,24 @@
+livekit-agents/livekit/agents/inference/stt.py
+  s_f265da2436c5c7::t_4d170ecd2f744c 220,288-289,295-297,333-335,338,340,349-350
+  s_f265da2436c5c7::t_24ece13effc79e 331-332
+tests/test_inference_stt.py
+  s_f265da2436c5c7::t_6d9d860c4ecb84 464-474,1078-1080,1089,1091-1113,1115-1118
+  s_f265da2436c5c7::t_83ab3aafb8e033 1081-1088,1090,1114
+  s_f265da2436c5c7::t_288adeac073010 1119-1120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "692c69ed6197234ce5108d467acb861201772bde",
+  "prompts": {},
+  "sessions": {
+    "s_f265da2436c5c7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a264af-7436-74c3-8931-926e58de7604",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
