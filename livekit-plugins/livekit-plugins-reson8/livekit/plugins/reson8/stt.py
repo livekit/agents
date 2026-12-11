@@ -131,10 +131,9 @@ class AudioOptions:
     How to describe the audio sent to Reson8.
 
     These label the stream rather than convert it, so they have to match the
-    frames actually sent. Streaming input is resampled to ``sample_rate``, but
-    nothing remixes channels or transcodes samples: a pushed frame whose
-    channel count disagrees with ``num_channels`` is rejected instead of being
-    relabelled. See
+    frames actually sent. Streaming input is resampled to ``sample_rate`` and,
+    when ``num_channels`` is 1, mixed to mono; any other pushed frame whose
+    channel count disagrees with ``num_channels`` is rejected. See
     https://docs.reson8.dev/speech-to-text/features/audio-formats/.
 
     Args:
@@ -693,16 +692,6 @@ class SpeechStream(stt.RecognizeStream):
             return
 
         self._reconnect_event.set()
-
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        if frame.num_channels != self._opts.audio.num_channels:
-            raise ValueError(
-                f"expected {self._opts.audio.num_channels}-channel frames, got "
-                f"{frame.num_channels}; set AudioOptions(num_channels="
-                f"{frame.num_channels}) or push audio in the configured shape"
-            )
-
-        super().push_frame(frame)
 
     async def _await_final_turn(self) -> None:
         """Allow an idle flush to drain quietly, but wait for each known turn.

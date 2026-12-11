@@ -86,14 +86,7 @@ class _Track:
 
     def _resample(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
         """Mono frames at the recording rate, of which the resampler may still hold some back."""
-        data = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
-        mono = data.mean(axis=1).astype(np.int16) if frame.num_channels > 1 else data[:, 0]
-        mono_frame = rtc.AudioFrame(
-            data=mono.tobytes(),
-            sample_rate=frame.sample_rate,
-            num_channels=1,
-            samples_per_channel=len(mono),
-        )
+        mono_frame = utils.audio.downmix_to_mono(frame)
         if frame.sample_rate == self._sample_rate:
             return [mono_frame]
 

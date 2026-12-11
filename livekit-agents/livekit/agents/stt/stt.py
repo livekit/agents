@@ -28,7 +28,7 @@ from ..types import (
     TimedString,
 )
 from ..utils import AudioBuffer, aio, is_given
-from ..utils.audio import calculate_audio_duration
+from ..utils.audio import calculate_audio_duration, downmix_to_mono
 
 if TYPE_CHECKING:
     from ..llm.chat_context import MetricsMetadata
@@ -797,6 +797,13 @@ class RecognizeStream(ABC):
 
         if self._pushed_sr and self._pushed_sr != frame.sample_rate:
             raise ValueError("the sample rate of the input frames must be consistent")
+
+        if frame.num_channels != self._num_channels:
+            if self._num_channels != 1:
+                raise ValueError(
+                    f"expected {self._num_channels}-channel frames, got {frame.num_channels}"
+                )
+            frame = downmix_to_mono(frame)
 
         self._pushed_sr = frame.sample_rate
 

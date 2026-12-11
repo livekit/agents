@@ -556,3 +556,22 @@ async def test_resampler_keeps_the_declared_channels() -> None:
         assert sum(f.samples_per_channel for f in frames) == 800
     finally:
         await stream.aclose()
+
+
+@pytest.mark.parametrize("input_rate", [16000, 48000])
+async def test_mono_stream_mixes_stereo_input_to_mono(input_rate: int) -> None:
+    """Stereo pushed into a mono stream reaches it as mono, at its real duration."""
+    stream = _IdleStream(
+        stt=_DummySTT(), conn_options=DEFAULT_API_CONNECT_OPTIONS, sample_rate=16000
+    )
+    try:
+        n = input_rate // 20
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), n)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), input_rate, 2, n))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {1}
+        assert sum(f.samples_per_channel for f in frames) == 800
+    finally:
+        await stream.aclose()
