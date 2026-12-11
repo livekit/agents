@@ -91,7 +91,6 @@ class AvatarSession(BaseAvatarSession):
         if utils.is_given(session_id):
             self.session_id = _required_uuid(session_id, "session_id")
         self._closed = False
-        self._audio_output: DataStreamAudioOutput | None = None
 
     @property
     def avatar_identity(self) -> str:
@@ -146,14 +145,15 @@ class AvatarSession(BaseAvatarSession):
             self._api_url,
             self._avatar_id,
         )
-        self._audio_output = DataStreamAudioOutput(
-            room=room,
-            destination_identity=self._avatar_participant_identity,
-            sample_rate=SAMPLE_RATE,
-            wait_remote_track=rtc.TrackKind.KIND_VIDEO,
-            wait_playback_start=True,
+        agent_session.output.replace_audio_tail(
+            DataStreamAudioOutput(
+                room=room,
+                destination_identity=self._avatar_participant_identity,
+                sample_rate=SAMPLE_RATE,
+                wait_remote_track=rtc.TrackKind.KIND_VIDEO,
+                wait_playback_start=True,
+            )
         )
-        agent_session.output.replace_audio_tail(self._audio_output)
 
     async def _mint_avatar_token(
         self,
@@ -290,7 +290,4 @@ class AvatarSession(BaseAvatarSession):
 
     async def aclose(self) -> None:
         self._closed = True
-        if self._audio_output is not None:
-            await self._audio_output.aclose()
-            self._audio_output = None
         await super().aclose()
