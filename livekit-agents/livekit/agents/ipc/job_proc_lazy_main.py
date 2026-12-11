@@ -554,11 +554,25 @@ class _JobProc:
                 return
 
             await asyncio.sleep(10)
-            if not self._ctx_connect_called and not self._ctx_shutdown_called:
-                logger.warning(
-                    "the room connection was not established within 10 seconds after calling job_entry. "
-                    "This might mean that job_ctx.connect() was never invoked, or that no AgentSession with an active RoomIO has been started"
+            if self._ctx_connect_called or self._ctx_shutdown_called:
+                return
+
+            connect_called_mono = self._job_ctx._connect_called_mono
+            extra: dict[str, bool | float | str] = {"connect_started": bool(connect_called_mono)}
+            if connect_called_mono:
+                extra["connect_elapsed_s"] = round(time.monotonic() - connect_called_mono, 1)
+                extra["hint"] = "check the logs for connection timeouts or retries"
+            else:
+                extra["hint"] = (
+                    "check whether the entrypoint reached job_ctx.connect() or started an "
+                    "AgentSession with RoomIO"
                 )
+
+            logger.warning(
+                "the room connection was not established within 10 seconds "
+                "after the job entrypoint started",
+                extra=extra,
+            )
 
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
         job_entry_task.add_done_callback(lambda _: warn_unconnected_task.cancel())
