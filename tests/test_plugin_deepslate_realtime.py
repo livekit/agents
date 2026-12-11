@@ -224,9 +224,6 @@ async def connect(monkeypatch: pytest.MonkeyPatch) -> Any:
             await harness.aclose()
 
 
-# --------------------------------------------------------------- RealtimeModel
-
-
 def test_model_requires_credentials() -> None:
     with pytest.raises(ValueError, match="vendor ID"):
         RealtimeModel(organization_id="o", api_key="k")
@@ -525,9 +522,6 @@ async def test_interrupt_cancels_open_generations(connect) -> None:
 
     assert all(gen.settled for gen in h.generations)
     assert [m.cancelled for m in h.generation_metrics()] == [True, True]
-
-
-# ----------------------------------------------------------------- Tool calls
 
 
 def tool_output_ctx(*outputs: tuple[str, str]) -> llm.ChatContext:
@@ -942,9 +936,6 @@ async def test_chat_history_event_is_emitted(connect) -> None:
     assert h.events["chat_history_exported"] == [[snapshot(1)]]
 
 
-# --------------------------------------------------------------------- Errors
-
-
 async def test_server_error_is_emitted_as_unrecoverable(connect) -> None:
     h = connect()
     await h.session.on_error("ERROR_INFERENCE", "boom", "trace-1")
@@ -968,9 +959,6 @@ async def test_fatal_error_is_emitted_as_unrecoverable(connect) -> None:
     assert ev.error is error
     assert ev.recoverable is False
     assert ev.label == LABEL
-
-
-# ------------------------------------------------------------------ Reconnect
 
 
 async def test_reconnect_cancels_generations_and_forgets_tool_calls(connect) -> None:
@@ -1022,9 +1010,6 @@ async def test_session_initialized_reports_connection_acquire_time(connect) -> N
     assert first.metadata.model_name == "opal"
     assert first.metadata.model_provider == "deepslate"
     assert h.events["session_initialized"] == [None, None]
-
-
-# -------------------------------------------------------------------- Metrics
 
 
 async def test_generation_metrics_report_timing_and_audio(connect) -> None:
