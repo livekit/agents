@@ -250,6 +250,7 @@ class _STTOptions:
     mode: TranscriptionMode | None = None
     word_timestamps: bool = False
     diarization: bool = False
+    realtime_input_config: types.RealtimeInputConfig | None = None
 
     def resolved_language_codes(self) -> list[str]:
         if self.language_codes is not None:
@@ -337,6 +338,7 @@ class STT(stt.STT):
         mode: TranscriptionMode | None = None,
         word_timestamps: bool = False,
         diarization: bool = False,
+        realtime_input_config: types.RealtimeInputConfig | None = None,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         vertexai: NotGivenOr[bool] = NOT_GIVEN,
@@ -377,6 +379,11 @@ class STT(stt.STT):
                 custom_vocabulary, and clips of at most 15 minutes. Without diarization,
                 a clip is limited by the 100 MB inline request size, about 39 minutes at
                 16 kHz.
+            realtime_input_config: Live input settings, including automatic activity detection.
+                Set ``automatic_activity_detection.disabled=True`` to finalize audio on
+                ``stream.flush()``. In an AgentSession, use local VAD with
+                ``turn_detection="vad"`` or commit turns manually.
+                Google recommends manual endpointing for smart mode on "gemini-transcribe-live-1".
             sample_rate: Sample rate in Hz. Defaults to 16000.
             api_key: Optional Gemini API key. If not set, uses environment variables.
             vertexai: Whether to use Vertex AI backend.
@@ -391,6 +398,15 @@ class STT(stt.STT):
             http_options: Optional HTTP options for Client.
         """
         unary = _is_unary_model(model)
+        if realtime_input_config is not None:
+            if unary:
+                raise ValueError("realtime_input_config requires a Live transcription model")
+            realtime_input_config = realtime_input_config.model_copy(deep=True)
+        activity_detection = (
+            realtime_input_config.automatic_activity_detection
+            if realtime_input_config is not None
+            else None
+        )
         if (word_timestamps or diarization) and not unary:
             raise ValueError(
                 "word_timestamps and diarization are only supported by gemini-transcribe-1"
@@ -410,6 +426,7 @@ class STT(stt.STT):
                 offline_recognize=unary,
                 # gemini-transcribe-1 can't combine custom_vocabulary with these
                 keyterms=not (word_timestamps or diarization),
+                manual_flush=activity_detection is not None and activity_detection.disabled is True,
             )
         )
 
@@ -424,6 +441,7 @@ class STT(stt.STT):
             mode=mode,
             word_timestamps=word_timestamps,
             diarization=diarization,
+            realtime_input_config=realtime_input_config,
         )
 
         # one client for every stream, rather than one per connection
@@ -825,6 +843,7 @@ class RecognizeStream(stt.RecognizeStream):
         return types.LiveConnectConfig(
             response_modalities=["TEXT"],
             input_audio_transcription=input_audio_transcription,
+            realtime_input_config=self._opts.realtime_input_config,
         )
 
     async def _run_session(self, config: types.LiveConnectConfig) -> bool:
@@ -842,7 +861,8 @@ class RecognizeStream(stt.RecognizeStream):
             async def send() -> None:
                 await self._send_loop(session)
                 drain_started.set()
-                await session.send_realtime_input(audio_stream_end=True)
+                if not self.manual_flush:
+                    await session.send_realtime_input(audio_stream_end=True)
 
             async def receive() -> None:
                 while True:
@@ -912,11 +932,16 @@ class RecognizeStream(stt.RecognizeStream):
 
     async def _send_loop(self, session: Any) -> None:
         sample_rate = self._opts.sample_rate
+        manual_flush = self.manual_flush
+        activity_started = False
 
         async for data in self._input_ch:
             if isinstance(data, rtc.AudioFrame):
                 pcm_data = data.data.tobytes()
                 if pcm_data:
+                    if manual_flush and not activity_started:
+                        await session.send_realtime_input(activity_start=types.ActivityStart())
+                        activity_started = True
                     await session.send_realtime_input(
                         audio=types.Blob(
                             data=pcm_data,
@@ -926,8 +951,9 @@ class RecognizeStream(stt.RecognizeStream):
                     self._unreported_audio += data.duration
                     if self._unreported_audio >= MAX_UNREPORTED_AUDIO:
                         self._report_usage()
-            elif isinstance(data, self._FlushSentinel):
-                pass
+            elif isinstance(data, self._FlushSentinel) and activity_started:
+                await session.send_realtime_input(activity_end=types.ActivityEnd())
+                activity_started = False
 
     def _send(
         self,
