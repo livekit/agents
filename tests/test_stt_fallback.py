@@ -613,3 +613,42 @@ async def test_prewarm_reaches_only_the_primary(primary_streams: bool) -> None:
         await fallback_adapter.aclose()
 
     assert (primary.prewarm_count, secondary.prewarm_count) == (1, 0)
+
+
+class _StereoStream(RecognizeStream):
+    """Reads two channels and records the frames it receives."""
+
+    def __init__(self, *, stt: STT, conn_options: APIConnectOptions) -> None:
+        super().__init__(stt=stt, conn_options=conn_options, num_channels=2)
+        self.frames: list[rtc.AudioFrame] = []
+
+    async def _run(self) -> None:
+        async for data in self._input_ch:
+            if isinstance(data, rtc.AudioFrame):
+                self.frames.append(data)
+
+
+class _StereoSTT(STT):
+    def __init__(self) -> None:
+        super().__init__(capabilities=STTCapabilities(streaming=True, interim_results=False))
+        self.streams: list[_StereoStream] = []
+
+    async def _recognize_impl(self, buffer: AudioBuffer, *, language, conn_options) -> Any:
+        raise NotImplementedError
+
+    def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS) -> _StereoStream:
+        self.streams.append(_StereoStream(stt=self, conn_options=conn_options))
+        return self.streams[-1]
+
+
+async def test_fallback_forwards_stereo_to_a_stereo_stream() -> None:
+    """The fallback stream passes stereo through, so a 2-channel child receives stereo."""
+    child = _StereoSTT()
+    stream = FallbackAdapter([child]).stream()
+    try:
+        stream.push_frame(rtc.AudioFrame(b"\x00\x00" * 1600, 16000, 2, 800))
+        await asyncio.sleep(0.1)
+
+        assert [f.num_channels for f in child.streams[0].frames] == [2]
+    finally:
+        await stream.aclose()

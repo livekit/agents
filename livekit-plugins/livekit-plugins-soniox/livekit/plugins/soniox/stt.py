@@ -242,7 +242,12 @@ class SpeechStream(stt.SpeechStream):
     ) -> None:
         """Set up state and queues for a WebSocket-based transcription stream."""
         self._drain_started = asyncio.Event()
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=stt._params.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=stt._params.sample_rate,
+            num_channels=stt._params.num_channels or 1,
+        )
         self._stt: STT = stt
         self._language_hints = [LanguageCode(language).language] if language else None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
