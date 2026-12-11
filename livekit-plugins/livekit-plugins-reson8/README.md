@@ -55,13 +55,14 @@ print(event.alternatives[0].text)
 
 ## Model
 
-Use `rumble-2`, Reson8's latest model:
+`STT` uses `rumble-2`, Reson8's latest model, by default. Pass `model=None` to send no
+model and use Reson8's default, `resonant-1`:
 
 ```python
-reson8.STT(model="rumble-2")
+reson8.STT(model=None)
 ```
 
-Leave `model` unset for Reson8's default. See [Models](https://docs.reson8.dev/speech-to-text/models/).
+See [Models](https://docs.reson8.dev/speech-to-text/models/).
 
 ## Turn detection
 

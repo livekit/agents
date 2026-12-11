@@ -36,7 +36,7 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model
+from ._realtime_models import is_duplex_model, is_realtime_model, is_translation_model
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
@@ -892,7 +892,14 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
+
+    Raises:
+        ValueError: If the string names a translation model, which holds no conversation;
+            run one with :class:`livekit.agents.inference.TranslationModel` instead.
     """
+    if is_translation_model(model):
+        raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module
         from .realtime import DuplexModel
