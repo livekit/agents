@@ -1031,6 +1031,63 @@ class LLM(llm.LLM):
             top_p=top_p,
         )
 
+    @staticmethod
+    def with_scaleway(
+        *,
+        model: str = "qwen3.8-27b",
+        api_key: str | None = None,
+        project_id: str | None = None,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: ToolChoice = "auto",
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        safety_identifier: NotGivenOr[str] = NOT_GIVEN,
+        prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of Scaleway Generative APIs LLM.
+
+        ``api_key`` must be set to your Scaleway secret key, either using the argument or by setting
+        the ``SCW_SECRET_KEY`` environmental variable.
+
+        ``project_id`` is optional. If set, either using the argument or by setting the
+        ``SCW_DEFAULT_PROJECT_ID`` environmental variable, requests are billed to that Scaleway project
+        instead of the default project. ``base_url`` overrides it when given and can be used for dedicated deployments.
+        """
+
+        api_key = api_key or os.environ.get("SCW_SECRET_KEY")
+        if api_key is None:
+            raise ValueError(
+                "Scaleway API key is required, either as argument or set SCW_SECRET_KEY environmental variable"  # noqa: E501
+            )
+
+        if not is_given(base_url):
+            project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID")
+            base_url = (
+                f"https://api.scaleway.ai/{project_id}/v1"
+                if project_id
+                else "https://api.scaleway.ai/v1"
+            )
+
+        return LLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            safety_identifier=safety_identifier,
+            prompt_cache_key=prompt_cache_key,
+            top_p=top_p,
+        )
+
     def chat(
         self,
         *,

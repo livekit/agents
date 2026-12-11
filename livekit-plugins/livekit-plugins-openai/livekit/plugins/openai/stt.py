@@ -448,6 +448,51 @@ class STT(stt.STT):
             use_realtime=False,
         )
 
+    @staticmethod
+    def with_scaleway(
+        *,
+        model: str = "whisper-large-v3",
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        project_id: str | None = None,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        client: openai.AsyncClient | None = None,
+        language: str | list[str] = "en",
+        detect_language: bool = False,
+        prompt: NotGivenOr[str] = NOT_GIVEN,
+    ) -> STT:
+        """
+        Create a new instance of Scaleway Generative APIs STT.
+
+        ``api_key`` must be set to your Scaleway secret key, either using the argument or by setting
+        the ``SCW_SECRET_KEY`` environmental variable.
+
+        ``project_id`` is optional. If set, either using the argument or by setting the
+        ``SCW_DEFAULT_PROJECT_ID`` environmental variable, requests are billed to that Scaleway project
+        instead of the default project. ``base_url`` overrides it when given and can be used for dedicated deployments.
+        """
+        scaleway_api_key = api_key if is_given(api_key) else os.environ.get("SCW_SECRET_KEY")
+        if not scaleway_api_key:
+            raise ValueError("Scaleway API key is required")
+
+        if not is_given(base_url):
+            project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID")
+            base_url = (
+                f"https://api.scaleway.ai/{project_id}/v1"
+                if project_id
+                else "https://api.scaleway.ai/v1"
+            )
+
+        return STT(
+            model=model,
+            api_key=scaleway_api_key,
+            base_url=base_url,
+            client=client,
+            language=language,
+            detect_language=detect_language,
+            prompt=prompt,
+            use_realtime=False,
+        )
+
     def stream(
         self,
         *,
