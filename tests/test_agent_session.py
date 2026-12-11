@@ -3100,7 +3100,8 @@ async def test_a_cancelled_start_returns_only_once_its_rollback_has_closed_the_m
     rt_session.block_aclose = release = asyncio.Event()
 
     start.cancel()
-    await rt_session.aclose_entered.wait()
+    # bounded, so a start that skips its rollback fails here rather than hanging the test
+    await asyncio.wait_for(rt_session.aclose_entered.wait(), timeout=1.0)
     for _ in range(10):
         await asyncio.sleep(0)
     assert not start.done()
