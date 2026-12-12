@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -18,11 +19,12 @@ from openai.types.realtime import (
     ResponseDoneEvent,
     ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
+    ResponseTextDeltaEvent,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from yarl import URL
 
-from livekit.agents import APIConnectOptions, APIStatusError, llm
+from livekit.agents import APIConnectOptions, APIError, APIStatusError, llm
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.realtime import RealtimeModel, RealtimeSession
 
@@ -851,3 +853,73 @@ async def test_interrupt_forgets_a_held_reply_that_already_finished(open_session
     assert session._dropped_response_ids == set()
     assert "resp_2" not in session._skips_tool_wait
     assert session._deferred_events == []
+
+
+async def test_fatal_error_of_a_held_reply_ends_the_session(open_session: Any) -> None:
+    session = open_session()
+
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+    for event in _reply_events("resp_2", "item_2")[:3]:
+        _server_event(session, event)
+    quota = SimpleNamespace(type="insufficient_quota", code="insufficient_quota")
+    failed = ResponseDoneEvent.construct(
+        type="response.done",
+        event_id="evt",
+        response=SimpleNamespace(
+            id="resp_2",
+            status="failed",
+            status_details=SimpleNamespace(error=quota),
+            usage=None,
+            metadata=None,
+            output=[],
+        ),
+    )
+    session._handle_response_done(failed)
+
+    with pytest.raises(APIError) as raised:
+        _server_event(session, _reply_events("resp_1", "item_1")[-1])
+    assert raised.value.retryable is False
+
+
+async def test_interrupt_cancels_a_generate_reply_waiting_on_a_held_reply(
+    open_session: Any,
+) -> None:
+    session = open_session()
+    _queued(session)
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+
+    reply = session.generate_reply(instructions="Read out the checklist.")
+    client_event_id = _queued(session)[0]["response"]["metadata"]["client_event_id"]
+    created = {
+        "id": "resp_2",
+        "object": "realtime.response",
+        "output": [],
+        "metadata": {"client_event_id": client_event_id},
+    }
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": created})
+    session.interrupt()
+
+    assert reply.cancelled()
+
+
+async def test_text_of_a_held_reply_is_held_too(open_session: Any) -> None:
+    session = open_session()
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+    for event in _reply_events("resp_2", "item_held")[:2]:
+        _server_event(session, event)
+
+    session._handle_response_text_delta(
+        ResponseTextDeltaEvent.construct(
+            type="response.output_text.delta",
+            event_id="evt",
+            response_id="resp_2",
+            item_id="item_held",
+            output_index=0,
+            content_index=0,
+            delta="sunny",
+        )
+    )
+
+    assert session._deferred_events[-1][2].delta == "sunny"

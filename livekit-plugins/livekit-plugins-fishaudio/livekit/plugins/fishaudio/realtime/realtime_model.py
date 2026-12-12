@@ -34,11 +34,13 @@ from openai.types.realtime import (
     ResponseDoneEvent,
     ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
+    ResponseTextDeltaEvent,
+    ResponseTextDoneEvent,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from openai.types.realtime.session_update_event import SessionUpdateEvent
 
-from livekit.agents import APIConnectionError, APIStatusError, LanguageCode, llm
+from livekit.agents import APIConnectionError, APIError, APIStatusError, LanguageCode, llm
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -336,7 +338,11 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         finally:
             if self._active_response_id is None and not self._pending_call_ids:
                 # the tool results are sent: the reply that was waiting for them can start
-                self._replay_deferred()
+                try:
+                    self._replay_deferred()
+                except APIError as e:
+                    # a fatal error of a held response ends the session, as in the receive loop
+                    self._emit_error(e, recoverable=False)
 
     def truncate(
         self,
@@ -372,8 +378,17 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         dropped = self._deferred_response_ids
         finished: set[str] = set()
         for response_id, _handler, event in self._deferred_events:
-            if response_id in dropped and isinstance(event, ResponseDoneEvent):
+            if response_id not in dropped:
+                continue
+            if isinstance(event, ResponseDoneEvent):
                 finished.add(response_id)
+            elif isinstance(event, ResponseCreatedEvent) and isinstance(
+                metadata := event.response.metadata, dict
+            ):
+                # a generate_reply() waiting on it would otherwise time out
+                fut = self._response_created_futures.get(metadata.get("client_event_id") or "")
+                if fut is not None and not fut.done():
+                    fut.cancel()
         for response_id in dropped:
             self._skips_tool_wait.pop(response_id, None)
         # the events still to come of an unfinished one are thrown away as they arrive
@@ -409,8 +424,14 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 continue
             try:
                 handler(event)
-            except Exception:
-                logger.exception("failed to handle a held Fish Audio event")
+            except Exception as e:
+                # a fatal error ends the session, as in the receive loop
+                if isinstance(e, APIError) and not e.retryable:
+                    raise
+                logger.exception(
+                    "failed to replay a Fish Audio response event; part of the reply may be lost",
+                    extra={"response_id": response_id},
+                )
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         response_id = event.response.id
@@ -453,6 +474,16 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         if self._defer(event.response_id, self._handle_response_content_part_added, event):
             return
         super()._handle_response_content_part_added(event)
+
+    def _handle_response_text_delta(self, event: ResponseTextDeltaEvent) -> None:
+        if self._defer(event.response_id, self._handle_response_text_delta, event):
+            return
+        super()._handle_response_text_delta(event)
+
+    def _handle_response_text_done(self, event: ResponseTextDoneEvent) -> None:
+        if self._defer(event.response_id, self._handle_response_text_done, event):
+            return
+        super()._handle_response_text_done(event)
 
     def _handle_response_audio_transcript_delta(self, event: dict[str, Any]) -> None:
         response_id = event.get("response_id")
