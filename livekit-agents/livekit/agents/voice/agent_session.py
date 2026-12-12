@@ -5,8 +5,8 @@ import contextlib
 import copy
 import json
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Token
 from dataclasses import dataclass
 from types import TracebackType
@@ -750,6 +750,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # realtime sessions of past activities, still closing after a handoff
         self._rt_closing: set[asyncio.Future[None]] = set()
         self._job_context_cb_registered: bool = False
+
+        # count of active `thinking()` scopes. while > 0, the agent returns to
+        # "thinking" instead of "listening" when a speech ends
+        self._thinking_holds: int = 0
 
         # count of active `claim_user_turn` scopes. while > 0, `wait_for_idle`
         # is held open and `user_state` is pinned to "speaking"
@@ -1910,6 +1914,42 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 activity = self._activity
                 speaking = activity is not None and not activity._user_silence_event.is_set()
                 self._update_user_state("speaking" if speaking else "listening")
+
+    @contextmanager
+    def thinking(self) -> Iterator[None]:
+        """Show the agent as ``"thinking"`` while your own code works on a reply.
+
+        The built-in reply pipeline updates ``agent_state`` by itself. Use this around work
+        that replaces it, e.g. calling an LLM from ``on_user_turn_completed`` before
+        raising ``StopResponse`` and speaking the result with ``say()``, so that clients
+        and the user-away timer see the agent as busy::
+
+            with session.thinking():
+                reply = await my_llm(...)
+                session.say(reply)
+
+        The state changes to ``"thinking"`` only from ``"listening"``. While held, a speech
+        that ends goes back to ``"thinking"`` instead of ``"listening"``, so release the hold
+        after scheduling the last speech rather than after awaiting it. On release, the agent
+        goes back to ``"listening"`` unless a speech is still queued or playing, or tools are
+        still running. Reentrant and session-scoped (survives handoff).
+        """
+        self._thinking_holds += 1
+        if self._agent_state == "listening":
+            self._update_agent_state("thinking")
+        try:
+            yield
+        finally:
+            self._thinking_holds -= 1
+            activity = self._activity
+            if (
+                self._thinking_holds == 0
+                and self._agent_state == "thinking"
+                and activity is not None
+                and activity._no_pending_speech
+                and not activity._has_followup_work
+            ):
+                self._update_agent_state("listening")
 
     def clear_user_turn(self) -> None:
         """Discard uncommitted user transcription and input audio."""

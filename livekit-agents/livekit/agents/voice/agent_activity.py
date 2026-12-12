@@ -3892,8 +3892,9 @@ class AgentActivity(RecognitionHooks):
 
     @property
     def _has_followup_work(self) -> bool:
-        """Whether another speech is already committed to follow the current one."""
-        if self._background_speeches:
+        """Whether another speech is already committed to follow the current one, or the
+        app is still working on one under ``AgentSession.thinking()``."""
+        if self._background_speeches or self._session._thinking_holds > 0:
             return True
 
         executors = [self._tool_executor] + [
