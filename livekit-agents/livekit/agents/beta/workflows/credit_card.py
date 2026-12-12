@@ -223,6 +223,11 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
         return update_card_number
 
     async def _update_card_number_impl(self, context: RunContext, card_number: str) -> str | None:
+        if any(d.isdigit() and not d.isascii() for d in card_number):
+            return (
+                "The card number is not valid, "
+                "ask the user if they made a mistake or to provide another card."
+            )
         card_number = "".join([d for d in card_number if d.isdigit()])
         if len(card_number) < 13 or len(card_number) > 19:
             return (
@@ -262,6 +267,17 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
             Args:
                 repeated_card_number (str): The card number repeated by the user as a string
             """
+            if card_number != self._card_number:
+                # stale closure: update_card_number ran again after this confirm
+                # tool was installed (e.g. parallel tool calls in the same turn)
+                return (
+                    "The card number has changed since confirmation was requested, "
+                    "ask the user to confirm the updated card number."
+                )
+
+            if any(d.isdigit() and not d.isascii() for d in repeated_card_number):
+                return "The repeated card number does not match, ask the user to try again."
+
             repeated_card_number = "".join([d for d in repeated_card_number if d.isdigit()])
             if repeated_card_number != card_number:
                 return "The repeated card number does not match, ask the user to try again."
@@ -281,7 +297,7 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
 
     def validate_card_number(self, card_number: str) -> bool:
         """Validates card number via the Luhn algorithm"""
-        if not card_number or not card_number.isdigit():
+        if not card_number or not (card_number.isascii() and card_number.isdigit()):
             return False
         total_sum = 0
 
@@ -376,7 +392,7 @@ class GetSecurityCodeTask(AgentTask[GetSecurityCodeResult]):
         self, context: RunContext, security_code: str
     ) -> str | None:
         stripped = security_code.strip()
-        if not stripped.isdigit() or not (3 <= len(stripped) <= 4):
+        if not (stripped.isascii() and stripped.isdigit()) or not (3 <= len(stripped) <= 4):
             return (
                 "The security code's length is invalid, "
                 "ask the user to repeat or to provide a new card and start over."
@@ -408,6 +424,14 @@ class GetSecurityCodeTask(AgentTask[GetSecurityCodeResult]):
             Args:
                 repeated_security_code (str): The security code repeated by the user
             """
+            if security_code != self._security_code:
+                # stale closure: update_security_code ran again after this confirm
+                # tool was installed (e.g. parallel tool calls in the same turn)
+                return (
+                    "The security code has changed since confirmation was requested, "
+                    "ask the user to confirm the updated security code."
+                )
+
             if repeated_security_code.strip() != security_code:
                 return "The repeated security code does not match, ask the user to try again."
 
@@ -545,6 +569,14 @@ class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
                 repeated_expiration_month (int): The expiration month repeated by the user
                 repeated_expiration_year (int): The expiration year repeated by the user
             """
+            if expiration_date != self._expiration_date:
+                # stale closure: update_expiration_date ran again after this confirm
+                # tool was installed (e.g. parallel tool calls in the same turn)
+                return (
+                    "The expiration date has changed since confirmation was requested, "
+                    "ask the user to confirm the updated expiration date."
+                )
+
             if (
                 repeated_expiration_month != expiration_month
                 or repeated_expiration_year != expiration_year
