@@ -264,10 +264,10 @@ async def test_startup_failures_exhaust_retries(
         await model.aclose()
 
 
-@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize("trigger", ["disconnect", "timer", "manual"])
 @pytest.mark.parametrize("reason", ["expired", "connection_lost"])
 async def test_reconnect_drains_and_waits_for_each_sessions_close(
-    monkeypatch: pytest.MonkeyPatch, timed: bool, reason: str
+    monkeypatch: pytest.MonkeyPatch, trigger: str, reason: str
 ) -> None:
     sockets = [_LifecycleWS(), _LifecycleWS()]
     connections = 0
@@ -280,7 +280,9 @@ async def test_reconnect_drains_and_waits_for_each_sessions_close(
 
     monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", connect)
     monkeypatch.setattr(gpt_live_model, "_SESSION_CLOSE_TIMEOUT", 0.5)
-    model = GPTLiveModel(api_key="sk-test", max_session_duration=0.1 if timed else None)
+    model = GPTLiveModel(
+        api_key="sk-test", max_session_duration=0.1 if trigger == "timer" else None
+    )
     session = model.session()
     metrics: list[RealtimeModelMetrics] = []
     session.on("metrics_collected", metrics.append)
@@ -301,9 +303,23 @@ async def test_reconnect_drains_and_waits_for_each_sessions_close(
                 )
             ]
         )
-        if timed:
+        if trigger == "manual":
+            session.append_instructions("Use short sentences.")
+            session.append_thinking("The caller prefers the morning slot.")
+            session.append_thinking("Old tool context.", delegation_id="old-delegation")
+            session.append_commentary("Say hello once.")
+            async with asyncio.timeout(1):
+                while not any(
+                    event.get("content") == "Say hello once." for event in sockets[0].sent
+                ):
+                    await asyncio.sleep(0)
+            session.restart()
+            session.restart()
+        if trigger != "disconnect":
             await asyncio.wait_for(sockets[0].close_requested.wait(), timeout=1)
             assert not sockets[0].closed.is_set()
+            if trigger == "manual":
+                session.append_thinking("New context during reconnect.")
             sockets[0].emit(
                 {
                     "type": "session.output_audio.delta",
@@ -313,13 +329,29 @@ async def test_reconnect_drains_and_waits_for_each_sessions_close(
             audio = await asyncio.wait_for(anext(session.audio_stream.__aiter__()), timeout=1)
             assert audio.frame.duration == pytest.approx(0.1)
         sockets[0].emit({"type": "session.closed", "reason": reason, "usage": {"seconds": 5}})
-        if not timed:
+        if trigger == "disconnect":
             await sockets[0].close()
         await asyncio.wait_for(sockets[1].started.wait(), timeout=1)
         await session._session_started_fut
         assert [m.session_duration for m in metrics] == [5]
         assert not errors
+        assert not sockets[1].close_requested.is_set()
         restored = sockets[1].sent[0]["session"]
+        if trigger == "manual":
+            session.send_event({"type": "test.flush"})
+            async with asyncio.timeout(1):
+                while not any(event["type"] == "test.flush" for event in sockets[1].sent):
+                    await asyncio.sleep(0)
+            appends = [
+                (event["type"], event["content"])
+                for event in sockets[1].sent
+                if event["type"].endswith(".append")
+            ]
+            assert appends == [
+                ("session.instructions.append", "Use short sentences."),
+                ("session.thinking.append", "The caller prefers the morning slot."),
+                ("session.thinking.append", "New context during reconnect."),
+            ]
         responses = restored["delegation"]["responses"]
         assert responses["tool_choice"] == "none"
         assert [tool["name"] for tool in responses["tools"]] == ["_get_weather"]
