@@ -369,10 +369,16 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         if not self._deferred_response_ids:
             return
         # a held reply was never heard: drop it rather than play it after the cut
-        self._dropped_response_ids |= self._deferred_response_ids
-        self._deferred_events = [
-            held for held in self._deferred_events if held[0] not in self._dropped_response_ids
-        ]
+        dropped = self._deferred_response_ids
+        finished: set[str] = set()
+        for response_id, _handler, event in self._deferred_events:
+            if response_id in dropped and isinstance(event, ResponseDoneEvent):
+                finished.add(response_id)
+        for response_id in dropped:
+            self._skips_tool_wait.pop(response_id, None)
+        # the events still to come of an unfinished one are thrown away as they arrive
+        self._dropped_response_ids |= dropped - finished
+        self._deferred_events = [held for held in self._deferred_events if held[0] not in dropped]
         self._deferred_response_ids = set()
 
     def _defer(self, response_id: str | None, handler: Callable[[Any], None], event: Any) -> bool:
@@ -380,7 +386,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         if response_id is not None and response_id in self._dropped_response_ids:
             if isinstance(event, ResponseDoneEvent):
                 self._dropped_response_ids.discard(response_id)
-                self._skips_tool_wait.pop(response_id, None)
             return True
         if response_id is None or response_id not in self._deferred_response_ids:
             return False

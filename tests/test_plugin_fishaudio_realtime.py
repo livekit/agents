@@ -837,3 +837,17 @@ async def test_user_item_the_client_sent_does_not_release_the_tool_reply(
         _server_event(session, event)
 
     assert len(generations) == 1
+
+
+async def test_interrupt_forgets_a_held_reply_that_already_finished(open_session: Any) -> None:
+    session = open_session()
+
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+    for event in _reply_events("resp_2", "item_2"):
+        _server_event(session, event)
+    session.interrupt()
+
+    assert session._dropped_response_ids == set()
+    assert "resp_2" not in session._skips_tool_wait
+    assert session._deferred_events == []
