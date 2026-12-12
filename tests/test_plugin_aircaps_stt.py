@@ -23,7 +23,8 @@ _WS_URL = "wss://rt.example.test/v1/realtime"
 class _FakeServer:
     """One AirCaps session: answers control messages like the real service."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, answer_finalize: bool = True) -> None:
+        self.answer_finalize = answer_finalize  # False: the test sends the finals
         self.text = ""
         self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
         self.messages: list[dict[str, Any]] = []
@@ -55,7 +56,7 @@ class _FakeServer:
         if kind == "start":
             self.ready = True
             self.queue({"type": "ready"})
-        elif kind == "finalize":
+        elif kind == "finalize" and self.answer_finalize:
             self.transcript(self.text, is_final=True)
         elif kind == "finish":
             self.transcript(self.text, is_final=True)
@@ -100,9 +101,12 @@ class _Response:
 class _FakeHttp:
     """The AirCaps API: each address lookup hands out the next session."""
 
-    def __init__(self, *sessions: _FakeServer, lookup_status: int = 200) -> None:
+    def __init__(
+        self, *sessions: _FakeServer, lookup_status: int = 200, connect_delay: float = 0.0
+    ) -> None:
         self.sessions = deque(sessions)
         self.lookup_status = lookup_status
+        self.connect_delay = connect_delay
         self.lookups: list[dict[str, Any]] = []
         self.connects: list[tuple[str, dict[str, Any]]] = []
 
@@ -116,6 +120,7 @@ class _FakeHttp:
 
     async def ws_connect(self, url: str, **kwargs: Any) -> _FakeServer:
         self.connects.append((url, kwargs))
+        await asyncio.sleep(self.connect_delay)
         return self.sessions.popleft()
 
 
@@ -157,6 +162,7 @@ _START_MESSAGE = {
     "encoding": "pcm_s16le",
     "sample_rate": 16000,
     "channels": 1,
+    "language": "en",
 }
 
 
@@ -170,7 +176,11 @@ def test_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     assert provider.model == "aircaps-live-1"
     assert provider.provider == "AirCaps AI"
     assert provider.capabilities == stt.STTCapabilities(
-        streaming=True, interim_results=True, offline_recognize=False, manual_flush=True
+        streaming=True,
+        interim_results=True,
+        offline_recognize=False,
+        manual_flush=True,
+        keyterms=True,
     )
 
 
@@ -188,7 +198,7 @@ async def test_flush_ends_the_turn() -> None:
 
     # the address is looked up with the key, and the socket opened with the same key
     assert http.lookups[0]["url"] == "https://api.aircaps.com/v1/realtime/endpoint"
-    assert http.lookups[0]["params"] == {"model": "aircaps-live-1"}
+    assert http.lookups[0]["params"] == {"model": "aircaps-live-1", "language": "en"}
     assert http.lookups[0]["headers"] == {"Authorization": "Bearer test-key"}
     assert http.connects[0][0] == _WS_URL
     assert http.connects[0][1]["headers"] == {"Authorization": "Bearer test-key"}
@@ -278,3 +288,182 @@ async def test_closing_the_provider_closes_its_open_streams() -> None:
     await provider.aclose()
     assert server.closed
     assert stream._task.done()
+
+
+async def test_language_keyterms_and_formatting_reach_the_lookup_and_start() -> None:
+    server = _FakeServer()
+    http = _FakeHttp(server)
+    provider = _stt(
+        http,
+        language="es-MX",
+        keyterms=[" tostadas ", "tostadas", "café  con leche"],
+        background_suppression=False,
+    )
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: server.audio)
+    server.transcript("Hola.", is_final=True)
+    stream.end_input()
+    events = await _events(stream)
+
+    # the lookup and the session name the same language: it picks the engine
+    assert http.lookups[0]["params"] == {"model": "aircaps-live-1", "language": "es"}
+    assert server.sent("start") == [
+        {
+            **_START_MESSAGE,
+            "language": "es",
+            "keyterms": ["tostadas", "café con leche"],
+            "background_suppression": False,
+        }
+    ]
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert finals[0].alternatives[0].language == "es"
+
+
+async def test_detected_language_comes_from_each_final() -> None:
+    server = _FakeServer()
+    http = _FakeHttp(server)
+    stream = _stt(http, language="auto").stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: server.audio)
+    # sub-word pieces, punctuation labelled neutral: the labels are counted, not the text
+    labels = [
+        ["Hola", "es", 1.0],
+        [",", "neutral", 0.5],
+        [" quis", "es", 1.0],
+        [" coffee", "en", 0.9],
+    ]
+    server.transcript("Hola, quisiera coffee", is_final=True, token_languages=labels)
+    stream.end_input()
+    events = await _events(stream)
+
+    assert http.lookups[0]["params"]["language"] == "auto"
+    assert server.sent("start")[0]["language"] == "auto"
+    final = next(e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].language == "es"
+    assert final.alternatives[0].source_languages == ["es", "en"]
+
+
+async def test_a_keyterm_change_opens_a_new_session_after_the_turn() -> None:
+    first, second = _FakeServer(), _FakeServer()
+    provider = _stt(_FakeHttp(first, second), keyterms=["Zephyr Kart"])
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: first.audio)
+    first.transcript("Book a")
+    await _wait_for(lambda: stream._in_turn)
+    # the framework's keyterms (session config, detection): merged with the user's, and the
+    # open turn is not cut
+    provider._update_session_keyterms(["window seat"])
+    await asyncio.sleep(0.2)
+    assert not second.ready
+    stream.flush()
+    await _wait_for(lambda: second.ready)
+    assert second.sent("start")[0]["keyterms"] == ["Zephyr Kart", "window seat"]
+    stream.end_input()
+    events = await _events(stream)
+    assert ("final_transcript", "Book a") in _summary(events)
+
+
+async def test_a_new_session_keeps_what_the_old_one_heard() -> None:
+    first, second = _FakeServer(), _FakeServer()
+    http = _FakeHttp(first, second)
+    provider = _stt(http)
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: first.audio)
+    first.text = "My code"  # heard, before any transcript was sent
+    provider.update_options(language="es")
+    await _wait_for(lambda: second.ready)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: second.audio)
+    second.transcript("es 1234", is_final=True)
+    stream.end_input()
+    events = await _events(stream)
+
+    # the old session transcribed what it heard and closed, then the new one opened in Spanish
+    assert first.sent("finalize") and first.closed
+    assert [lookup["params"]["language"] for lookup in http.lookups] == ["en", "es"]
+    assert second.sent("start")[0]["language"] == "es"
+    finals = [
+        (e.alternatives[0].text, e.alternatives[0].language)
+        for e in events
+        if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT and e.alternatives[0].text
+    ]
+    assert finals == [("My code", "en"), ("es 1234", "es")]
+
+
+async def test_a_switch_waits_for_every_final_it_asked_for() -> None:
+    first, second = _FakeServer(answer_finalize=False), _FakeServer()
+    provider = _stt(_FakeHttp(first, second))
+    stream = provider.stream(conn_options=_OPTIONS)
+    stream.push_frame(_audio(0.2))
+    stream.flush()
+    stream.push_frame(_audio(0.2))  # the next words, sent before the flush is answered
+    await _wait_for(lambda: len(first.audio) == 12800)
+    provider.update_options(language="es")
+    await _wait_for(lambda: len(first.sent("finalize")) == 2)
+    first.transcript("My code", is_final=True)  # the flush's final
+    await asyncio.sleep(0.2)
+    assert not second.ready  # the switch's own final is still due
+    first.transcript("My code is 1234", is_final=True)
+    await _wait_for(lambda: second.ready)
+    stream.end_input()
+    events = await _events(stream)
+    finals = [
+        e.alternatives[0].text
+        for e in events
+        if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT and e.alternatives[0].text
+    ]
+    assert finals == ["My code", "is 1234"]
+
+
+async def test_audio_during_a_switch_reaches_the_new_session() -> None:
+    # the old session answers after 0.6 s and the new one connects in 0.8 s: the audio that
+    # queued meanwhile (1.4 s) all goes to the new session
+    first, second = _FakeServer(answer_finalize=False), _FakeServer()
+    provider = _stt(_FakeHttp(first, second, connect_delay=0.8))
+    stream = provider.stream(conn_options=_OPTIONS)
+    await _wait_for(lambda: first.ready)
+
+    async def speak() -> None:
+        for _ in range(150):  # 3 s, in real time
+            stream.push_frame(_audio(0.02))
+            await asyncio.sleep(0.02)
+
+    speaking = asyncio.create_task(speak())
+    await asyncio.sleep(0.5)
+    provider.update_options(language="es")
+    await _wait_for(lambda: first.sent("finalize"))
+    await asyncio.sleep(0.6)
+    first.transcript("", is_final=True)
+    await speaking
+    stream.end_input()
+    await _events(stream)
+    assert second.sent("start")[0]["language"] == "es"
+    assert len(first.audio) + len(second.audio) == 150 * 640
+
+
+async def test_smart_format_is_refused_while_a_stream_is_not_english() -> None:
+    provider = _stt(_FakeHttp(_FakeServer()))
+    stream = provider.stream(language="es", conn_options=_OPTIONS)
+    with pytest.raises(ValueError, match="English only"):
+        provider.update_options(smart_format=True)
+    assert not provider._opts.smart_format and not stream._opts.smart_format
+    await stream.aclose()
+    provider.update_options(smart_format=True)  # a closed stream does not hold it back
+    await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    "options, problem",
+    [
+        ({"language": "it"}, "does not transcribe"),
+        ({"keyterms": [f"t{i}" for i in range(61)]}, "up to 60"),
+        ({"keyterms": ["a\nb"]}, "line break"),
+        ({"smart_format": True, "language": "es"}, "English only"),
+    ],
+)
+def test_settings_the_api_would_refuse(options: dict[str, Any], problem: str) -> None:
+    with pytest.raises(ValueError, match=problem):
+        _stt(_FakeHttp(_FakeServer()), **options)

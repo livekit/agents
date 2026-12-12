@@ -1,7 +1,8 @@
 # AirCaps AI plugin for LiveKit Agents
 
-Support for streaming speech-to-text with AirCaps Live 1, a low-latency real-time English speech-to-text model for
-voice agents from [AirCaps AI](https://aircaps.ai).
+Support for streaming speech-to-text with AirCaps Live 1, a low-latency real-time speech-to-text model for voice
+agents from [AirCaps AI](https://aircaps.ai): English, Spanish, French, German, Portuguese, Hindi, Japanese, Korean and
+Chinese, or automatic detection across them, including changes of language mid-sentence.
 
 See the [AirCaps AI integration docs](https://docs.livekit.io/agents/models/stt/aircaps/) for more information, and the
 [AirCaps Live 1 guide](https://aircaps.ai/docs/guides/live-1) for the API.
@@ -58,7 +59,17 @@ session = AgentSession(
 - `min_turn_silence_ms`: the shortest pause that can end a turn, 0 to 1000 ms.
 - `max_turn_silence_ms`: a pause this long always ends the turn, 500 to 5000 ms, or 0 for no limit.
 - `vad_threshold`: how sure the model's voice detector must be that a sound is speech, 0.3 to 0.9.
+- `language`: `"en"` (default), `"es"`, `"fr"`, `"de"`, `"pt"`, `"hi"`, `"ja"`, `"ko"` or `"zh"` (regional codes such
+  as `"es-MX"` map to their language), or `"auto"` to detect it. `stt.stream(language=...)` sets it for one stream.
+- `keyterms`: up to 60 words or phrases to bias recognition toward, each up to 100 characters. The session's own
+  keyterms (LiveKit's keyterm management) are added to them, up to 60 in all.
+- `smart_format`: written forms for money, numbers and times (`"$25.50"`). Experimental, English only.
+- `background_suppression`: leave background voices out of the transcript (default `True`).
 
-`stt.update_options(...)` changes the end-of-turn settings, also for streams already open.
+`stt.update_options(...)` changes any of them, also for streams already open: end-of-turn settings at once, the
+others with a new session after the current turn.
 
-Audio is resampled to 16 kHz mono. The model transcribes English and supports streaming recognition only.
+Each transcript carries its language: the session's, or with `"auto"` the most common language of the final's words,
+with every detected language in `source_languages`.
+
+Audio is resampled to 16 kHz mono. The model supports streaming recognition only.
