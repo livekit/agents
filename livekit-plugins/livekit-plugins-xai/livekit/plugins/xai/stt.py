@@ -152,14 +152,16 @@ class STT(stt.STT):
     ) -> stt.SpeechEvent:
         lang = language if is_given(language) else self._opts.language
         form = aiohttp.FormData()
+        # xAI may ignore option fields that come after `file`, so add `file` last.
+        form.add_field("language", lang)
+        form.add_field("format", "true")
+        form.add_field("diarize", str(self._opts.enable_diarization).lower())
         form.add_field(
             "file",
             rtc.combine_audio_frames(buffer).to_wav_bytes(),
             filename="audio.wav",
             content_type="audio/wav",
         )
-        form.add_field("language", lang)
-        form.add_field("format", "true")
 
         try:
             async with self._ensure_session().post(

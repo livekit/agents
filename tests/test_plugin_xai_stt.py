@@ -94,3 +94,46 @@ def test_reports_provider():
     from livekit.plugins.xai import STT
 
     assert STT(api_key="test-key", http_session=object()).provider == "xAI"  # type: ignore[arg-type]
+
+
+class _FakeResponse:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self):
+        return {
+            "text": "hello",
+            "language": "en",
+            "words": [{"text": "hello", "start": 0.0, "end": 0.5, "speaker": 1}],
+        }
+
+
+class _FakeSession:
+    def __init__(self):
+        self.forms = []
+
+    def post(self, *, url, data, **kwargs):
+        self.forms.append(data)
+        return _FakeResponse()
+
+
+@pytest.mark.parametrize("enable_diarization", [True, False])
+async def test_recognize_sends_diarize_before_file(enable_diarization):
+    from livekit import rtc
+    from livekit.plugins.xai import STT
+
+    session = _FakeSession()
+    provider = STT(api_key="test-key", enable_diarization=enable_diarization)
+    provider._ensure_session = lambda: session  # type: ignore[method-assign]
+    frame = rtc.AudioFrame(b"\x00\x00" * 160, 16000, 1, 160)
+
+    event = await provider.recognize(frame)
+
+    (form,) = session.forms
+    fields = [(opts["name"], value) for opts, _, value in form._fields]
+    assert dict(fields)["diarize"] == ("true" if enable_diarization else "false")
+    assert fields[-1][0] == "file"
+    assert event.alternatives[0].speaker_id == ("S1" if enable_diarization else None)
