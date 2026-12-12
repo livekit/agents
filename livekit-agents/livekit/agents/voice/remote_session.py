@@ -436,6 +436,14 @@ class SessionHost:
             self._session.off("close", self._on_close)
         self._session = None
 
+    def discard_unsent_events(self) -> None:
+        """Drop the events queued before start(): they belong to a session that never started."""
+        if self._started:
+            # the writer already sent or is sending them
+            return
+        while not self._event_ch.empty():
+            self._event_ch.recv_nowait()
+
     async def start(self) -> None:
         if self._started:
             return
