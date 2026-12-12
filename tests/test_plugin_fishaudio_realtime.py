@@ -199,6 +199,15 @@ async def test_session_update_carries_the_options_given(open_session: Any) -> No
     assert session.capabilities.user_transcription is False
 
 
+@pytest.mark.parametrize(("given", "sent"), [("en_us", "en-US"), ("english", "en")])
+async def test_language_is_sent_as_a_bcp47_tag(open_session: Any, given: str, sent: str) -> None:
+    session = open_session(language=given)
+
+    first = _queued(session)[0]
+
+    assert first["session"]["fish"]["language"] == sent
+
+
 async def test_session_without_turn_detection_tells_the_server(open_session: Any) -> None:
     session = open_session(turn_detection_disabled=True)
 

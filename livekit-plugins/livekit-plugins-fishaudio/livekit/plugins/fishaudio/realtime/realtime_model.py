@@ -37,7 +37,7 @@ from openai.types.realtime import (
 from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from openai.types.realtime.session_update_event import SessionUpdateEvent
 
-from livekit.agents import APIConnectionError, APIStatusError, llm
+from livekit.agents import APIConnectionError, APIStatusError, LanguageCode, llm
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -154,7 +154,10 @@ class RealtimeModel(openai.realtime.RealtimeModel):
         # the base reads OPENAI_API_VERSION and switches to Azure's URL and key header
         self._opts.is_azure = False
         self._opts.api_version = None
-        self._language = language
+        # fish ignores a tag it can't read, so "en_us" or "english" would be dropped silently
+        self._language: NotGivenOr[LanguageCode] = (
+            LanguageCode(language) if is_given(language) else NOT_GIVEN
+        )
         self._clock: RealtimeClock = clock
         # the server continues the reply once it has the tool results
         self._capabilities.auto_tool_reply_generation = True
