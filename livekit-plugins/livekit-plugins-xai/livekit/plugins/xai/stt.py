@@ -605,6 +605,7 @@ def _words_to_speech_data(
                 start_time=w.get("start", 0.0) + start_time_offset,
                 end_time=w.get("end", 0.0) + start_time_offset,
                 start_time_offset=start_time_offset,
+                speaker_id=f"S{w['speaker']}" if enable_diarization and "speaker" in w else None,
             )
             for w in words
         ]

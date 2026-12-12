@@ -137,3 +137,25 @@ async def test_recognize_sends_diarize_before_file(enable_diarization):
     assert dict(fields)["diarize"] == ("true" if enable_diarization else "false")
     assert fields[-1][0] == "file"
     assert event.alternatives[0].speaker_id == ("S1" if enable_diarization else None)
+
+
+@pytest.mark.parametrize("enable_diarization", [True, False])
+def test_recognize_words_keep_their_own_speaker(enable_diarization):
+    from livekit.plugins.xai.stt import _prerecorded_transcription_to_speech_event
+
+    event = _prerecorded_transcription_to_speech_event(
+        {
+            "text": "Hello Hi",
+            "language": "en",
+            "words": [
+                {"text": "Hello", "start": 0.0, "end": 0.4, "speaker": 0},
+                {"text": "Hi", "start": 0.5, "end": 0.8, "speaker": 1},
+            ],
+        },
+        enable_diarization=enable_diarization,
+    )
+
+    words = event.alternatives[0].words
+    assert words is not None
+    expected = ["S0", "S1"] if enable_diarization else [None, None]
+    assert [w.speaker_id for w in words] == expected
