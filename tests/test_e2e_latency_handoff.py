@@ -1,11 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from livekit.agents import Agent, AgentSession, AgentTask, RunContext, function_tool
-from livekit.agents.llm import ChatMessage, FunctionToolCall
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AgentTask,
+    RunContext,
+    StopResponse,
+    function_tool,
+)
+from livekit.agents.llm import ChatContext, ChatMessage, FunctionToolCall
+from livekit.agents.telemetry import otel_metrics, set_tracer_provider, trace_types, tracer
 
 from .fake_session import FakeActions, create_session, run_session
 
@@ -23,13 +36,35 @@ class Greeter(Agent):
 
 
 async def _messages(
-    actions: FakeActions, agent: Agent, *, drain_delay: float = 2.0
+    actions: FakeActions,
+    agent: Agent,
+    *,
+    drain_delay: float = 2.0,
+    turn_handling: Any = None,
 ) -> list[ChatMessage]:
-    session = create_session(actions)
+    session = create_session(actions, turn_handling=turn_handling)
     events: list = []
     session.on("conversation_item_added", events.append)
     await run_session(session, agent, drain_delay=drain_delay)
     return [ev.item for ev in events if ev.item.type == "message"]
+
+
+@pytest.fixture
+def span_exporter() -> Iterator[InMemorySpanExporter]:
+    original_provider = tracer._tracer_provider
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    set_tracer_provider(provider)
+    try:
+        yield exporter
+    finally:
+        set_tracer_provider(original_provider)
+        provider.shutdown()
+
+
+def _agent_turn_spans(exporter: InMemorySpanExporter) -> list[ReadableSpan]:
+    return [s for s in exporter.get_finished_spans() if s.name == "agent_turn"]
 
 
 def _by_role(messages: list[ChatMessage], role: str) -> list[ChatMessage]:
@@ -561,3 +596,469 @@ async def test_turn_committed_during_on_enter_survives_its_end() -> None:
     _go, support = _by_role(messages, "user")
     (greeting,) = _by_role(messages, "assistant")
     _assert_answers(greeting, support)
+
+
+async def test_say_in_on_user_turn_completed_with_stop_response_reports_e2e_latency(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """say() + StopResponse inside on_user_turn_completed reports e2e_latency, span attr, and OTel sample."""
+    stopped_speaking_at: float | None = None
+    recorded_e2e: list[float] = []
+
+    class _FakeHistogram:
+        def record(self, value: float, attributes: Any = None) -> None:
+            recorded_e2e.append(value)
+
+    monkeypatch.setattr(otel_metrics, "_turn_e2e_latency", _FakeHistogram())
+
+    class RuleAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="rule")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            nonlocal stopped_speaking_at
+            stopped_speaking_at = new_message.metrics["stopped_speaking_at"]
+            self.session.say("confirmed")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "yes")
+    actions.add_tts(1.0, input="confirmed")
+
+    session = create_session(actions)
+    events: list = []
+    session.on("conversation_item_added", events.append)
+    await run_session(session, RuleAgent(), drain_delay=3.0)
+
+    (reply,) = [
+        ev.item for ev in events if ev.item.type == "message" and ev.item.role == "assistant"
+    ]
+    assert reply.text_content == "confirmed"
+    assert stopped_speaking_at is not None
+    expected = reply.metrics["started_speaking_at"] - stopped_speaking_at
+    assert reply.metrics["e2e_latency"] == pytest.approx(expected)
+
+    turns_with_e2e = [
+        s
+        for s in _agent_turn_spans(span_exporter)
+        if trace_types.ATTR_E2E_LATENCY in (s.attributes or {})
+    ]
+    assert len(turns_with_e2e) == 1
+    attrs = turns_with_e2e[0].attributes or {}
+    assert attrs[trace_types.ATTR_E2E_LATENCY] == pytest.approx(expected)
+    assert trace_types.ATTR_END_OF_TURN_DELAY in attrs
+    assert trace_types.ATTR_TRANSCRIPTION_DELAY in attrs
+    assert trace_types.ATTR_ON_USER_TURN_COMPLETED_DELAY in attrs
+
+    otel_metrics.flush_turn_metrics(session.history)
+    assert len(recorded_e2e) == 1
+    assert recorded_e2e[0] == pytest.approx(expected)
+
+
+async def test_second_say_in_on_user_turn_completed_does_not_double_report() -> None:
+    """Multiple say() calls in on_user_turn_completed: only the first reports e2e_latency."""
+    stopped_speaking_at: float | None = None
+
+    class DoubleRuleAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="rule")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            nonlocal stopped_speaking_at
+            stopped_speaking_at = new_message.metrics["stopped_speaking_at"]
+            self.session.say("first")
+            self.session.say("second")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "yes")
+    actions.add_tts(1.0, input="first")
+    actions.add_tts(1.0, input="second")
+
+    messages = await _messages(actions, DoubleRuleAgent(), drain_delay=3.0)
+    first, second = _by_role(messages, "assistant")
+    assert first.text_content == "first"
+    assert stopped_speaking_at is not None
+    assert first.metrics["e2e_latency"] == pytest.approx(
+        first.metrics["started_speaking_at"] - stopped_speaking_at
+    )
+    assert second.text_content == "second"
+    assert "e2e_latency" not in second.metrics
+
+
+@pytest.mark.parametrize("preemptive", [False, True])
+async def test_say_in_on_user_turn_completed_followed_by_llm_reply_answers_once(
+    preemptive: bool,
+) -> None:
+    """say() in on_user_turn_completed without StopResponse: say() answers, LLM reply does not."""
+
+    class AckAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="ack")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            self.session.say("one moment")
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "hello")
+    actions.add_llm("here is your answer")
+    actions.add_tts(1.0)
+    actions.add_tts(0.5, input="one moment")
+
+    messages = await _messages(
+        actions,
+        AckAgent(),
+        drain_delay=3.0,
+        turn_handling={"preemptive_generation": {"enabled": preemptive}},
+    )
+    (user,) = _by_role(messages, "user")
+    ack, reply = _by_role(messages, "assistant")
+    assert ack.text_content == "one moment"
+    _assert_answers(ack, user)
+    assert reply.text_content == "here is your answer"
+    assert "e2e_latency" not in reply.metrics
+
+
+async def test_unstored_say_in_on_user_turn_completed_suppresses_llm_e2e() -> None:
+    """say(add_to_chat_ctx=False) in on_user_turn_completed still answers; the LLM reply does not."""
+
+    class QuietAckAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="ack")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            self.session.say("one moment", add_to_chat_ctx=False)
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "hello")
+    actions.add_llm("here is your answer")
+    actions.add_tts(1.0)
+    actions.add_tts(0.5, input="one moment")
+
+    messages = await _messages(actions, QuietAckAgent(), drain_delay=3.0)
+    (reply,) = _by_role(messages, "assistant")
+    assert reply.text_content == "here is your answer"
+    assert "e2e_latency" not in reply.metrics
+
+
+async def test_task_created_in_on_user_turn_completed_with_stop_response_claims_once() -> None:
+    """A task spawned in on_user_turn_completed before StopResponse claims once and loses if superseded."""
+    stopped_times: list[float] = []
+
+    class CustomLLMAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="custom")
+            self._tasks: list[asyncio.Task[None]] = []
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            stopped_times.append(new_message.metrics["stopped_speaking_at"])
+            text = new_message.text_content
+
+            async def _reply() -> None:
+                if text == "slow":
+                    await asyncio.sleep(3.0)
+                    self.session.say("late answer")
+                else:
+                    await asyncio.sleep(0.2)
+                    self.session.say("fast answer")
+                    self.session.say("fast extra")
+
+            self._tasks.append(asyncio.create_task(_reply()))
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "slow")
+    actions.add_user_speech(2.5, 3.0, "fast")
+    actions.add_tts(0.5, input="fast answer")
+    actions.add_tts(0.5, input="fast extra")
+    actions.add_tts(0.5, input="late answer")
+
+    messages = await _messages(actions, CustomLLMAgent(), drain_delay=5.0)
+    by_text = {m.text_content: m for m in _by_role(messages, "assistant")}
+    assert len(stopped_times) == 2
+    assert by_text["fast answer"].metrics["e2e_latency"] == pytest.approx(
+        by_text["fast answer"].metrics["started_speaking_at"] - stopped_times[1]
+    )
+    assert "e2e_latency" not in by_text["fast extra"].metrics
+    assert "e2e_latency" not in by_text["late answer"].metrics
+
+
+async def test_update_agent_in_on_user_turn_completed_with_stop_response_reports_e2e_latency() -> (
+    None
+):
+    """Handoff via update_agent() + StopResponse in on_user_turn_completed carries metrics to on_enter."""
+    stopped_speaking_at: float | None = None
+
+    class HookRouter(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="router")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            nonlocal stopped_speaking_at
+            stopped_speaking_at = new_message.metrics["stopped_speaking_at"]
+            self.session.update_agent(Greeter())
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "transfer")
+    actions.add_llm("hello from the greeter", input="greet")
+    actions.add_tts(1.0)
+
+    messages = await _messages(actions, HookRouter(), drain_delay=3.0)
+    (greeting,) = _by_role(messages, "assistant")
+    assert greeting.text_content == "hello from the greeter"
+    assert stopped_speaking_at is not None
+    assert greeting.metrics["e2e_latency"] == pytest.approx(
+        greeting.metrics["started_speaking_at"] - stopped_speaking_at
+    )
+
+
+async def test_say_in_function_tool_reports_e2e_latency(
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """say() inside a function tool answering an unanswered user turn reports e2e_latency."""
+    recorded_e2e: list[float] = []
+
+    class _FakeHistogram:
+        def record(self, value: float, attributes: Any = None) -> None:
+            recorded_e2e.append(value)
+
+    monkeypatch.setattr(otel_metrics, "_turn_e2e_latency", _FakeHistogram())
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="tool")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> None:
+            self.session.say("your order ships tomorrow")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "where is my order")
+    actions.add_llm("", tool_calls=[FunctionToolCall(name="lookup", arguments="{}", call_id="c1")])
+    actions.add_tts(1.0, input="your order ships tomorrow")
+
+    session = create_session(actions)
+    events: list = []
+    session.on("conversation_item_added", events.append)
+    await run_session(session, ToolAgent(), drain_delay=3.0)
+    messages = [ev.item for ev in events if ev.item.type == "message"]
+    (user,) = _by_role(messages, "user")
+    (reply,) = _by_role(messages, "assistant")
+    assert reply.text_content == "your order ships tomorrow"
+    _assert_answers(reply, user)
+
+    expected = reply.metrics["started_speaking_at"] - user.metrics["stopped_speaking_at"]
+    turns_with_e2e = [
+        s
+        for s in _agent_turn_spans(span_exporter)
+        if trace_types.ATTR_E2E_LATENCY in (s.attributes or {})
+    ]
+    assert len(turns_with_e2e) == 1
+    assert (turns_with_e2e[0].attributes or {})[trace_types.ATTR_E2E_LATENCY] == pytest.approx(
+        expected
+    )
+    otel_metrics.flush_turn_metrics(session.history)
+    assert len(recorded_e2e) == 1
+    assert recorded_e2e[0] == pytest.approx(expected)
+
+
+async def test_second_say_and_followup_in_function_tool_do_not_double_report() -> None:
+    """A tool calling say() twice and returning output: only the first say() reports e2e_latency."""
+
+    class MultiSayToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="tool")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> str:
+            self.session.say("checking now")
+            self.session.say("almost done")
+            return "order_123"
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "where is my order")
+    actions.add_llm("", tool_calls=[FunctionToolCall(name="lookup", arguments="{}", call_id="c1")])
+    actions.add_tts(0.5, input="checking now")
+    actions.add_tts(0.5, input="almost done")
+    actions.add_llm("it ships tomorrow", input="order_123")
+    actions.add_tts(0.5)
+
+    messages = await _messages(actions, MultiSayToolAgent(), drain_delay=4.0)
+    (user,) = _by_role(messages, "user")
+    first, second, followup = _by_role(messages, "assistant")
+    assert first.text_content == "checking now"
+    _assert_answers(first, user)
+    assert second.text_content == "almost done"
+    assert "e2e_latency" not in second.metrics
+    assert followup.text_content == "it ships tomorrow"
+    assert "e2e_latency" not in followup.metrics
+
+
+@pytest.mark.parametrize("preamble_ttfb", [0.1, 0.8])
+async def test_say_in_tool_after_spoken_preamble_does_not_report_e2e_latency(
+    preamble_ttfb: float,
+) -> None:
+    """When the LLM emits a spoken preamble alongside a tool call, only the preamble reports e2e_latency."""
+
+    class PreambleToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="tool")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> None:
+            self.session.say("your order ships tomorrow")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "where is my order")
+    actions.add_llm(
+        "let me check that",
+        tool_calls=[FunctionToolCall(name="lookup", arguments="{}", call_id="c1")],
+        ttft=0.1,
+        duration=0.3,
+    )
+    actions.add_tts(
+        1.0, input="let me check that", ttfb=preamble_ttfb, duration=preamble_ttfb + 0.1
+    )
+    actions.add_tts(1.0, input="your order ships tomorrow")
+
+    messages = await _messages(actions, PreambleToolAgent(), drain_delay=5.0)
+    (user,) = _by_role(messages, "user")
+    preamble, tool_say = _by_role(messages, "assistant")
+    assert preamble.text_content == "let me check that"
+    _assert_answers(preamble, user)
+    assert tool_say.text_content == "your order ships tomorrow"
+    assert "e2e_latency" not in tool_say.metrics
+
+
+async def test_background_task_from_tool_and_external_nudge_do_not_report_e2e_latency() -> None:
+    """Background task outliving a tool and external inactivity nudge must report no e2e_latency."""
+
+    class BgToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="tool")
+            self._bg_task: asyncio.Task[None] | None = None
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> None:
+            async def _later() -> None:
+                await asyncio.sleep(0.5)
+                self.session.say("background message")
+
+            self._bg_task = asyncio.create_task(_later())
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "check")
+    actions.add_llm("", tool_calls=[FunctionToolCall(name="lookup", arguments="{}", call_id="c1")])
+    actions.add_tts(0.5, input="background message")
+    actions.add_tts(0.5, input="are you still there")
+
+    session = create_session(actions)
+    events: list = []
+    session.on("conversation_item_added", events.append)
+    # schedule an external nudge outside any turn handler
+    asyncio.get_event_loop().call_later(5.0, session.say, "are you still there")
+    await run_session(session, BgToolAgent(), drain_delay=5.0)
+
+    replies = [
+        ev.item for ev in events if ev.item.type == "message" and ev.item.role == "assistant"
+    ]
+    assert {r.text_content for r in replies} == {"background message", "are you still there"}
+    for r in replies:
+        assert "e2e_latency" not in r.metrics
+
+
+async def test_say_in_second_step_of_tool_chain_reports_e2e_latency() -> None:
+    """A tool in a follow-up step of an unanswered chain still claims the user turn."""
+
+    class ChainAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="chain")
+
+        @function_tool
+        async def step1(self, ctx: RunContext) -> str:
+            return "step1_done"
+
+        @function_tool
+        async def step2(self, ctx: RunContext) -> None:
+            self.session.say("all done")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "run chain")
+    actions.add_llm("", tool_calls=[FunctionToolCall(name="step1", arguments="{}", call_id="c1")])
+    actions.add_llm(
+        "",
+        tool_calls=[FunctionToolCall(name="step2", arguments="{}", call_id="c2")],
+        input="step1_done",
+    )
+    actions.add_tts(1.0, input="all done")
+
+    messages = await _messages(actions, ChainAgent(), drain_delay=4.0)
+    (user,) = _by_role(messages, "user")
+    (reply,) = _by_role(messages, "assistant")
+    assert reply.text_content == "all done"
+    _assert_answers(reply, user)
+
+
+async def test_say_in_tool_after_awaited_inline_task_answers_last_turn() -> None:
+    """Tool awaits an inline AgentTask then answers with say(): reports latency for task's last turn."""
+
+    class AskEmail(AgentTask[str]):
+        def __init__(self) -> None:
+            super().__init__(instructions="ask email")
+
+        async def on_enter(self) -> None:
+            self.session.generate_reply(instructions="ask_email")
+
+        @function_tool
+        async def record_email(self, ctx: RunContext, email: str) -> None:
+            self.complete(email)
+
+    class SayBooker(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="booker")
+
+        @function_tool
+        async def book(self, ctx: RunContext) -> None:
+            email = await AskEmail()
+            self.session.say(f"booked for {email}")
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "book a room")
+    actions.add_llm("", tool_calls=[FunctionToolCall(name="book", arguments="{}", call_id="c1")])
+    actions.add_llm("what is your email?", input="ask_email")
+    actions.add_tts(1.0)
+    actions.add_user_speech(6.0, 7.0, "a@b.com")
+    actions.add_llm(
+        "",
+        tool_calls=[
+            FunctionToolCall(name="record_email", arguments='{"email": "a@b.com"}', call_id="c2")
+        ],
+    )
+    actions.add_tts(1.0, input="booked for a@b.com")
+
+    messages = await _messages(actions, SayBooker(), drain_delay=4.0)
+    book, email = _by_role(messages, "user")
+    question, confirmation = _by_role(messages, "assistant")
+    assert question.text_content == "what is your email?"
+    _assert_answers(question, book)
+    assert confirmation.text_content == "booked for a@b.com"
+    _assert_answers(confirmation, email)

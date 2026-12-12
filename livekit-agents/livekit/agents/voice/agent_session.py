@@ -65,7 +65,7 @@ from . import io, room_io
 from ._turn_hooks import TurnHooks
 from ._utils import _set_participant_attributes
 from .agent import Agent, AgentTask
-from .agent_activity import AgentActivity, _ReusableResources
+from .agent_activity import AgentActivity, _PendingUserTurn, _ReusableResources
 from .amd import AMD, AMDCompletedEvent, AMDPredictionEvent
 from .events import (
     AgentEvent,
@@ -771,6 +771,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._early_assistant_metrics: MetricsReport | None = None
         # the latest user turn no agent speech has reported e2e_latency for yet
         self._unanswered_user_metrics: MetricsReport | None = None
+        self._pending_hook_turn: _PendingUserTurn | None = None
 
         # trace
         self._user_speaking_span: trace.Span | None = None
