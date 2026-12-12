@@ -848,8 +848,13 @@ async def test_interrupt_forgets_a_held_reply_that_already_finished(open_session
         _server_event(session, event)
     for event in _reply_events("resp_2", "item_2"):
         _server_event(session, event)
+    _queued(session)
     session.interrupt()
 
+    # the server keeps a reply it finished as said, so the one nobody heard is deleted
+    sent = _queued(session)
+    assert [event["type"] for event in sent] == ["response.cancel", "conversation.item.delete"]
+    assert sent[1]["item_id"] == "item_2"
     assert session._dropped_response_ids == set()
     assert "resp_2" not in session._skips_tool_wait
     assert session._deferred_events == []
@@ -928,3 +933,26 @@ async def test_text_of_a_held_reply_is_held_too(open_session: Any) -> None:
     )
 
     assert session._deferred_events[-1][2].delta == "sunny"
+
+
+async def test_generate_reply_of_a_held_reply_the_server_cancels_ends(open_session: Any) -> None:
+    session = open_session()
+    _queued(session)
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+
+    reply = session.generate_reply(instructions="Read out the checklist.")
+    client_event_id = _queued(session)[0]["response"]["metadata"]["client_event_id"]
+    created = {
+        "id": "resp_2",
+        "object": "realtime.response",
+        "output": [],
+        "metadata": {"client_event_id": client_event_id},
+    }
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": created})
+    cancelled = {"id": "resp_2", "object": "realtime.response", "status": "cancelled"}
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": cancelled})
+    _server_event(session, _reply_events("resp_1", "item_1")[-1])
+
+    with pytest.raises(llm.RealtimeError):
+        reply.result()

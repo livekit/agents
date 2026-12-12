@@ -40,7 +40,7 @@ from openai.types.realtime import (
 from openai.types.realtime.realtime_audio_input_turn_detection import SemanticVad
 from openai.types.realtime.session_update_event import SessionUpdateEvent
 
-from livekit.agents import APIConnectionError, APIError, APIStatusError, LanguageCode, llm
+from livekit.agents import APIConnectionError, APIError, APIStatusError, LanguageCode, llm, utils
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -377,28 +377,51 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # a held reply was never heard: drop it rather than play it after the cut
         dropped = self._deferred_response_ids
         finished: set[str] = set()
+        completed: set[str] = set()
         for response_id, _handler, event in self._deferred_events:
             if response_id not in dropped:
                 continue
             if isinstance(event, ResponseDoneEvent):
                 finished.add(response_id)
-            elif isinstance(event, ResponseCreatedEvent) and isinstance(
-                metadata := event.response.metadata, dict
+                if event.response.status == "completed":
+                    completed.add(response_id)
+            elif isinstance(event, ResponseCreatedEvent):
+                self._fail_waiting_reply(event)
+        for response_id, _handler, event in self._deferred_events:
+            if (
+                response_id in completed
+                and isinstance(event, ResponseOutputItemAddedEvent)
+                and event.item.type == "message"
+                and event.item.id
             ):
-                # a generate_reply() waiting on it would otherwise time out. Failing it rather
-                # than cancelling it keeps the base from sending a second response.cancel,
-                # which could cut a reply requested since
-                fut = self._response_created_futures.get(metadata.get("client_event_id") or "")
-                if fut is not None and not fut.done():
-                    fut.set_exception(llm.RealtimeError("generate_reply interrupted"))
-                    # nothing may await it once the speech is interrupted
-                    fut.exception()
+                # the server finished it and keeps it as said; nobody heard it
+                self.send_event(
+                    ConversationItemDeleteEvent(
+                        type="conversation.item.delete",
+                        item_id=event.item.id,
+                        event_id=utils.shortuuid("chat_ctx_delete_"),
+                    )
+                )
         for response_id in dropped:
             self._skips_tool_wait.pop(response_id, None)
         # the events still to come of an unfinished one are thrown away as they arrive
         self._dropped_response_ids |= dropped - finished
         self._deferred_events = [held for held in self._deferred_events if held[0] not in dropped]
         self._deferred_response_ids = set()
+
+    def _fail_waiting_reply(self, event: ResponseCreatedEvent) -> None:
+        """End a generate_reply() waiting on a held response that will never play."""
+        metadata = event.response.metadata
+        if not isinstance(metadata, dict):
+            return
+        fut = self._response_created_futures.get(metadata.get("client_event_id") or "")
+        if fut is None or fut.done():
+            return
+        # failing it rather than cancelling it keeps the base from sending a second
+        # response.cancel, which could cut a reply requested since
+        fut.set_exception(llm.RealtimeError("generate_reply interrupted"))
+        # nothing may await it once its speech is interrupted
+        fut.exception()
 
     def _defer(self, response_id: str | None, handler: Callable[[Any], None], event: Any) -> bool:
         """Hold an event of a response that started before the one being spoken ended."""
@@ -423,8 +446,11 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 cancelled_ids.add(response_id)
         for response_id in cancelled_ids:
             self._skips_tool_wait.pop(response_id, None)
+        failed_ids: set[str] = set()
         for response_id, handler, event in events:
             if response_id in cancelled_ids:
+                if isinstance(event, ResponseCreatedEvent):
+                    self._fail_waiting_reply(event)
                 continue
             try:
                 handler(event)
@@ -432,10 +458,14 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 # a fatal error ends the session, as in the receive loop
                 if isinstance(e, APIError) and not e.retryable:
                     raise
-                logger.exception(
-                    "failed to replay a Fish Audio response event; part of the reply may be lost",
-                    extra={"response_id": response_id},
-                )
+                if response_id not in failed_ids:
+                    # once per response: a reply has an event per audio chunk
+                    failed_ids.add(response_id)
+                    logger.exception(
+                        "failed to replay a Fish Audio response event; part of the reply may be"
+                        " lost",
+                        extra={"response_id": response_id},
+                    )
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         response_id = event.response.id
