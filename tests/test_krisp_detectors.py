@@ -1041,9 +1041,10 @@ def test_chunker_downmixes_before_resampling(sample_rate: int, channels: int) ->
     from_mono = _sdk._FrameChunker(FRAME_SAMPLES).push(mono)
 
     # the chunker's resampler is mono: the audio must be downmixed before it, or it comes
-    # out twice as long. Downmixed audio matches its mono average sample for sample.
+    # out twice as long. Downmixed audio matches its mono average. Each resampler dithers
+    # its own int16 output, so two of them agree to within a few steps, not sample for sample.
     assert len(from_multi) == len(from_mono) > 0
-    np.testing.assert_array_equal(np.stack(from_multi), np.stack(from_mono))
+    np.testing.assert_allclose(np.stack(from_multi), np.stack(from_mono), rtol=0, atol=4 / 32768.0)
 
 
 # endregion
