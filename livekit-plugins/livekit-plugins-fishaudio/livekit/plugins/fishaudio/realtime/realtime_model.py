@@ -199,8 +199,13 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # the items the client created itself: only a turn the server took from the user's
         # audio is one it answers
         self._client_item_ids: set[str] = set()
-        # held responses dropped by an interruption, whose events are thrown away
-        self._dropped_response_ids: set[str] = set()
+        # held responses dropped by an interruption, whose events are thrown away, with the
+        # messages they added so far
+        self._dropped_replies: dict[str, list[str]] = {}
+        # the messages the server cuts itself when the user interrupts: those of the response
+        # being spoken, and of one it cancelled
+        self._active_item_ids: set[str] = set()
+        self._cut_item_ids: set[str] = set()
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("openai_server_event_received", self._on_fish_server_event)
 
@@ -214,7 +219,9 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._user_turn_after_tool_call = False
         self._skips_tool_wait = {}
         self._client_item_ids = set()
-        self._dropped_response_ids = set()
+        self._dropped_replies = {}
+        self._active_item_ids = set()
+        self._cut_item_ids = set()
 
     def send_event(self, event: RealtimeClientEvent | dict[str, Any]) -> None:
         if isinstance(event, ConversationItemCreateEvent) and event.item.id:
@@ -353,9 +360,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         if "audio" in modalities and audio_end_ms <= 0:
-            # the base deletes a reply nobody heard; the server cuts it itself, and refuses
-            # to delete one that is still in progress
-            return
+            if message_id in self._active_item_ids or message_id in self._cut_item_ids:
+                # the server cuts an interrupted reply itself, and refuses to delete one in
+                # progress
+                self._cut_item_ids.discard(message_id)
+                return
+            # one it finished is kept as said, so the base deletes it
         super().truncate(
             message_id=message_id,
             modalities=modalities,
@@ -376,38 +386,35 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             return
         # a held reply was never heard: drop it rather than play it after the cut
         dropped = self._deferred_response_ids
-        finished: set[str] = set()
-        completed: set[str] = set()
-        for response_id, _handler, event in self._deferred_events:
-            if response_id not in dropped:
-                continue
-            if isinstance(event, ResponseDoneEvent):
-                finished.add(response_id)
-                if event.response.status == "completed":
-                    completed.add(response_id)
-            elif isinstance(event, ResponseCreatedEvent):
-                self._fail_waiting_reply(event)
-        for response_id, _handler, event in self._deferred_events:
-            if (
-                response_id in completed
-                and isinstance(event, ResponseOutputItemAddedEvent)
-                and event.item.type == "message"
-                and event.item.id
-            ):
-                # the server finished it and keeps it as said; nobody heard it
-                self.send_event(
-                    ConversationItemDeleteEvent(
-                        type="conversation.item.delete",
-                        item_id=event.item.id,
-                        event_id=utils.shortuuid("chat_ctx_delete_"),
-                    )
-                )
         for response_id in dropped:
+            self._dropped_replies[response_id] = []
             self._skips_tool_wait.pop(response_id, None)
-        # the events still to come of an unfinished one are thrown away as they arrive
-        self._dropped_response_ids |= dropped - finished
-        self._deferred_events = [held for held in self._deferred_events if held[0] not in dropped]
+        held_events = self._deferred_events
+        self._deferred_events = [held for held in held_events if held[0] not in dropped]
         self._deferred_response_ids = set()
+        for response_id, _handler, event in held_events:
+            if response_id in dropped:
+                self._drop_event(response_id, event)
+
+    def _drop_event(self, response_id: str, event: Any) -> None:
+        """Throw away an event of a dropped reply, and delete the reply once the server
+        finished it, since the server keeps a finished reply as said."""
+        if isinstance(event, ResponseCreatedEvent):
+            self._fail_waiting_reply(event)
+        elif isinstance(event, ResponseOutputItemAddedEvent):
+            if event.item.type == "message" and event.item.id:
+                self._dropped_replies[response_id].append(event.item.id)
+        elif isinstance(event, ResponseDoneEvent):
+            item_ids = self._dropped_replies.pop(response_id, [])
+            if event.response.status == "completed":
+                for item_id in item_ids:
+                    self.send_event(
+                        ConversationItemDeleteEvent(
+                            type="conversation.item.delete",
+                            item_id=item_id,
+                            event_id=utils.shortuuid("chat_ctx_delete_"),
+                        )
+                    )
 
     def _fail_waiting_reply(self, event: ResponseCreatedEvent) -> None:
         """End a generate_reply() waiting on a held response that will never play."""
@@ -425,9 +432,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _defer(self, response_id: str | None, handler: Callable[[Any], None], event: Any) -> bool:
         """Hold an event of a response that started before the one being spoken ended."""
-        if response_id is not None and response_id in self._dropped_response_ids:
-            if isinstance(event, ResponseDoneEvent):
-                self._dropped_response_ids.discard(response_id)
+        if response_id is not None and response_id in self._dropped_replies:
+            self._drop_event(response_id, event)
             return True
         if response_id is None or response_id not in self._deferred_response_ids:
             return False
@@ -502,6 +508,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def _handle_response_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
         if self._defer(event.response_id, self._handle_response_output_item_added, event):
             return
+        if (
+            event.response_id == self._active_response_id
+            and event.item.type == "message"
+            and event.item.id
+        ):
+            self._active_item_ids.add(event.item.id)
         super()._handle_response_output_item_added(event)
 
     def _handle_response_content_part_added(self, event: ResponseContentPartAddedEvent) -> None:
@@ -557,6 +569,10 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
         response_id = event.response.id
+        if response_id is not None and response_id in self._dropped_replies:
+            # an interrupted held reply ended; the tools it waited on may still be running
+            self._drop_event(response_id, event)
+            return
         if self._defer(response_id, self._handle_response_done, event):
             if self._active_response_id is None and len(self._pending_call_ids) > 0:
                 # the server ended a held response without the tool results (it finished, or
@@ -573,4 +589,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             # response being spoken
             if response_id == self._active_response_id:
                 self._active_response_id = None
+                if event.response.status == "cancelled":
+                    self._cut_item_ids = self._active_item_ids
+                self._active_item_ids = set()
                 self._replay_deferred()

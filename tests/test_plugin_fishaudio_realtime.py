@@ -467,12 +467,41 @@ async def test_item_removed_from_the_chat_context_is_deleted(open_session: Any) 
 
 async def test_reply_nobody_heard_is_left_for_the_server_to_cut(open_session: Any) -> None:
     session = open_session()
-    _server_event(session, _item_added("item_reply", "assistant"))
+    for event in _reply_events("resp_1", "item_reply")[:3]:
+        _server_event(session, event)
     _queued(session)
 
     session.truncate(message_id="item_reply", modalities=["audio", "text"], audio_end_ms=0)
 
     assert _queued(session) == []
+
+
+async def test_reply_the_server_cancelled_is_left_for_it_to_cut(open_session: Any) -> None:
+    session = open_session()
+    events = _reply_events("resp_1", "item_reply")
+    for event in events[:4]:
+        _server_event(session, event)
+    cancelled = {"id": "resp_1", "object": "realtime.response", "status": "cancelled"}
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": cancelled})
+    _queued(session)
+
+    session.truncate(message_id="item_reply", modalities=["audio", "text"], audio_end_ms=0)
+
+    assert _queued(session) == []
+
+
+async def test_finished_reply_nobody_heard_is_deleted(open_session: Any) -> None:
+    # the server keeps a reply it finished as said
+    session = open_session()
+    for event in _reply_events("resp_1", "item_reply"):
+        _server_event(session, event)
+    _queued(session)
+
+    session.truncate(message_id="item_reply", modalities=["audio", "text"], audio_end_ms=0)
+
+    sent = _queued(session)
+    assert [event["type"] for event in sent] == ["conversation.item.delete"]
+    assert sent[0]["item_id"] == "item_reply"
 
 
 async def test_response_that_starts_before_the_tool_result_waits_for_it(
@@ -855,7 +884,7 @@ async def test_interrupt_forgets_a_held_reply_that_already_finished(open_session
     sent = _queued(session)
     assert [event["type"] for event in sent] == ["response.cancel", "conversation.item.delete"]
     assert sent[1]["item_id"] == "item_2"
-    assert session._dropped_response_ids == set()
+    assert session._dropped_replies == {}
     assert "resp_2" not in session._skips_tool_wait
     assert session._deferred_events == []
 
@@ -956,3 +985,38 @@ async def test_generate_reply_of_a_held_reply_the_server_cancels_ends(open_sessi
 
     with pytest.raises(llm.RealtimeError):
         reply.result()
+
+
+async def test_interrupted_held_reply_finished_later_is_deleted(open_session: Any) -> None:
+    session = open_session()
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+    held = _reply_events("resp_2", "item_2")
+    for event in held[:3]:
+        _server_event(session, event)
+    session.interrupt()
+    _queued(session)
+
+    for event in held[3:]:
+        _server_event(session, event)
+
+    sent = _queued(session)
+    assert [event["type"] for event in sent] == ["conversation.item.delete"]
+    assert sent[0]["item_id"] == "item_2"
+    assert session._dropped_replies == {}
+
+
+async def test_interrupted_held_reply_ending_keeps_the_tool_calls_pending(
+    open_session: Any,
+) -> None:
+    session = open_session()
+    call_id = "call_0532b63ae73d4a468bb2527320e72d0b"
+    _tool_call_response(session, call_id)
+    for event in _reply_events("resp_2", "item_held")[:3]:
+        _server_event(session, event)
+    session.interrupt()
+
+    cancelled = {"id": "resp_2", "object": "realtime.response", "status": "cancelled"}
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": cancelled})
+
+    assert session._pending_call_ids == {call_id}
