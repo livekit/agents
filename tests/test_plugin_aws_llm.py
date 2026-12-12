@@ -97,7 +97,7 @@ _NAMED: ToolChoice = {"type": "function", "function": {"name": "get_weather"}}
 
 
 async def test_forced_tool_choice_sent_as_auto_for_opus_5_5() -> None:
-    # Claude Opus 5.5, Sonnet 5.5 and Fable 5.1 reject forced tool use with a ValidationException
+    # Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and Fable 5.2 reject forced tool use with a ValidationException
     for model in (
         "us.anthropic.claude-opus-5-5",
         "global.anthropic.claude-opus-5-5",
@@ -105,6 +105,7 @@ async def test_forced_tool_choice_sent_as_auto_for_opus_5_5() -> None:
         "us.anthropic.claude-sonnet-5-5",
         "global.anthropic.claude-sonnet-5-5",
         "us.anthropic.claude-fable-5-1",
+        "global.anthropic.claude-fable-5-2",
     ):
         assert await _tool_choice(model, "required") == {"auto": {}}
         assert await _tool_choice(model, _NAMED) == {"auto": {}}
