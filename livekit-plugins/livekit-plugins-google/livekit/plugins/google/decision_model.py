@@ -31,6 +31,7 @@ from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import is_given
 
 from .models import DecisionModels
+from .version import __version__
 
 
 class DecisionModel(llm.DecisionModel):
@@ -76,7 +77,10 @@ class DecisionModel(llm.DecisionModel):
             # Decisions are retried by ``evaluate`` through ``conn_options``.
             client = genai.Client(
                 api_key=gemini_api_key,
-                http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
+                http_options=types.HttpOptions(
+                    headers={"x-goog-api-client": f"livekit-agents/{__version__}"},
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
             )
         self._client = client
 
@@ -97,6 +101,14 @@ class DecisionModel(llm.DecisionModel):
         extra_headers: Mapping[str, str],
         audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
+        request_headers: Mapping[str, str] = extra_headers
+        if not self._owns_client and not any(
+            k.lower() == "x-goog-api-client" for k in extra_headers
+        ):
+            request_headers = {
+                "x-goog-api-client": f"livekit-agents/{__version__}",
+                **extra_headers,
+            }
         try:
             raw = await self._client.aio.decisions.with_raw_response.create(
                 model=self._model,
@@ -104,7 +116,7 @@ class DecisionModel(llm.DecisionModel):
                 questions={name: _encode_question(d) for name, d in decisions.items()},
                 # The SDK defaults to v1, which has no decisions endpoint (a bare 404).
                 api_version="v1beta",
-                extra_headers=extra_headers,
+                extra_headers=request_headers,
                 timeout=conn_options.timeout,
             )
             decision = await raw.parse()
