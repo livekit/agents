@@ -312,6 +312,241 @@ def test_mistralai_format_can_skip_trailing_user_message_injection():
     assert messages == [{"type": "message.output", "role": "assistant", "content": "Hi there"}]
 
 
+@pytest.mark.parametrize(
+    "fmt", ["openai", "openai.responses", "anthropic", "google", "aws", "mistralai"]
+)
+def test_provider_format_preserves_distinct_assistant_ids_with_slashes(fmt: str) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="First question")
+    ctx.add_message(role="assistant", content="First answer", id="conversation/reply/1")
+    ctx.add_message(role="user", content="Second question")
+    ctx.add_message(role="assistant", content="Second answer", id="conversation/reply/2")
+
+    messages, _ = ctx.to_provider_format(fmt, inject_dummy_user_message=False)
+
+    texts = []
+    for message in messages:
+        content = message["parts"] if fmt == "google" else message["content"]
+        texts.append(content if isinstance(content, str) else "\n".join(p["text"] for p in content))
+    assistant_role = "model" if fmt == "google" else "assistant"
+    assert [message["role"] for message in messages] == [
+        "user",
+        assistant_role,
+        "user",
+        assistant_role,
+    ]
+    assert texts == ["First question", "First answer", "Second question", "Second answer"]
+
+
+@pytest.mark.parametrize("response_id", ["reply", "conversation/reply/1"])
+@pytest.mark.parametrize("explicit_group", [False, True])
+@pytest.mark.parametrize("call_count", [1, 2])
+def test_provider_format_groups_calls_with_the_full_assistant_id(
+    response_id: str, explicit_group: bool, call_count: int
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up both orders")
+    ctx.add_message(role="assistant", content="Checking both orders", id=response_id)
+    for i in range(call_count):
+        ctx.items.append(
+            FunctionCall(
+                id=f"unrelated_{i}" if explicit_group else f"{response_id}/fnc_{i}",
+                group_id=response_id if explicit_group else None,
+                call_id=f"call_{i}",
+                name="lookup_order",
+                arguments=f'{{"order": {i}}}',
+            )
+        )
+    for i in reversed(range(call_count)):
+        ctx.items.append(
+            FunctionCallOutput(call_id=f"call_{i}", output=f"Order {i} shipped", is_error=False)
+        )
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up both orders"},
+        {
+            "role": "assistant",
+            "content": "Checking both orders",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": '{"order": 0}'},
+                },
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": '{"order": 1}'},
+                },
+            ][:call_count],
+        },
+        *(
+            [{"role": "tool", "tool_call_id": "call_1", "content": "Order 1 shipped"}]
+            if call_count == 2
+            else []
+        ),
+        {"role": "tool", "tool_call_id": "call_0", "content": "Order 0 shipped"},
+    ]
+
+
+@pytest.mark.parametrize("shorter_assistant_id", [None, "conversation"])
+def test_provider_format_groups_legacy_calls_with_the_longest_assistant_id(
+    shorter_assistant_id: str | None,
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up the order")
+    if shorter_assistant_id is not None:
+        ctx.add_message(role="assistant", content="Hello", id=shorter_assistant_id)
+    ctx.add_message(role="assistant", content="Checking", id="conversation/reply/1")
+    ctx.items.append(
+        FunctionCall(
+            id="conversation/reply/1/call_1", call_id="call", name="lookup_order", arguments="{}"
+        )
+    )
+    ctx.items.append(FunctionCallOutput(call_id="call", output="Shipped", is_error=False))
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up the order"},
+        *([{"role": "assistant", "content": "Hello"}] if shorter_assistant_id else []),
+        {
+            "role": "assistant",
+            "content": "Checking",
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "Shipped"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("earlier_assistant_id", "later_assistant_id"),
+    [("session", "session/lookup"), (None, "session")],
+)
+def test_provider_format_keeps_legacy_calls_before_later_assistant_replies(
+    earlier_assistant_id: str | None, later_assistant_id: str
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up the order")
+    if earlier_assistant_id is not None:
+        ctx.add_message(role="assistant", content="Checking", id=earlier_assistant_id)
+    ctx.items.append(
+        FunctionCall(id="session/lookup/tool", call_id="call", name="lookup_order", arguments="{}")
+    )
+    ctx.items.append(FunctionCallOutput(call_id="call", output="Shipped", is_error=False))
+    ctx.add_message(role="user", content="What about delivery?")
+    ctx.add_message(role="assistant", content="Tomorrow", id=later_assistant_id)
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up the order"},
+        {
+            "role": "assistant",
+            **({"content": "Checking"} if earlier_assistant_id is not None else {}),
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "Shipped"},
+        {"role": "user", "content": "What about delivery?"},
+        {"role": "assistant", "content": "Tomorrow"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call_item_id", "group_id"), [("session/fnc_0", None), ("other/tool", "session")]
+)
+def test_provider_format_keeps_standalone_calls_with_the_same_group(
+    call_item_id: str, group_id: str | None
+) -> None:
+    ctx = ChatContext()
+    ctx.items.append(
+        FunctionCall(
+            id="session/lookup/tool", call_id="legacy", name="lookup_order", arguments="{}"
+        )
+    )
+    ctx.items.append(
+        FunctionCall(
+            id=call_item_id,
+            group_id=group_id,
+            call_id="paired",
+            name="lookup_order",
+            arguments="{}",
+        )
+    )
+    ctx.items.append(FunctionCallOutput(call_id="legacy", output="Shipped", is_error=False))
+    ctx.items.append(FunctionCallOutput(call_id="paired", output="Delivered", is_error=False))
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+                for call_id in ("legacy", "paired")
+            ],
+        },
+        {"role": "tool", "tool_call_id": "legacy", "content": "Shipped"},
+        {"role": "tool", "tool_call_id": "paired", "content": "Delivered"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("user_item_id", "call_item_id"),
+    [
+        ("session/query", "session/query/tool"),
+        ("session/query", "session/query/fnc_lookup"),
+        ("session/query", "session/query/fnc_0/extra"),
+        ("session/query", "session/query/fnc_0"),
+        ("session", "session/tool"),
+    ],
+)
+def test_provider_format_keeps_implicit_call_ids_separate_from_user_messages(
+    user_item_id: str, call_item_id: str
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="Look up the order", id=user_item_id)
+    ctx.items.append(
+        FunctionCall(id=call_item_id, call_id="call", name="lookup_order", arguments="{}")
+    )
+    ctx.items.append(FunctionCallOutput(call_id="call", output="Shipped", is_error=False))
+
+    messages, _ = ctx.to_provider_format("openai")
+
+    assert messages == [
+        {"role": "user", "content": "Look up the order"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "type": "function",
+                    "function": {"name": "lookup_order", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "Shipped"},
+    ]
+
+
 class _FixedSummaryLLM(FakeLLM):
     """FakeLLM that returns a fixed summary string for any input."""
 
