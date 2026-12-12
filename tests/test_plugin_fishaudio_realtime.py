@@ -1037,3 +1037,20 @@ async def test_finished_reply_the_user_read_part_of_is_kept(open_session: Any) -
     )
 
     assert _queued(session) == []
+
+
+async def test_unheard_reply_that_finishes_after_the_cut_is_deleted(open_session: Any) -> None:
+    # the cancel comes too late, and the server finishes the reply nobody heard
+    session = open_session()
+    events = _reply_events("resp_1", "item_reply")
+    for event in events[:4]:
+        _server_event(session, event)
+    _queued(session)
+
+    session.truncate(message_id="item_reply", modalities=["audio", "text"], audio_end_ms=0)
+    assert _queued(session) == []
+    _server_event(session, events[4])
+
+    sent = _queued(session)
+    assert [event["type"] for event in sent] == ["conversation.item.delete"]
+    assert sent[0]["item_id"] == "item_reply"

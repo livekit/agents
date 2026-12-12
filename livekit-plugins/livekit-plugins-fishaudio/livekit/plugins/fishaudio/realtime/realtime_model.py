@@ -206,6 +206,9 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # being spoken, and of one it cancelled
         self._active_item_ids: set[str] = set()
         self._cut_item_ids: set[str] = set()
+        # messages of the response being spoken that nobody heard: deleted if it finishes
+        # rather than being cut
+        self._unheard_item_ids: set[str] = set()
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("openai_server_event_received", self._on_fish_server_event)
 
@@ -222,6 +225,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._dropped_replies = {}
         self._active_item_ids = set()
         self._cut_item_ids = set()
+        self._unheard_item_ids = set()
 
     def send_event(self, event: RealtimeClientEvent | dict[str, Any]) -> None:
         if isinstance(event, ConversationItemCreateEvent) and event.item.id:
@@ -360,9 +364,13 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         if "audio" in modalities and audio_end_ms <= 0:
+            read = is_given(audio_transcript) and bool(audio_transcript)
+            if message_id in self._active_item_ids and not read:
+                # the cancel may come too late, and the reply finish anyway
+                self._unheard_item_ids.add(message_id)
             server_cuts = message_id in self._active_item_ids or message_id in self._cut_item_ids
             self._cut_item_ids.discard(message_id)
-            if server_cuts or (is_given(audio_transcript) and audio_transcript):
+            if server_cuts or read:
                 # the server cuts an interrupted reply itself, and refuses to delete one in
                 # progress. With no audio out, the user may have read some of it
                 return
@@ -410,13 +418,17 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             item_ids = self._dropped_replies.pop(response_id, [])
             if event.response.status == "completed":
                 for item_id in item_ids:
-                    self.send_event(
-                        ConversationItemDeleteEvent(
-                            type="conversation.item.delete",
-                            item_id=item_id,
-                            event_id=utils.shortuuid("chat_ctx_delete_"),
-                        )
-                    )
+                    self._delete_item(item_id)
+
+    def _delete_item(self, item_id: str) -> None:
+        """Delete a reply the server finished and keeps as said, though nobody heard it."""
+        self.send_event(
+            ConversationItemDeleteEvent(
+                type="conversation.item.delete",
+                item_id=item_id,
+                event_id=utils.shortuuid("chat_ctx_delete_"),
+            )
+        )
 
     def _fail_waiting_reply(self, event: ResponseCreatedEvent) -> None:
         """End a generate_reply() waiting on a held response that will never play."""
@@ -593,5 +605,9 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 self._active_response_id = None
                 if event.response.status == "cancelled":
                     self._cut_item_ids = self._active_item_ids
+                elif event.response.status == "completed":
+                    for item_id in self._unheard_item_ids & self._active_item_ids:
+                        self._delete_item(item_id)
                 self._active_item_ids = set()
+                self._unheard_item_ids = set()
                 self._replay_deferred()
