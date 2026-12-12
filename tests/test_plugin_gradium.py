@@ -331,6 +331,25 @@ async def test_stream_emits_audio_and_sends_words_then_eos():
     assert [m["text"] for m in ws.sent[1:3]] == ["hello ", "world "]
 
 
+async def test_stream_keeps_no_break_spaces_in_grouped_numbers():
+    tts, _, ws = _make_tts([READY, AUDIO, AUDIO, EOS])
+
+    async with tts.stream(conn_options=CONN_OPTS) as stream:
+        stream.push_text("Le total est de 1\u202f")
+        stream.push_text("234,56\u00a0€.")
+        stream.end_input()
+        async for _ in stream:
+            pass
+
+    assert [m["text"] for m in ws.sent if m["type"] == "text"] == [
+        "Le ",
+        "total ",
+        "est ",
+        "de ",
+        "1\u202f234,56\u00a0€. ",
+    ]
+
+
 async def test_stream_raises_on_error_frame():
     tts, _, _ = _make_tts([READY, ERROR, "close"], close_code=1011)
 

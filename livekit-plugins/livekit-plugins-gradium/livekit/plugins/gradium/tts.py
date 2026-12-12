@@ -18,6 +18,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -57,6 +58,20 @@ DEFAULT_VOICE_ID = "vjFyp2BcCyTlUmYb"
 # duration limits close with 1008 after an error frame; a 1000/1001 before
 # end_of_stream means the server shut the socket mid-session, also worth a retry.
 _NON_RETRYABLE_CLOSE_CODES = frozenset({1002, 1003})
+_INNER_NO_BREAK_SPACES = re.compile(r"(?<=\S)[\u00a0\u2007\u202f]+(?=\S)")
+_DEFAULT_WORD_TOKENIZER = tokenize.basic.WordTokenizer(ignore_punctuation=False)
+
+
+def _split_streaming_words(text: str) -> list[tuple[str, int, int]]:
+    # Keep no-break spaces inside words and retain offsets into the original text.
+    masked = _INNER_NO_BREAK_SPACES.sub(lambda match: "_" * len(match.group()), text)
+    words: list[tuple[str, int, int]] = []
+    end = 0
+    for token in _DEFAULT_WORD_TOKENIZER.tokenize(masked):
+        start = masked.index(token, end)
+        end = start + len(token)
+        words.append((text[start:end], start, end))
+    return words
 
 
 def _close_error(
@@ -105,7 +120,7 @@ class _TTSOptions:
     voice: str | None
     voice_id: str | None
     pronunciation_id: str | None
-    word_tokenizer: tokenize.WordTokenizer
+    word_tokenizer: tokenize.WordTokenizer | None
     json_config: dict[str, Any] | None = None
     log_level: LogLevel | None = None
 
@@ -136,7 +151,8 @@ class TTS(tts.TTS):
             voice_id (str): Speaker voice ID. Mutually exclusive with `voice`; used by
                 default (`DEFAULT_VOICE_ID`) when neither is given.
             pronunciation_id (str): Optional pronunciation ID for controlling TTS pronunciation.
-            word_tokenizer (tokenize.WordTokenizer): Tokenizer for processing text. Defaults to basic WordTokenizer.
+            word_tokenizer (tokenize.WordTokenizer): Optional tokenizer for streaming text. The
+                default keeps no-break spacing inside words and formatted amounts.
             log_level (LogLevel): Opt in to the server's log messages, such as a warning about an
                 unknown or deprecated `json_config` key: the lowest level to receive ("debug",
                 "info", "warning" or "error"). They are written to the `livekit.plugins.gradium`
@@ -174,8 +190,6 @@ class TTS(tts.TTS):
         if voice is None and voice_id is None:
             voice_id = DEFAULT_VOICE_ID
 
-        if not word_tokenizer:
-            word_tokenizer = tokenize.basic.WordTokenizer(ignore_punctuation=False)
         self._opts = _TTSOptions(
             voice=voice,
             voice_id=voice_id,
@@ -382,7 +396,12 @@ class SynthesizeStream(tts.SynthesizeStream):
             async for input in self._input_ch:
                 if isinstance(input, str):
                     if word_stream is None:
-                        word_stream = self._opts.word_tokenizer.stream()
+                        if tokenizer := self._opts.word_tokenizer:
+                            word_stream = tokenizer.stream()
+                        else:
+                            word_stream = tokenize.BufferedWordStream(
+                                tokenizer=_split_streaming_words, min_token_len=1, min_ctx_len=1
+                            )
                         segments_ch.send_nowait(word_stream)
                     word_stream.push_text(input)
                 elif isinstance(input, self._FlushSentinel):
