@@ -461,6 +461,17 @@ def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
     assert merged == {"keywords": [*configured, "Acme Support"]}
 
 
+def test_google_session_keyterms_fit_the_custom_vocabulary_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    max_length_term = "é" * 200
+    merged = _keyterms_extra_for_model(
+        "google/gemini-transcribe-live-1",
+        extra_kwargs={"custom_vocabulary": configured},
+        session_keyterms=["product-0", "", "x" * 201, max_length_term, "Overflow"],
+    )
+    assert merged == {"custom_vocabulary": [*configured, max_length_term]}
+
+
 def test_meta_dropped_session_keyterms_warn_with_counts_only(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1062,6 +1073,49 @@ async def test_linden_session_keyterms_reach_session_create() -> None:
     # the user's entry keeps its sounds_like; a session term it already covers is not duplicated
     extra = gateway.messages("session.create")[0]["settings"]["extra"]
     assert extra["additional_vocab"] == [user_entry, {"content": "LiveKit"}]
+
+
+@pytest.mark.parametrize(
+    "model", ["google/gemini-transcribe-live-1", "google/gemini-3.5-transcribe-live"]
+)
+@pytest.mark.parametrize(
+    "extra_kwargs",
+    [{}, {"custom_vocabulary": None}, {"custom_vocabulary": ["LiveKit"]}],
+    ids=["omitted-vocabulary", "null-vocabulary", "with-vocabulary"],
+)
+async def test_google_session_keyterms_reach_the_gateway(
+    model: str, extra_kwargs: dict[str, Any]
+) -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, model, extra_kwargs=extra_kwargs)
+    assert stt.capabilities.keyterms
+    stt._update_session_keyterms(["LiveKit", "Initial"])
+
+    async with stt.stream(conn_options=_no_retry()) as stream:
+        await asyncio.wait_for(gateway.seen["session.create"].wait(), 1)
+        settings = gateway.messages("session.create")[0]["settings"]
+        assert settings["extra"]["custom_vocabulary"] == ["LiveKit", "Initial"]
+
+        socket = gateway.sockets[0]
+        socket.reply("interim_transcript", transcript="hello", language="en")
+        speech_start = await asyncio.wait_for(anext(stream), 1)
+        assert speech_start.type == SpeechEventType.START_OF_SPEECH
+
+        stt._update_session_keyterms(["Updated"])
+        await asyncio.sleep(0.01)
+        assert not gateway.messages("session.update")
+
+        socket.reply("final_transcript", transcript="hello", language="en")
+        await asyncio.wait_for(gateway.seen["session.update"].wait(), 1)
+        gateway.seen["session.update"].clear()
+        stt._update_session_keyterms([])
+        await asyncio.wait_for(gateway.seen["session.update"].wait(), 1)
+
+    configured = extra_kwargs.get("custom_vocabulary") or []
+    assert [
+        message["settings"]["extra"]["custom_vocabulary"]
+        for message in gateway.messages("session.update")
+    ] == [[*configured, "Updated"], configured]
 
 
 @pytest.mark.parametrize("close_code", [1000, 1011])
