@@ -604,6 +604,41 @@ async def test_interruption(
         check_timestamp(playback_finished_events[0].playback_position, 2.0)
 
 
+@pytest.mark.parametrize("agent_speaking", [False, True])
+async def test_final_transcript_without_words_is_ignored(agent_speaking: bool) -> None:
+    """A noise blip transcribed as "." neither starts a user turn nor interrupts the agent,
+    even though the blip is too short to interrupt by audio."""
+    actions = FakeActions()
+    noise_at = 1.0
+    if agent_speaking:
+        actions.add_user_speech(0.5, 2.5, "Tell me a story.", stt_delay=0.2)
+        actions.add_llm("Once upon a time there was a fox.", ttft=0.1, duration=0.3)
+        actions.add_tts(4.0, ttfb=0.2, duration=0.3)  # playout 3.5s - 7.5s
+        noise_at = 4.0
+    actions.add_user_speech(noise_at, noise_at + 0.3, ".", stt_delay=0.2)
+    actions.add_llm("What did you say?", ttft=0.1, duration=0.3)
+    actions.add_tts(1.0, ttfb=0.2, duration=0.3)
+
+    session = create_session(actions)
+    conversation_events: list[ConversationItemAddedEvent] = []
+    transcription_events: list[UserInputTranscribedEvent] = []
+    session.on("conversation_item_added", conversation_events.append)
+    session.on("user_input_transcribed", transcription_events.append)
+
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+
+    messages = [ev.item for ev in conversation_events if ev.item.type == "message"]
+    assert "." not in [m.text_content for m in messages if m.role == "user"]
+    assert all(ev.transcript != "." for ev in transcription_events if ev.is_final)
+    if agent_speaking:
+        assert [(m.role, m.text_content, m.interrupted) for m in messages] == [
+            ("user", "Tell me a story.", False),
+            ("assistant", "Once upon a time there was a fox.", False),
+        ]
+    else:
+        assert messages == []
+
+
 async def test_interrupted_say_uses_speech_start_timestamp() -> None:
     class SayOnEnterAgent(MyAgent):
         async def on_enter(self) -> None:
