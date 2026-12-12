@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 from collections import deque
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +23,7 @@ from livekit.agents.inference.tts import (
     _normalize_fallback,
     _parse_model_string,
 )
+from livekit.agents.tts._provider_format import TranscriptMarkupStripper, strip_markup_stream
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 
 pytestmark = pytest.mark.unit
@@ -203,6 +205,50 @@ async def test_model_switch_mid_stream_keeps_the_stream_dialect() -> None:
     packets = [packet for packet in websocket.sent if packet["type"] == "input_transcript"]
     assert [packet["transcript"] for packet in packets] == ["[very sad] Sorry about that. "]
     assert packets[0]["generation_config"]["model"] == "fishaudio/s2.1-pro"
+
+
+async def test_say_markup_lowered_without_expressive() -> None:
+    # a say() marker lowers to a bracket cue the provider aligns as a word; the say()
+    # transcript strip (the TTS's native markup) removes it from the aligned text
+    websocket = _FakeWebSocket(
+        [
+            {"type": "session.created", "session_id": "s"},
+            _AUDIO,
+            {
+                "type": "output_alignment",
+                "words": [
+                    {"word": "[laugh]", "start": 0.0, "end": 0.1},
+                    {"word": "hello", "start": 0.1, "end": 0.3},
+                ],
+            },
+            {"type": "done"},
+        ]
+    )
+    tts = _make_tts("inworld/inworld-tts-2")
+    tts._pool = _FakePool(websocket)  # type: ignore[assignment]
+
+    tts._set_markup_input(True)
+    async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=1.0)) as stream:
+        stream.push_text('<expr type="sound" label="laugh"/> hello.')
+        stream.end_input()
+        events = [event async for event in stream]
+
+    sent = "".join(msg.get("transcript", "") for msg in websocket.sent)
+    assert "[laugh]" in sent and "<expr" not in sent
+    timed_transcript = [
+        timed_text
+        for event in events
+        for timed_text in event.frame.userdata[USERDATA_TIMED_TRANSCRIPT]
+    ]
+
+    async def _aligned() -> AsyncIterator[str]:
+        for timed_text in timed_transcript:
+            yield timed_text
+
+    xml_tags, brackets = tts.markup._native_markup()
+    stripper = TranscriptMarkupStripper(xml_tags=xml_tags, brackets=brackets)
+    shown = "".join([out async for out in strip_markup_stream(_aligned(), stripper)])
+    assert "[laugh]" not in shown and "hello" in shown
 
 
 @pytest.mark.virtual_time

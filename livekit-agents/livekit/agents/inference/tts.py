@@ -939,6 +939,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         # lazily in _run would race with the next turn/session mutating the shared
         # TTS instance.
         self._expressive = tts._expressive
+        self._markup_input = tts._markup_input
         # alignment arrives finer-grained than a cue, so drop_bracket_cues parks the tail
         # of an unclosed span here between messages
         self._held_tokens: list[TimedString] = []
@@ -954,12 +955,14 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         provider = self._opts.model.split("/")[0]
         text_stream: tokenize.WordStream | tokenize.SentenceStream
-        if provider == "gradium" and not self._expressive:
+        if provider == "gradium" and not (self._expressive or self._markup_input):
             text_stream = tokenize.BufferedWordStream(
                 tokenizer=_split_plain_words, min_token_len=1, min_ctx_len=1
             )
         else:
-            text_stream = sentence_tokenizer(provider, expressive=self._expressive).stream()
+            text_stream = sentence_tokenizer(
+                provider, expressive=self._expressive, markup=self._markup_input
+            ).stream()
         input_sent_event = asyncio.Event()
 
         async def _input_task() -> None:

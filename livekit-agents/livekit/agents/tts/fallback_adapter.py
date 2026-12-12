@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from contextvars import ContextVar
@@ -141,6 +142,16 @@ class FallbackAdapter(
             forwarder = self._fallback_forwarder(self._status[-1])
             self._fallback_forwarders.append(forwarder)
             t.on("fallback_activated", forwarder)
+
+    class Markup(TTS.Markup):
+        def _native_markup(self) -> tuple[list[str], re.Pattern[str] | None]:
+            # any instance may speak a say(), so strip what every one of them reads
+            from ._provider_format import union_native_markup
+
+            assert isinstance(self._tts, FallbackAdapter)
+            return union_native_markup(
+                [t.markup._native_markup() for t in self._tts._tts_instances]
+            )
 
     def _next_instance(self) -> TTS:
         """The instance the next request goes to first: the first one marked available, or
