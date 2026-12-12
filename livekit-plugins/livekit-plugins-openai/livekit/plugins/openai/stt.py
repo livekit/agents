@@ -448,6 +448,64 @@ class STT(stt.STT):
             use_realtime=False,
         )
 
+    @staticmethod
+    def with_scaleway(
+        *,
+        model: str = "whisper-large-v3",
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        project_id: str | None = None,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        client: openai.AsyncClient | None = None,
+        language: str | list[str] = "en",
+        detect_language: bool = False,
+        prompt: NotGivenOr[str] = NOT_GIVEN,
+    ) -> STT:
+        """
+        Create a new instance of Scaleway Generative APIs STT.
+
+        ``api_key`` must be set to your Scaleway secret key, either using the argument or by setting
+        the ``SCW_SECRET_KEY`` environmental variable.
+
+        ``project_id`` is optional. If set, either using the argument or by setting the
+        ``SCW_DEFAULT_PROJECT_ID`` environmental variable, requests are billed to that Scaleway project
+        instead of the default project. ``base_url`` overrides it when given and can be used for dedicated deployments.
+
+        If ``client`` is given, it is used as is: set the project or endpoint through its
+        ``base_url``. ``SCW_SECRET_KEY`` and ``SCW_DEFAULT_PROJECT_ID`` are then ignored, and
+        passing ``project_id`` or ``base_url`` together with ``client`` raises an error.
+        """
+
+        if client is not None:
+            if project_id is not None or is_given(base_url):
+                raise ValueError(
+                    "project_id and base_url cannot be used with client, set the base_url on the client instead"
+                )
+        else:
+            api_key = api_key if is_given(api_key) else os.environ.get("SCW_SECRET_KEY", "")
+            if not api_key:
+                raise ValueError(
+                    "Scaleway API key is required, either as argument or set SCW_SECRET_KEY environmental variable"
+                )
+
+            if not is_given(base_url):
+                project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID")
+                base_url = (
+                    f"https://api.scaleway.ai/{project_id}/v1"
+                    if project_id
+                    else "https://api.scaleway.ai/v1"
+                )
+
+        return STT(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            language=language,
+            detect_language=detect_language,
+            prompt=prompt,
+            use_realtime=False,
+        )
+
     def stream(
         self,
         *,
