@@ -372,9 +372,10 @@ class STT(stt.STT):
             credentials: Service account credentials object or JSON string.
             credentials_path: Path to service account credentials JSON file.
             project: Google Cloud project ID (required for Vertex AI).
-            location: Google Cloud region (e.g. "us-central1"). Defaults to "global", or
-                to "us" for the models Vertex serves only in the "us" and "eu"
-                multi-regions ("gemini-transcribe-1", "gemini-transcribe-live-1").
+            location: Google Cloud region (e.g. "us-central1"). Defaults to
+                ``GOOGLE_CLOUD_LOCATION``, then to "global", or to "us" for the models Vertex
+                serves only in the "us" and "eu" multi-regions ("gemini-transcribe-1",
+                "gemini-transcribe-live-1").
             http_options: Optional HTTP options for Client.
         """
         unary = _is_unary_model(model)
@@ -420,8 +421,11 @@ class STT(stt.STT):
             project=project if is_given(project) else None,
             location=location if is_given(location) else None,
             http_options=http_options,
-            # Vertex serves the transcribe models in the us and eu locations, not global
-            default_location=_default_vertex_location(model),
+            # Vertex serves the transcribe models in the us and eu locations, not global.
+            # A location is always passed to Client, so it never reads the env var itself
+            default_location=(
+                os.environ.get("GOOGLE_CLOUD_LOCATION") or _default_vertex_location(model)
+            ),
         )
 
     @property

@@ -1002,19 +1002,30 @@ async def test_unary_audio_is_resampled_to_the_configured_rate() -> None:
 
 
 @pytest.mark.parametrize(
-    "model, location, expected",
+    "model, location, env_location, expected",
     [
-        ("gemini-transcribe-1", None, "us"),
-        ("gemini-transcribe-1", "eu", "eu"),
-        ("gemini-transcribe-live-1", None, "us"),
-        ("gemini-3.5-transcribe-live", None, "global"),
+        ("gemini-transcribe-1", None, None, "us"),
+        ("gemini-transcribe-1", "eu", None, "eu"),
+        ("gemini-transcribe-live-1", None, None, "us"),
+        ("gemini-3.5-transcribe-live", None, None, "global"),
+        ("gemini-transcribe-live-1", None, "eu", "eu"),
+        ("gemini-transcribe-live-1", "us", "eu", "us"),
     ],
 )
 def test_vertex_location_default_depends_on_the_model(
-    model: str, location: str | None, expected: str
+    model: str,
+    location: str | None,
+    env_location: str | None,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Vertex serves gemini-transcribe-1 and gemini-transcribe-live-1 in us and eu, and
-    rejects both in global; gemini-3.5-transcribe-live is served in global as well."""
+    rejects both in global; gemini-3.5-transcribe-live is served in global as well.
+    GOOGLE_CLOUD_LOCATION comes before the model default, and location= before both."""
+    if env_location:
+        monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", env_location)
+    else:
+        monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
     kwargs: dict[str, Any] = {"location": location} if location else {}
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         client_cls.return_value.vertexai = True
