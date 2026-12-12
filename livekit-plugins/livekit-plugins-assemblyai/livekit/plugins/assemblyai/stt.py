@@ -92,8 +92,9 @@ _MANUAL_MODE_MODELS = ("assemblyai-stt-3-7-realtime-agent",)
 
 _FORCE_ENDPOINT_MSG = json.dumps({"type": "ForceEndpoint"})
 
-# AssemblyAI rejects audio chunks shorter than this (close code 3007).
+# AssemblyAI rejects audio chunks outside these bounds (close code 3007).
 _MIN_CHUNK_SECONDS = 0.02
+_MAX_CHUNK_SECONDS = 1.0
 
 
 # Speech models in the Universal-3 Pro family, which share the same parameter support
@@ -737,8 +738,9 @@ class SpeechStream(stt.SpeechStream):
             anchored = False
 
             min_chunk_samples = math.ceil(self._opts.sample_rate * _MIN_CHUNK_SECONDS)
+            chunk_seconds = min(self._opts.buffer_size_seconds, _MAX_CHUNK_SECONDS)
             samples_per_buffer = max(
-                min_chunk_samples, round(self._opts.sample_rate * self._opts.buffer_size_seconds)
+                min_chunk_samples, round(self._opts.sample_rate * chunk_seconds)
             )
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,

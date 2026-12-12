@@ -2100,8 +2100,10 @@ async def _wait_until(predicate, timeout: float = 5.0) -> None:
 
 
 @pytest.mark.virtual_time
-@pytest.mark.parametrize(("requested_ms", "chunk_ms"), [(60, 60), (80, 80), (10, 20)])
-async def test_stream_respects_buffer_duration_and_minimum_chunk(
+@pytest.mark.parametrize(
+    ("requested_ms", "chunk_ms"), [(60, 60), (80, 80), (10, 20), (1000, 1000), (1100, 1000)]
+)
+async def test_stream_respects_buffer_duration_and_chunk_limits(
     requested_ms: int, chunk_ms: int
 ) -> None:
     ws = _FakeWS()
