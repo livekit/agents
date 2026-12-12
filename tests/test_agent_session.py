@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -34,6 +35,8 @@ from livekit.agents import (
     UserStateChangedEvent,
     function_tool,
     inference,
+    llm,
+    utils,
     vad,
 )
 from livekit.agents.llm import (
@@ -55,9 +58,11 @@ from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnI
 from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.agents.voice.events import AgentState, FunctionToolsExecutedEvent, UserState
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, PlaybackFinishedEvent
+from livekit.agents.voice.speech_handle import SpeechHandle
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM
 from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
@@ -626,6 +631,143 @@ async def test_interrupted_say_uses_speech_start_timestamp() -> None:
     assert messages[1].created_at == messages[1].metrics["started_speaking_at"]
     assert messages[2].text_content == "Who is this?"
     assert messages[3].text_content == "This is John."
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_say_without_chat_ctx_reports_played_text(interrupted: bool) -> None:
+    text = "I saw your application for a Honda"
+    handles: list[SpeechHandle] = []
+
+    class SayOnEnterAgent(MyAgent):
+        async def on_enter(self) -> None:
+            handles.append(self.session.say(text, add_to_chat_ctx=False))
+
+    actions = FakeActions()
+    actions.add_tts(10.0, input=text)
+    # the say plays from ~0.2s to ~10.2s
+    speech_start = 4.0 if interrupted else 11.0
+    actions.add_user_speech(speech_start, speech_start + 1.0, "Who is this?", stt_delay=0.0)
+    actions.add_llm("This is John.")
+    actions.add_tts(1.0)
+
+    session = create_session(actions)
+    playback_finished_events: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playback_finished_events.append)
+    agent = SayOnEnterAgent()
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.done()
+    assert handle.interrupted is interrupted
+    assert handle.chat_items == []
+    assert text not in [item.text_content for item in agent.chat_ctx.messages()]
+    assert handle.playback_position == playback_finished_events[0].playback_position
+    if interrupted:
+        check_timestamp(handle.playback_position, 4.5)
+        assert handle.played_text
+        assert text.startswith(handle.played_text)
+        assert handle.played_text != text
+    else:
+        check_timestamp(handle.playback_position, 10.0)
+        assert handle.played_text == text
+
+
+async def test_interrupted_reply_reports_played_text() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.")
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    actions.add_user_speech(5.0, 6.0, "Stop!")
+    # interrupted at 5.5s, playback position is 2.0s
+
+    session = create_session(actions)
+    handles: list[SpeechHandle] = []
+    session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+    agent = MyAgent()
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.interrupted
+    check_timestamp(handle.playback_position, 2.0)
+    message = handle.chat_items[-1]
+    assert isinstance(message, ChatMessage)
+    assert message.interrupted
+    assert handle.played_text == message.text_content
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_played_text_leaves_out_expressive_markup(interrupted: bool) -> None:
+    reply = '<expr type="sound" label="laugh"/> Here is a long story for you ... the end.'
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm(reply)
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    if interrupted:
+        actions.add_user_speech(5.0, 6.0, "Stop!")
+
+    session = create_session(actions)
+    handles: list[SpeechHandle] = []
+    session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.interrupted is interrupted
+    message = handle.chat_items[-1]
+    assert isinstance(message, ChatMessage)
+    if not interrupted:
+        # the chat context keeps the markup for the LLM
+        assert str(message.content[0]).startswith("<expr")
+    assert handle.played_text
+    assert "<expr" not in handle.played_text
+    assert "Here is a long story for you ... the end.".startswith(handle.played_text)
+    assert (handle.played_text == "Here is a long story for you ... the end.") is not interrupted
+
+
+async def test_played_text_skips_the_position_of_a_message_without_audio() -> None:
+    def _message(text: str, frames: list[rtc.AudioFrame]) -> llm.MessageGeneration:
+        text_ch = aio.Chan[str]()
+        text_ch.send_nowait(text)
+        text_ch.close()
+        audio_ch = aio.Chan[rtc.AudioFrame]()
+        for frame in frames:
+            audio_ch.send_nowait(frame)
+        audio_ch.close()
+        modalities = asyncio.Future[list[Literal["text", "audio"]]]()
+        modalities.set_result(["audio", "text"])
+        return llm.MessageGeneration(
+            message_id=utils.shortuuid("message_"),
+            text_stream=text_ch,
+            audio_stream=audio_ch,
+            modalities=modalities,
+        )
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="test"))
+        handles: list[SpeechHandle] = []
+        session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+
+        messages = aio.Chan[llm.MessageGeneration]()
+        # a provider can answer in text only, even with audio output
+        messages.send_nowait(_message("Hello.", [rtc.AudioFrame.create(24000, 1, 24000)]))
+        messages.send_nowait(_message("How can I help?", []))
+        messages.close()
+        functions = aio.Chan[llm.FunctionCall]()
+        functions.close()
+        model.active_session.emit(
+            "generation_created",
+            llm.GenerationCreatedEvent(
+                message_stream=messages, function_stream=functions, user_initiated=False
+            ),
+        )
+        await handles[0]
+
+        assert handles[0].played_text == "Hello. How can I help?"
+        assert handles[0].playback_position == pytest.approx(1.0)
 
 
 async def test_interruption_options() -> None:
