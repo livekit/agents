@@ -28,7 +28,7 @@ from livekit.agents.inference import (
     OverlapSpeechEndedEvent,
     OverlapSpeechStartedEvent,
 )
-from livekit.plugins.krisp import _sdk, interruption, turn_detector
+from livekit.plugins.krisp import _krisp, _sdk, interruption, turn_detector
 
 pytestmark = pytest.mark.unit
 
@@ -785,12 +785,18 @@ def test_close_waits_for_in_flight_process(monkeypatch: pytest.MonkeyPatch) -> N
     assert pair.process(frame, True) == (False, 0.0)  # a late call is a no-op
 
 
-@pytest.mark.parametrize("licensing", [True, False], ids=["uar-build", "regular-build"])
-def test_sdk_init_matches_the_krisp_build(monkeypatch: pytest.MonkeyPatch, licensing: bool) -> None:
-    calls: list[tuple[object, ...]] = []
+def _install_krisp_audio(
+    monkeypatch: pytest.MonkeyPatch, *, licensing: bool = True
+) -> SimpleNamespace:
+    """Install a stand-in ``krisp_audio`` wheel and start from an unused SDK manager.
+
+    The module's ``inits`` collects the arguments of each ``globalInit`` call, and its
+    ``destroys`` grows by one with each ``globalDestroy`` call.
+    """
+    sessions = SimpleNamespace(create=lambda cfg: object())
     module = SimpleNamespace(
-        globalInit=lambda *args: calls.append(args),
-        globalDestroy=lambda: None,
+        inits=[],
+        destroys=[],
         getVersion=lambda: SimpleNamespace(major=9, minor=23, patch=0),
         LogLevel=SimpleNamespace(Off="off"),
         SamplingRate=SimpleNamespace(
@@ -802,14 +808,31 @@ def test_sdk_init_matches_the_krisp_build(monkeypatch: pytest.MonkeyPatch, licen
             Sr48000Hz=48000,
         ),
         FrameDuration=SimpleNamespace(Fd10ms=10, Fd15ms=15, Fd20ms=20, Fd30ms=30, Fd32ms=32),
+        ModelInfo=SimpleNamespace,
+        VadSessionConfig=SimpleNamespace,
+        TtSessionConfig=SimpleNamespace,
+        IpSessionConfig=SimpleNamespace,
+        VadFloat=sessions,
+        TtFloat=sessions,
+        IpFloat=sessions,
     )
+    module.globalInit = lambda *args: module.inits.append(args)
+    module.globalDestroy = lambda: module.destroys.append(True)
     if licensing:
         module.LicensingError = _LicensingError  # only UAR builds expose it
     monkeypatch.setitem(sys.modules, "krisp_audio", module)
     manager = _sdk._KrispLicenseSDKManager
     monkeypatch.setattr(manager, "_reference_count", 0)
-    monkeypatch.setattr(manager, "_module", None)
-    monkeypatch.setattr(manager, "_license_error", None)
+    for state in ("_module", "_sample_rates", "_frame_durations", "_license_key", "_license_error"):
+        monkeypatch.setattr(manager, state, None)
+    return module
+
+
+@pytest.mark.parametrize("licensing", [True, False], ids=["uar-build", "regular-build"])
+def test_sdk_init_matches_the_krisp_build(monkeypatch: pytest.MonkeyPatch, licensing: bool) -> None:
+    module = _install_krisp_audio(monkeypatch, licensing=licensing)
+    calls = module.inits
+    manager = _sdk._KrispLicenseSDKManager
 
     assert manager.acquire("api-key") is module
     if licensing:
@@ -851,6 +874,120 @@ def test_uar_build_without_a_key_names_the_env_var(monkeypatch: pytest.MonkeyPat
 
     assert calls == []  # Krisp itself is never started
     assert manager._reference_count == 0
+
+
+def test_second_license_key_is_rejected_while_krisp_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _install_krisp_audio(monkeypatch)
+    manager = _sdk._KrispLicenseSDKManager
+    manager.acquire("key-a")
+
+    # Krisp would report this caller's usage under key-a
+    with pytest.raises(RuntimeError, match="different license key") as rejected:
+        manager.acquire("key-b")
+    assert "key-a" not in str(rejected.value) and "key-b" not in str(rejected.value)
+    # whoever runs under key-a is untouched
+    assert manager._reference_count == 1
+    assert [init[1] for init in module.inits] == ["key-a"]
+    assert module.destroys == []
+
+    manager.acquire("key-a")  # the same key shares the SDK
+    manager.acquire("")  # and so does a caller with no key of its own
+    for _ in range(2):
+        manager.release()
+    # one reference is left: Krisp still runs under key-a
+    with pytest.raises(RuntimeError, match="different license key"):
+        manager.acquire("key-b")
+    manager.release()
+    assert module.destroys == [True]
+    assert manager._license_key is None  # the key is not kept once Krisp is shut down
+
+    # the process can then start Krisp under another key
+    manager.acquire("key-b")
+    assert [init[1] for init in module.inits] == ["key-a", "key-b"]
+    manager.release()
+
+
+def test_regular_build_never_compares_license_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _install_krisp_audio(monkeypatch, licensing=False)
+    manager = _sdk._KrispLicenseSDKManager
+
+    # regular builds have no licensing, so the keys never reach Krisp
+    manager.acquire("key-a")
+    manager.acquire("key-b")
+    manager.release()
+    manager.release()
+
+    assert len(module.inits) == 1
+    assert module.destroys == [True]
+
+
+async def test_tt_with_a_second_license_key_ends_turns_on_vad_timing(
+    models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _install_krisp_audio(monkeypatch)
+    manager = _sdk._KrispLicenseSDKManager
+    manager.acquire("key-a")  # e.g. a Krisp noise filter already running in this process
+
+    same_key = turn_detector.TurnDetector(license_key="key-a").stream()
+    other_key = turn_detector.TurnDetector(license_key="key-b").stream()
+    await _drain()
+
+    # TT starts under the key Krisp runs with. Under another key it does not: it is off,
+    # so its turns end on VAD timing
+    assert manager._reference_count == 2
+    assert other_key.predict().result().end_of_turn_probability == 1.0
+    await same_key.aclose()
+    await other_key.aclose()
+    assert manager._reference_count == 1  # the running component keeps its SDK
+    assert module.destroys == []
+    manager.release()
+
+
+async def test_ip_with_a_second_license_key_emits_unrecoverable_error(
+    models: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _install_krisp_audio(monkeypatch)
+    manager = _sdk._KrispLicenseSDKManager
+    manager.acquire("key-a")
+
+    errors: dict[str, list[InterruptionDetectionError]] = {"key-a": [], "key-b": []}
+    streams: list[interruption.InterruptionDetectorStream] = []
+    for key, seen in errors.items():
+        detector = interruption.InterruptionDetector(license_key=key)
+        detector.on("error", seen.append)
+        streams.append(detector.stream())
+    await _drain()
+
+    # IP starts under the key Krisp runs with. Under another key it does not, and its
+    # unrecoverable error makes the session fall back to VAD interruption
+    assert manager._reference_count == 2
+    assert errors["key-a"] == []
+    assert [error.recoverable for error in errors["key-b"]] == [False]
+    for stream in streams:
+        await stream.aclose()
+    assert manager._reference_count == 1  # the running component keeps its SDK
+    assert module.destroys == []
+    manager.release()
+
+
+def test_noise_filter_with_a_second_license_key_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _install_krisp_audio(monkeypatch)
+    manager = _sdk._KrispLicenseSDKManager
+    manager.acquire("key-a")
+
+    # built in two steps, to keep hold of the filter its constructor rejects
+    noise_filter = object.__new__(_krisp._KrispLicenseFrameProcessor)
+    with pytest.raises(RuntimeError, match="different license key"):
+        _krisp._KrispLicenseFrameProcessor.__init__(
+            noise_filter, license_key="key-b", model_path="nc.kef"
+        )
+    noise_filter.__del__()  # finalizing it gives back no SDK reference: it never got one
+
+    assert manager._reference_count == 1
+    assert module.destroys == []
+    manager.release()
 
 
 def test_chunker_drops_buffered_samples_on_rate_change() -> None:

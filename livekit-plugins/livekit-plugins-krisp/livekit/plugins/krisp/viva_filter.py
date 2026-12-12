@@ -238,7 +238,8 @@ class KrispVivaFilterFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
 
         Raises:
             RuntimeError: If the chosen backend wheel is not installed, or a
-                UAR build of ``krisp_audio`` gets no license key.
+                UAR build of ``krisp_audio`` gets no license key, or a key other
+                than the one Krisp already runs under in this process.
             ValueError: If ``frame_duration_ms`` is not supported, or — for
                 :class:`KrispLicenseAuthProvider` — if ``model_path`` is
                 missing or does not have a ``.kef`` extension.

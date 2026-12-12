@@ -64,12 +64,18 @@ class _KrispLicenseSDKManager:
     _sample_rates: dict[int, Any] | None = None
     _frame_durations: dict[int, Any] | None = None
     _reference_count: int = 0
+    _license_key: str | None = None  # the key a UAR build is running under
     _license_error: str | None = None
     _lock = Lock()
 
     @classmethod
     def acquire(cls, license_key: str) -> Any:
-        """Acquire a reference, returning the imported ``krisp_audio`` module."""
+        """Acquire a reference, returning the imported ``krisp_audio`` module.
+
+        Krisp takes its license key at init and reports all usage under it. On UAR
+        builds, a different key therefore raises while the SDK is in use; a caller
+        with no key of its own shares the running SDK.
+        """
         with cls._lock:
             if cls._reference_count == 0:
                 try:
@@ -96,6 +102,7 @@ class _KrispLicenseSDKManager:
                         cls._log_callback,
                         krisp_audio.LogLevel.Off,
                     )
+                    cls._license_key = license_key
                 else:
                     # regular builds have no licensing and take no API key
                     krisp_audio.globalInit("", cls._log_callback, krisp_audio.LogLevel.Off)
@@ -123,6 +130,13 @@ class _KrispLicenseSDKManager:
                         "version_minor": version.minor,
                         "version_patch": version.patch,
                     },
+                )
+            elif license_key and cls._license_key and license_key != cls._license_key:
+                # this caller's usage would be reported under the other key
+                raise RuntimeError(
+                    "Krisp is already running with a different license key. A process can "
+                    "use only one Krisp license key at a time: give every Krisp component "
+                    "the same key, through license_key or KRISP_VIVA_SDK_LICENSE_KEY."
                 )
             cls._reference_count += 1
             logger.debug(
@@ -152,6 +166,7 @@ class _KrispLicenseSDKManager:
                     cls._module = None
                     cls._sample_rates = None
                     cls._frame_durations = None
+                    cls._license_key = None
 
     @classmethod
     def sample_rate_enum(cls, sample_rate: int) -> Any:

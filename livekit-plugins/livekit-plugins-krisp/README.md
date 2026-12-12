@@ -184,6 +184,11 @@ session = AgentSession(
 Both accept `model_path`, `vad_model_path`, `license_key`, `vad_threshold` and
 `frame_duration_ms` arguments in place of the environment variables.
 
+On Krisp's UAR builds, a process can use only one license key at a time. `TurnDetector`,
+`InterruptionDetector` and a `voice_isolation()` on the
+[Krisp license auth](#alternative-krisp-license-auth) path must all get the same key: a
+component given a different one doesn't start.
+
 ## Troubleshooting
 
 ### `RuntimeError`: bundled backend missing
@@ -199,6 +204,10 @@ Krisp's UAR builds need a license key. Pass `license_key=...` or set:
 ```bash
 export KRISP_VIVA_SDK_LICENSE_KEY=your-license-key-here
 ```
+
+### "Krisp is already running with a different license key" *(license auth only)*
+On Krisp's UAR builds, a process can use only one license key at a time. Pass every Krisp
+component the same `license_key=...`, or omit it and set `KRISP_VIVA_SDK_LICENSE_KEY`.
 
 ### "Krisp model path is required" *(license auth only)*
 Pass `model_path=...` or set:
