@@ -286,3 +286,57 @@ async def test_send_audio_forwards_silence_and_flushes_partial_chunk():
     assert [len(chunk) for chunk in chunks] == [3200, 3200, 960]
     assert b"".join(chunks) == b"".join(frame.data.tobytes() for frame in pushed)
     assert sum(usage) == pytest.approx(0.23)
+
+
+def _utterance(text, start, end, words):
+    return {
+        "text": text,
+        "start": start,
+        "end": end,
+        "language": "en",
+        "confidence": 0.9,
+        "words": [
+            {"word": w, "start": start + i * 0.1, "end": start + (i + 1) * 0.1}
+            for i, w in enumerate(words)
+        ],
+    }
+
+
+def test_create_speech_event_merges_utterances_into_one_alternative():
+    first = _utterance("hello there.", 0.0, 1.0, ["hello", "there."])
+    second = _utterance("how are you", 1.5, 2.5, ["how", "are", "you"])
+
+    event = gladia_stt.STT(api_key="x")._create_speech_event([first, second], "sid", ["en"])
+
+    assert event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    assert event.request_id == "sid"
+    assert len(event.alternatives) == 1
+    alt = event.alternatives[0]
+    assert alt.text == "hello there. how are you"
+    assert alt.start_time == 0.0
+    assert alt.end_time == 2.5
+    assert alt.words is not None and len(alt.words) == 5
+
+
+def test_create_speech_event_skips_empty_utterances():
+    first = _utterance("hello there.", 0.0, 1.0, ["hello", "there."])
+    blank = _utterance("   ", 1.0, 1.2, [])
+    last = _utterance(" how are you ", 1.5, 2.5, ["how", "are", "you"])
+
+    event = gladia_stt.STT(api_key="x")._create_speech_event([first, blank, last], "sid", None)
+
+    assert len(event.alternatives) == 1
+    alt = event.alternatives[0]
+    assert alt.text == "hello there. how are you"
+    assert alt.end_time == 2.5
+    assert alt.words is not None and len(alt.words) == 5
+
+
+def test_create_speech_event_without_utterances_keeps_empty_fallback():
+    event = gladia_stt.STT(api_key="x")._create_speech_event([], "sid", ["fr"])
+
+    assert len(event.alternatives) == 1
+    alt = event.alternatives[0]
+    assert alt.text == ""
+    assert alt.language == "fr"
+    assert alt.start_time == 0 and alt.end_time == 0
