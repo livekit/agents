@@ -332,6 +332,10 @@ def resolve_expressive_options(
     return {"tts_instructions_template": tts_tmpl, "speech_steering": steering}
 
 
+# read once when the session or its audio recognition is set up
+_STARTUP_ONLY_INTERRUPTION_KEYS = frozenset({"mode", "backchannel_boundary"})
+
+
 @dataclass
 class AgentSessionOptions:
     turn_handling: TurnHandlingOptions
@@ -1603,6 +1607,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self,
         *,
         endpointing_opts: NotGivenOr[EndpointingOptions] = NOT_GIVEN,
+        interruption_opts: NotGivenOr[InterruptionOptions] = NOT_GIVEN,
         turn_detection: NotGivenOr[TurnDetectionMode | None] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         expressive: NotGivenOr[bool | ExpressiveOptions] = NOT_GIVEN,
@@ -1615,6 +1620,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         Args:
             endpointing_opts (NotGivenOr[EndpointingOptions], optional): Endpointing options.
+            interruption_opts (NotGivenOr[InterruptionOptions], optional): Interruption options
+                to change; keys left out keep their current values. Changes apply to the next
+                interruption check, and ``enabled`` applies to speech created afterwards.
+                ``mode`` and ``backchannel_boundary`` are fixed when the session is created
+                and are ignored here with a warning.
             turn_detection (NotGivenOr[TurnDetectionMode | None], optional): Strategy for deciding
                 when the user has finished speaking. ``None`` reverts to automatic selection.
             keyterms (NotGivenOr[list[str]], optional): Replace the user-defined keyterms applied
@@ -1657,6 +1667,16 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if (alpha := endpointing_opts.get("alpha")) is not None:
                 self._opts.endpointing["alpha"] = alpha
                 self._opts.endpointing_overrides["alpha"] = alpha
+
+        if is_given(interruption_opts):
+            updates = dict(interruption_opts)
+            for key in _STARTUP_ONLY_INTERRUPTION_KEYS & updates.keys():
+                logger.warning(
+                    "interruption %s can't be changed after the session is created, ignoring it",
+                    key,
+                )
+                del updates[key]
+            self._opts.interruption.update(cast(InterruptionOptions, updates))
 
         if is_given(turn_detection):
             self._turn_detection = turn_detection

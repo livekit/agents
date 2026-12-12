@@ -666,6 +666,37 @@ async def test_interruption_options() -> None:
     check_timestamp(playback_finished_events[0].playback_position, 5.0)
 
 
+async def test_update_interruption_options_mid_session(caplog: pytest.LogCaptureFixture) -> None:
+    """min_words raised after the session started keeps "Stop!" from interrupting, like the
+    same option passed at construction in test_interruption_options."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.")
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    actions.add_user_speech(5.0, 6.0, "Stop!")
+    actions.add_user_speech(6.5, 7.5, "ok, stop!", stt_delay=0.0)
+
+    class _RaiseMinWordsAgent(MyAgent):
+        async def on_enter(self) -> None:
+            self.session.update_options(
+                interruption_opts={"min_words": 3, "backchannel_boundary": 0.25}
+            )
+
+    session = create_session(actions)
+    playback_finished_events: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playback_finished_events.append)
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(run_session(session, _RaiseMinWordsAgent()), timeout=SESSION_TIMEOUT)
+
+    assert session.options.interruption["min_words"] == 3
+    assert session.options.interruption.get("backchannel_boundary") != 0.25
+    assert "interruption backchannel_boundary can't be changed" in caplog.text
+    assert len(playback_finished_events) == 1
+    assert playback_finished_events[0].interrupted is True
+    check_timestamp(playback_finished_events[0].playback_position, 4.0)
+
+
 async def test_interruption_by_text_input() -> None:
     actions = FakeActions()
     actions.add_user_speech(0.5, 2.5, "Tell me a story.")
