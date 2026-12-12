@@ -11,13 +11,21 @@
 # limitations under the License.
 
 from .log import logger
-from .stt import STT, PreflightTrigger, SpeechStream
+from .stt import (
+    STT,
+    PreflightTrigger,
+    SpeechStream,
+    STTJsonConfig,
+    STTKeywords,
+)
 from .tts import TTS
 from .version import __version__
 
 __all__ = [
     "PreflightTrigger",
     "STT",
+    "STTJsonConfig",
+    "STTKeywords",
     "SpeechStream",
     "logger",
     "TTS",
