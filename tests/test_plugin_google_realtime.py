@@ -1385,6 +1385,21 @@ async def test_reply_instructions_turns_follow_the_model(
         assert [(t.role, t.parts[0].text) for t in sent[0].turns or [] if t.parts] == expected
 
 
+@pytest.mark.parametrize(
+    ("options", "timeout"),
+    [({}, 5.0), ({"generate_reply_timeout": 30.0}, 30.0)],
+)
+async def test_generate_reply_waits_for_the_configured_timeout(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, Any], timeout: float
+) -> None:
+    async with _make_connected_session(monkeypatch, **options) as session:
+        fut = session.generate_reply()
+        await asyncio.sleep(timeout - 0.1)
+        assert not fut.done()
+        with pytest.raises(llm.RealtimeError, match="timed out"):
+            await asyncio.wait_for(fut, 1.0)
+
+
 def test_mutable_tools_and_labels_in_connect_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
     v38 = RealtimeModel(
