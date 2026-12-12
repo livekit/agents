@@ -642,6 +642,22 @@ class LLM(llm.LLM):
         return supports_prompt_cache_breakpoints(self._opts.model)
 
 
+def _stream_error_status(body: object) -> int:
+    """The HTTP-like status in an in-stream error body, or -1 when it has none.
+
+    OpenRouter sends a numeric ``code`` (429, 502, ...); OpenAI-style bodies use string
+    codes such as ``"server_error"``, which carry no status.
+    """
+    code = body.get("code") if isinstance(body, dict) else None
+    if isinstance(code, bool):
+        return -1
+    if isinstance(code, int):
+        return code
+    if isinstance(code, str) and code.isdigit():
+        return int(code)
+    return -1
+
+
 class LLMStream(llm.LLMStream):
     def __init__(
         self,
@@ -774,6 +790,17 @@ class LLMStream(llm.LLMStream):
                 e.message,
                 status_code=e.status_code,
                 request_id=e.request_id,
+                body=e.body,
+                retryable=retryable,
+            ) from None
+        except openai.APIError as e:
+            if isinstance(e, openai.APIConnectionError):
+                raise APIConnectionError(retryable=retryable) from e
+            # an error the provider sent inside the stream after answering 200, e.g.
+            # OpenRouter's {"error": {"code": 502, "message": ...}} chunk
+            raise APIStatusError(
+                e.message,
+                status_code=_stream_error_status(e.body),
                 body=e.body,
                 retryable=retryable,
             ) from None
