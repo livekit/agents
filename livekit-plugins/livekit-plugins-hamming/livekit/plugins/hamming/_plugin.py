@@ -26,6 +26,13 @@ from ._payload import (
     SessionReportLike,
     build_livekit_monitoring_envelope,
 )
+from ._prompt_overrides import (
+    APPLY_REPLACE,
+    APPLY_VERIFY,
+    PROMPT_OVERRIDES_ENV,
+    PromptOverrideCall,
+    start_prompt_override_call,
+)
 from ._transport import ConnectionPolicy, HammingTransport
 from .log import logger
 from .version import __version__
@@ -240,6 +247,7 @@ class HammingConfig:
     livekit: ResolvedLiveKitConfig = ResolvedLiveKitConfig()
     recording: ResolvedRecordingConfig = ResolvedRecordingConfig()
     streaming: ResolvedStreamingConfig = ResolvedStreamingConfig()
+    prompt_overrides: bool = False
 
 
 class _SessionMonitor:
@@ -257,8 +265,10 @@ class _SessionMonitor:
         job_ctx: JobContext | None,
         session_key: int,
         recording_context: RecordingContext | None,
+        prompt_override_call: PromptOverrideCall | None = None,
     ) -> None:
         self._runtime = runtime
+        self._prompt_override_call = prompt_override_call
         self._session = session
         self._participant_identity = participant_identity
         self._participant_metadata = participant_metadata
@@ -372,27 +382,34 @@ class _SessionMonitor:
                     await self._send_envelope(envelope=envelope, report=report, payload_record=None)
                     return
 
-                if self._should_skip_for_sampling(
+                exports_as_test_call = self._add_prompt_override_report(
+                    envelope=envelope, payload_record=payload_record
+                )
+                if not exports_as_test_call and self._should_skip_for_sampling(
                     envelope=envelope,
                     payload_record=payload_record,
                     report=report,
                 ):
                     return
 
-                await self._populate_recording_payload(
-                    report=report,
-                    payload_record=payload_record,
-                    close_event=close_event,
-                )
-                self._log_recording_resolution_outcome(
-                    report=report,
-                    payload_record=payload_record,
-                )
+                is_trial = self._is_prompt_override_trial()
+                if not is_trial:
+                    await self._populate_recording_payload(
+                        report=report,
+                        payload_record=payload_record,
+                        close_event=close_event,
+                    )
+                    self._log_recording_resolution_outcome(
+                        report=report,
+                        payload_record=payload_record,
+                    )
                 await self._send_envelope(
                     envelope=envelope,
                     report=report,
                     payload_record=payload_record,
                 )
+                if is_trial:
+                    await self._stop_plugin_managed_room_composite_without_waiting()
         except Exception:
             logger.exception("unhandled exception in hamming final payload task")
         finally:
@@ -449,6 +466,62 @@ class _SessionMonitor:
             close_event=close_event,
         )
         return envelope
+
+    def _add_prompt_override_report(
+        self,
+        *,
+        envelope: dict[str, Any],
+        payload_record: dict[str, Any],
+    ) -> bool:
+        """Add the prompt override report. Returns True when this export must not be sampled out.
+
+        With prompt overrides off this adds nothing. An optimization test call always exports
+        its report, links its test case run, and carries no prompt text.
+        """
+        if not self._runtime.config.prompt_overrides:
+            return False
+        metadata_record = envelope.setdefault("metadata", {})
+        if not isinstance(metadata_record, dict):
+            return False
+        metadata_record["prompt_override_enabled"] = True
+        call = self._prompt_override_call
+        if call is None or not call.exports_as_test_call:
+            return False
+        metadata_record["prompt_override"] = call.build_report(self._session)
+        payload_record["test_case_run_id"] = call.test_case_run_id
+        return True
+
+    async def _stop_plugin_managed_room_composite_without_waiting(self) -> None:
+        # A trial export skips recording resolution, which is where a plugin-managed egress is
+        # normally stopped. Stop it after the report is sent, without waiting for its URL.
+        state = self._plugin_managed_room_composite
+        if state is None:
+            return
+        try:
+            egress_id = await state.start_task
+        except Exception:
+            logger.exception(
+                "failed to start plugin-managed room composite egress",
+                extra={"room_name": state.room_name},
+            )
+            return
+        await self._runtime.transport.stop_plugin_managed_room_composite_egress(
+            egress_id=egress_id,
+            filepath=state.filepath,
+        )
+
+    def _is_prompt_override_trial(self) -> bool:
+        """An optimization trial call (served ``verify`` or ``replace``).
+
+        Hamming keeps only the prompt override report of a trial's export and ignores its
+        recordings, and it waits a bounded time for that report, so recording work is skipped.
+        """
+        call = self._prompt_override_call
+        return (
+            self._runtime.config.prompt_overrides
+            and call is not None
+            and call.served in (APPLY_VERIFY, APPLY_REPLACE)
+        )
 
     def _should_skip_for_sampling(
         self,
@@ -1010,6 +1083,17 @@ class HammingRuntime:
         elif self.config.recording.mode == RECORDING_MODE_SESSION_AUDIO:
             _wrap_session_start_for_recording(session)
 
+        prompt_override_call = (
+            start_prompt_override_call(
+                transport=self.transport,
+                session=session,
+                room_name=_room_name_from_job_ctx(resolved_job_ctx),
+                external_agent_id=resolved_external_agent_id,
+            )
+            if self.config.prompt_overrides
+            else None
+        )
+
         monitor = _SessionMonitor(
             runtime=self,
             session=session,
@@ -1022,7 +1106,12 @@ class HammingRuntime:
             job_ctx=resolved_job_ctx,
             session_key=session_key,
             recording_context=recording_context,
+            prompt_override_call=prompt_override_call,
         )
+        if prompt_override_call is not None:
+            self.track_task(prompt_override_call.lookup_task)
+            if prompt_override_call.resolution_task is not None:
+                self.track_task(prompt_override_call.resolution_task)
 
         session.on("close", monitor.on_close)
         if self.config.flush_on_shutdown and resolved_job_ctx is not None:
@@ -1135,6 +1224,7 @@ def build_config(
     retry_backoff_seconds: float = 0.5,
     recording: RecordingConfigInput | None = None,
     streaming: StreamingConfigInput | None = None,
+    prompt_overrides: bool | None = None,
 ) -> HammingConfig:
     resolved_api_key = api_key or os.getenv("HAMMING_API_KEY")
     if not resolved_api_key:
@@ -1182,6 +1272,11 @@ def build_config(
             recording_mode=recording_mode,
         ),
         streaming=_build_streaming_config(streaming=streaming),
+        prompt_overrides=(
+            _env_flag(PROMPT_OVERRIDES_ENV, default=False)
+            if prompt_overrides is None
+            else bool(prompt_overrides)
+        ),
     )
     _validate_config(config)
     return config
@@ -1574,6 +1669,20 @@ def _wrap_session_start_for_recording(session: AgentSession[Any]) -> None:
     session_runtime = cast(Any, session)
     session_runtime.start = MethodType(_wrapped_start, session)
     session_runtime._hamming_auto_record_wrapped = True
+
+
+def _room_name_from_job_ctx(job_ctx: JobContext | None) -> str | None:
+    if job_ctx is None:
+        return None
+    try:
+        room_name = job_ctx.job.room.name
+    except Exception:
+        logger.debug(
+            "failed to read the room name from JobContext; hamming prompt overrides are skipped",
+            exc_info=True,
+        )
+        return None
+    return room_name if isinstance(room_name, str) and room_name else None
 
 
 def _resolve_external_agent_id(

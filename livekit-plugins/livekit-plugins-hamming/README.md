@@ -1,6 +1,7 @@
 # Hamming plugin for LiveKit Agents
 
-Post-call monitoring and session export for LiveKit Agents with Hamming.
+Post-call monitoring and session export for LiveKit Agents with Hamming, plus opt-in
+prompt overrides for Hamming Optimize test calls.
 
 ## Installation
 
@@ -63,9 +64,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
 ## Unified Responsibilities
 
-The Hamming plugin is intentionally focused on one responsibility:
-
-- post-call session export for Call Review and testing workflows
+The Hamming plugin is intentionally focused on post-call session export for Call Review and
+testing workflows. It has one opt-in second job, off by default:
+[prompt overrides for Hamming Optimize](#prompt-overrides-for-hamming-optimize) test calls.
 
 Use `attach_session(...)` for per-call review/testing context:
 
@@ -199,6 +200,41 @@ Notes:
 - If you provide full S3 credentials, the plugin uses those upload settings for egress output.
 - If you omit S3 upload credentials, your LiveKit project must already have default file output storage configured.
 - The plugin does not poll LiveKit for completed artifact locations; it derives the final public URLs from the configured output path.
+
+## Prompt overrides for Hamming Optimize
+
+Hamming Optimize can try rewritten prompts on Hamming test calls to your deployed agent.
+It is off by default. Turn it on with one argument or one environment variable:
+
+```python
+hamming.configure_hamming(api_key=..., external_agent_id="my-agent", prompt_overrides=True)
+# or: HAMMING_PROMPT_OVERRIDES=1
+```
+
+When it is on:
+
+- It acts only in rooms Hamming created for a test call (`lk_hamming_created_customer_room_<id>`).
+  Other calls make no extra request and run unchanged; their exports only add
+  `metadata.prompt_override_enabled: true`.
+- In such a room, the plugin asks Hamming once whether anything applies to that test call.
+  The request starts when the session is attached and holds `session.start()` for at most
+  1.5 seconds. If Hamming is slow or unreachable, the agent runs its own prompt.
+- For an optimization trial call, the plugin replaces the prompt block saved in Hamming with
+  the candidate, inside the instructions your code built for that call, so per-call values
+  around it are kept. It applies nothing unless the saved block appears exactly once
+  (whitespace differences ignored), and it never applies a candidate after the session started.
+- A trial call's export carries a report of what happened (hashes and timings, never prompt
+  text), links the test case run, and is not subject to sampling. Hamming uses only that
+  report, so the plugin skips recording work for it.
+
+Call `hamming.attach_session(...)` before `session.start(...)`.
+
+Supported shape: the agent passed to `session.start(...)` has plain-string `instructions`.
+LiveKit `Instructions` objects are not supported yet; such a call runs its own prompt and is
+reported as not applied (`agent_not_settable`). A handoff to another agent (including an
+`AgentTask` that returns) or any later change to the instructions, even one that is undone
+before the call ends, makes the trial call unproven. Setting the same instructions again does
+not.
 
 ## Verify configuration
 
