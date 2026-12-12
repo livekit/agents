@@ -37,6 +37,9 @@ from livekit.agents.voice.io import TimedString
 from .log import logger
 from .utils import DEFAULT_REGION
 
+# Transcribe expires a streaming request after 15 seconds without audio.
+_TRANSCRIBE_IDLE_TIMEOUT = 15.0
+
 try:
     from aws_sdk_transcribe_streaming.client import (
         AsyncTranscribeStreamingClient as TranscribeStreamingClient,
@@ -250,6 +253,11 @@ class SpeechStream(stt.SpeechStream):
             await self._http_client.close()
 
     async def _run(self) -> None:
+        while await self._run_connection():
+            self.start_time = time.time()
+
+    async def _run_connection(self) -> bool:
+        """Return True when Transcribe expires an idle connection and input can continue."""
         # a restarted attempt needs its own transport: the pooled HTTP/2 connection
         # of the finished stream cannot carry a second StartStreamTranscription
         if self._http_client is not None:
@@ -257,6 +265,8 @@ class SpeechStream(stt.SpeechStream):
         self._http_client = AWSCRTHTTPClient()
 
         stream = None
+        loop = asyncio.get_running_loop()
+        last_audio_at: float | None = None
         try:
             config_kwargs: dict[str, Any] = {"region": self._opts.region}
             if self._credentials:
@@ -341,6 +351,7 @@ class SpeechStream(stt.SpeechStream):
 
             drain_started = asyncio.Event()
 
+            connection_started = loop.time()
             stream = await client.start_stream_transcription(
                 input=StartStreamTranscriptionInput(**filtered_config)
             )
@@ -348,18 +359,22 @@ class SpeechStream(stt.SpeechStream):
 
             # Get the output stream
             _, output_stream = await stream.await_output()
+            last_audio_at = connection_started
 
             async def input_generator(
                 audio_stream: EventPublisher[AudioStream],
             ) -> None:
+                nonlocal last_audio_at
                 try:
                     async for frame in self._input_ch:
                         if isinstance(frame, rtc.AudioFrame):
+                            last_audio_at = None
                             await audio_stream.send(
                                 AudioStreamAudioEvent(
                                     value=AudioEvent(audio_chunk=frame.data.tobytes())
                                 )
                             )
+                            last_audio_at = loop.time()
                             self._audio_duration += frame.duration
                             self._maybe_emit_recognition_usage()
                         elif isinstance(frame, self._FlushSentinel):
@@ -392,8 +407,16 @@ class SpeechStream(stt.SpeechStream):
                 asyncio.create_task(handle_transcript_events(output_stream)),
                 drain_started=drain_started,
             )
+            return False
         except BadRequestException as e:
             if e.message and e.message.startswith("Your request timed out"):
+                if (
+                    "no new audio was received" in e.message
+                    and last_audio_at is not None
+                    and loop.time() - last_audio_at >= _TRANSCRIBE_IDLE_TIMEOUT
+                    and not (self._input_ch.closed and self._input_ch.empty())
+                ):
+                    return True
                 raise APIConnectionError("AWS Transcribe stream timed out") from e
             raise APIStatusError(
                 "AWS Transcribe rejected the stream", status_code=400, body=e.message
