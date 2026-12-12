@@ -109,6 +109,7 @@ from .generation import (
     update_expressive_instructions,
     update_instructions,
 )
+from .io import PlaybackFinishedEvent
 from .room_io.types import AudioInputOptions
 from .speech_handle import DEFAULT_INPUT_DETAILS, InputDetails, InterruptionSource, SpeechHandle
 from .tool_executor import (
@@ -4105,10 +4106,10 @@ class AgentActivity(RecognitionHooks):
                 if exc := task.exception():
                     raise exc
 
+        playout_fut: asyncio.Future[PlaybackFinishedEvent] | None = None
         if audio_output is not None:
-            await speech_handle.wait_if_not_interrupted(
-                [asyncio.ensure_future(audio_output.wait_for_playout())]
-            )
+            playout_fut = asyncio.ensure_future(audio_output.wait_for_playout())
+            await speech_handle.wait_if_not_interrupted([playout_fut])
 
         stopped_speaking_at = time.time()
         current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, speech_handle.interrupted)
@@ -4125,6 +4126,14 @@ class AgentActivity(RecognitionHooks):
 
         # use synchronized transcript when available after interruption
         forwarded_text = text_out.text if text_out else ""
+        playback_position = 0.0
+        if (
+            not speech_handle.interrupted
+            and playout_fut is not None
+            and audio_out is not None
+            and audio_out.has_captured_own_frame
+        ):
+            playback_position = playout_fut.result().playback_position
         if speech_handle.interrupted and audio_output is not None:
             playback_ev = await audio_output.wait_for_playout()
 
@@ -4146,11 +4155,13 @@ class AgentActivity(RecognitionHooks):
                     or playback_ev.playback_position > 0
                 )
             ):
+                playback_position = playback_ev.playback_position
                 if playback_ev.synchronized_transcript is not None:
                     forwarded_text = playback_ev.synchronized_transcript
             else:
                 forwarded_text = ""
         current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
+        speech_handle._played_out(forwarded_text, playback_position)
 
         assistant_metrics: llm.MetricsReport = {}
 
@@ -4831,6 +4842,9 @@ class AgentActivity(RecognitionHooks):
             )
 
         forwarded_text = "".join(out.forwarded_text for out in segment_outputs)
+        speech_handle._played_out(
+            forwarded_text, sum(out.playback_position for out in segment_outputs)
+        )
         if speech_handle.interrupted:
             # forward_generation already cleared the buffer and waited for playout
             await utils.aio.cancel_and_wait(*tasks)
@@ -5834,6 +5848,7 @@ class AgentActivity(RecognitionHooks):
             msg_interrupted = entry.out.played == "partial" or cut_off
             any_cut = any_cut or msg_interrupted
             forwarded_text = entry.out.forwarded_text
+            speech_handle._played_out(forwarded_text, entry.out.playback_position)
 
             if msg_interrupted and self.llm.capabilities.message_truncation:
                 msg_modalities = await entry.msg.modalities

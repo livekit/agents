@@ -55,6 +55,7 @@ from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnI
 from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.agents.voice.events import AgentState, FunctionToolsExecutedEvent, UserState
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, PlaybackFinishedEvent
+from livekit.agents.voice.speech_handle import SpeechHandle
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
@@ -626,6 +627,70 @@ async def test_interrupted_say_uses_speech_start_timestamp() -> None:
     assert messages[1].created_at == messages[1].metrics["started_speaking_at"]
     assert messages[2].text_content == "Who is this?"
     assert messages[3].text_content == "This is John."
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_say_without_chat_ctx_reports_played_text(interrupted: bool) -> None:
+    text = "I saw your application for a Honda"
+    handles: list[SpeechHandle] = []
+
+    class SayOnEnterAgent(MyAgent):
+        async def on_enter(self) -> None:
+            handles.append(self.session.say(text, add_to_chat_ctx=False))
+
+    actions = FakeActions()
+    actions.add_tts(10.0, input=text)
+    # the say plays from ~0.2s to ~10.2s
+    speech_start = 4.0 if interrupted else 11.0
+    actions.add_user_speech(speech_start, speech_start + 1.0, "Who is this?", stt_delay=0.0)
+    actions.add_llm("This is John.")
+    actions.add_tts(1.0)
+
+    session = create_session(actions)
+    playback_finished_events: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playback_finished_events.append)
+    agent = SayOnEnterAgent()
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.done()
+    assert handle.interrupted is interrupted
+    assert handle.chat_items == []
+    assert text not in [item.text_content for item in agent.chat_ctx.messages()]
+    assert handle.playback_position == playback_finished_events[0].playback_position
+    if interrupted:
+        check_timestamp(handle.playback_position, 4.5)
+        assert handle.played_text
+        assert text.startswith(handle.played_text)
+        assert handle.played_text != text
+    else:
+        check_timestamp(handle.playback_position, 10.0)
+        assert handle.played_text == text
+
+
+async def test_interrupted_reply_reports_played_text() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.")
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    actions.add_user_speech(5.0, 6.0, "Stop!")
+    # interrupted at 5.5s, playback position is 2.0s
+
+    session = create_session(actions)
+    handles: list[SpeechHandle] = []
+    session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+    agent = MyAgent()
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.interrupted
+    check_timestamp(handle.playback_position, 2.0)
+    message = handle.chat_items[-1]
+    assert isinstance(message, ChatMessage)
+    assert message.interrupted
+    assert handle.played_text == message.text_content
 
 
 async def test_interruption_options() -> None:
