@@ -20,6 +20,13 @@ git clone https://github.com/adventists-ai/sophon-realtime && cd sophon-realtime
 BUILD=tag PORT=8000 LIVE_PORT=8780 bash start_live.sh
 ```
 
+**Sophon-Realtime v2** (29B, thinks while it talks; one 80 GB GPU, or one 32 GB GPU with the 4-bit build) ships its own launcher. `--live` starts the Live gateway on port + 3:
+
+```bash
+huggingface-cli download adventists-ai/Sophon-Realtime-v2-29B --local-dir Sophon-Realtime-v2-29B
+cd Sophon-Realtime-v2-29B && ./serve.sh --gpu 0 --port 8000 --live   # Live gateway: http://HOST:8003/v1
+```
+
 See the [Sophon-Realtime README](https://github.com/adventists-ai/sophon-realtime) for builds and hardware.
 
 ## Usage
@@ -65,5 +72,5 @@ Other options (`http_session`, `conn_options`, `max_session_duration`, tools via
 ## Notes
 
 - **Turn-taking is server-side.** Do not add a VAD or turn detector; the model hears the user while it speaks, so it can be interrupted.
-- **Function calling** works with the 32B builds. The 4B builds do not call tools.
+- **Function calling** works with v2 and the 32B builds. The 4B builds do not call tools.
 - Transcripts can contain sound tags such as `[laughter]`; they are performed, not read out.
