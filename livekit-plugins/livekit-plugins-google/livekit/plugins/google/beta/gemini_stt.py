@@ -972,7 +972,7 @@ class RecognizeStream(stt.RecognizeStream):
                     if was_speaking and not had_final:
                         self._awaiting_late_final = True
 
-                if turn_completed:
+                if turn_completed and not self._explicit_activity:
                     self._stop_speaking()
 
             return completed

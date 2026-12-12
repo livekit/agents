@@ -1165,7 +1165,7 @@ async def test_duplicate_and_late_voice_activity_events_are_handled_cleanly() ->
             _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
             _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
             _Message(_ServerContent(input_transcription=_Transcription("One."))),
-            # turn_complete closes speech before a late ACTIVITY_END arrives in the next receive()
+            # turn_complete does not close explicit ACTIVITY_START; ACTIVITY_END closes speech
             _Message(_ServerContent(turn_complete=True)),
             _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
             # next turn without explicit voice_activity still emits START/END
@@ -1467,3 +1467,56 @@ async def test_smart_unchanged_document_consumes_pending_final_state() -> None:
 
     assert _speech_types(events).count(stt.SpeechEventType.START_OF_SPEECH) == 3
     assert _speech_types(events).count(stt.SpeechEventType.END_OF_SPEECH) == 3
+
+
+@pytest.mark.asyncio
+async def test_explicit_activity_waits_for_activity_end_after_generation_complete() -> None:
+    """When ACTIVITY_START opened the segment, generation_complete must wait for
+    ACTIVITY_END so END_OF_SPEECH preserves the provider's audio_offset."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_START, audio_offset="0.200s"
+                )
+            ),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(_ServerContent(generation_complete=True)),
+            _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="1.750s"
+                )
+            ),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(1.75)
+
+
+@pytest.mark.asyncio
+async def test_inferred_speech_closes_on_generation_complete_without_voice_activity() -> None:
+    """For transcript-inferred starts (explicit=False), generation_complete still
+    acts as the fallback to close speech when no final/ACTIVITY_END arrived."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hello"))),
+            _Message(_ServerContent(generation_complete=True)),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["hello"]
