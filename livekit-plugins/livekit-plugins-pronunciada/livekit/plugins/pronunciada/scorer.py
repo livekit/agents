@@ -61,6 +61,7 @@ class TurnScorer:
         tail_secs: float = 0.2,
         min_secs: float = 0.2,
         max_secs: float = 30.0,
+        max_pause_secs: float = 3.0,
         strictness: float = 0.5,
         scorer_options: dict[str, Any] | None = None,
     ) -> None:
@@ -72,6 +73,8 @@ class TurnScorer:
             tail_secs: Audio kept after the user was reported as no longer speaking.
             min_secs: ``score`` returns None for less audio than this.
             max_secs: Longest stretch of audio kept.
+            max_pause_secs: A silence longer than this starts a new turn, also when the
+                session did not report the earlier turn as finished.
             strictness: Pronunciada's strictness, 0 (lenient) to 1 (strict).
             scorer_options: Further keyword arguments for ``pronunciada.score``.
         """
@@ -80,6 +83,7 @@ class TurnScorer:
         self._tail_secs = tail_secs
         self._min_secs = min_secs
         self._max_secs = max_secs
+        self._max_pause_secs = max_pause_secs
         self._strictness = strictness
         self._scorer_options = dict(scorer_options or {})
         self._chunks: deque[tuple[int, np.ndarray]] = deque()  # (first sample index, mono int16)
@@ -88,18 +92,36 @@ class TurnScorer:
         self._start: int | None = None  # sample index where the current or last turn began
         self._end: int | None = None  # where it ended; None while the user is speaking
         self._scored_to = 0  # without attach(): score() uses the audio after this point
+        self._closed = False  # the session committed the turn; the next speech starts a new one
 
     def attach(self, session: Any) -> None:
         """Follow the user state of an ``AgentSession``, so ``score`` uses the last turn only."""
         session.on("user_state_changed", self._on_user_state)
+        session.on("conversation_item_added", self._on_item_added)
+
+    def _on_item_added(self, ev: Any) -> None:
+        # The session adds the user's message when it commits a turn, also when it skips
+        # on_user_turn_completed (for example while a reply that cannot be interrupted plays).
+        if getattr(ev.item, "role", None) == "user" and self._end is not None:
+            self._closed = True
 
     def _on_user_state(self, ev: Any) -> None:
         if ev.new_state == "speaking":
             if self._end is None and self._start is not None:
                 return
-            # A pause inside one turn (speaking -> listening -> speaking before score()) keeps the start.
-            if self._start is None or self._start < self._scored_to:
+            # A pause inside one turn keeps the start. A turn that was scored, that the session
+            # committed, or that was followed by a long silence does not.
+            if (
+                self._start is None
+                or self._start < self._scored_to
+                or self._closed
+                or (
+                    self._end is not None
+                    and self._total - self._end > self._max_pause_secs * self._rate
+                )
+            ):
                 self._start = max(0, self._total - int(self._pre_roll_secs * self._rate))
+            self._closed = False
             self._end = None
         elif ev.old_state == "speaking" and self._start is not None:
             self._end = self._total

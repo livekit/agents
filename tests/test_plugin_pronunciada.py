@@ -19,14 +19,19 @@ TEXT = "It was a beautiful day for a float"
 
 
 class _Session:
-    """Stands in for an AgentSession: hands out user_state_changed events."""
+    """Stands in for an AgentSession: hands out the events the scorer follows."""
+
+    def __init__(self) -> None:
+        self.callbacks: dict[str, Callable[[Any], None]] = {}
 
     def on(self, event: str, callback: Callable[[Any], None]) -> None:
-        assert event == "user_state_changed"
-        self.callback = callback
+        self.callbacks[event] = callback
 
     def state(self, old: str, new: str) -> None:
-        self.callback(SimpleNamespace(old_state=old, new_state=new))
+        self.callbacks["user_state_changed"](SimpleNamespace(old_state=old, new_state=new))
+
+    def item_added(self, role: str) -> None:
+        self.callbacks["conversation_item_added"](SimpleNamespace(item=SimpleNamespace(role=role)))
 
 
 def _frames(pcm: np.ndarray, rate: int = RATE, channels: int = 1) -> Iterator[rtc.AudioFrame]:
@@ -110,6 +115,35 @@ async def test_a_pause_inside_the_turn_keeps_its_start() -> None:
     session.state("speaking", "listening")
     x, _ = s.turn_audio()
     assert abs(len(x) - len(pcm)) <= RATE // 25
+
+
+def _speak(s: TurnScorer, session: _Session, secs: float) -> None:
+    session.state("listening", "speaking")
+    for f in _frames(_tone(secs)):
+        s.push(f)
+    session.state("speaking", "listening")
+
+
+async def test_a_committed_turn_that_was_not_scored_is_left_out() -> None:
+    s, session = TurnScorer(pre_roll_secs=0.0, tail_secs=0.0), _Session()
+    s.attach(session)
+    _speak(s, session, 1.0)
+    session.item_added("user")  # the session committed the turn without on_user_turn_completed
+    session.item_added("assistant")
+    _speak(s, session, 2.0)
+    x, _ = s.turn_audio()
+    assert abs(len(x) - 2 * RATE) <= RATE // 25
+
+
+async def test_a_long_silence_starts_a_new_turn() -> None:
+    s, session = TurnScorer(pre_roll_secs=0.0, tail_secs=0.0, max_pause_secs=3.0), _Session()
+    s.attach(session)
+    _speak(s, session, 1.0)
+    for f in _frames(np.zeros(4 * RATE, dtype=np.int16)):
+        s.push(f)
+    _speak(s, session, 2.0)
+    x, _ = s.turn_audio()
+    assert abs(len(x) - 2 * RATE) <= RATE // 25
 
 
 async def test_without_a_session_it_uses_the_audio_since_the_last_score(

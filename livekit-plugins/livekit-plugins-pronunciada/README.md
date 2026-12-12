@@ -55,10 +55,13 @@ Scoring runs in a worker thread and takes about 50 ms for a three-second turn on
 | `pre_roll_secs` | `0.5` | Audio kept from before the user was reported as speaking. |
 | `tail_secs` | `0.2` | Audio kept after the user was reported as no longer speaking. |
 | `min_secs`, `max_secs` | `0.2`, `30` | Least audio scored, longest stretch kept. |
+| `max_pause_secs` | `3.0` | A silence longer than this starts a new turn. |
 | `strictness` | `0.5` | 0 is lenient, 1 is strict. |
 | `scorer_options` | `None` | Further arguments for `pronunciada.score`. |
 
 Without `attach`, `score` uses all the audio since the previous `score` call.
+
+A turn that is never scored does not leak into the next one: the scorer starts a new turn when the session commits the user's message, and after any silence longer than `max_pause_secs`.
 
 ## Compatibility
 
