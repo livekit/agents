@@ -337,3 +337,100 @@ def test_warn_voice_model_compat(caplog: pytest.LogCaptureFixture) -> None:
         sfy_tts._warn_voice_model_compat("henry", "simba-english")
         sfy_tts._warn_voice_model_compat("henry", "simba-3.2")
         assert not caplog.records
+
+
+class _EnvV5:
+    """Stand-in for speechify-api 5's SpeechifyEnvironment (base and websocket URLs)."""
+
+    DEFAULT: _EnvV5
+
+    def __init__(self, *, base: str, websocket: str) -> None:
+        self.base = base
+        self.websocket = websocket
+
+
+_EnvV5.DEFAULT = _EnvV5(
+    base="https://api.sws.speechify.com", websocket="wss://api.sws.speechify.com"
+)
+
+
+def test_sdk_v5_environment_carries_the_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sfy_tts, "SpeechifyEnvironment", _EnvV5)
+    monkeypatch.setattr(sfy_tts, "_SDK_TAKES_BASE_URL", False)
+    assert sfy_tts._default_base_url() == "https://api.sws.speechify.com"
+    env = sfy_tts._client_url_kwargs("https://proxy.example.com/sfy")["environment"]
+    assert isinstance(env, _EnvV5)
+    assert env.base == "https://proxy.example.com/sfy"
+    assert env.websocket == "wss://proxy.example.com/sfy"
+    assert sfy_tts._client_url_kwargs("http://localhost:8080")["environment"].websocket == (
+        "ws://localhost:8080"
+    )
+
+
+def test_sdk_v4_takes_a_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sfy_tts, "_SDK_TAKES_BASE_URL", True)
+    assert sfy_tts._client_url_kwargs("https://x.example.com") == {
+        "base_url": "https://x.example.com"
+    }
+
+
+@pytest.mark.parametrize("base_url", [NOT_GIVEN, "https://proxy.example.com/sfy"])
+def test_tts_builds_a_client_with_the_installed_sdk(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    # whichever speechify-api is installed, constructing the TTS must not fail and the
+    # client must target the plugin's base URL through the plugin's own httpx client
+    monkeypatch.setenv("SPEECHIFY_API_KEY", "test-key")
+    t = sfy_tts.TTS(base_url=base_url)
+    expected = base_url if base_url is not NOT_GIVEN else sfy_tts._default_base_url()
+    assert t._base_url == expected
+    wrapper: object = t._client._client_wrapper
+    if hasattr(wrapper, "get_environment"):
+        assert wrapper.get_environment().base == expected
+    else:
+        assert wrapper.get_base_url() == expected
+    assert wrapper.httpx_client.httpx_client is t._httpx_client
+    # speechify-api 5 no longer derives a timeout from a custom client and would send
+    # httpx.USE_CLIENT_DEFAULT, which the plugin's httpx2 client rejects on every request
+    assert wrapper.get_timeout() == t._httpx_client.timeout.read == 30.0
+
+
+@pytest.mark.parametrize("mode", ["stream", "synthesize"])
+async def test_owned_client_pins_the_api_version(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # the API retires the legacy models from 2026-09-21 and speechify-api 5 defaults to a
+    # later version, so the plugin must pin its own on every request whatever SDK is installed
+    requests: list[httpx.Request] = []
+    pcm = base64.b64encode(b"" * 240).decode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        marks = {
+            "type": "sentence",
+            "value": "x",
+            "start": 0,
+            "end": 1,
+            "chunks": [],
+            "start_time": 0,
+            "end_time": 100,
+        }
+        body = {"audio_data": pcm, "audio_format": "pcm", "billable_characters_count": 5}
+        return httpx.Response(200, json={**body, "speech_marks": marks})
+
+    _mock_http(monkeypatch, handler)
+    t = sfy_tts.TTS(
+        api_key="sk-test",
+        base_url="https://api.example.test",
+        model="simba-english",
+        voice_id="henry",
+    )
+    try:
+        assert await _run(t, mode)
+    finally:
+        await t.aclose()
+
+    assert requests
+    for r in requests:
+        assert r.url.path == "/v1/audio/speech"
+        assert r.headers["Speechify-Version"] == sfy_tts.API_VERSION == "2026-09-13"
