@@ -266,7 +266,8 @@ class _WavInlineDecoder:
             self._init_streaming()
             self._state = _WavState.STREAMING
         else:
-            self._skip_remaining = chunk_size
+            # RIFF chunks are word-aligned; the pad byte is excluded from chunk_size.
+            self._skip_remaining = chunk_size + (chunk_size & 1)
             self._state = _WavState.SKIP_CHUNK_DATA
         return pos
 
