@@ -58,6 +58,7 @@ services:
       - RESEMBLE_API_KEY
       - SPEECHIFY_API_KEY
       - HUME_API_KEY
+      - YOOB_API_KEY
       - SPITCH_API_KEY
       - LMNT_API_KEY
       - INWORLD_API_KEY
@@ -74,6 +75,7 @@ services:
       - "texttospeech.googleapis.com:172.30.0.10"
       - "api.groq.com:172.30.0.10"
       - "api.neuphonic.com:172.30.0.10"
+      - "tts-api.yoob.com:172.30.0.10"
       - "api.openai.com:172.30.0.10"
       - "api.play.ht:172.30.0.10"
       - "f.cluster.resemble.ai:172.30.0.10"
