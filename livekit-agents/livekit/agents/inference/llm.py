@@ -642,6 +642,31 @@ class LLM(llm.LLM):
         return supports_prompt_cache_breakpoints(self._opts.model)
 
 
+def _stream_error_status(body: object) -> int:
+    """The HTTP-like status in an in-stream error body, or -1 when it has none.
+
+    OpenRouter sends a numeric ``code`` (429, 502, ...); OpenAI-style bodies use string
+    codes such as ``"server_error"``, which carry no status. 499 is left out: the stream
+    treats it as the caller closing the request and ends silently, but here the provider
+    failed.
+    """
+    code = body.get("code") if isinstance(body, dict) else None
+    status = -1
+    if isinstance(code, int) and not isinstance(code, bool):
+        status = code
+    elif isinstance(code, str) and code.isdigit():
+        status = int(code)
+    return -1 if status == 499 else status
+
+
+def _stream_error_body(body: object) -> object:
+    """Keep only ``code`` and ``message``: OpenRouter's ``metadata`` can echo the request,
+    e.g. the user text a moderation check flagged, and the body is part of ``str(error)``."""
+    if not isinstance(body, dict):
+        return None
+    return {key: body[key] for key in ("code", "message") if key in body}
+
+
 class LLMStream(llm.LLMStream):
     def __init__(
         self,
@@ -775,6 +800,17 @@ class LLMStream(llm.LLMStream):
                 status_code=e.status_code,
                 request_id=e.request_id,
                 body=e.body,
+                retryable=retryable,
+            ) from None
+        except openai.APIError as e:
+            if isinstance(e, openai.APIConnectionError):
+                raise APIConnectionError(retryable=retryable) from e
+            # an error the provider sent inside the stream after answering 200, e.g.
+            # OpenRouter's {"error": {"code": 502, "message": ...}} chunk
+            raise APIStatusError(
+                e.message,
+                status_code=_stream_error_status(e.body),
+                body=_stream_error_body(e.body),
                 retryable=retryable,
             ) from None
         except Exception as e:

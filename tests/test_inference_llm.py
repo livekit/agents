@@ -19,7 +19,15 @@ from openai.types.chat.chat_completion_chunk import (
 )
 
 import livekit.agents.inference.llm as inference_llm
-from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, inference, llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    inference,
+    llm,
+)
 from livekit.agents.inference._utils import HEADER_SESSION_ID
 from livekit.agents.inference.llm import LLMStream
 from livekit.agents.llm.utils import ThinkingTokenFilter
@@ -535,6 +543,72 @@ async def test_stream_read_timeout_is_a_timeout_error() -> None:
 
     assert isinstance(error, APITimeoutError)
     assert "timed out" in str(error).lower()
+
+
+def _error_chunk(code: object, message: str) -> bytes:
+    # OpenRouter's in-stream error: the HTTP status was already 200
+    return _chunk({"content": ""}, finish_reason="error", error={"code": code, "message": message})
+
+
+@pytest.mark.parametrize(
+    ("chunks", "status_code", "retryable", "attempts_made"),
+    [
+        ([_error_chunk(429, "Rate limit exceeded")], 429, True, 3),
+        ([_error_chunk(400, "Context too long")], 400, False, 1),
+        ([_TEXT, _error_chunk(502, "Provider returned error")], 502, False, 1),
+        ([_error_chunk("server_error", "Something went wrong")], -1, True, 3),
+        ([_TEXT, _error_chunk(499, "Upstream cancelled")], -1, False, 1),
+    ],
+    ids=["rate-limited", "bad-request", "after-output", "string-code", "provider-499"],
+)
+async def test_error_sent_inside_the_stream_is_a_status_error(
+    chunks: list[bytes], status_code: int, retryable: bool, attempts_made: int
+) -> None:
+    model, attempts, _ = _retry_llm(lambda _: _Stream([*chunks, _DONE], stall=False))
+
+    with pytest.raises(APIError) as exc_info:
+        await _drain(model)
+
+    # once retries run out, the last attempt's error is the cause
+    error = exc_info.value if attempts_made == 1 else exc_info.value.__cause__
+    assert isinstance(error, APIStatusError)
+    assert error.status_code == status_code
+    assert error.retryable is retryable
+    assert len(attempts) == attempts_made
+
+
+async def test_stream_error_body_drops_echoed_request_content() -> None:
+    flagged = _chunk(
+        {"content": ""},
+        finish_reason="error",
+        error={
+            "code": 403,
+            "message": "Input was flagged by moderation",
+            "metadata": {"reasons": ["harassment"], "flagged_input": "the user's own words"},
+        },
+    )
+    model, _, _ = _retry_llm(lambda _: _Stream([flagged, _DONE], stall=False))
+
+    with pytest.raises(APIStatusError) as exc_info:
+        await _drain(model)
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.body == {"code": 403, "message": "Input was flagged by moderation"}
+    assert "the user's own words" not in str(exc_info.value)
+
+
+async def test_dropped_connection_mid_stream_is_still_a_connection_error() -> None:
+    class _Dropped(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _TEXT
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+    model, _, _ = _retry_llm(lambda _: _Dropped())
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        await _drain(model, max_retry=0)
+
+    assert not isinstance(exc_info.value, APIStatusError)
 
 
 async def test_ttft_spans_the_retry() -> None:
