@@ -332,8 +332,12 @@ def resolve_expressive_options(
     return {"tts_instructions_template": tts_tmpl, "speech_steering": steering}
 
 
-# read once when the session or its audio recognition is set up
-_STARTUP_ONLY_INTERRUPTION_KEYS = frozenset({"mode", "backchannel_boundary"})
+# interruption options read on every check, so they can change mid-session. The others are
+# resolved when an activity starts (enabled: realtime turn detection, the adaptive detector;
+# mode; backchannel_boundary) or affect a pause already in progress (resume_false_interruption).
+_RUNTIME_INTERRUPTION_KEYS = frozenset(
+    {"min_words", "min_duration", "false_interruption_timeout", "discard_audio_if_uninterruptible"}
+)
 
 
 @dataclass
@@ -1620,11 +1624,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         Args:
             endpointing_opts (NotGivenOr[EndpointingOptions], optional): Endpointing options.
-            interruption_opts (NotGivenOr[InterruptionOptions], optional): Interruption options
-                to change; keys left out keep their current values. Changes apply to the next
-                interruption check, and ``enabled`` applies to speech created afterwards.
-                ``mode`` and ``backchannel_boundary`` are fixed when the session is created
-                and are ignored here with a warning.
+            interruption_opts (NotGivenOr[InterruptionOptions], optional): Change
+                ``min_words``, ``min_duration``, ``false_interruption_timeout`` or
+                ``discard_audio_if_uninterruptible``; keys left out keep their current values.
+                Changes apply to the next interruption check. Other keys are fixed when the
+                session is created and are ignored with a warning; use
+                ``Agent(allow_interruptions=...)`` or ``allow_interruptions`` on a reply to
+                control whether speech can be interrupted.
             turn_detection (NotGivenOr[TurnDetectionMode | None], optional): Strategy for deciding
                 when the user has finished speaking. ``None`` reverts to automatic selection.
             keyterms (NotGivenOr[list[str]], optional): Replace the user-defined keyterms applied
@@ -1670,7 +1676,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         if is_given(interruption_opts):
             updates = dict(interruption_opts)
-            for key in _STARTUP_ONLY_INTERRUPTION_KEYS & updates.keys():
+            for key in sorted(updates.keys() - _RUNTIME_INTERRUPTION_KEYS):
                 logger.warning(
                     "interruption %s can't be changed after the session is created, ignoring it",
                     key,

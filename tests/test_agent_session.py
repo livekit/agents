@@ -679,7 +679,12 @@ async def test_update_interruption_options_mid_session(caplog: pytest.LogCapture
     class _RaiseMinWordsAgent(MyAgent):
         async def on_enter(self) -> None:
             self.session.update_options(
-                interruption_opts={"min_words": 3, "backchannel_boundary": 0.25}
+                interruption_opts={
+                    "min_words": 3,
+                    "enabled": False,
+                    "resume_false_interruption": False,
+                    "backchannel_boundary": 0.25,
+                }
             )
 
     session = create_session(actions)
@@ -690,8 +695,12 @@ async def test_update_interruption_options_mid_session(caplog: pytest.LogCapture
         await asyncio.wait_for(run_session(session, _RaiseMinWordsAgent()), timeout=SESSION_TIMEOUT)
 
     assert session.options.interruption["min_words"] == 3
+    # options resolved at startup are left alone, with a warning
+    assert session.options.interruption["enabled"] is True
+    assert session.options.interruption["resume_false_interruption"] is True
     assert session.options.interruption.get("backchannel_boundary") != 0.25
-    assert "interruption backchannel_boundary can't be changed" in caplog.text
+    for key in ("enabled", "resume_false_interruption", "backchannel_boundary"):
+        assert f"interruption {key} can't be changed" in caplog.text
     assert len(playback_finished_events) == 1
     assert playback_finished_events[0].interrupted is True
     check_timestamp(playback_finished_events[0].playback_position, 4.0)
