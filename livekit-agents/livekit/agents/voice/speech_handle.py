@@ -341,7 +341,10 @@ class SpeechHandle:
         self._item_added_callbacks.discard(callback)
 
     def _played_out(self, text: str, playback_position: float) -> None:
-        if text:
+        from ..tts._provider_format import strip_all_markup
+
+        # the text keeps expressive markup for the chat context, the user doesn't hear it
+        if text := strip_all_markup(text):
             self._played_texts.append(text)
         self._playback_position += playback_position
 

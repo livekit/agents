@@ -6,6 +6,7 @@ import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -34,6 +35,8 @@ from livekit.agents import (
     UserStateChangedEvent,
     function_tool,
     inference,
+    llm,
+    utils,
     vad,
 )
 from livekit.agents.llm import (
@@ -59,6 +62,7 @@ from livekit.agents.voice.speech_handle import SpeechHandle
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM
 from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
@@ -691,6 +695,79 @@ async def test_interrupted_reply_reports_played_text() -> None:
     assert isinstance(message, ChatMessage)
     assert message.interrupted
     assert handle.played_text == message.text_content
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_played_text_leaves_out_expressive_markup(interrupted: bool) -> None:
+    reply = '<expr type="sound" label="laugh"/> Here is a long story for you ... the end.'
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm(reply)
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    if interrupted:
+        actions.add_user_speech(5.0, 6.0, "Stop!")
+
+    session = create_session(actions)
+    handles: list[SpeechHandle] = []
+    session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+
+    handle = handles[0]
+    assert handle.interrupted is interrupted
+    message = handle.chat_items[-1]
+    assert isinstance(message, ChatMessage)
+    if not interrupted:
+        # the chat context keeps the markup for the LLM
+        assert str(message.content[0]).startswith("<expr")
+    assert handle.played_text
+    assert "<expr" not in handle.played_text
+    assert "Here is a long story for you ... the end.".startswith(handle.played_text)
+    assert (handle.played_text == "Here is a long story for you ... the end.") is not interrupted
+
+
+async def test_played_text_skips_the_position_of_a_message_without_audio() -> None:
+    def _message(text: str, frames: list[rtc.AudioFrame]) -> llm.MessageGeneration:
+        text_ch = aio.Chan[str]()
+        text_ch.send_nowait(text)
+        text_ch.close()
+        audio_ch = aio.Chan[rtc.AudioFrame]()
+        for frame in frames:
+            audio_ch.send_nowait(frame)
+        audio_ch.close()
+        modalities = asyncio.Future[list[Literal["text", "audio"]]]()
+        modalities.set_result(["audio", "text"])
+        return llm.MessageGeneration(
+            message_id=utils.shortuuid("message_"),
+            text_stream=text_ch,
+            audio_stream=audio_ch,
+            modalities=modalities,
+        )
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="test"))
+        handles: list[SpeechHandle] = []
+        session.on("speech_created", lambda ev: handles.append(ev.speech_handle))
+
+        messages = aio.Chan[llm.MessageGeneration]()
+        # a provider can answer in text only, even with audio output
+        messages.send_nowait(_message("Hello.", [rtc.AudioFrame.create(24000, 1, 24000)]))
+        messages.send_nowait(_message("How can I help?", []))
+        messages.close()
+        functions = aio.Chan[llm.FunctionCall]()
+        functions.close()
+        model.active_session.emit(
+            "generation_created",
+            llm.GenerationCreatedEvent(
+                message_stream=messages, function_stream=functions, user_initiated=False
+            ),
+        )
+        await handles[0]
+
+        assert handles[0].played_text == "Hello. How can I help?"
+        assert handles[0].playback_position == pytest.approx(1.0)
 
 
 async def test_interruption_options() -> None:
