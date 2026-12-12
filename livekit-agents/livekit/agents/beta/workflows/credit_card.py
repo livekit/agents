@@ -423,6 +423,12 @@ class GetSecurityCodeTask(AgentTask[GetSecurityCodeResult]):
         return ctx.speech_handle.input_details.modality == "audio"
 
 
+def _two_digit_year(year: int) -> int:
+    # Callers say "2035" as often as "35" (the prompt itself lists "04/2025"), so the
+    # tool takes either form and stores the short one.
+    return year - 2000 if 2000 <= year <= 2099 else year
+
+
 class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
     def __init__(
         self,
@@ -488,7 +494,7 @@ class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
 
             Args:
                 expiration_month (int): The numerical expiration month of the card, example: '04' for April
-                expiration_year (int): The numerical expiration year of the card shortened to the last two digits, for example, '35' for 2035
+                expiration_year (int): The numerical expiration year of the card, two or four digits, for example, '35' or '2035'
             """
             return await self._update_expiration_date_impl(
                 context, expiration_month, expiration_year
@@ -499,6 +505,7 @@ class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
     async def _update_expiration_date_impl(
         self, context: RunContext, expiration_month: int, expiration_year: int
     ) -> str | None:
+        expiration_year = _two_digit_year(expiration_year)
         if not (1 <= expiration_month <= 12):
             return "The expiration month is invalid, ask the user to repeat the expiration month."
         elif not (0 <= expiration_year <= 99):
@@ -547,7 +554,7 @@ class GetExpirationDateTask(AgentTask[GetExpirationDateResult]):
             """
             if (
                 repeated_expiration_month != expiration_month
-                or repeated_expiration_year != expiration_year
+                or _two_digit_year(repeated_expiration_year) != expiration_year
             ):
                 return "The repeated expiration date does not match, ask the user to try again."
 
