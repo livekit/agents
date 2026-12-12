@@ -2,9 +2,9 @@
 
 A voice agent with a talking-head avatar you can swap mid-conversation.
 Pick a persona from the dropdown — Leila, Jess, a software engineer, a
-cat, a fox, or a Tavus face — and the agent's face, voice, and personality
-all change without dropping the call. Each persona picks its avatar
-provider (`provider="lemonslice"` or `provider="tavus"` in
+cat, a fox, a Tavus face, or an Atmee avatar — and the agent's face, voice,
+and personality all change without dropping the call. Each persona picks its
+avatar provider (`provider="lemonslice"`, `"tavus"` or `"atmee"` in
 [`personas.py`](./personas.py)), so you can switch providers mid-call too.
 
 Try it in the [LiveKit Playground](https://agents.livekit.io/?example=avatar).
@@ -30,10 +30,16 @@ Try it in the [LiveKit Playground](https://agents.livekit.io/?example=avatar).
   ~6 seconds each). They wave automatically when the session starts.
 - **Facial emotions** — for the **Tavus** persona, the LLM sets the
   face's emotion (happiness, sadness, surprise, …) via a `set_emotion`
-  tool call as the mood of the conversation changes.
+  tool call as the mood of the conversation changes. The **Atmee**
+  persona sets a warm face and a wave from app code when it starts.
+- **The avatar's own voice** — the **Atmee (own voice)** persona speaks
+  in the Atmee avatar's voice (`atmee.TTS`, text mode), and the LLM
+  directs the face with `<emotion:…>` and `<gesture:…>` tags that are
+  never spoken. Text mode needs a v2 avatar.
 - **LiveKit Inference** for STT + LLM (Deepgram Nova-3 + Gemini 3.5
-  Flash), Cartesia for TTS, [LemonSlice](https://lemonslice.com) or
-  [Tavus](https://tavus.io) for the avatar video.
+  Flash), Cartesia for TTS, [LemonSlice](https://lemonslice.com),
+  [Tavus](https://tavus.io) or [Atmee](https://www.atmee.ai) for the
+  avatar video.
 
 ## Running it locally
 
@@ -47,6 +53,11 @@ You'll need:
 - For the Tavus persona, a Tavus API key exported as `TAVUS_API_KEY`.
   Optionally set `TAVUS_FACE_ID` / `TAVUS_PAL_ID` (or `face_id` on the
   persona); otherwise the stock pal is used.
+- For the Atmee persona, an Atmee API key exported as `ATMEE_API_KEY`,
+  and the avatar to render as `ATMEE_AVATAR_ID` (or `avatar_id` on the
+  persona). Create one in the [Atmee studio](https://www.atmee.ai) or with
+  the plugin's
+  [`create_avatar.py`](../../livekit-plugins/livekit-plugins-atmee/examples/create_avatar.py).
 
 Then:
 
@@ -56,7 +67,8 @@ uv run agent.py dev
 ```
 
 Connect from any LiveKit client. The agent reads the starting persona
-from the job metadata (`{"set_avatar": "tavus"}` starts with Tavus);
+from the job metadata (`{"set_avatar": "tavus"}` starts with Tavus,
+`{"set_avatar": "atmee"}` or `"atmee_text"` with Atmee);
 if no metadata is sent it defaults to Leila.
 
 ## Adding or editing personas
