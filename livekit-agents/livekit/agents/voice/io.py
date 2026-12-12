@@ -4,6 +4,7 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -793,17 +794,27 @@ class AgentOutput:
         if sink is self._audio_sink:
             return
 
-        if self._audio_sink:
-            self._audio_sink.on_detached()
-
-        self._audio_sink = sink
-        self._audio_changed()
-
-        if self._audio_sink:
-            if self._audio_enabled:
-                self._audio_sink.on_attached()
-            else:
+        prev_audio = self._audio_sink
+        prev_tail = _audio_tail(prev_audio) if sink is not None else None
+        try:
+            if self._audio_sink:
                 self._audio_sink.on_detached()
+
+            self._audio_sink = sink
+            self._audio_changed()
+
+            if self._audio_sink:
+                if self._audio_enabled:
+                    self._audio_sink.on_attached()
+                else:
+                    self._audio_sink.on_detached()
+        finally:
+            if (
+                sink is not None
+                and self._audio_sink is sink
+                and (hook := _audio_output_bind_hook.get()) is not None
+            ):
+                hook(self, prev_audio, prev_tail, sink)
 
     def replace_audio_tail(self, sink: AudioOutput) -> None:
         """Switch the tail sink at the bottom of the chain, keeping wrappers attached.
@@ -818,7 +829,18 @@ class AgentOutput:
         cur = self._audio_sink
         while cur is not None:
             if isinstance(cur, _AudioSinkProxy):
-                cur.set_next_in_chain(sink)
+                if cur.next_in_chain is sink:
+                    return
+                prev_audio = self._audio_sink
+                prev_tail = cur.next_in_chain
+                try:
+                    cur.set_next_in_chain(sink)
+                finally:
+                    if (
+                        cur.next_in_chain is sink
+                        and (hook := _audio_output_bind_hook.get()) is not None
+                    ):
+                        hook(self, prev_audio, prev_tail, sink)
                 return
             cur = cur.next_in_chain
         self.audio = sink
@@ -843,3 +865,22 @@ class AgentOutput:
                 self._transcription_sink.on_attached()
             else:
                 self._transcription_sink.on_detached()
+
+
+def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
+    seen: set[int] = set()
+    while isinstance(output, AudioOutput) and id(output) not in seen:
+        seen.add(id(output))
+        next_sink = output.next_in_chain
+        if not isinstance(next_sink, AudioOutput):
+            break
+        output = next_sink
+    return output
+
+
+_AudioOutputBindHook = Callable[
+    [AgentOutput, AudioOutput | None, AudioOutput | None, AudioOutput], None
+]
+_audio_output_bind_hook: ContextVar[_AudioOutputBindHook | None] = ContextVar(
+    "_audio_output_bind_hook", default=None
+)
