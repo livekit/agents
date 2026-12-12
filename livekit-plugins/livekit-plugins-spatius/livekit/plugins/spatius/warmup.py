@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import Literal
 
 from livekit.agents import JobProcess
 
@@ -61,7 +62,12 @@ _ENV_INGRESS_ENDPOINT = "SPATIUS_INGRESS_ENDPOINT"
 _AUTO_REGION = "auto"
 
 
-def prewarm(proc: JobProcess, *, prefetch_session_token: bool = True) -> None:
+def prewarm(
+    proc: JobProcess,
+    *,
+    model: Literal["prism", "spectrum"] = "prism",
+    prefetch_session_token: bool = True,
+) -> None:
     """Warm Spatius connection state for this job process.
 
     Pass to ``WorkerOptions(prewarm_fnc=...)``. Reads the same SPATIUS_*
@@ -73,6 +79,7 @@ def prewarm(proc: JobProcess, *, prefetch_session_token: bool = True) -> None:
 
     Args:
         proc: The job process being initialized.
+        model: The model used by AvatarSession.
         prefetch_session_token: Prefetch and cache a session token. Assumes the
             Spatius backend allows a token to back more than one session; pass
             False if tokens are single-use.
@@ -94,6 +101,7 @@ def prewarm(proc: JobProcess, *, prefetch_session_token: bool = True) -> None:
     try:
         result = asyncio.run(
             spatius.prewarm(
+                model=model,
                 app_id=app_id,
                 api_key=api_key or None,
                 region=os.getenv(_ENV_REGION, _AUTO_REGION),
