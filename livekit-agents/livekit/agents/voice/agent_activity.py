@@ -3526,9 +3526,10 @@ class AgentActivity(RecognitionHooks):
                 )
             except StopResponse:
                 hook_span.add_event("stop_response")
-                # A new turn may have started while the hook was running.
                 if turn_preemptive is not None and self._preemptive_generation is turn_preemptive:
-                    self._cancel_preemptive_generation()
+                    # A newer turn may already have a retry in _refused_preemptive_info.
+                    self._preemptive_generation = None
+                    turn_preemptive.speech_handle._cancel()
                 return
             except Exception as e:
                 # the message may quote the transcript: honour the session's redaction too
