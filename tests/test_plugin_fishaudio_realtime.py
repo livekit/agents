@@ -882,7 +882,7 @@ async def test_fatal_error_of_a_held_reply_ends_the_session(open_session: Any) -
     assert raised.value.retryable is False
 
 
-async def test_interrupt_cancels_a_generate_reply_waiting_on_a_held_reply(
+async def test_interrupt_ends_a_generate_reply_waiting_on_a_held_reply(
     open_session: Any,
 ) -> None:
     session = open_session()
@@ -900,8 +900,13 @@ async def test_interrupt_cancels_a_generate_reply_waiting_on_a_held_reply(
     }
     _server_event(session, {"type": "response.created", "event_id": "evt", "response": created})
     session.interrupt()
+    await asyncio.sleep(0)
 
-    assert reply.cancelled()
+    with pytest.raises(llm.RealtimeError):
+        reply.result()
+    # one cancel: a second, with no response id, could cut a reply requested since
+    assert [event["type"] for event in _queued(session)] == ["response.cancel"]
+    assert session._discarded_event_ids == set()
 
 
 async def test_text_of_a_held_reply_is_held_too(open_session: Any) -> None:

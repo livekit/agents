@@ -385,10 +385,14 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             elif isinstance(event, ResponseCreatedEvent) and isinstance(
                 metadata := event.response.metadata, dict
             ):
-                # a generate_reply() waiting on it would otherwise time out
+                # a generate_reply() waiting on it would otherwise time out. Failing it rather
+                # than cancelling it keeps the base from sending a second response.cancel,
+                # which could cut a reply requested since
                 fut = self._response_created_futures.get(metadata.get("client_event_id") or "")
                 if fut is not None and not fut.done():
-                    fut.cancel()
+                    fut.set_exception(llm.RealtimeError("generate_reply interrupted"))
+                    # nothing may await it once the speech is interrupted
+                    fut.exception()
         for response_id in dropped:
             self._skips_tool_wait.pop(response_id, None)
         # the events still to come of an unfinished one are thrown away as they arrive
