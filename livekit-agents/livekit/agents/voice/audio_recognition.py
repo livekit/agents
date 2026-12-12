@@ -1364,6 +1364,15 @@ class AudioRecognition:
             self._final_transcript_received.set()
             if not transcript:
                 return
+            if not tokenize.basic.split_words(transcript, split_character=True):
+                # A final with no words, e.g. "." for a noise blip, would start a user turn,
+                # interrupt the agent and get a reply. It still replaces the interim.
+                self._audio_interim_transcript = ""
+                logger.debug(
+                    "ignoring final transcript without words",
+                    extra={"lk.pii.user_transcript": transcript},
+                )
+                return
 
             self._hooks.on_final_transcript(
                 ev,
