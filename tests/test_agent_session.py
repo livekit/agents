@@ -1354,30 +1354,6 @@ async def test_backchannel_boundary_suppresses_start_boundary_backchannel() -> N
         await _close_test_session(session)
 
 
-@pytest.mark.parametrize("interim", ["uh", None])
-async def test_final_without_words_withdraws_a_published_interim(interim: str | None) -> None:
-    """A wordless final closes an interim already shown as a caption, and only then."""
-    session = create_session(FakeActions())
-    hooks = _TestRecognitionHooks()
-    recognition = _recognition(session, turn_detection="stt", hooks=hooks)
-
-    try:
-        if interim is not None:
-            interim_ev = _final_transcript_event(text=interim, start_time=0.0, end_time=0.3)
-            interim_ev.type = SpeechEventType.INTERIM_TRANSCRIPT
-            recognition._process_stt_event(interim_ev)
-        recognition._process_stt_event(
-            _final_transcript_event(text=".", start_time=0.0, end_time=0.3)
-        )
-
-        assert hooks.final_transcripts == []
-        assert hooks.discarded_transcripts == ([] if interim is None else ["."])
-        assert recognition._audio_interim_transcript == ""
-        assert recognition._audio_transcript == ""
-    finally:
-        await _close_test_session(session)
-
-
 @pytest.mark.parametrize("has_vad_stream", [True, False])
 async def test_stt_eos_resets_vad(has_vad_stream: bool) -> None:
     """STT EOS flushes an active VAD stream in place, or recreates VAD when none is running."""
@@ -2650,7 +2626,6 @@ class _TestRecognitionHooks:
     def __init__(self) -> None:
         self.interruptions: list[inference.OverlappingSpeechEvent] = []
         self.final_transcripts: list[str] = []
-        self.discarded_transcripts: list[str] = []
         self.interruption_by_audio_activity_enabled = False
 
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None:
@@ -2674,9 +2649,6 @@ class _TestRecognitionHooks:
 
     def on_final_transcript(self, ev: SpeechEvent, *, speaking: bool | None = None) -> None:
         self.final_transcripts.append(ev.alternatives[0].text)
-
-    def on_transcript_discarded(self, ev: SpeechEvent) -> None:
-        self.discarded_transcripts.append(ev.alternatives[0].text)
 
     def on_end_of_turn(self, info: _EndOfTurnInfo) -> bool:
         return True
