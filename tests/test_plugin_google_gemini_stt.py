@@ -1520,3 +1520,257 @@ async def test_inferred_speech_closes_on_generation_complete_without_voice_activ
         stt.SpeechEventType.END_OF_SPEECH,
     ]
     assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["hello"]
+
+
+def _live_stt(**stt_kwargs: Any) -> STT:
+    with patch("livekit.plugins.google.beta.gemini_stt.Client"):
+        return STT(api_key="test-key", **stt_kwargs)
+
+
+def test_keyterms_are_supported_unless_word_options_forbid_them() -> None:
+    assert _live_stt().capabilities.keyterms
+    assert _unary_stt()[0].capabilities.keyterms
+    # gemini-transcribe-1 can't combine custom_vocabulary with word timestamps
+    assert not _unary_stt(word_timestamps=True)[0].capabilities.keyterms
+
+
+async def test_session_keyterms_merge_with_the_users_vocabulary() -> None:
+    google_stt = _live_stt(custom_vocabulary=["LiveKit", "Rehan"])
+    google_stt._update_session_keyterms(["Rehan", "Siren"])
+    assert google_stt._opts.custom_vocabulary == ["LiveKit", "Rehan", "Siren"]
+
+    google_stt.update_options(custom_vocabulary=["Pipecat"])
+    assert google_stt._opts.custom_vocabulary == ["Pipecat", "Rehan", "Siren"]
+
+    google_stt.update_options(custom_vocabulary=None)
+    google_stt._update_session_keyterms([])
+    assert google_stt._opts.custom_vocabulary is None
+
+
+async def test_vocabulary_is_capped_at_the_api_limit() -> None:
+    from livekit.plugins.google.beta.gemini_stt import MAX_CUSTOM_VOCABULARY
+
+    user = [f"user{i}" for i in range(10)]
+    google_stt = _live_stt(custom_vocabulary=user)
+    google_stt._update_session_keyterms([f"term{i}" for i in range(MAX_CUSTOM_VOCABULARY)])
+    merged = google_stt._opts.custom_vocabulary
+    assert merged is not None and len(merged) == MAX_CUSTOM_VOCABULARY
+    # the user's own terms are kept; it is session keyterms that are dropped
+    assert merged[:10] == user
+
+
+async def test_unary_request_carries_session_keyterms() -> None:
+    google_stt, mock_client = _unary_stt(custom_vocabulary=["LiveKit"])
+    mock_client.aio.interactions.create = AsyncMock(return_value=_interaction("hi", []))
+    google_stt._update_session_keyterms(["Siren"])
+    await google_stt.recognize([_frame()])
+    config = mock_client.aio.interactions.create.call_args.kwargs["generation_config"]
+    assert config["transcription_config"]["custom_vocabulary"] == ["LiveKit", "Siren"]
+
+
+async def test_word_options_still_refuse_a_vocabulary_update() -> None:
+    google_stt, _ = _unary_stt(word_timestamps=True)
+    with pytest.raises(ValueError):
+        google_stt.update_options(custom_vocabulary=["LiveKit"])
+    # the framework's keyterms are ignored with the usual warning, not sent
+    google_stt._update_session_keyterms(["Siren"])
+    assert google_stt._opts.custom_vocabulary is None
+
+
+def _bare_stream(**opts: Any):  # type: ignore[no-untyped-def]
+    from livekit.plugins.google.beta.gemini_stt import RecognizeStream
+
+    stream = RecognizeStream.__new__(RecognizeStream)
+    stream._opts = SimpleNamespace(
+        **{"language": "en-US", "custom_vocabulary": None, "mode": None, **opts}
+    )
+    stream._on_provider_progress = None
+    stream._reconnect_event = asyncio.Event()
+    stream._unreported_audio = 0.0
+    stream._document = ""
+    stream._event_ch = MagicMock()
+    return stream
+
+
+def _activity(kind: str) -> _Message:
+    from google.genai import types
+
+    return _Message(voice_activity=_VoiceActivity(getattr(types.VoiceActivityType, kind)))
+
+
+class _ScriptedSession:
+    """Yields scripted messages; a None entry waits until `go` is set."""
+
+    def __init__(self, script: list[_Message | None]) -> None:
+        self.script = script
+        self.go = asyncio.Event()
+
+    async def receive(self):  # type: ignore[no-untyped-def]
+        for message in self.script:
+            if message is None:
+                await self.go.wait()
+                self.go.clear()
+                continue
+            yield message
+
+
+async def _run_until_paused(stream, session: _ScriptedSession):  # type: ignore[no-untyped-def]
+    loop = asyncio.create_task(stream._receive_loop(session))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    return loop
+
+
+async def test_update_waits_for_speech_to_end_and_finalize() -> None:
+    stream = _bare_stream()
+    session = _ScriptedSession(
+        [
+            # Gemini heard speech start, but no transcript has arrived yet
+            _activity("ACTIVITY_START"),
+            None,
+            _Message(_ServerContent(interim_input_transcription=_Transcription("my name"))),
+            _Message(_ServerContent(input_transcription=_Transcription("my name is Rehan"))),
+            None,
+            _activity("ACTIVITY_END"),
+        ]
+    )
+    loop = await _run_until_paused(stream, session)
+
+    stream.update_options(custom_vocabulary=["Rehan"])
+    # reconnecting mid-speech would cut off the words being said
+    assert not stream._reconnect_event.is_set()
+
+    session.go.set()  # transcripts arrive; speech is still open until ACTIVITY_END
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not stream._reconnect_event.is_set()
+    assert stream._opts.custom_vocabulary is None
+
+    session.go.set()
+    await loop
+    assert stream._reconnect_event.is_set()
+    assert stream._opts.custom_vocabulary == ["Rehan"]
+
+
+async def test_update_waits_for_a_final_that_comes_after_speech_ends() -> None:
+    stream = _bare_stream()
+    session = _ScriptedSession(
+        [
+            _activity("ACTIVITY_START"),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("my name"))),
+            _activity("ACTIVITY_END"),
+            None,
+            _Message(_ServerContent(input_transcription=_Transcription("my name is Rehan"))),
+        ]
+    )
+    loop = await _run_until_paused(stream, session)
+
+    stream.update_options(custom_vocabulary=["Rehan"])
+    # speech ended, but its final transcript is still due
+    assert not stream._reconnect_event.is_set()
+
+    session.go.set()
+    await loop
+    assert stream._reconnect_event.is_set()
+
+
+async def test_update_between_turns_reconnects_at_once() -> None:
+    stream = _bare_stream()
+    stream.update_options(custom_vocabulary=["Rehan"])
+    assert stream._reconnect_event.is_set()
+    assert stream._opts.custom_vocabulary == ["Rehan"]
+
+
+async def test_smart_mode_keeps_its_document_rather_than_reconnect() -> None:
+    stream = _bare_stream(mode="smart")
+    stream.update_options(custom_vocabulary=["Rehan"])
+    assert not stream._reconnect_event.is_set()
+
+
+async def test_open_stream_reconnects_with_the_new_vocabulary(monkeypatch) -> None:
+    from livekit.plugins.google.beta.gemini_stt import RecognizeStream
+
+    google_stt = _live_stt(custom_vocabulary=["LiveKit"])
+    sent: list[list[str] | None] = []
+
+    async def run_session(self, config):  # type: ignore[no-untyped-def]
+        sent.append(config.input_audio_transcription.custom_vocabulary)
+        if len(sent) == 1:
+            google_stt._update_session_keyterms(["Siren"])
+            assert self._reconnect_event.is_set()
+            return True
+        return False
+
+    monkeypatch.setattr(RecognizeStream, "_run_session", run_session)
+    stream = google_stt.stream()
+    stream.end_input()
+    _ = [event async for event in stream]
+
+    assert sent == [["LiveKit"], ["LiveKit", "Siren"]]
+
+
+async def test_keyterm_update_mid_speech_keeps_the_whole_sentence() -> None:
+    """Drives the real connection runner: a keyterm update while the user is speaking
+    reconnects only after their final transcript, so no speech is lost."""
+    from google.genai import types
+
+    keyterms_sent = asyncio.Event()
+    first_turn = [
+        _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+        None,  # wait for the keyterm update
+        _Message(_ServerContent(interim_input_transcription=_Transcription("my name"))),
+        _Message(_ServerContent(input_transcription=_Transcription("my name is Rehan"))),
+        _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+    ]
+    configs: list[Any] = []
+
+    def connect(*, model: str, config: Any):  # type: ignore[no-untyped-def]
+        configs.append(config)
+        session = AsyncMock()
+        first = len(configs) == 1
+        calls = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal calls
+            calls += 1
+            if first and calls == 1:
+                for message in first_turn:
+                    if message is None:
+                        await keyterms_sent.wait()
+                        continue
+                    yield message
+                await asyncio.Future()  # the reconnect ends this session
+            elif not first and calls == 1:
+                yield _Message(_ServerContent(turn_complete=True))
+            else:
+                await asyncio.Future()
+
+        session.receive = MagicMock(side_effect=receive)
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=session)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        return cm
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        client_cls.return_value.aio.live.connect = MagicMock(side_effect=connect)
+        google_stt = STT(api_key="test-key")
+        stream = google_stt.stream()
+        stream.push_frame(_frame())
+
+        async def update_when_speaking() -> None:
+            while not getattr(stream, "_speaking", False):
+                await asyncio.sleep(0.01)
+            google_stt._update_session_keyterms(["Rehan"])
+            keyterms_sent.set()
+            # the final arrives in the first session; end input once the reconnect started
+            while len(configs) < 2:
+                await asyncio.sleep(0.01)
+            stream.end_input()
+
+        updater = asyncio.create_task(update_when_speaking())
+        events = [event async for event in stream]
+        await updater
+
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["my name is Rehan"]
+    vocabularies = [c.input_audio_transcription.custom_vocabulary for c in configs]
+    assert vocabularies == [None, ["Rehan"]]
