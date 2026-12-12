@@ -66,7 +66,6 @@ from ._utils import (
 )
 from .log import logger
 
-KEEPALIVE_INTERVAL = 30.0
 # Reson8 answers a flush in well under 100ms when it has anything to say,
 # so this is a ceiling for the case where it has nothing and stays silent
 _FINAL_TURN_GRACE = 0.25
@@ -738,7 +737,7 @@ class SpeechStream(stt.RecognizeStream):
         connect = self._ensure_session().ws_connect(
             url,
             headers={**auth_headers(self._api_key), **integration_headers()},
-            heartbeat=KEEPALIVE_INTERVAL,
+            autoping=False,  # WebSocketMonitor in recv_task notices a dead connection
         )
 
         try:
@@ -787,8 +786,19 @@ class SpeechStream(stt.RecognizeStream):
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                try:
+                    msg = await monitor.receive()
+                except WebSocketCloseError:
+                    raise
+                except APIConnectionError as e:
+                    # name the cause without chaining it, like the other errors here
+                    raise APIConnectionError(
+                        f"Reson8 connection lost ({type(e.__cause__).__name__})"
+                    ) from None
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
@@ -809,11 +819,6 @@ class SpeechStream(stt.RecognizeStream):
                     raise APIConnectionError(
                         f"Reson8 connection closed unexpectedly (code={ws.close_code})"
                     )
-
-                if msg.type is aiohttp.WSMsgType.ERROR:
-                    raise APIConnectionError(
-                        f"Reson8 connection failed ({type(msg.data).__name__})"
-                    ) from None
 
                 if msg.type is not aiohttp.WSMsgType.TEXT:
                     continue
