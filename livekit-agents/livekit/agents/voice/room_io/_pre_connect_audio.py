@@ -53,8 +53,8 @@ class PreConnectAudioHandler:
             self._room.register_byte_stream_handler(PRE_CONNECT_AUDIO_BUFFER_STREAM, _handler)
         except ValueError:
             logger.warning(
-                f"pre-connect audio handler for {PRE_CONNECT_AUDIO_BUFFER_STREAM} "
-                "already registered, ignoring"
+                "pre-connect audio handler already exists; skipping registration",
+                extra={"topic": PRE_CONNECT_AUDIO_BUFFER_STREAM},
             )
 
     async def aclose(self) -> None:
@@ -66,7 +66,7 @@ class PreConnectAudioHandler:
         if self._registered_after_connect:
             logger.warning(
                 "pre-connect audio handler registered after room connection, "
-                "start RoomIO before ctx.connect() to ensure seamless audio buffer.",
+                "start RoomIO before ctx.connect() to ensure seamless audio buffer",
                 extra={"track_id": track_id},
             )
 

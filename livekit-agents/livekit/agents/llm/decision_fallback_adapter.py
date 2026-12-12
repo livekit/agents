@@ -4,11 +4,13 @@ import asyncio
 import copy
 import dataclasses
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from opentelemetry import trace
+
+from livekit import rtc
 
 from .._exceptions import APIConnectionError, APIError
 from ..log import logger
@@ -93,10 +95,14 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
             retry_interval: Seconds between retries on the same model.
 
         Raises:
-            ValueError: If no model is given, or the models share no decision kind.
+            ValueError: If no model is given, a model does not take text input, or the
+                models share no decision kind.
         """
         if not models:
             raise ValueError("at least one decision model must be provided")
+        # the adapter only sends text, so an audio-only model could never answer
+        if any("text" not in model.capabilities.input_modalities for model in models):
+            raise ValueError("every decision model must take text input")
 
         # a decision has to be answerable by whichever model ends up serving it
         kinds = [
@@ -139,8 +145,9 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
     async def evaluate(
         self,
         *,
-        input: str | ChatContext,
+        input: NotGivenOr[str | ChatContext] = NOT_GIVEN,
         decisions: Mapping[str, Decision],
+        audio: rtc.AudioFrame | Sequence[rtc.AudioFrame] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> DecisionResponse:
@@ -150,6 +157,7 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
             input: Text to evaluate, sent as-is, or a conversation converted to a
                 transcript of user and assistant text.
             decisions: Decisions keyed by name.
+            audio: Not supported; the adapter only takes text input.
             conn_options: The adapter's ``attempt_timeout``, ``max_retry_per_model`` and
                 ``retry_interval`` replace the retry and timeout settings given here.
             extra_headers: Headers sent with every attempt on every model, and with a
@@ -160,6 +168,10 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         """
         definitions = copy.deepcopy(dict(decisions))
         _validate_decisions(definitions, capabilities=self.capabilities)
+        if audio is not None:
+            raise ValueError("decision model does not support audio input")
+        if not isinstance(input, (str, ChatContext)):
+            raise ValueError("decision input is required without audio")
         if not definitions:
             # no request is made, so this must not count as a model answering
             return DecisionResponse(results={}, model=self.model, provider=self.provider)
@@ -185,13 +197,14 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         started = time.perf_counter()
         span = trace.get_current_span()
 
         all_failed = not any(status.available for status in self._status)
         if all_failed:
-            logger.error("all decision models are unavailable, retrying..")
+            logger.error("all decision models are unavailable, retrying")
 
         for i, (model, status) in enumerate(zip(self._models, self._status, strict=True)):
             if status.available or all_failed:
@@ -205,11 +218,14 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                     )
                 except APIError as e:
                     logger.warning(
-                        "%s failed, switching to next decision model: %s", _name(model), e
+                        "decision model failed; switching to next model",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
                     )
                 except Exception:
                     logger.exception(
-                        f"{_name(model)} unexpected error, switching to next decision model"
+                        "decision model failed; switching to the next model",
+                        extra={"model": _name(model)},
                     )
                 else:
                     self._set_available(model, status, True)
@@ -275,9 +291,13 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                         extra_headers=extra_headers,
                     )
                 except Exception as e:
-                    logger.debug("%s recovery attempt failed: %s", _name(model), e)
+                    logger.debug(
+                        "decision model recovery attempt failed",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
+                    )
                     return
-            logger.info(f"{_name(model)} recovered")
+            logger.info("decision model recovered", extra={"model": _name(model)})
             self._set_available(model, status, True)
 
         status.recovering_task = asyncio.create_task(_recover())

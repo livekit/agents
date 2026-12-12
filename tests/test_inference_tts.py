@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -311,6 +312,84 @@ def test_session_create_maps_fallback_models_exactly(
     }
 
 
+@pytest.mark.parametrize(
+    "model", ["google/gemini-3.8-flash-tts", "google/gemini-3.8-flash-lite-tts"]
+)
+def test_session_create_sends_gemini_style_as_extra(model: str) -> None:
+    tts = _make_tts(model, voice="Kore", extra_kwargs={"style": "calm and warm"})
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["model"] == model
+    assert payload["voice"] == "Kore"
+    assert payload["extra"] == {"style": "calm and warm"}
+
+
+def test_session_create_sends_rime_custom_lexicon_as_extra() -> None:
+    extra = {"custom_lexicon": [{"spelling": "Aoife", "pronunciation": '" i . f @'}]}
+    tts = _make_tts(
+        "rime/coda",
+        extra_kwargs=extra,
+        fallback=FallbackModel(model="rime/coda", voice="", extra_kwargs=extra),
+    )
+
+    payload = _build_session_create_payload(tts._opts)
+
+    assert payload["extra"] == extra
+    assert payload["fallback"]["models"][0]["extra"] == extra
+
+
+@pytest.mark.parametrize(
+    ("model", "key"),
+    [
+        ("google/gemini-3.8-flash-tts", "gemini"),
+        ("google/gemini-3.8-flash-lite-tts", "gemini"),
+        ("google/some-future-tts", ""),
+    ],
+)
+def test_gemini_models_use_the_gemini_markup(model: str, key: str) -> None:
+    assert _make_tts(model).markup._provider_key() == key
+
+
+async def test_gemini_expression_markers_ride_each_transcripts_style() -> None:
+    tts = _make_tts("google/gemini-3.8-flash-tts", extra_kwargs={"style": "warm"})
+    tts._set_expressive(True)
+    websocket = _FakeWebSocket(
+        [{"type": "session.created", "session_id": "s"}, _AUDIO, {"type": "done"}]
+    )
+    tts._pool = _FakePool(websocket)  # type: ignore[assignment]
+
+    async with tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=1.0)) as stream:
+        stream.push_text(
+            '<expr type="expression" label="thoughtful"/> <expr type="sound" label="chuckle"/>'
+            " Sienna? Okay. Let me check. "
+            '<expr type="expression" label="wistful"/> What is on your mind?'
+        )
+        stream.end_input()
+        _ = [event async for event in stream]
+
+    packets = [p for p in websocket.sent if p["type"] == "input_transcript"]
+    # the marker leaves the words; the inline sound stays, lowered to Gemini's tag
+    assert [(p["transcript"], p["extra"]) for p in packets] == [
+        ("<chuckle> Sienna? Okay. Let me check. ", {"style": "warm, thoughtful"}),
+        ("What is on your mind? ", {"style": "warm, wistful"}),
+    ]
+
+
+def test_gemini_packets_clear_the_style_on_an_unmarked_span() -> None:
+    packets = inference_tts._gemini_packets('Hi. <expr type="expression" label="sad"/> Sorry.', {})
+    # the gateway keeps the last style sent, so the span without a marker names it empty
+    assert packets == [("Hi.", {"style": ""}), ("Sorry.", {"style": "sad"})]
+
+
+def test_gemini_packets_keep_the_base_style_when_a_marker_would_overflow() -> None:
+    base = "x" * 995
+    packets = inference_tts._gemini_packets(
+        '<expr type="expression" label="cheerful"/> Hello.', {"style": base}
+    )
+    assert packets == [("Hello.", {"style": base})]
+
+
 def _fallback_notice(**overrides: Any) -> dict[str, Any]:
     return {
         "type": "fallback_activated",
@@ -370,6 +449,7 @@ async def test_emits_fallback_activated_event(
 async def test_malformed_fallback_notice_does_not_interrupt_audio(
     missing_field: str | None,
     overrides: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     notice = _fallback_notice(**overrides)
     if missing_field is not None:
@@ -378,10 +458,89 @@ async def test_malformed_fallback_notice_does_not_interrupt_audio(
     fallback_events: list[FallbackActivatedEvent] = []
     tts.on("fallback_activated", fallback_events.append)
 
-    audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
 
     assert fallback_events == []
     assert audio_events
+    fallback_logs = [r for r in caplog.records if "fallback" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in fallback_logs] == [
+        (logging.WARNING, "ignoring invalid fallback activation notice")
+    ]
+
+
+def _fallback_log_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("LiveKit Inference TTS:")]
+
+
+async def test_system_default_fallback_logs_warning_with_docs_link(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tts = _make_tts()
+    fallback_events: list[FallbackActivatedEvent] = []
+    logged_before_emit: list[bool] = []
+
+    def _on_fallback(event: FallbackActivatedEvent) -> None:
+        logged_before_emit.append(bool(_fallback_log_records(caplog)))
+        fallback_events.append(event)
+
+    tts.on("fallback_activated", _on_fallback)
+
+    notice = _fallback_notice(fallback_type="system_default", cause="timeout")
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+
+    assert audio_events
+    assert fallback_events == [
+        FallbackActivatedEvent(
+            session_id="s",
+            fallback_type="system_default",
+            provider="deepgram",
+            model="deepgram/aura-2",
+            voice="asteria",
+            cause="timeout",
+        )
+    ]
+    assert logged_before_emit == [True]
+
+    records = _fallback_log_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "(deepgram/aura-2, cause: timeout)" in message
+    assert "deepgram/deepgram" not in message
+    assert "cause: timeout" in message
+    assert "https://docs.livekit.io/agents/logic/fallback-strategies/#inference" in message
+    assert record.session_id == "s"  # type: ignore[attr-defined]
+    assert record.provider == "deepgram"  # type: ignore[attr-defined]
+    assert record.model == "deepgram/aura-2"  # type: ignore[attr-defined]
+    assert record.voice == "asteria"  # type: ignore[attr-defined]
+    assert record.cause == "timeout"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("fallback_type", ["fallback", "future_type"])
+async def test_fallback_logs_info_without_docs_link(
+    fallback_type: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tts = _make_tts()
+    fallback_events: list[FallbackActivatedEvent] = []
+    tts.on("fallback_activated", fallback_events.append)
+
+    notice = _fallback_notice(fallback_type=fallback_type)
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+
+    assert len(fallback_events) == 1
+    records = _fallback_log_records(caplog)
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (
+            logging.INFO,
+            "LiveKit Inference TTS: fallback model deepgram/aura-2 is serving "
+            "this turn (cause: provider_error).",
+        )
+    ]
+    assert "http" not in records[0].getMessage()
 
 
 async def test_unknown_gateway_message_remains_harmless() -> None:
@@ -492,6 +651,41 @@ async def test_inference_tts_streams_words_for_plain_gradium_speech(
         expected = (
             ["Hello, ", "how ", "are ", "you? "] if stream_words else ["Hello, how are you? "]
         )
+        assert packets == expected
+    finally:
+        await tts.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # "1 234,56 €" groups the digits with U+202F and keeps the currency attached with
+        # U+00A0; the first chunk ends right after a no-break space
+        (
+            ["Votre solde est de 1\u202f", "234,56\u00a0€."],
+            ["Votre ", "solde ", "est ", "de ", "1\u202f234,56\u00a0€. "],
+        ),
+        # a CJK reply has no spaces between words, so it streams by clause
+        (["你好，", "世界。"], ["你好， ", "世界。 "]),
+    ],
+)
+async def test_inference_tts_streams_gradium_words_as_written(
+    chunks: list[str], expected: list[str]
+) -> None:
+    gateway = _Gateway()
+    tts = _make_tts("gradium/default", http_session=gateway)
+    try:
+        async with tts.stream() as stream:
+            for chunk in chunks:
+                stream.push_text(chunk)
+            stream.end_input()
+            _ = [event async for event in stream]
+        packets = [
+            event["transcript"]
+            for event in gateway.sockets[0].sent
+            if event["type"] == "input_transcript"
+        ]
         assert packets == expected
     finally:
         await tts.aclose()

@@ -41,6 +41,9 @@ from .log import log_server_message, logger
 from .models import LogLevel
 
 SUPPORTED_SAMPLE_RATE = 48000
+# The rate is named rather than left to the server: a bare "pcm" is the model's own rate,
+# which is not 48 kHz on every server (a self-hosted Phonon server speaks at 24 kHz).
+OUTPUT_FORMAT = f"pcm_{SUPPORTED_SAMPLE_RATE}"
 # Catalog voice "Everly" (en-us), used when neither `voice` nor `voice_id` is given.
 DEFAULT_VOICE_ID = "vjFyp2BcCyTlUmYb"
 
@@ -285,7 +288,7 @@ class ChunkedStream(tts.ChunkedStream):
                 setup_msg: dict[str, Any] = {
                     "type": "setup",
                     "model_name": self._model_name,
-                    "output_format": "pcm",
+                    "output_format": OUTPUT_FORMAT,
                 }
                 if self._opts.voice is not None:
                     setup_msg["voice"] = self._opts.voice
@@ -336,7 +339,10 @@ class ChunkedStream(tts.ChunkedStream):
                         elif type_ == "log":
                             log_server_message(msg_data)
                         else:
-                            logger.warning(f"unknown message type: {type_}")
+                            logger.debug(
+                                "ignored an unknown Gradium message",
+                                extra={"lk.pii.message_type": type_},
+                            )
                 output_emitter.flush()
 
         except asyncio.TimeoutError:
@@ -419,7 +425,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             setup_msg: dict[str, Any] = {
                 "type": "setup",
                 "model_name": self._tts._model_name,
-                "output_format": "pcm",
+                "output_format": OUTPUT_FORMAT,
             }
             if self._opts.voice is not None:
                 setup_msg["voice"] = self._opts.voice
@@ -477,7 +483,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     elif type_ == "log":
                         log_server_message(msg_data)
                     else:
-                        logger.warning(f"unknown message type: {type_}")
+                        logger.debug(
+                            "ignored an unknown Gradium message",
+                            extra={"lk.pii.message_type": type_},
+                        )
 
         async with await self._tts._connect_ws(self._conn_options.timeout) as ws:
             tasks = [

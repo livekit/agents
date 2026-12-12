@@ -1,5 +1,8 @@
 [tool.uv]
 constraint-dependencies = ['onnxruntime<1.24; python_version < "3.11"']
+# orjson has unpatched CVEs (https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
+# meteorjson[orjson], a dependency of livekit-plugins-langchain, serves `import orjson` instead.
+exclude-dependencies = ["orjson"]
 default-groups = ["dev", "typing"]
 # Universal resolution only checks that a wheel exists for the Python version.
 # A release that publishes wheels for one platform and no sdist (bithuman 2.12.2
@@ -13,6 +16,7 @@ required-environments = [
 
 [tool.uv.sources]
 livekit-agents = { workspace = true }
+livekit-plugins-aircaps = { workspace = true }
 livekit-plugins-anam = { workspace = true }
 livekit-plugins-anthropic = { workspace = true }
 livekit-plugins-assemblyai = { workspace = true }
@@ -34,6 +38,7 @@ livekit-plugins-clova = { workspace = true }
 livekit-plugins-deepgram = { workspace = true }
 livekit-plugins-elevenlabs = { workspace = true }
 livekit-plugins-fal = { workspace = true }
+livekit-plugins-finesse = { workspace = true }
 livekit-plugins-fireworksai = { workspace = true }
 livekit-plugins-fishaudio = { workspace = true }
 livekit-plugins-gladia = { workspace = true }
@@ -81,13 +86,14 @@ livekit-plugins-soniox = { workspace = true }
 livekit-plugins-speechify = { workspace = true }
 livekit-plugins-browser = { workspace = true }
 livekit-plugins-speechmatics = { workspace = true }
+livekit-plugins-spatialreal-ai = { workspace = true }
+livekit-plugins-stepfun = { workspace = true }
 livekit-plugins-spatius = { workspace = true }
 livekit-plugins-spitch = { workspace = true }
 livekit-plugins-synthesia = { workspace = true }
 livekit-plugins-tavus = { workspace = true }
 livekit-plugins-telnyx = { workspace = true }
 livekit-plugins-thunderphone = { workspace = true }
-livekit-plugins-trugen = { workspace = true }
 livekit-plugins-turn-detector = { workspace = true }
 livekit-plugins-typesafe = { workspace = true }
 livekit-plugins-ultravox = { workspace = true }

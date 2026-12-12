@@ -49,6 +49,7 @@ _SOFT_CAPABILITIES = (
     "user_transcription",
     "manual_function_calls",
     "auto_tool_reply_generation",
+    "eager_tool_outputs",
     "mutable_chat_context",
     "mutable_instructions",
     "mutable_tools",
@@ -225,6 +226,16 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             child.off(extra_event, forwarder)
         child.off("error", self._on_child_error)
 
+    async def _close_child(self, child: RealtimeSession) -> None:
+        self._unbind(child)
+        # a child can report usage (session duration) as it closes, so keep metrics attached
+        metrics_forwarder = self._forwarders["metrics_collected"]
+        child.on("metrics_collected", metrics_forwarder)
+        try:
+            await child.aclose()
+        finally:
+            child.off("metrics_collected", metrics_forwarder)
+
     def on(
         self,
         event: EventTypes | str,
@@ -348,18 +359,16 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                     return None
                 except Exception as e:
                     logger.exception("failed to start realtime model on swap, trying next")
-                    self._unbind(self._active)
                     with contextlib.suppress(Exception):
-                        await self._active.aclose()
+                        await self._close_child(self._active)
                     self._set_available(index, False)
                     return e
 
             self._swapping = True
             try:
                 # close the old child; best-effort since the provider may already be dead
-                self._unbind(self._active)
                 with contextlib.suppress(Exception):
-                    await self._active.aclose()
+                    await self._close_child(self._active)
 
                 # cascade to further models if one fails to start
                 error = await _bring_up(target_index)
@@ -394,7 +403,9 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                 was_speaking
                 and self._adapter._regenerate_on_swap
                 and self._agent_session is not None
-                and self._agent_session.amd is None
+                and not (
+                    (turn_hooks := self._agent_session._turn_hooks) and turn_hooks.gates_replies
+                )
             ):
                 self._agent_session.generate_reply()
 
@@ -428,6 +439,9 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
     async def update_tools(self, tools: list[Tool]) -> None:
         self._tools = tools
         await self._active.update_tools(tools)
+
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        await self._active._send_unheard_results_note(chat_ctx, note)
 
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None:
         self._tool_choice = tool_choice
@@ -496,5 +510,4 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
         # cancel an in-flight swap first, else its fresh child would leak past aclose
         if self._swap_task is not None:
             await aio.cancel_and_wait(self._swap_task)
-        self._unbind(self._active)
-        await self._active.aclose()
+        await self._close_child(self._active)

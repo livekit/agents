@@ -26,6 +26,7 @@ from livekit.agents.llm.delegation import (
 from livekit.agents.log import logger
 from livekit.agents.metrics import LLMMetrics, RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -174,6 +175,7 @@ class _LiveOptions:
     decisions: DecisionsOptions
     triggers: list[DecisionsTrigger] | None
     delegation_recovery: llm.DelegationDetectionOptions | None
+    resend_unheard_results: bool
     service_tier: types.ServiceTier | None
     api_key: str | None
     base_url: str
@@ -196,6 +198,7 @@ class GPTLiveModel(llm.DuplexModel):
         decisions_options: NotGivenOr[DecisionsOptions] = NOT_GIVEN,
         triggers: NotGivenOr[list[DecisionsTrigger]] = NOT_GIVEN,
         delegation_recovery: bool | llm.DelegationDetectionOptions = False,
+        resend_unheard_results: bool = False,
         service_tier: NotGivenOr[types.ServiceTier] = NOT_GIVEN,
         api_key: str | None = None,
         base_url: NotGivenOr[str] = NOT_GIVEN,
@@ -224,6 +227,10 @@ class GPTLiveModel(llm.DuplexModel):
                 starts the delegation itself. ``True`` uses :class:`~livekit.agents.llm.
                 DelegationDetector` on LiveKit Inference; a dict sets the detector or the grace
                 period. Off by default, since it costs a model call per undelegated turn.
+            resend_unheard_results: Resend results the caller did not hear. When the caller
+                cuts off or speaks over the speech telling them, or the model answers the caller
+                first, the results go back to the model as commentary, until a speech after them
+                plays out.
             service_tier: Processing tier the session runs under, sent as the
                 ``OpenAI-Service-Tier`` header on the connection, for example ``ultrafast``.
                 Unset leaves the header off, and the account's default applies.
@@ -243,6 +250,8 @@ class GPTLiveModel(llm.DuplexModel):
                 user_transcription=True,
                 # the model continues on its own once every tool result reaches the backend
                 auto_tool_reply_generation=True,
+                # the backend takes each result as it comes and continues once every call has one
+                eager_tool_outputs=True,
                 mutable_chat_context=False,
                 mutable_instructions=False,
                 # tools live on the backend model, and a client delegation has none
@@ -322,6 +331,7 @@ class GPTLiveModel(llm.DuplexModel):
             decisions=decisions,
             triggers=triggers if is_given(triggers) else None,
             delegation_recovery=recovery,
+            resend_unheard_results=resend_unheard_results,
             service_tier=service_tier if is_given(service_tier) else None,
             api_key=api_key,
             base_url=resolved_base_url,
@@ -349,6 +359,7 @@ class GPTLiveModel(llm.DuplexModel):
         decisions_options: NotGivenOr[DecisionsOptions] = NOT_GIVEN,
         triggers: NotGivenOr[list[DecisionsTrigger]] = NOT_GIVEN,
         delegation_recovery: bool | llm.DelegationDetectionOptions = False,
+        resend_unheard_results: bool = False,
         service_tier: NotGivenOr[types.ServiceTier] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
@@ -368,6 +379,7 @@ class GPTLiveModel(llm.DuplexModel):
             voice: Output voice, as in :class:`GPTLiveModel`.
             delegation: Where delegated work goes, as in :class:`GPTLiveModel`.
             delegation_recovery: As in :class:`GPTLiveModel`.
+            resend_unheard_results: As in :class:`GPTLiveModel`.
             responses_options: The backend Responses model under ``delegation="responses"``.
                 Its ``model`` is required, and names a deployment in the same resource.
             service_tier: Processing tier, as in :class:`GPTLiveModel`.
@@ -406,6 +418,7 @@ class GPTLiveModel(llm.DuplexModel):
             decisions_options=decisions_options,
             triggers=triggers,
             delegation_recovery=delegation_recovery,
+            resend_unheard_results=resend_unheard_results,
             service_tier=service_tier,
             api_key=api_key,
             base_url=endpoint if endpoint is not None else NOT_GIVEN,
@@ -688,9 +701,12 @@ class GPTLiveSession(
                         self._emit_error(e, recoverable=True)
                         interval = self._opts.conn_options._interval_for_retry(self._num_retries)
                         logger.warning(
-                            f"{self._live_model._provider_label} connection failed, "
-                            f"retrying in {interval}s",
+                            "realtime provider connection failed; retrying",
                             exc_info=e,
+                            extra={
+                                "provider": self._live_model._provider_label,
+                                "retry_interval_s": interval,
+                            },
                         )
                         await asyncio.sleep(interval)
                     self._num_retries += 1
@@ -1010,7 +1026,10 @@ class GPTLiveSession(
                 )
             )
             if role == "user":
-                self.emit("input_speech_started", llm.InputSpeechStartedEvent())
+                self.emit(
+                    "input_speech_started",
+                    llm.InputSpeechStartedEvent(started_at=speech.started_at),
+                )
         if role == "assistant" and (user := self._speech.get("user")) is not None:
             # the model's transcript reaching past the caller's pause ends their replied turn: it
             # runs behind the caller's, so their words from before it have arrived already
@@ -1243,7 +1262,7 @@ class GPTLiveSession(
                 extra={
                     "type": event.type,
                     "delegation_id": d_id,
-                    "lk.pii.error": response.error if response else None,
+                    ATTR_LK_ERROR: response.error if response else None,
                     "lk.pii.incomplete_details": response.incomplete_details if response else None,
                 },
             )
@@ -1364,7 +1383,7 @@ class GPTLiveSession(
             self._continuation_request_id = None
         logger.error(
             "gpt-live returned an error",
-            extra={"lk.pii.error": error.model_dump(exclude_none=True)},
+            extra={ATTR_LK_ERROR: error.model_dump(exclude_none=True)},
         )
         recoverable = not self._is_fatal_error(error)
         api_error = APIError(
@@ -1617,7 +1636,7 @@ class GPTLiveSession(
                 logger.warning(
                     "a tool result wants no reply, but GPT Live will answer it anyway: the "
                     "backend has no way to close a call without a spoken continuation, and an "
-                    "unanswered call holds every later tool call. Continuing regardless.",
+                    "unanswered call holds every later tool call. Continuing regardless",
                     extra={"functions": silenced},
                 )
             self._backend_response_pending = True
@@ -1626,6 +1645,14 @@ class GPTLiveSession(
         # TODO: under client delegation, answer a GPTLiveDelegation handled as a tool call with
         # append_commentary(output, delegation_id=...) here; nothing reaches the model for it yet
         # A manual call to append_commentary() is the only way to answer a GPTLiveDelegation for now
+
+    def _send_unheard_results_note(self, note: str) -> None:
+        if not self._opts.resend_unheard_results:
+            return
+        logger.info(
+            "gpt-live resending results the caller did not hear", extra={"lk.pii.text": note}
+        )
+        self.append_commentary(note)
 
     def _generate_reply(
         self,

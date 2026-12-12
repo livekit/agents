@@ -32,6 +32,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    MetaOptions,
     OpenAIOptions,
     SpeechStream,
     _keyterms_extra_for_model,
@@ -327,6 +328,9 @@ def test_carryover_reaches_only_fallback_instances_with_native_support() -> None
         ("openai/gpt-live-transcribe", True, 24000),
         ("openai/gpt-live-transcribe:en", True, 24000),
         ("openai", True, 24000),
+        ("microsoft/mai-transcribe-2-streaming", True, 16000),
+        ("microsoft/mai-transcribe-2-streaming:en", True, 16000),
+        ("microsoft", True, 16000),
         ("speechmatics/enhanced", True, 16000),
         ("speechmatics/linden-1", False, 16000),
         ("deepgram/nova-3", False, 16000),
@@ -362,7 +366,7 @@ def test_vad_is_dropped_for_models_that_end_turns_server_side(
 
     assert stt._vad is None
     assert not stt.capabilities.manual_flush
-    assert "`vad` will be ignored" in caplog.text
+    assert "ignoring vad because the model handles endpointing" in caplog.text
 
 
 def test_opted_in_assemblyai_can_use_session_turn_detection() -> None:
@@ -412,14 +416,14 @@ def test_an_explicit_refused_rate_is_kept_with_a_warning(caplog: pytest.LogCaptu
     with caplog.at_level(logging.WARNING):
         stt = _make_stt("openai/gpt-live-transcribe", sample_rate=16000)
     assert stt._opts.sample_rate == 16000
-    assert "takes audio only at 24000 Hz" in caplog.text
+    assert any(getattr(r, "expected_sample_rate_hz", None) == 24000 for r in caplog.records)
 
     caplog.clear()
     stt = _make_stt(sample_rate=16000)
     with caplog.at_level(logging.WARNING):
         stt.update_options(model="openai/gpt-live-transcribe")
     assert stt._opts.sample_rate == 16000
-    assert "takes audio only at 24000 Hz" in caplog.text
+    assert any(getattr(r, "expected_sample_rate_hz", None) == 24000 for r in caplog.records)
 
 
 def test_openai_keyterms_map_to_keywords() -> None:
@@ -432,6 +436,64 @@ def test_openai_keyterms_map_to_keywords() -> None:
         extra_kwargs={"keywords": "LiveKit"},
         session_keyterms=["LiveKit", "Aura"],
     ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_keyterms_map_to_keywords() -> None:
+    opts: MetaOptions = {"keywords": ["LiveKit"]}
+    stt = _make_stt("meta/muse-voice-transcribe-1.0", extra_kwargs=opts)
+    assert stt.capabilities.keyterms is True
+    assert _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keywords": ["LiveKit", "Aura"]}
+
+
+def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    merged = _keyterms_extra_for_model(
+        "meta/muse-voice-transcribe-1.0",
+        extra_kwargs={"keywords": configured},
+        session_keyterms=["product-0", "x" * 201, "Acme Support", "Overflow"],
+    )
+    # configured first and untouched; a duplicate and an over-long term are skipped;
+    # only one session term fits under the 1,000 cap
+    assert merged == {"keywords": [*configured, "Acme Support"]}
+
+
+def test_meta_dropped_session_keyterms_warn_with_counts_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+        )
+    assert caplog.text == ""  # silent unless asked
+
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": configured},
+            session_keyterms=["Acme Support", "Overflow"],
+            warn=True,
+        )
+    record = next(r for r in caplog.records if "dropped excess" in r.getMessage())
+    assert record.dropped_count == 1
+    assert record.session_keyterm_count == 2
+    assert "Overflow" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _keyterms_extra_for_model(
+            "meta/muse-voice-transcribe-1.0",
+            extra_kwargs={"keywords": ["Acme"]},
+            session_keyterms=["Acme", "Support"],
+            warn=True,
+        )
+    assert caplog.text == ""  # a duplicate of a configured keyword is not dropped
 
 
 # -- transcript events --
@@ -919,12 +981,14 @@ async def test_language_hint_reaches_session_create_only_where_usable(
     extra = gateway.messages("session.create")[0]["settings"]["extra"]
     if sent:
         assert extra["language_hint"] == ["en", "es"]
-        assert "removed `language_hint`" not in caplog.text
+        assert "removed language_hint" not in caplog.text
     else:
         assert "language_hint" not in extra
-        assert "removed `language_hint`" in caplog.text
-        assert "model 'deepgram/nova-3'" in caplog.text
-        assert "language is 'en'" in caplog.text
+        assert "removed language_hint" in caplog.text
+        [warning] = [r for r in caplog.records if "removed language_hint" in r.getMessage()]
+        assert warning.model == "deepgram/nova-3"
+        assert warning.language == "en"
+        assert warning.expected_language == "multi"
         # the suppressed send lives on the payload, never on the stored options
         assert stt._opts.extra_kwargs["language_hint"] == ["en", "es"]
 
@@ -950,7 +1014,7 @@ async def test_a_later_multi_mode_sends_the_hint_again(caplog: pytest.LogCapture
     assert "language_hint" not in first["settings"]["extra"]
     assert second["settings"]["language"] == "multi"
     assert second["settings"]["extra"]["language_hint"] == ["en", "es"]
-    assert caplog.text.count("removed `language_hint`") == 1
+    assert caplog.text.count("removed language_hint") == 1
 
 
 @pytest.mark.parametrize("into_multi", [False, True])
@@ -977,11 +1041,11 @@ async def test_a_live_update_guards_the_language_hint(
     updates = gateway.messages("session.update")
     if into_multi:
         assert [u["settings"]["extra"]["language_hint"] for u in updates] == [["en", "es"]]
-        assert "removed `language_hint`" not in caplog.text
+        assert "removed language_hint" not in caplog.text
     else:
         assert len(updates) == 2
         assert all("language_hint" not in u["settings"]["extra"] for u in updates)
-        assert caplog.text.count("removed `language_hint`") == 1
+        assert caplog.text.count("removed language_hint") == 1
 
 
 async def test_linden_session_keyterms_reach_session_create() -> None:
@@ -1020,6 +1084,65 @@ async def test_socket_close_after_input_end_is_accepted(close_code: int) -> None
 
     assert len(gateway.sockets) == 1
     assert not errors
+
+
+async def test_failure_close_before_the_finalize_answer_is_an_error() -> None:
+    """A failure close code after input end but before any final loses the transcript."""
+
+    async def handler(ws: _GatewaySocket, event: dict[str, Any]) -> None:
+        if event["type"] == "session.finalize":
+            ws.hang_up(1011)
+
+    gateway = _Gateway(handler)
+    stt = _gateway_stt(gateway)
+    errors: list[Exception] = []
+    stt.on("error", lambda event: errors.append(event.error))
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        stream.end_input()
+        with pytest.raises(APIError):
+            await _finals(stream)
+    finally:
+        await stream.aclose()
+
+    assert len(gateway.sockets) == 1
+    assert len(errors) == 1
+
+
+async def test_drain_failure_wins_over_simultaneous_inactivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway)
+    errors: list[Exception] = []
+    stt.on("error", lambda event: errors.append(event.error))
+    stream = stt.stream(conn_options=_one_retry())
+    wait = asyncio.wait
+
+    async def wait_with_drain_race(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        connection = stream._connection
+        if connection is not None and connection.reader in tasks:
+            # Deliver the reader failure and inactivity timeout in the same wait batch.
+            return_when = asyncio.ALL_COMPLETED
+        return await wait(tasks, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(asyncio, "wait", wait_with_drain_race)
+    try:
+        await _live(stream)
+        ws = gateway.sockets[0]
+        ws.reply("final_transcript", transcript="previous turn", language="en")
+        await _first_final(stream)
+        stream.end_input()
+        await gateway.seen["session.finalize"].wait()
+        ws.hang_up(1011)
+
+        with pytest.raises(APIConnectionError, match="code=1011") as exc_info:
+            await _finals(stream)
+    finally:
+        await stream.aclose()
+
+    assert len(gateway.sockets) == 1
+    assert errors == [exc_info.value]
 
 
 async def test_session_closed_after_input_end_finishes_without_another_close() -> None:
@@ -1132,16 +1255,18 @@ async def test_provider_failure_events_do_not_reset_retries(message: str) -> Non
 @pytest.mark.parametrize(
     ("events", "expected_duration"),
     [
-        ([], 30.0),
-        ([(5.0, "interim_transcript")], 35.0),
-        ([(5.0, "preflight_transcript")], 35.0),
-        ([(5.0, "session.finalized")], 30.0),
+        # without a final, the drain lasts final_response_timeout
+        ([], None),
+        ([(5.0, "interim_transcript")], None),
+        ([(5.0, "preflight_transcript")], None),
+        ([(5.0, "session.finalized")], None),
         ([(5.0, "final_transcript")], 8.0),
         # an acknowledgment may precede a trailing final
         ([(0.0, "session.finalized"), (0.025, "final_transcript")], 3.025),
         ([(5.0, "final_transcript"), (2.0, "interim_transcript")], 10.0),
         ([(5.0, "final_transcript"), (2.0, "preflight_transcript")], 10.0),
         ([(5.0, "final_transcript"), (2.0, "final_transcript")], 10.0),
+        ([(35.0, "final_transcript")], 38.0),
     ],
     ids=[
         "silent",
@@ -1153,13 +1278,20 @@ async def test_provider_failure_events_do_not_reset_retries(message: str) -> Non
         "final-interim",
         "final-preflight",
         "final-final",
+        "late-final",
     ],
 )
+@pytest.mark.parametrize("final_response_timeout", [10.0, 45.0])
 async def test_input_end_waits_for_transcript_inactivity(
-    events: list[tuple[float, str]], expected_duration: float
+    events: list[tuple[float, str]],
+    expected_duration: float | None,
+    final_response_timeout: float,
 ) -> None:
     gateway = _Gateway()
-    stream = _gateway_stt(gateway).stream(conn_options=_no_retry())
+    # the connect timeout does not bound the drain; final_response_timeout does
+    stream = _gateway_stt(gateway).stream(
+        conn_options=_no_retry(timeout=0.01, final_response_timeout=final_response_timeout)
+    )
 
     async def send_events() -> None:
         await gateway.seen["session.finalize"].wait()
@@ -1179,8 +1311,18 @@ async def test_input_end_waits_for_transcript_inactivity(
             await sender
         await stream.aclose()
 
-    assert elapsed == pytest.approx(expected_duration, abs=0.01)
-    assert len(finals) == sum(msg_type == "final_transcript" for _, msg_type in events)
+    assert elapsed == pytest.approx(
+        final_response_timeout
+        if expected_duration is None
+        else min(expected_duration, final_response_timeout),
+        abs=0.01,
+    )
+    arrival = 0.0
+    expected_finals = 0
+    for delay, msg_type in events:
+        arrival += delay
+        expected_finals += msg_type == "final_transcript" and arrival < final_response_timeout
+    assert len(finals) == expected_finals
     assert gateway.types() == ["session.create", "session.finalize", "session.close"]
     assert gateway.sockets[0].closed
 
@@ -1270,6 +1412,28 @@ async def test_half_open_socket_raises_retryable_error() -> None:
 
     assert exc_info.value.retryable is True
     assert isinstance(exc_info.value.__cause__, aiohttp.ServerTimeoutError)
+
+
+@pytest.mark.parametrize("phase", ["active", "input_ended", "session_closed"])
+async def test_websocket_error_is_not_hidden_by_shared_session_close(phase: str) -> None:
+    cause = aiohttp.ClientConnectionError("connection reset")
+    gateway = _Gateway()
+    stream = _gateway_stt(gateway).stream(conn_options=APIConnectOptions(max_retry=0))
+    try:
+        await _live(stream)
+        ws = gateway.sockets[0]
+        ws.exception = lambda: cause  # type: ignore[method-assign]
+        if phase == "input_ended":
+            stream.end_input()
+            await gateway.seen["session.finalize"].wait()
+        elif phase == "session_closed":
+            gateway.closed = True
+        ws._inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.ERROR, cause, None))
+        with pytest.raises(APIConnectionError) as exc_info:
+            await _finals(stream)
+        assert exc_info.value.__cause__ is cause
+    finally:
+        await stream.aclose()
 
 
 async def test_end_of_speech_finalizes_the_turn_while_input_is_open() -> None:
@@ -1544,7 +1708,7 @@ async def test_live_switch_to_openai_keeps_the_running_session(
     assert stream._vad is None
     assert stream._opts.language in (NOT_GIVEN, None)
     assert all("language" not in u for u in updates)
-    assert "takes audio only at 24000 Hz" in caplog.text
+    assert any(getattr(r, "expected_sample_rate_hz", None) == 24000 for r in caplog.records)
 
 
 @pytest.mark.parametrize("sample_rate", [16000, 24000], ids=["refused-rate", "other-provider"])
