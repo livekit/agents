@@ -3913,7 +3913,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
-    { name = "spatius", extras = ["opus"], specifier = ">=1.1.0" },
+    { name = "spatius", extras = ["opus"], specifier = ">=1.2.1" },
 ]
 
 [[package]]
@@ -6478,7 +6478,7 @@ wheels = [
 
 [[package]]
 name = "spatius"
-version = "1.1.0"
+version = "1.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -6489,9 +6489,9 @@ dependencies = [
     { name = "protobuf" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/27/e5/bcc84a81d1aa7254d91869f2ebac0bfdf6e9d3c43510ee98abee6b478d04/spatius-1.1.0.tar.gz", hash = "sha256:5b2d6ce92ce58172dc2ed98f5184de0e961f781ed390f7466b471836c2d04658", size = 160375, upload-time = "2026-08-28T11:45:57.494Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/b5/0198f3c1748658d8eb180e8cf04119f80fb50e1ca70cf92072663084f2b5/spatius-1.2.1.tar.gz", hash = "sha256:df0631225713e95c530250d1854732d642f8ce8ca74daed09ee8bf9f4be4fac4", size = 171268, upload-time = "2026-12-12T13:34:37.263Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/73/b13dda4c6376aaeb4cd61eb0c0f340afa35582b81b9c97262f85f2d32064/spatius-1.1.0-py3-none-any.whl", hash = "sha256:887ee65021a7dd52470a29bd341b40b4a2ee9c21e423e59d011097329a460b34", size = 38519, upload-time = "2026-08-28T11:45:56.303Z" },
+    { url = "https://files.pythonhosted.org/packages/29/84/5ca6812f0fe38ba7549d20cba97a150a73477e8dca89d071350d915044ce/spatius-1.2.1-py3-none-any.whl", hash = "sha256:8d2bcda7bdabd5f0e24ea7c96e79b0493bccaee9a9509f6f02ed0aafcf87d1e6", size = 48877, upload-time = "2026-12-12T13:34:35.958Z" },
 ]
 
 [package.optional-dependencies]
