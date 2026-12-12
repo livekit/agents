@@ -17,6 +17,26 @@ def _make_llm(**kwargs):
     return LLM(api_key="sk-ant-test", **kwargs)
 
 
+class TestCredentials:
+    def test_client_does_not_need_an_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A caller-supplied client= brings its own credentials, so api_key= is not required."""
+        import anthropic
+
+        from livekit.plugins.anthropic import LLM
+
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        client = anthropic.AsyncClient(api_key="sk-ant-client")
+        llm = LLM(client=client)
+        assert llm._client is client
+
+    def test_missing_api_key_without_client_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from livekit.plugins.anthropic import LLM
+
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="API key is required"):
+            LLM()
+
+
 class TestSDKRetries:
     def test_disabled_by_default(self) -> None:
         """The framework owns retries, so Anthropic SDK retries must default to disabled."""
