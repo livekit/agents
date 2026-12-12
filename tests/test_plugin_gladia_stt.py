@@ -340,3 +340,28 @@ def test_create_speech_event_without_utterances_keeps_empty_fallback():
     assert alt.text == ""
     assert alt.language == "fr"
     assert alt.start_time == 0 and alt.end_time == 0
+
+
+def test_create_speech_event_uses_dominant_language_when_code_switching():
+    greeting = {**_utterance("hi.", 0.0, 0.5, ["hi."]), "language": "en"}
+    body = {
+        **_utterance("hola, como estas hoy amigo", 0.6, 2.5, ["hola,", "como", "estas"]),
+        "language": "es",
+    }
+
+    event = gladia_stt.STT(api_key="x")._create_speech_event([greeting, body], "sid", None)
+
+    alt = event.alternatives[0]
+    assert alt.language == "es"
+    assert alt.source_languages == ["es", "en"]
+
+
+def test_create_speech_event_single_language_has_no_source_languages():
+    first = _utterance("hello there.", 0.0, 1.0, ["hello", "there."])
+    last = _utterance("how are you", 1.5, 2.5, ["how", "are", "you"])
+
+    event = gladia_stt.STT(api_key="x")._create_speech_event([first, last], "sid", None)
+
+    alt = event.alternatives[0]
+    assert alt.language == "en"
+    assert alt.source_languages is None
