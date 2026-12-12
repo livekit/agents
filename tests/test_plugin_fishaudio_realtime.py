@@ -652,3 +652,57 @@ async def test_stray_response_done_does_not_end_the_reply_being_spoken(
 
     assert len(generations) == 1
     assert session._active_response_id == "resp_1"
+
+
+async def test_tool_reply_held_before_the_user_spoke_still_waits_for_the_result(
+    open_session: Any,
+) -> None:
+    # the tool reply starts while the reply that called the tool plays, then the user speaks:
+    # the tool reply must not take the user's turn when it is replayed
+    session = open_session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+    call = {
+        "id": "item_call",
+        "type": "function_call",
+        "call_id": "call_0532b63ae73d4a468bb2527320e72d0b",
+        "name": "get_weather",
+        "arguments": "{}",
+    }
+    done = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": done})
+    item_done = {
+        "type": "response.output_item.done",
+        "event_id": "evt",
+        "response_id": "resp_1",
+        "output_index": 0,
+        "item": call,
+    }
+    _server_event(session, item_done)
+    for event in _reply_events("resp_2", "item_tool_reply")[:3]:
+        _server_event(session, event)
+    _server_event(session, _item_added("item_user", "user"))
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": done})
+    for event in _reply_events("resp_3", "item_answer")[:3]:
+        _server_event(session, event)
+
+    response_ids = []
+    for generation in generations:
+        response_ids.append(generation.response_id)
+    assert response_ids == ["resp_1", "resp_3"]
+
+
+async def test_turn_the_server_does_not_answer_does_not_release_the_tool_reply(
+    open_session: Any,
+) -> None:
+    session = open_session(turn_detection=SemanticVad(type="semantic_vad", create_response=False))
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+    _server_event(session, _item_added("item_user", "user"))
+    for event in _reply_events("resp_2", "item_tool_reply")[:3]:
+        _server_event(session, event)
+
+    assert len(generations) == 1
