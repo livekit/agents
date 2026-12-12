@@ -21,6 +21,7 @@ import json
 import os
 import re
 import unicodedata
+import weakref
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -83,6 +84,8 @@ GEMINI_API_VERSION = "v1beta"
 # long stretch without a final (silence before the session ends) isn't held back until
 # teardown, when the session may no longer be listening for metrics.
 MAX_UNREPORTED_AUDIO = 5.0
+# the Live API and gemini-transcribe-1 take up to 1000 custom vocabulary terms
+MAX_CUSTOM_VOCABULARY = 1000
 
 
 def _is_unary_model(model: str) -> bool:
@@ -384,6 +387,8 @@ class STT(stt.STT):
                 interim_results=not unary,
                 diarization=diarization,
                 offline_recognize=unary,
+                # gemini-transcribe-1 can't combine custom_vocabulary with these
+                keyterms=not (word_timestamps or diarization),
             )
         )
 
@@ -413,6 +418,12 @@ class STT(stt.STT):
             default_location="us" if unary else "global",
         )
 
+        # the user's own terms (constructor / update_options) and the framework's session
+        # keyterms are kept apart and merged when a request or session is configured
+        self._user_vocabulary = list(custom_vocabulary or [])
+        self._session_keyterms: list[str] = []
+        self._streams = weakref.WeakSet[RecognizeStream]()
+
     @property
     def model(self) -> str:
         return self._opts.model
@@ -433,11 +444,58 @@ class STT(stt.STT):
                 "STT in stt.StreamAdapter, or use a Live model"
             )
 
-        opts = self._opts
+        # each stream gets its own copy, so a vocabulary update reaches it explicitly
+        opts = replace(self._opts)
         if is_given(language):
-            opts = replace(self._opts, language=LanguageCode(language))
+            opts.language = LanguageCode(language)
 
-        return RecognizeStream(stt=self, opts=opts, conn_options=conn_options)
+        stream = RecognizeStream(stt=self, opts=opts, conn_options=conn_options)
+        self._streams.add(stream)
+        return stream
+
+    def update_options(
+        self, *, custom_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
+    ) -> None:
+        """Update the custom vocabulary for new requests and streams, and the open streams.
+
+        An open stream reconnects to apply it, after the current utterance if the user is
+        speaking. Session keyterms set by the framework are kept and merged in.
+        """
+        if not is_given(custom_vocabulary):
+            return
+        if custom_vocabulary and (self._opts.word_timestamps or self._opts.diarization):
+            raise ValueError(
+                "custom_vocabulary can't be combined with word_timestamps or diarization"
+            )
+        self._user_vocabulary = list(custom_vocabulary or [])
+        self._apply_vocabulary()
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        if not self._capabilities.keyterms:
+            super()._update_session_keyterms(keyterms)
+            return
+        if keyterms == self._session_keyterms:
+            return
+        self._session_keyterms = list(keyterms)
+        self._apply_vocabulary()
+
+    def _merged_vocabulary(self) -> list[str] | None:
+        merged = list(dict.fromkeys([*self._user_vocabulary, *self._session_keyterms]))
+        if len(merged) > MAX_CUSTOM_VOCABULARY:
+            # the user's own terms come first, so it is session keyterms that are dropped
+            logger.warning(
+                "Gemini STT accepts up to %d custom vocabulary terms, dropping %d",
+                MAX_CUSTOM_VOCABULARY,
+                len(merged) - MAX_CUSTOM_VOCABULARY,
+            )
+            merged = merged[:MAX_CUSTOM_VOCABULARY]
+        return merged or None
+
+    def _apply_vocabulary(self) -> None:
+        merged = self._merged_vocabulary()
+        self._opts.custom_vocabulary = merged
+        for stream in self._streams:
+            stream.update_options(custom_vocabulary=merged)
 
     async def _recognize_impl(
         self,
@@ -609,6 +667,13 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 
 
 class RecognizeStream(stt.RecognizeStream):
+    # a vocabulary update held until the user's speech has finalized
+    _pending_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
+    _speaking: bool = False
+    _explicit_activity: bool = False
+    _speech_has_final: bool = False
+    _awaiting_late_final: bool = False
+
     def __init__(
         self,
         *,
@@ -624,6 +689,86 @@ class RecognizeStream(stt.RecognizeStream):
         # smart mode: the last document final, to work out what the next turn changed.
         # Kept here rather than in _receive_loop, which runs once per turn.
         self._document = ""
+        self._reconnect_event = asyncio.Event()
+
+    def update_options(self, *, custom_vocabulary: list[str] | None) -> None:
+        """Reconnect with a new custom vocabulary, once the current utterance is done."""
+        if self._opts.mode == "smart":
+            # a new Live session starts a new document, which would drop the text the
+            # user has dictated so far, so the vocabulary applies from the next stream
+            logger.debug("Gemini STT smart mode: custom vocabulary applies to new streams")
+            return
+        if self._speech_open:
+            # reconnecting now would cut off the words the user is saying
+            self._pending_vocabulary = custom_vocabulary
+            return
+        self._opts.custom_vocabulary = custom_vocabulary
+        self._reconnect_event.set()
+
+    @property
+    def _speech_open(self) -> bool:
+        # the user is speaking (ACTIVITY_START, or a transcript without one), or speech
+        # ended and its final transcript hasn't arrived yet
+        return self._speaking or self._awaiting_late_final
+
+    def _apply_pending_vocabulary(self) -> None:
+        if self._speech_open:
+            return
+        if is_given(self._pending_vocabulary):
+            self._opts.custom_vocabulary = self._pending_vocabulary
+            self._pending_vocabulary = NOT_GIVEN
+            self._reconnect_event.set()
+        self._speaking = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
+
+    def _start_speaking(
+        self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN, explicit: bool = False
+    ) -> None:
+        if explicit:
+            self._explicit_activity = True
+        if self._speaking:
+            return
+        self._speaking = True
+        self._speech_has_final = False
+        speech_start_time: float | None = None
+        input_ch = getattr(self, "_input_ch", None)
+        if (
+            is_given(audio_offset)
+            and audio_offset >= 0
+            and input_ch is not None
+            and input_ch.input_started_at is not None
+        ):
+            speech_start_time = input_ch.input_started_at + self.start_time_offset + audio_offset
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.START_OF_SPEECH,
+                speech_start_time=speech_start_time,
+            )
+        )
+
+    def _stop_speaking(self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN) -> None:
+        self._explicit_activity = False
+        if not self._speaking:
+            return
+        self._speaking = False
+        self._speech_has_final = False
+        end_time = audio_offset if is_given(audio_offset) and audio_offset > 0 else 0.0
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.END_OF_SPEECH,
+                alternatives=[
+                    stt.SpeechData(
+                        language=LanguageCode(""),
+                        text="",
+                        end_time=end_time + self.start_time_offset,
+                    )
+                ]
+                if end_time > 0
+                else [],
+            )
+        )
 
     def _report_usage(self) -> None:
         """Report the audio sent since the last report, once per turn rather than per frame.
@@ -641,8 +786,8 @@ class RecognizeStream(stt.RecognizeStream):
         )
         self._unreported_audio = 0.0
 
-    async def _run(self) -> None:
-
+    def _live_config(self) -> types.LiveConnectConfig:
+        # rebuilt for every session, so a vocabulary update applies on reconnect
         # An empty list means "detect the language", per
         # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
         # Both backends accept these -- verified against gemini-3.5-transcribe-live on the
@@ -657,42 +802,55 @@ class RecognizeStream(stt.RecognizeStream):
             ),
         )
 
-        config = types.LiveConnectConfig(
+        return types.LiveConnectConfig(
             response_modalities=["TEXT"],
             input_audio_transcription=input_audio_transcription,
         )
 
+    async def _run_session(self, config: types.LiveConnectConfig) -> bool:
+        """Run one Live session; return True when a reconnect was requested."""
         # a new Live session starts a new smart-mode document
         self._document = ""
+        self._speaking = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
+        async with self._client.aio.live.connect(model=self._opts.model, config=config) as session:
+            drain_started = asyncio.Event()
+            final_required = asyncio.Event()
+
+            async def send() -> None:
+                await self._send_loop(session)
+                drain_started.set()
+                await session.send_realtime_input(audio_stream_end=True)
+
+            async def receive() -> None:
+                while True:
+                    completed = await self._receive_loop(session, final_required=final_required)
+                    if not completed:
+                        raise APIConnectionError("Gemini STT connection closed unexpectedly")
+
+            try:
+                return await self._run_connection_tasks(
+                    asyncio.create_task(send()),
+                    asyncio.create_task(receive()),
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
+                    require_completion=final_required,
+                    drain_quiet_timeout=2.0,
+                )
+            finally:
+                # close any open speech segment before reporting trailing usage or reconnecting
+                self._stop_speaking()
+                # audio after the last final, e.g. trailing silence or a dropped session
+                self._report_usage()
+
+    async def _run(self) -> None:
         try:
-            async with self._client.aio.live.connect(
-                model=self._opts.model, config=config
-            ) as session:
-                drain_started = asyncio.Event()
-                final_required = asyncio.Event()
-
-                async def send() -> None:
-                    await self._send_loop(session)
-                    drain_started.set()
-                    await session.send_realtime_input(audio_stream_end=True)
-
-                async def receive() -> None:
-                    while True:
-                        completed = await self._receive_loop(session, final_required=final_required)
-                        if not completed:
-                            raise APIConnectionError("Gemini STT connection closed unexpectedly")
-
-                try:
-                    await self._run_connection_tasks(
-                        asyncio.create_task(send()),
-                        asyncio.create_task(receive()),
-                        drain_started=drain_started,
-                        require_completion=final_required,
-                        drain_quiet_timeout=2.0,
-                    )
-                finally:
-                    # audio after the last final, e.g. trailing silence or a dropped session
-                    self._report_usage()
+            while True:
+                if not await self._run_session(self._live_config()):
+                    break
+                self._reconnect_event.clear()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the
@@ -787,73 +945,134 @@ class RecognizeStream(stt.RecognizeStream):
         try:
             turn = session.receive()
             async for message in turn:
+                va = getattr(message, "voice_activity", None)
+                va_type = getattr(va, "voice_activity_type", None) if va is not None else None
+                va_offset = (
+                    _parse_offset(getattr(va, "audio_offset", None))
+                    if va is not None
+                    else NOT_GIVEN
+                )
+
+                if va_type == types.VoiceActivityType.ACTIVITY_START:
+                    completed = False
+                    self._mark_provider_progress()
+                    self._awaiting_late_final = False
+                    self._start_speaking(audio_offset=va_offset, explicit=True)
+
                 sc = getattr(message, "server_content", None)
-                if not sc:
-                    continue
+                turn_completed = False
+                if sc:
+                    # interim first: when a message carries both, the final supersedes it
+                    if interim := getattr(sc, "interim_input_transcription", None):
+                        completed = False
+                        self._mark_provider_progress()
+                        if code := getattr(interim, "language_code", None):
+                            lang = LanguageCode(code)
+                        if text := (interim.text or "").strip():
+                            if final_required is not None:
+                                final_required.set()
+                            pending_interim = text
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
 
-                # interim first: when a message carries both, the final supersedes it
-                if interim := getattr(sc, "interim_input_transcription", None):
-                    completed = False
-                    self._mark_provider_progress()
-                    if code := getattr(interim, "language_code", None):
-                        lang = LanguageCode(code)
-                    if text := (interim.text or "").strip():
+                    if transcription := getattr(sc, "input_transcription", None):
                         if final_required is not None:
-                            final_required.set()
-                        pending_interim = text
-                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
-
-                if transcription := getattr(sc, "input_transcription", None):
-                    if final_required is not None:
-                        final_required.clear()
-                    completed = False
-                    self._mark_provider_progress()
-                    if code := getattr(transcription, "language_code", None):
-                        # the model detects the language when no hints are configured
-                        lang = LanguageCode(code)
-                    text = (transcription.text or "").strip()
-                    metadata = None
-                    if smart:
-                        # a voice edit that clears the document leaves `text` unset
-                        metadata = {"document": text}
-                        previous, self._document = self._document, text
-                        text = _smart_turn_text(previous, text)
-                        # the interim was the spoken instruction, not the result
-                        pending_interim = ""
-                        if not text and self._document != previous:
-                            # An edit that only deleted text still changed the document,
-                            # so it's delivered as an empty final. The empty interim first
-                            # clears the spoken instruction, which a consumer would
-                            # otherwise commit as the user's turn.
-                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                            final_required.clear()
+                        completed = False
+                        self._mark_provider_progress()
+                        if code := getattr(transcription, "language_code", None):
+                            # the model detects the language when no hints are configured
+                            lang = LanguageCode(code)
+                        text = (transcription.text or "").strip()
+                        metadata = None
+                        if smart:
+                            # a voice edit that clears the document leaves `text` unset
+                            metadata = {"document": text}
+                            previous, self._document = self._document, text
+                            text = _smart_turn_text(previous, text)
+                            # the interim was the spoken instruction, not the result
+                            pending_interim = ""
+                            if not text and self._document != previous:
+                                # An edit that only deleted text still changed the document,
+                                # so it's delivered as an empty final. The empty interim first
+                                # clears the spoken instruction, which a consumer would
+                                # otherwise commit as the user's turn.
+                                if not self._awaiting_late_final:
+                                    self._start_speaking()
+                                self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                                self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
+                                    self._stop_speaking()
+                                lang = default_lang
+                            elif not text:
+                                # an unchanged document: the edit was discarded, so only the
+                                # spoken instruction is cleared
+                                self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
+                                    self._stop_speaking()
+                        if text:
+                            pending_interim = ""
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
+                            if (
+                                not self._explicit_activity
+                                and va_type != types.VoiceActivityType.ACTIVITY_END
+                            ):
+                                self._stop_speaking()
                             lang = default_lang
-                        elif not text:
-                            # an unchanged document: the edit was discarded, so only the
-                            # spoken instruction is cleared
+
+                    # a turn that produced only interims would otherwise be dropped. Not in
+                    # smart mode: there the interim is the spoken instruction ("delete that"),
+                    # and the document final carries the result.
+                    if getattr(sc, "generation_complete", False) or getattr(
+                        sc, "turn_complete", False
+                    ):
+                        if final_required is not None:
+                            final_required.clear()
+                        completed = True
+                        turn_completed = True
+                        self._mark_provider_progress()
+                        if pending_interim and not smart:
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
+                        elif pending_interim:
+                            # A smart turn that ended without a document final (an edit the
+                            # model discarded) leaves its instruction as the last interim,
+                            # which a manual commit would send as the user's turn. Clear it.
                             self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                    if text:
                         pending_interim = ""
-                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
                         lang = default_lang
 
-                # a turn that produced only interims would otherwise be dropped. Not in
-                # smart mode: there the interim is the spoken instruction ("delete that"),
-                # and the document final carries the result.
-                if getattr(sc, "generation_complete", False) or getattr(sc, "turn_complete", False):
-                    if final_required is not None:
-                        final_required.clear()
-                    completed = True
+                if va_type == types.VoiceActivityType.ACTIVITY_END:
                     self._mark_provider_progress()
-                    if pending_interim and not smart:
-                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
-                    elif pending_interim:
-                        # A smart turn that ended without a document final (an edit the
-                        # model discarded) leaves its instruction as the last interim,
-                        # which a manual commit would send as the user's turn. Clear it.
-                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                    pending_interim = ""
-                    lang = default_lang
+                    was_speaking = self._speaking
+                    had_final = self._speech_has_final
+                    self._stop_speaking(audio_offset=va_offset)
+                    if was_speaking and not had_final:
+                        self._awaiting_late_final = True
+
+                if turn_completed and not self._explicit_activity:
+                    self._stop_speaking()
+
+                # a vocabulary update held during speech applies once it has finalized
+                self._apply_pending_vocabulary()
 
             return completed
 
