@@ -36,6 +36,7 @@ from livekit.agents import (
     inference,
     vad,
 )
+from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
 from livekit.agents.llm import (
     FunctionTool,
     FunctionToolCall,
@@ -48,7 +49,7 @@ from livekit.agents.llm import (
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType, STTError
 from livekit.agents.utils import aio
-from livekit.agents.voice import audio_recognition
+from livekit.agents.voice import agent_session, audio_recognition
 from livekit.agents.voice.agent_activity import AgentActivity, _transcripts_equivalent
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnInfo, _STTPipeline
@@ -2762,6 +2763,99 @@ async def test_silent_tool_call_pause_state_does_not_leak_into_tool_reply() -> N
     assert transitions[silent_step_finished + 1] == ("listening", "speaking")
     assert false_interruption_events
     assert false_interruption_events[-1].resumed is True
+
+
+@pytest.fixture
+def ivr_job_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    job = Mock()
+    job.job.enable_recording = False
+    job.job.id = "job"
+    job.job.agent_name = "agent"
+    job.job.dispatch_id = "dispatch"
+    job.job.room.sid = "room-sid"
+    job.job.state.agent_id = "agent-id"
+    job.room.name = "room"
+    job._info.worker_id = "worker"
+    job._primary_agent_session = None
+    job._redaction_enabled = False
+    monkeypatch.setattr(agent_session, "get_job_context", Mock(return_value=job))
+
+
+@pytest.mark.usefixtures("ivr_job_context")
+@pytest.mark.parametrize("notification", ["loop", "silence"])
+@pytest.mark.parametrize("close_via_shutdown", [False, True], ids=["aclose", "shutdown"])
+async def test_ivr_notification_after_session_restart(
+    notification: str, close_via_shutdown: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = AgentSession(
+        llm=FakeLLM(), vad=None, turn_handling={"turn_detection": "manual"}, ivr_detection=True
+    )
+    notify = Mock()
+    monkeypatch.setattr(session, "generate_reply", notify)
+    closed = asyncio.Event()
+
+    for phase in ("first start", "restart"):
+        await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+        try:
+            if notification == "loop":
+                # The first final is the baseline. The fourth triggers one loop notification.
+                for _ in range(6):
+                    session.emit(
+                        "user_input_transcribed",
+                        UserInputTranscribedEvent(transcript="Press one for sales.", is_final=True),
+                    )
+            else:
+                session.emit(
+                    "user_state_changed",
+                    UserStateChangedEvent(old_state="speaking", new_state="listening"),
+                )
+                session.emit(
+                    "agent_state_changed",
+                    AgentStateChangedEvent(old_state="speaking", new_state="listening"),
+                )
+                await asyncio.sleep(6)
+            assert notify.call_count == 1, phase
+        finally:
+            if close_via_shutdown and phase == "first start":
+                session.once("close", lambda _: closed.set())
+                session.shutdown(drain=False)
+                await asyncio.wait_for(closed.wait(), timeout=5)
+            await session.aclose()
+        notify.reset_mock()
+
+
+@pytest.mark.usefixtures("ivr_job_context")
+@pytest.mark.parametrize(
+    ("enabled", "preconfigured"),
+    [
+        pytest.param(True, False, id="enabled"),
+        pytest.param(True, True, id="preconfigured"),
+        pytest.param(False, False, id="disabled"),
+    ],
+)
+async def test_ivr_dtmf_registration_across_session_restart(
+    enabled: bool, preconfigured: bool
+) -> None:
+    @function_tool
+    async def caller_tool() -> str:
+        """Return the caller's tool result."""
+        return "caller tool"
+
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=enabled,
+        tools=[caller_tool, send_dtmf_events] if preconfigured else [caller_tool],
+    )
+
+    for phase in ("first start", "restart"):
+        await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+        try:
+            assert session.tools[0] is caller_tool
+            assert sum(tool is send_dtmf_events for tool in session.tools) == int(enabled), phase
+        finally:
+            await session.aclose()
 
 
 @pytest.mark.parametrize("vad_arg", [NOT_GIVEN, None, "user"])
