@@ -115,9 +115,26 @@ class _ServerContent:
         self.generation_complete = generation_complete
 
 
+class _VoiceActivity:
+    def __init__(
+        self,
+        voice_activity_type: Any,
+        *,
+        audio_offset: str | None = None,
+    ) -> None:
+        self.voice_activity_type = voice_activity_type
+        self.audio_offset = audio_offset
+
+
 class _Message:
-    def __init__(self, server_content: _ServerContent) -> None:
+    def __init__(
+        self,
+        server_content: _ServerContent | None = None,
+        *,
+        voice_activity: _VoiceActivity | None = None,
+    ) -> None:
         self.server_content = server_content
+        self.voice_activity = voice_activity
 
 
 def _frame() -> rtc.AudioFrame:
@@ -146,7 +163,7 @@ async def _drain(
             nonlocal completion_sent
             for message in remaining:
                 yield message
-                if message.server_content.turn_complete:
+                if message.server_content and message.server_content.turn_complete:
                     return
             if complete and not completion_sent:
                 completion_sent = True
@@ -238,6 +255,14 @@ async def test_back_to_back_finals_without_completion_between_them() -> None:
     assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == [
         "First utterance.",
         "Second utterance.",
+    ]
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
     ]
 
 
@@ -1018,3 +1043,480 @@ def test_vertex_location_default_depends_on_the_model(
         client_cls.return_value.vertexai = True
         STT(model=model, vertexai=True, project="p", **kwargs)
     assert client_cls.call_args.kwargs["location"] == expected
+
+
+def _speech_types(events: list[stt.SpeechEvent]) -> list[stt.SpeechEventType]:
+    return [e.type for e in events if e.type != stt.SpeechEventType.RECOGNITION_USAGE]
+
+
+@pytest.mark.asyncio
+async def test_voice_activity_emits_start_and_end_of_speech_before_final() -> None:
+    """ACTIVITY_START / ACTIVITY_END emit START_OF_SPEECH / END_OF_SPEECH, and a trailing
+    input_transcription + turn_complete for the same turn do not emit duplicate events."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hello"))),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+    ]
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["Hello."]
+
+
+@pytest.mark.asyncio
+async def test_voice_activity_preserves_audio_offsets() -> None:
+    """audio_offset on ACTIVITY_START and ACTIVITY_END propagates to speech timing fields."""
+    from google.genai import types
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+
+        sent = asyncio.Event()
+        mock_session.send_realtime_input.side_effect = lambda **_: sent.set()
+        turns = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal turns
+            turns += 1
+            if turns > 1:
+                await asyncio.Future()
+            await sent.wait()
+            yield _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_START, audio_offset="0.250s"
+                )
+            )
+            yield _Message(_ServerContent(input_transcription=_Transcription("Hello.")))
+            yield _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="1.400s"
+                )
+            )
+            yield _Message(_ServerContent(turn_complete=True))
+
+        mock_session.receive = MagicMock(side_effect=receive)
+
+        stream = STT(api_key="test-key").stream()
+        stream.start_time_offset = 7.0
+        input_started_at = stream._input_ch.input_started_at
+        stream.push_frame(_frame())
+        stream.end_input()
+        events = [event async for event in stream]
+
+    start = next(e for e in events if e.type == stt.SpeechEventType.START_OF_SPEECH)
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert input_started_at is not None
+    assert start.speech_start_time is not None
+    assert start.speech_start_time - input_started_at == pytest.approx(
+        stream.start_time_offset + 0.25
+    )
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(stream.start_time_offset + 1.4)
+
+
+@pytest.mark.asyncio
+async def test_speech_events_emitted_from_turn_boundaries_without_voice_activity() -> None:
+    """Turns without voice_activity still emit paired START_OF_SPEECH and END_OF_SPEECH."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("first"))),
+            _Message(_ServerContent(input_transcription=_Transcription("First."))),
+            _Message(_ServerContent(generation_complete=True)),
+            _Message(_ServerContent(input_transcription=_Transcription("Second."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_and_late_voice_activity_events_are_handled_cleanly() -> None:
+    """Duplicate or unmatched ACTIVITY_START/END are deduplicated and do not suppress the next turn."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            # stray leading ACTIVITY_END before any speech
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            # duplicate ACTIVITY_START
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(input_transcription=_Transcription("One."))),
+            # turn_complete does not close explicit ACTIVITY_START; ACTIVITY_END closes speech
+            _Message(_ServerContent(turn_complete=True)),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            # next turn without explicit voice_activity still emits START/END
+            _Message(_ServerContent(input_transcription=_Transcription("Two."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_combined_voice_activity_and_server_content_ordering() -> None:
+    """When voice_activity and server_content arrive on the same message, START precedes
+    transcripts and END follows transcripts while preserving audio_offset."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(
+                _ServerContent(interim_input_transcription=_Transcription("hi")),
+                voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START),
+            ),
+            _Message(
+                _ServerContent(
+                    input_transcription=_Transcription("Hi."),
+                    turn_complete=True,
+                ),
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="0.800s"
+                ),
+            ),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+async def test_bare_completion_emits_no_speech_events() -> None:
+    events = await _drain([_Message(_ServerContent(generation_complete=True))])
+    assert _speech_types(events) == []
+
+
+@pytest.mark.parametrize(
+    "va_type, expected_retries",
+    [
+        ("TYPE_UNSPECIFIED", 2),
+        ("ACTIVITY_START", 0),
+        ("ACTIVITY_END", 0),
+    ],
+)
+async def test_voice_activity_marks_provider_progress(va_type: str, expected_retries: int) -> None:
+    from livekit.agents.utils import aio
+    from livekit.plugins.google.beta.gemini_stt import RecognizeStream
+
+    class Session:
+        async def receive(self):
+            yield _Message(voice_activity=_VoiceActivity(va_type))
+
+    stream = RecognizeStream.__new__(RecognizeStream)
+    stream._opts = SimpleNamespace(language="en-US", mode=None)
+    stream._on_provider_progress = None
+    stream._num_retries = 2
+    stream._event_ch = aio.Chan[stt.SpeechEvent]()
+    await stream._receive_loop(Session())
+    assert stream._num_retries == expected_retries
+
+
+@pytest.mark.real_time
+async def test_stt_turn_detection_works_with_gemini_stt() -> None:
+    """AgentSession(..., turn_detection='stt') transitions speaking -> listening and
+    commits the user turn from GeminiSTT speech events."""
+    from google.genai import types
+
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    audio_received = asyncio.Event()
+    committed_turns: list[str] = []
+    turn_committed = asyncio.Event()
+    user_states: list[str] = []
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        mock_client.aio.aclose = AsyncMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+        mock_session.send_realtime_input.side_effect = lambda **_: audio_received.set()
+
+        turns = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal turns
+            turns += 1
+            if turns > 1:
+                await asyncio.Future()
+            await audio_received.wait()
+            yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START))
+            yield _Message(_ServerContent(interim_input_transcription=_Transcription("hello")))
+            yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END))
+            yield _Message(_ServerContent(input_transcription=_Transcription("Hello there.")))
+            yield _Message(_ServerContent(turn_complete=True))
+
+        mock_session.receive = MagicMock(side_effect=receive)
+
+        google_stt = STT(api_key="test-key")
+        llm = FakeLLM(
+            fake_responses=[
+                FakeLLMResponse(input="Hello there.", content="Hi!", ttft=0.0, duration=0.0)
+            ]
+        )
+
+        class _TestAgent(Agent):
+            async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+                committed_turns.append(new_message.text_content)
+                turn_committed.set()
+
+        session = AgentSession(
+            stt=google_stt,
+            llm=llm,
+            vad=None,
+            turn_handling={
+                "turn_detection": "stt",
+                "endpointing": {"min_delay": 0.0, "max_delay": 0.1},
+            },
+            session_close_transcript_timeout=0.0,
+            aec_warmup_duration=None,
+        )
+        session.on("user_state_changed", lambda ev: user_states.append(ev.new_state))
+        await session.start(_TestAgent(instructions="test"))
+        try:
+            assert session._activity is not None
+            assert session._activity._audio_recognition is not None
+            session._activity._audio_recognition._push_audio(_frame())
+            await asyncio.wait_for(turn_committed.wait(), timeout=2.0)
+        finally:
+            await session.aclose()
+            await google_stt.aclose()
+
+    assert committed_turns == ["Hello there."]
+    assert "speaking" in user_states
+    assert user_states[-1] == "listening"
+
+
+@pytest.mark.real_time
+async def test_late_final_after_activity_end_and_turn_complete_commits_single_turn() -> None:
+    """A late final arriving in a subsequent receive() iteration after ACTIVITY_END and
+    turn_complete must not reopen START_OF_SPEECH or stall STT turn detection."""
+    from google.genai import types
+
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    audio_received = asyncio.Event()
+    committed_turns: list[str] = []
+    turn_committed = asyncio.Event()
+    user_states: list[str] = []
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        mock_client = MagicMock()
+        mock_client.aio.aclose = AsyncMock()
+        client_cls.return_value = mock_client
+        mock_session = AsyncMock()
+        mock_client.aio.live.connect.return_value.__aenter__.return_value = mock_session
+        mock_session.send_realtime_input.side_effect = lambda **_: audio_received.set()
+
+        turns = 0
+
+        async def receive():  # type: ignore[no-untyped-def]
+            nonlocal turns
+            turns += 1
+            if turns == 1:
+                await audio_received.wait()
+                yield _Message(
+                    voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)
+                )
+                yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END))
+                yield _Message(_ServerContent(turn_complete=True))
+            elif turns == 2:
+                yield _Message(_ServerContent(input_transcription=_Transcription("Hello there.")))
+                yield _Message(_ServerContent(turn_complete=True))
+            else:
+                await asyncio.Future()
+
+        mock_session.receive = MagicMock(side_effect=receive)
+
+        google_stt = STT(api_key="test-key")
+        llm = FakeLLM(
+            fake_responses=[
+                FakeLLMResponse(input="Hello there.", content="Hi!", ttft=0.0, duration=0.0)
+            ]
+        )
+
+        class _TestAgent(Agent):
+            async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+                committed_turns.append(new_message.text_content)
+                turn_committed.set()
+
+        session = AgentSession(
+            stt=google_stt,
+            llm=llm,
+            vad=None,
+            turn_handling={
+                "turn_detection": "stt",
+                "endpointing": {"min_delay": 0.0, "max_delay": 0.1},
+            },
+            session_close_transcript_timeout=0.0,
+            aec_warmup_duration=None,
+        )
+        session.on("user_state_changed", lambda ev: user_states.append(ev.new_state))
+        await session.start(_TestAgent(instructions="test"))
+        try:
+            assert session._activity is not None
+            assert session._activity._audio_recognition is not None
+            session._activity._audio_recognition._push_audio(_frame())
+            await asyncio.wait_for(turn_committed.wait(), timeout=2.0)
+        finally:
+            await session.aclose()
+            await google_stt.aclose()
+
+    assert committed_turns == ["Hello there."]
+    assert user_states.count("speaking") == 1
+    assert user_states[-1] == "listening"
+
+
+@pytest.mark.asyncio
+async def test_combined_final_and_activity_end_without_activity_start_preserves_offset() -> None:
+    """When a transcript-only turn ends with a combined final + ACTIVITY_END,
+    the audio_offset on ACTIVITY_END is preserved on END_OF_SPEECH."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hi"))),
+            _Message(
+                _ServerContent(input_transcription=_Transcription("Hi.")),
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="1.250s"
+                ),
+            ),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(1.25)
+
+
+@pytest.mark.asyncio
+async def test_smart_unchanged_document_consumes_pending_final_state() -> None:
+    """In smart mode, an unchanged-document final after ACTIVITY_END must clear
+    pending-final state so a subsequent transcript-only turn emits speech boundaries."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hello"))),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            _Message(_ServerContent(turn_complete=True)),
+            # Discarded edit: ACTIVITY_END precedes unchanged-document final
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_START)),
+            _Message(_ServerContent(interim_input_transcription=_Transcription("undo that"))),
+            _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END)),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(_ServerContent(turn_complete=True)),
+            # Following transcript-only turn must still emit START/END_OF_SPEECH
+            _Message(_ServerContent(input_transcription=_Transcription("Hello. Add a reminder."))),
+            _Message(_ServerContent(turn_complete=True)),
+        ],
+        mode="smart",
+    )
+
+    assert _speech_types(events).count(stt.SpeechEventType.START_OF_SPEECH) == 3
+    assert _speech_types(events).count(stt.SpeechEventType.END_OF_SPEECH) == 3
+
+
+@pytest.mark.asyncio
+async def test_explicit_activity_waits_for_activity_end_after_generation_complete() -> None:
+    """When ACTIVITY_START opened the segment, generation_complete must wait for
+    ACTIVITY_END so END_OF_SPEECH preserves the provider's audio_offset."""
+    from google.genai import types
+
+    events = await _drain(
+        [
+            _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_START, audio_offset="0.200s"
+                )
+            ),
+            _Message(_ServerContent(input_transcription=_Transcription("Hello."))),
+            _Message(_ServerContent(generation_complete=True)),
+            _Message(
+                voice_activity=_VoiceActivity(
+                    types.VoiceActivityType.ACTIVITY_END, audio_offset="1.750s"
+                )
+            ),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end.alternatives) == 1
+    assert end.alternatives[0].end_time == pytest.approx(1.75)
+
+
+@pytest.mark.asyncio
+async def test_inferred_speech_closes_on_generation_complete_without_voice_activity() -> None:
+    """For transcript-inferred starts (explicit=False), generation_complete still
+    acts as the fallback to close speech when no final/ACTIVITY_END arrived."""
+    events = await _drain(
+        [
+            _Message(_ServerContent(interim_input_transcription=_Transcription("hello"))),
+            _Message(_ServerContent(generation_complete=True)),
+        ]
+    )
+
+    assert _speech_types(events) == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+        stt.SpeechEventType.END_OF_SPEECH,
+    ]
+    assert _texts(events, stt.SpeechEventType.FINAL_TRANSCRIPT) == ["hello"]

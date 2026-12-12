@@ -609,6 +609,11 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 
 
 class RecognizeStream(stt.RecognizeStream):
+    _speaking: bool = False
+    _explicit_activity: bool = False
+    _speech_has_final: bool = False
+    _awaiting_late_final: bool = False
+
     def __init__(
         self,
         *,
@@ -624,6 +629,57 @@ class RecognizeStream(stt.RecognizeStream):
         # smart mode: the last document final, to work out what the next turn changed.
         # Kept here rather than in _receive_loop, which runs once per turn.
         self._document = ""
+        self._speaking = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
+
+    def _start_speaking(
+        self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN, explicit: bool = False
+    ) -> None:
+        if explicit:
+            self._explicit_activity = True
+        if self._speaking:
+            return
+        self._speaking = True
+        self._speech_has_final = False
+        speech_start_time: float | None = None
+        input_ch = getattr(self, "_input_ch", None)
+        if (
+            is_given(audio_offset)
+            and audio_offset >= 0
+            and input_ch is not None
+            and input_ch.input_started_at is not None
+        ):
+            speech_start_time = input_ch.input_started_at + self.start_time_offset + audio_offset
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.START_OF_SPEECH,
+                speech_start_time=speech_start_time,
+            )
+        )
+
+    def _stop_speaking(self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN) -> None:
+        self._explicit_activity = False
+        if not self._speaking:
+            return
+        self._speaking = False
+        self._speech_has_final = False
+        end_time = audio_offset if is_given(audio_offset) and audio_offset > 0 else 0.0
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.END_OF_SPEECH,
+                alternatives=[
+                    stt.SpeechData(
+                        language=LanguageCode(""),
+                        text="",
+                        end_time=end_time + self.start_time_offset,
+                    )
+                ]
+                if end_time > 0
+                else [],
+            )
+        )
 
     def _report_usage(self) -> None:
         """Report the audio sent since the last report, once per turn rather than per frame.
@@ -664,6 +720,10 @@ class RecognizeStream(stt.RecognizeStream):
 
         # a new Live session starts a new smart-mode document
         self._document = ""
+        self._speaking = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
         try:
             async with self._client.aio.live.connect(
                 model=self._opts.model, config=config
@@ -691,6 +751,8 @@ class RecognizeStream(stt.RecognizeStream):
                         drain_quiet_timeout=2.0,
                     )
                 finally:
+                    # close any open speech segment before reporting trailing usage or reconnecting
+                    self._stop_speaking()
                     # audio after the last final, e.g. trailing silence or a dropped session
                     self._report_usage()
 
@@ -787,73 +849,131 @@ class RecognizeStream(stt.RecognizeStream):
         try:
             turn = session.receive()
             async for message in turn:
+                va = getattr(message, "voice_activity", None)
+                va_type = getattr(va, "voice_activity_type", None) if va is not None else None
+                va_offset = (
+                    _parse_offset(getattr(va, "audio_offset", None))
+                    if va is not None
+                    else NOT_GIVEN
+                )
+
+                if va_type == types.VoiceActivityType.ACTIVITY_START:
+                    completed = False
+                    self._mark_provider_progress()
+                    self._awaiting_late_final = False
+                    self._start_speaking(audio_offset=va_offset, explicit=True)
+
                 sc = getattr(message, "server_content", None)
-                if not sc:
-                    continue
+                turn_completed = False
+                if sc:
+                    # interim first: when a message carries both, the final supersedes it
+                    if interim := getattr(sc, "interim_input_transcription", None):
+                        completed = False
+                        self._mark_provider_progress()
+                        if code := getattr(interim, "language_code", None):
+                            lang = LanguageCode(code)
+                        if text := (interim.text or "").strip():
+                            if final_required is not None:
+                                final_required.set()
+                            pending_interim = text
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
 
-                # interim first: when a message carries both, the final supersedes it
-                if interim := getattr(sc, "interim_input_transcription", None):
-                    completed = False
-                    self._mark_provider_progress()
-                    if code := getattr(interim, "language_code", None):
-                        lang = LanguageCode(code)
-                    if text := (interim.text or "").strip():
+                    if transcription := getattr(sc, "input_transcription", None):
                         if final_required is not None:
-                            final_required.set()
-                        pending_interim = text
-                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, text, lang)
-
-                if transcription := getattr(sc, "input_transcription", None):
-                    if final_required is not None:
-                        final_required.clear()
-                    completed = False
-                    self._mark_provider_progress()
-                    if code := getattr(transcription, "language_code", None):
-                        # the model detects the language when no hints are configured
-                        lang = LanguageCode(code)
-                    text = (transcription.text or "").strip()
-                    metadata = None
-                    if smart:
-                        # a voice edit that clears the document leaves `text` unset
-                        metadata = {"document": text}
-                        previous, self._document = self._document, text
-                        text = _smart_turn_text(previous, text)
-                        # the interim was the spoken instruction, not the result
-                        pending_interim = ""
-                        if not text and self._document != previous:
-                            # An edit that only deleted text still changed the document,
-                            # so it's delivered as an empty final. The empty interim first
-                            # clears the spoken instruction, which a consumer would
-                            # otherwise commit as the user's turn.
-                            self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                            final_required.clear()
+                        completed = False
+                        self._mark_provider_progress()
+                        if code := getattr(transcription, "language_code", None):
+                            # the model detects the language when no hints are configured
+                            lang = LanguageCode(code)
+                        text = (transcription.text or "").strip()
+                        metadata = None
+                        if smart:
+                            # a voice edit that clears the document leaves `text` unset
+                            metadata = {"document": text}
+                            previous, self._document = self._document, text
+                            text = _smart_turn_text(previous, text)
+                            # the interim was the spoken instruction, not the result
+                            pending_interim = ""
+                            if not text and self._document != previous:
+                                # An edit that only deleted text still changed the document,
+                                # so it's delivered as an empty final. The empty interim first
+                                # clears the spoken instruction, which a consumer would
+                                # otherwise commit as the user's turn.
+                                if not self._awaiting_late_final:
+                                    self._start_speaking()
+                                self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                                self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, "", lang, metadata)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
+                                    self._stop_speaking()
+                                lang = default_lang
+                            elif not text:
+                                # an unchanged document: the edit was discarded, so only the
+                                # spoken instruction is cleared
+                                self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
+                                self._speech_has_final = True
+                                self._awaiting_late_final = False
+                                if (
+                                    not self._explicit_activity
+                                    and va_type != types.VoiceActivityType.ACTIVITY_END
+                                ):
+                                    self._stop_speaking()
+                        if text:
+                            pending_interim = ""
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
+                            if (
+                                not self._explicit_activity
+                                and va_type != types.VoiceActivityType.ACTIVITY_END
+                            ):
+                                self._stop_speaking()
                             lang = default_lang
-                        elif not text:
-                            # an unchanged document: the edit was discarded, so only the
-                            # spoken instruction is cleared
+
+                    # a turn that produced only interims would otherwise be dropped. Not in
+                    # smart mode: there the interim is the spoken instruction ("delete that"),
+                    # and the document final carries the result.
+                    if getattr(sc, "generation_complete", False) or getattr(
+                        sc, "turn_complete", False
+                    ):
+                        if final_required is not None:
+                            final_required.clear()
+                        completed = True
+                        turn_completed = True
+                        self._mark_provider_progress()
+                        if pending_interim and not smart:
+                            if not self._awaiting_late_final:
+                                self._start_speaking()
+                            self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
+                            self._speech_has_final = True
+                            self._awaiting_late_final = False
+                        elif pending_interim:
+                            # A smart turn that ended without a document final (an edit the
+                            # model discarded) leaves its instruction as the last interim,
+                            # which a manual commit would send as the user's turn. Clear it.
                             self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                    if text:
                         pending_interim = ""
-                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, text, lang, metadata)
                         lang = default_lang
 
-                # a turn that produced only interims would otherwise be dropped. Not in
-                # smart mode: there the interim is the spoken instruction ("delete that"),
-                # and the document final carries the result.
-                if getattr(sc, "generation_complete", False) or getattr(sc, "turn_complete", False):
-                    if final_required is not None:
-                        final_required.clear()
-                    completed = True
+                if va_type == types.VoiceActivityType.ACTIVITY_END:
                     self._mark_provider_progress()
-                    if pending_interim and not smart:
-                        self._send(stt.SpeechEventType.FINAL_TRANSCRIPT, pending_interim, lang)
-                    elif pending_interim:
-                        # A smart turn that ended without a document final (an edit the
-                        # model discarded) leaves its instruction as the last interim,
-                        # which a manual commit would send as the user's turn. Clear it.
-                        self._send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "", lang)
-                    pending_interim = ""
-                    lang = default_lang
+                    was_speaking = self._speaking
+                    had_final = self._speech_has_final
+                    self._stop_speaking(audio_offset=va_offset)
+                    if was_speaking and not had_final:
+                        self._awaiting_late_final = True
+
+                if turn_completed and not self._explicit_activity:
+                    self._stop_speaking()
 
             return completed
 
