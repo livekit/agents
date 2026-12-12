@@ -18,10 +18,7 @@ def split_sentences(
     multiple_dots = r"\.{2,}"
 
     # fmt: off
-    if retain_format:
-        text = text.replace("\n","<nel><stop>")
-    else:
-        text = text.replace("\n"," ")
+    text = text.replace("\n", "<nel><stop>")
 
     text = re.sub(prefixes,"\\1<prd>", text)
     text = re.sub(websites,"<prd>\\1", text)
@@ -54,8 +51,7 @@ def split_sentences(
     text = text.replace("<prd>",".")
     # fmt: on
 
-    if retain_format:
-        text = text.replace("<nel>", "\n")
+    text = text.replace("<nel>", "\n")
     splitted_sentences = text.split("<stop>")
     text = text.replace("<stop>", "")
 
@@ -71,6 +67,7 @@ def split_sentences(
         else:
             sentence = match.strip()
         if not sentence:
+            end_pos += len(match)
             continue
 
         buff += pre_pad + sentence

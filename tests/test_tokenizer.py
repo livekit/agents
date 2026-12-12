@@ -573,3 +573,199 @@ def test_basic_sent_xml_wrapper_keeps_last_char() -> None:
     )
     text = "<expr type='expression' label='happy'/>Hello world."
     assert wrapped(text) == [(text, 0, len(text))]
+
+
+NEWLINE_LIST_TEXT = (
+    "Keep the dressing clean and dry\n"
+    "Change it once a day after a bath\n"
+    "Call your nurse if you see redness or swelling"
+)
+
+NEWLINE_LIST_EXPECTED = [
+    "Keep the dressing clean and dry",
+    "Change it once a day after a bath",
+    "Call your nurse if you see redness or swelling",
+]
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+)
+def test_sent_tokenizer_splits_on_line_breaks(tokenizer: tokenize.SentenceTokenizer) -> None:
+    assert tokenizer.tokenize(text=NEWLINE_LIST_TEXT) == NEWLINE_LIST_EXPECTED
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+)
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Windows CRLF line endings
+        (
+            "Keep the dressing clean and dry\r\nChange it once a day after a bath\r\nCall your nurse if you see redness",
+            [
+                "Keep the dressing clean and dry",
+                "Change it once a day after a bath",
+                "Call your nurse if you see redness",
+            ],
+        ),
+        # Multiple blank lines and surrounding spaces
+        (
+            "Keep the dressing clean and dry  \n\n\n  Change it once a day after a bath",
+            [
+                "Keep the dressing clean and dry",
+                "Change it once a day after a bath",
+            ],
+        ),
+        # Short lines below min_sentence_len merge forward cleanly without leaving raw newlines
+        (
+            "Step one\nStep two",
+            ["Step one Step two"],
+        ),
+        # Short intro line merges into next longer line, third line stays separate
+        (
+            "Quick steps\nKeep the dressing clean and dry\nChange it once a day after a bath",
+            [
+                "Quick steps Keep the dressing clean and dry",
+                "Change it once a day after a bath",
+            ],
+        ),
+    ],
+)
+def test_sent_tokenizer_line_break_edge_cases(
+    tokenizer: tokenize.SentenceTokenizer, text: str, expected: list[str]
+) -> None:
+    assert tokenizer.tokenize(text=text) == expected
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [
+        basic.SentenceTokenizer(retain_format=True),
+        blingfire.SentenceTokenizer(retain_format=True),
+    ],
+)
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            NEWLINE_LIST_TEXT,
+            [
+                "Keep the dressing clean and dry\n",
+                "Change it once a day after a bath\n",
+                "Call your nurse if you see redness or swelling",
+            ],
+        ),
+        (
+            "Keep the dressing clean and dry\n\nChange it once a day after a bath",
+            [
+                "Keep the dressing clean and dry\n",
+                "\nChange it once a day after a bath",
+            ],
+        ),
+    ],
+)
+def test_sent_tokenizer_line_breaks_retain_format(
+    tokenizer: tokenize.SentenceTokenizer, text: str, expected: list[str]
+) -> None:
+    tokens = tokenizer.tokenize(text=text)
+    assert tokens == expected
+    assert "".join(tokens) == text
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+)
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # newline at the end of a chunk (like filter_markdown line output)
+        [
+            "Keep the dressing clean and dry\n",
+            "Change it once a day after a bath\n",
+            "Call your nurse if you see redness or swelling",
+        ],
+        # newline mid-chunk across small streamed tokens
+        [
+            "Keep the dressing ",
+            "clean and dry\nChange ",
+            "it once a day ",
+            "after a bath\nCall your ",
+            "nurse if you see redness or swelling",
+        ],
+        # blank lines + CRLF streamed in small chunks
+        [
+            "Keep the dressing clean and dry\r\n",
+            "\r\n",
+            "Change it once a day after a bath\n\n",
+            "Call your nurse if you see redness or swelling",
+        ],
+    ],
+)
+async def test_streamed_sent_tokenizer_emits_lines_before_end_of_input(
+    tokenizer: tokenize.SentenceTokenizer, chunks: list[str]
+) -> None:
+    # the first line must reach TTS as soon as the second line begins, before end_input()
+    stream = tokenizer.stream()
+    stream.push_text(chunks[0])
+    stream.push_text(chunks[1])
+    if len(chunks) > 2 and chunks[1].strip() == "":
+        stream.push_text(chunks[2])
+        remaining = chunks[3:]
+    else:
+        remaining = chunks[2:]
+
+    first = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+    assert first.token == NEWLINE_LIST_EXPECTED[0]
+
+    for chunk in remaining:
+        stream.push_text(chunk)
+    stream.end_input()
+
+    rest = [ev.token async for ev in stream]
+    assert [first.token, *rest] == NEWLINE_LIST_EXPECTED
+
+
+@pytest.mark.parametrize(
+    "splitter",
+    [
+        functools.partial(split_sentences, min_sentence_len=20),
+        functools.partial(blingfire._split_sentences, min_sentence_len=20),
+    ],
+)
+def test_split_sentences_line_break_offsets_stay_accurate(splitter) -> None:
+    text = "Keep the dressing clean and dry\n\nChange it once a day after a bath\r\nCall your nurse if you see redness"
+    spans = splitter(text)
+    assert [s for s, _, _ in spans] == [
+        "Keep the dressing clean and dry",
+        "Change it once a day after a bath",
+        "Call your nurse if you see redness",
+    ]
+    assert spans[0][1] == 0
+    assert spans[-1][2] == len(text)
+    for sent, start, end in spans:
+        assert text[start:end].strip() == sent
+    for prev, curr in zip(spans, spans[1:], strict=False):
+        assert prev[2] == curr[1]
+
+
+def test_blingfire_xml_aware_handles_line_breaks() -> None:
+    tok = blingfire.SentenceTokenizer(min_sentence_len=20, xml_aware=True)
+    # self-closing tag after newline stays with the following line
+    text = (
+        "Keep the dressing clean and dry\n"
+        '<expr type="emotion" label="warm"/>Change it once a day after a bath'
+    )
+    assert tok.tokenize(text) == [
+        "Keep the dressing clean and dry",
+        '<expr type="emotion" label="warm"/>Change it once a day after a bath',
+    ]
+    # wrapping tag spanning a line break is kept intact
+    wrapped = (
+        "<whisper>Keep the dressing clean and dry\nChange it once a day after a bath</whisper>"
+    )
+    assert tok.tokenize(wrapped) == [wrapped]
