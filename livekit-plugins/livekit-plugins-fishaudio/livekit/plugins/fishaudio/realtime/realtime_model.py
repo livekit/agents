@@ -25,6 +25,7 @@ from openai.types.realtime import (
     ConversationItemAdded,
     ConversationItemCreateEvent,
     ConversationItemDeleteEvent,
+    RealtimeClientEvent,
     RealtimeSessionCreateRequest,
     ResponseAudioDeltaEvent,
     ResponseAudioDoneEvent,
@@ -193,6 +194,11 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # whether each response skips the wait for tool results, decided when the server
         # creates it, so that a replay does not read a later turn
         self._skips_tool_wait: dict[str, bool] = {}
+        # the items the client created itself: only a turn the server took from the user's
+        # audio is one it answers
+        self._client_item_ids: set[str] = set()
+        # held responses dropped by an interruption, whose events are thrown away
+        self._dropped_response_ids: set[str] = set()
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("openai_server_event_received", self._on_fish_server_event)
 
@@ -205,6 +211,13 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._pending_call_ids = set()
         self._user_turn_after_tool_call = False
         self._skips_tool_wait = {}
+        self._client_item_ids = set()
+        self._dropped_response_ids = set()
+
+    def send_event(self, event: RealtimeClientEvent | dict[str, Any]) -> None:
+        if isinstance(event, ConversationItemCreateEvent) and event.item.id:
+            self._client_item_ids.add(event.item.id)
+        super().send_event(event)
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         try:
@@ -283,8 +296,13 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # with create_response=False the server only ends the turn; the client asks for the
         # reply, and that reply is told apart by its generate_reply()
         server_answers = turn_detection is not None and turn_detection.create_response is not False
+        # an item the client sent (a video frame, a chat_ctx update) is not a turn the server
+        # answers
+        from_client = item.id in self._client_item_ids
+        self._client_item_ids.discard(item.id or "")
         if (
             server_answers
+            and not from_client
             and self._pending_call_ids
             and item.type == "message"
             and item.role == "user"
@@ -341,8 +359,29 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     # -- responses ------------------------------------------------------------------------
 
+    @property
+    def has_active_generation(self) -> bool:
+        # a held reply is in flight too, so interrupt() must cancel it
+        return super().has_active_generation or len(self._deferred_response_ids) > 0
+
+    def interrupt(self) -> None:
+        super().interrupt()
+        if not self._deferred_response_ids:
+            return
+        # a held reply was never heard: drop it rather than play it after the cut
+        self._dropped_response_ids |= self._deferred_response_ids
+        self._deferred_events = [
+            held for held in self._deferred_events if held[0] not in self._dropped_response_ids
+        ]
+        self._deferred_response_ids = set()
+
     def _defer(self, response_id: str | None, handler: Callable[[Any], None], event: Any) -> bool:
         """Hold an event of a response that started before the one being spoken ended."""
+        if response_id is not None and response_id in self._dropped_response_ids:
+            if isinstance(event, ResponseDoneEvent):
+                self._dropped_response_ids.discard(response_id)
+                self._skips_tool_wait.pop(response_id, None)
+            return True
         if response_id is None or response_id not in self._deferred_response_ids:
             return False
         self._deferred_events.append((response_id, handler, event))
@@ -429,10 +468,22 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def _handle_response_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
         if self._defer(event.response_id, self._handle_response_output_item_done, event):
             return
-        if event.item.type == "function_call" and event.item.call_id:
+        if (
+            event.item.type == "function_call"
+            and event.item.call_id
+            and self._forwards_events_of(event.response_id)
+        ):
+            # only a call the framework runs gets a result; one of a discarded response would
+            # hold every later reply
             self._pending_call_ids.add(event.item.call_id)
             self._user_turn_after_tool_call = False
         super()._handle_response_output_item_done(event)
+
+    def _forwards_events_of(self, response_id: str | None) -> bool:
+        try:
+            return self._generation_for(response_id) is not None
+        except RuntimeError:
+            return False
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
         response_id = event.response.id

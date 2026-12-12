@@ -94,4 +94,4 @@ session = AgentSession(
 )
 ```
 
-No `stt`, `llm`, `tts`, `vad` or turn detector is needed. Instructions and tools work as with any realtime model. Pass `voice` to use a Fish Audio voice ID. Pass `language` with an ISO 639-1 code, such as `"ja"`, to set the language the model replies in. Left out, the model chooses, and tends to reply in the language of its instructions.
+No `stt`, `llm`, `tts`, `vad` or turn detector is needed. Instructions and tools work as with any realtime model. Pass `voice` to use a Fish Audio voice ID. Pass `language` with a BCP-47 tag, such as `"ja"` or `"es-MX"`, to set the language the model replies in. Left out, the model chooses, and tends to reply in the language of its instructions.

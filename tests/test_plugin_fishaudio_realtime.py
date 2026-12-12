@@ -11,6 +11,7 @@ import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from openai.types.realtime import (
     ConversationItemAdded,
+    ConversationItemCreateEvent,
     ConversationItemDeletedEvent,
     ResponseAudioDeltaEvent,
     ResponseCreatedEvent,
@@ -711,6 +712,127 @@ async def test_turn_the_server_does_not_answer_does_not_release_the_tool_reply(
 
     _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
     _server_event(session, _item_added("item_user", "user"))
+    for event in _reply_events("resp_2", "item_tool_reply")[:3]:
+        _server_event(session, event)
+
+    assert len(generations) == 1
+
+
+async def _send_tool_result(session: RealtimeSession, call_id: str) -> None:
+    """Send a tool result the way the session does, and have the server add it."""
+    chat_ctx = llm.ChatContext.empty()
+    chat_ctx.items.append(
+        llm.FunctionCallOutput(
+            id="item_result", call_id=call_id, name="get_weather", output="sunny", is_error=False
+        )
+    )
+    _queued(session)
+    update = asyncio.create_task(session.update_chat_ctx(chat_ctx))
+    await asyncio.sleep(0)
+    sent = _queued(session)[0]
+    added = {
+        "type": "conversation.item.added",
+        "event_id": "evt",
+        "item": sent["item"],
+        "previous_item_id": None,
+    }
+    _server_event(session, added)
+    await asyncio.wait_for(update, timeout=1.0)
+
+
+async def test_interrupt_cancels_a_held_reply(open_session: Any) -> None:
+    # with turns the client ends, the server only hears of a cut from response.cancel
+    session = open_session(turn_detection_disabled=True)
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+    call_id = "call_0532b63ae73d4a468bb2527320e72d0b"
+
+    _tool_call_response(session, call_id)
+    held = _reply_events("resp_2", "item_held")
+    for event in held[:3]:
+        _server_event(session, event)
+    _queued(session)
+    session.interrupt()
+
+    assert [event["type"] for event in _queued(session)] == ["response.cancel"]
+
+    await _send_tool_result(session, call_id)
+    for event in held[3:]:
+        _server_event(session, event)
+    for event in _reply_events("resp_3", "item_answer")[:3]:
+        _server_event(session, event)
+
+    response_ids = []
+    for generation in generations:
+        response_ids.append(generation.response_id)
+    assert response_ids == ["resp_1", "resp_3"]
+
+
+async def test_tool_call_of_a_discarded_response_does_not_hold_later_replies(
+    open_session: Any,
+) -> None:
+    session = open_session()
+    _queued(session)
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    reply = session.generate_reply(instructions="Read out the checklist.")
+    client_event_id = _queued(session)[0]["response"]["metadata"]["client_event_id"]
+    reply.cancel()
+    await asyncio.sleep(0)
+    discarded = {
+        "id": "resp_1",
+        "object": "realtime.response",
+        "output": [],
+        "metadata": {"client_event_id": client_event_id},
+    }
+    _server_event(session, {"type": "response.created", "event_id": "evt", "response": discarded})
+    call = {
+        "id": "item_call",
+        "type": "function_call",
+        "call_id": "call_0532b63ae73d4a468bb2527320e72d0b",
+        "name": "get_weather",
+        "arguments": "{}",
+    }
+    item_done = {
+        "type": "response.output_item.done",
+        "event_id": "evt",
+        "response_id": "resp_1",
+        "output_index": 0,
+        "item": call,
+    }
+    _server_event(session, item_done)
+    discarded["status"] = "cancelled"
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": discarded})
+    for event in _reply_events("resp_2", "item_answer")[:3]:
+        _server_event(session, event)
+
+    response_ids = []
+    for generation in generations:
+        response_ids.append(generation.response_id)
+    assert response_ids == ["resp_2"]
+
+
+async def test_user_item_the_client_sent_does_not_release_the_tool_reply(
+    open_session: Any,
+) -> None:
+    # a video frame arrives as a user item, but it is not a turn the server answers
+    session = open_session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+    frame = {
+        "type": "conversation.item.create",
+        "item": {
+            "id": "item_frame",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "a frame"}],
+        },
+    }
+    session.send_event(ConversationItemCreateEvent.model_validate(frame))
+    _server_event(session, _item_added("item_frame", "user"))
     for event in _reply_events("resp_2", "item_tool_reply")[:3]:
         _server_event(session, event)
 
