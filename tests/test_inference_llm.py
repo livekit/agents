@@ -557,8 +557,9 @@ def _error_chunk(code: object, message: str) -> bytes:
         ([_error_chunk(400, "Context too long")], 400, False, 1),
         ([_TEXT, _error_chunk(502, "Provider returned error")], 502, False, 1),
         ([_error_chunk("server_error", "Something went wrong")], -1, True, 3),
+        ([_TEXT, _error_chunk(499, "Upstream cancelled")], -1, False, 1),
     ],
-    ids=["rate-limited", "bad-request", "after-output", "string-code"],
+    ids=["rate-limited", "bad-request", "after-output", "string-code", "provider-499"],
 )
 async def test_error_sent_inside_the_stream_is_a_status_error(
     chunks: list[bytes], status_code: int, retryable: bool, attempts_made: int
@@ -574,6 +575,26 @@ async def test_error_sent_inside_the_stream_is_a_status_error(
     assert error.status_code == status_code
     assert error.retryable is retryable
     assert len(attempts) == attempts_made
+
+
+async def test_stream_error_body_drops_echoed_request_content() -> None:
+    flagged = _chunk(
+        {"content": ""},
+        finish_reason="error",
+        error={
+            "code": 403,
+            "message": "Input was flagged by moderation",
+            "metadata": {"reasons": ["harassment"], "flagged_input": "the user's own words"},
+        },
+    )
+    model, _, _ = _retry_llm(lambda _: _Stream([flagged, _DONE], stall=False))
+
+    with pytest.raises(APIStatusError) as exc_info:
+        await _drain(model)
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.body == {"code": 403, "message": "Input was flagged by moderation"}
+    assert "the user's own words" not in str(exc_info.value)
 
 
 async def test_dropped_connection_mid_stream_is_still_a_connection_error() -> None:
