@@ -222,6 +222,11 @@ def _has_aligned_transcript(model: str, extra_kwargs: dict[str, Any]) -> bool:
         # and the gateway forwards them as an aligned transcript, so this is
         # opt-out rather than opt-in: only an explicit False turns them off.
         return extra_kwargs.get("word_timestamps", True) is not False
+    if provider == "rime":
+        # Rime has no option for word timings: the gateway always asks for them,
+        # so every rime session claims an aligned transcript. For languages Rime
+        # can't align, none arrive and the session uses the generated text.
+        return True
     return False
 
 
