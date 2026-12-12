@@ -73,7 +73,10 @@ _NON_RETRYABLE_ERROR_CODES = frozenset(
         "forbidden",
         "payment_required",
         "insufficient_credits",
+        "insufficient_balance",
         "quota_exceeded",
+        "invalid_model",
+        "invalid_language",
         "unsupported_model",
     }
 )
