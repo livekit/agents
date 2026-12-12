@@ -518,3 +518,41 @@ async def test_local_events_do_not_reset_retry_budget(event_type: SpeechEventTyp
         assert stream._num_retries == 2
     finally:
         await stream.aclose()
+
+
+async def test_stream_adapter_stamps_end_of_speech_when_the_vad_emits_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A segment recognized while the next one is spoken must keep its own end time."""
+    frame = silence_frame(duration=0.1, sample_rate=16_000)
+    monkeypatch.setattr("livekit.agents.stt.stream_adapter.utils.merge_frames", lambda _: frame)
+    speeches = [
+        FakeUserSpeech(start_time=0.0, end_time=0.1, transcript="first", stt_delay=0.0),
+        FakeUserSpeech(start_time=0.5, end_time=0.6, transcript="second", stt_delay=0.0),
+    ]
+    # the first recognize is still in flight when the second segment ends
+    batch_stt = FakeSTT(fake_transcript="hello", fake_timeout=1.0)
+    batch_stt._capabilities.streaming = False
+    adapter = StreamAdapter(
+        stt=batch_stt,
+        vad=FakeVAD(
+            fake_user_speeches=speeches,
+            min_speech_duration=0.01,
+            min_silence_duration=0.55,
+        ),
+    )
+
+    try:
+        async with adapter.stream() as stream:
+            stream.push_frame(frame)
+            stream.end_input()
+            events = [event async for event in stream]
+    finally:
+        await adapter.aclose()
+
+    end_events = [event for event in events if event.type == SpeechEventType.END_OF_SPEECH]
+    assert len(end_events) == 2
+    # speech_end_time is a wall clock; the two segments ended 0.5s apart
+    assert end_events[1].speech_end_time - end_events[0].speech_end_time == pytest.approx(
+        speeches[1].end_time - speeches[0].end_time, abs=0.05
+    )
