@@ -184,6 +184,9 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._deferred_events: list[tuple[str, Callable[[Any], None], Any]] = []
         # the tool calls the server is still waiting on a result for
         self._pending_call_ids: set[str] = set()
+        # whether the user ended a turn since the last tool call: the next response answers
+        # them, not the tool
+        self._user_turn_after_tool_call = False
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("openai_server_event_received", self._on_fish_server_event)
 
@@ -194,6 +197,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._deferred_response_ids = set()
         self._deferred_events = []
         self._pending_call_ids = set()
+        self._user_turn_after_tool_call = False
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         try:
@@ -267,6 +271,9 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         if event.previous_item_id is None:
             # the server never says where an item goes, and the base reads that as "first"
             event.previous_item_id = self._remote_chat_ctx.tail_id
+        item = event.item
+        if self._pending_call_ids and item.type == "message" and item.role == "user":
+            self._user_turn_after_tool_call = True
         super()._handle_conversion_item_added(event)
 
     def _create_update_chat_ctx_events(
@@ -346,7 +353,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         response_id = event.response.id
         waiting_on_tools = len(self._pending_call_ids) > 0
-        if waiting_on_tools and self._answers_generate_reply(event):
+        if waiting_on_tools and self._user_turn_after_tool_call:
+            # answers the user, who spoke while the tool ran, so it does not wait for the
+            # tool results
+            self._user_turn_after_tool_call = False
+            waiting_on_tools = False
+        elif waiting_on_tools and self._answers_generate_reply(event):
             # asked for by the client, so it does not wait for the tool results
             waiting_on_tools = False
         held = self._active_response_id is not None or waiting_on_tools
@@ -401,6 +413,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             return
         if event.item.type == "function_call" and event.item.call_id:
             self._pending_call_ids.add(event.item.call_id)
+            self._user_turn_after_tool_call = False
         super()._handle_response_output_item_done(event)
 
     def _handle_response_done(self, event: ResponseDoneEvent) -> None:
@@ -415,5 +428,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         try:
             super()._handle_response_done(event)
         finally:
-            self._active_response_id = None
-            self._replay_deferred()
+            # a stray response.done (one can arrive around an interruption) must not end the
+            # response being spoken
+            if response_id == self._active_response_id:
+                self._active_response_id = None
+                self._replay_deferred()

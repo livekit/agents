@@ -617,3 +617,38 @@ async def test_response_that_starts_early_waits_for_the_one_being_spoken(
         frames = [frame async for frame in message.audio_stream]
         message_ids.append((message.message_id, len(frames)))
     assert message_ids == [("item_1", 1), ("item_2", 1)]
+
+
+async def test_reply_to_the_user_during_a_tool_call_is_not_held(open_session: Any) -> None:
+    # the user speaks while the tool runs: the server answers them before it has the result
+    session = open_session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    _tool_call_response(session, "call_0532b63ae73d4a468bb2527320e72d0b")
+    _server_event(session, _item_added("item_user", "user"))
+    for event in _reply_events("resp_2", "item_answer")[:3]:
+        _server_event(session, event)
+
+    response_ids = []
+    for generation in generations:
+        response_ids.append(generation.response_id)
+    assert response_ids == ["resp_1", "resp_2"]
+
+
+async def test_stray_response_done_does_not_end_the_reply_being_spoken(
+    open_session: Any,
+) -> None:
+    session = open_session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+
+    for event in _reply_events("resp_1", "item_1")[:3]:
+        _server_event(session, event)
+    for event in _reply_events("resp_2", "item_2")[:3]:
+        _server_event(session, event)
+    stray = {"id": "resp_old", "object": "realtime.response", "status": "cancelled"}
+    _server_event(session, {"type": "response.done", "event_id": "evt", "response": stray})
+
+    assert len(generations) == 1
+    assert session._active_response_id == "resp_1"
