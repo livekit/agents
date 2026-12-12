@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import time
-from collections.abc import AsyncIterable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -23,7 +23,8 @@ from ..llm import (
     utils as llm_utils,
 )
 from ..llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
-from ..log import logger
+from ..llm.delegation import _DelegatedResponse
+from ..log import _exception_log_fields, logger
 from ..telemetry import gen_ai as gen_ai_telemetry, input_delta, otel_metrics, trace_types, tracer
 from ..types import (
     USERDATA_TIMED_TRANSCRIPT,
@@ -186,6 +187,35 @@ def perform_llm_inference(
     return llm_task, data
 
 
+def perform_direct_tool_calls(
+    tool_calls: Mapping[str, Mapping[str, Any]],
+) -> tuple[asyncio.Task[bool], _LLMGenerationData]:
+    """Stand in for an LLM step whose whole output is calls to ``tool_calls``.
+
+    ``tool_calls`` maps each tool name to its arguments. No request is made and no
+    ``llm_node`` span is recorded, so the calls reach the tool executor the way an LLM's
+    do without being attributed to the LLM.
+    """
+    data = _LLMGenerationData(text_ch=aio.Chan(), function_ch=aio.Chan())
+    for name, arguments in tool_calls.items():
+        fnc_call = llm.FunctionCall(
+            id=f"{data.id}/fnc_{len(data.generated_functions)}",
+            call_id=utils.shortuuid("call_"),
+            name=name,
+            arguments=json.dumps(arguments),
+        )
+        data.generated_functions.append(fnc_call)
+        data.function_ch.send_nowait(fnc_call)
+    data.text_ch.close()
+    data.function_ch.close()
+    data.started_fut.set_result(None)
+
+    async def _generated() -> bool:
+        return True
+
+    return asyncio.create_task(_generated()), data
+
+
 @utils.log_exceptions(logger=logger)
 @tracer.start_as_current_span("llm_node")
 async def _llm_inference_task(
@@ -316,8 +346,9 @@ async def _llm_inference_task(
                 text_ch.send_nowait(chunk)
                 content = None
             else:
-                logger.warning(
-                    f"LLM node returned an unexpected type: {type(chunk)}",
+                logger.debug(
+                    "ignored an unsupported LLM chunk",
+                    extra={"chunk_type": type(chunk).__name__},
                 )
                 content = None
 
@@ -688,7 +719,7 @@ async def _audio_forwarding_task(
             try:
                 await tts_output.aclose()
             except Exception as e:
-                logger.warning("error while closing tts output: %s", e)
+                logger.warning("error while closing tts output", exc_info=e)
 
         if not cancelled and tts_data is not None and tts_data.error is not None:
             audio_output._mark_input_truncated()
@@ -906,11 +937,8 @@ async def _execute_tools_task(
 
             if (function_tool := tool_ctx.function_tools.get(fnc_call.name)) is None:
                 logger.warning(
-                    f"unknown AI function `{fnc_call.name}`",
-                    extra={
-                        "function": fnc_call.name,
-                        "speech_id": speech_handle.id,
-                    },
+                    "ignoring call to an unknown tool",
+                    extra={"function": fnc_call.name, "speech_id": speech_handle.id},
                 )
                 _tool_completed(
                     make_tool_output(
@@ -927,10 +955,11 @@ async def _execute_tools_task(
 
             if not isinstance(function_tool, llm.FunctionTool | llm.RawFunctionTool):
                 logger.error(
-                    f"unknown tool type: {type(function_tool)}",
+                    "received an unsupported tool type",
                     extra={
                         "function": fnc_call.name,
                         "speech_id": speech_handle.id,
+                        "tool_type": type(function_tool).__name__,
                     },
                 )
                 _tool_completed(
@@ -951,12 +980,12 @@ async def _execute_tools_task(
                 raw_args = llm_utils.parse_function_arguments(json_args)
             except ValueError as e:
                 logger.warning(
-                    f"invalid arguments for AI function `{fnc_call.name}`",
+                    "invalid tool arguments",
                     extra={
                         "function": fnc_call.name,
                         "lk.pii.arguments": fnc_call.arguments,
-                        "lk.pii.error": str(e),
                         "speech_id": speech_handle.id,
+                        **_exception_log_fields(e),
                     },
                 )
                 _tool_completed(
@@ -994,9 +1023,10 @@ async def _execute_tools_task(
                 )
 
                 logger.debug(
-                    "executing mock tool" if mocked else "executing tool",
+                    "executing tool",
                     extra={
                         "function": fnc_call.name,
+                        "mocked": mocked,
                         "lk.pii.arguments": fnc_call.arguments,
                         "speech_id": speech_handle.id,
                     },
@@ -1056,7 +1086,7 @@ async def _execute_tools_task(
                                 extra={
                                     "function": fnc_call.name,
                                     "speech_id": speech_handle.id,
-                                    "lk.pii.error": e.message,
+                                    trace_types.ATTR_LK_ERROR: e.message,
                                 },
                             )
                         elif not isinstance(e, StopResponse):
@@ -1206,8 +1236,12 @@ def make_tool_output(
         other_outputs = [item for item in output if not isinstance(item, Agent)]
         if len(agent_tasks) > 1:
             logger.error(
-                f"AI function `{fnc_call.name}` returned multiple AgentTask instances, ignoring the output",  # noqa: E501
-                extra={"call_id": fnc_call.call_id, "lk.pii.output": output},
+                "tool returned more than one agent; ignoring its output",
+                extra={
+                    "call_id": fnc_call.call_id,
+                    "lk.pii.output": output,
+                    "function": fnc_call.name,
+                },
             )
             return ToolExecutionOutput(
                 fnc_call=fnc_call.model_copy(),
@@ -1380,6 +1414,169 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
     # loop in case there are items with the same id (shouldn't happen!)
     while (msg := chat_ctx.get_by_id(item_id)) is not None:
         chat_ctx.items.remove(msg)
+
+
+# follows a reply that left results unheard, so the next reply tells the user what they missed
+_UNHEARD_RESULTS_NOTE = (
+    "Your last reply may not have told the user these results:\n{results}\n{heard}\n"
+    "If that already told them a result, don't repeat it. In your next reply, tell them the "
+    "rest in your own words. The calls behind these results are done, so don't make them again."
+)
+# the note quotes at most this tail of each heard reply
+_UNHEARD_RESULTS_HEARD_MAX_CHARS = 200
+# id of the pipeline's per-request note, so it is stripped before the request is forwarded
+_UNHEARD_RESULTS_NOTE_ID = "lk.unheard_results_note"
+# user turns results are kept for at most, so the user can move on from them
+_UNHEARD_RESULTS_TURNS = 3
+
+
+class _UnheardResults:
+    """Results the user must hear, kept until a reply after them plays out.
+
+    A tool output that asks for a reply is one, unless a delegation made its call, since then the
+    delegation's final response is what the model speaks. A reply
+    the user cut off leaves them unheard, and so does a ``duplex`` model's reply after the user
+    spoke, since a model that takes its own turns answers the user first.
+    """
+
+    def __init__(self) -> None:
+        self._results: list[llm.FunctionCallOutput | _DelegatedResponse] = []
+        # calls each running delegation made, whose outputs only its final response tells
+        self._delegated_tool_calls: dict[str | None, set[str]] = {}
+        # what the user heard of the replies that left the results, None until a reply does
+        self._heard: tuple[str, ...] | None = None
+        # duplex replies that were playing when a result arrived, which may have told it
+        self._said_as_results_arrived: list[str] = []
+        # when the note last went out; a reply generated after it had the note
+        self._noted_at: float | None = None
+        self._user_spoke_at: float | None = None
+        self._turns = 0
+        self._in_user_turn = False
+
+    def __bool__(self) -> bool:
+        return bool(self._results)
+
+    def add(self, items: Iterable[llm.ChatItem | _DelegatedResponse]) -> None:
+        for item in items:
+            if isinstance(item, _DelegatedResponse):
+                calls = self._delegated_tool_calls.setdefault(item.delegation_id, set())
+                calls.update(c.call_id for c in item.function_calls)
+                # an output can land before the response that made its call ends
+                self._results = [
+                    r
+                    for r in self._results
+                    if not (isinstance(r, llm.FunctionCallOutput) and r.call_id in calls)
+                ]
+                if not item.final:
+                    continue
+                del self._delegated_tool_calls[item.delegation_id]
+                if not item.text:
+                    continue
+            # an output is recorded again when its call is
+            elif (
+                item.type != "function_call_output"
+                or not item.reply_required
+                or any(item.call_id in c for c in self._delegated_tool_calls.values())
+                or any(
+                    isinstance(r, llm.FunctionCallOutput) and r.id == item.id for r in self._results
+                )
+            ):
+                continue
+            self._results.append(item)
+            self._turns = 0
+
+    def on_user_message(self, msg: llm.ChatMessage) -> None:
+        # what the user said before the results arrived is not about them
+        if (
+            not self._results
+            or not msg.text_content
+            or msg.created_at < _arrived_at(self._results[0])
+        ):
+            return
+        if self._user_spoke_at is None:
+            self._user_spoke_at = msg.created_at
+        # user messages with no reply between them are one turn
+        if not self._in_user_turn:
+            self._in_user_turn = True
+            self._turns += 1
+            if self._turns > _UNHEARD_RESULTS_TURNS:
+                self._results, self._heard, self._noted_at, self._user_spoke_at = (
+                    [],
+                    None,
+                    None,
+                    None,
+                )
+                self._said_as_results_arrived = []
+
+    def on_reply_ended(
+        self, *, generated_at: float, text: str, interrupted: bool, duplex: bool
+    ) -> str | None:
+        """Take a reply that ended, and return the note to send when it left the results unheard.
+
+        A reply can tell only the results that arrived before it was generated. The note goes again
+        when a reply generated after it, which had it, is cut off too.
+        """
+        self._in_user_turn = False
+        # a duplex model speaks a result as soon as it arrives, even in a reply already playing
+        if duplex and text and any(_arrived_at(r) > generated_at for r in self._results):
+            self._said_as_results_arrived.append(text.strip())
+        # the note quotes those replies too, so the model can tell whether they told the results
+        said = tuple(dict.fromkeys([*self._said_as_results_arrived, text.strip()]))
+        # the results the model had when it generated this reply
+        results_in_context = {id(r) for r in self._results if _arrived_at(r) <= generated_at}
+        if not results_in_context:
+            return None
+        heard = self._heard
+        if interrupted:
+            # a reply cut off before a word adds nothing to what the user heard
+            if text or heard is None:
+                self._heard = said
+        elif not text:
+            return None
+        elif (
+            duplex
+            and heard is None
+            and self._user_spoke_at is not None
+            and self._user_spoke_at < generated_at
+        ):
+            # a duplex model may answer the user first, so the results are still to tell
+            self._heard = said
+        else:
+            self._results = [r for r in self._results if id(r) not in results_in_context]
+            self._heard = self._noted_at = self._user_spoke_at = None
+            # the results left arrived while this reply played, so only it may have told them
+            self._said_as_results_arrived = [text.strip()] if duplex and self._results else []
+            return None
+        # a note goes out when what the user heard changed, or when this reply had the last note
+        # and still left the results unheard
+        had_note = self._noted_at is not None and generated_at >= self._noted_at
+        if self._heard == heard and not had_note:
+            return None
+        self._noted_at = time.time()
+        return self.note()
+
+    def note(self) -> str | None:
+        """The note for the next reply, while a reply left the results unheard."""
+        if self._heard is None:
+            return None
+        tail = " ... ".join(
+            t
+            if len(t) <= _UNHEARD_RESULTS_HEARD_MAX_CHARS
+            else f"...{t[-_UNHEARD_RESULTS_HEARD_MAX_CHARS:]}"
+            for t in self._heard
+            if t
+        )
+        return _UNHEARD_RESULTS_NOTE.format(
+            results="\n".join(
+                f'{i}. "{r.text if isinstance(r, _DelegatedResponse) else r.output}"'
+                for i, r in enumerate(self._results, 1)
+            ),
+            heard=f'They heard up to: "{tail}"' if tail else "They heard none of that reply.",
+        )
+
+
+def _arrived_at(result: llm.FunctionCallOutput | _DelegatedResponse) -> float:
+    return result.ended_at if isinstance(result, _DelegatedResponse) else result.created_at
 
 
 EXPRESSIVE_INSTRUCTIONS_MESSAGE_ID = "lk.expressive.instructions"  #  value must not change

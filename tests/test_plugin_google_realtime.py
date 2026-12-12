@@ -1,19 +1,35 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
+import io
 import logging
-from collections.abc import AsyncIterator, Iterator
+import struct
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from fractions import Fraction
 from typing import Any
 
+import av
+import numpy as np
 import pytest
 from google.auth.credentials import AnonymousCredentials
 from google.genai import types
 
+from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.voice.io import PlaybackFinishedEvent
+from livekit.plugins.google.realtime import AvatarSession, _avatar_stream, avatar as avatar_module
+from livekit.plugins.google.realtime._avatar_stream import (
+    AVATAR_AUDIO_SAMPLE_RATE,
+    AvatarStreamDecoder,
+)
 from livekit.plugins.google.realtime.api_proto import ClientEvents
+from livekit.plugins.google.realtime.avatar import _AvatarPlayoutOutput
 from livekit.plugins.google.realtime.realtime_api import (
     RealtimeModel,
     RealtimeSession,
@@ -56,11 +72,13 @@ def test_model_api_mismatch_warns(
             location="eu",
         )
     assert realtime_model.provider == ("Vertex AI" if vertexai else "Gemini")
-    messages = [r.message for r in caplog.records if r.name == "livekit.plugins.google"]
+    records = [r for r in caplog.records if r.name == "livekit.plugins.google"]
     if warns:
-        assert len(messages) == 1
-        assert f"Model '{model}' may not be available" in messages[0]
-        assert f"vertexai={vertexai}" in messages[0]
+        [record] = records
+        assert record.model == model
+        assert (
+            "Vertex AI" in record.getMessage() if vertexai else "Gemini API" in record.getMessage()
+        )
     else:
         assert not caplog.records
 
@@ -474,10 +492,10 @@ def _tool_output(
 
 @asynccontextmanager
 async def _make_connected_session(
-    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False
+    monkeypatch: pytest.MonkeyPatch, *, non_blocking_tools: bool = False, **options: Any
 ) -> AsyncIterator[RealtimeSession]:
     """A session that believes it is connected; client events queue in `_msg_ch`."""
-    async with _make_session(monkeypatch) as session:
+    async with _make_session(monkeypatch, **options) as session:
         if non_blocking_tools:
             session._opts.tool_behavior = types.Behavior.NON_BLOCKING
         session._msg_ch = utils.aio.Chan[ClientEvents]()
@@ -508,7 +526,7 @@ async def test_tool_response_scheduling_follows_the_output(
     """A result owed by an interrupted turn goes out SILENT; a normal one keeps the default."""
     async with _make_connected_session(monkeypatch, non_blocking_tools=True) as session:
         session._start_new_generation()
-        session._handle_tool_calls(_tool_call())
+        session._handle_tool_calls(_lookup_call())
         await _drain_sent(session)
 
         chat_ctx = session.chat_ctx.copy()
@@ -555,6 +573,148 @@ async def test_blocking_tools_send_the_response_and_warn_it_cannot_be_silent(
         warnings = [r for r in caplog.records if "wants no reply" in r.message]
         assert len(warnings) == 2, "every update reports what it could not keep quiet"
         assert [r.functions for r in warnings] == [["lookup"], ["search"]]  # type: ignore[attr-defined]
+        assert [r.__dict__["hint"] for r in warnings] == ["pass tool_behavior=NON_BLOCKING"] * 2
+
+
+@pytest.mark.parametrize(
+    "thinking_level, reply_required, scheduling",
+    [
+        (None, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, False, types.FunctionResponseScheduling.SILENT),
+        (types.ThinkingLevel.MINIMAL, True, types.FunctionResponseScheduling.WHEN_IDLE),
+        (types.ThinkingLevel.LOW, False, None),
+        (types.ThinkingLevel.MEDIUM, False, None),
+        (types.ThinkingLevel.HIGH, False, None),
+        (types.ThinkingLevel.HIGH, True, None),
+    ],
+)
+async def test_gemini_4_live_background_reasoning_sends_no_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    thinking_level: types.ThinkingLevel | None,
+    reply_required: bool,
+    scheduling: types.FunctionResponseScheduling | None,
+) -> None:
+    """Above MINIMAL thinking, gemini-4-live closes with 1007 on any `scheduling` value."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._start_new_generation()
+        session._handle_tool_calls(_lookup_call())
+        await _drain_sent(session)
+
+        chat_ctx = session.chat_ctx.copy()
+        chat_ctx.items.append(_tool_output(reply_required=reply_required))
+        await session.update_chat_ctx(chat_ctx)
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling == scheduling
+
+        warnings = [r for r in caplog.records if "wants no reply" in r.message]
+        if scheduling is None and not reply_required:
+            (warning,) = warnings
+            assert warning.__dict__["hint"] == "lower thinking_level to MINIMAL"
+        else:
+            assert not warnings
+
+
+async def test_gemini_4_live_background_reasoning_rejects_tool_calls_without_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error sent back for a call made under tool_choice='none' carries no scheduling either."""
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+    ) as session:
+        session._reject_tool_calls(_tool_call().function_calls or [])
+
+        responses = [
+            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
+        ]
+        assert len(responses) == 1
+        assert responses[0].function_responses is not None
+        assert responses[0].function_responses[0].scheduling is None
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "thinking_level", "warns"),
+    [
+        ("gemini-4-live", False, types.ThinkingLevel.LOW, True),
+        ("gemini-4-live", False, types.ThinkingLevel.MINIMAL, False),
+        ("gemini-4-live", True, types.ThinkingLevel.LOW, False),
+        ("gemini-3.8-live-extended-thinking", False, types.ThinkingLevel.LOW, False),
+    ],
+)
+def test_scheduling_warns_when_background_reasoning_ignores_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    vertexai: bool,
+    thinking_level: types.ThinkingLevel,
+    warns: bool,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "fake-project")
+    with caplog.at_level(logging.WARNING):
+        RealtimeModel(
+            model=model,
+            vertexai=vertexai,
+            credentials=AnonymousCredentials(),
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+            tool_response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+        )
+
+    assert any("rejects scheduling" in r.message for r in caplog.records) == warns
+
+
+@pytest.mark.parametrize(
+    ("thinking_level", "raises"),
+    [(types.ThinkingLevel.LOW, True), (types.ThinkingLevel.MINIMAL, False), (None, False)],
+)
+def test_gemini_4_live_rejects_blocking_tools_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, thinking_level: types.ThinkingLevel | None, raises: bool
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    options: dict[str, Any] = {
+        "model": "gemini-4-live",
+        "thinking_config": types.ThinkingConfig(thinking_level=thinking_level),
+        "tool_behavior": types.Behavior.BLOCKING,
+    }
+
+    if raises:
+        with pytest.raises(ValueError, match="does not support tool_behavior=BLOCKING"):
+            RealtimeModel(**options)
+    else:
+        RealtimeModel(**options)
+
+
+async def test_gemini_4_live_ignores_blocking_update_above_minimal_thinking(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _make_session(
+        monkeypatch,
+        model="gemini-4-live",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    ) as session:
+        with caplog.at_level(logging.WARNING):
+            session._realtime_model.update_options(tool_behavior=types.Behavior.BLOCKING)
+            session.update_options(tool_behavior=types.Behavior.BLOCKING)
+
+        assert session._opts.tool_behavior == types.Behavior.NON_BLOCKING
+        assert not session._session_should_close.is_set()
+        warnings = [
+            r for r in caplog.records if "tool_behavior=BLOCKING will be ignored" in r.message
+        ]
+        assert len(warnings) == 2
 
 
 @pytest.mark.parametrize("vertexai", [False, True])
@@ -581,7 +741,7 @@ async def test_tool_response_carries_the_call_id(
         session._opts.vertexai = vertexai
         session._opts.tool_behavior = types.Behavior.BLOCKING
         session._start_new_generation()
-        session._handle_tool_calls(_tool_call())
+        session._handle_tool_calls(_lookup_call())
         await _drain_sent(session)
 
         chat_ctx = session.chat_ctx.copy()
@@ -1573,3 +1733,1892 @@ async def test_tools_keep_free_form_objects_with_parameters_json_schema(
     assert action is not None
     assert action["properties"]["arguments"]["additionalProperties"] is True
     assert action["required"] == ["action"]
+
+
+_WIDTH, _HEIGHT, _FPS, _SAMPLE_RATE = 64, 96, 24, 24000
+
+
+@functools.cache
+def _fragmented_mp4_chunks(seconds: float = 2.0, peak: int = 8000) -> tuple[bytes, ...]:
+    """An H.264 + AAC stream cut the way Gemini Live sends it: the init segment, then one
+    `moof`/`mdat` pair per chunk. Its audio is a tone (speech) unless `peak` is 0 (idle)."""
+    out = io.BytesIO()
+    container = av.open(
+        out,
+        mode="w",
+        format="mp4",
+        options={"movflags": "frag_keyframe+empty_moov+default_base_moof+frag_every_frame"},
+    )
+    video = container.add_stream("libx264", rate=_FPS)
+    video.width, video.height, video.pix_fmt = _WIDTH, _HEIGHT, "yuv420p"
+    audio = container.add_stream("aac", rate=_SAMPLE_RATE)
+    audio.layout = "mono"
+
+    tone = (np.sin(np.arange(_SAMPLE_RATE // _FPS) / 4) * peak).astype(np.int16)
+    for i in range(int(seconds * _FPS)):
+        image = np.full((_HEIGHT, _WIDTH, 3), i * 8 % 256, dtype=np.uint8)
+        for packet in video.encode(av.VideoFrame.from_ndarray(image, format="rgb24")):
+            container.mux(packet)
+        samples = av.AudioFrame.from_ndarray(tone[None, :], format="s16", layout="mono")
+        samples.sample_rate = _SAMPLE_RATE
+        samples.pts = i * len(tone)
+        samples.time_base = Fraction(1, _SAMPLE_RATE)
+        for packet in audio.encode(samples):
+            container.mux(packet)
+    for stream in (video, audio):
+        for packet in stream.encode():
+            container.mux(packet)
+    container.close()
+
+    data = out.getvalue()
+    chunks: list[bytes] = []
+    start = offset = 0
+    while offset < len(data):
+        size, box = struct.unpack(">I4s", data[offset : offset + 8])
+        offset += size
+        if box in (b"moov", b"mdat"):
+            chunks.append(data[start:offset])
+            start = offset
+    return tuple(chunks)
+
+
+def _video_message(chunk: bytes) -> types.LiveServerMessage:
+    return types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                parts=[types.Part(inline_data=types.Blob(data=chunk, mime_type="video/mp4"))]
+            )
+        )
+    )
+
+
+class _FakeAvatar:
+    def __init__(self) -> None:
+        self.frames: list[rtc.VideoFrame | rtc.AudioFrame] = []
+        self.muted = False
+
+    def _push_frame(self, frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
+        self.frames.append(frame)
+
+    def _set_audio_muted(self, muted: bool) -> None:
+        self.muted = muted
+
+    def _on_model_sessions_closed(self) -> None:
+        pass
+
+
+@asynccontextmanager
+async def _avatar_session(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RealtimeSession]:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(
+        model="gemini-3.8-live", avatar_config=types.AvatarConfig(avatar_name="Kira")
+    )
+    session = model.session()
+    session._msg_ch.close()
+    await utils.aio.cancel_and_wait(session._main_atask)
+    session._avatar_decoder = AvatarStreamDecoder(
+        on_video=session._on_avatar_video,
+        on_audio=session._on_avatar_audio,
+        on_error=session._on_avatar_decoder_error,
+    )
+    try:
+        yield session
+    finally:
+        await session.aclose()
+
+
+async def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    # the decoder runs on its own thread, so wait on the real clock while the loop stays free
+    def _poll() -> None:
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > deadline:
+                raise TimeoutError("condition not met")
+            time.sleep(0.001)
+
+    await asyncio.to_thread(_poll)
+
+
+async def _end_avatar_turn(session: RealtimeSession, **content: bool) -> None:
+    """Send a turn marker and let the decoder dispatch everything received before it."""
+    session._handle_server_content(types.LiveServerContent(**content))
+    decoder = session._avatar_decoder
+    assert decoder is not None
+    await decoder.aclose()
+    for _ in range(100):
+        if not session._avatar_turn_open:
+            return
+        await asyncio.sleep(0.01)
+    raise TimeoutError("the turn never closed")
+
+
+async def test_avatar_config_reaches_the_connect_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        config = session._build_connect_config()
+
+        assert config.avatar_config == types.AvatarConfig(avatar_name="Kira")
+        assert config.response_modalities == [types.Modality.VIDEO]
+        assert session._gemini_model.capabilities.audio_output
+
+
+def test_avatar_config_requires_the_video_modality(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    with pytest.raises(ValueError):
+        RealtimeModel(
+            avatar_config=types.AvatarConfig(avatar_name="Kira"),
+            modalities=[types.Modality.AUDIO],
+        )
+    with pytest.raises(ValueError):
+        RealtimeModel(modalities=[types.Modality.VIDEO])
+
+
+async def test_idle_avatar_stream_reaches_the_avatar_without_a_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server streams idle frames while the model listens. They must be published, and
+    must not open a generation or be played as PCM."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        created: list[object] = []
+        session.on("generation_created", created.append)
+
+        for chunk in _fragmented_mp4_chunks(peak=0):
+            assert not session._route_avatar_media(_video_message(chunk))
+
+        await _wait_for(lambda: sum(isinstance(f, rtc.VideoFrame) for f in avatar.frames) >= 8)
+        video = [f for f in avatar.frames if isinstance(f, rtc.VideoFrame)]
+        audio = [f for f in avatar.frames if isinstance(f, rtc.AudioFrame)]
+        assert (video[0].width, video[0].height) == (_WIDTH, _HEIGHT)
+        assert audio and all(f.sample_rate == _SAMPLE_RATE for f in audio)
+        assert session._current_generation is None
+        assert not created
+
+
+async def test_avatar_speech_feeds_the_generation_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+
+        message = _video_message(b"")
+        assert message.server_content is not None and message.server_content.model_turn
+        message.server_content.output_transcription = types.Transcription(text="Hello")
+        message.server_content.model_turn.parts = [
+            types.Part(inline_data=types.Blob(data=c, mime_type="video/mp4"))
+            for c in _fragmented_mp4_chunks()
+        ]
+        assert session._route_avatar_media(message)
+        assert message.server_content.model_turn is None
+        session._handle_server_content(message.server_content)
+
+        await _wait_for(lambda: not gen.audio_ch.empty())
+        frame = gen.audio_ch.recv_nowait()
+        assert frame.sample_rate == _SAMPLE_RATE
+        assert gen.output_text == "Hello"
+
+
+async def test_interrupted_reply_is_silenced_until_the_next_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    finished: list[PlaybackFinishedEvent] = []
+    output.on("playback_finished", finished.append)
+    speech = rtc.AudioFrame(
+        data=b"\x10\x00" * 240, sample_rate=_SAMPLE_RATE, num_channels=1, samples_per_channel=240
+    )
+    _avatar_stream.mark_avatar_frame(speech)
+
+    await output.capture_frame(speech)
+    output.clear_buffer()
+    avatar._push_frame(speech)
+
+    assert finished and finished[0].interrupted
+    muted, *_ = avatar._frame_ch.recv_nowait()
+    assert isinstance(muted, rtc.AudioFrame) and not any(bytes(muted.data))
+
+    output.flush()
+    await output.capture_frame(speech)
+    avatar._push_frame(speech)
+    unmuted, *_ = avatar._frame_ch.recv_nowait()
+    assert isinstance(unmuted, rtc.AudioFrame) and bytes(unmuted.data) == bytes(speech.data)
+
+
+async def test_closing_the_avatar_finishes_the_playing_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply flushed to the playout must still finish once the avatar is closed, so
+    wait_for_playout returns. (The session's audio proxy ends it as interrupted when it
+    hands the session's audio to another sink.)"""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    avatar._playout = output
+    finished: list[PlaybackFinishedEvent] = []
+    output.on("playback_finished", finished.append)
+    speech = rtc.AudioFrame(
+        data=b"\x10\x00" * 2400,
+        sample_rate=_SAMPLE_RATE,
+        num_channels=1,
+        samples_per_channel=2400,
+    )
+    _avatar_stream.mark_avatar_frame(speech)
+
+    await output.capture_frame(speech)
+    output.flush()
+    await avatar.aclose()
+
+    await asyncio.wait_for(output.wait_for_playout(), 5)
+    assert len(finished) == 1
+
+
+async def test_avatar_is_silent_while_the_session_audio_output_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    speech = rtc.AudioFrame(
+        data=b"\x10\x00" * 240, sample_rate=_SAMPLE_RATE, num_channels=1, samples_per_channel=240
+    )
+
+    output.on_detached()
+    avatar._push_frame(speech)
+    silenced, *_ = avatar._frame_ch.recv_nowait()
+    assert isinstance(silenced, rtc.AudioFrame) and not any(bytes(silenced.data))
+
+    output.on_attached()
+    avatar._push_frame(speech)
+    restored, *_ = avatar._frame_ch.recv_nowait()
+    assert isinstance(restored, rtc.AudioFrame) and bytes(restored.data) == bytes(speech.data)
+
+
+def _solid_frame(value: int) -> rtc.VideoFrame:
+    return rtc.VideoFrame(
+        _WIDTH, _HEIGHT, rtc.VideoBufferType.RGBA, bytes([value]) * (_WIDTH * _HEIGHT * 4)
+    )
+
+
+def _audio(peak: int) -> rtc.AudioFrame:
+    return rtc.AudioFrame(
+        data=np.full(240, peak, dtype=np.int16).tobytes(),
+        sample_rate=_SAMPLE_RATE,
+        num_channels=1,
+        samples_per_channel=240,
+    )
+
+
+def _published_video(avatar: AvatarSession) -> list[int]:
+    values: list[int] = []
+    while not avatar._frame_ch.empty():
+        frame, *_ = avatar._frame_ch.recv_nowait()
+        if isinstance(frame, rtc.VideoFrame):
+            values.append(bytes(frame.data)[0])
+    return values
+
+
+async def test_silenced_avatar_loops_listening_frames_instead_of_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the session audio is off, the server can keep rendering the reply, even after
+    the turn completed. Video that comes with speech audio is replaced by a loop of frames
+    rendered while the avatar was quiet."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    for value in range(1, 10):
+        avatar._push_frame(_audio(0))
+        avatar._push_frame(_solid_frame(value))
+    assert _published_video(avatar) == list(range(1, 10))
+
+    output.on_detached()
+    for _ in range(4):
+        avatar._push_frame(_audio(8000))
+        avatar._push_frame(_solid_frame(200))
+    assert _published_video(avatar) == [1, 2, 3, 2]
+
+    output.on_attached()
+    avatar._push_frame(_audio(8000))
+    avatar._push_frame(_solid_frame(200))
+    assert _published_video(avatar) == [200]
+
+
+async def test_closing_the_avatar_unpublishes_its_tracks_and_keeps_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar is published by the agent participant, so closing it must unpublish its
+    tracks without removing that participant from the room."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    removed: list[object] = []
+    unpublished: list[str] = []
+
+    class _Participant:
+        identity = "agent"
+
+        async def unpublish_track(self, sid: str) -> None:
+            unpublished.append(sid)
+
+    class _Room:
+        name = "room"
+        local_participant = _Participant()
+
+        def isconnected(self) -> bool:
+            return True
+
+        def off(self, *_: object) -> None:
+            pass
+
+    class _JobContext:
+        class api:
+            class room:
+                @staticmethod
+                async def remove_participant(request: object) -> None:
+                    removed.append(request)
+
+    avatar._room = _Room()  # type: ignore[assignment]
+    avatar._publications = [
+        type("Pub", (), {"sid": sid})()  # type: ignore[misc]
+        for sid in ("TR_audio", "TR_video")
+    ]
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: _JobContext()
+    )
+    await avatar.aclose()
+    assert not removed
+    assert unpublished == ["TR_audio", "TR_video"]
+
+
+async def test_reply_audio_closes_only_after_its_fragments_are_decoded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """generation_complete can arrive while the reply's last fragments are still decoding.
+    The generation's audio must stay open until they are delivered."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        chunks = _fragmented_mp4_chunks()
+        for chunk in chunks:
+            assert not session._route_avatar_media(_video_message(chunk))
+        session._handle_server_content(types.LiveServerContent(generation_complete=True))
+
+        await _wait_for(lambda: gen.audio_ch.closed)
+        received = 0.0
+        while not gen.audio_ch.empty():
+            received += gen.audio_ch.recv_nowait().duration
+        assert received >= 1.5
+
+
+async def test_reply_audio_closes_when_the_avatar_stream_fails_to_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_open(file: AvatarStreamDecoder, **kwargs: object) -> None:
+        file.read(4096)
+        raise av.error.InvalidDataError(0, "malformed fragment")
+
+    monkeypatch.setattr(_avatar_stream.av, "open", failing_open)
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        assert not session._route_avatar_media(_video_message(b"\x00" * 4096))
+        session._handle_server_content(types.LiveServerContent(generation_complete=True))
+
+        await _wait_for(lambda: gen.audio_ch.closed)
+
+
+async def test_avatar_media_after_the_decoder_closes_is_not_read_as_audio(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The server can still send avatar media while the session closes the decoder; that
+    media is not PCM audio and must not reach the reply."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        await session._close_avatar_decoder()
+
+        class _Live:
+            async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+                yield _video_message(b"\x00" * 4095)
+                session._session_should_close.set()
+
+        live = _Live()
+        session._active_session = live  # type: ignore[assignment]
+        with caplog.at_level(logging.WARNING, logger="livekit.plugins.google"):
+            await asyncio.wait_for(session._recv_task(live), 5)  # type: ignore[arg-type]
+
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert gen.audio_ch.qsize() == 0
+
+
+async def test_idle_lead_in_is_not_part_of_the_reply_playout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def frame(peak: int) -> rtc.AudioFrame:
+        samples = np.full(_SAMPLE_RATE // 100, peak, dtype=np.int16)
+        return rtc.AudioFrame(samples.tobytes(), _SAMPLE_RATE, 1, samples.size)
+
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        for peak in (0, 5, 8000, 0):
+            session._on_avatar_audio(frame(peak))
+
+        received = []
+        while not gen.audio_ch.empty():
+            received.append(int(np.frombuffer(gen.audio_ch.recv_nowait().data, np.int16)[0]))
+        assert received == [8000, 0]
+
+
+async def test_reply_audio_survives_turn_complete_while_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        for chunk in _fragmented_mp4_chunks():
+            assert not session._route_avatar_media(_video_message(chunk))
+        session._handle_server_content(types.LiveServerContent(turn_complete=True))
+
+        await _wait_for(lambda: gen.audio_ch.closed)
+        received = 0.0
+        while not gen.audio_ch.empty():
+            received += gen.audio_ch.recv_nowait().duration
+        assert received >= 1.5
+
+
+async def test_next_reply_is_audible_from_its_first_speech_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        avatar = AvatarSession(session._gemini_model)
+        session._gemini_model._avatar_session = avatar
+        avatar._set_audio_muted(True)
+        session._start_new_generation()
+        speech = rtc.AudioFrame(
+            data=b"\x10\x20" * 240,
+            sample_rate=_SAMPLE_RATE,
+            num_channels=1,
+            samples_per_channel=240,
+        )
+
+        session._on_avatar_audio(speech)
+
+        pushed, *_ = avatar._frame_ch.recv_nowait()
+        assert isinstance(pushed, rtc.AudioFrame) and bytes(pushed.data) == bytes(speech.data)
+        session._gemini_model._avatar_session = None
+
+
+async def test_closing_the_avatar_restores_the_previous_audio_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    room_audio = _AvatarPlayoutOutput(avatar)
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    session_output = _Output()
+    avatar._agent_session = type(  # type: ignore[assignment]
+        "S", (), {"output": session_output, "off": lambda *_: None}
+    )()
+    avatar._playout = output
+    avatar._previous_audio_tail = room_audio
+
+    await avatar.aclose()
+
+    assert session_output.audio is room_audio
+
+
+async def test_interrupted_reply_speech_stays_silent(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        avatar = AvatarSession(session._gemini_model)
+        session._gemini_model._avatar_session = avatar
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        avatar._set_audio_muted(True)
+        session._handle_server_content(types.LiveServerContent(interrupted=True))
+        speech = rtc.AudioFrame(
+            data=b"\x10\x20" * 240,
+            sample_rate=_SAMPLE_RATE,
+            num_channels=1,
+            samples_per_channel=240,
+        )
+
+        session._on_avatar_audio(speech)
+
+        pushed, *_ = avatar._frame_ch.recv_nowait()
+        assert isinstance(pushed, rtc.AudioFrame) and not any(bytes(pushed.data))
+        assert gen.audio_ch.empty()
+        session._gemini_model._avatar_session = None
+
+
+class _FakeSync:
+    def __init__(self) -> None:
+        self.pushed: list[rtc.VideoFrame | rtc.AudioFrame] = []
+        self.cleared = 0
+
+    async def push(self, frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
+        self.pushed.append(frame)
+
+    async def clear_queue(self) -> None:
+        self.cleared += 1
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _FakeRoom:
+    def __init__(self, *, connected: bool) -> None:
+        self.connected = connected
+        self._handlers: list[Callable[[object], None]] = []
+
+    def isconnected(self) -> bool:
+        return self.connected
+
+    def on(self, event: str, handler: Callable[[object], None]) -> None:
+        assert event == "connection_state_changed"
+        self._handlers.append(handler)
+
+    def off(self, event: str, handler: Callable[[object], None]) -> None:
+        self._handlers.remove(handler)
+
+    def connect(self) -> None:
+        self.connected = True
+        for handler in list(self._handlers):
+            handler(None)
+
+
+async def _forward_all(avatar: AvatarSession) -> _FakeSync:
+    """Run the avatar's forwarding over everything queued so far."""
+    sync = _FakeSync()
+    avatar._av_sync = sync  # type: ignore[assignment]
+    avatar._frame_ch.close()
+    await avatar._forward_frames(None)  # type: ignore[arg-type]
+    return sync
+
+
+def _peaks(frames: list[rtc.VideoFrame | rtc.AudioFrame]) -> list[int]:
+    return [
+        int(np.abs(np.frombuffer(f.data, np.int16)).max())
+        for f in frames
+        if isinstance(f, rtc.AudioFrame)
+    ]
+
+
+async def test_scripted_speech_is_published_with_the_avatar_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """session.say() with a TTS model sends audio the avatar stream does not contain, so the
+    avatar must publish it, while the model's own speech is not published twice."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    model_speech = _audio(8000)
+    _avatar_stream.mark_avatar_frame(model_speech)
+    await output.capture_frame(model_speech)
+    assert not avatar._local_audio
+
+    # TTS audio at another rate and in stereo still reaches the avatar's mono 24 kHz track
+    tts = rtc.AudioFrame(
+        data=np.full(480 * 2, 1000, dtype=np.int16).tobytes(),
+        sample_rate=48000,
+        num_channels=2,
+        samples_per_channel=480,
+    )
+    for _ in range(10):
+        await output.capture_frame(tts)
+    for _ in range(12):
+        avatar._push_frame(_audio(0))
+
+    sync = await _forward_all(avatar)
+    peaks = _peaks(sync.pushed)
+    assert len(peaks) == 12
+    assert sum(p >= 900 for p in peaks) >= 8
+    assert not avatar._local_audio or len(avatar._local_audio) < 480 * 2
+
+
+@pytest.mark.parametrize("cut", ["clear_buffer", "on_detached"])
+async def test_queued_speech_is_dropped_when_playout_is_cut(
+    monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    """Speech already queued for publishing must not be heard after an interruption or
+    after the session's audio is turned off, while the idle stream keeps playing."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    for value in range(1, 10):
+        avatar._push_frame(_audio(0))
+        avatar._push_frame(_solid_frame(value))
+    for _ in range(3):
+        avatar._push_frame(_audio(8000))
+        avatar._push_frame(_solid_frame(200))
+    local = _audio(1000)
+    await output.capture_frame(local)
+
+    getattr(output, cut)()
+
+    sync = await _forward_all(avatar)
+    assert sync.cleared == 1
+    assert not any(_peaks(sync.pushed))
+    video = [bytes(f.data)[0] for f in sync.pushed if isinstance(f, rtc.VideoFrame)]
+    assert video and 200 not in video
+    assert not avatar._local_audio
+
+
+async def test_media_only_reply_fulfills_generate_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With both transcriptions off, a reply can be only avatar media and completion markers.
+    Its speech must open the generation that generate_reply waits for, and the markers must
+    end it."""
+    async with _avatar_session(monkeypatch) as session:
+        pending = asyncio.get_running_loop().create_future()
+        session._pending_generation_fut = pending
+
+        for chunk in _fragmented_mp4_chunks():
+            assert not session._route_avatar_media(_video_message(chunk))
+        session._handle_server_content(types.LiveServerContent(generation_complete=True))
+        session._handle_server_content(types.LiveServerContent(turn_complete=True))
+
+        await _wait_for(pending.done)
+        assert pending.result().user_initiated
+        gen = session._current_generation
+        assert gen is not None
+        await _wait_for(lambda: gen._done and gen.audio_ch.closed)
+        received = 0.0
+        while not gen.audio_ch.empty():
+            received += gen.audio_ch.recv_nowait().duration
+        assert received >= 1.5
+
+
+async def test_speech_stays_with_its_turn_until_the_server_ends_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The generation can end before the server stops rendering its turn: the audio closes
+    on generation_complete, or the agent interrupts it locally. Speech after that, even after
+    a pause, is still that turn's, and must not open a new reply. Once every frame received
+    before the turn ended is dispatched, the next run of speech opens one."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        gen._done = True
+        gen.audio_ch.close()
+
+        session._on_avatar_audio(_audio(8000))
+        for _ in range(50):
+            session._on_avatar_audio(_audio(0))
+        session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is gen
+
+        await _end_avatar_turn(session, turn_complete=True)
+        for _ in range(10):
+            session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is not gen
+
+
+@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "completed"])
+async def test_requested_reply_after_a_turn_ends_starts_at_once(
+    monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    """An agent can interrupt a reply and request a replacement at once. The interrupted
+    turn's speech must not fulfill the request; the first speech after the turn ends must,
+    with no pause before it."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        pending = asyncio.get_running_loop().create_future()
+        session._pending_generation_fut = pending
+
+        # the server keeps rendering the turn the agent interrupted
+        gen._done = True
+        gen.audio_ch.close()
+        session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is gen and not pending.done()
+
+        if interrupted:
+            # speech the server rendered before it stopped can follow the interruption
+            session._handle_server_content(types.LiveServerContent(interrupted=True))
+            decoder = session._avatar_decoder
+            assert decoder is not None
+            await decoder.aclose()  # runs any waiter on what was received before it
+            await asyncio.sleep(0)
+            session._on_avatar_audio(_audio(8000))
+            assert session._current_generation is gen and not pending.done()
+
+        await _end_avatar_turn(session, turn_complete=True)
+        session._on_avatar_audio(_audio(8000))
+        assert pending.done() and pending.result().user_initiated
+        assert session._current_generation is not gen
+
+
+async def test_turn_end_waits_for_the_frames_received_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frames received before turn_complete can still be decoding when it arrives; they
+    belong to the turn that ended, so the turn closes only once they are dispatched."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_server_content(types.LiveServerContent(turn_complete=True))
+        assert session._avatar_turn_open
+
+        # the tail of the turn decodes after turn_complete arrived
+        session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is gen
+
+        decoder = session._avatar_decoder
+        assert decoder is not None
+        await decoder.aclose()  # runs the waiters once everything was dispatched
+        for _ in range(100):
+            if not session._avatar_turn_open:
+                break
+            await asyncio.sleep(0.01)
+        assert not session._avatar_turn_open
+
+
+def _audio_at(peak: int, start: float) -> rtc.AudioFrame:
+    frame = _audio(peak)
+    frame.userdata[_avatar_stream._AVATAR_TIME_KEY] = start
+    return frame
+
+
+async def test_the_codec_tail_of_a_closed_turn_opens_no_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The audio codec emits a turn's last samples in data the server sends after the turn
+    ended, so they decode after the turn closed. They start before the turn's end in the
+    stream, and must not open a reply or unmute an interrupted avatar."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio_at(8000, 1.0))
+        gen._done = True
+        gen.audio_ch.close()
+        avatar.muted = True
+        session._close_avatar_turn(2.0)
+
+        session._on_avatar_audio(_audio_at(8000, 1.95))
+        assert session._current_generation is gen and avatar.muted
+        assert len(avatar.frames) == 2
+
+        for i in range(10):
+            session._on_avatar_audio(_audio_at(8000, 2.3 + i * 0.01))
+        assert session._current_generation is not gen and not avatar.muted
+
+
+async def test_the_decoder_reports_where_the_drained_frames_end() -> None:
+    """The reported point covers every audio frame dispatched before the callback, and
+    stops near the data pushed before the call, not at what was pushed after it."""
+    chunks = _fragmented_mp4_chunks(seconds=4.0)
+    starts: list[float] = []
+    ends: list[tuple[float, float]] = []
+
+    def _on_audio(frame: rtc.AudioFrame) -> None:
+        start = _avatar_stream.avatar_frame_time(frame)
+        assert start is not None
+        starts.append(start)
+
+    decoder = AvatarStreamDecoder(on_video=lambda _: None, on_audio=_on_audio)
+    try:
+        # opening the stream probes about a second of it before anything decodes
+        opened = len(chunks) // 2
+        for chunk in chunks[:opened]:
+            decoder.push(chunk)
+        await _wait_for(lambda: bool(starts))
+        call = opened + len(chunks) // 8
+        for chunk in chunks[opened:call]:
+            decoder.push(chunk)
+        decoder.call_with_media_end_when_drained(lambda end: ends.append((end, max(starts))))
+        # the stream keeps coming, so the decoder reads past the point of the call
+        for chunk in chunks[call:]:
+            decoder.push(chunk)
+        await _wait_for(lambda: bool(ends))
+    finally:
+        await decoder.aclose()
+    assert ends
+    media_end, last_start = ends[0]
+    assert last_start < media_end <= last_start + 0.25
+    assert 2.0 < media_end < 3.2
+
+
+async def test_scripted_speech_stays_silent_while_the_session_audio_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    output.on_detached()
+    await output.capture_frame(_audio(1000))
+    assert not avatar._local_audio
+
+    output.on_attached()
+    await output.capture_frame(_audio(1000))
+    assert avatar._local_audio
+
+
+async def test_closing_the_avatar_leaves_no_audio_output_without_a_previous_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no audio output before the avatar (a session started after it, or one with its
+    room audio off), closing the avatar leaves the session without one and publishes
+    nothing in its place."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+
+    class _Participant:
+        identity = "agent"
+
+        async def publish_track(self, track: rtc.LocalAudioTrack, options: object) -> object:
+            raise AssertionError("nothing is published on close")
+
+        async def unpublish_track(self, sid: str) -> None:
+            pass
+
+    class _Room:
+        local_participant = _Participant()
+
+        def isconnected(self) -> bool:
+            return True
+
+        def off(self, *_: object) -> None:
+            pass
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            raise AssertionError("there is no previous output to restore")
+
+    class _AgentSession:
+        output = _Output()
+
+        def off(self, *_: object) -> None:
+            pass
+
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._room = _Room()  # type: ignore[assignment]
+    avatar._playout = output
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+
+    await avatar.aclose()
+
+    assert agent_session.output.audio is None
+
+
+async def test_closing_the_avatar_mid_reply_ends_the_reply_as_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply the avatar is playing ends with it, also when no speech can be interrupted,
+    so its rest is never handed to the next output mid-way."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    finished: list[PlaybackFinishedEvent] = []
+    output.on("playback_finished", finished.append)
+    previous = _AvatarPlayoutOutput(AvatarSession(model))
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = None
+
+        def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
+            raise AssertionError("closing the avatar must not interrupt the whole session")
+
+        def off(self, *_: object) -> None:
+            pass
+
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._playout = output
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    await output.capture_frame(_audio(4800))
+
+    await avatar.aclose()
+
+    assert len(finished) == 1 and finished[0].interrupted
+    assert agent_session.output.audio is previous
+
+
+async def test_closing_the_avatar_mid_reply_interrupts_only_that_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the avatar interrupts the reply it is playing and nothing else, so speech
+    queued behind it (such as a non-interruptible announcement) still plays. The audio is
+    handed back as the reply's playout ends, before the event loop can start that queued
+    speech, so it starts on the restored output and never on the closing avatar."""
+    from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    previous = _AvatarPlayoutOutput(AvatarSession(model))
+    loop = asyncio.get_running_loop()
+    # where the session's audio went once the reply ended, seen by the next callback to run
+    seen_next: list[object] = []
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    class _Speech:
+        def __init__(self) -> None:
+            self.interrupts: list[bool] = []
+
+        def done(self) -> bool:
+            return bool(self.interrupts)
+
+        def interrupt(self, *, force: bool = False) -> _Speech:
+            self.interrupts.append(force)
+            # the generation reacts on a later turn of the loop, as the session's does
+            loop.call_soon(output.flush)
+            loop.call_soon(output.clear_buffer)
+            return self
+
+    playing = _Speech()
+    queued = _Speech()
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = queued
+
+        def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
+            raise AssertionError("closing the avatar must not interrupt the whole session")
+
+        def off(self, *_: object) -> None:
+            pass
+
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._playout = output
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    output.on(
+        "playback_finished",
+        lambda _: loop.call_soon(lambda: seen_next.append(agent_session.output.audio)),
+    )
+    token = _SpeechHandleContextVar.set(playing)  # type: ignore[arg-type]
+    try:
+        await output.capture_frame(_audio(4800))
+    finally:
+        _SpeechHandleContextVar.reset(token)
+
+    await avatar.aclose()
+
+    assert playing.interrupts == [True]
+    assert queued.interrupts == []
+    assert seen_next == [previous]
+    assert agent_session.output.audio is previous
+
+
+def _record(session: RealtimeSession, *names: str) -> list[str]:
+    events: list[str] = []
+    for name in names:
+        session.on(name, functools.partial(lambda name, _ev: events.append(name), name))
+    return events
+
+
+async def _drained(session: RealtimeSession) -> None:
+    """Wait until every frame received so far was dispatched, and every drain before."""
+    decoder = session._avatar_decoder
+    assert decoder is not None
+    drained = threading.Event()
+    decoder.call_when_drained(drained.set)
+    await _wait_for(drained.is_set)
+
+
+def _lookup_call() -> types.LiveServerToolCall:
+    return types.LiveServerToolCall(
+        function_calls=[types.FunctionCall(id="call-1", name="lookup", args={})]
+    )
+
+
+async def test_the_sentence_announcing_a_tool_call_stays_with_its_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Vertex the call arrives while the sentence announcing it is still being delivered
+    (44 to 55 speech frames of it in a capture of 8 tool turns). That speech must not open
+    another reply: the reply would emit input_speech_started, and the session would
+    interrupt the speech running the tool and cancel it."""
+    async with _avatar_session(monkeypatch) as session:
+        events = _record(session, "input_speech_started", "generation_created")
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        events.clear()
+        for _ in range(9):
+            session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        assert gen._done
+        # the rest of the sentence decodes after every frame received before the call
+        await _drained(session)
+        for _ in range(45):
+            session._on_avatar_audio(_audio(8000))
+
+        assert events == []
+        assert session._current_generation is gen
+        # the playout covers the whole sentence, as it does in audio mode
+        assert not gen.audio_ch.closed and gen.audio_ch.qsize() == 54
+        await _end_avatar_turn(session, generation_complete=True, turn_complete=True)
+        assert gen.audio_ch.closed
+
+
+async def test_speech_after_a_tool_call_opens_a_reply_in_the_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server ends the call's turn after its sentence, and answers the results in a new
+    turn. With transcription off, only that speech can open the reply the agent waits for."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        session._on_avatar_audio(_audio(8000))
+        await _end_avatar_turn(session, generation_complete=True, turn_complete=True)
+
+        for _ in range(10):
+            session._on_avatar_audio(_audio(8000))
+        follow_up = session._current_generation
+        assert follow_up is not None and follow_up is not gen and not follow_up._done
+        # the run of speech that opened it is part of the reply
+        assert follow_up.audio_ch.qsize() == 10
+
+
+async def test_a_tool_turn_without_a_marker_ends_once_the_stream_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agent sends the results after the call's speech has played. If the server
+    waited for them before ending the turn, the call's audio would never end, so a quiet
+    stream ends it."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        for _ in range(190):
+            session._on_avatar_audio(_audio(0))
+        assert not gen.audio_ch.closed
+        for _ in range(15):
+            session._on_avatar_audio(_audio(0))
+        assert gen.audio_ch.closed and not session._avatar_turn_open
+
+        for _ in range(10):
+            session._on_avatar_audio(_audio(8000))
+        follow_up = session._current_generation
+        assert follow_up is not None and follow_up is not gen and not follow_up._done
+
+
+async def test_a_tool_called_without_a_sentence_ends_once_the_stream_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call made before any speech opens no turn. If the server waits for the results,
+    as it does for a blocking call, nothing else ends the call's audio, and the agent
+    would never send them."""
+    async with _avatar_session(monkeypatch) as session:
+        session._opts.tool_behavior = types.Behavior.BLOCKING
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._handle_tool_calls(_lookup_call())
+        assert not session._avatar_turn_open
+        for _ in range(190):
+            session._on_avatar_audio(_audio(0))
+        assert not gen.audio_ch.closed
+        for _ in range(15):
+            session._on_avatar_audio(_audio(0))
+        assert gen.audio_ch.closed and session._avatar_tool_gen is None
+
+
+async def test_a_non_blocking_tool_call_keeps_its_audio_for_a_late_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server does not wait for a non-blocking call's results, and the model can still
+    say the sentence for the call after a pause. Ending the call's audio would let that
+    sentence open another reply, which interrupts the speech running the tool."""
+    async with _avatar_session(monkeypatch) as session:
+        session._opts.tool_behavior = types.Behavior.NON_BLOCKING
+        events = _record(session, "input_speech_started")
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        events.clear()
+        session._handle_tool_calls(_lookup_call())
+        for _ in range(300):
+            session._on_avatar_audio(_audio(0))
+        for _ in range(20):
+            session._on_avatar_audio(_audio(8000))
+        assert not gen.audio_ch.closed and session._current_generation is gen
+        assert events == []
+
+
+async def test_an_interrupted_turn_stays_open_through_a_long_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a tool turn the server ended with generation_complete is closed by quiet. The
+    rest of a reply interrupted locally still belongs to its turn after a pause."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        gen._done = True
+        gen.audio_ch.close()
+        for _ in range(300):
+            session._on_avatar_audio(_audio(0))
+        assert session._avatar_turn_open
+        for _ in range(20):
+            session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is gen
+
+
+async def test_speech_a_transcript_reply_opened_during_the_onset_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar's first speech frames can decode before the transcript that opens the
+    reply arrives. Those frames are part of the reply's audio."""
+    async with _avatar_session(monkeypatch) as session:
+        for _ in range(3):
+            session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is None
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        assert gen.audio_ch.qsize() == 4
+
+
+async def test_a_tool_turn_ended_by_generation_complete_alone_closes_once_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the server ends a tool turn with generation_complete and no turn_complete, the
+    turn stays open, and with transcription off the answer's speech would open no reply."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        session._handle_tool_calls(_lookup_call())
+        session._on_avatar_audio(_audio(8000))
+        session._handle_server_content(types.LiveServerContent(generation_complete=True))
+        decoder = session._avatar_decoder
+        assert decoder is not None
+        await decoder.aclose()  # runs any waiter on what was received before it
+        assert gen.audio_ch.closed and session._avatar_tool_gen is None
+        assert session._avatar_turn_open
+        for _ in range(205):
+            session._on_avatar_audio(_audio(0))
+        assert not session._avatar_turn_open
+
+        for _ in range(10):
+            session._on_avatar_audio(_audio(8000))
+        follow_up = session._current_generation
+        assert follow_up is not None and follow_up is not gen and not follow_up._done
+
+
+async def test_a_stray_loud_frame_opens_no_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opening a reply interrupts the agent, so a click or a breath in the idle stream must
+    not open one: media alone opens a reply only after a short run of speech."""
+    async with _avatar_session(monkeypatch) as session:
+        events = _record(session, "input_speech_started", "generation_created")
+        for _ in range(50):
+            session._on_avatar_audio(_audio(0))
+        for _ in range(3):
+            session._on_avatar_audio(_audio(400))
+        session._on_avatar_audio(_audio(0))
+        assert session._current_generation is None and not session._avatar_turn_open
+        assert events == []
+
+
+async def test_the_speech_that_opens_a_media_reply_is_audible_after_an_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar silences frames as they are pushed. After an interrupted reply it stays
+    muted until the next reply's speech, so that speech must unmute it from its first frame,
+    not once the run of speech has opened the reply."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        avatar.muted = True
+        muted_at_push: list[bool] = []
+        push = avatar._push_frame
+        avatar._push_frame = lambda frame: (muted_at_push.append(avatar.muted), push(frame))  # type: ignore[method-assign]
+        for _ in range(10):
+            session._on_avatar_audio(_audio(8000))
+        assert session._current_generation is not None
+        assert muted_at_push == [False] * 10
+
+
+async def test_a_media_reply_nothing_ends_closes_after_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing in the server ends a turn it never started. A reply opened by media alone
+    ends after two seconds of quiet, so the session stops speaking and generate_reply()
+    can open the next one."""
+    async with _avatar_session(monkeypatch) as session:
+        events = _record(session, "input_speech_started", "input_speech_stopped")
+        for _ in range(10):
+            session._on_avatar_audio(_audio(400))
+        gen = session._current_generation
+        assert gen is not None and gen is session._avatar_media_gen
+        # the run of speech that opened it is part of the reply
+        assert gen.audio_ch.qsize() == 10
+        for _ in range(250):
+            session._on_avatar_audio(_audio(0))
+
+        assert gen._done and gen.audio_ch.closed
+        assert not session._avatar_turn_open
+        assert events == ["input_speech_started", "input_speech_stopped"]
+        # only the speech and the quiet before the timeout were queued
+        assert gen.audio_ch.qsize() <= 211
+
+
+async def test_a_reply_its_transcript_opened_is_left_to_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        for _ in range(300):
+            session._on_avatar_audio(_audio(0))
+
+        assert not gen._done and not gen.audio_ch.closed
+        assert session._avatar_turn_open
+
+
+async def test_a_drain_requested_while_the_decoder_waits_runs_before_later_frames() -> None:
+    """A turn can end while the decoder waits for data. The turn's drain must run before
+    the frames of what comes next, not after them, or the next reply's start reads as the
+    old turn's."""
+    chunks = _fragmented_mp4_chunks(seconds=8.0)
+    starts: list[float] = []
+    ends: list[tuple[float, int]] = []
+
+    def _on_audio(frame: rtc.AudioFrame) -> None:
+        start = _avatar_stream.avatar_frame_time(frame)
+        assert start is not None
+        starts.append(start)
+
+    decoder = AvatarStreamDecoder(on_video=lambda _: None, on_audio=_on_audio)
+    try:
+        # opening the stream probes a few seconds of it before anything decodes
+        opened = len(chunks) * 3 // 4
+        for chunk in chunks[:opened]:
+            decoder.push(chunk)
+        # let the decoder take in all it has and wait for more: a drain requested now runs
+        # once it asks for data it does not have, after every frame it dispatched before
+        waiting = asyncio.Event()
+        decoder.call_when_drained(waiting.set)
+        await _wait_for(waiting.is_set)
+        before = len(starts)
+        assert before and max(starts) > 5.5
+        decoder.call_with_media_end_when_drained(lambda end: ends.append((end, len(starts))))
+        decoder.push(b"".join(chunks[opened:]))
+        await _wait_for(lambda: bool(ends) and max(starts) > 7.5)
+    finally:
+        await decoder.aclose()
+    media_end, dispatched = ends[0]
+    assert dispatched == before
+    assert all(start < media_end for start in starts[:dispatched])
+    assert max(starts) > media_end + 1.0
+
+
+async def test_scripted_speech_does_not_unmute_an_interrupted_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """session.interrupt() does not reach the server with server-side turn detection, so it
+    renders the reply to its end. A say() right after must not make the rest audible."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = AvatarSession(session._gemini_model)
+        session._gemini_model._avatar_session = avatar
+        output = _AvatarPlayoutOutput(avatar)
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        session._on_avatar_audio(_audio(8000))
+        await output.capture_frame(gen.audio_ch.recv_nowait())
+        output.flush()
+        output.clear_buffer()
+        _published_video(avatar)
+
+        await output.capture_frame(_audio(1000))  # say() with a TTS model
+        session._on_avatar_audio(_audio(8000))  # the server is still rendering the reply
+
+        pushed, *_ = avatar._frame_ch.recv_nowait()
+        assert isinstance(pushed, rtc.AudioFrame) and not any(bytes(pushed.data))
+        session._gemini_model._avatar_session = None
+
+
+async def test_a_decode_error_restarts_the_live_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The avatar stream carries the reply's audio too, so a stream that cannot be decoded
+    leaves the agent mute until a new connection starts a new stream."""
+    error = av.error.InvalidDataError(0, "malformed fragment")
+
+    def failing_open(file: AvatarStreamDecoder, **kwargs: object) -> None:
+        file.read(4096)
+        raise error
+
+    monkeypatch.setattr(_avatar_stream.av, "open", failing_open)
+    async with _avatar_session(monkeypatch) as session:
+        assert not session._route_avatar_media(_video_message(b"\x00" * 4096))
+
+        await _wait_for(session._session_should_close.is_set)
+        assert session._session_error is error
+
+
+async def test_a_stream_that_never_decodes_stops_at_the_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection that sends media is not one that worked: every new connection sends a
+    stream the decoder cannot read, so the session must give up at its retry limit instead
+    of reconnecting forever."""
+    from google.genai.live import AsyncLive
+
+    def failing_open(file: AvatarStreamDecoder, **kwargs: object) -> None:
+        file.read(4096)
+        raise av.error.InvalidDataError(0, "malformed fragment")
+
+    connects: list[int] = []
+
+    class _Live:
+        session_id = "fake"
+
+        async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+            yield types.LiveServerMessage(setup_complete=types.LiveServerSetupComplete())
+            yield _video_message(b"\x00" * 4096)
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            pass
+
+        def __getattr__(self, name: str) -> Callable[..., Any]:
+            # every send succeeds
+            async def _send(*args: object, **kwargs: object) -> None:
+                pass
+
+            return _send
+
+    @asynccontextmanager
+    async def connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_Live]:
+        connects.append(1)
+        yield _Live()
+
+    monkeypatch.setattr(_avatar_stream.av, "open", failing_open)
+    monkeypatch.setattr(AsyncLive, "connect", connect)
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(
+        model="gemini-3.8-live",
+        avatar_config=types.AvatarConfig(avatar_name="Kira"),
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0, timeout=5.0),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        # the decoder runs on its own thread, so wait on the real clock
+        await _wait_for(lambda: any(not e.recoverable for e in errors), timeout=10.0)
+    finally:
+        await session.aclose()
+
+    assert len(connects) == 3
+    assert [e.recoverable for e in errors] == [True, True, False]
+
+
+async def test_the_avatar_survives_a_failed_publish_and_a_failed_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed publish is retried and a failed push skips one frame, so neither leaves the
+    session running with an avatar nobody can see or hear."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(avatar_module, "_PUBLISH_RETRY_MIN", 0.0)
+    monkeypatch.setattr(avatar_module, "_PUBLISH_RETRY_MAX", 0.0)
+    avatar = AvatarSession(RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira")))
+    sync = _FakeSync()
+    attempts: list[int] = []
+    failed: list[object] = []
+
+    async def publish(room: rtc.Room, width: int, height: int) -> None:
+        attempts.append(width)
+        if len(attempts) == 1:
+            raise RuntimeError("publish failed")
+        avatar._av_sync = sync  # type: ignore[assignment]
+
+    async def push(frame: rtc.VideoFrame | rtc.AudioFrame) -> None:
+        if not failed:
+            failed.append(frame)
+            raise RuntimeError("push failed")
+        sync.pushed.append(frame)
+
+    monkeypatch.setattr(avatar, "_publish_tracks", publish)
+    monkeypatch.setattr(sync, "push", push)
+    frames = [_solid_frame(value) for value in (1, 2, 3, 4)]
+    for frame in frames:
+        avatar._push_frame(frame)
+    avatar._frame_ch.close()
+
+    await avatar._forward_frames(_FakeRoom(connected=True))  # type: ignore[arg-type]
+
+    assert attempts == [_WIDTH, _WIDTH]
+    assert failed == [frames[1]]
+    assert sync.pushed == frames[2:]
+
+
+def _avatar_for(monkeypatch: pytest.MonkeyPatch) -> tuple[AvatarSession, _AvatarPlayoutOutput]:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(avatar_config=types.AvatarConfig(avatar_name="Kira"))
+    avatar = AvatarSession(model)
+    output = _AvatarPlayoutOutput(avatar)
+    avatar._playout = output
+    return avatar, output
+
+
+def _counts(frames: list[rtc.VideoFrame | rtc.AudioFrame]) -> tuple[int, int]:
+    video = sum(isinstance(f, rtc.VideoFrame) for f in frames)
+    return video, len(frames) - video
+
+
+async def test_scripted_speech_over_a_backlog_keeps_the_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A say() that starts while frames are queued (a greeting in on_enter, during the
+    decoder's probe backlog) rides on idle frames, video included, so none of them may be
+    dropped as backlog while it plays."""
+    avatar, output = _avatar_for(monkeypatch)
+    for value in range(40):
+        avatar._push_frame(_audio(0))
+        avatar._push_frame(_solid_frame(value))
+    for _ in range(100):
+        await output.capture_frame(_audio(1000))  # say() with a TTS model, 1 s
+
+    sync = await _forward_all(avatar)
+
+    assert _counts(sync.pushed) == (40, 40)
+
+
+async def test_speech_cut_by_an_interruption_does_not_delay_what_follows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply delivered faster than real time leaves a backlog. Once the user barges in,
+    nothing of it is left to play, so it must not hold back the frames behind it."""
+    avatar, output = _avatar_for(monkeypatch)
+    for value in range(30):
+        avatar._push_frame(_audio(8000))
+        avatar._push_frame(_solid_frame(value))
+    output.clear_buffer()
+    output.on_attached()
+    avatar._set_audio_muted(False)
+    for _ in range(3):
+        avatar._push_frame(_audio(8000))  # the answer
+        avatar._push_frame(_solid_frame(250))
+
+    sync = await _forward_all(avatar)
+
+    assert _counts(sync.pushed)[0] < 10
+    assert _peaks(sync.pushed)[-3:] == [8000, 8000, 8000]
+
+
+async def test_a_pause_between_words_keeps_its_audio_under_a_backlog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quiet audio of a short pause inside a reply is dropped from a backlog only when its
+    video is, or the lips fall behind the voice by every pause."""
+    avatar, _ = _avatar_for(monkeypatch)
+    for clause in range(3):
+        for _ in range(12):
+            avatar._push_frame(_audio(8000))
+            avatar._push_frame(_solid_frame(clause))
+        for _ in range(5):
+            avatar._push_frame(_audio(0))
+            avatar._push_frame(_solid_frame(clause))
+
+    sync = await _forward_all(avatar)
+
+    assert _counts(sync.pushed) == (51, 51)
+
+
+async def test_the_avatar_publishes_once_the_room_connects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AgentSession.start() can connect the room after the first video frame decodes. The
+    avatar waits for the connection and keeps the frames, instead of stopping for good."""
+    avatar, _ = _avatar_for(monkeypatch)
+    room = _FakeRoom(connected=False)
+    sync = _FakeSync()
+    published: list[int] = []
+
+    async def publish(room: rtc.Room, width: int, height: int) -> None:
+        if not room.isconnected():
+            raise RuntimeError("cannot access local participant before connecting")
+        published.append(width)
+        avatar._av_sync = sync  # type: ignore[assignment]
+
+    monkeypatch.setattr(avatar, "_publish_tracks", publish)
+    task = asyncio.create_task(avatar._forward_frames(room))  # type: ignore[arg-type]
+    frames: list[rtc.VideoFrame | rtc.AudioFrame] = [_solid_frame(1), _audio(8000)]
+    for frame in frames:
+        avatar._push_frame(frame)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not published and not avatar._frame_ch.closed
+
+    room.connect()
+    avatar._frame_ch.close()
+    await task
+
+    assert published == [_WIDTH]
+    assert sync.pushed == frames
+
+
+async def test_scripted_speech_in_two_formats_keeps_its_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each format of scripted audio gets a resampler of its own, and a line's last samples
+    leave the resampler when the line ends."""
+    avatar, output = _avatar_for(monkeypatch)
+
+    def _tone(rate: int, channels: int) -> rtc.AudioFrame:
+        samples = rate // 100
+        return rtc.AudioFrame(
+            data=np.full(samples * channels, 1000, dtype=np.int16).tobytes(),
+            sample_rate=rate,
+            num_channels=channels,
+            samples_per_channel=samples,
+        )
+
+    for _ in range(100):
+        await output.capture_frame(_tone(16000, 1))
+    output.flush()
+    first = len(avatar._local_audio) / 2 / AVATAR_AUDIO_SAMPLE_RATE
+    for _ in range(100):
+        await output.capture_frame(_tone(48000, 2))
+    output.flush()
+    second = len(avatar._local_audio) / 2 / AVATAR_AUDIO_SAMPLE_RATE - first
+
+    assert first == pytest.approx(1.0, abs=0.01)
+    assert second == pytest.approx(1.0, abs=0.01)
+
+
+async def test_a_local_interruption_before_the_first_speech_frame_stays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With server-side turn detection, session.interrupt() sends the server nothing. A reply
+    interrupted after its transcript opened it but before its speech decoded stays muted."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+        avatar._set_audio_muted(True)  # clear_buffer() on the session's audio output
+        session.interrupt()
+
+        session._on_avatar_audio(_audio(8000))
+
+        assert avatar.muted
+        assert gen.audio_ch.empty()
+        session._gemini_model._avatar_session = None
+
+
+async def test_the_end_of_a_closed_turn_does_not_feed_the_next_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frames received before a turn_complete can decode after the next reply opened (the
+    user's transcript after a barge-in). They belong to the old reply."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        session._start_new_generation()
+        old = session._current_generation
+        assert old is not None
+        session._on_avatar_audio(_audio(8000))
+        assert not old.audio_ch.empty()
+        session._handle_server_content(types.LiveServerContent(interrupted=True))
+        avatar._set_audio_muted(True)
+        session._handle_server_content(types.LiveServerContent(turn_complete=True))
+        assert session._avatar_turn_open  # its frames are still decoding
+        session._start_new_generation()
+        new = session._current_generation
+        assert new is not None and new is not old
+
+        session._on_avatar_audio(_audio(8000))
+
+        assert avatar.muted
+        assert new.audio_ch.empty()
+        session._gemini_model._avatar_session = None
+
+
+async def test_speech_after_a_handoff_to_another_model_is_not_queued(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Scripted speech is carried by frames of the model's stream. Once no agent uses the
+    model, it can never play, so it must not pile up for later."""
+    avatar, output = _avatar_for(monkeypatch)
+    model = avatar._model
+    model._avatar_session = avatar
+    session = model.session()
+    await session.aclose()
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(10):
+            await output.capture_frame(_audio(1000))
+    assert not avatar._local_audio
+    assert sum("must use the avatar's RealtimeModel" in r.message for r in caplog.records) == 1
+
+    session = model.session()
+    await output.capture_frame(_audio(1000))
+    assert avatar._local_audio
+    await session.aclose()
+    model._avatar_session = None
+
+
+async def test_a_reconnect_drops_scripted_speech_its_clock_already_played(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new connection starts a new stream: the quiet counters and held frames start over,
+    and scripted speech whose playout passed during the gap is not heard late."""
+    avatar, output = _avatar_for(monkeypatch)
+    avatar._on_stream_started()
+    for _ in range(100):
+        await output.capture_frame(_audio(1000))  # 1 s
+    assert output._started_at is not None
+    output._started_at -= 0.75  # the reconnect took 0.75 s
+    avatar._quiet_frames = 0
+    avatar._held_frames = [_solid_frame(1)]
+
+    avatar._on_stream_started()
+
+    assert len(avatar._local_audio) / 2 / AVATAR_AUDIO_SAMPLE_RATE == pytest.approx(0.25, abs=0.02)
+    assert avatar._quiet_frames == avatar_module._QUIET_VIDEO_FRAMES
+    assert avatar._held_frames is None
+
+
+async def test_no_drain_is_due_while_the_decoder_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """av.open() reads ahead to probe the stream and dispatches none of it until it returns,
+    so a marker received in the first second must wait for those frames."""
+    events: list[str] = []
+    decoder = AvatarStreamDecoder(
+        on_video=lambda _: events.append("frame"), on_audio=lambda _: None
+    )
+    chunks = _fragmented_mp4_chunks(seconds=2.0, peak=0)
+    try:
+        for chunk in chunks[:5]:
+            decoder.push(chunk)
+        decoder.call_when_drained(lambda: events.append("drained"))
+        for chunk in chunks[5:]:
+            decoder.push(chunk)
+        await _wait_for(lambda: "drained" in events)
+        assert events[0] == "frame"
+    finally:
+        await decoder.aclose()
+
+
+async def test_closing_the_avatar_from_a_function_tool_does_not_wait_on_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool runs inside the speech that called it, so closing the avatar there must not
+    interrupt that speech and wait for it to end."""
+    avatar, output = _avatar_for(monkeypatch)
+    previous = _AvatarPlayoutOutput(AvatarSession(avatar._model))
+
+    class _Speech:
+        def done(self) -> bool:
+            return False
+
+        def interrupt(self, *, force: bool = False) -> None:
+            raise AssertionError("the tool's own speech must not be interrupted")
+
+    class _Output:
+        audio: object = output
+
+        def replace_audio_tail(self, sink: object) -> None:
+            self.audio = sink
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = None
+
+        def off(self, *_: object) -> None:
+            pass
+
+    speech = _Speech()
+    agent_session = _AgentSession()
+    avatar._agent_session = agent_session  # type: ignore[assignment]
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    token = avatar_module._SpeechHandleContextVar.set(speech)  # type: ignore[arg-type]
+    try:
+        # the reply's audio is all sent, and its playout is still running
+        await output.capture_frame(_audio(4800))
+        output.flush()
+        await avatar.aclose()
+    finally:
+        avatar_module._SpeechHandleContextVar.reset(token)
+
+    assert agent_session.output.audio is previous
+
+
+async def test_a_tool_closing_the_avatar_drops_the_rest_of_its_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Vertex a tool runs while the sentence announcing it is still being delivered. When
+    it closes the avatar, the rest of that sentence must not play on the restored output:
+    the audio goes back only once the speech stops sending it."""
+    from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, _AudioSinkProxy
+
+    avatar, output = _avatar_for(monkeypatch)
+
+    class _Recorder(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(label="room", capabilities=AudioOutputCapabilities(pause=False))
+            self.frames = 0
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            self.frames += 1
+
+        def flush(self) -> None:
+            super().flush()
+
+        def clear_buffer(self) -> None:
+            pass
+
+    previous = _Recorder()
+    proxy = _AudioSinkProxy(output)
+    proxy.on_attached()
+
+    class _Speech:
+        def done(self) -> bool:
+            return False
+
+        def interrupt(self, *, force: bool = False) -> None:
+            raise AssertionError("the tool's own speech must not be interrupted")
+
+    class _Output:
+        audio: object = proxy
+
+        def replace_audio_tail(self, sink: AudioOutput) -> None:
+            proxy.set_next_in_chain(sink)
+
+    class _AgentSession:
+        output = _Output()
+        current_speech = None
+
+        def off(self, *_: object) -> None:
+            pass
+
+    started: list[float] = []
+    finished: list[PlaybackFinishedEvent] = []
+    proxy.on("playback_started", lambda ev: started.append(ev.created_at))
+    proxy.on("playback_finished", finished.append)
+    avatar._agent_session = _AgentSession()  # type: ignore[assignment]
+    avatar._previous_audio_tail = previous
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.get_job_context", lambda required=False: None
+    )
+    token = avatar_module._SpeechHandleContextVar.set(_Speech())  # type: ignore[arg-type]
+    try:
+        for _ in range(10):
+            await proxy.capture_frame(_audio(4800))
+        await avatar.aclose()
+        # about 2 s of the sentence still to come after the call
+        for _ in range(45):
+            await proxy.capture_frame(_audio(4800))
+        assert proxy.next_in_chain is output
+        assert previous.frames == 0
+        assert len(started) == 1
+        assert [ev.interrupted for ev in finished] == [True]
+
+        proxy.flush()
+    finally:
+        avatar_module._SpeechHandleContextVar.reset(token)
+
+    assert proxy.next_in_chain is previous
+    assert previous.frames == 0
+    assert len(finished) == 1
+    # the next segment plays on the restored output
+    await proxy.capture_frame(_audio(4800))
+    assert previous.frames == 1
+
+
+async def test_the_interruption_a_new_reply_starts_does_not_mute_that_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opening an agent-initiated generation emits input_speech_started, which makes the
+    session call interrupt() for the playout before it. That must not mark the new reply."""
+    async with _avatar_session(monkeypatch) as session:
+        avatar = _FakeAvatar()
+        session._gemini_model._avatar_session = avatar  # type: ignore[assignment]
+        session.on("input_speech_started", lambda _: session.interrupt())
+        avatar._set_audio_muted(True)
+        session._start_new_generation()
+        gen = session._current_generation
+        assert gen is not None
+
+        session._on_avatar_audio(_audio(8000))
+
+        assert not avatar.muted
+        assert not gen.audio_ch.empty()
+        session._gemini_model._avatar_session = None

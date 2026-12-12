@@ -59,6 +59,7 @@ from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_llm import FakeLLM
+from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -2359,14 +2360,23 @@ async def test_preemptive_generation(
 @pytest.mark.parametrize(
     "preflight, final, expected",
     [
-        ("hello how are you", "Hello, how are you?", True),
-        ("مرحبا كيف حالك", "مرحبا، كيف حالك؟", True),
-        ("نعم أريد الحجز", "نعم، أريد الحجز؛", True),
+        ("hello, how are you", "Hello, how are you?", True),
+        ("cómo estás", "¿Cómo estás?", True),
+        ("hola", "¡Hola!", True),
+        ("مرحبا، كيف حالك", "مرحبا، كيف حالك؟", True),
         ("آپ کیسے ہیں", "آپ کیسے ہیں۔", True),
         ("आप कैसे हैं", "आप कैसे हैं।", True),
-        ("你好 我很好", "你好，我很好。", True),
-        # different words must still invalidate the preemptive generation
+        ("你好，我很好", "你好，我很好。", True),
+        ("你好吗 我很好", "你好吗？我很好！", True),
+        ("No cancele la reserva", "No, cancele la reserva.", False),
+        ("No, ¡cancele la reserva!", "¡No cancele la reserva!", False),
+        ("نعم أريد الحجز", "نعم، أريد الحجز؛", False),
+        ("你好 我很好", "你好，我很好。", False),
+        ("はい 予約します", "はい、予約します。", False),
         ("مرحبا كيف حالك", "مرحبا كيف حالكم؟", False),
+        ("Transfer 1.5 dollars", "Transfer 15 dollars", False),
+        ("Set it to -5", "Set it to 5", False),
+        ("The rate is 5%", "The rate is 5", False),
     ],
 )
 def test_preemptive_transcripts_equivalent(preflight: str, final: str, expected: bool) -> None:
@@ -2816,7 +2826,7 @@ async def test_deprecated_keyterms_options_maps_to_stt_context(caplog) -> None:
         opts = session._opts.stt_context_options
         assert opts["keyterms"] == ["Acme"]
         assert opts["forward_chat_context"] is True  # default still applies
-        assert "keyterms_options is deprecated" in caplog.text
+        assert any(getattr(r, "options", None) == "keyterms_options" for r in caplog.records)
     finally:
         await session.aclose()
 
@@ -3017,3 +3027,17 @@ async def test_pipeline_multi_segment_interrupted() -> None:
     assert len(assistant_msgs) == 1
     assert assistant_msgs[0].interrupted is True
     assert "How are you?" not in (assistant_msgs[0].text_content or "")
+
+
+async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -> None:
+    """aclose skips a session that never started, so start closes what it opened."""
+    from .fake_io import FakeAudioInput
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    session.input.audio = audio_input = FakeAudioInput()
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"))
+    assert model.active_session.closed
+    assert session.input.audio is audio_input

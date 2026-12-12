@@ -39,6 +39,8 @@ from livekit.agents.inference._utils import (
     resolve_credentials,
 )
 from livekit.agents.log import logger
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -53,7 +55,12 @@ from ...llm._realtime.openai import (
     RealtimeSession as _RealtimeSession,
     _DiscardedGeneration,
 )
-from .._realtime_models import DEPRECATED_REALTIME_MODELS, RealtimeModels, is_duplex_model
+from .._realtime_models import (
+    DEPRECATED_REALTIME_MODELS,
+    RealtimeModels,
+    is_duplex_model,
+    is_translation_model,
+)
 
 # a gateway that is shutting down asks the session to reconnect elsewhere at a quiet point
 HEADER_HANDOFF_PROTOCOL = "X-LiveKit-Handoff-Protocol"
@@ -82,6 +89,9 @@ class _InferenceOptions:
 
 class RealtimeModel(_RealtimeModel):
     """OpenAI-compatible realtime model authenticated through LiveKit Inference."""
+
+    # set by the realtime model a TranslationModel runs on
+    _serves_translation = False
 
     def __init__(
         self,
@@ -118,12 +128,21 @@ class RealtimeModel(_RealtimeModel):
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-realtime'")
         if is_duplex_model(model):
             raise ValueError(f"{model} is a duplex model; use inference.DuplexModel")
+        if is_translation_model(model) and not self._serves_translation:
+            raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
         if replacement := DEPRECATED_REALTIME_MODELS.get(model):
-            logger.warning(f"{model} is deprecated, use {replacement} instead")
+            logger.warning(
+                "realtime model is deprecated",
+                extra={
+                    "model": model,
+                    "replacement_model": replacement,
+                    "hint": "use the replacement model",
+                },
+            )
         if is_given(inference_class):
             logger.warning(
                 "inference_class is deprecated and will be removed in v2.0. "
-                "It has no effect on realtime sessions."
+                "It has no effect on realtime sessions"
             )
 
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
@@ -199,6 +218,8 @@ class RealtimeSession(_RealtimeSession):
     _response_spoke: bool = False
     _user_speaking: bool = False
     _speech_stopped_at: float | None = None
+    _connected_at: float | None = None
+    _duration_reported = False
 
     def __init__(
         self,
@@ -223,10 +244,33 @@ class RealtimeSession(_RealtimeSession):
         self._speech_stopped_at = None
         self._pending_input_transcriptions: set[str] = set()
 
+    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
+        if self._connected_at is None:
+            self._connected_at = time.monotonic()
+        await super()._run_ws(ws_conn)
+
     async def aclose(self) -> None:
         self._cancel_handoff()
         if self._is_xai:
             self._flush_input_transcription()
+        # once per session: a fallback adapter can close the same child twice
+        if self._connected_at is not None and not self._duration_reported:
+            self._duration_reported = True
+            # duration-billed models (xai/, rime/) report no usage of their own
+            self.emit(
+                "metrics_collected",
+                RealtimeModelMetrics(
+                    timestamp=time.time(),
+                    request_id="session_close",
+                    session_duration=time.monotonic() - self._connected_at,
+                    input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                    output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+                    metadata=Metadata(
+                        model_name=self._realtime_model.model,
+                        model_provider=self._realtime_model.provider,
+                    ),
+                ),
+            )
         await super().aclose()
 
     def _watch_handoff(self, event: dict[str, Any]) -> None:

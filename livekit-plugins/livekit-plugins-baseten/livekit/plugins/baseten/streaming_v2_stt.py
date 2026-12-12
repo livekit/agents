@@ -50,12 +50,14 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     stt as stt_module,
     utils,
 )
 from livekit.agents.language import LanguageCode
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
@@ -195,7 +197,8 @@ class _StreamingV2Backend:
         ):
             if value is not None:
                 logger.warning(
-                    "%s does not apply to segmentation_mode='client_flush' and was ignored", name
+                    "option does not apply to client_flush segmentation; ignoring it",
+                    extra={"option": name},
                 )
 
     def _ensure_session(self) -> aiohttp.ClientSession:
@@ -382,11 +385,47 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             pass
 
     async def _run(self) -> None:
+        while True:
+            try:
+                await self._run_connection()
+                return
+            except APIError as e:
+                # The framework stops retrying once the closed input is drained, because
+                # most streams have nothing left to send. This one keeps all audio no final
+                # has covered (`_pending`, `_chunker`), so it retries that case itself, on
+                # the same budget. While input remains, the framework retries as usual.
+                max_retry = self._conn_options.max_retry
+                if (
+                    not (self._input_ch.closed and self._input_ch.empty())
+                    or not e.retryable
+                    or max_retry == 0
+                ):
+                    raise
+                if self._num_retries >= max_retry:
+                    raise APIConnectionError(
+                        f"failed to recognize speech after {self._num_retries} attempts"
+                    ) from e
+                self._emit_error(e, recoverable=True)
+                retry_interval = self._conn_options._interval_for_retry(self._num_retries)
+                logger.warning(
+                    "failed to recognize speech; retrying with buffered audio",
+                    extra={
+                        "attempt": self._num_retries,
+                        "streamed": True,
+                        "retry_interval_s": retry_interval,
+                    },
+                    exc_info=e,
+                )
+                await asyncio.sleep(retry_interval)
+                self._num_retries += 1
+                self._input_ch.restart_provider_clock()
+
+    async def _run_connection(self) -> None:
         try:
             ws = await asyncio.wait_for(
                 self._backend._ensure_session().ws_connect(
                     self._backend._model_endpoint,
-                    headers={"Authorization": f"Api-Key {self._backend._api_key}"},
+                    headers={"Authorization": f"Bearer {self._backend._api_key}"},
                     autoping=False,
                 ),
                 timeout=self._conn_options.timeout,
@@ -403,7 +442,8 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
         if self._audio_read and self._session_offset_s is None:
             self._session_offset_s = self.start_time_offset
 
-        input_ended = asyncio.Event()
+        drain_started = asyncio.Event()
+        close_sent = asyncio.Event()
         # This socket's clock starts at the replayed audio, so its times are
         # placed on the stream's timeline from here.
         base = self._pending_start
@@ -433,6 +473,8 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
 
             async def flush() -> None:
                 await append(chunker.flush())
+                if self._input_ch.closed and self._input_ch.empty():
+                    drain_started.set()
                 self._buffer(None)
                 await send_item(None)
 
@@ -441,26 +483,25 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             # otherwise the trailing flush below doubles it and the server
             # answers an extra, empty turn.
             flushed = False
-            try:
-                # After a reconnect, first what the last socket never finalized.
-                for item in list(self._pending):
-                    await send_item(item)
-                    flushed = item is None
-                async for data in self._input_ch:
-                    if isinstance(data, self._FlushSentinel):
-                        await flush()
-                        flushed = True
-                    else:
-                        self._audio_read = True
-                        await append(chunker.write(data.data.tobytes()))
-                        flushed = False
-                if not flushed:
+            # After a reconnect, first what the last socket never finalized.
+            for item in list(self._pending):
+                await send_item(item)
+                flushed = item is None
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
                     await flush()
-                # The server delivers every final it still owes, then closes
-                # with 1000; that close is what ends `_recv`.
-                await ws.send_str(json.dumps({"type": "close"}))
-            finally:
-                input_ended.set()
+                    flushed = True
+                else:
+                    self._audio_read = True
+                    await append(chunker.write(data.data.tobytes()))
+                    flushed = False
+            if not flushed:
+                await flush()
+            drain_started.set()
+            # The server drains the work it still owes, then closes with 1000;
+            # that close is what ends `_recv`.
+            await ws.send_str(json.dumps({"type": "close"}))
+            close_sent.set()
 
         async def _recv() -> None:
             monitor = utils.aio.WebSocketMonitor(
@@ -474,15 +515,13 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     aiohttp.WSMsgType.CLOSING,
                 ):
                     # The server closes with 1000 only in answer to `close`, after
-                    # delivering every final it owed. Any other close, even once the
-                    # input has ended, may have taken a final with it.
-                    if input_ended.is_set() and ws.close_code == aiohttp.WSCloseCode.OK:
+                    # draining the work it owed. Any other close, even once the
+                    # input has ended, may have taken a final with it. The monitor
+                    # raises for transport errors and failure close codes.
+                    code = msg.data if isinstance(msg.data, int) else ws.close_code
+                    if close_sent.is_set() and code == aiohttp.WSCloseCode.OK:
                         return
-                    raise APIConnectionError(
-                        f"Baseten closed the STT websocket (code {ws.close_code})"
-                    )
-                if msg.type is aiohttp.WSMsgType.ERROR:
-                    raise APIConnectionError(f"websocket error: {ws.exception()}")
+                    raise APIConnectionError(f"Baseten closed the STT websocket (code {code})")
                 if msg.type is not aiohttp.WSMsgType.TEXT:
                     continue
 
@@ -510,11 +549,13 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     # changed from the request and why. The session goes on.
                     for refusal in event.get("refusals") or []:
                         logger.warning(
-                            "Baseten STT did not grant %s=%r (got %r): %s",
-                            refusal.get("parameter"),
-                            refusal.get("requested"),
-                            refusal.get("granted"),
-                            refusal.get("reason"),
+                            "Baseten STT did not grant a requested setting",
+                            extra={
+                                "option": refusal.get("parameter"),
+                                "lk.pii.requested": refusal.get("requested"),
+                                "lk.pii.granted": refusal.get("granted"),
+                                "lk.pii.reason": refusal.get("reason"),
+                            },
                         )
                     continue
 
@@ -533,9 +574,11 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
                     ):
                         self._finalized_through_flush()
                     logger.warning(
-                        "Baseten STT could not transcribe turn %s: %s",
-                        event.get("turn_id"),
-                        event.get("message"),
+                        "Baseten could not transcribe the turn",
+                        extra={
+                            "turn_id": event.get("turn_id"),
+                            ATTR_LK_ERROR: event.get("message"),
+                        },
                     )
                     self._event_ch.send_nowait(
                         stt_module.SpeechEvent(
@@ -610,12 +653,13 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
 
         try:
             await ws.send_str(json.dumps(self._opts.session_update()))
-            send_task = asyncio.create_task(_send(), name="streaming-v2-stt-send")
-            recv_task = asyncio.create_task(_recv(), name="streaming-v2-stt-recv")
-            try:
-                await asyncio.gather(send_task, recv_task)
-            finally:
-                await utils.aio.gracefully_cancel(send_task, recv_task)
+            # Every flush is answered and `close` drains the rest before its 1000
+            # close, so that close is required.
+            await self._run_connection_tasks(
+                asyncio.create_task(_send(), name="streaming-v2-stt-send"),
+                asyncio.create_task(_recv(), name="streaming-v2-stt-recv"),
+                drain_started=drain_started,
+            )
         except (APIConnectionError, APIStatusError, APITimeoutError):
             raise
         except Exception as e:

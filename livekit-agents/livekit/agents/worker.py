@@ -50,7 +50,7 @@ from .job import (
     JobRequest,
     RunningJobInfo,
 )
-from .log import DEV_LEVEL, logger
+from .log import DEV_LEVEL, _exception_log_fields, logger
 from .plugin import Plugin
 from .simulation import SimulationContext
 from .types import ATTRIBUTE_AGENT_NAME, NOT_GIVEN, NotGivenOr
@@ -271,7 +271,8 @@ class ServerOptions:
     http_proxy: NotGivenOr[str | None] = NOT_GIVEN
     """HTTP proxy used to connect to the LiveKit server.
 
-    By default it uses ``HTTP_PROXY`` or ``HTTPS_PROXY`` from environment
+    By default it uses ``HTTPS_PROXY`` (else ``HTTP_PROXY``) from environment, and hosts listed in
+    ``NO_PROXY`` are reached directly. A proxy given here is used for every host.
     """
     multiprocessing_context: Literal["spawn", "forkserver"] = (
         "spawn" if not sys.platform.startswith("linux") else "forkserver"
@@ -297,7 +298,8 @@ class ServerOptions:
         load_threshold = ServerEnvOption.getvalue(self.load_threshold, devmode)
         if load_threshold > 1 and not devmode:
             logger.warning(
-                f"load_threshold in prod env must be less than 1, current value: {load_threshold}"
+                "load_threshold is invalid for production",
+                extra={"actual_threshold": load_threshold, "hint": "set load_threshold below 1"},
             )
 
 
@@ -387,6 +389,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._mp_ctx = mp.get_context(multiprocessing_context)
         self._preload_modules = preload_modules or []
 
+        self._http_proxy_from_env = not is_given(http_proxy)
         if not is_given(http_proxy):
             http_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
 
@@ -682,6 +685,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 memory_warn_mb=self._job_memory_warn_mb,
                 memory_limit_mb=self._job_memory_limit_mb,
                 http_proxy=self._http_proxy or None,
+                http_proxy_from_env=self._http_proxy_from_env,
                 create_job_token=self._create_job_token,
             )
 
@@ -780,7 +784,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         if os.path.isfile(file_path):
                             os.unlink(file_path)
                     except Exception as e:
-                        logger.warning(f"failed to remove {file_path}", exc_info=e)
+                        logger.debug(
+                            "failed to remove worker file",
+                            exc_info=e,
+                            extra={"path": str(file_path)},
+                        )
 
             if self._ws_url:
                 os.environ["LIVEKIT_URL"] = self._ws_url
@@ -851,15 +859,18 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             if self._http_server is not None:
                 await self._http_server.start()
                 logger.info(
-                    f"HTTP server listening on {self._http_server.host}:{self._http_server.port}"
+                    "HTTP server listening",
+                    extra={"host": self._http_server.host, "port": self._http_server.port},
                 )
 
             if self._prometheus_server:
                 await self._prometheus_server.start()
                 logger.info(
-                    "Prometheus metrics exposed at http://%s:%s/metrics",
-                    self._prometheus_server.host,
-                    self._prometheus_server.port,
+                    "Prometheus metrics server listening",
+                    extra={
+                        "host": self._prometheus_server.host,
+                        "port": self._prometheus_server.port,
+                    },
                 )
 
             self._proc_pool.on("process_started", _update_job_status)
@@ -868,9 +879,10 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._proc_pool.on("process_job_connected", _send_join_timing)
             await self._proc_pool.start()
 
-            self._http_session = aiohttp.ClientSession(
-                proxy=self._http_proxy or None,
-                connector=aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
+            self._http_session = http_context._create_session(
+                self._http_proxy or None,
+                self._http_proxy_from_env,
+                aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
             )
             if self._ws_url:
                 self._api = api.LiveKitAPI(
@@ -1207,7 +1219,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     headers=headers,
                     params=params,
                     autoping=True,
-                    proxy=self._http_proxy or None,
                     heartbeat=HEARTBEAT_INTERVAL,
                 )
 
@@ -1302,8 +1313,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 retry_count += 1
 
                 logger.warning(
-                    f"failed to connect to livekit, retrying in {retry_delay}s",
-                    extra={"retry_count": retry_count, "max_retry": self._max_retry, "error": e},
+                    "failed to connect to LiveKit; retrying",
+                    extra={
+                        "retry_count": retry_count,
+                        "max_retry": self._max_retry,
+                        **_exception_log_fields(e),
+                        "retry_delay_s": retry_delay,
+                    },
                 )
                 await asyncio.sleep(retry_delay)
             finally:
@@ -1377,13 +1393,9 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     ws_data = str(msg.data)
                     if len(ws_data) > 128:
                         ws_data = ws_data[:128] + f"...(+{len(ws_data) - 128} more)"
-                    logger.warning(
-                        "unexpected message type: %s",
-                        msg.type,
-                        extra={
-                            "type": msg.type.name,
-                            "ws_data": ws_data,
-                        },
+                    logger.debug(
+                        "ignored an unexpected worker message",
+                        extra={"message_type": msg.type.name},
                     )
                     continue
 
@@ -1496,11 +1508,12 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     logger.warning(
                         "job ended on reload. reload is only supported when LiveKit API key "
                         "and secret are defined",
-                        extra={"job_id": job_id, "error": str(e)},
+                        extra={"job_id": job_id},
+                        exc_info=e,
                     )
                     continue
                 except RuntimeError as e:
-                    logger.warning(f"job ended on reload: {e}", extra={"job_id": job_id})
+                    logger.warning("job ended on reload", extra={"job_id": job_id}, exc_info=e)
                     continue
                 finally:
                     pending = job_id in self._pending_reload_jobs
@@ -1559,7 +1572,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 "agent_name": self._agent_name,
                 "deployment": self._deployment,
                 "id": reg.worker_id,
-                "url": self._ws_url,
                 "region": reg.server_info.region,
                 "protocol": reg.server_info.protocol,
             },
@@ -1689,8 +1701,8 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 job_assign = await asyncio.wait_for(wait_assignment, ASSIGNMENT_TIMEOUT)
             except asyncio.TimeoutError:
                 logger.warning(
-                    f"assignment for job {job_req.id} timed out",
-                    extra={"job_request": job_req, "agent_name": self._agent_name},
+                    "job assignment timed out; skipping the job",
+                    extra={"agent_name": self._agent_name, "job_id": job_req.id},
                 )
                 raise AssignmentTimeoutError() from None
             finally:

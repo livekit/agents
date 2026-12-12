@@ -32,7 +32,6 @@ from livekit import rtc
 from livekit.protocol.agent_pb import agent_session as agent_pb
 
 from .. import cli, inference, llm, stt, tts, utils, vad
-from .._exceptions import APIError
 from ..job import get_job_context
 from ..llm import (
     LLM,
@@ -110,6 +109,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
+    from ..beta.guardrail import DecisionGuardrail
     from ..cli.tcp_console import TcpAudioInput, TcpAudioOutput
     from ..inference import LLMModels, RealtimeModels, STTModels, TTSModels
     from ..llm import mcp
@@ -690,7 +690,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._mcp_servers:
             logger.warning(
                 "passing MCP servers to AgentSession or Agent is deprecated "
-                "and will be removed in a future version. Use `MCPToolset` instead."
+                "and will be removed in a future version. Use `MCPToolset` instead"
             )
         self._tools = tools if is_given(tools) else []
         self._async_tool_options = _resolve_async_tool_options(
@@ -719,6 +719,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         )
 
         self._forward_audio_atask: asyncio.Task[None] | None = None
+        # the user's audio rate, which input silence matches; known once a frame arrives
+        self._input_sample_rate: int | None = None
         self._forward_video_atask: asyncio.Task[None] | None = None
         self._update_activity_atask: asyncio.Task[None] | None = None
         self._activity_lock = asyncio.Lock()
@@ -794,6 +796,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._amd: AMD | None = None
         self._turn_hooks: TurnHooks | None = None
 
+        # a DecisionGuardrail registers itself here; one per session
+        self._guardrail: DecisionGuardrail | None = None
+
     @property
     def amd(self) -> AMD | None:
         """The Answering Machine Detection (AMD) instance, or ``None`` if AMD is disabled."""
@@ -807,12 +812,17 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._session_host is not None:
             self._session_host._on_amd_completed(event)
 
+    @property
+    def guardrail(self) -> DecisionGuardrail | None:
+        """The session's :class:`DecisionGuardrail`, or ``None`` if there is none."""
+        return self._guardrail
+
     def on(self, event: EventTypes, callback: Callable | None = None) -> Callable:
         if event == "metrics_collected" and callback is not None:
             logger.warning(
                 "metrics_collected is deprecated. "
                 "Use session_usage_updated for usage tracking "
-                "and ChatMessage.metrics for per-turn latency."
+                "and ChatMessage.metrics for per-turn latency"
             )
         return super().on(event, callback)
 
@@ -1066,15 +1076,28 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
             tasks: list[asyncio.Task[None]] = []
 
+            # the I/O a failed start puts back: the caller's, and the console's once acquired
+            kept_io = (
+                self.input.audio,
+                self.input.video,
+                self.output.audio,
+                self.output.transcription,
+            )
             c = cli.AgentsConsole.get_instance()
             if c.enabled and not c.io_acquired:
                 if self.input.audio is not None or self.output.audio is not None:
                     logger.warning(
                         "agent started with the console subcommand, but input.audio/output.audio "
-                        "is already set, overriding..."
+                        "is already set, overriding"
                     )
 
                 c.acquire_io(loop=self._loop, session=self)
+                kept_io = (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                )
 
                 if (tcp_transport := c._tcp_transport) is not None:
                     self._attach_session_host(
@@ -1099,21 +1122,21 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self.input.audio is not None:
                     if room_options.audio_input:
                         logger.warning(
-                            "RoomIO audio input is enabled but input.audio is already set, ignoring.."  # noqa: E501
+                            "kept the configured input.audio instead of using room audio input"
                         )
                     room_options.audio_input = False
 
                 if self.output.audio is not None:
                     if room_options.audio_output:
                         logger.warning(
-                            "RoomIO audio output is enabled but output.audio is already set, ignoring.."  # noqa: E501
+                            "kept the configured output.audio instead of using room audio output"
                         )
                     room_options.audio_output = False
 
                 if self.output.transcription is not None:
                     if room_options.text_output:
                         logger.warning(
-                            "RoomIO transcription output is enabled but output.transcription is already set, ignoring.."  # noqa: E501
+                            "kept the configured output.transcription instead of using room transcription output"
                         )
                     room_options.text_output = False
 
@@ -1206,6 +1229,26 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await self._session_host.start()
             except Exception as e:
                 trace_utils.record_exception(session_start_span, e)
+                # aclose skips a session that never started, so a failed start closes what it
+                # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                (
+                    self.input.audio,
+                    self.input.video,
+                    self.output.audio,
+                    self.output.transcription,
+                ) = kept_io
+                if self._activity is not None:
+                    await self._activity.aclose()
+                    self._activity = None
+                if self._session_host is not None:
+                    if self._session_host.session is self:
+                        self._session_host.unregister_session()
+                    if self._owns_session_host:
+                        await self._session_host.aclose()
+                    self._session_host = None
+                if self._room_io is not None:
+                    await self._room_io.aclose()
+                    self._room_io = None
                 raise
             finally:
                 session_start_span.end()
@@ -1252,9 +1295,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             transcript_output = _collect_chain(self.output.transcription)
 
             logger.debug(
-                "using audio io: %s -> `AgentSession` -> %s",
-                " -> ".join([f"`{out.label}`" for out in audio_input]) or "(none)",
-                " -> ".join([f"`{out.label}`" for out in audio_output]) or "(none)",
+                "configured session audio I/O",
+                extra={
+                    "audio_input": [item.label for item in audio_input],
+                    "audio_output": [item.label for item in audio_output],
+                },
             )
             if (
                 self._opts.interruption["resume_false_interruption"]
@@ -1267,15 +1312,17 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 )
 
             logger.debug(
-                "using transcript io: `AgentSession` -> %s",
-                " -> ".join([f"`{out.label}`" for out in transcript_output]) or "(none)",
+                "configured session transcription output",
+                extra={"transcription_output": [item.label for item in transcript_output]},
             )
 
             if video_input or video_output:
                 logger.debug(
-                    "using video io: %s > `AgentSession` > %s",
-                    " -> ".join([f"`{out.label}`" for out in video_input]) or "(none)",
-                    " -> ".join([f"`{out.label}`" for out in video_output]) or "(none)",
+                    "configured session video I/O",
+                    extra={
+                        "video_input": [item.label for item in video_input],
+                        "video_output": [item.label for item in video_output],
+                    },
                 )
 
             if run_state:
@@ -1438,7 +1485,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     self._session_span = None
                 self._root_span_context = None
 
-        logger.debug("session closed", extra={"reason": reason.value, "error": error})
+        logger.debug(
+            "session closed",
+            extra={"reason": reason.value, trace_types.ATTR_LK_ERROR: error},
+        )
 
     async def _teardown_activity(self, *, reason: CloseReason, drain: bool) -> None:
         """Stop the activity and the models; the first step of closing."""
@@ -1514,6 +1564,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # asyncio.wait, unlike gather, never cancels a provider's own close
         if self._rt_closing:
             await asyncio.wait(list(self._rt_closing))
+
+        # after the drain: speech still playing out keeps its guardrail checks
+        if self._guardrail is not None:
+            await self._guardrail.aclose()
 
         if self._agent_speaking_span:
             self._agent_speaking_span.end()
@@ -1783,6 +1837,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 allow_interruptions=allow_interruptions,
                 chat_ctx=chat_ctx,
                 input_details=InputDetails(modality=input_modality),
+                # typed input and run(): audio turns are checked when the turn completes
+                check_user_turn=bool(user_message),
             )
             if run_state:
                 run_state._watch_handle(handle)
@@ -1928,7 +1984,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             RuntimeError: If the AgentSession isn't running. With a realtime model and
                 ``skip_reply=False``, also if the reply can't be scheduled, for example
                 while the agent is draining. The audio buffer is already committed and
-                the transcript isn't flushed when this happens.
+                the transcript isn't flushed when this happens. With a guardrail's
+                ``on_user_turn`` checks, the reply is scheduled after the transcript is
+                flushed and checked: the returned future then raises this error with
+                ``return_handle=True``, and it is logged otherwise.
         """
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")
@@ -2045,8 +2104,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 raise RuntimeError("agent handoffs are not supported while AMD is running")
             if self._closing and new_activity == "start":
                 # checked again after the drain below: closing may start while it's in flight
-                logger.warning(
-                    f"session is closing, skipping start activity of agent {agent.id}",
+                logger.debug(
+                    "session is closing; skipping agent start", extra={"agent_id": agent.id}
                 )
                 return
 
@@ -2116,8 +2175,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self._closing and new_activity == "start":
                     # disallow starting a new activity when the session is closing
-                    logger.warning(
-                        f"session is closing, skipping {new_activity} activity of {self._next_activity.agent.id}",
+                    logger.debug(
+                        "session is closing; skipping the next agent activity",
+                        extra={"agent_id": self._next_activity.agent.id},
                     )
                     if reuse_resources is not None:
                         await reuse_resources.cleanup()
@@ -2217,13 +2277,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if self._tts_error_counts <= self.conn_options.max_unrecoverable_errors:
                 return
 
-        if isinstance(error.error, APIError):
-            logger.error(f"AgentSession is closing due to unrecoverable error: {error.error}")
-        else:
-            logger.error(
-                "AgentSession is closing due to unrecoverable error",
-                exc_info=error.error,
-            )
+        logger.error(
+            "AgentSession is closing due to unrecoverable error",
+            exc_info=error.error,
+        )
 
         def on_close_done(_: asyncio.Task[None]) -> None:
             self._closing_task = None
@@ -2240,7 +2297,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             return
 
         async for frame in audio_input:
-            if self._activity is not None:
+            self._input_sample_rate = frame.sample_rate
+            # a disabled input is dropped here too, for an input that ignores on_detached
+            if self._activity is not None and self.input.audio_enabled:
                 self._activity.push_audio(frame)
 
     @utils.log_exceptions(logger=logger)
@@ -2411,8 +2470,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 self._aec_warmup_remaining, self._on_aec_warmup_expired
             )
             logger.debug(
-                "aec warmup active, disabling interruptions for %.2fs",
-                self._aec_warmup_remaining,
+                "AEC is warming up; temporarily disabling interruptions",
+                extra={"remaining_s": self._aec_warmup_remaining},
             )
 
         if state == "listening" and self._user_state == "listening":
@@ -2493,6 +2552,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _on_audio_enabled_changed(self, enabled: bool) -> None:
         """End user speaking state when audio is disabled by default."""
+        if self._activity is not None:
+            self._activity._on_input_audio_changed()
+
         if not enabled and self._user_state == "speaking":
             if self._activity is not None:
                 self._activity.on_end_of_speech(None, speech_end_time=time.time())
@@ -2516,6 +2578,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _conversation_item_added(self, message: llm.ChatMessage) -> None:
         self._chat_ctx.insert(message)
+        if message.role == "user" and self._activity is not None:
+            self._activity._unheard_results.on_user_message(message)
         if text := message.raw_text_content:
             logger.debug(
                 "conversation_item_added",
@@ -2527,6 +2591,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         for item in items:
             # a call recorded when its execution started must not be inserted a second time
             self._chat_ctx._upsert_item(item)
+        if self._activity is not None:
+            self._activity._unheard_results.add(items)
 
     def _create_away_timer_hold(self, owner: AgentActivity | None) -> None:
         """Keep the user from going away while work that will speak when it lands runs.
@@ -2602,6 +2668,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         )
 
     def _on_audio_input_changed(self) -> None:
+        # the activity checks its own session, so an input set in the first on_enter is seen
+        if self._activity is not None:
+            self._activity._on_input_audio_changed()
+
         if not self._started:
             return
 
