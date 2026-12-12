@@ -84,6 +84,7 @@ livekit-plugins-smallestai = { workspace = true }
 livekit-plugins-simplismart = { workspace = true }
 livekit-plugins-soniox = { workspace = true }
 livekit-plugins-speechify = { workspace = true }
+livekit-plugins-spero = { workspace = true }
 livekit-plugins-browser = { workspace = true }
 livekit-plugins-speechmatics = { workspace = true }
 livekit-plugins-spatialreal-ai = { workspace = true }
