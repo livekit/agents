@@ -1869,7 +1869,11 @@ async def test_language_confidence_surfaced_on_final_metadata():
 
 async def test_language_confidence_surfaced_on_preflight_metadata():
     """An utterance-carrying turn surfaces the confidence on its preflight event."""
-    stream = _make_stream_for_unit_test()
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(
+        STT(api_key="test-key", model="universal-streaming-multilingual")
+    )
     stream._process_stream_event(_turn_message(utterance="hola", language_confidence=0.81))
 
     preflight = [e for e in _drain_events(stream) if e.type == SpeechEventType.PREFLIGHT_TRANSCRIPT]
@@ -2234,3 +2238,119 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+# ---------------------------------------------------------------------------
+# preflight_on_hold
+#
+# Universal-3 Pro only fills `utterance` on the final. When a turn is held past
+# min_turn_silence, the partial carries end_of_turn_confidence > 0, and the plugin
+# preflights its transcript once per pause.
+# ---------------------------------------------------------------------------
+
+
+def _held(text, conf):
+    return _turn_message(transcript=text, end_of_turn_confidence=conf)
+
+
+def _preflights(events):
+    return [e for e in events if e.type == SpeechEventType.PREFLIGHT_TRANSCRIPT]
+
+
+async def test_held_partial_emits_one_preflight_per_pause():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(_held("my number is 555-908-7388.", 0.15))
+    stream._process_stream_event(_held("my number is 555-908-7388.", 0.35))
+    stream._process_stream_event(_held("my number is 555-908-7388.", 0.55))
+
+    preflights = _preflights(_drain_events(stream))
+    assert len(preflights) == 1
+    assert preflights[0].alternatives[0].text == "my number is 555-908-7388."
+
+
+async def test_u3_pro_final_utterance_is_not_a_preflight():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            transcript="thanks.",
+            utterance="thanks.",
+            end_of_turn_confidence=1.0,
+        )
+    )
+
+    events = _drain_events(stream)
+    assert _preflights(events) == []
+    finals = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert [f.alternatives[0].text for f in finals] == ["thanks."]
+
+
+async def test_final_after_hold_is_not_a_preflight():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(_held("my number is 555-908-7388.", 0.15))
+    _drain_events(stream)
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            transcript="my number is 555-908-7388.",
+            utterance="my number is 555-908-7388.",
+            end_of_turn_confidence=1.0,
+        )
+    )
+
+    events = _drain_events(stream)
+    assert _preflights(events) == []
+    assert [e.type for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+
+
+async def test_new_pause_with_new_text_preflights_again():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(_held("my number is 555.", 0.15))
+    stream._process_stream_event(_turn_message(transcript="my number is 555 908"))  # resumed
+    stream._process_stream_event(_held("my number is 555-908.", 0.15))
+
+    preflights = _preflights(_drain_events(stream))
+    assert [p.alternatives[0].text for p in preflights] == [
+        "my number is 555.",
+        "my number is 555-908.",
+    ]
+
+
+async def test_held_text_repeated_in_next_turn_preflights_again():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(_held("yes.", 0.15))
+    stream._process_stream_event(_turn_message(end_of_turn=True, transcript="yes."))
+    stream._process_stream_event(_held("yes.", 0.15))
+
+    assert len(_preflights(_drain_events(stream))) == 2
+
+
+async def test_ordinary_partial_does_not_preflight():
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(
+        _turn_message(transcript="my number is", end_of_turn_confidence=0.0)
+    )
+    stream._process_stream_event(_turn_message(transcript="my number is"))
+
+    assert _preflights(_drain_events(stream)) == []
+
+
+async def test_preflight_on_hold_can_be_disabled():
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(STT(api_key="test-key", preflight_on_hold=False))
+    stream._process_stream_event(_held("my number is 555-908-7388.", 0.15))
+
+    assert _preflights(_drain_events(stream)) == []
+
+
+async def test_universal_streaming_still_preflights_on_utterance():
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(
+        STT(api_key="test-key", model="universal-streaming-english")
+    )
+    stream._process_stream_event(_turn_message(transcript="hello there", utterance="hello there"))
+
+    preflights = _preflights(_drain_events(stream))
+    assert [p.alternatives[0].text for p in preflights] == ["hello there"]
