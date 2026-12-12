@@ -129,7 +129,7 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ):
-        super().__init__(stt=stt, conn_options=conn_options)
+        super().__init__(stt=stt, conn_options=conn_options, num_channels=None)
         self._wrapped_stt = wrapped_stt
         self._language = language
 

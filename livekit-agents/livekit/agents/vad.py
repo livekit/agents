@@ -13,6 +13,7 @@ from livekit.agents.metrics.base import Metadata
 
 from .metrics import VADMetrics
 from .utils import aio
+from .utils.audio import downmix_to_mono
 
 
 @unique
@@ -150,7 +151,8 @@ class VADStream(ABC):
         """Push some audio frame to be analyzed"""
         self._check_input_not_ended()
         self._check_not_closed()
-        self._input_ch.send_nowait(frame)
+        # VAD implementations read their input as mono PCM
+        self._input_ch.send_nowait(downmix_to_mono(frame))
 
     def flush(self) -> None:
         """Mark the end of the current segment.

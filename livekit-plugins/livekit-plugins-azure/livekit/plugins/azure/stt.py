@@ -241,7 +241,12 @@ class STT(stt.STT):
 
 class SpeechStream(stt.SpeechStream):
     def __init__(self, *, stt: STT, opts: STTOptions, conn_options: APIConnectOptions) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.sample_rate,
+            num_channels=opts.num_channels,
+        )
         self._opts = opts
         self._speaking = False
         self._final_alternatives: list[SpeechData] = []

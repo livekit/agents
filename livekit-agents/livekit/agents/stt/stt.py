@@ -28,7 +28,7 @@ from ..types import (
     TimedString,
 )
 from ..utils import AudioBuffer, aio, is_given
-from ..utils.audio import calculate_audio_duration
+from ..utils.audio import calculate_audio_duration, downmix_to_mono
 
 if TYPE_CHECKING:
     from ..llm.chat_context import MetricsMetadata
@@ -445,6 +445,7 @@ class RecognizeStream(ABC):
         stt: STT,
         conn_options: APIConnectOptions,
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        num_channels: int | None = 1,
     ):
         """
         Args:
@@ -453,6 +454,10 @@ class RecognizeStream(ABC):
             If specified, the audio input will be automatically resampled to match
             the given sample rate before being processed for Speech-to-Text.
             If not provided (None), the input will retain its original sample rate.
+        num_channels : int or None, optional
+            The channel count the implementation reads from its input. Defaults to 1, which
+            mixes multichannel input to mono. None passes frames through with their own
+            channel count, for a stream that forwards audio to other streams.
         """
         self._stt = stt
         self._conn_options = conn_options
@@ -472,6 +477,7 @@ class RecognizeStream(ABC):
         self._task.add_done_callback(lambda _: self._event_ch.close())
 
         self._needed_sr = sample_rate if is_given(sample_rate) else None
+        self._num_channels = num_channels
         self._pushed_sr = 0
         self._resampler: rtc.AudioResampler | None = None
 
@@ -794,6 +800,13 @@ class RecognizeStream(ABC):
         if self._pushed_sr and self._pushed_sr != frame.sample_rate:
             raise ValueError("the sample rate of the input frames must be consistent")
 
+        if self._num_channels is not None and frame.num_channels != self._num_channels:
+            if self._num_channels != 1:
+                raise ValueError(
+                    f"expected {self._num_channels}-channel frames, got {frame.num_channels}"
+                )
+            frame = downmix_to_mono(frame)
+
         self._pushed_sr = frame.sample_rate
 
         if self._needed_sr and self._needed_sr != frame.sample_rate:
@@ -801,6 +814,7 @@ class RecognizeStream(ABC):
                 self._resampler = rtc.AudioResampler(
                     frame.sample_rate,
                     self._needed_sr,
+                    num_channels=frame.num_channels,
                     quality=rtc.AudioResamplerQuality.HIGH,
                 )
 

@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
 from typing import Any, Generic, TypeVar, cast
 
+import numpy as np
 from opentelemetry import context as otel_context, trace
 from typing_extensions import override
 
@@ -15,7 +16,7 @@ from livekit.rtc._proto.track_pb2 import AudioTrackFeature
 from ...log import logger
 from ...telemetry import trace_types, tracer
 from ...utils import aio, log_exceptions
-from ...utils.audio import silence_frame
+from ...utils.audio import downmix_to_mono, silence_frame
 from ..io import AudioInput, VideoInput
 from ._pre_connect_audio import PreConnectAudioHandler
 from .types import NoiseCancellationParams, NoiseCancellationSelector
@@ -491,13 +492,33 @@ class _ParticipantAudioInputStream(_ParticipantInputStream[rtc.AudioFrame], Audi
     def _resample_frames(self, frames: Iterable[rtc.AudioFrame]) -> Iterable[rtc.AudioFrame]:
         resampler: rtc.AudioResampler | None = None
         for frame in frames:
+            # pre-connect frames keep the client's channel count; match the live track's
+            if frame.num_channels != self._num_channels:
+                if self._num_channels == 1:
+                    frame = downmix_to_mono(frame)
+                elif frame.num_channels == 1:
+                    samples = np.frombuffer(frame.data, dtype=np.int16)
+                    frame = rtc.AudioFrame(
+                        data=np.repeat(samples, self._num_channels).tobytes(),
+                        sample_rate=frame.sample_rate,
+                        num_channels=self._num_channels,
+                        samples_per_channel=frame.samples_per_channel,
+                    )
+                else:
+                    raise ValueError(
+                        f"cannot convert {frame.num_channels}-channel pre-connect audio "
+                        f"to {self._num_channels} channels"
+                    )
+
             if (
                 not resampler
                 and self._sample_rate is not None
                 and frame.sample_rate != self._sample_rate
             ):
                 resampler = rtc.AudioResampler(
-                    input_rate=frame.sample_rate, output_rate=self._sample_rate
+                    input_rate=frame.sample_rate,
+                    output_rate=self._sample_rate,
+                    num_channels=self._num_channels,
                 )
 
             if resampler:
