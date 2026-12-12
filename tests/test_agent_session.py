@@ -58,6 +58,7 @@ from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, Playba
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM
 from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
@@ -626,6 +627,135 @@ async def test_interrupted_say_uses_speech_start_timestamp() -> None:
     assert messages[1].created_at == messages[1].metrics["started_speaking_at"]
     assert messages[2].text_content == "Who is this?"
     assert messages[3].text_content == "This is John."
+
+
+@pytest.mark.parametrize("speak", [False, True])
+async def test_thinking_covers_a_reply_generated_outside_the_pipeline(speak: bool) -> None:
+    class CustomReplyAgent(MyAgent):
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            async def _reply() -> None:
+                with self.session.thinking():
+                    await asyncio.sleep(1.0)  # e.g. an LLM call made by the app
+                    if speak:
+                        await self.session.say("Let me check.")
+                        await asyncio.sleep(1.0)
+                        # not awaited: the agent stays "thinking" until it starts speaking
+                        self.session.say("It's sunny.")
+
+            reply_tasks.append(asyncio.create_task(_reply()))
+            raise StopResponse()
+
+    reply_tasks: list[asyncio.Task[None]] = []
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "What's the weather?")
+    # end of turn at 3.0s, the reply starts at 4.0s
+    actions.add_tts(2.0, input="Let me check.")
+    actions.add_tts(2.0, input="It's sunny.")
+
+    session = create_session(actions)
+    agent_state_events: list[AgentStateChangedEvent] = []
+    session.on("agent_state_changed", agent_state_events.append)
+
+    t_origin = await asyncio.wait_for(
+        run_session(session, CustomReplyAgent()), timeout=SESSION_TIMEOUT
+    )
+    await asyncio.gather(*reply_tasks)
+
+    states = [ev.new_state for ev in agent_state_events]
+    if speak:
+        assert states == [
+            "listening",
+            "thinking",
+            "speaking",
+            "thinking",
+            "speaking",
+            "listening",
+        ]
+        check_timestamp(agent_state_events[3].created_at - t_origin, 6.2)
+        check_timestamp(agent_state_events[4].created_at - t_origin, 7.4)
+    else:
+        assert states == ["listening", "thinking", "listening"]
+        check_timestamp(agent_state_events[2].created_at - t_origin, 4.0)
+    check_timestamp(agent_state_events[1].created_at - t_origin, 3.0)
+
+
+async def test_thinking_leaves_a_speaking_agent_speaking() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Once upon a time.")
+    actions.add_tts(3.0)  # playout starts at ~3.5s
+
+    session = create_session(actions)
+    agent_state_events: list[AgentStateChangedEvent] = []
+    session.on("agent_state_changed", agent_state_events.append)
+
+    async def _hold_while_speaking() -> None:
+        await asyncio.sleep(4.5)
+        assert session.agent_state == "speaking"
+        with session.thinking():
+            await asyncio.sleep(0.5)
+            assert session.agent_state == "speaking"
+        assert session.agent_state == "speaking"
+
+    hold_task = asyncio.create_task(_hold_while_speaking())
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+    await hold_task
+
+    states = [ev.new_state for ev in agent_state_events]
+    assert states == ["listening", "thinking", "speaking", "listening"]
+
+
+async def test_thinking_from_on_enter_outlasts_startup() -> None:
+    class GreetingAgent(MyAgent):
+        async def on_enter(self) -> None:
+            with self.session.thinking():
+                await asyncio.sleep(3.0)  # e.g. fetching a personalized greeting
+                self.session.say("Hello there.")
+
+    actions = FakeActions()
+    actions.add_tts(1.0, input="Hello there.")
+    actions.add_user_speech(8.0, 9.0, "Hi.")
+    actions.add_llm("How can I help?")
+    actions.add_tts(1.0)
+
+    session = create_session(actions, extra_kwargs={"user_away_timeout": 1.0})
+    agent_state_events: list[AgentStateChangedEvent] = []
+    user_state_events: list[UserStateChangedEvent] = []
+    session.on("agent_state_changed", agent_state_events.append)
+    session.on("user_state_changed", user_state_events.append)
+
+    t_origin = await asyncio.wait_for(
+        run_session(session, GreetingAgent()), timeout=SESSION_TIMEOUT
+    )
+
+    assert [ev.new_state for ev in agent_state_events][:3] == ["thinking", "speaking", "listening"]
+    check_timestamp(agent_state_events[1].created_at - t_origin, 3.2)
+    # the user isn't marked away while the greeting is being prepared
+    away = [ev for ev in user_state_events if ev.new_state == "away"]
+    assert away
+    assert away[0].created_at > agent_state_events[2].created_at
+
+
+async def test_thinking_settles_after_a_queued_realtime_say_is_cancelled() -> None:
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="test"))
+        assert session.agent_state == "listening"
+
+        with session.thinking():
+            assert session.agent_state == "thinking"
+            handle = session.say("Here you go.")
+        # released with the reply still queued: it decides the next state
+        assert session.agent_state == "thinking"
+
+        handle.interrupt()
+        await handle
+        await asyncio.sleep(0)
+        assert model.active_session.say_calls == []
+        assert session.agent_state == "listening"
 
 
 async def test_interruption_options() -> None:

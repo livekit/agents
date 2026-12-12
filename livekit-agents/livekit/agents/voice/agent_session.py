@@ -5,8 +5,8 @@ import contextlib
 import copy
 import json
 import time
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Token
 from dataclasses import dataclass
 from types import TracebackType
@@ -751,6 +751,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._rt_closing: set[asyncio.Future[None]] = set()
         self._job_context_cb_registered: bool = False
 
+        # count of active `thinking()` scopes. while > 0, the agent returns to
+        # "thinking" instead of "listening" when a speech ends
+        self._thinking_holds: int = 0
+
         # count of active `claim_user_turn` scopes. while > 0, `wait_for_idle`
         # is held open and `user_state` is pinned to "speaking"
         self._user_turn_claims: int = 0
@@ -1267,7 +1271,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 )
 
             self._started = True
-            self._update_agent_state("listening")
+            # on_enter may already be working on a reply under `thinking()`
+            self._update_agent_state("thinking" if self._thinking_holds > 0 else "listening")
             if self._room_io and self._room_io.subscribed_fut:
 
                 def on_room_io_subscribed(_: asyncio.Future[None]) -> None:
@@ -1910,6 +1915,57 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 activity = self._activity
                 speaking = activity is not None and not activity._user_silence_event.is_set()
                 self._update_user_state("speaking" if speaking else "listening")
+
+    @contextmanager
+    def thinking(self) -> Iterator[None]:
+        """Show the agent as ``"thinking"`` while your own code works on a reply.
+
+        The built-in reply pipeline updates ``agent_state`` by itself. Use this around work
+        that replaces it, e.g. calling an LLM from ``on_user_turn_completed`` before
+        raising ``StopResponse`` and speaking the result with ``say()``, so that clients
+        and the user-away timer see the agent as busy::
+
+            with session.thinking():
+                reply = await my_llm(...)
+                session.say(reply)
+
+        The state changes to ``"thinking"`` only from ``"listening"``. While held, a speech
+        that ends goes back to ``"thinking"`` instead of ``"listening"``, so release the hold
+        after scheduling the last speech rather than after awaiting it. On release, the agent
+        goes back to ``"listening"`` unless a speech is still queued or playing, or tools are
+        still running. Reentrant and session-scoped (survives handoff).
+        """
+        self._thinking_holds += 1
+        if self._agent_state == "listening":
+            self._update_agent_state("thinking")
+        try:
+            yield
+        finally:
+            self._thinking_holds -= 1
+            self._settle_thinking()
+
+    def _settle_thinking(self) -> None:
+        """Return to "listening" once nothing keeps a released `thinking()` hold's state."""
+        activity = self._activity
+        if (
+            self._thinking_holds > 0
+            or self._agent_state != "thinking"
+            or activity is None
+            or activity._has_followup_work
+        ):
+            return
+
+        pending = [speech for _, _, speech in activity._speech_q if not speech.done()]
+        if activity._current_speech is not None and not activity._current_speech.done():
+            pending.append(activity._current_speech)
+        if pending:
+            # the speech moves the state on when it plays. if it ends without playing (e.g.
+            # interrupted while queued), not every path does, so check again then
+            for speech in pending:
+                speech.add_done_callback(lambda _: self._settle_thinking())
+            return
+
+        self._update_agent_state("listening")
 
     def clear_user_turn(self) -> None:
         """Discard uncommitted user transcription and input audio."""
