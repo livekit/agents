@@ -1010,6 +1010,11 @@ async def test_unary_audio_is_resampled_to_the_configured_rate() -> None:
         ("gemini-3.5-transcribe-live", None, None, "global"),
         ("gemini-transcribe-live-1", None, "eu", "eu"),
         ("gemini-transcribe-live-1", "us", "eu", "us"),
+        ("gemini-transcribe-1", None, "global", "us"),
+        ("gemini-transcribe-live-1", None, "global", "us"),
+        ("gemini-transcribe-1", None, "us-central1", "us"),
+        ("gemini-transcribe-live-1", None, "us-central1", "us"),
+        ("gemini-3.5-transcribe-live", None, "us-central1", "us-central1"),
     ],
 )
 def test_vertex_location_default_depends_on_the_model(
@@ -1021,7 +1026,8 @@ def test_vertex_location_default_depends_on_the_model(
 ) -> None:
     """Vertex serves gemini-transcribe-1 and gemini-transcribe-live-1 in us and eu, and
     rejects both in global; gemini-3.5-transcribe-live is served in global as well.
-    GOOGLE_CLOUD_LOCATION comes before the model default, and location= before both."""
+    GOOGLE_CLOUD_LOCATION is shared with other Google clients, so the us/eu-only models
+    take it only when it's us or eu; location= comes before both."""
     if env_location:
         monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", env_location)
     else:

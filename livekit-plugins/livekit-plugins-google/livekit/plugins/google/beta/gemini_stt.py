@@ -95,8 +95,16 @@ def _is_unary_model(model: str) -> bool:
 
 
 def _default_vertex_location(model: str) -> str:
-    """The Vertex location to fall back on when the caller doesn't pass one."""
-    return "us" if model.removeprefix("models/") in US_EU_MODELS else "global"
+    """The Vertex location to fall back on when the caller doesn't pass one.
+
+    GOOGLE_CLOUD_LOCATION is shared with other Google clients (often "global" or
+    "us-central1" for the Gemini LLM), so for the us/eu-only models it's used only when it
+    names one of those multi-regions.
+    """
+    env_location = os.environ.get("GOOGLE_CLOUD_LOCATION")
+    if model.removeprefix("models/") in US_EU_MODELS:
+        return env_location if env_location in ("us", "eu") else "us"
+    return env_location or "global"
 
 
 def _parse_offset(offset: str | None) -> NotGivenOr[float]:
@@ -373,9 +381,10 @@ class STT(stt.STT):
             credentials_path: Path to service account credentials JSON file.
             project: Google Cloud project ID (required for Vertex AI).
             location: Google Cloud region (e.g. "us-central1"). Defaults to
-                ``GOOGLE_CLOUD_LOCATION``, then to "global", or to "us" for the models Vertex
-                serves only in the "us" and "eu" multi-regions ("gemini-transcribe-1",
-                "gemini-transcribe-live-1").
+                ``GOOGLE_CLOUD_LOCATION``, then to "global". The models Vertex serves only
+                in the "us" and "eu" multi-regions ("gemini-transcribe-1",
+                "gemini-transcribe-live-1") take ``GOOGLE_CLOUD_LOCATION`` only when it is
+                "us" or "eu", and default to "us" otherwise.
             http_options: Optional HTTP options for Client.
         """
         unary = _is_unary_model(model)
@@ -421,11 +430,8 @@ class STT(stt.STT):
             project=project if is_given(project) else None,
             location=location if is_given(location) else None,
             http_options=http_options,
-            # Vertex serves the transcribe models in the us and eu locations, not global.
-            # A location is always passed to Client, so it never reads the env var itself
-            default_location=(
-                os.environ.get("GOOGLE_CLOUD_LOCATION") or _default_vertex_location(model)
-            ),
+            # a location is always passed to Client, so it never reads the env var itself
+            default_location=_default_vertex_location(model),
         )
 
     @property
