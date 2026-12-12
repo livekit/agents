@@ -1271,7 +1271,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 )
 
             self._started = True
-            self._update_agent_state("listening")
+            # on_enter may already be working on a reply under `thinking()`
+            self._update_agent_state("thinking" if self._thinking_holds > 0 else "listening")
             if self._room_io and self._room_io.subscribed_fut:
 
                 def on_room_io_subscribed(_: asyncio.Future[None]) -> None:
@@ -1941,15 +1942,30 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             yield
         finally:
             self._thinking_holds -= 1
-            activity = self._activity
-            if (
-                self._thinking_holds == 0
-                and self._agent_state == "thinking"
-                and activity is not None
-                and activity._no_pending_speech
-                and not activity._has_followup_work
-            ):
-                self._update_agent_state("listening")
+            self._settle_thinking()
+
+    def _settle_thinking(self) -> None:
+        """Return to "listening" once nothing keeps a released `thinking()` hold's state."""
+        activity = self._activity
+        if (
+            self._thinking_holds > 0
+            or self._agent_state != "thinking"
+            or activity is None
+            or activity._has_followup_work
+        ):
+            return
+
+        pending = [speech for _, _, speech in activity._speech_q if not speech.done()]
+        if activity._current_speech is not None and not activity._current_speech.done():
+            pending.append(activity._current_speech)
+        if pending:
+            # the speech moves the state on when it plays. if it ends without playing (e.g.
+            # interrupted while queued), not every path does, so check again then
+            for speech in pending:
+                speech.add_done_callback(lambda _: self._settle_thinking())
+            return
+
+        self._update_agent_state("listening")
 
     def clear_user_turn(self) -> None:
         """Discard uncommitted user transcription and input audio."""
