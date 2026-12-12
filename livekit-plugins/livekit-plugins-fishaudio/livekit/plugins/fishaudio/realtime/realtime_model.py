@@ -360,12 +360,14 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         if "audio" in modalities and audio_end_ms <= 0:
-            if message_id in self._active_item_ids or message_id in self._cut_item_ids:
+            server_cuts = message_id in self._active_item_ids or message_id in self._cut_item_ids
+            self._cut_item_ids.discard(message_id)
+            if server_cuts or (is_given(audio_transcript) and audio_transcript):
                 # the server cuts an interrupted reply itself, and refuses to delete one in
-                # progress
-                self._cut_item_ids.discard(message_id)
+                # progress. With no audio out, the user may have read some of it
                 return
-            # one it finished is kept as said, so the base deletes it
+            # one it finished is kept as said, though nobody heard or read it, so the base
+            # deletes it
         super().truncate(
             message_id=message_id,
             modalities=modalities,

@@ -1020,3 +1020,20 @@ async def test_interrupted_held_reply_ending_keeps_the_tool_calls_pending(
     _server_event(session, {"type": "response.done", "event_id": "evt", "response": cancelled})
 
     assert session._pending_call_ids == {call_id}
+
+
+async def test_finished_reply_the_user_read_part_of_is_kept(open_session: Any) -> None:
+    # with room audio off, the transcript can reach the user while no audio plays
+    session = open_session()
+    for event in _reply_events("resp_1", "item_reply"):
+        _server_event(session, event)
+    _queued(session)
+
+    session.truncate(
+        message_id="item_reply",
+        modalities=["audio", "text"],
+        audio_end_ms=0,
+        audio_transcript="It's sunny",
+    )
+
+    assert _queued(session) == []
