@@ -82,6 +82,19 @@ _active_avatar_start: ContextVar[AvatarSession[Any] | None] = ContextVar(
 _wrapped_start_fns: WeakSet[Any] = WeakSet()
 
 
+@dataclass
+class _AudioOutputBinding:
+    output: AgentOutput
+    previous_audio: AudioOutput | None
+    previous_tail: AudioOutput | None
+    installed: AudioOutput
+
+
+@dataclass
+class _StartAttempt:
+    binding: _AudioOutputBinding | None = None
+
+
 class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent], Generic[TEvent]):
     """Base class for avatar plugin sessions."""
 
@@ -96,6 +109,8 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
             if _active_avatar_start.get() is self:
                 return await start(self, *args, **kw)
 
+            attempt = _StartAttempt()
+            self.__pending_start_attempts.append(attempt)
             active = True
             target_session: Any = args[0] if args else kw.get("agent_session")
 
@@ -110,7 +125,8 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
                 session = target_session if target_session is not None else self._agent_session
                 if session is not None and getattr(session, "output", None) is not output:
                     return
-                self._record_audio_output_binding(
+                self._record_attempt_binding(
+                    attempt,
                     output=output,
                     previous_audio=prev_audio,
                     previous_tail=prev_tail,
@@ -120,14 +136,19 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
             avatar_token = _active_avatar_start.set(self)
             hook_token = _audio_output_bind_hook.set(_on_bound)
             try:
-                return await start(self, *args, **kw)
+                result = await start(self, *args, **kw)
             except BaseException:
                 active = False
-                self._restore_audio_output()
-                self._clear_audio_output_binding()
+                self._rollback_start_attempt(attempt)
                 raise
+            else:
+                active = False
+                self._commit_start_attempt(attempt)
+                return result
             finally:
                 active = False
+                if attempt in self.__pending_start_attempts:
+                    self.__pending_start_attempts.remove(attempt)
                 _audio_output_bind_hook.reset(hook_token)
                 _active_avatar_start.reset(avatar_token)
 
@@ -139,11 +160,9 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
         self._wait_avatar_join_task: asyncio.Task[None] | None = None
         self._room: rtc.Room | None = None
         self._agent_session: AgentSession | None = None
-        self.__bound_output: AgentOutput | None = None
-        self.__installed_audio_output: AudioOutput | None = None
-        self.__previous_audio_output: AudioOutput | None = None
-        self.__previous_audio_tail: AudioOutput | None = None
-        self.__audio_output_bound: bool = False
+        self.__audio_output_binding: _AudioOutputBinding | None = None
+        self.__pending_start_attempts: list[_StartAttempt] = []
+        self.__rollback_attempt: _StartAttempt | None = None
 
     @property
     @abstractmethod
@@ -276,55 +295,134 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
         if state == rtc.ConnectionState.CONN_CONNECTED and not self._wait_avatar_join_task:
             self._wait_avatar_join_task = asyncio.create_task(self._wait_avatar_join())
 
-    def _record_audio_output_binding(
+    def _record_attempt_binding(
         self,
+        attempt: _StartAttempt,
         *,
         output: AgentOutput,
         previous_audio: AudioOutput | None,
         previous_tail: AudioOutput | None,
         installed: AudioOutput,
     ) -> None:
-        if self.__audio_output_bound and self.__bound_output is output:
-            if installed is self.__previous_audio_tail or (
-                self.__previous_audio_output is not None
-                and installed is self.__previous_audio_output
+        current = attempt.binding
+        if current is not None and current.output is output:
+            if installed is current.previous_tail or (
+                current.previous_audio is not None and installed is current.previous_audio
             ):
                 # Subclass restored the prior output itself (e.g. during error cleanup in start()).
-                self._clear_audio_output_binding()
+                attempt.binding = None
                 return
             if (
-                previous_tail is _audio_tail(self.__installed_audio_output)
-                or previous_audio is self.__installed_audio_output
+                previous_tail is _audio_tail(current.installed)
+                or previous_audio is current.installed
             ):
                 # Subclass replaced its own earlier sink with a newer sink during start().
-                self.__installed_audio_output = installed
+                current.installed = installed
                 return
 
-        self.__bound_output = output
-        self.__previous_audio_output = previous_audio
-        self.__previous_audio_tail = previous_tail
-        self.__installed_audio_output = installed
-        self.__audio_output_bound = True
+        attempt.binding = _AudioOutputBinding(
+            output=output,
+            previous_audio=previous_audio,
+            previous_tail=previous_tail,
+            installed=installed,
+        )
+
+    def _commit_start_attempt(self, attempt: _StartAttempt) -> None:
+        binding = attempt.binding
+        attempt.binding = None
+        if binding is None:
+            return
+
+        existing = self.__audio_output_binding
+        if existing is not None and existing.output is binding.output:
+            if binding.installed is existing.previous_tail or (
+                existing.previous_audio is not None and binding.installed is existing.previous_audio
+            ):
+                self.__audio_output_binding = None
+                return
+            if (
+                binding.previous_tail is _audio_tail(existing.installed)
+                or binding.previous_audio is existing.installed
+            ):
+                # Successful restart replaced this session's earlier sink; keep the
+                # original pre-avatar prior so aclose() restores all the way back.
+                existing.installed = binding.installed
+                return
+
+        self.__audio_output_binding = binding
+
+    def _rollback_start_attempt(self, attempt: _StartAttempt) -> None:
+        if attempt.binding is None:
+            return
+        prev_rollback = self.__rollback_attempt
+        self.__rollback_attempt = attempt
+        try:
+            self._restore_audio_output()
+        finally:
+            self.__rollback_attempt = prev_rollback
+            attempt.binding = None
 
     def _clear_audio_output_binding(self) -> None:
-        self.__bound_output = None
-        self.__installed_audio_output = None
-        self.__previous_audio_output = None
-        self.__previous_audio_tail = None
-        self.__audio_output_bound = False
+        self.__audio_output_binding = None
+        for attempt in self.__pending_start_attempts:
+            attempt.binding = None
 
     def _restore_audio_output(self) -> None:
-        if not self.__audio_output_bound:
+        if self.__rollback_attempt is not None:
+            binding = self.__rollback_attempt.binding
+            self.__rollback_attempt.binding = None
+            if binding is not None:
+                self._restore_audio_output_binding(binding)
             return
 
-        output = self.__bound_output
-        installed = self.__installed_audio_output
-        previous_audio = self.__previous_audio_output
-        previous_tail = self.__previous_audio_tail
-        self._clear_audio_output_binding()
+        bindings_to_restore: list[_AudioOutputBinding] = []
+        committed = self.__audio_output_binding
+        self.__audio_output_binding = None
 
-        if output is None or installed is None:
-            return
+        pending_bindings: list[_AudioOutputBinding] = []
+        for attempt in self.__pending_start_attempts:
+            if attempt.binding is not None:
+                pending_bindings.append(attempt.binding)
+                attempt.binding = None
+
+        if committed is not None:
+            bindings_to_restore.append(committed)
+
+        for pending in pending_bindings:
+            merged = False
+            for idx in range(len(bindings_to_restore) - 1, -1, -1):
+                existing = bindings_to_restore[idx]
+                if existing.output is pending.output:
+                    if pending.installed is existing.previous_tail or (
+                        existing.previous_audio is not None
+                        and pending.installed is existing.previous_audio
+                    ):
+                        bindings_to_restore.pop(idx)
+                    elif (
+                        pending.previous_tail is _audio_tail(existing.installed)
+                        or pending.previous_audio is existing.installed
+                    ):
+                        bindings_to_restore[idx] = _AudioOutputBinding(
+                            output=existing.output,
+                            previous_audio=existing.previous_audio,
+                            previous_tail=existing.previous_tail,
+                            installed=pending.installed,
+                        )
+                    else:
+                        bindings_to_restore.append(pending)
+                    merged = True
+                    break
+            if not merged:
+                bindings_to_restore.append(pending)
+
+        for binding in reversed(bindings_to_restore):
+            self._restore_audio_output_binding(binding)
+
+    def _restore_audio_output_binding(self, binding: _AudioOutputBinding) -> None:
+        output = binding.output
+        installed = binding.installed
+        previous_audio = binding.previous_audio
+        previous_tail = binding.previous_tail
 
         current_audio = output.audio
         installed_tail = _audio_tail(installed)
@@ -344,7 +442,7 @@ class AvatarSession(ABC, rtc.EventEmitter[Literal["metrics_collected"] | TEvent]
                     output.audio = previous_tail
             elif previous_tail is not None:
                 output.replace_audio_tail(previous_tail)
-            else:
+            elif not output._detach_audio_tail(expected_tail=installed):
                 output.audio = None
         finally:
             _audio_output_bind_hook.reset(hook_token)

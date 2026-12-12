@@ -8,27 +8,52 @@ import pytest
 from livekit import rtc
 from livekit.agents.voice import AgentSession
 from livekit.agents.voice.avatar import AvatarSession, DataStreamAudioOutput
-from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, _AudioSinkProxy
+from livekit.agents.voice.io import (
+    AudioOutput,
+    AudioOutputCapabilities,
+    PlaybackFinishedEvent,
+    PlaybackStartedEvent,
+    _AudioSinkProxy,
+)
 
 pytestmark = pytest.mark.unit
 
 
-class _TrackingSink(AudioOutput):
-    """Leaf sink that tracks attach/detach lifecycle notifications."""
+def _silence(duration_s: float = 0.02, sample_rate: int = 16000) -> rtc.AudioFrame:
+    samples = int(sample_rate * duration_s)
+    return rtc.AudioFrame(
+        data=b"\x00\x00" * samples,
+        sample_rate=sample_rate,
+        num_channels=1,
+        samples_per_channel=samples,
+    )
 
-    def __init__(self, label: str = "TrackingSink") -> None:
-        super().__init__(label=label, capabilities=AudioOutputCapabilities(pause=True))
+
+class _TrackingSink(AudioOutput):
+    """Leaf sink that tracks attach/detach lifecycle notifications and captured audio."""
+
+    def __init__(self, label: str = "TrackingSink", *, sample_rate: int | None = None) -> None:
+        super().__init__(
+            label=label,
+            capabilities=AudioOutputCapabilities(pause=True),
+            sample_rate=sample_rate,
+        )
         self.attached_calls = 0
         self.detached_calls = 0
+        self.captured_frames: list[rtc.AudioFrame] = []
+        self.flush_calls = 0
+        self.clear_calls = 0
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        self.captured_frames.append(frame)
 
     def flush(self) -> None:
         super().flush()
+        self.flush_calls += 1
 
     def clear_buffer(self) -> None:
-        pass
+        self.clear_calls += 1
 
     def on_attached(self) -> None:
         self.attached_calls += 1
@@ -42,15 +67,24 @@ class _TrackingSink(AudioOutput):
 class _PassthroughWrapper(AudioOutput):
     """Wrapper that triggers _AudioSinkProxy auto-wrapping over a bare leaf."""
 
-    def __init__(self, *, next_in_chain: AudioOutput) -> None:
+    def __init__(self, *, next_in_chain: AudioOutput, label: str = "Passthrough") -> None:
         super().__init__(
-            label="Passthrough",
+            label=label,
             capabilities=AudioOutputCapabilities(pause=True),
             next_in_chain=next_in_chain,
         )
+        self.attached = False
+        self.attached_calls = 0
+        self.detached_calls = 0
+        self.captured_frames: list[rtc.AudioFrame] = []
+
+    @property
+    def sample_rate(self) -> int | None:
+        return self.next_in_chain.sample_rate if self.next_in_chain else None
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        self.captured_frames.append(frame)
         assert self.next_in_chain is not None
         await self.next_in_chain.capture_frame(frame)
 
@@ -62,6 +96,16 @@ class _PassthroughWrapper(AudioOutput):
     def clear_buffer(self) -> None:
         assert self.next_in_chain is not None
         self.next_in_chain.clear_buffer()
+
+    def on_attached(self) -> None:
+        self.attached = True
+        self.attached_calls += 1
+        super().on_attached()
+
+    def on_detached(self) -> None:
+        self.attached = False
+        self.detached_calls += 1
+        super().on_detached()
 
 
 class _FakeAvatarSession(AvatarSession[Any]):
@@ -445,3 +489,489 @@ async def test_subclass_overriding_restore_audio_output_can_defer_handback() -> 
     await avatar.aclose()
     # Deferred subclass kept control of output.audio during super().aclose()
     assert session.output.audio is avatar_sink
+
+
+async def test_avatar_switch_preserves_wrapper_chain_when_started_before_session() -> None:
+    """Switching personas (avatar1.aclose() -> avatar2.start()) must preserve
+    session-owned wrappers (TranscriptSynchronizer, RecorderAudioOutput) even when
+    avatar1 started before AgentSession.start() (prior output was None).
+    """
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+
+    sink1 = _TrackingSink("avatar-1", sample_rate=16000)
+    avatar1 = _FakeAvatarSession(sink=sink1, identity="avatar-1")
+    await avatar1.start(session, room=room)
+    assert session.output.audio is sink1
+
+    # Simulate RoomIO.start() wrapping avatar1 in TranscriptSynchronizer and
+    # AgentSession.start() wrapping that in RecorderAudioOutput.
+    sync_wrapper = _PassthroughWrapper(next_in_chain=sink1, label="TranscriptSynchronizer")
+    session.output.audio = sync_wrapper
+    recorder_wrapper = _PassthroughWrapper(next_in_chain=sync_wrapper, label="RecorderIO")
+    session.output.audio = recorder_wrapper
+
+    proxy = sync_wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+    assert proxy.next_in_chain is sink1
+    assert sync_wrapper.attached is True
+    assert recorder_wrapper.attached is True
+
+    started_events: list[PlaybackStartedEvent] = []
+    finished_events: list[PlaybackFinishedEvent] = []
+    recorder_wrapper.on("playback_started", started_events.append)
+    recorder_wrapper.on("playback_finished", finished_events.append)
+
+    # Closing avatar1 detaches the dead sink and sets output.audio = None while
+    # parking the wrapper chain for the replacement avatar.
+    await avatar1.aclose()
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+    assert sink1.attached_calls == sink1.detached_calls
+    assert sync_wrapper.attached is False
+    assert recorder_wrapper.attached is False
+
+    # Stale events from the detached avatar1 sink must not reach wrappers.
+    sink1.on_playback_started(created_at=10.0)
+    assert started_events == []
+
+    # Starting avatar2 reattaches the preserved wrapper chain around sink2.
+    sink2 = _TrackingSink("avatar-2", sample_rate=24000)
+    avatar2 = _FakeAvatarSession(sink=sink2, identity="avatar-2")
+    await avatar2.start(session, room=room)
+
+    assert session.output.audio is recorder_wrapper
+    assert recorder_wrapper.next_in_chain is sync_wrapper
+    assert sync_wrapper.next_in_chain is proxy
+    assert proxy.next_in_chain is sink2
+    assert sync_wrapper.attached is True
+    assert recorder_wrapper.attached is True
+    assert sink2.attached_calls == 1
+    assert sink2.detached_calls == 0
+    assert session.output.audio.sample_rate == 24000
+
+    # Audio frames and playback events flow end-to-end through the preserved wrappers to sink2.
+    frame = _silence(duration_s=0.05, sample_rate=24000)
+    await session.output.audio.capture_frame(frame)
+    session.output.audio.flush()
+    assert len(recorder_wrapper.captured_frames) == 1
+    assert len(sync_wrapper.captured_frames) == 1
+    assert len(sink2.captured_frames) == 1
+    assert sink1.captured_frames == []
+
+    sink2.on_playback_started(created_at=20.0)
+    sink2.on_playback_finished(playback_position=0.05, interrupted=False)
+    assert [ev.created_at for ev in started_events] == [20.0]
+    assert len(finished_events) == 1
+    assert finished_events[0].playback_position == pytest.approx(0.05)
+
+    # Closing avatar2 detaches sink2 and parks the chain cleanly again for a 3rd avatar.
+    await avatar2.aclose()
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+    assert sink2.detached_calls == 1
+
+    sink3 = _TrackingSink("avatar-3", sample_rate=16000)
+    avatar3 = _FakeAvatarSession(sink=sink3, identity="avatar-3")
+    await avatar3.start(session, room=room)
+    assert session.output.audio is recorder_wrapper
+    assert proxy.next_in_chain is sink3
+    assert sink3.attached_calls == 1
+
+    await avatar3.aclose()
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+    assert sink3.detached_calls == 1
+
+
+async def test_failed_avatar_switch_reparks_wrapper_chain_for_retry() -> None:
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+
+    sink1 = _TrackingSink("avatar-1")
+    avatar1 = _FakeAvatarSession(sink=sink1, identity="avatar-1")
+    await avatar1.start(session, room=room)
+
+    wrapper = _PassthroughWrapper(next_in_chain=sink1, label="TranscriptSynchronizer")
+    session.output.audio = wrapper
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await avatar1.aclose()
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+
+    # Replacement avatar binds sink2 (unparking wrapper) and then fails.
+    sink2 = _TrackingSink("avatar-2")
+    avatar2 = _FakeAvatarSession(
+        sink=sink2,
+        identity="avatar-2",
+        fail_after_bind=RuntimeError("provider error"),
+    )
+    with pytest.raises(RuntimeError, match="provider error"):
+        await avatar2.start(session, room=room)
+
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+    assert sink2.detached_calls == 1
+
+    # Retrying with avatar3 still gets the intact wrapper chain.
+    sink3 = _TrackingSink("avatar-3")
+    avatar3 = _FakeAvatarSession(sink=sink3, identity="avatar-3")
+    await avatar3.start(session, room=room)
+    assert session.output.audio is wrapper
+    assert proxy.next_in_chain is sink3
+
+
+@pytest.mark.parametrize("clear_with_none", [True, False])
+async def test_explicit_audio_assignment_clears_parked_wrapper_chain(
+    clear_with_none: bool,
+) -> None:
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+
+    sink1 = _TrackingSink("avatar-1")
+    avatar1 = _FakeAvatarSession(sink=sink1, identity="avatar-1")
+    await avatar1.start(session, room=room)
+
+    wrapper = _PassthroughWrapper(next_in_chain=sink1)
+    session.output.audio = wrapper
+    await avatar1.aclose()
+    assert session.output.audio is None
+
+    if clear_with_none:
+        # e.g. AgentSession.aclose() explicitly clears output.audio = None
+        session.output.audio = None
+        sink2 = _TrackingSink("avatar-2")
+        avatar2 = _FakeAvatarSession(sink=sink2, identity="avatar-2")
+        await avatar2.start(session, room=room)
+        # Closed session's parked wrappers must not be resurrected
+        assert session.output.audio is sink2
+    else:
+        # e.g. RoomIO.start() installs its own audio output fallback
+        room_audio = _TrackingSink("room-audio")
+        session.output.audio = room_audio
+        assert session.output.audio is room_audio
+
+
+async def test_parked_wrapper_handles_inflight_audio_and_detached_calls() -> None:
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+
+    # Case 1: flushed segment still pending playout when avatar1 closes.
+    sink1 = _TrackingSink("avatar-1")
+    avatar1 = _FakeAvatarSession(sink=sink1, identity="avatar-1")
+    await avatar1.start(session, room=room)
+
+    wrapper = _PassthroughWrapper(next_in_chain=sink1)
+    session.output.audio = wrapper
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await wrapper.capture_frame(_silence(duration_s=0.1))
+    wrapper.flush()
+    assert sink1.flush_calls == 1
+
+    await avatar1.aclose()
+    assert session.output.audio is None
+    assert proxy.next_in_chain is None
+    assert sink1.clear_calls == 1
+
+    # Pending wait_for_playout() must finish immediately as interrupted rather than hanging.
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev.interrupted is True
+
+    # Detached proxy properties and calls must not crash or forward to dead sink1.
+    assert wrapper.sample_rate is None
+    assert wrapper.can_pause is False
+    frames_before = len(sink1.captured_frames)
+    await wrapper.capture_frame(_silence(duration_s=0.05))
+    wrapper.flush()
+    assert len(sink1.captured_frames) == frames_before
+    ev2 = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev2.interrupted is True
+
+    # clear_buffer() on a detached proxy with a mid-capture segment must also finish cleanly.
+    await wrapper.capture_frame(_silence(duration_s=0.05))
+    wrapper.clear_buffer()
+    wrapper.flush()
+    ev3 = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev3.interrupted is True
+
+
+async def test_avatar_switch_preserves_audio_disabled_state_across_parking() -> None:
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+
+    sink1 = _TrackingSink("avatar-1")
+    avatar1 = _FakeAvatarSession(sink=sink1, identity="avatar-1")
+    await avatar1.start(session, room=room)
+
+    wrapper = _PassthroughWrapper(next_in_chain=sink1)
+    session.output.audio = wrapper
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    await avatar1.aclose()
+    assert session.output.audio is None
+
+    session.output.set_audio_enabled(False)
+
+    sink2 = _TrackingSink("avatar-2")
+    avatar2 = _FakeAvatarSession(sink=sink2, identity="avatar-2")
+    await avatar2.start(session, room=room)
+
+    assert session.output.audio is wrapper
+    assert proxy.next_in_chain is sink2
+    assert wrapper.attached is False
+    assert sink2.attached_calls == 0
+
+    session.output.set_audio_enabled(True)
+    assert wrapper.attached is True
+    assert sink2.attached_calls == 1
+
+
+@pytest.mark.parametrize("prior_mode", ["none", "bare", "wrapped", "wrapped_after_start"])
+async def test_rejected_restart_before_binding_preserves_active_avatar(prior_mode: str) -> None:
+    """Calling start() a second time on an already-started AvatarSession whose guard
+    raises before rebinding must not detach or silence the active avatar, and a later
+    aclose() must still restore the original audio output cleanly.
+    """
+
+    class _SingleStartAvatarSession(AvatarSession[Any]):
+        def __init__(self, sink: AudioOutput) -> None:
+            super().__init__()
+            self._sink = sink
+            self._started = False
+
+        @property
+        def avatar_identity(self) -> str:
+            return "single-start-avatar"
+
+        async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+            if self._started:
+                raise RuntimeError("AvatarSession.start() may only be called once per instance")
+            await super().start(agent_session, room)
+            self._started = True
+            agent_session.output.replace_audio_tail(self._sink)
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+    prior_leaf = _TrackingSink("prior")
+    wrapper: _PassthroughWrapper | None = None
+
+    if prior_mode == "bare":
+        session.output.audio = prior_leaf
+    elif prior_mode == "wrapped":
+        wrapper = _PassthroughWrapper(next_in_chain=prior_leaf)
+        session.output.audio = wrapper
+
+    avatar_sink = _TrackingSink("active-avatar")
+    avatar = _SingleStartAvatarSession(sink=avatar_sink)
+    await avatar.start(session, room=room)
+
+    if prior_mode == "wrapped_after_start":
+        wrapper = _PassthroughWrapper(next_in_chain=avatar_sink)
+        session.output.audio = wrapper
+
+    detached_before_restart = avatar_sink.detached_calls
+
+    with pytest.raises(RuntimeError, match="only be called once"):
+        await avatar.start(session, room=room)
+
+    # Active avatar sink must remain untouched and uninterrupted.
+    assert avatar_sink.detached_calls == detached_before_restart
+    if prior_mode in ("none", "bare"):
+        assert session.output.audio is avatar_sink
+    else:
+        assert wrapper is not None
+        assert session.output.audio is wrapper
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+        assert proxy.next_in_chain is avatar_sink
+
+    # Later aclose() must still restore the original audio output cleanly.
+    await avatar.aclose()
+    assert avatar_sink.detached_calls == detached_before_restart + 1
+    if prior_mode == "none":
+        assert session.output.audio is None
+    elif prior_mode == "bare":
+        assert session.output.audio is prior_leaf
+    elif prior_mode == "wrapped":
+        assert wrapper is not None
+        assert session.output.audio is wrapper
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+        assert proxy.next_in_chain is prior_leaf
+    else:
+        assert session.output.audio is None
+        assert wrapper is not None
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+        assert proxy.next_in_chain is None
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_failed_restart_after_rebinding_rolls_back_only_failed_attempt(
+    wrapped: bool,
+) -> None:
+    """If a second start() on the same AvatarSession installs a new sink and then fails,
+    rollback must restore only the first start's active sink, while keeping the original
+    binding so a subsequent aclose() still restores the pre-avatar audio output.
+    """
+
+    class _RestartableAvatarSession(AvatarSession[Any]):
+        def __init__(self, sinks: list[AudioOutput]) -> None:
+            super().__init__()
+            self._sinks = iter(sinks)
+            self.fail_next = False
+
+        @property
+        def avatar_identity(self) -> str:
+            return "restartable-avatar"
+
+        async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+            await super().start(agent_session, room)
+            sink = next(self._sinks)
+            agent_session.output.replace_audio_tail(sink)
+            if self.fail_next:
+                raise RuntimeError("restart failed after bind")
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+    prior_leaf = _TrackingSink("prior")
+    wrapper: _PassthroughWrapper | None = None
+    if wrapped:
+        wrapper = _PassthroughWrapper(next_in_chain=prior_leaf)
+        session.output.audio = wrapper
+    else:
+        session.output.audio = prior_leaf
+
+    sink1 = _TrackingSink("avatar-sink-1")
+    sink2 = _TrackingSink("avatar-sink-2")
+    avatar = _RestartableAvatarSession([sink1, sink2])
+
+    await avatar.start(session, room=room)
+    avatar.fail_next = True
+    with pytest.raises(RuntimeError, match="restart failed after bind"):
+        await avatar.start(session, room=room)
+
+    # Failed 2nd start rolled back sink2 -> sink1 (not all the way to prior_leaf).
+    assert sink2.detached_calls == 1
+    if wrapped:
+        assert wrapper is not None
+        assert session.output.audio is wrapper
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+        assert proxy.next_in_chain is sink1
+    else:
+        assert session.output.audio is sink1
+
+    # Subsequent aclose() still restores the original pre-avatar prior_leaf.
+    await avatar.aclose()
+    if wrapped:
+        assert wrapper is not None
+        assert session.output.audio is wrapper
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+        assert proxy.next_in_chain is prior_leaf
+    else:
+        assert session.output.audio is prior_leaf
+
+
+async def test_concurrent_rejected_restart_during_inflight_start_preserves_first_start() -> None:
+    bound = asyncio.Event()
+    finish = asyncio.Event()
+
+    class _GuardedAsyncAvatarSession(AvatarSession[Any]):
+        def __init__(self, sink: AudioOutput) -> None:
+            super().__init__()
+            self._sink = sink
+            self._starting = False
+
+        @property
+        def avatar_identity(self) -> str:
+            return "concurrent-avatar"
+
+        async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+            if self._starting:
+                raise RuntimeError("start already in progress")
+            self._starting = True
+            await super().start(agent_session, room)
+            agent_session.output.replace_audio_tail(self._sink)
+            bound.set()
+            await finish.wait()
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+    prior = _TrackingSink("prior")
+    session.output.audio = prior
+
+    sink1 = _TrackingSink("avatar-1")
+    avatar = _GuardedAsyncAvatarSession(sink1)
+
+    first_task = asyncio.create_task(avatar.start(session, room=room))
+    await bound.wait()
+    assert session.output.audio is sink1
+
+    with pytest.raises(RuntimeError, match="start already in progress"):
+        await avatar.start(session, room=room)
+
+    # First start's binding must remain intact while it finishes.
+    assert session.output.audio is sink1
+    assert sink1.detached_calls == 0
+
+    finish.set()
+    await first_task
+    assert session.output.audio is sink1
+
+    await avatar.aclose()
+    assert session.output.audio is prior
+
+
+async def test_failed_restart_calling_aclose_internally_restores_original_prior() -> None:
+    """If a second start() rebinds and calls self.aclose() inside its error handler,
+    aclose() must collapse the pending and committed bindings and restore the original
+    pre-avatar output rather than leaving the superseded first sink attached.
+    """
+
+    class _ClosingRestartAvatarSession(AvatarSession[Any]):
+        def __init__(self, sinks: list[AudioOutput]) -> None:
+            super().__init__()
+            self._sinks = iter(sinks)
+            self.fail_next = False
+
+        @property
+        def avatar_identity(self) -> str:
+            return "closing-restart-avatar"
+
+        async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+            await super().start(agent_session, room)
+            sink = next(self._sinks)
+            agent_session.output.replace_audio_tail(sink)
+            if self.fail_next:
+                try:
+                    raise RuntimeError("restart fatal error")
+                except BaseException:
+                    await self.aclose()
+                    raise
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    room = rtc.Room()
+    prior = _TrackingSink("prior")
+    session.output.audio = prior
+
+    sink1 = _TrackingSink("sink-1")
+    sink2 = _TrackingSink("sink-2")
+    avatar = _ClosingRestartAvatarSession([sink1, sink2])
+
+    await avatar.start(session, room=room)
+    assert session.output.audio is sink1
+
+    avatar.fail_next = True
+    with pytest.raises(RuntimeError, match="restart fatal error"):
+        await avatar.start(session, room=room)
+
+    assert session.output.audio is prior
+    await avatar.aclose()
+    assert session.output.audio is prior
