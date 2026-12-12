@@ -55,6 +55,21 @@ _NO_FORCED_TOOL_CHOICE_PATTERNS = (
 )
 
 
+def _request_timeout(
+    client_timeout: float | httpx.Timeout | None, conn_options: APIConnectOptions
+) -> httpx.Timeout:
+    # conn_options.timeout is a connect timeout. Passing it as a plain float would also
+    # cap the read timeout, which has to cover a thinking pause between stream events.
+    base = (
+        client_timeout
+        if isinstance(client_timeout, httpx.Timeout)
+        else httpx.Timeout(client_timeout)
+    )
+    return httpx.Timeout(
+        connect=conn_options.timeout, read=base.read, write=base.write, pool=base.pool
+    )
+
+
 @dataclass
 class _LLMOptions:
     model: str | ChatModels
@@ -141,12 +156,16 @@ class LLM(llm.LLM):
                 " ANTHROPIC_API_KEY environment variable"
             )
 
+        # also handed to the SDK client, which ignores a transport timeout equal to the
+        # httpx default (5 s for everything) and would fall back to its own 600 s read
+        http_timeout = timeout or httpx.Timeout(5.0, read=30.0)
         self._client = client or anthropic.AsyncClient(
             api_key=anthropic_api_key,
             base_url=base_url if is_given(base_url) else None,
             max_retries=max_retries if is_given(max_retries) else 0,
+            timeout=http_timeout,
             http_client=httpx.AsyncClient(
-                timeout=timeout or httpx.Timeout(5.0, read=30.0),
+                timeout=http_timeout,
                 follow_redirects=True,
                 limits=httpx.Limits(
                     max_connections=1000,
@@ -302,6 +321,8 @@ class LLM(llm.LLM):
                     content[-1]["cache_control"] = CACHE_CONTROL_EPHEMERAL  # type: ignore
                     break
 
+        timeout = _request_timeout(self._client.timeout, conn_options)
+
         async def create_anthropic_stream() -> anthropic.AsyncStream[
             anthropic.types.RawMessageStreamEvent
         ]:
@@ -311,7 +332,7 @@ class LLM(llm.LLM):
                     messages=messages,  # type: ignore[arg-type]
                     model=self._opts.model,
                     stream=True,
-                    timeout=conn_options.timeout,
+                    timeout=timeout,
                     **extra,
                 )
             else:
@@ -319,7 +340,7 @@ class LLM(llm.LLM):
                     messages=messages,
                     model=self._opts.model,
                     stream=True,
-                    timeout=conn_options.timeout,
+                    timeout=timeout,
                     **extra,
                 )
             return cast(anthropic.AsyncStream[anthropic.types.RawMessageStreamEvent], stream)
