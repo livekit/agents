@@ -16,7 +16,7 @@ from openai.types.chat import (
     ChatCompletionToolParam,
     completion_create_params,
 )
-from openai.types.chat.chat_completion_chunk import Choice
+from openai.types.chat.chat_completion_chunk import Choice, ChoiceDelta
 from openai.types.shared.reasoning import Reasoning
 from openai.types.shared.reasoning_effort import ReasoningEffort
 from openai.types.shared_params import Metadata, Reasoning as ReasoningParam
@@ -780,6 +780,9 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
 
+        if self._fnc_raw_arguments is not None:
+            raise APIConnectionError("Chat stream ended during a tool call", retryable=retryable)
+
     def _log_rate_limited(self, e: openai.APIStatusError) -> None:
         """Log the gateway's quota snapshot when a request is rejected with 429.
 
@@ -798,11 +801,11 @@ class LLMStream(llm.LLMStream):
         # https://github.com/livekit/agents/issues/688
         # the delta can be None when using Azure OpenAI (content filtering)
         if delta is None:
-            return None
-
-        delta.content = llm_utils.strip_thinking_tokens(
-            delta.content, thinking_filter, final=choice.finish_reason is not None
-        )
+            delta = ChoiceDelta()
+        else:
+            delta.content = llm_utils.strip_thinking_tokens(
+                delta.content, thinking_filter, final=choice.finish_reason is not None
+            )
 
         # Calls completed by this delta. A provider can send several parallel calls
         # in one chunk (e.g. Ollama), so they are collected and emitted together.
@@ -855,8 +858,11 @@ class LLMStream(llm.LLMStream):
                     extra=self._tool_extra,
                 )
             )
+
+        if choice.finish_reason is not None:
             self._tool_call_id = self._fnc_name = self._fnc_raw_arguments = None
             self._tool_extra = None
+            self._tool_index = None
 
         if completed:
             return llm.ChatChunk(
