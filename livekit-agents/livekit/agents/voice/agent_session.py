@@ -1328,6 +1328,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     await _aclose_after_failed_start("ivr detection", failed_ivr.aclose)
                 if failed_recorder is not None:
                     await _aclose_after_failed_start("recorder", failed_recorder.aclose)
+                    if failed_recorder.recording and self._recorder_io is failed_recorder:
+                        # its close did not finish (e.g. timed out): kept, it would make job
+                        # end wait on it again, with no limit. The report goes without audio
+                        self._recorder_io = None
                 raise
             finally:
                 session_start_span.end()

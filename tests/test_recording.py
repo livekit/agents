@@ -111,6 +111,8 @@ def _patch_job_ctx(
                 recorder.record_output.side_effect = lambda x: x
                 recorder.start = AsyncMock()
                 recorder.aclose = AsyncMock()
+                # as a real one reads once aclose() has finished
+                recorder.recording = False
                 mock_cls.return_value = recorder
                 yield mock_cls
         else:
@@ -2091,6 +2093,50 @@ async def test_the_job_reports_the_audio_a_failed_start_recorded(
     report = ctx.make_session_report()
     assert report.audio_recording_path == Path("/tmp/test-session/audio.ogg")
     assert report.audio_recording_started_at == 1_700_000_000.0
+
+
+async def test_a_recorder_that_does_not_finish_closing_is_not_kept_for_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recorder whose close timed out still counts as recording: kept, job end would wait on
+    it again with no limit. The job reports the failed session without its audio instead."""
+    from livekit.agents import JobContext
+
+    from .fake_realtime import FakeRealtimeModel
+    from .test_startup_spans import _info, _mock_room
+
+    ctx = JobContext(
+        proc=MagicMock(),
+        info=_info(),
+        room=_mock_room(),
+        on_connect=lambda: None,
+        on_shutdown=lambda reason: None,
+        inference_executor=MagicMock(),
+    )
+    monkeypatch.setattr(ctx, "_init_recording", MagicMock())
+    monkeypatch.setattr(f"{_AGENT_SESSION_MOD}.get_job_context", lambda **_: ctx)
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+
+    async def encoder_stuck() -> None:
+        await asyncio.Event().wait()
+
+    with patch(f"{_AGENT_SESSION_MOD}.RecorderIO") as mock_cls:
+        recorder = mock_cls.return_value
+        recorder.record_input.side_effect = lambda x: x
+        recorder.record_output.side_effect = lambda x: x
+        recorder.start = AsyncMock()
+        recorder.aclose = encoder_stuck
+        recorder.recording = True
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await session.start(SimpleAgent(), record=True)
+
+    assert session._recorder_io is None
+    report = ctx.make_session_report()
+    assert report.audio_recording_path is None
 
 
 async def test_a_close_that_fails_in_the_rollback_does_not_leave_the_rest_open(
