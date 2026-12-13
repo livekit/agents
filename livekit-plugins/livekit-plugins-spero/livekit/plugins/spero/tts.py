@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
+import numpy as np
 
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -61,10 +62,59 @@ _FORMAT_TO_MIME = {
 
 def _validate_base_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
-    scheme, sep, _ = cleaned.partition("://")
-    if not sep or scheme.lower() not in ("http", "https"):
+    scheme, sep, rest = cleaned.partition("://")
+    if not sep or scheme.lower() not in ("http", "https") or not rest:
         raise ValueError(f"base_url must be an http(s) URL, got {base_url!r}")
-    return cleaned
+    return f"{scheme.lower()}://{rest}"
+
+
+def _build_ulaw_lut() -> np.ndarray:
+    u = np.arange(256, dtype=np.int32) ^ 0xFF
+    sign = u & 0x80
+    exp = (u >> 4) & 0x07
+    mant = u & 0x0F
+    mag = (((mant << 3) + 0x84) << exp) - 0x84
+    return np.where(sign != 0, -mag, mag).astype("<i2")
+
+
+_ULAW_TO_PCM16_LUT = _build_ulaw_lut()
+
+
+def _decode_ulaw(data: bytes) -> bytes:
+    """Decode ITU-T G.711 mu-law bytes into signed 16-bit little-endian PCM."""
+    return _ULAW_TO_PCM16_LUT[np.frombuffer(data, dtype=np.uint8)].tobytes()
+
+
+class _WavHeaderStripper:
+    """Strip a RIFF/WAVE container header from a streamed audio piece."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._pos = 12
+        self._done = False
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self._done:
+            return chunk
+        self._buf.extend(chunk)
+        if len(self._buf) < 12:
+            return b""
+        if self._buf[:4] != b"RIFF" or self._buf[8:12] != b"WAVE":
+            self._done = True
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+
+        while len(self._buf) >= self._pos + 8:
+            chunk_id = self._buf[self._pos : self._pos + 4]
+            chunk_size = int.from_bytes(self._buf[self._pos + 4 : self._pos + 8], "little")
+            if chunk_id == b"data":
+                self._done = True
+                out = bytes(self._buf[self._pos + 8 :])
+                self._buf.clear()
+                return out
+            self._pos += 8 + chunk_size + (chunk_size & 1)
+        return b""
 
 
 def _resolve_tts_options(
@@ -231,6 +281,7 @@ class TTS(tts.TTS):
 
         self._api_key = spero_api_key
         self._session = http_session
+        self._stream_override: bool | None = bool(stream) if is_given(stream) else None
         self._opts = _TTSOptions(
             model=model,
             voice=voice,
@@ -284,35 +335,20 @@ class TTS(tts.TTS):
         else:
             new_speed = self._opts.speed
 
-        new_stream: NotGivenOr[bool] = stream if is_given(stream) else NOT_GIVEN
-        if (
-            not is_given(stream)
-            and not is_given(response_format)
-            and not is_given(speed)
-            and not is_given(sample_rate)
-        ):
-            resolved_stream = self._opts.stream
-        else:
-            resolved_stream = _resolve_tts_options(
-                response_format=new_format,
-                stream=new_stream
-                if is_given(new_stream)
-                else (
-                    self._opts.stream
-                    if not is_given(speed)
-                    and not is_given(sample_rate)
-                    and new_format in _STREAM_FORMATS
-                    else NOT_GIVEN
-                ),
-                speed=new_speed,
-                sample_rate=new_sample_rate,
-            )
+        new_stream_override = bool(stream) if is_given(stream) else self._stream_override
+        resolved_stream = _resolve_tts_options(
+            response_format=new_format,
+            stream=NOT_GIVEN if new_stream_override is None else new_stream_override,
+            speed=new_speed,
+            sample_rate=new_sample_rate,
+        )
 
         if is_given(model):
             self._opts.model = model
         if is_given(voice):
             self._opts.voice = voice
         self._opts.response_format = new_format
+        self._stream_override = new_stream_override
         self._opts.stream = resolved_stream
         self._opts.speed = new_speed
         self._opts.sample_rate = new_sample_rate
@@ -362,8 +398,13 @@ class ChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = utils.shortuuid()
-        mime_type = _FORMAT_TO_MIME[self._opts.response_format]
-        sample_rate = DEFAULT_SAMPLE_RATE if self._opts.stream else self._opts.sample_rate
+        is_ulaw = self._opts.response_format == "ulaw"
+        strip_wav_header = self._opts.stream and self._opts.response_format == "wav"
+        if is_ulaw or strip_wav_header:
+            mime_type = "audio/pcm"
+        else:
+            mime_type = _FORMAT_TO_MIME[self._opts.response_format]
+        sample_rate = DEFAULT_SAMPLE_RATE if self._opts.stream else (self._opts.sample_rate or 8000)
 
         output_emitter.initialize(
             request_id=request_id,
@@ -388,6 +429,7 @@ class ChunkedStream(tts.ChunkedStream):
 
         try:
             for piece in pieces:
+                wav_stripper = _WavHeaderStripper() if strip_wav_header else None
                 async with self._tts._ensure_session().post(
                     url,
                     json=self._payload(piece),
@@ -407,6 +449,12 @@ class ChunkedStream(tts.ChunkedStream):
                         )
 
                     async for chunk in resp.content.iter_any():
+                        if not chunk:
+                            continue
+                        if wav_stripper is not None:
+                            chunk = wav_stripper.feed(chunk)
+                        elif is_ulaw:
+                            chunk = _decode_ulaw(chunk)
                         if chunk:
                             output_emitter.push(chunk)
 

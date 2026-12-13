@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import aiohttp
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -267,3 +270,114 @@ async def test_early_stream_close_raises_connection_error(
     fake.reply = cut_off
     with pytest.raises(APIConnectionError, match="ended early"):
         await _synthesize(_make_tts(http, base), "Cut off.")
+
+
+def test_mixed_case_https_base_url_normalized() -> None:
+    provider = spero.TTS(api_key=API_KEY, base_url="HTTPS://Api.Spero.Audio/v1/")
+    assert provider._opts.base_url == "https://Api.Spero.Audio/v1"
+
+
+async def test_streaming_wav_strips_headers_across_multiple_chunks(
+    server: Any, http: aiohttp.ClientSession
+) -> None:
+    fake, base = server
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(PCM_24K)
+    wav_bytes = buf.getvalue()
+
+    async def stream_wav(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "audio/wav"})
+        await response.prepare(request)
+        # Split mid-header (at byte 20) to verify incremental RIFF/WAVE header stripping.
+        await response.write(wav_bytes[:20])
+        await asyncio.sleep(0.01)
+        await response.write(wav_bytes[20:])
+        await response.write_eof()
+        return response
+
+    fake.reply = stream_wav
+    provider = _make_tts(http, base, response_format="wav")
+    audio = await _synthesize(provider, "First paragraph.\n\nSecond paragraph.")
+
+    assert len(fake.requests) == 2
+    assert all(
+        r["json"]["response_format"] == "wav" and r["json"]["stream"] is True for r in fake.requests
+    )
+    expected = PCM_24K + PCM_24K
+    assert b"RIFF" not in audio
+    assert audio[: len(expected)] == expected
+    assert not any(audio[len(expected) :])
+
+
+async def test_ulaw_file_mode_decodes_to_playable_pcm16(
+    server: Any, http: aiohttp.ClientSession
+) -> None:
+    fake, base = server
+    t = np.arange(8000, dtype=np.float64) / 8000.0
+    pcm_in = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype("<i2")
+
+    # Known ITU-T G.711 mu-law codepoints + 1.0s (8000-sample) encoded sine wave
+    known_ulaw = bytes([0xFF, 0x80, 0x00, 0xFE, 0x7E, 0xEF, 0x6F])
+    known_pcm = np.array([0, 32124, -32124, 8, -8, 132, -132], dtype="<i2")
+
+    encoded = bytearray(len(pcm_in))
+    for i, sample in enumerate(pcm_in.tolist()):
+        sign = 0x80 if sample < 0 else 0
+        mag = min(32635, abs(sample)) + 0x84
+        exp = max((e for e in range(1, 8) if mag >= (0x80 << e)), default=0)
+        mant = (mag >> (exp + 3)) & 0x0F
+        encoded[i] = (~(sign | (exp << 4) | mant)) & 0xFF
+    ulaw_bytes = known_ulaw + bytes(encoded[len(known_ulaw) :])
+
+    async def return_ulaw(request: web.Request) -> web.Response:
+        return web.Response(body=ulaw_bytes, content_type="audio/basic")
+
+    fake.reply = return_ulaw
+    provider = _make_tts(http, base, response_format="ulaw", sample_rate=8000, stream=False)
+
+    frames_audio = bytearray()
+    total_duration = 0.0
+    async with provider.synthesize("One second of audio.", conn_options=NO_RETRY) as stream:
+        async for ev in stream:
+            assert ev.frame.sample_rate == 8000
+            assert ev.frame.num_channels == 1
+            frames_audio += bytes(ev.frame.data)
+            total_duration += ev.frame.duration
+
+    decoded = np.frombuffer(bytes(frames_audio), dtype="<i2")
+    assert 1.0 <= total_duration < 1.1
+    assert len(decoded) >= 8000
+    assert np.array_equal(decoded[: len(known_pcm)], known_pcm)
+    assert (
+        np.max(np.abs(decoded[len(known_pcm) : 8000].astype(np.int32) - pcm_in[len(known_pcm) :]))
+        < 400
+    )
+    assert not np.any(decoded[8000:])
+
+
+async def test_update_options_preserves_explicit_stream_false(
+    server: Any, http: aiohttp.ClientSession
+) -> None:
+    fake, base = server
+    provider = _make_tts(http, base, response_format="pcm", stream=False, sample_rate=16000)
+    assert provider._opts.stream is False
+
+    provider.update_options(sample_rate=24000)
+    assert provider._opts.stream is False
+    assert provider.sample_rate == 24000
+
+    await _synthesize(provider, "First paragraph.\n\nSecond paragraph.")
+    assert len(fake.requests) == 1
+    assert fake.requests[0]["json"]["stream"] is False
+    assert fake.requests[0]["json"]["sample_rate"] == 24000
+
+    # Automatic stream (no explicit override) still upgrades to stream=True at 24 kHz.
+    auto_provider = _make_tts(http, base, response_format="pcm", sample_rate=16000)
+    assert auto_provider._opts.stream is False
+    auto_provider.update_options(sample_rate=24000)
+    assert auto_provider._opts.stream is True

@@ -50,6 +50,8 @@ SAMPLE_RATE = 16000
 """Spero streaming STT expects 16 kHz mono signed 16-bit LE PCM; other rates are resampled."""
 
 _CHUNK_SAMPLES = SAMPLE_RATE // 50  # 20 ms = 320 samples = 640 bytes (32,000 B/s)
+_CHUNK_BYTES = _CHUNK_SAMPLES * 2
+_MAX_REPLAY_BYTES = 512_000  # 16 s of 16 kHz mono 16-bit PCM
 _DEFAULT_BASE_URL = "https://api.spero.audio/v1"
 
 _VALID_TRANSCRIPTION_MODES = frozenset({"verbatim", "clean", "verbatim_latin"})
@@ -84,16 +86,16 @@ _NON_RETRYABLE_ERROR_CODES = frozenset(
 
 def _validate_base_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
-    scheme, sep, _ = cleaned.partition("://")
-    if not sep or scheme.lower() not in ("http", "https"):
+    scheme, sep, rest = cleaned.partition("://")
+    if not sep or scheme.lower() not in ("http", "https") or not rest:
         raise ValueError(f"base_url must be an http(s) URL, got {base_url!r}")
-    return cleaned
+    return f"{scheme.lower()}://{rest}"
 
 
 def _to_ws_base_url(base_url: str) -> str:
-    if base_url.startswith("https://"):
-        return "wss://" + base_url[len("https://") :]
-    return "ws://" + base_url[len("http://") :]
+    scheme, _, rest = base_url.partition("://")
+    ws_scheme = "wss" if scheme.lower() == "https" else "ws"
+    return f"{ws_scheme}://{rest}"
 
 
 def _validate_stt_options(
@@ -117,6 +119,54 @@ def _validate_stt_options(
         raise ValueError(f"vad_rms must be between 0.001 and 0.2, got {vad_rms}")
     if not 3.0 <= max_turn_s <= 30.0:
         raise ValueError(f"max_turn_s must be between 3.0 and 30.0, got {max_turn_s}")
+
+
+def _apply_stt_options(
+    opts: STTOptions,
+    *,
+    model: NotGivenOr[STTModels | str] = NOT_GIVEN,
+    language: NotGivenOr[str] = NOT_GIVEN,
+    smart_format: NotGivenOr[bool] = NOT_GIVEN,
+    transcription_mode: NotGivenOr[TranscriptionMode | str] = NOT_GIVEN,
+    vad_silence_ms: NotGivenOr[int] = NOT_GIVEN,
+    partial_ms: NotGivenOr[int] = NOT_GIVEN,
+    vad_rms: NotGivenOr[float] = NOT_GIVEN,
+    max_turn_s: NotGivenOr[float] = NOT_GIVEN,
+    prompt: NotGivenOr[str] = NOT_GIVEN,
+    temperature: NotGivenOr[float] = NOT_GIVEN,
+    zero_data_retention: NotGivenOr[bool] = NOT_GIVEN,
+) -> None:
+    new_mode = transcription_mode if is_given(transcription_mode) else opts.transcription_mode
+    new_vad_silence = vad_silence_ms if is_given(vad_silence_ms) else opts.vad_silence_ms
+    new_partial_ms = partial_ms if is_given(partial_ms) else opts.partial_ms
+    new_vad_rms = vad_rms if is_given(vad_rms) else opts.vad_rms
+    new_max_turn_s = max_turn_s if is_given(max_turn_s) else opts.max_turn_s
+
+    _validate_stt_options(
+        transcription_mode=new_mode,
+        vad_silence_ms=new_vad_silence,
+        partial_ms=new_partial_ms,
+        vad_rms=new_vad_rms,
+        max_turn_s=new_max_turn_s,
+    )
+
+    if is_given(model):
+        opts.model = model
+    if is_given(language):
+        opts.language = language
+    if is_given(smart_format):
+        opts.smart_format = smart_format
+    opts.transcription_mode = new_mode
+    opts.vad_silence_ms = new_vad_silence
+    opts.partial_ms = new_partial_ms
+    opts.vad_rms = new_vad_rms
+    opts.max_turn_s = new_max_turn_s
+    if is_given(prompt):
+        opts.prompt = prompt
+    if is_given(temperature):
+        opts.temperature = temperature
+    if is_given(zero_data_retention):
+        opts.zero_data_retention = zero_data_retention
 
 
 def _to_mono_frame(frame: rtc.AudioFrame) -> rtc.AudioFrame:
@@ -446,40 +496,35 @@ class STT(stt.STT):
         temperature: NotGivenOr[float] = NOT_GIVEN,
         zero_data_retention: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
-        """Update STT options for subsequent ``recognize()`` and ``stream()`` calls."""
-        new_mode = (
-            transcription_mode if is_given(transcription_mode) else self._opts.transcription_mode
+        """Update STT options for active streams and subsequent ``recognize()`` and ``stream()`` calls."""
+        _apply_stt_options(
+            self._opts,
+            model=model,
+            language=language,
+            smart_format=smart_format,
+            transcription_mode=transcription_mode,
+            vad_silence_ms=vad_silence_ms,
+            partial_ms=partial_ms,
+            vad_rms=vad_rms,
+            max_turn_s=max_turn_s,
+            prompt=prompt,
+            temperature=temperature,
+            zero_data_retention=zero_data_retention,
         )
-        new_vad_silence = vad_silence_ms if is_given(vad_silence_ms) else self._opts.vad_silence_ms
-        new_partial_ms = partial_ms if is_given(partial_ms) else self._opts.partial_ms
-        new_vad_rms = vad_rms if is_given(vad_rms) else self._opts.vad_rms
-        new_max_turn_s = max_turn_s if is_given(max_turn_s) else self._opts.max_turn_s
-
-        _validate_stt_options(
-            transcription_mode=new_mode,
-            vad_silence_ms=new_vad_silence,
-            partial_ms=new_partial_ms,
-            vad_rms=new_vad_rms,
-            max_turn_s=new_max_turn_s,
-        )
-
-        if is_given(model):
-            self._opts.model = model
-        if is_given(language):
-            self._opts.language = language
-        if is_given(smart_format):
-            self._opts.smart_format = smart_format
-        self._opts.transcription_mode = new_mode
-        self._opts.vad_silence_ms = new_vad_silence
-        self._opts.partial_ms = new_partial_ms
-        self._opts.vad_rms = new_vad_rms
-        self._opts.max_turn_s = new_max_turn_s
-        if is_given(prompt):
-            self._opts.prompt = prompt
-        if is_given(temperature):
-            self._opts.temperature = temperature
-        if is_given(zero_data_retention):
-            self._opts.zero_data_retention = zero_data_retention
+        for stream in self._streams:
+            stream.update_options(
+                model=model,
+                language=language,
+                smart_format=smart_format,
+                transcription_mode=transcription_mode,
+                vad_silence_ms=vad_silence_ms,
+                partial_ms=partial_ms,
+                vad_rms=vad_rms,
+                max_turn_s=max_turn_s,
+                prompt=prompt,
+                temperature=temperature,
+                zero_data_retention=zero_data_retention,
+            )
 
     async def aclose(self) -> None:
         """Close every stream opened by :meth:`stream`."""
@@ -512,6 +557,45 @@ class SpeechStream(stt.SpeechStream):
         self._last_interim = ""
         self._sent_audio_s = 0.0
         self._reported_audio_s = 0.0
+        self._reconnect_event = asyncio.Event()
+        self._pending_audio = bytearray()
+        self._audio_bstream = utils.audio.AudioByteStream(
+            sample_rate=SAMPLE_RATE,
+            num_channels=1,
+            samples_per_channel=_CHUNK_SAMPLES,
+        )
+
+    def update_options(
+        self,
+        *,
+        model: NotGivenOr[STTModels | str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        smart_format: NotGivenOr[bool] = NOT_GIVEN,
+        transcription_mode: NotGivenOr[TranscriptionMode | str] = NOT_GIVEN,
+        vad_silence_ms: NotGivenOr[int] = NOT_GIVEN,
+        partial_ms: NotGivenOr[int] = NOT_GIVEN,
+        vad_rms: NotGivenOr[float] = NOT_GIVEN,
+        max_turn_s: NotGivenOr[float] = NOT_GIVEN,
+        prompt: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        zero_data_retention: NotGivenOr[bool] = NOT_GIVEN,
+    ) -> None:
+        """Update options for this stream and trigger a seamless WebSocket reconnect."""
+        _apply_stt_options(
+            self._opts,
+            model=model,
+            language=language,
+            smart_format=smart_format,
+            transcription_mode=transcription_mode,
+            vad_silence_ms=vad_silence_ms,
+            partial_ms=partial_ms,
+            vad_rms=vad_rms,
+            max_turn_s=max_turn_s,
+            prompt=prompt,
+            temperature=temperature,
+            zero_data_retention=zero_data_retention,
+        )
+        self._reconnect_event.set()
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         if frame.num_channels != 1:
@@ -689,121 +773,158 @@ class SpeechStream(stt.SpeechStream):
                 )
             )
         self._last_interim = ""
+        self._pending_audio.clear()
+
+    async def _send_task(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        drain_started: asyncio.Event,
+    ) -> None:
+        try:
+            if self._pending_audio:
+                replay = bytes(self._pending_audio)
+                for offset in range(0, len(replay), _CHUNK_BYTES):
+                    chunk = replay[offset : offset + _CHUNK_BYTES]
+                    await ws.send_bytes(chunk)
+                    self._sent_audio_s += len(chunk) / (SAMPLE_RATE * 2)
+
+            while True:
+                try:
+                    data = await self._input_ch.recv()
+                except utils.aio.ChanClosed:
+                    break
+
+                if isinstance(data, self._FlushSentinel):
+                    frames = self._audio_bstream.flush()
+                else:
+                    frames = self._audio_bstream.write(data.data.tobytes())
+
+                for frame in frames:
+                    raw = frame.data.tobytes()
+                    self._pending_audio.extend(raw)
+                    if len(self._pending_audio) > _MAX_REPLAY_BYTES:
+                        del self._pending_audio[: len(self._pending_audio) - _MAX_REPLAY_BYTES]
+                    await ws.send_bytes(raw)
+                    self._sent_audio_s += frame.duration
+
+                if isinstance(data, self._FlushSentinel):
+                    await ws.send_str(json.dumps({"type": "flush"}))
+
+            drain_started.set()
+            await ws.send_str(json.dumps({"type": "stop"}))
+        except (aiohttp.ClientError, ConnectionError) as e:
+            raise APIConnectionError("Spero Audio connection closed unexpectedly") from e
+
+    async def _recv_task(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        monitor: utils.aio.WebSocketMonitor,
+        drain_started: asyncio.Event,
+    ) -> None:
+        while True:
+            msg = await monitor.receive()
+            if msg.type in (
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSING,
+            ):
+                code = msg.data if isinstance(msg.data, int) else ws.close_code
+                if drain_started.is_set() and code in (None, 1000, 1001, 1005):
+                    return
+                raise _ws_close_error(code, str(msg.extra or ""))
+
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
+
+            try:
+                data = json.loads(msg.data)
+            except ValueError:
+                logger.warning("Spero Audio sent a non-JSON WebSocket message")
+                continue
+
+            kind = data.get("type")
+            if kind == "partial":
+                self._mark_provider_progress()
+                self._on_partial(data)
+            elif kind == "final":
+                self._mark_provider_progress()
+                self._on_final(data)
+            elif kind == "usage":
+                self._emit_usage_from_event(data)
+            elif kind == "session_summary":
+                self._emit_usage_from_event(data)
+                if drain_started.is_set():
+                    return
+            elif kind == "error":
+                raise _ws_event_error(data, ws.close_code)
 
     async def _run(self) -> None:
-        ws, monitor = await self._connect()
-        self._in_turn = False
-        self._last_interim = ""
-        self._sent_audio_s = 0.0
-        self._reported_audio_s = 0.0
-        closing = False
-        drain_started = asyncio.Event()
+        while True:
+            self._reconnect_event.clear()
+            ws, monitor = await self._connect()
+            self._sent_audio_s = 0.0
+            self._reported_audio_s = 0.0
+            drain_started = asyncio.Event()
 
-        async def send_task() -> None:
-            nonlocal closing
-            audio_bstream = utils.audio.AudioByteStream(
-                sample_rate=SAMPLE_RATE,
-                num_channels=1,
-                samples_per_channel=_CHUNK_SAMPLES,
-            )
+            reconnect = False
+            succeeded = False
             try:
-                while True:
-                    try:
-                        data = await self._input_ch.recv()
-                    except utils.aio.ChanClosed:
-                        break
-
-                    if isinstance(data, self._FlushSentinel):
-                        frames = audio_bstream.flush()
-                    else:
-                        frames = audio_bstream.write(data.data.tobytes())
-
-                    for frame in frames:
-                        await ws.send_bytes(frame.data.tobytes())
-                        self._sent_audio_s += frame.duration
-
-                    if isinstance(data, self._FlushSentinel):
-                        await ws.send_str(json.dumps({"type": "flush"}))
-
-                closing = True
-                drain_started.set()
-                await ws.send_str(json.dumps({"type": "stop"}))
-            except (aiohttp.ClientError, ConnectionError) as e:
-                raise APIConnectionError("Spero Audio connection closed unexpectedly") from e
-
-        async def recv_task() -> None:
-            while True:
-                msg = await monitor.receive()
-                if msg.type in (
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSING,
-                ):
-                    code = msg.data if isinstance(msg.data, int) else ws.close_code
-                    if closing and code in (None, 1000, 1001, 1005):
-                        return
-                    raise _ws_close_error(code, str(msg.extra or ""))
-
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    continue
-
-                try:
-                    data = json.loads(msg.data)
-                except ValueError:
-                    logger.warning("Spero Audio sent a non-JSON WebSocket message")
-                    continue
-
-                kind = data.get("type")
-                if kind == "partial":
-                    self._mark_provider_progress()
-                    self._on_partial(data)
-                elif kind == "final":
-                    self._mark_provider_progress()
-                    self._on_final(data)
-                elif kind == "usage":
-                    self._emit_usage_from_event(data)
-                elif kind == "session_summary":
-                    self._emit_usage_from_event(data)
-                    if closing:
-                        return
-                elif kind == "error":
-                    raise _ws_event_error(data, ws.close_code)
-
-        try:
-            await self._run_connection_tasks(
-                asyncio.create_task(send_task(), name="SperoSTT.send"),
-                asyncio.create_task(recv_task(), name="SperoSTT.recv"),
-                drain_started=drain_started,
-            )
-        finally:
-            await ws.close()
-            if self._reported_audio_s == 0.0 and self._sent_audio_s > 0.0:
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(
-                        type=stt.SpeechEventType.RECOGNITION_USAGE,
-                        request_id=self._request_id,
-                        recognition_usage=stt.RecognitionUsage(audio_duration=self._sent_audio_s),
-                    )
+                reconnect = await self._run_connection_tasks(
+                    asyncio.create_task(self._send_task(ws, drain_started), name="SperoSTT.send"),
+                    asyncio.create_task(
+                        self._recv_task(ws, monitor, drain_started), name="SperoSTT.recv"
+                    ),
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
                 )
-            if self._in_turn:
-                if self._last_interim:
+                succeeded = not reconnect
+            finally:
+                if reconnect:
+                    try:
+                        await ws.send_str(json.dumps({"type": "stop"}))
+                    except (aiohttp.ClientError, ConnectionError, RuntimeError):
+                        pass
+                await ws.close()
+                if self._reported_audio_s == 0.0 and self._sent_audio_s > 0.0:
                     self._event_ch.send_nowait(
                         stt.SpeechEvent(
-                            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                            type=stt.SpeechEventType.RECOGNITION_USAGE,
                             request_id=self._request_id,
-                            alternatives=[
-                                stt.SpeechData(
-                                    language=self._speech_language({}),
-                                    text=self._last_interim,
-                                )
-                            ],
+                            recognition_usage=stt.RecognitionUsage(
+                                audio_duration=self._sent_audio_s
+                            ),
                         )
                     )
-                self._in_turn = False
-                self._last_interim = ""
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(
-                        type=stt.SpeechEventType.END_OF_SPEECH,
-                        request_id=self._request_id,
-                    )
-                )
+                if succeeded and drain_started.is_set():
+                    if self._in_turn:
+                        if self._last_interim:
+                            self._event_ch.send_nowait(
+                                stt.SpeechEvent(
+                                    type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                                    request_id=self._request_id,
+                                    alternatives=[
+                                        stt.SpeechData(
+                                            language=self._speech_language({}),
+                                            text=self._last_interim,
+                                        )
+                                    ],
+                                )
+                            )
+                        self._event_ch.send_nowait(
+                            stt.SpeechEvent(
+                                type=stt.SpeechEventType.END_OF_SPEECH,
+                                request_id=self._request_id,
+                            )
+                        )
+                    self._in_turn = False
+                    self._last_interim = ""
+                    self._pending_audio.clear()
+                elif not reconnect:
+                    self._in_turn = False
+                    self._last_interim = ""
+                else:
+                    self._last_interim = ""
+
+            if not reconnect:
+                break
+            self._input_ch.restart_provider_clock()

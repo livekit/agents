@@ -430,3 +430,154 @@ async def test_closing_provider_closes_open_streams() -> None:
     await provider.aclose()
     assert ws.closed
     assert stream._task.done()
+
+
+async def test_mixed_case_https_base_url_normalizes_for_ws_and_rest() -> None:
+    ws = _FakeWS()
+    http = _FakeHTTPSession(
+        ws,
+        post_response=_FakeHTTPResponse(200, {"text": "Ok", "language": "en"}),
+    )
+    provider = _stt(http, base_url="HTTPS://Api.Spero.Audio/v1/")
+    assert provider._base_url == "https://Api.Spero.Audio/v1"
+
+    stream = provider.stream(conn_options=_NO_RETRY)
+    stream.push_frame(_audio(0.1))
+    stream.end_input()
+    await _events(stream)
+
+    url, _ = http.ws_connects[0]
+    assert url.startswith("wss://Api.Spero.Audio/v1/audio/stream?")
+
+    await provider.recognize(_audio(0.1), conn_options=_NO_RETRY)
+    assert http.posts[0]["url"] == "https://Api.Spero.Audio/v1/audio/transcriptions"
+
+
+async def test_update_options_reconnects_active_stream_and_replays_pending_turn() -> None:
+    ws1 = _FakeWS()
+    ws2 = _FakeWS()
+    http = _FakeHTTPSession(ws1, ws2)
+    provider = _stt(http, language="en", vad_silence_ms=600)
+
+    stream = provider.stream(conn_options=_NO_RETRY)
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: len(ws1.audio) == 6400)
+    ws1.queue({"type": "partial", "text": "Hel", "audio_s": 0.2})
+
+    events: list[stt.SpeechEvent] = []
+
+    async def _collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    await _wait_for(lambda: any(e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for e in events))
+
+    provider.update_options(language="es", vad_silence_ms=900)
+    await _wait_for(lambda: len(http.ws_connects) == 2 and len(ws2.audio) == 6400)
+
+    assert ws1.closed
+    assert ws1.sent("stop") == [{"type": "stop"}]
+    assert ws2.audio == ws1.audio
+
+    url2, _ = http.ws_connects[1]
+    qs2 = parse_qs(urlparse(url2).query)
+    assert qs2["language"] == ["es"]
+    assert qs2["vad_silence_ms"] == ["900"]
+
+    stream.push_frame(_audio(0.1))
+    stream.end_input()
+    await collector
+
+    assert len(ws2.audio) == 9600
+    starts = [e for e in events if e.type == stt.SpeechEventType.START_OF_SPEECH]
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    ends = [e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH]
+    assert len(starts) == 1
+    assert [e.alternatives[0].text for e in finals] == ["Hello Spero"]
+    assert len(ends) == 1
+
+
+async def test_unexpected_disconnect_does_not_commit_partial_and_replays_on_retry() -> None:
+    # Without retry: unexpected close after partial must NOT emit FINAL_TRANSCRIPT or END_OF_SPEECH.
+    ws_fail = _FakeWS()
+    stream_no_retry = _stt(_FakeHTTPSession(ws_fail)).stream(conn_options=_NO_RETRY)
+    stream_no_retry.push_frame(_audio(0.2))
+    await _wait_for(lambda: len(ws_fail.audio) == 6400)
+    ws_fail.queue({"type": "partial", "text": "Transfer fifty", "audio_s": 0.2})
+
+    events_no_retry: list[stt.SpeechEvent] = []
+
+    async def _consume(s: spero.SpeechStream, out: list[stt.SpeechEvent]) -> None:
+        async for ev in s:
+            out.append(ev)
+
+    task = asyncio.create_task(_consume(stream_no_retry, events_no_retry))
+    await _wait_for(
+        lambda: any(e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for e in events_no_retry)
+    )
+    ws_fail.close_with(4503, "dropped")
+    with pytest.raises(APIStatusError):
+        await task
+
+    assert not any(
+        e.type in (stt.SpeechEventType.FINAL_TRANSCRIPT, stt.SpeechEventType.END_OF_SPEECH)
+        for e in events_no_retry
+    )
+    assert stream_no_retry._in_turn is False
+    assert stream_no_retry._last_interim == ""
+
+    # With retry: replays unfinished-turn audio on new socket and only emits provider's final.
+    ws1 = _FakeWS()
+    ws2 = _FakeWS()
+    http = _FakeHTTPSession(ws1, ws2)
+    stream_retry = _stt(http).stream(conn_options=_ONE_RETRY)
+    stream_retry.push_frame(_audio(0.2))
+    await _wait_for(lambda: len(ws1.audio) == 6400)
+    ws1.queue({"type": "partial", "text": "Transfer fifty", "audio_s": 0.2})
+
+    events_retry: list[stt.SpeechEvent] = []
+    retry_task = asyncio.create_task(_consume(stream_retry, events_retry))
+    await _wait_for(
+        lambda: any(e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for e in events_retry)
+    )
+    ws1.close_with(4503, "dropped")
+
+    await _wait_for(lambda: len(http.ws_connects) == 2 and len(ws2.audio) == 6400)
+    assert ws2.audio == ws1.audio
+    ws2.queue({"type": "partial", "text": "Transfer fifteen", "audio_s": 0.2})
+    stream_retry.end_input()
+    await retry_task
+
+    finals = [
+        e.alternatives[0].text
+        for e in events_retry
+        if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["Hello Spero"]
+    assert "Transfer fifty" not in finals
+
+
+async def test_replay_buffer_is_capped_and_cleared_on_final() -> None:
+    ws1 = _FakeWS()
+    ws2 = _FakeWS()
+    ws3 = _FakeWS()
+    provider = _stt(_FakeHTTPSession(ws1, ws2, ws3))
+    stream = provider.stream(conn_options=_NO_RETRY)
+
+    # Push 17 seconds (544,000 bytes > 512,000 byte cap) without finalizing.
+    for _ in range(17):
+        stream.push_frame(_audio(1.0))
+    await _wait_for(lambda: len(ws1.audio) == 544_000)
+
+    provider.update_options(language="fr")
+    await _wait_for(lambda: len(ws2.audio) == 512_000)
+
+    # Commit the turn on ws2, then reconnect again: already-finalized audio must not replay.
+    stream.flush()
+    await _wait_for(lambda: len(stream._pending_audio) == 0)
+    provider.update_options(language="de")
+    await _wait_for(lambda: ws2.closed and not ws3.closed)
+    stream.end_input()
+    await _events(stream)
+    assert len(ws3.audio) == 0
