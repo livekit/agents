@@ -769,3 +769,148 @@ def test_blingfire_xml_aware_handles_line_breaks() -> None:
         "<whisper>Keep the dressing clean and dry\nChange it once a day after a bath</whisper>"
     )
     assert tok.tokenize(wrapped) == [wrapped]
+
+
+@pytest.mark.parametrize("retain_format", [False, True])
+def test_basic_sent_preserves_literal_nel_and_offsets(retain_format: bool) -> None:
+    text = "The placeholder is <nel>. Then continue with the next step."
+    spans = split_sentences(text, min_sentence_len=20, retain_format=retain_format)
+    assert len(spans) == 2
+    assert spans[0] == ("The placeholder is <nel>.", 0, 25)
+    expected_second = (
+        " Then continue with the next step."
+        if retain_format
+        else "Then continue with the next step."
+    )
+    assert spans[1] == (expected_second, 25, len(text))
+
+    with_newline = "The placeholder is <nel>\nThen continue with the next step."
+    nl_spans = split_sentences(with_newline, min_sentence_len=20, retain_format=retain_format)
+    assert nl_spans == [
+        ("The placeholder is <nel>\n" if retain_format else "The placeholder is <nel>", 0, 25),
+        ("Then continue with the next step.", 25, len(with_newline)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+)
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            "The placeholder is <nel>. Then continue with the next step.",
+            ["The placeholder is <nel>.", "Then continue with the next step."],
+        ),
+        (
+            "The placeholder is <nel>\nThen continue with the next step.",
+            ["The placeholder is <nel>", "Then continue with the next step."],
+        ),
+    ],
+)
+async def test_streamed_sent_tokenizer_preserves_literal_nel(
+    tokenizer: tokenize.SentenceTokenizer, text: str, expected: list[str]
+) -> None:
+    stream = tokenizer.stream()
+    pattern = [1, 2, 4]
+    idx = 0
+    step = 0
+    while idx < len(text):
+        size = pattern[step % len(pattern)]
+        stream.push_text(text[idx : idx + size])
+        idx += size
+        step += 1
+    stream.end_input()
+
+    emitted = [ev.token async for ev in stream]
+    assert emitted == expected
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+)
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # LF: short heading followed by an unindented line-start initial
+        (
+            "Preferred provider\nJ. Smith will handle your request.",
+            ["Preferred provider J. Smith will handle your request."],
+        ),
+        # CRLF: short heading followed by an unindented line-start initial
+        (
+            "Preferred provider\r\nJ. Smith will handle your request.",
+            ["Preferred provider J. Smith will handle your request."],
+        ),
+        (
+            "Line one\nJ. Smith arrived.",
+            ["Line one J. Smith arrived."],
+        ),
+        (
+            "Line one\r\nJ. Smith arrived.",
+            ["Line one J. Smith arrived."],
+        ),
+        # Long line before line-start initial keeps the name intact as its own sentence
+        (
+            "Keep the dressing clean and dry\nJ. Smith will handle your request.",
+            [
+                "Keep the dressing clean and dry",
+                "J. Smith will handle your request.",
+            ],
+        ),
+        # Trailing sentence exercises mid-stream emission before end_input()
+        (
+            "Preferred provider\nJ. Smith will handle your request. Please call tomorrow.",
+            [
+                "Preferred provider J. Smith will handle your request.",
+                "Please call tomorrow.",
+            ],
+        ),
+        (
+            "Preferred provider\r\nJ. Smith will handle your request.\r\nPlease call tomorrow.",
+            [
+                "Preferred provider J. Smith will handle your request.",
+                "Please call tomorrow.",
+            ],
+        ),
+    ],
+)
+async def test_sent_tokenizer_preserves_line_start_initials(
+    tokenizer: tokenize.SentenceTokenizer, text: str, expected: list[str]
+) -> None:
+    assert tokenizer.tokenize(text=text) == expected
+
+    stream = tokenizer.stream()
+    pattern = [1, 2, 4]
+    idx = 0
+    step = 0
+    while idx < len(text):
+        size = pattern[step % len(pattern)]
+        stream.push_text(text[idx : idx + size])
+        idx += size
+        step += 1
+    stream.end_input()
+
+    assert [ev.token async for ev in stream] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Preferred provider\nJ. Smith will handle your request.",
+        "Preferred provider\r\nJ. Smith will handle your request.",
+    ],
+)
+def test_basic_sent_retain_format_preserves_line_start_initials(text: str) -> None:
+    tok = basic.SentenceTokenizer(retain_format=True)
+    tokens = tok.tokenize(text=text)
+    assert tokens == [text]
+    assert "".join(tokens) == text
+
+    tok_short = basic.SentenceTokenizer(min_sentence_len=1, retain_format=False)
+    assert tok_short.tokenize(text=text) == [
+        "Preferred provider",
+        "J. Smith will handle your request.",
+    ]
