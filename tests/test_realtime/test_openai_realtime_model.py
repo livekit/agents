@@ -1512,6 +1512,34 @@ async def test_late_events_of_an_interrupted_response_leave_the_next_one_running
     assert function_ch.recv_nowait().name == "get_weather"
 
 
+async def test_a_late_discarded_response_leaves_the_running_one_to_its_own_done() -> None:
+    """A cancelled reply created while another response runs does not leave that one open."""
+    session, sent = _offline_session()
+    session._realtime_model = SimpleNamespace(  # type: ignore[assignment]
+        _provider_label="openai", label="openai", model="m", provider="openai"
+    )
+    session._discarded_event_ids = {"evt_b"}
+    session._response_created_futures = {}
+    session._current_generation = None
+    emitted: list[tuple[str, Any]] = []
+    session.emit = lambda name, ev: emitted.append((name, ev))  # type: ignore[method-assign,misc]
+
+    for response in ({"id": "resp_a"}, {"id": "resp_b", "metadata": {"client_event_id": "evt_b"}}):
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(type="response.created", event_id="e", response=response)
+        )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+
+    (running,) = [ev for name, ev in emitted if name == "generation_created"]
+    assert [m async for m in running.message_stream] == []
+    assert [c async for c in running.function_stream] == []
+    assert sent[-1].response_id == "resp_b"
+
+
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
     session, sent = _offline_session()
     chat_ctx = llm.ChatContext.empty()
@@ -1556,7 +1584,9 @@ def test_response_done_handles_string_status_details() -> None:
     with patch.object(logger, "debug") as debug:
         session._handle_response_done_but_not_complete(event)  # type: ignore[arg-type]
 
-    assert debug.call_args.args[3:5] == ("incomplete", None)
+    extra = debug.call_args.kwargs["extra"]
+    assert extra["event_response_status_type"] == "incomplete"
+    assert extra["event_response_status_reason"] is None
 
 
 def test_long_call_id_is_shortened_consistently() -> None:

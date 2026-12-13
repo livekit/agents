@@ -60,6 +60,7 @@ class FakeRealtimeSession(RealtimeSession):
         self.generate_reply_calls = 0
         self.reply_instructions: list[NotGivenOr[str]] = []
         self.reply_tools: list[NotGivenOr[list[Tool]]] = []
+        self.reply_tool_choices: list[NotGivenOr[ToolChoice]] = []
         self.updated_instructions: str | None = None
         self.tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN
         self.say_calls: list[str | AsyncIterable[str]] = []
@@ -113,6 +114,7 @@ class FakeRealtimeSession(RealtimeSession):
         self.generate_reply_calls += 1
         self.reply_instructions.append(instructions)
         self.reply_tools.append(tools)
+        self.reply_tool_choices.append(tool_choice)
         fut: asyncio.Future[GenerationCreatedEvent] = asyncio.get_event_loop().create_future()
         self._reply_futs.append(fut)
         return fut

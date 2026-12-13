@@ -26,6 +26,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
@@ -305,9 +306,14 @@ class AvatarSession(BaseAvatarSession):
 
         if self._runtime:
             runtime = self._runtime
-            logger.debug("previous transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "recorded previous bitHuman transaction",
+                extra={"transaction_id": runtime.transaction_id},
+            )
             runtime._regenerate_transaction_id()
-            logger.debug("new transaction id: %s", runtime.transaction_id)
+            logger.debug(
+                "started new bitHuman transaction", extra={"transaction_id": runtime.transaction_id}
+            )
             await runtime._initialize_token()
         else:
             runtime = await AsyncBithuman.create(
@@ -667,7 +673,12 @@ class AvatarSession(BaseAvatarSession):
                     raise
                 logger.warning(
                     "failed to call bithuman avatar api",
-                    extra={"attempt": attempt + 1, "status_code": e.status_code},
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise
@@ -675,7 +686,11 @@ class AvatarSession(BaseAvatarSession):
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
                     "failed to call bithuman avatar api",
-                    extra={"attempt": attempt + 1, "error": str(e)},
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError(

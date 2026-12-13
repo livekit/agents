@@ -191,7 +191,7 @@ class STT(stt.STT):
         model = _validate_model(model, language)
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         _validate_keyterm(model, language, keyterm, keywords)
@@ -391,7 +391,7 @@ class STT(stt.STT):
             self._opts.keywords = keywords
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -518,12 +518,6 @@ class SpeechStream(stt.SpeechStream):
         # one warning per stream: a reconnect rebuilds the connect config
         self._language_hint_warned = False
 
-        # Track how much duration has already been reported so we can emit
-        # the connection-lifetime remainder on close, matching what Deepgram
-        # actually bills (which includes WebSocket open/teardown overhead
-        # beyond the pushed audio frames).
-        self._reported_duration: float = 0.0
-
     def update_options(
         self,
         *,
@@ -580,7 +574,7 @@ class SpeechStream(stt.SpeechStream):
             self._opts.keywords = keywords
         if is_given(keyterms):
             logger.warning(
-                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API."
+                "`keyterms` is deprecated, use `keyterm` instead for consistency with Deepgram API"
             )
             keyterm = keyterms
         if is_given(keyterm):
@@ -620,13 +614,12 @@ class SpeechStream(stt.SpeechStream):
             self._pending_keyterm = None
 
     async def _run(self) -> None:
-        closing_ws = False
+        drain_started = asyncio.Event()
 
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             # if we want to keep the connection alive even if no audio is sent,
             # Deepgram expects a keepalive message.
             # https://developers.deepgram.com/reference/listen-live#stream-keepalive
-            nonlocal closing_ws
             try:
                 while True:
                     await ws.send_str(SpeechStream._KEEPALIVE_MSG)
@@ -636,16 +629,15 @@ class SpeechStream(stt.SpeechStream):
                 # socket, so it is where a drop surfaces first. if the close is
                 # expected just return; otherwise re-raise as a retryable APIError so
                 # _main_task reconnects, symmetric with send_task and recv_task.
-                if closing_ws or self._session.closed:
+                if drain_started.is_set() or self._session.closed:
                     return
                 raise APIConnectionError("deepgram connection closed unexpectedly") from e
             except Exception as e:
-                logger.warning(f"Deepgram keepalive task exited: {e}")
+                logger.warning("Deepgram keepalive task exited", exc_info=e)
                 return
 
         @utils.log_exceptions(logger=logger)
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
 
             # forward audio to deepgram in chunks of 50ms
             samples_50ms = self._opts.sample_rate // 20
@@ -666,8 +658,8 @@ class SpeechStream(stt.SpeechStream):
                         has_ended = True
 
                     for frame in frames:
-                        self._audio_duration_collector.push(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
+                        self._audio_duration_collector.push(frame.duration)
 
                     if has_ended:
                         self._audio_duration_collector.flush()
@@ -675,20 +667,15 @@ class SpeechStream(stt.SpeechStream):
                         has_ended = False
 
                 # tell deepgram we are done sending audio/inputs
-                closing_ws = True
+                drain_started.set()
                 await ws.send_str(SpeechStream._CLOSE_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
                 # a mid-write socket drop surfaces here as a raw connection error.
-                # if the close is expected (aclose or the http session closing) just
-                # return; otherwise re-raise as a retryable APIError so _main_task
-                # reconnects, symmetric with recv_task.
-                if closing_ws or self._session.closed:
-                    return
+                # report it as a retryable APIError, like recv_task.
                 raise APIConnectionError("deepgram connection closed unexpectedly") from e
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
             monitor = utils.aio.WebSocketMonitor(
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
@@ -699,27 +686,12 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    # close is expected, see SpeechStream.aclose
-                    # or when the agent session ends, the http session is closed
-                    if closing_ws or self._session.closed:
-                        return
-
-                    # this will trigger a reconnection, see the _run loop
-                    raise APIStatusError(
-                        message="deepgram connection closed unexpectedly",
-                        status_code=ws.close_code or -1,
-                        body=f"{msg.data=} {msg.extra=}",
-                    )
-
-                if msg.type == aiohttp.WSMsgType.ERROR:
-                    if closing_ws or self._session.closed:
-                        return
-
-                    # Preserve the underlying transport error.
-                    raise APIConnectionError("deepgram connection lost") from ws.exception()
+                    return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected deepgram message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Deepgram message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
@@ -733,53 +705,27 @@ class SpeechStream(stt.SpeechStream):
         ws: aiohttp.ClientWebSocketResponse | None = None
 
         while True:
-            conn_start_time = 0.0
             try:
                 ws = await self._connect_ws()
+                drain_started.clear()
                 self._input_ch.restart_provider_clock()
                 self._final_alternatives = []
-                conn_start_time = time.perf_counter()
-                tasks = [
+                reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
-                    asyncio.create_task(keepalive_task(ws)),
-                ]
-                tasks_group = asyncio.gather(*tasks)
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        (tasks_group, wait_reconnect_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-
-                    # propagate exceptions from completed tasks
-                    for task in done:
-                        if task != wait_reconnect_task:
-                            task.result()
-
-                    if wait_reconnect_task not in done:
-                        break
-
-                    self._reconnect_event.clear()
-                finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect_task)
-                    tasks_group.cancel()
-                    tasks_group.exception()  # retrieve the exception
+                    reconnect=self._reconnect_event,
+                    background=[asyncio.create_task(keepalive_task(ws))],
+                    drain_started=drain_started,
+                )
+                if not reconnect:
+                    break
+                self._reconnect_event.clear()
             finally:
+                # report audio sent since the last periodic report: a close without
+                # end_input (e.g. the caller hanging up) skips the send loop's flush
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
-                    # Deepgram bills WebSocket lifetime, not just audio
-                    # frames pushed.  Emit the remainder between the
-                    # connection's wall-clock lifetime and the frame
-                    # durations we've already reported so usage reflects
-                    # what the provider actually charges for.
-                    if conn_start_time:
-                        self._audio_duration_collector.flush()
-                        lifetime = time.perf_counter() - conn_start_time
-                        remainder = lifetime - self._reported_duration
-                        if remainder > 0:
-                            self._on_audio_duration_report(remainder)
-                        self._reported_duration = 0.0
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         live_config: dict[str, Any] = {
@@ -855,17 +801,13 @@ class SpeechStream(stt.SpeechStream):
             ) from None
 
         self._report_connection_acquired(time.perf_counter() - t0, False)
-        ws_headers = {
-            k: v for k, v in ws._response.headers.items() if k.startswith("dg-") or k == "Date"
-        }
         logger.debug(
-            "Established new Deepgram STT WebSocket connection:",
-            extra={"headers": ws_headers},
+            "connected to the Deepgram STT WebSocket",
+            extra={"request_id": ws._response.headers.get("dg-request-id")},
         )
         return ws
 
     def _on_audio_duration_report(self, duration: float) -> None:
-        self._reported_duration += duration
         usage_event = stt.SpeechEvent(
             type=stt.SpeechEventType.RECOGNITION_USAGE,
             request_id=self._request_id,
@@ -1095,7 +1037,8 @@ def _validate_model(
     }
     if is_given(language) and language not in ("en-US", "en") and model in en_only_models:
         logger.warning(
-            f"{model} does not support language {language}, falling back to nova-2-general"
+            "Deepgram model does not support the configured language; falling back to nova-2-general",
+            extra={"model": model, "language": language},
         )
         return "nova-2-general"
     return model
@@ -1130,12 +1073,8 @@ def _warn_language_hint_not_sent(
     model: DeepgramModels | str, language: LanguageCode | None
 ) -> None:
     logger.warning(
-        "not sending `language_hint` for model '%s': Deepgram applies a hint only to "
-        "Nova-3 (nova-3, nova-3-general) in 'multi' language mode, and this "
-        "session's language is '%s'. The hint stays set, and is sent again if "
-        "model and language allow it",
-        model,
-        language if language else "unset",
+        "Deepgram language_hint requires Nova-3 with the multi language setting; omitting it",
+        extra={"model": model, "language": language if language else "unset"},
     )
 
 

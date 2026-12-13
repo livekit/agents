@@ -22,6 +22,7 @@ from livekit.agents import (
     LanguageCode,
     ModelSettings,
     RunContext,
+    StopResponse,
     TurnHandlingOptions,
     function_tool,
 )
@@ -418,6 +419,8 @@ def _recognition(hooks: AgentActivity, last_speaking_time: float) -> AudioRecogn
         return_value=MagicMock(is_recording=MagicMock(return_value=False))
     )
     ar._user_turn_span = None
+    ar._held_user_turns = []
+    ar._realtime_transcription = False
     ar._user_turn_start = None
     ar._eou_wait_span = None
     ar._eou_wait_started_at_ns = None
@@ -1009,6 +1012,43 @@ async def test_refused_preemptive_reply_replaces_an_outdated_attempt() -> None:
     finally:
         gated.gate.set()
         await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+async def test_stop_response_preserves_the_next_turns_deferred_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gated = _GatedLLM()
+    session: AgentSession[None] = AgentSession(llm=gated)
+    agent = Agent(instructions="qualify the caller")
+    await session.start(agent=agent)
+    activity = session._activity
+    assert activity is not None
+
+    async def stop_response(*args: object, **kwargs: object) -> None:
+        handle = session.generate_reply(instructions="tell them about the rates")
+        await _wait_until(lambda: session.current_speech is handle)
+        handle.interrupt()
+        # The next turn must wait for the interrupted speech to finish.
+        _hear_final_transcript(activity, "can I apply online")
+        raise StopResponse()
+
+    monkeypatch.setattr(agent, "on_user_turn_completed", stop_response)
+    try:
+        _hear_final_transcript(activity, "what is the rate")
+        first = activity._preemptive_generation
+        assert first is not None
+        assert activity.on_end_of_turn(_end_of_turn("what is the rate"))
+        assert activity._user_turn_completed_atask is not None
+        await activity._user_turn_completed_atask
+        await _wait_until(lambda: session.current_speech is None)
+
+        assert first.speech_handle.interrupted
+        retry = activity._preemptive_generation
+        assert retry is not None
+        assert retry.info.new_transcript == "can I apply online"
+    finally:
+        gated.gate.set()
+        await session.aclose()
 
 
 # --- cancelling a waiter never cancels the turn it waits on ----------------------------

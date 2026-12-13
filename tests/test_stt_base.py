@@ -184,9 +184,17 @@ async def test_recognize_does_not_retry_a_non_retryable_error() -> None:
     assert stt.attempts == 1
 
 
-async def test_recognize_still_retries_a_retryable_error() -> None:
+@pytest.mark.parametrize("status_code", [None, 429])
+async def test_recognize_still_retries_a_retryable_error(
+    status_code: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
     """The retryable path is unchanged: the full budget is still spent."""
-    stt = _AlwaysFailingSTT(APIConnectionError("socket closed"))
+    error = (
+        APIConnectionError("socket closed")
+        if status_code is None
+        else APIStatusError("rate limited", status_code=status_code)
+    )
+    stt = _AlwaysFailingSTT(error)
     with pytest.raises(APIConnectionError):
         await stt.recognize(
             silence_frame(duration=0.1, sample_rate=16_000),
@@ -194,6 +202,10 @@ async def test_recognize_still_retries_a_retryable_error() -> None:
         )
 
     assert stt.attempts == DEFAULT_API_CONNECT_OPTIONS.max_retry + 1
+    retries = [r for r in caplog.records if r.msg == "failed to recognize speech; retrying"]
+    assert len(retries) == DEFAULT_API_CONNECT_OPTIONS.max_retry
+    assert all(r.__dict__["retryable"] for r in retries)
+    assert all(r.__dict__.get("status_code") == status_code for r in retries)
 
 
 async def test_recognize_returns_the_first_success_without_retrying() -> None:
