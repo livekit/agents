@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -448,6 +449,7 @@ async def test_emits_fallback_activated_event(
 async def test_malformed_fallback_notice_does_not_interrupt_audio(
     missing_field: str | None,
     overrides: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     notice = _fallback_notice(**overrides)
     if missing_field is not None:
@@ -456,10 +458,89 @@ async def test_malformed_fallback_notice_does_not_interrupt_audio(
     fallback_events: list[FallbackActivatedEvent] = []
     tts.on("fallback_activated", fallback_events.append)
 
-    audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
 
     assert fallback_events == []
     assert audio_events
+    fallback_logs = [r for r in caplog.records if "fallback" in r.getMessage()]
+    assert [(r.levelno, r.getMessage()) for r in fallback_logs] == [
+        (logging.WARNING, "ignoring invalid fallback activation notice")
+    ]
+
+
+def _fallback_log_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("LiveKit Inference TTS:")]
+
+
+async def test_system_default_fallback_logs_warning_with_docs_link(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tts = _make_tts()
+    fallback_events: list[FallbackActivatedEvent] = []
+    logged_before_emit: list[bool] = []
+
+    def _on_fallback(event: FallbackActivatedEvent) -> None:
+        logged_before_emit.append(bool(_fallback_log_records(caplog)))
+        fallback_events.append(event)
+
+    tts.on("fallback_activated", _on_fallback)
+
+    notice = _fallback_notice(fallback_type="system_default", cause="timeout")
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        audio_events = await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+
+    assert audio_events
+    assert fallback_events == [
+        FallbackActivatedEvent(
+            session_id="s",
+            fallback_type="system_default",
+            provider="deepgram",
+            model="deepgram/aura-2",
+            voice="asteria",
+            cause="timeout",
+        )
+    ]
+    assert logged_before_emit == [True]
+
+    records = _fallback_log_records(caplog)
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    message = record.getMessage()
+    assert "(deepgram/aura-2, cause: timeout)" in message
+    assert "deepgram/deepgram" not in message
+    assert "cause: timeout" in message
+    assert "https://docs.livekit.io/agents/logic/fallback-strategies/#inference" in message
+    assert record.session_id == "s"  # type: ignore[attr-defined]
+    assert record.provider == "deepgram"  # type: ignore[attr-defined]
+    assert record.model == "deepgram/aura-2"  # type: ignore[attr-defined]
+    assert record.voice == "asteria"  # type: ignore[attr-defined]
+    assert record.cause == "timeout"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("fallback_type", ["fallback", "future_type"])
+async def test_fallback_logs_info_without_docs_link(
+    fallback_type: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tts = _make_tts()
+    fallback_events: list[FallbackActivatedEvent] = []
+    tts.on("fallback_activated", fallback_events.append)
+
+    notice = _fallback_notice(fallback_type=fallback_type)
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        await _synthesize(tts, [notice, _AUDIO, {"type": "done"}], "hello")
+
+    assert len(fallback_events) == 1
+    records = _fallback_log_records(caplog)
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (
+            logging.INFO,
+            "LiveKit Inference TTS: fallback model deepgram/aura-2 is serving "
+            "this turn (cause: provider_error).",
+        )
+    ]
+    assert "http" not in records[0].getMessage()
 
 
 async def test_unknown_gateway_message_remains_harmless() -> None:

@@ -78,6 +78,7 @@ def _new_stream(
     stream._event_ch = _EventSink()
     stream._speaking = False
     stream._final_alternatives = []
+    stream._preflight_candidate = None
     stream._vad = None
     stream._reconnect_event = asyncio.Event()
     stream._stt = elevenlabs_stt.STT(api_key="test-key", model="scribe_v2_realtime")
@@ -375,6 +376,32 @@ async def test_commit_strategy_controls_connection_and_manual_flush(
     assert instance.capabilities.manual_flush is (expected == "manual")
 
 
+@pytest.mark.parametrize(
+    ("model", "strategy", "timestamp_options", "expected"),
+    [
+        ("scribe_v3_live", "turn_prediction", {}, True),
+        ("scribe_v3_live", "turn_prediction", {"include_timestamps": False}, False),
+        ("scribe_v3_live", "vad", {}, False),
+        ("scribe_v3_live", "manual", {}, False),
+        ("scribe_v2_realtime", "vad", {}, False),
+        ("scribe_v2_realtime", "vad", {"include_timestamps": True}, True),
+    ],
+)
+async def test_timestamp_setting_controls_connection_and_alignment(
+    model, strategy, timestamp_options, expected
+) -> None:
+    instance = elevenlabs_stt.STT(
+        api_key="test-key", model=model, commit_strategy=strategy, **timestamp_options
+    )
+    stream = _new_stream()
+    stream._opts = instance._opts
+
+    query = URL(await _connect_ws_url(stream)).query
+
+    assert query.get("include_timestamps") == ("true" if expected else None)
+    assert instance.capabilities.aligned_transcript == ("word" if expected else False)
+
+
 async def test_turn_prediction_passes_vad_fallback_options() -> None:
     options = {
         "vad_silence_threshold_secs": 2.0,
@@ -400,6 +427,30 @@ def test_turn_prediction_rejects_unsupported_models(model: str) -> None:
         instance.update_options(commit_strategy="turn_prediction", server_vad={})
     assert instance._opts.commit_strategy is NOT_GIVEN
     assert instance._opts.server_vad is NOT_GIVEN
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1, 0.9, 1.0, float("nan")])
+def test_preflight_threshold_must_be_below_turn_end_threshold(threshold: float) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold must be greater than 0"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy="turn_prediction",
+            preflight_threshold=threshold,
+        )
+
+
+@pytest.mark.parametrize("strategy", ["manual", "vad"])
+def test_preflight_threshold_requires_turn_prediction(
+    strategy: elevenlabs_stt.CommitStrategy,
+) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold requires commit_strategy"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy=strategy,
+            preflight_threshold=0.7,
+        )
 
 
 @pytest.mark.parametrize("include_timestamps", [False, True])
@@ -850,6 +901,51 @@ def _live_stream(
     # patched before the _run task gets its first tick, so no real socket is opened
     stream._connect_ws = _fake_connect  # type: ignore[method-assign]
     return stream
+
+
+@pytest.mark.virtual_time
+async def test_opt_in_preflight_follows_probability_and_transcript_changes() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws, model="scribe_v3_live", commit_strategy="turn_prediction", preflight_threshold=0.7
+    )
+    try:
+        for text, probability in (
+            ("hello", 0.69),
+            ("", 0.95),
+            ("hello", 0.7),
+            ("hello", 0.8),
+            ("hello", 0.6),
+            ("hello", 0.8),
+            ("hello there", 0.83),
+            ("hello there", 0.85),
+        ):
+            ws.received.put_nowait({**_partial_transcript(text), "turn_probability": probability})
+        ws.received.put_nowait(_committed_transcript("hello there"))
+        ws.received.put_nowait(_committed_transcript("hello there", with_timestamps=True))
+        ws.received.put_nowait({**_partial_transcript("hello there"), "turn_probability": 0.8})
+
+        events = [await asyncio.wait_for(anext(stream), timeout=1) for _ in range(10)]
+        event_type = stt.SpeechEventType
+        assert [event.type for event in events] == [
+            event_type.START_OF_SPEECH,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+            event_type.FINAL_TRANSCRIPT,
+            event_type.END_OF_SPEECH,
+            event_type.START_OF_SPEECH,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+        ]
+        assert [
+            event.alternatives[0].text
+            for event in events
+            if event.type == event_type.PREFLIGHT_TRANSCRIPT
+        ] == ["hello", "hello there", "hello there"]
+    finally:
+        await stream.aclose()
 
 
 # Scribe rejects a commit with less audio than this since the previous one
@@ -1389,6 +1485,7 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         await _wait_until(lambda: bool(ws.sent))
         if after_commit:
             ws.received.put_nowait(_committed_transcript("Tell me a story."))
+            ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
             await _wait_until(
                 lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
             )
@@ -1408,8 +1505,9 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         ]
         assert events[-1].alternatives == []
 
-        ws.received.put_nowait(_committed_transcript(""))
-        ws.received.put_nowait(_committed_transcript("Next real turn"))
+        for text in ("", "Next real turn"):
+            ws.received.put_nowait(_committed_transcript(text))
+            ws.received.put_nowait(_committed_transcript(text, with_timestamps=True))
         await _wait_until(
             lambda: any(
                 event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -1584,6 +1682,10 @@ async def test_reconnect_balances_old_turn_before_new_partial(
         )
         if old_final_delivered:
             sockets[0].received.put_nowait(_committed_transcript("old turn"))
+            if commit_strategy == "turn_prediction":
+                sockets[0].received.put_nowait(
+                    _committed_transcript("old turn", with_timestamps=True)
+                )
             await _wait_until(
                 lambda: bool(events) and events[-1].type != stt.SpeechEventType.INTERIM_TRANSCRIPT
             )
@@ -1636,6 +1738,34 @@ def _forced_commit_stream(**kwargs) -> elevenlabs_stt.SpeechStream:
     stream._turn_detection._audio_duration_since_commit = 35.3
     stream._process_stream_event({**_partial_transcript("still speaking"), "turn_probability": 0.0})
     return stream
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("probability", [0.69, 0.8])
+async def test_preflight_waits_for_previous_segment_final(probability: float) -> None:
+    stream = _forced_commit_stream(include_timestamps=True)
+    stream.start_time_offset = 7.0
+    stream._opts.preflight_threshold = 0.7
+    try:
+        stream._process_stream_event(_committed_transcript("still speaking"))
+        stream._process_stream_event(
+            {**_partial_transcript("and continuing"), "turn_probability": probability}
+        )
+        assert stream._event_ch.events[-1].type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+
+        stream._process_stream_event(_committed_transcript("still speaking", with_timestamps=True))
+
+        events = stream._event_ch.events
+        if probability < 0.7:
+            assert events[-1].type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        else:
+            assert events[-2].type == stt.SpeechEventType.FINAL_TRANSCRIPT
+            assert events[-1].type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT
+            candidate = events[-1].alternatives[0]
+            assert candidate.text == "and continuing"
+            assert candidate.start_time == candidate.end_time == 0.0
+    finally:
+        await stream._turn_detection.aclose()
 
 
 @pytest.mark.virtual_time
@@ -2088,7 +2218,8 @@ def test_provider_error_content_stays_in_pii_attributes(
     assert exc.value.__suppress_context__
     assert len(caplog.records) == 1
     record = caplog.records[0]
-    assert record.getMessage() == f"ElevenLabs STT error [{message_type}]"
+    assert record.getMessage() == "ElevenLabs STT returned an error"
+    assert record.__dict__["message_type"] == message_type
     assert record.__dict__["lk.pii.data"] == payload
     assert record.exc_info is None
 
