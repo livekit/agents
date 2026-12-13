@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from collections.abc import Iterator
 from typing import Any
 
@@ -1062,3 +1064,139 @@ async def test_say_in_tool_after_awaited_inline_task_answers_last_turn() -> None
     _assert_answers(question, book)
     assert confirmation.text_content == "booked for a@b.com"
     _assert_answers(confirmation, email)
+
+
+async def test_consecutive_hook_handoffs_do_not_retain_closed_activities() -> None:
+    """Consecutive on_user_turn_completed handoffs must not retain closed activities via task context."""
+    from livekit.agents.voice.agent_activity import (
+        AgentActivity,
+        _AgentActivityContextVar,
+        _OnEnterContextVar,
+        _SpeechHandleContextVar,
+        _UserTurnContextVar,
+    )
+    from livekit.agents.voice.transcription.synchronizer import _SyncedAudioOutput
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeSTT
+
+    activity_refs: list[weakref.ref[AgentActivity]] = []
+    stopped_times: list[float] = []
+
+    class AgentD(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="agent d")
+
+        async def on_enter(self) -> None:
+            self.session.say("hello from D")
+
+    class AgentC(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="agent c")
+
+        async def on_enter(self) -> None:
+            assert self._activity is not None
+            activity_refs.append(weakref.ref(self._activity))
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            stopped_times.append(new_message.metrics["stopped_speaking_at"])
+            self.session.update_agent(AgentD())
+            raise StopResponse()
+
+    class AgentB(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="agent b")
+
+        async def on_enter(self) -> None:
+            assert self._activity is not None
+            activity_refs.append(weakref.ref(self._activity))
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            stopped_times.append(new_message.metrics["stopped_speaking_at"])
+            self.session.update_agent(AgentC())
+            raise StopResponse()
+
+    class AgentA(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="agent a")
+
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: ChatMessage
+        ) -> None:
+            stopped_times.append(new_message.metrics["stopped_speaking_at"])
+            self.session.update_agent(AgentB())
+            raise StopResponse()
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.0, "to b")
+    actions.add_user_speech(5.0, 6.5, "to c")
+    actions.add_user_speech(9.5, 11.0, "to d")
+    actions.add_tts(0.5, input="hello from D")
+
+    session = create_session(
+        actions,
+        turn_handling={"preemptive_generation": {"enabled": False}},
+    )
+    transcription_sync = (
+        session.output.audio._synchronizer
+        if isinstance(session.output.audio, _SyncedAudioOutput)
+        else None
+    )
+    events: list = []
+    session.on("conversation_item_added", events.append)
+
+    try:
+        await session.start(AgentA())
+        audio_input = session.input.audio
+        assert isinstance(audio_input, FakeAudioInput)
+        audio_input.push(0.1)
+
+        stt = session.stt
+        assert isinstance(stt, FakeSTT)
+        await stt.fake_user_speeches_done
+        await asyncio.sleep(3.0)
+
+        assert session._update_activity_atask is not None
+        await session._update_activity_atask
+        assert session._activity is not None
+        assert isinstance(session._activity.agent, AgentD)
+        assert session._activity._on_enter_task is not None
+        await session._activity._on_enter_task
+        assert session._pending_hook_turn is None
+
+        # Verify context vars were cleared before creating transition and on_enter tasks
+        if hasattr(session._activity._on_enter_task, "get_context"):
+            on_enter_ctx = session._activity._on_enter_task.get_context()
+            assert on_enter_ctx.get(_UserTurnContextVar) is None
+            assert on_enter_ctx.get(_OnEnterContextVar) is None
+            assert on_enter_ctx.get(_SpeechHandleContextVar) is None
+
+            transition_ctx = session._update_activity_atask.get_context()
+            assert transition_ctx.get(_UserTurnContextVar) is None
+            assert transition_ctx.get(_OnEnterContextVar) is None
+            assert transition_ctx.get(_AgentActivityContextVar) is None
+            assert transition_ctx.get(_SpeechHandleContextVar) is None
+
+        # While session is still running on AgentD, both closed activities B and C must be collectible
+        assert len(activity_refs) == 2
+        gc.collect()
+        assert activity_refs[0]() is None, "closed AgentB activity was retained after hook handoff"
+        assert activity_refs[1]() is None, "closed AgentC activity was retained after hook handoff"
+
+        # Verify handoff e2e_latency reporting still works through session._unanswered_user_metrics
+        (reply,) = [
+            ev.item for ev in events if ev.item.type == "message" and ev.item.role == "assistant"
+        ]
+        assert reply.text_content == "hello from D"
+        assert len(stopped_times) == 3
+        assert reply.metrics["e2e_latency"] == pytest.approx(
+            reply.metrics["started_speaking_at"] - stopped_times[-1]
+        )
+    finally:
+        await session.aclose()
+        if transcription_sync is not None:
+            await transcription_sync.aclose()

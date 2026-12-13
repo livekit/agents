@@ -135,8 +135,12 @@ if TYPE_CHECKING:
     from .agent_session import AgentSession, ExpressiveOptions
 
 
-_AgentActivityContextVar = contextvars.ContextVar["AgentActivity"]("agents_activity")
-_SpeechHandleContextVar = contextvars.ContextVar["SpeechHandle"]("agents_speech_handle")
+_AgentActivityContextVar = contextvars.ContextVar["AgentActivity | None"](
+    "agents_activity", default=None
+)
+_SpeechHandleContextVar = contextvars.ContextVar["SpeechHandle | None"](
+    "agents_speech_handle", default=None
+)
 _IdleHoldContextVar = contextvars.ContextVar[bool]("agents_idle_hold", default=False)
 
 # what the LLM does after direct tool calls that return no result, see _generate_reply
@@ -212,7 +216,7 @@ _OnEnterContextVar = contextvars.ContextVar["_OnEnterData | None"]("agents_activ
 @dataclass
 class _PendingUserTurn:
     session: AgentSession
-    activity: AgentActivity
+    activity_ref: weakref.ref[AgentActivity]
     metrics: llm.MetricsReport
     # True when this turn was published to session._unanswered_user_metrics
     # (inside a pipeline reply step), so claims check and clear that slot too.
@@ -1160,19 +1164,28 @@ class AgentActivity(RecognitionHooks):
                     entered_on = self._session._unanswered_user_metrics
                     try:
                         tk = _OnEnterContextVar.set(data)
-                        user_turn_tk = _UserTurnContextVar.set(None)
                         await self._agent.on_enter()
                     finally:
-                        _UserTurnContextVar.reset(user_turn_tk)
                         _OnEnterContextVar.reset(tk)
                         # an on_enter that returns without speaking has declined the turn;
                         # speeches it created already took their copy
                         if self._session._unanswered_user_metrics is entered_on:
                             self._session._unanswered_user_metrics = None
 
-                self._on_enter_task = task = self._create_speech_task(
-                    _traceable_on_enter(), name="AgentTask_on_enter"
-                )
+                # clear before creating the task so its copied context never retains an
+                # outgoing turn, speech handle, or on_enter marker (resetting inside the
+                # task would restore the inherited value)
+                speech_tk = _SpeechHandleContextVar.set(None)
+                on_enter_tk = _OnEnterContextVar.set(None)
+                user_turn_tk = _UserTurnContextVar.set(None)
+                try:
+                    self._on_enter_task = task = self._create_speech_task(
+                        _traceable_on_enter(), name="AgentTask_on_enter"
+                    )
+                finally:
+                    _UserTurnContextVar.reset(user_turn_tk)
+                    _OnEnterContextVar.reset(on_enter_tk)
+                    _SpeechHandleContextVar.reset(speech_tk)
                 _set_activity_task_info(task, inline_task=True)
             finally:
                 start_span.end()
@@ -1318,7 +1331,10 @@ class AgentActivity(RecognitionHooks):
     async def _start_session(self, *, reuse_resources: _ReusableResources | None = None) -> None:
         assert self._lock.locked(), "_start_session should only be used when locked."
 
-        # session-long tasks must not inherit the on_enter or user-turn marker of whoever started this activity
+        # session-long tasks must not inherit the on_enter, user-turn, or previous activity
+        # markers of whoever started this activity
+        activity_tk = _AgentActivityContextVar.set(None)
+        speech_tk = _SpeechHandleContextVar.set(None)
         tk = _OnEnterContextVar.set(None)
         user_turn_tk = _UserTurnContextVar.set(None)
         try:
@@ -1326,6 +1342,8 @@ class AgentActivity(RecognitionHooks):
         finally:
             _UserTurnContextVar.reset(user_turn_tk)
             _OnEnterContextVar.reset(tk)
+            _SpeechHandleContextVar.reset(speech_tk)
+            _AgentActivityContextVar.reset(activity_tk)
 
     async def _start_session_impl(
         self, *, reuse_resources: _ReusableResources | None = None
@@ -1817,6 +1835,11 @@ class AgentActivity(RecognitionHooks):
 
             # on_exit_task should be awaited in `drain`
             self._on_exit_task = None
+            if (
+                pending_hook_turn := self._session._pending_hook_turn
+            ) is not None and pending_hook_turn.activity_ref() is self:
+                pending_hook_turn.claimed = True
+                self._session._pending_hook_turn = None
 
             # cancel cancellable tools and await the rest before teardown
             await self._tool_executor.drain()
@@ -3555,7 +3578,9 @@ class AgentActivity(RecognitionHooks):
         temp_mutable_chat_ctx = self._agent.chat_ctx.copy()
         if (prev_hook_turn := self._session._pending_hook_turn) is not None:
             prev_hook_turn.claimed = True
-        hook_turn = _PendingUserTurn(session=self._session, activity=self, metrics=metrics_report)
+        hook_turn = _PendingUserTurn(
+            session=self._session, activity_ref=weakref.ref(self), metrics=metrics_report
+        )
         self._session._pending_hook_turn = hook_turn
         start_time = time.perf_counter()
         # user code that gates the reply; without a span a slow hook is an unexplained gap
@@ -3599,12 +3624,16 @@ class AgentActivity(RecognitionHooks):
                 return
             finally:
                 _UserTurnContextVar.reset(turn_tk)
+                if hook_turn.claimed and self._session._pending_hook_turn is hook_turn:
+                    self._session._pending_hook_turn = None
                 on_user_turn_completed_delay = time.perf_counter() - start_time
                 metrics_report["on_user_turn_completed_delay"] = on_user_turn_completed_delay
 
         hook_claimed = hook_turn.claimed
         # control moves to the normal reply; tasks spawned by the hook can no longer claim it
         hook_turn.claimed = True
+        if self._session._pending_hook_turn is hook_turn:
+            self._session._pending_hook_turn = None
         if hook_claimed and isinstance(self.llm, llm.RealtimeModel):
             self._session._unanswered_user_metrics = None
 
@@ -4333,7 +4362,7 @@ class AgentActivity(RecognitionHooks):
         if (
             turn_data is None
             or turn_data.session != self._session
-            or turn_data.activity is not self
+            or turn_data.activity_ref() is not self
             or turn_data.ended
         ):
             return None, None
@@ -4775,7 +4804,7 @@ class AgentActivity(RecognitionHooks):
         reply_turn: _PendingUserTurn | None = (
             _PendingUserTurn(
                 session=self._session,
-                activity=self,
+                activity_ref=weakref.ref(self),
                 metrics=user_metrics,
                 session_tracked=self._session._unanswered_user_metrics is user_metrics,
             )
