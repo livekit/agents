@@ -49,7 +49,7 @@ class IVRActivity:
         self._loop_detector.add_chunk(ev.transcript)
 
         if self._loop_detector.check_loop_detection():
-            logger.debug("IVRActivity: speech loop detected; sending notification")
+            logger.debug("detected a speech loop in the IVR; sending a notification")
 
             self._session.generate_reply(allow_interruptions=False)
             self._loop_detector.reset()
@@ -80,7 +80,7 @@ class IVRActivity:
         return is_user_silent and is_agent_silent
 
     async def _on_silence_detected(self) -> None:
-        logger.debug("IVRActivity: silence detected; sending notification")
+        logger.debug("detected silence in the IVR; sending a notification")
         self._session.generate_reply()
 
     async def aclose(self) -> None:

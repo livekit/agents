@@ -12,6 +12,7 @@ OpenAIRealtimeModels = Literal[
 GoogleRealtimeModels = Literal[
     "google/gemini-3.8-live",
     "google/gemini-3.8-live-extended-thinking",
+    "google/gemini-4-live",
     "google/gemini-live",
 ]
 
@@ -21,11 +22,19 @@ XAIRealtimeModels = Literal[
     "xai/grok-voice-3.0",
 ]
 
-RealtimeModels = OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels
+RimeRealtimeModels = Literal["rime/prism"]
+
+RealtimeModels = (
+    OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels | RimeRealtimeModels
+)
 
 OpenAIDuplexModels = Literal["openai/gpt-live-1"]
 
 DuplexModels = OpenAIDuplexModels
+
+GoogleTranslationModels = Literal["google/gemini-4-live-translate"]
+
+TranslationModels = GoogleTranslationModels
 
 # retired ids the gateway still accepts; they stay realtime so llm="..." keeps working
 DEPRECATED_REALTIME_MODELS: dict[str, str] = {
@@ -38,6 +47,7 @@ _REALTIME_MODEL_IDS: frozenset[str] = frozenset(
     model for literal in get_args(RealtimeModels) for model in get_args(literal)
 ) | frozenset(DEPRECATED_REALTIME_MODELS)
 _DUPLEX_MODEL_IDS: frozenset[str] = frozenset(get_args(DuplexModels))
+_TRANSLATION_MODEL_IDS: frozenset[str] = frozenset(get_args(TranslationModels))
 
 
 def is_realtime_model(model: str) -> bool:
@@ -56,3 +66,11 @@ def is_duplex_model(model: str) -> bool:
     Only the models listed in ``DuplexModels`` count, as with :func:`is_realtime_model`.
     """
     return model in _DUPLEX_MODEL_IDS
+
+
+def is_translation_model(model: str) -> bool:
+    """Whether a LiveKit Inference model string names a speech-to-speech translation model.
+
+    Only the models listed in ``TranslationModels`` count, as with :func:`is_realtime_model`.
+    """
+    return model in _TRANSLATION_MODEL_IDS

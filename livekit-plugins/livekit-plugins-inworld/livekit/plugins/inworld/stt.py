@@ -20,7 +20,6 @@ import json
 import os
 import weakref
 from dataclasses import dataclass
-from typing import Any
 
 import aiohttp
 
@@ -227,6 +226,7 @@ class SpeechStream(stt.SpeechStream):
         self._stt: STT = stt
         self._language = language
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._drain_started = asyncio.Event()
         self._reconnect_event = asyncio.Event()
         self._speaking = False
         self._request_id = ""
@@ -248,6 +248,7 @@ class SpeechStream(stt.SpeechStream):
             "sampleRateHertz": opts.sample_rate,
             "numberOfChannels": opts.num_channels,
             "language": self._language,
+            "includeWordTimestamps": True,
         }
 
         if opts.enable_voice_profile:
@@ -275,6 +276,7 @@ class SpeechStream(stt.SpeechStream):
             self._ensure_session().ws_connect(
                 ws_url,
                 headers={"Authorization": self._stt._authorization},
+                autoping=False,
             ),
             timeout=self._conn_options.timeout,
         )
@@ -288,47 +290,31 @@ class SpeechStream(stt.SpeechStream):
         while True:
             try:
                 ws = await self._connect_ws()
+                self._input_ch.restart_provider_clock()
                 self._ws = ws
+                self._drain_started.clear()
 
-                tasks = [
+                reconnect = await self._run_connection_tasks(
                     asyncio.create_task(self._send_audio_task()),
                     asyncio.create_task(self._recv_messages_task()),
-                ]
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
+                    reconnect=self._reconnect_event,
+                    drain_started=self._drain_started,
+                )
+                if not reconnect:
+                    break
+                self._reconnect_event.clear()
 
-                tasks_group: asyncio.Future[Any] = asyncio.gather(*tasks)
-                try:
-                    done, _ = await asyncio.wait(
-                        [tasks_group, wait_reconnect_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-
-                    for task in done:
-                        if task != wait_reconnect_task:
-                            task.result()
-
-                    if wait_reconnect_task not in done:
-                        break
-
-                    self._reconnect_event.clear()
-                finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect_task)
-                    tasks_group.cancel()
-                    tasks_group.exception()
-
+            except APIConnectionError:
+                raise
             except asyncio.TimeoutError as e:
-                logger.error(f"Timeout during Inworld STT connection: {e}")
                 raise APITimeoutError("Timeout connecting to Inworld STT API") from e
             except aiohttp.ClientResponseError as e:
-                logger.error(f"Inworld STT status error: {e.status} {e.message}")
                 raise APIStatusError(
                     message=e.message, status_code=e.status, request_id=None, body=None
                 ) from e
             except aiohttp.ClientError as e:
-                logger.error(f"Inworld STT connection error: {e}")
                 raise APIConnectionError(f"Inworld STT connection error: {e}") from e
             except Exception as e:
-                logger.exception(f"Unexpected error in Inworld STT: {e}")
                 raise APIConnectionError(f"Unexpected error: {e}") from e
             finally:
                 if self._ws is not None:
@@ -342,11 +328,13 @@ class SpeechStream(stt.SpeechStream):
         async for data in self._input_ch:
             if isinstance(data, self._FlushSentinel):
                 self._audio_duration_collector.flush()
+                # closeStream finalizes the last turn itself.
+                if self._input_ch.closed and self._input_ch.empty():
+                    continue
                 try:
                     await self._ws.send_str(json.dumps({"endTurn": {}}))
                 except Exception as e:
-                    logger.error(f"Error sending endTurn: {e}")
-                    break
+                    raise APIConnectionError("Inworld STT connection closed unexpectedly") from e
             elif isinstance(data, rtc.AudioFrame):
                 self._audio_duration_collector.push(data.duration)
                 pcm_bytes = data.data.tobytes()
@@ -354,16 +342,16 @@ class SpeechStream(stt.SpeechStream):
                 try:
                     await self._ws.send_str(json.dumps({"audioChunk": {"content": audio_b64}}))
                 except Exception as e:
-                    logger.error(f"Error sending audio chunk: {e}")
-                    break
+                    raise APIConnectionError("Inworld STT connection closed unexpectedly") from e
 
         self._audio_duration_collector.flush()
         # Input channel closed — tell the server to close the stream
         if self._ws:
+            self._drain_started.set()
             try:
                 await self._ws.send_str(json.dumps({"closeStream": {}}))
-            except Exception:
-                pass
+            except (aiohttp.ClientError, ConnectionError) as e:
+                raise APIConnectionError("Inworld STT connection closed unexpectedly") from e
 
     def _on_audio_duration_report(self, duration: float) -> None:
         self._event_ch.send_nowait(
@@ -379,29 +367,23 @@ class SpeechStream(stt.SpeechStream):
         if not self._ws:
             return
 
-        try:
-            async for msg in self._ws:
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    try:
-                        data = json.loads(msg.data)
-                    except json.JSONDecodeError:
-                        continue
-                    self._process_stream_event(data)
-                elif msg.type in (
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSING,
-                ):
+        async for msg in utils.aio.WebSocketMonitor(
+            self._ws, liveness_timeout=self._conn_options.liveness_timeout
+        ):
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                except json.JSONDecodeError as e:
+                    logger.debug("failed to parse Inworld STT message; skipping it", exc_info=e)
+                    continue
+                self._process_stream_event(data)
+                result = data.get("result", {})
+                # After closeStream the live service sends the last finals, then usage,
+                # and keeps the socket open, so usage ends the stream.
+                if self._drain_started.is_set() and "usage" in result:
                     return
-                elif msg.type == aiohttp.WSMsgType.ERROR:
-                    logger.error(f"Inworld STT WebSocket error: {self._ws.exception()}")
-                    return
-        except aiohttp.ClientError as e:
-            logger.error(f"WebSocket error while receiving: {e}")
-            raise
-        except Exception as e:
-            logger.error(f"Unexpected error receiving messages: {e}")
-            raise
+                if "speechStarted" in result or "transcription" in result:
+                    self._mark_provider_progress()
 
     def _process_stream_event(self, data: dict) -> None:
         result = data.get("result", {})
@@ -423,6 +405,8 @@ class SpeechStream(stt.SpeechStream):
         text = t.get("transcript", "")
         is_final = t.get("isFinal", False)
         voice_profile = t.get("voiceProfile")
+        words = t.get("wordTimestamps") or []
+        end_time = words[-1].get("endTimeMs", 0) / 1000 if words else 0.0
 
         # An empty-text final (VAD false positive, unrecognizable noise) must still
         # reach the END_OF_SPEECH emission below — otherwise _speaking stays True
@@ -439,7 +423,10 @@ class SpeechStream(stt.SpeechStream):
             if voice_profile:
                 metadata = {"voice_profile": voice_profile}
                 if is_final:
-                    logger.info(f"Inworld voice profile: {voice_profile}")
+                    logger.debug(
+                        "received an Inworld voice profile",
+                        extra={"lk.pii.voice_profile": voice_profile},
+                    )
 
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -450,6 +437,11 @@ class SpeechStream(stt.SpeechStream):
                             text=text,
                             language=LanguageCode(self._language),
                             metadata=metadata,
+                            start_time=words[0].get("startTimeMs", 0) / 1000
+                            + self.start_time_offset
+                            if end_time > 0
+                            else 0.0,
+                            end_time=end_time + self.start_time_offset if end_time > 0 else 0.0,
                         )
                     ],
                 )
@@ -461,5 +453,14 @@ class SpeechStream(stt.SpeechStream):
                 stt.SpeechEvent(
                     type=SpeechEventType.END_OF_SPEECH,
                     request_id=self._request_id,
+                    alternatives=[
+                        stt.SpeechData(
+                            language=LanguageCode(self._language),
+                            text="",
+                            end_time=end_time + self.start_time_offset,
+                        )
+                    ]
+                    if end_time > 0
+                    else [],
                 )
             )

@@ -1439,7 +1439,7 @@ def _print_run_event(
                 metrics_line.append_text(metrics_text)
                 c.console.print(metrics_line)
     else:
-        logger.warning(f"unknown RunEvent type {event.type}")
+        logger.warning("ignored an unknown run event", extra={"event_type": event.type})
 
 
 def _audio_mode(c: AgentsConsole, *, input_device: str | None, output_device: str | None) -> None:
@@ -1888,6 +1888,16 @@ def _build_cli(server: AgentServer) -> typer.Typer:
         if participant_identity is None:
             participant_identity = shortuuid("agent-")
 
+        kwargs: dict = {}
+        if url:
+            kwargs["ws_url"] = url
+        if api_key:
+            kwargs["api_key"] = api_key
+        if api_secret:
+            kwargs["api_secret"] = api_secret
+        if kwargs:
+            server.update_options(**kwargs)
+
         c = AgentsConsole.get_instance()
         _configure_logger(c, log_level.value)
 
@@ -1955,9 +1965,9 @@ def _build_cli(server: AgentServer) -> typer.Typer:
 
         try:
             for plugin in Plugin.registered_plugins:
-                logger.info(f"Downloading files for {plugin.package}")
+                logger.info("downloading plugin files", extra={"plugin_package": plugin.package})
                 plugin.download_files()
-                logger.info(f"Finished downloading files for {plugin.package}")
+                logger.info("downloaded plugin files", extra={"plugin_package": plugin.package})
 
         except CLIError as e:
             c.print(" ")
