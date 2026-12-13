@@ -27,7 +27,6 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
-    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -219,19 +218,20 @@ class SpeechStream(stt.RecognizeStream):
                 timeout=self._conn_options.timeout,
             )
             logger.debug(
-                "RTZR STT WS connected (model=%s, sr=%s, enc=%s, domain=%s, epd=%.2fs, "
-                "noise=%.2f, active=%.2f, itn=%s, disfluency=%s, profanity=%s, punct=%s)",
-                self._opts.model_name,
-                self._opts.sample_rate,
-                self._opts.encoding,
-                self._opts.domain,
-                self._opts.epd_time,
-                self._opts.noise_threshold,
-                self._opts.active_threshold,
-                self._opts.use_itn,
-                self._opts.use_disfluency_filter,
-                self._opts.use_profanity_filter,
-                self._opts.use_punctuation,
+                "connected to RTZR STT WebSocket",
+                extra={
+                    "model": self._opts.model_name,
+                    "sample_rate_hz": self._opts.sample_rate,
+                    "encoding": self._opts.encoding,
+                    "domain": self._opts.domain,
+                    "endpoint_duration_s": self._opts.epd_time,
+                    "noise_threshold": self._opts.noise_threshold,
+                    "active_threshold": self._opts.active_threshold,
+                    "use_itn": self._opts.use_itn,
+                    "use_disfluency_filter": self._opts.use_disfluency_filter,
+                    "use_profanity_filter": self._opts.use_profanity_filter,
+                    "use_punctuation": self._opts.use_punctuation,
+                },
             )
             return ws
         except asyncio.TimeoutError:
@@ -247,51 +247,39 @@ class SpeechStream(stt.RecognizeStream):
             raise APIConnectionError("RTZR API connection failed") from None
 
     async def _run(self) -> None:
-        try:
-            async for data in self._input_ch:
-                if not isinstance(data, rtc.AudioFrame):
-                    continue
-                ws = await self._connect_ws()
+        async for data in self._input_ch:
+            if not isinstance(data, rtc.AudioFrame):
+                continue
+            ws = await self._connect_ws()
+            try:
+                await self._run_connection(ws, data)
+            finally:
+                self._emit_usage_event_if_needed()
                 try:
-                    await self._run_connection(ws, data)
-                finally:
-                    self._emit_usage_event_if_needed()
-                    try:
-                        await asyncio.wait_for(ws.close(), timeout=_RECV_COMPLETION_TIMEOUT)
-                    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
-                        logger.warning(
-                            "RTZR WebSocket cleanup failed",
-                            extra={"error_type": type(error).__name__},
-                        )
-                self._input_ch.restart_provider_clock()
-        except APIError as error:
-            if self._input_ch.closed and self._input_ch.empty():
-                # A retry with exhausted input would hide a missing final response.
-                error.retryable = False
-            raise
+                    await asyncio.wait_for(ws.close(), timeout=_RECV_COMPLETION_TIMEOUT)
+                except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+                    logger.warning(
+                        "RTZR WebSocket cleanup failed",
+                        extra={"error_type": type(error).__name__},
+                    )
+            self._input_ch.restart_provider_clock()
 
     async def _run_connection(
         self, ws: aiohttp.ClientWebSocketResponse, first_frame: rtc.AudioFrame
     ) -> None:
-        send = asyncio.create_task(self._send_audio(ws, first_frame))
-        recv = asyncio.create_task(self._recv_loop(ws))
-        try:
-            done, _ = await asyncio.wait((send, recv), return_when=asyncio.FIRST_COMPLETED)
-            if recv in done:
-                await recv
-                raise APIConnectionError("RTZR WebSocket closed before EOS")
-            await send
+        drain_started = asyncio.Event()
+
+        async def send() -> None:
+            await self._send_audio(ws, first_frame)
+            # RTZR returns the remaining finals and closes the socket after EOS.
+            drain_started.set()
             await ws.send_str("EOS")
-            try:
-                await asyncio.wait_for(recv, timeout=_RECV_COMPLETION_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise APITimeoutError("RTZR final response timed out") from None
-        except (aiohttp.ClientError, OSError):
-            raise APIConnectionError("RTZR WebSocket I/O failed") from None
-        finally:
-            send.cancel()
-            recv.cancel()
-            await asyncio.gather(send, recv, return_exceptions=True)
+
+        await self._run_connection_tasks(
+            asyncio.create_task(send()),
+            asyncio.create_task(self._recv_loop(ws)),
+            drain_started=drain_started,
+        )
 
     async def _send_audio(
         self, ws: aiohttp.ClientWebSocketResponse, first_frame: rtc.AudioFrame

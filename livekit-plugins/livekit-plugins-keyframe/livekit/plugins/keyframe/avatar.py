@@ -198,7 +198,8 @@ class AvatarSession(BaseAvatarSession):
         """
         if emotion not in self._emotions:
             logger.warning(
-                "ignoring emotion %r: this persona renders %s", emotion, ", ".join(self._emotions)
+                "ignored an emotion the persona cannot render",
+                extra={"emotion": emotion, "supported_emotions": ", ".join(self._emotions)},
             )
             return
 

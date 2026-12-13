@@ -480,13 +480,13 @@ class InterruptionStreamBase(ABC):
 
                     retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        "failed to detect interruption, retrying in %ss: %s",
-                        retry_interval,
-                        e,
+                        "failed to detect interruption; retrying",
                         extra={
                             "model": self._model._label,
                             "attempt": self._num_retries,
+                            "retry_interval_s": retry_interval,
                         },
+                        exc_info=e,
                     )
                     await asyncio.sleep(retry_interval)
 
@@ -863,8 +863,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                     )
 
                 if ws_msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning(
-                        "unexpected LiveKit Adaptive Interruption message type %s", ws_msg.type
+                    logger.debug(
+                        "ignored an unexpected adaptive interruption message",
+                        extra={"message_type": ws_msg.type},
                     )
                     continue
 
@@ -970,9 +971,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                             status_code=msg.code,
                         )
                     case _:
-                        logger.warning(
-                            "received unexpected message from LiveKit Adaptive Interruption: %s",
-                            data,
+                        logger.debug(
+                            "ignored an unexpected adaptive interruption message",
+                            extra={"lk.pii.event": data},
                         )
 
         ws: aiohttp.ClientWebSocketResponse | None = None

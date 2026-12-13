@@ -32,6 +32,7 @@ class _ProcOpts:
     ping_interval: float
     high_ping_threshold: float
     http_proxy: str | None
+    http_proxy_from_env: bool
 
 
 class ThreadJobExecutor:
@@ -50,6 +51,7 @@ class ThreadJobExecutor:
         high_ping_threshold: float,
         http_proxy: str | None,
         loop: asyncio.AbstractEventLoop,
+        http_proxy_from_env: bool = False,
         on_join_timing: Callable[[agent.JobJoinTiming], None] | None = None,
         create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
         | None = None,
@@ -66,6 +68,7 @@ class ThreadJobExecutor:
             ping_interval=ping_interval,
             high_ping_threshold=high_ping_threshold,
             http_proxy=http_proxy,
+            http_proxy_from_env=http_proxy_from_env,
         )
 
         self._user_args: Any | None = None
@@ -182,7 +185,11 @@ class ThreadJobExecutor:
 
     async def initialize(self) -> None:
         await channel.asend_message(
-            self._pch, proto.InitializeRequest(http_proxy=self._opts.http_proxy or "")
+            self._pch,
+            proto.InitializeRequest(
+                http_proxy=self._opts.http_proxy or "",
+                http_proxy_from_env=self._opts.http_proxy_from_env,
+            ),
         )
 
         try:
@@ -239,7 +246,7 @@ class ThreadJobExecutor:
                     asyncio.shield(self._main_atask), timeout=self._opts.close_timeout
                 )
         except asyncio.TimeoutError:
-            logger.error("job shutdown is taking too much time..", extra=self.logging_extra())
+            logger.error("job shutdown is taking too much time", extra=self.logging_extra())
 
         async with self._lock:
             if self._main_atask:
