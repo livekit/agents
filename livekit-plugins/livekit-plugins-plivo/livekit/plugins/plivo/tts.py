@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import json
 import os
 import time
@@ -54,14 +55,13 @@ _T = TypeVar("_T")
 
 
 async def _open_within(
-    seconds: float, opening: Awaitable[_T], release: Callable[[_T], object]
+    seconds: float, opening: Callable[[], Awaitable[_T]], release: Callable[[_T], object]
 ) -> _T:
-    """Await `opening` for at most `seconds`; release what it opens too late."""
+    """Await `opening()` for at most `seconds`; release what it opens too late."""
     # not wait_for: on Python 3.10 it can turn the caller's own cancel into a timeout
-    task = asyncio.ensure_future(opening)
-    if seconds <= 0:  # as in wait_for: `opening` never starts, so nothing is sent
-        task.cancel()
+    if seconds <= 0:
         raise asyncio.TimeoutError
+    task = asyncio.ensure_future(opening())
     done: set[asyncio.Future[_T]] = set()
     try:
         done, _ = await asyncio.wait((task,), timeout=seconds)
@@ -304,7 +304,7 @@ class TTS(tts.TTS):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         lock = self._connection_lock
-        await _open_within(timeout, lock.acquire(), lambda _: lock.release())
+        await _open_within(timeout, lock.acquire, lambda _: lock.release())
         try:
             if self._connection and self._connection.is_current:
                 return self._connection, 0.0, True
@@ -314,8 +314,12 @@ class TTS(tts.TTS):
             started = time.perf_counter()
             url = f"{self._tts_url.replace('http', 'ws', 1)}/Realtime"
             # _Connection answers pings, which count as messages, and closes within CLOSE_TIMEOUT
-            opening = self._ensure_session().ws_connect(
-                url, headers=self._headers, autoping=False, autoclose=False
+            opening = functools.partial(
+                self._ensure_session().ws_connect,
+                url,
+                headers=self._headers,
+                autoping=False,
+                autoclose=False,
             )
             ws = await _open_within(deadline - loop.time(), opening, _abort)
             api_id = ws._response.headers.get("api-id")
@@ -396,7 +400,8 @@ class ChunkedStream(tts.ChunkedStream):
         # no total timeout: a long text streams for longer. The open and each read are timed
         timeout = self._conn_options.timeout
         with _api_errors():
-            request = self._tts._ensure_session().post(
+            request = functools.partial(
+                self._tts._ensure_session().post,
                 self._tts._tts_url,
                 headers=self._tts._headers,
                 json={**self._opts.request_fields(streaming=False), "text": self._input_text},
@@ -406,7 +411,8 @@ class ChunkedStream(tts.ChunkedStream):
             # not `async with resp`, and resp.text() in a task: on 3.10 their wait drops a cancel
             try:
                 if resp.status != 200:
-                    body = await _open_within(timeout, resp.text(errors="replace"), lambda _: None)
+                    text = functools.partial(resp.text, errors="replace")
+                    body = await _open_within(timeout, text, lambda _: None)
                     raise APIStatusError(
                         "Plivo error",
                         status_code=resp.status,

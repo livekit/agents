@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import sys
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
@@ -590,6 +591,20 @@ async def test_timeout_covers_a_prewarm(tts, session, timeout):
     assert asyncio.get_running_loop().time() - started == pytest.approx(timeout, abs=0.01)
     await asyncio.sleep(10)
     assert session.sockets and all(ws.aborted.is_set() for ws in session.sockets)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks are Python 3.12+")
+async def test_timeout_zero_takes_no_lock_with_eager_tasks(tts, session):
+    stream = _stream(tts, "Hi.", timeout=0)
+    loop = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        stream.end_input()
+        with pytest.raises(APITimeoutError):
+            await _spoken(stream)
+    finally:
+        loop.set_task_factory(None)
+    assert await _speak(tts, "Hello.") == "Hello."
 
 
 async def test_timeout_zero_sends_nothing(tts, session):
