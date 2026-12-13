@@ -144,7 +144,10 @@ class STT(stt.STT):
             server: NVIDIA Speech gRPC endpoint.
             use_ssl: Whether to use TLS for the gRPC connection.
             api_key: NVIDIA API key. When omitted, reads ``NVIDIA_API_KEY``.
-            enable_diarization: Whether to request speaker diarization.
+            enable_diarization: Whether to request speaker diarization. Final results
+                then set ``speaker_id`` (for example ``"S1"``) on every word in
+                ``SpeechData.words``. ``SpeechData.speaker_id`` holds the label that
+                most words share.
             max_speaker_count: Maximum expected speakers when diarization is enabled.
             interim_results: Whether streaming recognition emits interim transcripts.
             profanity_filter: Whether to mask profane words in transcripts.
@@ -832,20 +835,24 @@ def _combine_result_alternatives(
     if words:
         start_time = _time_offset_seconds(getattr(words[0], "start_time", 0)) + start_time_offset
         end_time = _time_offset_seconds(getattr(words[-1], "end_time", 0)) + start_time_offset
+        speaker_tags = (
+            [getattr(word, "speaker_tag", 0) for word in words]
+            if enable_diarization and is_final
+            else None
+        )
         timed_words = [
             TimedString(
                 text=getattr(word, "word", ""),
                 start_time=_time_offset_seconds(getattr(word, "start_time", 0)) + start_time_offset,
                 end_time=_time_offset_seconds(getattr(word, "end_time", 0)) + start_time_offset,
+                speaker_id=f"S{speaker_tags[i]}" if speaker_tags else None,
             )
-            for word in words
+            for i, word in enumerate(words)
         ]
 
-        if enable_diarization and is_final:
-            speaker_tags = [getattr(word, "speaker_tag", 0) for word in words]
-            if speaker_tags:
-                speaker = Counter(speaker_tags).most_common(1)[0][0]
-                speaker_id = f"S{speaker}"
+        if speaker_tags:
+            speaker = Counter(speaker_tags).most_common(1)[0][0]
+            speaker_id = f"S{speaker}"
 
     return stt.SpeechData(
         language=language,

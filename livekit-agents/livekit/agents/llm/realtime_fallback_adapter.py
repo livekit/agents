@@ -226,6 +226,16 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             child.off(extra_event, forwarder)
         child.off("error", self._on_child_error)
 
+    async def _close_child(self, child: RealtimeSession) -> None:
+        self._unbind(child)
+        # a child can report usage (session duration) as it closes, so keep metrics attached
+        metrics_forwarder = self._forwarders["metrics_collected"]
+        child.on("metrics_collected", metrics_forwarder)
+        try:
+            await child.aclose()
+        finally:
+            child.off("metrics_collected", metrics_forwarder)
+
     def on(
         self,
         event: EventTypes | str,
@@ -349,18 +359,16 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                     return None
                 except Exception as e:
                     logger.exception("failed to start realtime model on swap, trying next")
-                    self._unbind(self._active)
                     with contextlib.suppress(Exception):
-                        await self._active.aclose()
+                        await self._close_child(self._active)
                     self._set_available(index, False)
                     return e
 
             self._swapping = True
             try:
                 # close the old child; best-effort since the provider may already be dead
-                self._unbind(self._active)
                 with contextlib.suppress(Exception):
-                    await self._active.aclose()
+                    await self._close_child(self._active)
 
                 # cascade to further models if one fails to start
                 error = await _bring_up(target_index)
@@ -502,5 +510,4 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
         # cancel an in-flight swap first, else its fresh child would leak past aclose
         if self._swap_task is not None:
             await aio.cancel_and_wait(self._swap_task)
-        self._unbind(self._active)
-        await self._active.aclose()
+        await self._close_child(self._active)

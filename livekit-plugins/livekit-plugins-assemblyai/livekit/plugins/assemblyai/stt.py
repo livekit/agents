@@ -1032,6 +1032,9 @@ class SpeechStream(stt.SpeechStream):
         end_of_turn = data.get("end_of_turn", False)
         end_of_turn_confidence = data.get("end_of_turn_confidence")
         turn_is_formatted = data.get("turn_is_formatted", False)
+        emit_final = end_of_turn and (
+            not (is_given(self._opts.format_turns) and self._opts.format_turns) or turn_is_formatted
+        )
         utterance = data.get("utterance", "")
         transcript = data.get("transcript", "")
         language = LanguageCode(data.get("language_code", "en"))
@@ -1084,19 +1087,18 @@ class SpeechStream(stt.SpeechStream):
             for word in words
         ]
 
-        # words are cumulative
         if timed_words:
-            interim_text = " ".join(word for word in timed_words)
             start_time = timed_words[0].start_time or start_time
             end_time = timed_words[-1].end_time or end_time
             confidence = sum(word.confidence or 0.0 for word in timed_words) / len(timed_words)
 
+        if timed_words and not emit_final:
             interim_event = stt.SpeechEvent(
                 type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                 alternatives=[
                     stt.SpeechData(
                         language=language,
-                        text=interim_text,
+                        text=" ".join(timed_words),
                         start_time=start_time,
                         end_time=end_time,
                         words=timed_words,
@@ -1155,9 +1157,7 @@ class SpeechStream(stt.SpeechStream):
             )
             self._last_preflight_start_time = end_time
 
-        if end_of_turn and (
-            not (is_given(self._opts.format_turns) and self._opts.format_turns) or turn_is_formatted
-        ):
+        if emit_final:
             final_event = stt.SpeechEvent(
                 type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                 alternatives=[

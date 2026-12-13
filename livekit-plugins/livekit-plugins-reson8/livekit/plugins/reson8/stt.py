@@ -397,7 +397,7 @@ class STT(stt.STT):
         *,
         api_key: str | None = None,
         base_url: str | None = None,
-        model: STTModel | str | None = None,
+        model: STTModel | str | None = "rumble-2",
         language: str | Sequence[str] | None = None,
         turn: TurnOptions | None = None,
         audio: AudioOptions | None = None,
@@ -410,8 +410,9 @@ class STT(stt.STT):
             api_key: Reson8 API key. Falls back to the ``RESON8_API_KEY`` env var.
             base_url: Reson8 API base URL. Falls back to ``RESON8_BASE_URL``,
                 then ``https://api.reson8.dev``.
-            model: Reson8 model, e.g. ``"rumble-2"``. Fixed for the lifetime of
-                the instance. Leave as ``None`` for Reson8's default, ``resonant-1``.
+            model: Reson8 model. Defaults to ``"rumble-2"``. Fixed for the lifetime
+                of the instance. Pass ``None`` to send no model and use Reson8's
+                default, ``resonant-1``.
                 For an :data:`STTModel`, a language or biasing
                 option the model does not support raises ``ValueError``, here
                 and in :meth:`update_options`; any other name is sent as is.

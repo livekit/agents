@@ -2360,14 +2360,23 @@ async def test_preemptive_generation(
 @pytest.mark.parametrize(
     "preflight, final, expected",
     [
-        ("hello how are you", "Hello, how are you?", True),
-        ("مرحبا كيف حالك", "مرحبا، كيف حالك؟", True),
-        ("نعم أريد الحجز", "نعم، أريد الحجز؛", True),
+        ("hello, how are you", "Hello, how are you?", True),
+        ("cómo estás", "¿Cómo estás?", True),
+        ("hola", "¡Hola!", True),
+        ("مرحبا، كيف حالك", "مرحبا، كيف حالك؟", True),
         ("آپ کیسے ہیں", "آپ کیسے ہیں۔", True),
         ("आप कैसे हैं", "आप कैसे हैं।", True),
-        ("你好 我很好", "你好，我很好。", True),
-        # different words must still invalidate the preemptive generation
+        ("你好，我很好", "你好，我很好。", True),
+        ("你好吗 我很好", "你好吗？我很好！", True),
+        ("No cancele la reserva", "No, cancele la reserva.", False),
+        ("No, ¡cancele la reserva!", "¡No cancele la reserva!", False),
+        ("نعم أريد الحجز", "نعم، أريد الحجز؛", False),
+        ("你好 我很好", "你好，我很好。", False),
+        ("はい 予約します", "はい、予約します。", False),
         ("مرحبا كيف حالك", "مرحبا كيف حالكم؟", False),
+        ("Transfer 1.5 dollars", "Transfer 15 dollars", False),
+        ("Set it to -5", "Set it to 5", False),
+        ("The rate is 5%", "The rate is 5", False),
     ],
 )
 def test_preemptive_transcripts_equivalent(preflight: str, final: str, expected: bool) -> None:
