@@ -2,6 +2,8 @@
 
 Support for the [Deepslate](https://deepslate.eu/) realtime speech-to-speech API.
 
+See [https://docs.livekit.io/agents/models/realtime/deepslate/](https://docs.livekit.io/agents/models/realtime/deepslate/) for more information.
+
 ## Installation
 
 ```bash

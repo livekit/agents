@@ -6,7 +6,6 @@ Support for the Deepslate realtime speech-to-speech API.
 from deepslate.core import ConcurrencyLimitError
 from deepslate.core.options import (
     DeepslateModel,
-    DeepslateOptions,
     ElevenLabsLocation,
     ElevenLabsTtsConfig,
     HostedTtsConfig,
@@ -22,7 +21,6 @@ from .version import __version__
 __all__ = [
     "ConcurrencyLimitError",
     "DeepslateModel",
-    "DeepslateOptions",
     "ElevenLabsLocation",
     "ElevenLabsTtsConfig",
     "HostedTtsConfig",

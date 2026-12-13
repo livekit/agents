@@ -129,8 +129,7 @@ class Harness:
             "input_speech_stopped",
             "input_audio_transcription_completed",
             "session_reconnected",
-            "session_initialized",
-            "chat_history_exported",
+            "deepslate_server_event_received",
         ):
             self.session.on(event, self.events[event].append)
         self.session.on("generation_created", self._on_generation)
@@ -155,6 +154,9 @@ class Harness:
 
     def _on_generation(self, ev: GenerationCreatedEvent) -> None:
         self.generations.append(Generation(ev, ev.message_stream.recv_nowait()))
+
+    def server_events(self, type: str) -> list[Any]:
+        return [ev for ev in self.events["deepslate_server_event_received"] if ev.type == type]
 
     def sent_named(self, name: str) -> list[dict[str, Any]]:
         return [args for sent_name, args in self.sent if sent_name == name]
@@ -808,6 +810,24 @@ async def test_history_from_session_start_is_not_resent_as_user_text(connect) ->
     await s.on_response_begin(1)
 
 
+async def test_spoken_user_turn_is_not_resent_as_user_text(connect) -> None:
+    h = connect()
+    s = h.session
+    await s.update_chat_ctx(llm.ChatContext.empty())
+    await s.on_user_transcription("What time is it?", "en", 0)
+    [ev] = h.events["input_audio_transcription_completed"]
+    agent_ctx = llm.ChatContext.empty()
+    agent_ctx.add_message(role="user", content=ev.transcript, id=ev.item_id)
+    await s.update_chat_ctx(agent_ctx)
+
+    s.generate_reply()
+    await tick()
+
+    assert h.sent_named("send_text") == []
+    assert h.sent_named("trigger_inference") == [{"instructions": None, "flush_vad": False}]
+    await s.on_response_begin(1)
+
+
 async def test_say_sends_direct_speech_and_joins_streamed_text(connect) -> None:
     h = connect()
     s = h.session
@@ -933,7 +953,8 @@ async def test_chat_history_event_is_emitted(connect) -> None:
     h = connect()
     await h.session.on_chat_history([snapshot(1)])
 
-    assert h.events["chat_history_exported"] == [[snapshot(1)]]
+    [ev] = h.server_events("chat_history")
+    assert ev.messages == [snapshot(1)]
 
 
 async def test_server_error_is_emitted_as_unrecoverable(connect) -> None:
@@ -1009,7 +1030,7 @@ async def test_session_initialized_reports_connection_acquire_time(connect) -> N
     assert (first.label, first.request_id) == (LABEL, "")
     assert first.metadata.model_name == "opal"
     assert first.metadata.model_provider == "deepslate"
-    assert h.events["session_initialized"] == [None, None]
+    assert len(h.server_events("session_initialized")) == 2
 
 
 async def test_generation_metrics_report_timing_and_audio(connect) -> None:
@@ -1030,7 +1051,7 @@ async def test_generation_metrics_report_timing_and_audio(connect) -> None:
     assert metrics.ttft == pytest.approx(0.3, abs=1e-3)
     assert metrics.duration == pytest.approx(0.5, abs=1e-3)
     assert metrics.cancelled is False
-    assert metrics.output_token_details.audio_tokens == 500
+    assert metrics.output_token_details.audio_tokens == 0
     assert metrics.metadata.model_name == "opal"
 
 
@@ -1043,18 +1064,15 @@ async def test_generation_metrics_without_output_report_no_ttft(connect) -> None
     [metrics] = h.generation_metrics()
     assert metrics.ttft == -1.0
     assert metrics.cancelled is True
-    assert metrics.output_token_details.audio_tokens == 0
 
 
-async def test_session_duration_is_reported_by_heartbeat_and_on_close(connect) -> None:
-    h = connect(usage_heartbeat_interval_s=20.0)
+async def test_session_duration_is_reported_once_on_close(connect) -> None:
+    h = connect()
     await asyncio.sleep(45.0)
 
     await h.aclose()
 
-    assert [m.session_duration for m in h.duration_metrics()] == pytest.approx(
-        [20.0, 20.0, 5.0], abs=1e-3
-    )
+    assert [m.session_duration for m in h.duration_metrics()] == pytest.approx([45.0], abs=1e-3)
     assert all(m.label == LABEL and m.request_id == "" for m in h.duration_metrics())
 
 
@@ -1164,6 +1182,33 @@ async def test_push_audio_forwards_frames(connect) -> None:
             "trigger": TriggerMode.IMMEDIATE,
         }
     ]
+
+
+async def test_audio_keeps_flowing_after_a_failed_send(
+    connect, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = connect()
+    sent: list[bytes] = []
+
+    async def send_audio(pcm_bytes: bytes, sample_rate: int, channels: int) -> None:
+        if not sent:
+            sent.append(b"")
+            raise RuntimeError("send failed")
+        sent.append(pcm_bytes)
+
+    monkeypatch.setattr(h.session._session, "send_audio", send_audio)
+    for seconds in (0.01, 0.02):
+        h.session.push_audio(
+            rtc.AudioFrame(
+                data=pcm(seconds),
+                sample_rate=SAMPLE_RATE,
+                num_channels=1,
+                samples_per_channel=round(SAMPLE_RATE * seconds),
+            )
+        )
+    await tick()
+
+    assert sent == [b"", pcm(0.02)]
 
 
 async def test_aclose_cancels_open_generations_and_ignores_later_audio(connect) -> None:

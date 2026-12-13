@@ -106,7 +106,6 @@ class RealtimeModel(llm.RealtimeModel):
         system_prompt: str = "You are a helpful assistant.",
         temperature: float = 0.3,
         generate_reply_timeout: float = 30.0,
-        usage_heartbeat_interval_s: float = 20.0,
         vad_config: NotGivenOr[VadConfig] = NOT_GIVEN,
         tts_config: NotGivenOr[
             ElevenLabsTtsConfig | HostedTtsConfig | HostedVoiceCloneConfig
@@ -131,8 +130,6 @@ class RealtimeModel(llm.RealtimeModel):
             system_prompt: System prompt for the model.
             temperature: Sampling temperature (0.0 to 2.0). Higher values produce more random output.
             generate_reply_timeout: Timeout in seconds for generate_reply and say (0 = no timeout).
-            usage_heartbeat_interval_s: Interval in seconds between connected-time
-                                        usage reports while a session is active.
             vad_config: Voice activity detection tuning.
             tts_config: TTS configuration. When provided, audio output is enabled.
                         Use ``ElevenLabsTtsConfig`` for ElevenLabs-hosted synthesis,
@@ -169,7 +166,6 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
         self._tts_config = tts
-        self._usage_heartbeat_interval_s = usage_heartbeat_interval_s
         self._vad_config = vad_config if utils.is_given(vad_config) else VadConfig()
 
         if utils.is_given(ws_url):
@@ -264,17 +260,7 @@ class RealtimeModel(llm.RealtimeModel):
 
 
 class RealtimeSession(
-    llm.RealtimeSession[
-        Literal[
-            "deepslate_server_event_received",
-            "deepslate_client_event_sent",
-            "audio_transcript",
-            "model_text_fragment",
-            "session_initialized",
-            "turn_snapshot",
-            "chat_history_exported",
-        ]
-    ],
+    llm.RealtimeSession[Literal["deepslate_server_event_received"]],
     DeepslateSessionListener,
 ):
     """A session for the Deepslate Realtime API."""
@@ -283,14 +269,12 @@ class RealtimeSession(
         """Initialize the session and start the underlying core session."""
         super().__init__(realtime_model)
         self._realtime_model: RealtimeModel = realtime_model
-        self._opts = realtime_model._opts
 
         self._session_start_time = time.monotonic()
-        self._last_usage_report_time = self._session_start_time
         self._connection_attempt_started_at = self._session_start_time
-        self._usage_heartbeat_task = asyncio.create_task(self._usage_heartbeat())
 
         self._audio_ch = utils.aio.Chan[rtc.AudioFrame]()
+        self._video_warned = False
         self._audio_task = asyncio.create_task(self._audio_worker())
 
         self._tools = llm.ToolContext.empty()
@@ -440,19 +424,21 @@ class RealtimeSession(
             self._audio_ch.send_nowait(frame)
 
     async def _audio_worker(self) -> None:
-        try:
-            async for frame in self._audio_ch:
+        async for frame in self._audio_ch:
+            try:
                 await self._session.send_audio(
                     frame.data.tobytes(),
                     frame.sample_rate,
                     frame.num_channels,
                 )
-        except Exception:
-            logger.error("Deepslate audio dispatcher worker failed", exc_info=True)
+            except Exception:
+                logger.error("failed to send audio to Deepslate", exc_info=True)
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
         """Video input is not supported by Deepslate."""
-        logger.warning("Deepslate does not support video input")
+        if not self._video_warned:
+            self._video_warned = True
+            logger.warning("Deepslate does not support video input")
 
     async def send_text(
         self,
@@ -619,9 +605,6 @@ class RealtimeSession(
     async def aclose(self) -> None:
         """Close the session."""
         self._outstanding_tool_calls.clear()
-        self._usage_heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._usage_heartbeat_task
 
         tool_tasks = tuple(self._tool_tasks)
         for task in tool_tasks:
@@ -659,12 +642,15 @@ class RealtimeSession(
     async def on_session_initialized(self) -> None:
         self._was_ready = True
         self._report_connection_acquired(time.monotonic() - self._connection_attempt_started_at)
-        self.emit("session_initialized", None)
+        self.emit(
+            "deepslate_server_event_received",
+            SimpleNamespace(type="session_initialized"),
+        )
 
     async def on_text_fragment(self, text: str, turn_id: int | None = None) -> None:
         self.emit(
-            "model_text_fragment",
-            SimpleNamespace(text=text, turn_id=turn_id),
+            "deepslate_server_event_received",
+            SimpleNamespace(type="text_fragment", text=text, turn_id=turn_id),
         )
 
         gen = self._open_generation(turn_id)
@@ -733,7 +719,10 @@ class RealtimeSession(
             gen.text_ch.send_nowait(TimedString(text, start_time=start_time, end_time=end_time))
             gen.audio_transcript += text
             gen.spoken_text += text
-            self.emit("audio_transcript", text)
+            self.emit(
+                "deepslate_server_event_received",
+                SimpleNamespace(type="audio_transcript", text=text, turn_id=turn_id),
+            )
 
         self._maybe_settle_after_playback(gen)
 
@@ -749,8 +738,8 @@ class RealtimeSession(
 
     async def on_turn_snapshot(self, message: ChatMessageDict, is_final: bool) -> None:
         self.emit(
-            "turn_snapshot",
-            SimpleNamespace(message=message, is_final=is_final),
+            "deepslate_server_event_received",
+            SimpleNamespace(type="turn_snapshot", message=message, is_final=is_final),
         )
 
         if not is_final:
@@ -816,10 +805,13 @@ class RealtimeSession(
         self._maybe_settle_after_playback(gen)
 
     async def on_user_transcription(self, text: str, language: str | None, turn_id: int) -> None:
+        item_id = utils.shortuuid("item_")
+        # The server already has the spoken turn, so update_chat_ctx must not send it again
+        self._chat_ctx.add_message(role="user", content=text, id=item_id)
         self.emit(
             "input_audio_transcription_completed",
             InputTranscriptionCompleted(
-                item_id=utils.shortuuid("item_"),
+                item_id=item_id,
                 transcript=text,
                 is_final=True,
                 turn_started_at=self._user_turn_started_at,
@@ -828,7 +820,10 @@ class RealtimeSession(
         self._user_turn_started_at = None
 
     async def on_chat_history(self, messages: list[ChatMessageDict]) -> None:
-        self.emit("chat_history_exported", messages)
+        self.emit(
+            "deepslate_server_event_received",
+            SimpleNamespace(type="chat_history", messages=messages),
+        )
 
     async def on_conversation_query_result(self, query_id: str, text: str) -> None:
         fut = self._pending_queries.pop(query_id, None)
@@ -1082,11 +1077,6 @@ class RealtimeSession(
             else -1.0
         )
 
-        audio_tokens = 0
-        if gen.audio_bytes and gen.audio_sample_rate:
-            audio_duration = gen.audio_bytes / 2 / (gen.audio_channels or 1) / gen.audio_sample_rate
-            audio_tokens = round(audio_duration * 1000)
-
         self.emit(
             "metrics_collected",
             RealtimeModelMetrics(
@@ -1097,22 +1087,10 @@ class RealtimeSession(
                 ttft=ttft,
                 cancelled=cancelled,
                 input_token_details=RealtimeModelMetrics.InputTokenDetails(),
-                output_token_details=RealtimeModelMetrics.OutputTokenDetails(
-                    audio_tokens=audio_tokens
-                ),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
                 metadata=self._metadata(),
             ),
         )
-
-    async def _usage_heartbeat(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(self._realtime_model._usage_heartbeat_interval_s)
-                self._report_session_duration()
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.error("usage heartbeat failed", exc_info=True)
 
     def _metadata(self) -> Metadata:
         return Metadata(
@@ -1135,19 +1113,13 @@ class RealtimeSession(
         )
 
     def _report_session_duration(self) -> None:
-        now_monotonic = time.monotonic()
-        delta = now_monotonic - self._last_usage_report_time
-        if delta <= 0:
-            return
-        self._last_usage_report_time = now_monotonic
-
         self.emit(
             "metrics_collected",
             RealtimeModelMetrics(
                 label=self._realtime_model.label,
                 request_id="",
                 timestamp=time.time(),
-                session_duration=delta,
+                session_duration=time.monotonic() - self._session_start_time,
                 input_token_details=RealtimeModelMetrics.InputTokenDetails(),
                 output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
                 metadata=self._metadata(),
