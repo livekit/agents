@@ -21,6 +21,9 @@ import os
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
+
+from livekit import rtc
 from livekit.agents import APIConnectionError, APIError, APIStatusError
 
 from .models import (
@@ -99,6 +102,21 @@ def ws_url(base_url: str, path: str) -> str:
     elif base_url.startswith("http://"):
         base_url = "ws://" + base_url[len("http://") :]
     return base_url + path
+
+
+def to_mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    """Average the channels of a multichannel frame; mono frames are returned as is."""
+    if frame.num_channels == 1:
+        return frame
+    samples = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+    # average in floating point so loud channels do not overflow
+    mono = samples.mean(axis=1).astype(np.int16)
+    return rtc.AudioFrame(
+        data=mono.tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=1,
+        samples_per_channel=frame.samples_per_channel,
+    )
 
 
 def auth_headers(api_key: str) -> dict[str, str]:
