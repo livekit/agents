@@ -204,6 +204,26 @@ async def test_list_tools_stops_when_the_server_repeats_a_cursor() -> None:
     assert server._client.list_tools_calls == 2  # type: ignore[attr-defined]
 
 
+class _EndlessPagesClient(_FakeClient):
+    async def list_tools(self, params: Any = None) -> _FakeListToolsResult:
+        self.list_tools_calls += 1
+        return _FakeListToolsResult(
+            [f"t{self.list_tools_calls}"], f"page-{self.list_tools_calls + 1}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_list_tools_stops_at_the_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import livekit.agents.llm.mcp as mcp_module
+
+    monkeypatch.setattr(mcp_module, "_MAX_TOOL_LIST_PAGES", 3)
+    server = _FakeMCPServer()
+    server._client = _EndlessPagesClient([])  # type: ignore[assignment]
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["t1", "t2", "t3"]
+    assert server._client.list_tools_calls == 3  # type: ignore[attr-defined]
+
+
 @pytest.mark.asyncio
 async def test_list_tools_rebuilds_per_options() -> None:
     server = _FakeMCPServer(["echo"])
