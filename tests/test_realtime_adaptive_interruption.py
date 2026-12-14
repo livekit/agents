@@ -463,6 +463,7 @@ def _recognition_with_interruption_ch() -> tuple[AudioRecognition, _RecordingCha
     ar._transcript_gate_active = False
     ar._active_vad_speech_started_at = None
     ar._endpointing = MagicMock()
+    ar._turn_detector_stream = None
     ar._backchannel_boundary = None
     ar._backchannel_boundary_timer = None
     ar._backchannel_boundary_callback = None

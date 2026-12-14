@@ -1146,16 +1146,17 @@ async def test_language_codes_max_10():
         STT(api_key="test-key", model="u3-rt-pro", language_codes=codes)
 
 
-async def test_language_codes_uncapped_on_universal_3_6_pro():
-    """Universal-3.6 Pro has no documented cap, so more than 10 codes are accepted."""
+async def test_language_codes_max_10_on_universal_3_6_pro():
+    """Universal-3.6 Pro is capped at 10 codes like other U3 Pro models."""
     from livekit.plugins.assemblyai import STT
 
     codes = ["en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "ja", "ko"]
-    stt = STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
-    assert stt._opts.language_codes == codes
+    with pytest.raises(ValueError, match="at most 10"):
+        STT(api_key="test-key", model="universal-3-6-pro", language_codes=codes)
 
-    stt.update_options(language_codes=codes + ["zu"])
-    assert stt._opts.language_codes == codes + ["zu"]
+    stt = STT(api_key="test-key", model="universal-3-6-pro")
+    with pytest.raises(ValueError, match="at most 10"):
+        stt.update_options(language_codes=codes)
 
 
 async def test_language_codes_max_10_on_stt_3_7_realtime_agent():
@@ -1742,7 +1743,7 @@ def _drain_events(stream):
 
 
 def _turn_message(**overrides):
-    """A minimal server Turn message with a single word (so an interim fires)."""
+    """A minimal server Turn message with a single timed word."""
     msg = {
         "type": "Turn",
         "words": [{"text": "hello", "start": 0, "end": 480, "confidence": 0.9}],
@@ -1751,6 +1752,30 @@ def _turn_message(**overrides):
     }
     msg.update(overrides)
     return msg
+
+
+@pytest.mark.parametrize(
+    ("turn_is_formatted", "expected_types"),
+    [
+        (True, [SpeechEventType.FINAL_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]),
+        (False, [SpeechEventType.INTERIM_TRANSCRIPT]),
+    ],
+)
+async def test_turn_end_skips_interim_only_when_final_is_emitted(turn_is_formatted, expected_types):
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(STT(api_key="test-key", format_turns=True))
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            turn_is_formatted=turn_is_formatted,
+            transcript="Hello.",
+        )
+    )
+
+    events = _drain_events(stream)
+    assert [event.type for event in events] == expected_types
+    assert events[0].alternatives[0].end_time == pytest.approx(0.48)
 
 
 @pytest.mark.parametrize("offset", [0.0, 8.5])
@@ -2168,3 +2193,44 @@ async def test_manual_end_input_terminates_without_force_endpoint():
         assert [_ms(msg) for msg in ws.sent if isinstance(msg, bytes)] == [50, 50, 30]
     finally:
         await stream.aclose()
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_unexpected_close_reports_session_and_close_code(monkeypatch, caplog):
+    from livekit.agents import APIStatusError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        with caplog.at_level("WARNING", logger="livekit.plugins.assemblyai"):
+            # an application close code, such as an expired session
+            await server.connections[0].ws.close(code=4008, message=b"session expired")
+            with pytest.raises(APIStatusError) as exc_info:
+                await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.status_code == 4008
+    assert "session expired" in str(exc_info.value.body)
+    assert "session=test-session code=4008" in caplog.text
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_standard_close_code_keeps_retry_policy(monkeypatch):
+    from livekit.agents.utils.aio.websocket import WebSocketCloseError
+    from tests.stt_harness.discovery import provider_by_name
+    from tests.stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    config = provider_by_name("assemblyai")
+    async with open_stream(config, monkeypatch) as (stream, collector, server, _, _):
+        push_audio(stream, config, make_audio_segments(config)[0])
+        await asyncio.wait_for(server.wait_for_audio(1), 1)
+        # the WebSocket monitor raises for standard close codes
+        await server.connections[0].ws.close(code=1011, message=b"internal error")
+        with pytest.raises(WebSocketCloseError) as exc_info:
+            await asyncio.wait_for(collector, 1)
+
+    assert exc_info.value.close_code == 1011
+    assert exc_info.value.body == "internal error"
+    assert exc_info.value.retryable

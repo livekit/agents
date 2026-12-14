@@ -5,6 +5,10 @@ Support for [Zoom Voice Agent](https://developers.zoom.us/docs/ai-services/voice
 - **Live** ([docs](https://developers.zoom.us/docs/ai-services/scribe/live-mode/)): streaming over WebSocket. Scribe's own VAD ends each speech turn and returns its final transcript.
 - **Fast** ([docs](https://developers.zoom.us/docs/ai-services/scribe/fast-mode/)): one HTTP request per utterance. Not streaming, so `AgentSession` pairs it with a VAD.
 
+And [Zoom TTS](https://developers.zoom.us/docs/ai-services/tts/) text-to-speech (see [Text-to-speech](#text-to-speech) below): one HTTP request per sentence, with the audio streamed back as it is synthesized.
+
+And a `DecisionModel` for [Zoom Decisions](https://developers.zoom.us/docs/ai-services/decisions/): probability, choice and score decisions about a conversation, a batch in one request (see [Decisions](#decisions) below).
+
 See [zoom.ai](https://www.zoom.ai/) for all Zoom AI Services APIs and features.
 
 ## Installation
@@ -21,7 +25,7 @@ uv add "livekit-agents[zoom-ai]"
 
 ## Pre-requisites
 
-The plugin needs a Zoom AI Services API key. Sign up at [zoom.ai](https://www.zoom.ai/) and create an API key with the Scribe or Voice Agent permissions. Plans and pricing are there too. Existing accounts can also create keys in [Zoom Platform Studio](https://platform.zoom.us/) under Credentials → API Keys.
+The plugin needs a Zoom AI Services API key. Sign up at [zoom.ai](https://www.zoom.ai/) and create an API key with the Scribe, Text-to-Speech, Decisions or Voice Agent permissions. Plans and pricing are there too. Existing accounts can also create keys in [Zoom Platform Studio](https://platform.zoom.us/) under Credentials → API Keys.
 
 Set it in your `.env` file:
 
@@ -110,6 +114,69 @@ Options map to the Scribe API fields of the same name; see the [Scribe docs](htt
 | `text_polishing` | `False` | Polished text as the transcript, with the original in `metadata["transcript"]`; if polishing fails, the original text. `en-US` only |
 | `extra_kwargs` | `None` | Other Scribe request fields, e.g. `{"config": {"language_detection": {"candidate_languages": ["en-US", "fr-FR"]}}}` to restrict language detection |
 | `base_url` | `https://api.zoom.us/v2/aiservices/scribe` | Scribe API base URL |
+
+## Text-to-speech
+
+`zoom_ai.TTS` speaks with the [Text-to-Speech API](https://developers.zoom.us/docs/ai-services/tts/):
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import zoom_ai
+
+session = AgentSession(
+    stt=zoom_ai.STT(),
+    tts=zoom_ai.TTS(voice="ava"),
+    turn_handling={"turn_detection": "stt"},
+    # ... llm, etc.
+)
+```
+
+`TTS` isn't streaming, so `AgentSession` sends it one sentence at a time. Zoom TTS returns 44.1 kHz audio. An interruption closes the request, which stops synthesis on the server.
+
+### TTS options
+
+Options map to the [Text-to-Speech API](https://developers.zoom.us/docs/ai-services/tts/fast-mode/) fields of the same name. `update_options()` changes `voice`, `speed` and `volume` from the next sentence.
+
+| Option | Default | Description |
+|---|---|---|
+| `voice` | `"jenna"` | Voice ID; see the [voice list](https://developers.zoom.us/docs/ai-services/tts/#language-and-voices). Any ID is passed through, so new voices work without an update |
+| `speed` | `None` | Speaking rate multiplier, 0.5 to 2.0; `None` uses the voice's normal rate |
+| `volume` | `None` | Volume multiplier, above 0 and up to 10; `None` uses the voice's normal volume |
+| `api_key` | `$ZOOM_AI_API_KEY` | Zoom AI Services API key |
+| `base_url` | `https://api.zoom.us/v2/aiservices/tts` | Text-to-Speech API base URL; requests go to `<base>/synthesize` |
+
+## Decisions
+
+```python
+from livekit.agents import llm
+from livekit.plugins import zoom_ai
+
+model = zoom_ai.DecisionModel()  # or model="zoom-decisions-pro"
+response = await model.evaluate(
+    input=chat_ctx,  # or a string
+    decisions={
+        "handoff": llm.Probability("The caller asks for a human."),
+        "intent": llm.Choice(
+            "What does the caller want?",
+            options={"order_status": "Where an order is", "refund": "Money back", "other": ""},
+        ),
+        "frustration": llm.Score(
+            "How frustrated is the caller?", levels=["Calm", "Annoyed", "Angry"]
+        ),
+    },
+)
+response.results["handoff"].value  # probability, 0 to 1
+```
+
+Each decision maps to a Zoom question: `Probability` to `predicate`, `Choice` to `choice` and `Score` to `score`. A question Zoom declines is reported in `response.errors`, and the others still answer. It also works wherever LiveKit takes a `DecisionModel`, such as answering machine detection. `zoom-guardrails` takes no questions, so it isn't available as a `DecisionModel`.
+
+### DecisionModel options
+
+| Option | Default | Description |
+|---|---|---|
+| `model` | `"zoom-decisions"` | `"zoom-decisions"` (tuned for latency and cost) or `"zoom-decisions-pro"` (higher accuracy for complex decisions) |
+| `api_key` | `$ZOOM_AI_API_KEY` | Zoom AI Services API key |
+| `base_url` | `https://api.zoom.us/v2/aiservices/decisions` | Decisions API base URL; requests go to `<base>/decide` |
 
 ## Voice Agent (realtime)
 

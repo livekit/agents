@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing_extensions import TypedDict
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import utils
 from ..llm.chat_context import ChatContext, ChatItem
 from ..llm.tool_context import (
@@ -411,7 +413,7 @@ class _ToolExecutor:
                         extra={
                             "function": fnc_name,
                             "call_id": call_id,
-                            "lk.pii.error": output.message,
+                            ATTR_LK_ERROR: output.message,
                         },
                     )
                 else:
@@ -427,9 +429,12 @@ class _ToolExecutor:
             if final.agent_task is not None:
                 # the first update already answered dispatch, so a returned handoff cannot apply
                 logger.error(
-                    f"tool `{fnc_name}` returned an Agent after ctx.update(); "
-                    "agent handoff after a progress update is not supported",
-                    extra={"call_id": call_id, "function": fnc_name},
+                    "tool returned an agent after sending a progress update; ignoring the handoff",
+                    extra={
+                        "call_id": call_id,
+                        "function": fnc_name,
+                        "hint": "return an Agent without calling ctx.update() first",
+                    },
                 )
                 output = ToolError("the agent handoff did not happen")
                 final = run_ctx._make_update_output(output, call_id_suffix="_final")
@@ -575,6 +580,8 @@ class _ToolExecutor:
             chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
         )
         ctx.session.history.insert(items)
+        if (activity := self._owning_activity or ctx.session._activity) is not None:
+            activity._unheard_results.add(items)
 
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
             return
@@ -639,7 +646,7 @@ class _ToolExecutor:
                 async with session._activity_lock:
                     pass
 
-        if session.amd is not None:
+        if session._turn_hooks and session._turn_hooks.gates_replies:
             # AMD owns replies while it runs; its next reply sees the updates in the chat context
             logger.debug("dropping tool reply while AMD runs")
             self._pending_updates.clear()

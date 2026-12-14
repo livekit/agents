@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from livekit import rtc
 from livekit.agents.llm import ChatContext, RealtimeModelFallbackAdapter
+from livekit.agents.metrics import RealtimeModelMetrics
 
 from .fake_realtime import FakeRealtimeModel, fake_capabilities
 
@@ -31,7 +33,7 @@ class _StubAgentSession:
         self.interrupt_calls = 0
         self.generate_reply_calls = 0
         self.current_agent = _StubAgent(chat_ctx if chat_ctx is not None else ChatContext.empty())
-        self.amd: object | None = None
+        self._turn_hooks: object | None = None
 
     def interrupt(self, *, force: bool = False) -> asyncio.Future[None]:
         self.interrupt_calls += 1
@@ -443,7 +445,7 @@ async def test_no_regenerate_while_amd_runs() -> None:
     session = adapter.session()
     session._agent_session = _StubAgentSession(agent_state="speaking")
     # AMD rejects direct replies; its next turn decides whether the agent replies
-    session._agent_session.amd = object()
+    session._agent_session._turn_hooks = SimpleNamespace(gates_replies=True)
 
     primary.active_session.emit_error(recoverable=False)
     await session._swap_task
@@ -602,3 +604,42 @@ async def test_wrapper_capabilities_follow_swap() -> None:
     await session._swap_task
 
     assert session.capabilities.auto_tool_reply_generation is False
+
+
+def _closing_metrics() -> RealtimeModelMetrics:
+    return RealtimeModelMetrics(
+        timestamp=0.0,
+        request_id="session_close",
+        session_duration=12.5,
+        input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+        output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+    )
+
+
+async def test_forwards_metrics_the_child_reports_on_close() -> None:
+    primary = FakeRealtimeModel()
+    adapter = RealtimeModelFallbackAdapter([primary])
+    session = adapter.session()
+    primary.active_session.closing_metrics = _closing_metrics()
+    seen: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", seen.append)
+
+    await session.aclose()
+
+    assert [m.request_id for m in seen] == ["session_close"]
+
+
+async def test_forwards_metrics_the_old_child_reports_on_swap() -> None:
+    primary = FakeRealtimeModel()
+    backup = FakeRealtimeModel()
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+    session = adapter.session()
+    old = primary.active_session
+    old.closing_metrics = _closing_metrics()
+    seen: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", seen.append)
+
+    await adapter.restart_session(switch_model=True)
+
+    assert old.closed is True
+    assert [m.request_id for m in seen] == ["session_close"]

@@ -31,6 +31,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -393,8 +394,8 @@ class AvatarSession(BaseAvatarSession):
         error = task.exception()
         if error is not None:
             logger.error(
-                message,
-                extra={"error_type": type(error).__name__},
+                "Boson avatar session failed",
+                extra={"error_type": type(error).__name__, ATTR_LK_ERROR: message},
             )
 
     def _detach_agent_close_listener(self) -> None:

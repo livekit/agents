@@ -570,7 +570,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.debug("unexpected Fish Audio message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Fish Audio message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = msgpack.unpackb(msg.data, raw=False)
