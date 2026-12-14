@@ -98,6 +98,15 @@ _GEMINI_STYLE_MODELS = frozenset(get_args(GoogleModels))
 # the gateway refuses a longer extra.style
 _GEMINI_MAX_STYLE_CHARS = 1000
 _GEMINI_EXPRESSION_MARKER_RE = re.compile(r'<expr\b(?=[^>]*type="expression")[^>]*?/\s*>')
+# Legacy Sonic models predate the inline emotion, speed, and volume tags (sonic-3 and later).
+_CARTESIA_NO_MARKUP_MODELS = frozenset(
+    {
+        "cartesia/sonic",
+        "cartesia/sonic-2",
+        "cartesia/sonic-turbo",
+        "cartesia/sonic-preview",
+    }
+)
 
 TTSModels = (
     CartesiaModels
@@ -706,10 +715,13 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         def _provider_key(self) -> str:
             model = self._gateway_tts._opts.model
             provider = model.split("/")[0]
-            if provider == "inworld" and "tts-2" in model:
+            if provider == "inworld" and "tts-2" in model and "flash" not in model:
                 return "inworld"
             elif provider == "inworld":
-                return ""  # older inworld models don't support markup
+                # older models don't support markup, and tts-2-flash ignores steering tags
+                return ""
+            elif provider == "cartesia" and model in _CARTESIA_NO_MARKUP_MODELS:
+                return ""
             elif provider == "fishaudio" and "drama" in model:
                 return "fishaudio_drama"  # free-form direction instead of fixed emotions
             elif provider == "google":
