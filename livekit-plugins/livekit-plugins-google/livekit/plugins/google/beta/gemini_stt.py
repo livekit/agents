@@ -384,8 +384,8 @@ class STT(stt.STT):
             realtime_input_config: Live input settings. Disabling automatic activity
                 detection requires a local ``vad``.
             vad: Local voice activity detector for Live models. Supplying one disables
-                Google's automatic detection. Only detected speech and its buffered
-                prefix are sent. A flush also closes active speech.
+                Google's automatic detection. Audio streams continuously while the VAD
+                signals speech start and end. A flush also closes active speech.
             sample_rate: Sample rate in Hz. Defaults to 16000.
             api_key: Optional Gemini API key. If not set, uses environment variables.
             vertexai: Whether to use Vertex AI backend.
@@ -864,7 +864,6 @@ class RecognizeStream(stt.RecognizeStream):
 
     async def _run_session(self, config: types.LiveConnectConfig) -> bool:
         """Run one Live session; return True when a reconnect was requested."""
-        self._skipped_audio = 0.0
         # a new Live session starts a new smart-mode document
         self._document = ""
         self._speaking = False
@@ -950,47 +949,50 @@ class RecognizeStream(stt.RecognizeStream):
             )
             raise APIConnectionError(f"Gemini STT connection failed ({type(e).__name__})") from None
 
-    async def _send_audio(self, session: Any, pcm: bytes) -> None:
-        if not pcm:
-            return
-        await session.send_realtime_input(
-            audio=types.Blob(data=pcm, mime_type=f"audio/pcm;rate={self._opts.sample_rate}")
-        )
-        self._unreported_audio += len(pcm) / (2 * self._opts.sample_rate)
-        if self._unreported_audio >= MAX_UNREPORTED_AUDIO:
-            self._report_usage()
-
     async def _send_loop(self, session: Any, *, activity_ended: asyncio.Event | None) -> None:
-        if activity_ended is None:
-            async for data in self._input_ch:
-                if isinstance(data, rtc.AudioFrame):
-                    await self._send_audio(session, data.data.tobytes())
+        if self._vad is None:
+            await self._send_audio(session)
             return
 
-        assert self._vad is not None
+        assert activity_ended is not None
         while not (self._input_ch.closed and self._input_ch.empty()):
             detector = self._vad.stream()
+            tasks = [
+                asyncio.create_task(self._send_audio(session, detector)),
+                asyncio.create_task(self._send_activity(session, detector, activity_ended)),
+            ]
             try:
-                await self._send_vad_segment(session, detector, activity_ended)
+                await asyncio.gather(*tasks)
             finally:
+                await utils.aio.cancel_and_wait(*tasks)
                 await detector.aclose()
 
-    async def _send_vad_segment(
-        self, session: Any, detector: vad.VADStream, activity_ended: asyncio.Event
-    ) -> None:
-        # Drain the detector at each explicit flush. A VAD flush alone can discard
-        # active speech without emitting END_OF_SPEECH.
-        pending = bytearray()
-        rate = self._opts.sample_rate
-
-        async def feed() -> None:
-            async for data in self._input_ch:
-                if isinstance(data, self._FlushSentinel):
+    async def _send_audio(self, session: Any, detector: vad.VADStream | None = None) -> None:
+        async for data in self._input_ch:
+            if isinstance(data, self._FlushSentinel):
+                if detector is not None:
+                    # Drain the detector before starting a fresh segment. A VAD flush
+                    # alone can discard active speech without emitting END_OF_SPEECH.
                     break
-                pending.extend(data.data.cast("B"))
+                continue
+            if detector is not None:
                 detector.push_frame(data)
+            if data.samples_per_channel:
+                await session.send_realtime_input(
+                    audio=types.Blob(
+                        data=data.data.tobytes(),
+                        mime_type=f"audio/pcm;rate={self._opts.sample_rate}",
+                    )
+                )
+                self._unreported_audio += data.duration
+                if self._unreported_audio >= MAX_UNREPORTED_AUDIO:
+                    self._report_usage()
+        if detector is not None:
             detector.end_input()
 
+    async def _send_activity(
+        self, session: Any, detector: vad.VADStream, activity_ended: asyncio.Event
+    ) -> None:
         async def end_activity(*, wait: bool) -> None:
             activity_ended.clear()
             await session.send_realtime_input(activity_end=types.ActivityEnd())
@@ -1000,46 +1002,17 @@ class RecognizeStream(stt.RecognizeStream):
                     activity_ended.wait(), timeout=self._conn_options.final_response_timeout
                 )
 
-        async def consume() -> None:
-            speaking = False
-            consumed = last_end = 0
-            async for event in detector:
-                position = round(event.timestamp * rate)
-                size = (position - consumed) * 2
-                if size < 0 or size > len(pending):
-                    raise ValueError("Gemini STT requires ordered, input-relative VAD timestamps")
-                if speaking and size:
-                    await self._send_audio(session, bytes(pending[:size]))
-                del pending[:size]
-                consumed = position
+        speaking = False
+        async for event in detector:
+            if event.type == vad.VADEventType.START_OF_SPEECH and not speaking:
+                await session.send_realtime_input(activity_start=types.ActivityStart())
+                speaking = True
+            elif event.type == vad.VADEventType.END_OF_SPEECH and speaking:
+                await end_activity(wait=True)
+                speaking = False
 
-                if event.type == vad.VADEventType.START_OF_SPEECH and not speaking:
-                    # The start frames include the onset and any prefix padding. Do not
-                    # replay padding that belonged to the previous utterance.
-                    prefix = b"".join(frame.data.tobytes() for frame in event.frames)
-                    overlap = max(0, len(prefix) - (position - last_end) * 2)
-                    prefix = prefix[overlap:]
-                    self._skipped_audio += (position - last_end - len(prefix) // 2) / rate
-                    await session.send_realtime_input(activity_start=types.ActivityStart())
-                    await self._send_audio(session, prefix)
-                    speaking = True
-                elif event.type == vad.VADEventType.END_OF_SPEECH and speaking:
-                    await end_activity(wait=True)
-                    speaking = False
-                    last_end = position
-
-            if speaking:
-                # The last input can be shorter than a VAD inference window.
-                await self._send_audio(session, bytes(pending))
-                await end_activity(wait=not (self._input_ch.closed and self._input_ch.empty()))
-            else:
-                self._skipped_audio += (consumed + len(pending) // 2 - last_end) / rate
-
-        tasks = [asyncio.create_task(feed()), asyncio.create_task(consume())]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            await utils.aio.cancel_and_wait(*tasks)
+        if speaking:
+            await end_activity(wait=not (self._input_ch.closed and self._input_ch.empty()))
 
     def _send(
         self,
@@ -1093,10 +1066,6 @@ class RecognizeStream(stt.RecognizeStream):
                     if va is not None
                     else NOT_GIVEN
                 )
-
-                # Gemini's clock excludes silence filtered by the local VAD.
-                if activity_ended is not None and is_given(va_offset):
-                    va_offset += self._skipped_audio
 
                 if va_type == types.VoiceActivityType.ACTIVITY_START:
                     completed = False

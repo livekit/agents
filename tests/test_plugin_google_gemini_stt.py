@@ -470,38 +470,27 @@ class _TestVAD(vad.VAD):
 
 
 class _TestVADStream(vad.VADStream):
-    """Treat nonzero frames as speech and include one preceding frame at onset."""
+    """Emit only boundaries. The sender must not depend on VAD audio or timestamps."""
 
     async def _main_task(self) -> None:
-        previous: list[rtc.AudioFrame] = []
         speaking = False
-        samples = 0
-
-        def emit(kind: vad.VADEventType, frames: list[rtc.AudioFrame]) -> None:
+        async for frame in self._input_ch:
+            if not isinstance(frame, rtc.AudioFrame):
+                break
+            if any(frame.data) == speaking:
+                continue
+            speaking = not speaking
             self._event_ch.send_nowait(
                 vad.VADEvent(
-                    type=kind,
-                    frames=frames,
-                    samples_index=samples,
-                    timestamp=samples / 16000,
+                    type=vad.VADEventType.START_OF_SPEECH
+                    if speaking
+                    else vad.VADEventType.END_OF_SPEECH,
+                    samples_index=0,
+                    timestamp=0,
                     speech_duration=0,
                     silence_duration=0,
                 )
             )
-
-        async for frame in self._input_ch:
-            if not isinstance(frame, rtc.AudioFrame):
-                break
-            samples += frame.samples_per_channel
-
-            emit(vad.VADEventType.INFERENCE_DONE, [frame])
-            if any(frame.data) and not speaking:
-                emit(vad.VADEventType.START_OF_SPEECH, [*previous, frame])
-                speaking = True
-            elif not any(frame.data) and speaking:
-                emit(vad.VADEventType.END_OF_SPEECH, [frame])
-                speaking = False
-            previous = [frame]
 
 
 def _speech_frame() -> rtc.AudioFrame:
@@ -511,9 +500,11 @@ def _speech_frame() -> rtc.AudioFrame:
 
 
 @pytest.mark.parametrize("configured", [False, True])
-async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool) -> None:
+async def test_local_vad_delays_only_the_next_activity_start(configured: bool) -> None:
     from google.genai import types
 
+    first_end = asyncio.Event()
+    next_audio = asyncio.Event()
     starts = asyncio.Queue[None]()
     ends = asyncio.Queue[None]()
     sent: list[str] = []
@@ -525,11 +516,14 @@ async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool
             starts.put_nowait(None)
         if "audio" in kwargs:
             audio.append(kwargs["audio"].data)
+            if first_end.is_set() and kwargs["audio"].data == _speech_frame().data.tobytes():
+                next_audio.set()
         if "activity_end" in kwargs:
+            first_end.set()
             ends.put_nowait(None)
 
     async def receive() -> AsyncIterator[_Message]:
-        for start, offset in [("0s", "0.040s"), ("0.040s", "0.060s")]:
+        for start, offset in [("0.020s", "0.050s"), ("0.070s", "0.080s")]:
             await starts.get()
             yield _Message(
                 voice_activity=_VoiceActivity(
@@ -538,7 +532,7 @@ async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool
             )
             await ends.get()
             yield _Message(_ServerContent(generation_complete=True))
-            await asyncio.sleep(0.1)
+            await next_audio.wait()
             sent.append("ack")
             yield _Message(
                 voice_activity=_VoiceActivity(
@@ -559,16 +553,10 @@ async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool
         )
         async with engine.stream() as stream:
             assert not stream.manual_flush
-            for frame in [
-                _frame(),
-                _frame(),
-                _speech_frame(),
-                _speech_frame(),
-                _frame(),
-                _frame(),
-                _frame(),
-                _speech_frame(),
-            ]:
+            for frame in [_frame(), _frame(), _speech_frame(), _speech_frame(), _frame()]:
+                stream.push_frame(frame)
+            await asyncio.wait_for(first_end.wait(), timeout=1)
+            for frame in [_frame(), _frame(), _speech_frame()]:
                 stream.push_frame(frame)
             stream.end_input()
             events = [event async for event in stream]
@@ -579,11 +567,11 @@ async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool
     assert origin is not None
     assert [
         e.speech_start_time - origin for e in events if e.speech_start_time is not None
-    ] == pytest.approx([0.01, 0.06], abs=1e-6)
+    ] == pytest.approx([0.02, 0.07], abs=1e-6)
     assert [
         e.alternatives[0].end_time for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH
     ] == pytest.approx([0.05, 0.08])
-    assert sent[0] == "activity_start"
+    assert sent[0] == "audio"
     assert [s for s in sent if s != "audio"] == [
         "activity_start",
         "activity_end",
@@ -593,10 +581,10 @@ async def test_local_vad_gates_audio_and_waits_for_activity_end(configured: bool
         "ack",
     ]
     silence, speech = _frame().data.tobytes(), _speech_frame().data.tobytes()
-    assert b"".join(audio) == silence + speech * 2 + silence * 2 + speech
+    assert audio == [silence, silence, speech, speech, silence, silence, silence, speech]
 
 
-async def test_local_vad_ignores_silence_and_empty_flushes() -> None:
+async def test_local_vad_streams_silence_without_activity_signals() -> None:
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         session = AsyncMock()
         client_cls.return_value.aio.live.connect.return_value.__aenter__.return_value = session
@@ -607,7 +595,10 @@ async def test_local_vad_ignores_silence_and_empty_flushes() -> None:
             stream.flush()
             stream.end_input()
             _ = [event async for event in stream]
-        session.send_realtime_input.assert_not_awaited()
+        session.send_realtime_input.assert_awaited_once()
+        assert (
+            session.send_realtime_input.await_args.kwargs["audio"].data == _frame().data.tobytes()
+        )
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -661,7 +652,7 @@ async def test_manual_flush_timeout_preserves_queued_audio_for_retry(max_retry: 
                 with pytest.raises(APITimeoutError):
                     _ = [event async for event in stream]
 
-        segment = [("activity_start",), ("audio",), ("activity_end",)]
+        segment = [("audio",), ("activity_start",), ("activity_end",)]
         assert [tuple(c.kwargs) for c in first.send_realtime_input.await_args_list] == segment
         assert [tuple(c.kwargs) for c in retry.send_realtime_input.await_args_list] == (
             segment if max_retry else []
