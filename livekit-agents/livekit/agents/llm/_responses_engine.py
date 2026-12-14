@@ -52,7 +52,13 @@ _AUDIO_VIDEO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
 
 
 def _reads_audio_and_video(model: str) -> bool:
-    return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
+    # dated snapshots (gpt-6.3-astra-2026-12-01) share the alias's capabilities
+    name = model.rsplit("/", 1)[-1]
+    return any(name == m or name.startswith(f"{m}-") for m in _AUDIO_VIDEO_INPUT_MODELS)
+
+
+# models already warned that they were sent a request without VideoRead
+_warned_video_read: set[str] = set()
 
 
 def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool) -> dict[str, Any]:
@@ -307,6 +313,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._held_commentary: list[str] = []
         self._answer_started = False
         self._phase: str | None = None
+        self._video_items: list[Any] = []
         self._prev_resp = prev_resp
         self._input_items: list[dict[str, Any]] = []
 
@@ -342,6 +349,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._held_commentary = []
         self._answer_started = False
         self._phase = None
+        self._video_items = []
         self._tool_ctx = llm.ToolContext(self.tools)
         tool_schemas = cast(
             list[ToolParam],
@@ -355,11 +363,17 @@ class ResponsesLLMStream(llm.LLMStream):
         reads_media = _reads_audio_and_video(str(self._model))
         video_read = any(t.get("type") == "video_read" for t in tool_schemas)
         if video_read and not reads_media:
-            # e.g. a FallbackAdapter backup handed the primary model's tools
-            logger.warning(
-                "model can't read video; sending the request without video_read",
-                extra={"model": str(self._model)},
-            )
+            # e.g. a FallbackAdapter backup handed the primary model's tools; once per model,
+            # not every turn
+            if str(self._model) not in _warned_video_read:
+                _warned_video_read.add(str(self._model))
+                logger.warning(
+                    "model can't read video; sending requests without openai.tools.VideoRead",
+                    extra={
+                        "model": str(self._model),
+                        "hint": "use gpt-6.3-astra for video, or remove VideoRead from its tools",
+                    },
+                )
             tool_schemas = [t for t in tool_schemas if t.get("type") != "video_read"]
             video_read = False
             extra_kwargs = _without_video_read_choice(extra_kwargs, has_tools=bool(tool_schemas))
@@ -534,11 +548,7 @@ class ResponsesLLMStream(llm.LLMStream):
                 # with the usage so the caller sees text was sent and never retries it
                 chunk = llm.ChatChunk(
                     id=self._response_id,
-                    delta=llm.ChoiceDelta(
-                        content="".join(self._held_commentary),
-                        role="assistant",
-                        extra=chunk.delta.extra if chunk and chunk.delta else None,
-                    ),
+                    delta=llm.ChoiceDelta(content="".join(self._held_commentary), role="assistant"),
                     usage=chunk.usage if chunk else None,
                 )
                 self._held_commentary = []
@@ -636,19 +646,9 @@ class ResponsesLLMStream(llm.LLMStream):
         self._llm._prev_resp_id = self._response_id
 
         chunk = None
-        delta = None
-        if video_items:
-            # stored on the assistant message, so a resent history replays the reads. extra
-            # merges shallowly, so the phase taken from the last message is carried along
-            openai_extra: dict[str, Any] = {"video_items": video_items}
-            if self._phase is not None:
-                openai_extra["phase"] = self._phase
-            delta = llm.ChoiceDelta(role="assistant", extra={"openai": openai_extra})
-            chunk = llm.ChatChunk(id=self._response_id, delta=delta)
         if usage := event.response.usage:
             chunk = llm.ChatChunk(
                 id=self._response_id,
-                delta=delta,
                 usage=llm.CompletionUsage(
                     completion_tokens=usage.output_tokens,
                     prompt_tokens=usage.input_tokens,
@@ -701,15 +701,25 @@ class ResponsesLLMStream(llm.LLMStream):
             # Models like gpt-5.3-codex label assistant messages as intermediate
             # `commentary` or the `final_answer`
             self._phase = event.item.phase
-            chunk = llm.ChatChunk(
-                id=self._response_id,
-                delta=llm.ChoiceDelta(
-                    role="assistant",
-                    content=None,
-                    extra={"openai": {"phase": event.item.phase}},
-                ),
-            )
+            chunk = self._openai_extra_chunk()
+        elif event.item.type.startswith("video_"):
+            # stored on the assistant message as each read finishes, so a resent history
+            # replays them, even after a reply interrupted before response.completed
+            self._video_items.append(event.item)
+            chunk = self._openai_extra_chunk()
         return chunk
+
+    def _openai_extra_chunk(self) -> llm.ChatChunk:
+        # extra merges shallowly, so every chunk carries all of extra["openai"]
+        extra: dict[str, Any] = {}
+        if self._phase is not None:
+            extra["phase"] = self._phase
+        if video_items := _replayable_video_items(self._video_items):
+            extra["video_items"] = video_items
+        return llm.ChatChunk(
+            id=self._response_id,
+            delta=llm.ChoiceDelta(role="assistant", content=None, extra={"openai": extra}),
+        )
 
     def _handle_response_output_text_delta(
         self, event: ResponseTextDeltaEvent

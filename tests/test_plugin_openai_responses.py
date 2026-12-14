@@ -23,6 +23,7 @@ from livekit.agents import (
     function_tool,
     llm as agents_llm,
 )
+from livekit.agents.llm import _responses_engine as responses_engine
 from livekit.plugins.openai import tools as openai_tools
 from livekit.plugins.openai.responses.llm import (
     _WS_HEARTBEAT,
@@ -882,6 +883,11 @@ class _ScriptedResponsesWS:
         response = {**_RESPONSE_CREATED["response"], "id": resp_id, "status": "completed"}
         frames = [
             {"type": "response.created", "sequence_number": 0, "response": response},
+            *(
+                {"type": "response.output_item.done", "sequence_number": 1, "output_index": i}
+                | {"item": item}
+                for i, item in enumerate(output)
+            ),
             {
                 "type": "response.completed",
                 "sequence_number": 1,
@@ -1055,10 +1061,16 @@ async def test_hosted_video_read_is_spoken(caplog: pytest.LogCaptureFixture) -> 
     chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
 
     async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
-        text = "".join([c.delta.content async for c in stream if c.delta and c.delta.content])
+        chunks = [c async for c in stream if c.delta]
     await llm_model.aclose()
 
+    text = "".join(c.delta.content for c in chunks if c.delta and c.delta.content)
     assert text == "It says HELLO."
+    # the reads reach the stored reply before any text, so a reply interrupted mid-stream
+    # still replays them
+    first_text = next(i for i, c in enumerate(chunks) if c.delta and c.delta.content)
+    extras = [c.delta.extra for c in chunks[:first_text] if c.delta and c.delta.extra]
+    assert len(extras[-1]["openai"]["video_items"]) == 4
     # the read results carry frames as data URLs; only the call id is logged
     logged = [r.__dict__["lk.pii.result"] for r in caplog.records if hasattr(r, "tool_type")]
     assert logged == [{"call_id": "vr_1"}] * 4
@@ -1176,7 +1188,12 @@ async def test_video_is_dropped_from_a_request_without_video_read() -> None:
 
 @pytest.mark.parametrize(
     ("model", "sends_audio"),
-    [("gpt-6.3-astra", True), ("openai/gpt-6.3-astra", True), ("gpt-4.1", False)],
+    [
+        ("gpt-6.3-astra", True),
+        ("openai/gpt-6.3-astra", True),
+        ("gpt-6.3-astra-2026-12-01", True),
+        ("gpt-4.1", False),
+    ],
 )
 async def test_audio_is_sent_only_to_models_that_read_it(model: str, sends_audio: bool) -> None:
     ws = _ScriptedResponsesWS([[_output_message("ok")]])
@@ -1201,27 +1218,30 @@ async def test_audio_is_sent_only_to_models_that_read_it(model: str, sends_audio
 
 
 async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # e.g. a FallbackAdapter backup handed the primary's VideoRead and history
-    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    monkeypatch.setattr(responses_engine, "_warned_video_read", set())
+    ws = _ScriptedResponsesWS([[_output_message("ok")], [_output_message("ok")]])
     llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
     chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
 
-    async with llm_model.chat(
-        chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()], tool_choice="required"
-    ) as stream:
-        async for _ in stream:
-            pass
+    for _ in range(2):
+        async with llm_model.chat(
+            chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()], tool_choice="required"
+        ) as stream:
+            async for _ in stream:
+                pass
     await llm_model.aclose()
 
     assert ws.payloads[0]["tools"] == []
     # "required" with no tools left is rejected
     assert "tool_choice" not in ws.payloads[0]
     assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
-    assert "model can't read video; sending the request without video_read" in caplog.text
+    # once per model, not every turn
+    assert caplog.text.count("model can't read video") == 1
 
 
 @pytest.mark.parametrize(

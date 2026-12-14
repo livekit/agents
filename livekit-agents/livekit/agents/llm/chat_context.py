@@ -429,6 +429,19 @@ def _fingerprint_default(value: Any) -> Any:
     return str(value)
 
 
+def _without_replay_media(extra: dict[str, Any]) -> dict[str, Any]:
+    """``extra`` without the hosted video reads an assistant message keeps for replay.
+
+    Their frames and audio are data URLs, megabytes a read: they are sent back to the
+    provider, but kept out of serialized transcripts, telemetry and session events.
+    """
+    openai_extra = extra.get("openai")
+    if not isinstance(openai_extra, dict) or "video_items" not in openai_extra:
+        return extra
+    openai_extra = {k: v for k, v in openai_extra.items() if k != "video_items"}
+    return {**extra, "openai": openai_extra}
+
+
 class ChatMessage(_ChatItemBase):
     id: str = Field(default_factory=lambda: utils.shortuuid("item_"))
     type: Literal["message"] = "message"
@@ -821,11 +834,7 @@ class ChatContext:
                 item = item.model_copy()
                 if exclude_image:
                     item.content = [c for c in item.content if not isinstance(c, ImageContent)]
-                    # hosted video reads kept for replay carry their frames as data URLs
-                    openai_extra = item.extra.get("openai")
-                    if isinstance(openai_extra, dict) and "video_items" in openai_extra:
-                        openai_extra = {k: v for k, v in openai_extra.items() if k != "video_items"}
-                        item.extra = {**item.extra, "openai": openai_extra}
+                    item.extra = _without_replay_media(item.extra)
                 if exclude_audio:
                     item.content = [c for c in item.content if not isinstance(c, AudioContent)]
                 # only strip the <expr/> dialect, and only in assistant messages

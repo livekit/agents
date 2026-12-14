@@ -125,8 +125,8 @@ def _ordered_parts(
     Text is joined exactly as it was before breakpoints existed, so the text parts
     always concatenate to the string a plain request would send. With ``breakpoints``,
     the part right before each CacheBreakpoint is tagged; a breakpoint with nothing
-    new before it (leading, or repeated) is ignored. Media ``to_media`` returns None
-    for is dropped without splitting the text around it.
+    new before it (leading, or repeated) is ignored. Media for which ``to_media``
+    returns None is dropped without splitting the text around it.
     """
     parts: list[dict[str, Any]] = []
     run = ""
