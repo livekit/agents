@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
@@ -64,6 +65,18 @@ SAMPLE_RATE = 24000
 # Output rates the API delivers; anything but 24000 is resampled on the server.
 SAMPLE_RATES = (8000, 16000, 24000)
 EXPRESSIONS = ("neutral", "excited", "sad", "whisper")
+# Voice ids of the expressive models: they take direction as tags in the text and refuse `style`.
+_EXPRESSIVE_PREFIXES = ("hx_", "x_")
+_MARKUP = re.compile(r"<[^<>]*>")
+
+
+def _has_speech(text: str) -> bool:
+    """Whether ``text`` has something to say once markup (``<warm>``, ``</warm>``) is set aside.
+    The API answers 400 to an utterance of markup alone, which the sentence tokenizer can cut off
+    on its own (``… hotel. </warm>``)."""
+    return any(c.isalnum() for c in _MARKUP.sub("", text))
+
+
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
@@ -126,7 +139,12 @@ def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str,
         "format": "pcm16",
         "request_id": request_id,
     }
-    if opts.expression and opts.expression != "neutral":
+    if (
+        opts.expression
+        and opts.expression != "neutral"
+        and not opts.voice.startswith(_EXPRESSIVE_PREFIXES)
+    ):
+        # an expressive voice refuses `style` and plays neutral instead
         body["style"] = opts.expression
     if opts.digits:
         body["digits"] = opts.digits
@@ -486,7 +504,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             try:
                 async for ev in sent_tokenizer_stream:
                     text = ev.token.strip()
-                    if not text:
+                    if not _has_speech(text):
                         continue
                     utt_id = utils.shortuuid()
                     # the owning TTS's current options: an update_options() between two
