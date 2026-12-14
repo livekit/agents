@@ -1345,7 +1345,7 @@ async def test_video_read_with_function_tools_fails_before_sending() -> None:
     chat_ctx = agents_llm.ChatContext.empty()
     chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
 
-    with pytest.raises(APIError, match="video_read can't be combined with function tools"):
+    with pytest.raises(APIError, match="VideoRead can't be combined with function tools"):
         async with llm_model.chat(
             chat_ctx=chat_ctx,
             tools=[openai_tools.VideoRead(), lookup_order],

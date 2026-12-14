@@ -876,6 +876,8 @@ class ChatContext:
         *,
         inject_dummy_user_message: bool = True,
         prompt_cache_breakpoints: bool = False,
+        audio_input: bool = False,
+        video_input: bool = False,
     ) -> tuple[list[dict], Literal[None]]: ...
 
     @overload

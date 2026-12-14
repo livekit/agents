@@ -399,12 +399,10 @@ class ResponsesLLMStream(llm.LLMStream):
             video_read = False
             extra_kwargs = _without_video_read_choice(extra_kwargs, has_tools=bool(tool_schemas))
         if video_read and any(t.get("type") == "function" for t in tool_schemas):
+            # the hint goes in the message: APIError's str() shows only the message
             raise APIError(
-                "video_read can't be combined with function tools",
-                body={
-                    "hint": "hosted video reads reject tools that the client runs; use an "
-                    "agent without function tools for video, or hand off to one"
-                },
+                "openai.tools.VideoRead can't be combined with function tools; use an agent "
+                "without function tools for video, or hand off to one",
                 retryable=False,
             )
         chat_ctx, _ = self._chat_ctx.to_provider_format(
