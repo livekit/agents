@@ -346,6 +346,24 @@ async def test_stream_never_sends_a_closing_tag_on_its_own():
 
 
 @pytest.mark.asyncio
+async def test_a_stream_of_markup_alone_plays_silence_instead_of_failing():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY, voice="hx_bela")
+    ws = _FakeWS()
+    tts._pool = _FakePool(ws)  # type: ignore[assignment]
+
+    # nothing is sent, and the stream ends with a little silence instead of a no-audio error
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("</warm>")
+    stream.end_input()
+    frames = [ev.frame async for ev in stream]
+    assert ws.sent == []
+    assert sum(f.duration for f in frames) > 0
+    assert all(not any(f.data) for f in frames)
+
+
+@pytest.mark.asyncio
 async def test_stream_server_error_is_an_api_status_error_and_keeps_the_socket():
     from livekit.plugins.vartaloop import TTS
 

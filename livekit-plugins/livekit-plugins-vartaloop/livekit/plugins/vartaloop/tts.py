@@ -484,8 +484,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         )
 
         sent_tokenizer_stream = self._tts._sentence_tokenizer.stream()
-        # utterances sent and not yet ended: (request_id, segment_id), in order
-        pending: deque[tuple[str, str]] = deque()
+        # utterances sent and not yet ended: (request_id, segment_id), in order; a request_id of
+        # None is a sentence with nothing to say, played as a short silence in its place
+        pending: deque[tuple[str | None, str]] = deque()
         # set once a message is on the wire, or when there is nothing to send
         sent_or_done = asyncio.Event()
         # set after every send: an untimed wait (nothing was pending) must restart with a timeout
@@ -505,6 +506,11 @@ class SynthesizeStream(tts.SynthesizeStream):
                 async for ev in sent_tokenizer_stream:
                     text = ev.token.strip()
                     if not _has_speech(text):
+                        # markup alone (`</warm>` cut off after a full stop) is refused by the
+                        # API: it is not sent, and plays as silence so the segment still has audio
+                        pending.append((None, ev.segment_id or request_id))
+                        sent_or_done.set()
+                        utterance_sent.set()
                         continue
                     utt_id = utils.shortuuid()
                     # the owning TTS's current options: an update_options() between two
@@ -522,16 +528,31 @@ class SynthesizeStream(tts.SynthesizeStream):
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             await sent_or_done.wait()
             if sender_done.is_set() and not pending:
-                return  # nothing was sent (empty input)
+                return  # nothing was pushed (empty input)
 
             current_segment: str | None = None
             current_utt: str | None = None
+            silence = b"\0" * (self._opts.sample_rate // 100 * 2 * NUM_CHANNELS)  # 10 ms
+
+            def _play_silences() -> None:
+                nonlocal current_segment
+                while pending and pending[0][0] is None:
+                    _, seg = pending.popleft()
+                    if current_segment != seg:
+                        if current_segment is not None:
+                            output_emitter.end_segment()
+                        output_emitter.start_segment(segment_id=seg)
+                        current_segment = seg
+                    output_emitter.push(silence)
+
             while True:
+                _play_silences()
                 if sender_done.is_set() and not pending:
                     # the last utterance ended before the input closed: nothing more will come
                     output_emitter.end_input()
                     return
                 msg = await _receive_or_sender_done(ws)
+                _play_silences()  # queued while waiting: an event can only be for what follows
                 if msg is None:
                     continue
                 if msg.type in (
@@ -561,7 +582,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 ev_type = data.get("type")
                 ev_utt = data.get("request_id")
 
-                ours = bool(pending) and ev_utt == pending[0][0]
+                ours = bool(pending) and pending[0][0] is not None and ev_utt == pending[0][0]
                 if ev_type == "error":
                     if ev_utt is not None and not ours:
                         # a late error of an utterance that is not ours (pooled socket leftover)
@@ -584,6 +605,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
                 if ev_type == "start":
                     current_utt, seg = pending[0]
+                    assert current_utt is not None  # silences are played before any event
                     if current_segment != seg:
                         if current_segment is not None:
                             output_emitter.end_segment()
