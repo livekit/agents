@@ -1,8 +1,11 @@
 from datetime import date
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from livekit.agents import beta
+from livekit.agents.beta.workflows.dob import _reads_both_ways
 
 pytestmark = pytest.mark.unit
 
@@ -30,3 +33,55 @@ async def test_dob_four_digit_year_unchanged() -> None:
 
     await task._update_dob_impl(2001, 12, 31, ctx=None)  # type: ignore[arg-type]
     assert task._current_dob == date(2001, 12, 31)
+
+
+@pytest.mark.parametrize(
+    "user_texts, month, day, expected",
+    [
+        (["03/04/1990"], 3, 4, True),
+        (["1990", "03/04"], 3, 4, True),
+        (["15/01/1990"], 1, 15, False),
+        (["04/04/1990"], 4, 4, False),
+        (["1990-04-03"], 4, 3, False),
+    ],
+)
+def test_dob_reads_both_ways(user_texts: list[str], month: int, day: int, expected: bool) -> None:
+    assert _reads_both_ways(user_texts, month, day) is expected
+
+
+def _text_ctx() -> Any:
+    return SimpleNamespace(
+        speech_handle=SimpleNamespace(input_details=SimpleNamespace(modality="text"))
+    )
+
+
+async def _say(task: beta.workflows.GetDOBTask, text: str) -> None:
+    chat_ctx = task.chat_ctx.copy()
+    chat_ctx.add_message(role="user", content=text)
+    await task.update_chat_ctx(chat_ctx)
+
+
+@pytest.mark.asyncio
+async def test_dob_text_mode_confirms_a_date_that_reads_both_ways() -> None:
+    task = beta.workflows.GetDOBTask()
+    await _say(task, "03/04/1990")
+
+    await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
+    assert not task.done()
+    assert any(t.id == "confirm_dob" for t in task.tools)
+
+
+@pytest.mark.asyncio
+async def test_dob_swapping_the_read_back_date_settles_the_order() -> None:
+    task = beta.workflows.GetDOBTask()
+    await _say(task, "03/04/1990")
+
+    await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
+    # both readings before the user has seen a read-back: still ask
+    await task._update_dob_impl(1990, 4, 3, ctx=_text_ctx())
+    assert not task.done()
+
+    await _say(task, "no, the other way round")
+    await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
+    assert task.done()
+    assert task._current_dob == date(1990, 3, 4)
