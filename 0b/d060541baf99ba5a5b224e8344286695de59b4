@@ -1,0 +1,29 @@
+docs/internals/telemetry-reference.md
+  s_506d67733454db::t_fc56d6492365f9 340-344
+docs/internals/telemetry.md
+  s_506d67733454db::t_d7439e6856f4f8 308
+rust/crates/lk-agents-abi/src/telemetry/spans/common.rs
+  s_506d67733454db::t_7ec9d2050fd2a1 33
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_506d67733454db::t_9b5c9d79f19a55 46-47,50,61
+rust/crates/lk-agents-net/src/export/otlp/mod.rs
+  s_506d67733454db::t_b0d31117074314 283,342
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_506d67733454db::t_176919045d5f07 469-474,483-506
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0bd060541baf99ba5a5b224e8344286695de59b4",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
