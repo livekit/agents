@@ -222,7 +222,12 @@ class SpeechStream(stt.SpeechStream):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         language: str = DEFAULT_LANGUAGE,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=stt._opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=stt._opts.sample_rate,
+            num_channels=stt._opts.num_channels,
+        )
         self._stt: STT = stt
         self._language = language
         self._ws: aiohttp.ClientWebSocketResponse | None = None

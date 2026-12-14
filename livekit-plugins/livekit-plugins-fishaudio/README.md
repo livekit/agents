@@ -80,3 +80,18 @@ session = AgentSession(
 No `stt`, `tts`, `vad` or turn detector is needed. Fish Audio decides what interrupts the agent, and only the text the user heard is kept in the chat context. Fish Audio also decides when the user's turn ends, so push-to-talk and other manual turn-taking are not supported.
 
 The agent speaks English unless you pass `language`, one of `en`, `zh`, `ja`, `es`, `pt`, `fr`, `de` or `ko`. Tell the `llm` in its instructions to reply in that language, and pick a `voice` that speaks it. The user is transcribed in whatever language they speak.
+
+### Realtime API
+
+`fishaudio.realtime.RealtimeModel` runs a conversation on Fish Audio's Realtime API, a speech-to-speech model that listens, thinks and speaks by itself:
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import fishaudio
+
+session = AgentSession(
+    llm=fishaudio.realtime.RealtimeModel(),
+)
+```
+
+No `stt`, `llm`, `tts`, `vad` or turn detector is needed. Instructions and tools work as with any realtime model. Pass `voice` to use a Fish Audio voice ID. Pass `language` with a BCP-47 tag, such as `"ja"` or `"es-MX"`, to set the language the model replies in. Left out, the model chooses, and tends to reply in the language of its instructions.
