@@ -57,6 +57,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.language import LanguageCode
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
@@ -252,7 +253,7 @@ class STT(stt.STT):
                 _utils.merge_keywords(self._opts.keywords, session_terms)
             )
         except ValueError as e:
-            logger.warning("ignoring session keyterms update: %s", e)
+            logger.warning("ignoring session keyterms update", extra={ATTR_LK_ERROR: str(e)})
             return
         self._session_keyterms = session_terms
         for stream in self._streams:

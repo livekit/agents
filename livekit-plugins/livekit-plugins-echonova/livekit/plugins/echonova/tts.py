@@ -52,6 +52,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -704,7 +705,7 @@ class _RequestRunner:
             await _discard(pool, ws)
             raise
         except BaseException as e:
-            logger.debug("EchoNova TTS cancel was not acknowledged", extra={"error": str(e)})
+            logger.debug("EchoNova TTS cancel was not acknowledged", extra={ATTR_LK_ERROR: str(e)})
             # close now so the server stops synthesizing (and billing) this request
             await _discard(pool, ws)
             return
