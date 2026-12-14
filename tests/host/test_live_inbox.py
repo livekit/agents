@@ -8,6 +8,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
 import httpx
 
@@ -212,6 +213,21 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+async def test_a_released_tool_step_offers_no_tool_call(a2a_door: Door) -> None:
+    """The model request that answers only a tool's update forbids tool calls."""
+    service = BookingService()
+    agent = front_desk(service)
+    model = cast(FakeLLM, agent.llm)
+    async with (
+        a2a_door(handler_for(agent), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: service.acknowledged.is_set(), "the released step was not answered")
+        assert model.tool_choices[-1] == "none"
+        service.gate.set()
+        await until(lambda: booking.reader.done(), "the booking task did not settle on release")
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

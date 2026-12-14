@@ -318,9 +318,14 @@ mod detached_duplicate_admission {
                     text: AgentText("Checking.".into()),
                 },
                 Input::Advance { ms: Millis(100) },
-                // The first update released the model step, but the actual body remains live.
-                call(1),
+                // The first update released the model step, but the actual body remains live; the
+                // step that answers the update may not call tools, so a new reply calls again.
                 Input::LlmEnd { chat: Ref::new(1) },
+                Input::Advance { ms: Millis(100) },
+                Input::GenerateReply { user_input: None, instructions: None, allow: None },
+                Input::Advance { ms: Millis(100) },
+                call(2),
+                Input::LlmEnd { chat: Ref::new(2) },
                 Input::Advance { ms: Millis(100) },
             ];
             for input in &first {
@@ -343,7 +348,7 @@ mod detached_duplicate_admission {
             assert!(rejected, "the shared policy must record the duplicate refusal");
 
             // Finish the model's follow-up to the duplicate refusal, then the background body.
-            run.apply(&Input::LlmEnd { chat: Ref::new(2) }).await;
+            run.apply(&Input::LlmEnd { chat: Ref::new(3) }).await;
             run.apply(&Input::Advance { ms: Millis(100) }).await;
             run.apply(&Input::ToolUpdate {
                 tool: Ref::new(0),

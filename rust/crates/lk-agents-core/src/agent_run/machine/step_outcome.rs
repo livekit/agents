@@ -49,6 +49,8 @@ impl AgentRun {
         let mut replies = false;
         // Results the person has not heard: a question ending the step must not drop them.
         let mut results = false;
+        // a step that asks a reply only to updates offers no tool call next; a typed output is a call
+        let mut updates_only = !structured;
         let mut calls = Vec::with_capacity(recorded.len());
         let mut outputs = Vec::with_capacity(recorded.len());
         for Recorded { id, item, settled } in &recorded {
@@ -87,6 +89,9 @@ impl AgentRun {
                 _ => None,
             };
             results |= this.is_none() && reply_required;
+            if reply_required && !matches!(outcome, ToolOutcome::Update { .. }) {
+                updates_only = false;
+            }
             if terminal.is_none() {
                 if this.is_some() {
                     terminal_call = Some(item.call_id.clone());
@@ -133,6 +138,7 @@ impl AgentRun {
             return self.proceed(next, now, fx);
         }
         if !self.input.opening.coordinated() {
+            self.tools_forbidden = updates_only && matches!(next, Next::Continue);
             self.history.extend(items);
             return self.proceed(next, now, fx);
         }

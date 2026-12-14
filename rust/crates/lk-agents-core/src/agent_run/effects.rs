@@ -23,11 +23,14 @@ pub enum AgentRunEffect {
     InstructionsCancel {
         render: RenderId,
     },
+    /// Start the model request `request`; it offers `tools`, which it may not call when
+    /// `tools_forbidden`.
     LlmRequestStart {
         request: RequestId,
         llm: ResourceId,
         chat_ctx: ChatContext,
         tools: Vec<ToolSpec>,
+        tools_forbidden: bool,
     },
     /// Coordinated: plan and start the model request `request` (its chunks come back as
     /// [`super::AgentRunEvent::LlmChunk`]). `pending` are the items recorded since the last plan, merged by id;

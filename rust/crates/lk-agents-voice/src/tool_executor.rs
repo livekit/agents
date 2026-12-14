@@ -285,6 +285,8 @@ pub(crate) struct Pending {
     pub(crate) update_id: String,
     /// The call's host: the deferred reply's instructions are its templates.
     pub(crate) hosted: HostedTool,
+    /// The tool's final result, not one of its updates.
+    pub(crate) result: bool,
 }
 
 /// The pending updates one deferred reply answers, in arrival order.

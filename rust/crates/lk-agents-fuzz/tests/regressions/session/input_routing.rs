@@ -696,11 +696,7 @@ fn response_handoff(reused_call_ids: bool) {
         .await;
         run.apply(&Input::Advance { ms: Millis(100) }).await;
         let presentation = requests.lock().last().unwrap().clone();
-        assert_eq!(
-            presentation.tool_choice,
-            Some(lk_agents_abi::ToolChoice::Forbidden),
-            "a result presentation must not start new remote work"
-        );
+        assert_eq!(presentation.tool_choice, None, "a result presentation may act on the result");
         assert!(
             presentation.chat_ctx.items.iter().filter_map(|item| item.as_message()).any(
                 |message| message.role == Role::System
