@@ -1060,11 +1060,16 @@ class LLM(llm.LLM):
 
         Requests time out after 70 s by default, because the gateway allows a model up to 60 s
         to its first token. Pass ``conn_options`` to ``chat()``, or
-        ``AgentSession(conn_options=...)``, to change it. Tool calling works on
-        ``qwen/qwen3.8-27b`` and the hosted models, not on ``qwen/qwen3.5-0.8b`` or Gemma.
+        ``AgentSession(conn_options=...)``, to change it. Every model in ``VLMRunChatModels``
+        takes tools except ``qwen/qwen3.5-0.8b``. A ``temperature`` or ``top_p`` the model does
+        not take raises ``ValueError``.
 
         For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.RealtimeModel``.
         """
+
+        for name, value in (("temperature", temperature), ("top_p", top_p)):
+            if is_given(value) and name in _VLMRUN_UNSUPPORTED_SAMPLING.get(model, ()):
+                raise ValueError(f"VLM Run model {model!r} does not accept {name!r}")
 
         api_key = api_key or os.environ.get("VLMRUN_API_KEY")
         if not api_key:
@@ -1256,6 +1261,10 @@ class LLMStream(_LLMStream):
 # The gateway allows a model up to 60 s to its first token
 # (https://docs.vlm.run/gateway/error-codes), past the framework's 10 s default.
 _VLMRUN_CONN_OPTIONS = APIConnectOptions(timeout=70.0)
+# supported_parameters on GET https://gateway.vlm.run/openai/models; the gateway answers 400
+_VLMRUN_UNSUPPORTED_SAMPLING: dict[str, tuple[str, ...]] = {
+    "google/diffusiongemma-26b-a4b-it": ("temperature",),
+}
 
 
 class _VLMRunLLM(LLM):
@@ -1265,7 +1274,8 @@ class _VLMRunLLM(LLM):
     and a request with no user message with "No user query found in messages".
     ``generate_reply(instructions=...)`` produces both. Later instructions become inline user
     turns where they fall, and "(empty)" is added as the first user turn when there is none, as
-    the anthropic and aws formats do.
+    the anthropic and aws formats do. The gateway also rejects the ``developer`` role, so it is
+    sent as ``system``.
     """
 
     def chat(
@@ -1282,6 +1292,12 @@ class _VLMRunLLM(LLM):
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
         shaped = convert_mid_conversation_instructions(chat_ctx)
+        shaped.items = [
+            item.model_copy(update={"role": "system"})
+            if item.type == "message" and item.role == "developer"
+            else item
+            for item in shaped.items
+        ]
         if not any(item.type == "message" and item.role == "user" for item in shaped.items):
             first = shaped.items[0] if shaped.items else None
             after_system = first is not None and first.type == "message" and first.role == "system"

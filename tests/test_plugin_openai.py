@@ -670,3 +670,48 @@ async def test_with_vlmrun_timeout_outlasts_the_gateway_first_token_deadline(
     assert req.extensions["timeout"]["read"] == APIConnectOptions().timeout, (
         "an explicit APIConnectOptions() equal to the default keeps the framework timeout"
     )
+
+
+async def test_with_vlmrun_developer_message_goes_out_as_the_system_preamble(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    # the gateway answers role "developer" with 400 "Input should be 'system', 'user', ..."
+    ctx = ChatContext()
+    ctx.add_message(role="developer", content="Be terse.")
+    ctx.add_message(role="user", content="hi")
+    messages = json.loads((await _vlmrun_request(vlmrun_transport, ctx)).content)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert messages[0]["content"] == "Be terse."
+
+
+def test_with_vlmrun_rejects_a_sampling_field_the_model_does_not_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLMRUN_API_KEY", "vlm-env")
+    model = "google/diffusiongemma-26b-a4b-it"
+    with pytest.raises(ValueError, match="does not accept 'temperature'"):
+        LLM.with_vlmrun(model=model, temperature=0.2)
+    LLM.with_vlmrun(model=model, top_p=0.9)
+    LLM.with_vlmrun(model="qwen/qwen3.8-27b", temperature=0.2, top_p=0.9)
+
+
+async def test_with_vlmrun_sends_tools_without_strict_schemas(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    from livekit.agents.llm import function_tool
+
+    @function_tool
+    async def look_up(city: str, days: int = 1) -> str:
+        """Look up the weather.
+
+        Args:
+            city: The city.
+            days: How many days.
+        """
+        return "sunny"
+
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx(), tools=[look_up])
+    (tool,) = json.loads(req.content)["tools"]
+    assert tool["function"]["name"] == "look_up"
+    assert not tool["function"].get("strict"), "the gateway's models take plain JSON schemas"
+    assert tool["function"]["parameters"]["required"] == ["city"], "days keeps its default"
