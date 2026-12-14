@@ -89,9 +89,13 @@ SpeechmaticsModels = Literal[
     "speechmatics/linden-1",
 ]
 InworldModels = Literal["inworld/inworld-stt-1",]
-GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
+GoogleModels = Literal[
+    "google/gemini-transcribe-live-1",
+    "google/gemini-3.5-transcribe-live",
+]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
+MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -333,12 +337,13 @@ def _keyterms_extra_for_model(
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
             logger.warning(
-                "dropped %d of %d session keyterms: Muse accepts at most %d keywords "
-                "of up to %d characters each, and configured keywords come first",
-                len(dropped),
-                len(session_keyterms),
-                _META_MAX_KEYWORDS,
-                _META_MAX_KEYWORD_CHARS,
+                "dropped excess or oversized session keyterms; configured keywords take precedence",
+                extra={
+                    "dropped_count": len(dropped),
+                    "session_keyterm_count": len(session_keyterms),
+                    "max_keywords": _META_MAX_KEYWORDS,
+                    "max_keyword_chars": _META_MAX_KEYWORD_CHARS,
+                },
             )
         return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
@@ -374,10 +379,12 @@ def _drop_ineffective_language_hint(
     del extra_kwargs["language_hint"]
     if warn:
         logger.warning(
-            "removed `language_hint` for model '%s': the gateway applies a hint only in "
-            "'multi' language mode, and this session's language is '%s'",
-            model,
-            language if is_given(language) else "unset",
+            "removed language_hint because the session language is not multi",
+            extra={
+                "model": model,
+                "language": language if is_given(language) else "unset",
+                "expected_language": "multi",
+            },
         )
     return True
 
@@ -474,6 +481,11 @@ def _is_openai_model(model: str) -> bool:
     return model == "openai" or model.startswith("openai/")
 
 
+def _is_microsoft_model(model: str) -> bool:
+    # a bare "microsoft" resolves to the provider's default model on the gateway
+    return model == "microsoft" or model.startswith("microsoft/")
+
+
 def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
     """The provider a model name belongs to (the part before "/"), or None if unknown."""
     if not (is_given(model) and isinstance(model, str)):
@@ -484,14 +496,14 @@ def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
 def _needs_client_endpointing(model: NotGivenOr[STTModels | str]) -> bool:
     """True for models that finalize a turn only when the client sends session.finalize.
 
-    Speechmatics RT and OpenAI gpt-live-transcribe detect no turns themselves, so without a
-    VAD-driven finalize they return interim transcripts and no finals.
+    Speechmatics RT, OpenAI gpt-live-transcribe and Microsoft MAI-Transcribe detect no turns
+    themselves, so without a VAD-driven finalize they return interim transcripts and no finals.
     """
     if not (is_given(model) and isinstance(model, str)):
         return False
     if model.startswith("speechmatics/"):
         return model != "speechmatics/linden-1"
-    return _is_openai_model(model)
+    return _is_openai_model(model) or _is_microsoft_model(model)
 
 
 def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
@@ -505,10 +517,12 @@ def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
         logger.warning(
-            "model %r takes audio only at %d Hz; the gateway will refuse %d Hz",
-            model,
-            required,
-            sample_rate,
+            "model requires a different sample rate; the gateway will reject this audio",
+            extra={
+                "model": model,
+                "expected_sample_rate_hz": required,
+                "actual_sample_rate_hz": sample_rate,
+            },
         )
 
 
@@ -522,10 +536,7 @@ def _resolve_vad_for_model(
         return vad_instance
     needs_vad = _needs_client_endpointing(model)
     if vad_instance is not None and not needs_vad:
-        logger.warning(
-            "`vad` will be ignored: model %r handles endpointing server-side.",
-            model,
-        )
+        logger.warning("ignoring vad because the model handles endpointing", extra={"model": model})
         return None
     if needs_vad and vad_instance is None:
         from .vad import VAD
@@ -560,6 +571,7 @@ STTModels = (
     | GoogleModels
     | OpenAIModels
     | MetaModels
+    | MicrosoftModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -745,6 +757,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: MicrosoftModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: MetaModels,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -827,7 +857,7 @@ class STT(stt.STT):
             vad (VAD, optional): External Voice Activity Detector. When provided, each audio
                 frame is forwarded to the VAD and `session.finalize` is sent to the inference
                 gateway on end of speech. Used for Speechmatics RT (enhanced/standard), OpenAI
-                gpt-live-transcribe, and AssemblyAI with `external_endpointing=True`.
+                gpt-live-transcribe, Microsoft MAI-Transcribe, and AssemblyAI with `external_endpointing=True`.
                 Speechmatics RT and OpenAI use a default VAD when none is passed.
             external_endpointing (bool): Let AgentSession's turn handling or a direct call to
                 the stream's `flush()` finalize a turn on AssemblyAI. A supplied `vad` drives
@@ -1082,9 +1112,11 @@ class STT(stt.STT):
         ):
             if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to the STT provider",
+                    extra={
+                        "original_chars": len(text),
+                        "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    },
                 )
                 text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(extra={"agent_context": text})
@@ -1381,12 +1413,13 @@ class SpeechStream(stt.SpeechStream):
         required = _required_sample_rate(model)
         if required is not None and required != self._opts.sample_rate:
             logger.warning(
-                "live stream stays on %r: %r takes audio only at %d Hz, this stream was "
-                "created at %d Hz",
-                self._opts.model,
-                model,
-                required,
-                self._opts.sample_rate,
+                "keeping the current STT model because the new model requires a different sample rate",
+                extra={
+                    "current_model": self._opts.model,
+                    "requested_model": model,
+                    "expected_sample_rate_hz": required,
+                    "actual_sample_rate_hz": self._opts.sample_rate,
+                },
             )
             return True
         return False
@@ -1631,7 +1664,10 @@ class SpeechStream(stt.SpeechStream):
                         retryable=True,
                     )
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected LiveKit Inference STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
                 data = json.loads(msg.data)
                 kind = data.get("type")
@@ -1729,12 +1765,16 @@ class SpeechStream(stt.SpeechStream):
                     done, _ = await asyncio.wait(
                         (connection.reader, inactivity), return_when=asyncio.FIRST_COMPLETED
                     )
+                    # An active reader failure takes precedence over a simultaneous timeout.
+                    if (
+                        connection is self._connection
+                        and connection.reader in done
+                        and (inactivity not in done or not connection.reader.cancelled())
+                    ):
+                        connection.reader.result()
+                        return
                     if inactivity in done:
                         return
-                    if connection is not self._connection:
-                        continue
-                    connection.reader.result()
-                    return
             finally:
                 await utils.aio.gracefully_cancel(inactivity)
 

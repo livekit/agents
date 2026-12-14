@@ -45,6 +45,7 @@ from livekit.agents.llm._realtime.openai import (
 )
 from livekit.agents.llm._realtime.openai_utils import DEFAULT_MAX_SESSION_DURATION
 from livekit.agents.log import logger
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from openai.types.realtime import NoiseReductionType
 
@@ -493,10 +494,13 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
 
                         retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
                         logger.warning(
-                            "OpenAI Realtime translation connection failed, "
-                            f"retrying in {retry_interval}s",
+                            "OpenAI Realtime translation connection failed, retrying",
                             exc_info=e,
-                            extra={"attempt": num_retries, "max_retries": max_retries},
+                            extra={
+                                "attempt": num_retries,
+                                "max_retries": max_retries,
+                                "retry_interval_s": retry_interval,
+                            },
                         )
                         await asyncio.sleep(retry_interval)
                     num_retries += 1
@@ -515,7 +519,7 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
         }
 
         if lk_oai_debug:
-            logger.debug(f"connecting to Realtime translation API: {url}")
+            logger.debug("connecting to the Realtime translation API", extra={"lk.pii.url": url})
 
         try:
             return await asyncio.wait_for(
@@ -642,7 +646,10 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
         elif event_type == "error":
             self._handle_error(event)
         elif lk_oai_debug:
-            logger.debug(f"unhandled event: {event_type}", extra={"lk.pii.event": event})
+            logger.debug(
+                "ignored an unhandled OpenAI Realtime event",
+                extra={"lk.pii.event": event, "event_type": event_type},
+            )
 
     def _handle_output_audio_delta(self, event: dict[str, Any]) -> None:
         data = base64.b64decode(event["delta"])
@@ -681,7 +688,7 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
             extra={
                 "code": error_body.get("code"),
                 "type": error_body.get("type"),
-                "lk.pii.error": error_body,
+                ATTR_LK_ERROR: error_body,
             },
         )
         recoverable = not _is_fatal_error(

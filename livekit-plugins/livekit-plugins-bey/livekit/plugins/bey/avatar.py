@@ -17,6 +17,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -150,7 +151,12 @@ class AvatarSession(BaseAvatarSession):
                     raise
                 logger.warning(
                     "failed to call bey presence api",
-                    extra={"attempt": attempt + 1, "status_code": e.status_code},
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise
@@ -158,7 +164,11 @@ class AvatarSession(BaseAvatarSession):
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
                     "failed to call bey presence api",
-                    extra={"attempt": attempt + 1, "error": str(e)},
+                    extra={
+                        "attempt": attempt + 1,
+                        "lk.pii.error": str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError(

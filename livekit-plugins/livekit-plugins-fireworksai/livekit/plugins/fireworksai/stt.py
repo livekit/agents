@@ -363,7 +363,10 @@ class SpeechStream(stt.SpeechStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.error("unexpected FireworksAI message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected FireworksAI message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:

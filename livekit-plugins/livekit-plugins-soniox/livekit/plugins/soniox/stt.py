@@ -242,7 +242,12 @@ class SpeechStream(stt.SpeechStream):
     ) -> None:
         """Set up state and queues for a WebSocket-based transcription stream."""
         self._drain_started = asyncio.Event()
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=stt._params.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=stt._params.sample_rate,
+            num_channels=stt._params.num_channels or 1,
+        )
         self._stt: STT = stt
         self._language_hints = [LanguageCode(language).language] if language else None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -312,7 +317,7 @@ class SpeechStream(stt.SpeechStream):
         )
         # Set initial configuration message.
         await ws.send_str(json.dumps(config))
-        logger.debug("Soniox Speech-to-Text API connection established!")
+        logger.debug("Soniox Speech-to-Text API connection established")
 
         self._reported_duration_ms = 0
         self._num_output_tokens = 0
@@ -369,28 +374,19 @@ class SpeechStream(stt.SpeechStream):
             except APIError:
                 raise
             except asyncio.TimeoutError as e:
-                logger.error(
-                    f"Timeout during Soniox Speech-to-Text API connection/initialization: {e}"
-                )
                 raise APITimeoutError(
                     "Timeout connecting to or initializing Soniox Speech-to-Text API session"
                 ) from e
 
             except aiohttp.ClientResponseError as e:
-                logger.error(
-                    "Soniox Speech-to-Text API status error during session init:"
-                    + f"{e.status} {e.message}"
-                )
                 raise APIStatusError(
                     message=e.message, status_code=e.status, request_id=None, body=None
                 ) from e
 
             except aiohttp.ClientError as e:
-                logger.error(f"Soniox Speech-to-Text API connection error: {e}")
                 raise APIConnectionError(f"Soniox Speech-to-Text API connection error: {e}") from e
 
             except Exception as e:
-                logger.exception(f"Unexpected error occurred: {e}")
                 raise APIConnectionError(f"An unexpected error occurred: {e}") from e
             # Close the WebSocket connection on finish.
             finally:
@@ -408,7 +404,7 @@ class SpeechStream(stt.SpeechStream):
         except (aiohttp.ClientError, ConnectionError) as e:
             raise APIConnectionError("Soniox STT keepalive write failed") from e
         except Exception as e:
-            logger.error(f"Error while sending keep alive message: {e}")
+            logger.error("failed to send Soniox STT keepalive", exc_info=e)
 
     async def _prepare_audio_task(self) -> None:
         """Read audio frames and enqueue PCM data for sending."""
@@ -541,8 +537,8 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning(
-                        f"Unexpected message type from Soniox Speech-to-Text API: {msg.type}"
+                    logger.debug(
+                        "ignored an unexpected Soniox STT message", extra={"message_type": msg.type}
                     )
                     continue
 
@@ -649,7 +645,6 @@ class SpeechStream(stt.SpeechStream):
                     if has_error:
                         err_code = content.get("error_code")
                         err_msg = content.get("error_message", "Unknown Soniox STT error")
-                        logger.error(f"WebSocket error: {err_code} - {err_msg}")
                         status_code = int(err_code) if isinstance(err_code, int) else -1
                         if isinstance(err_code, str) and err_code.isdigit():
                             status_code = int(err_code)
@@ -660,13 +655,13 @@ class SpeechStream(stt.SpeechStream):
                         )
 
                     if content.get("finished"):
-                        logger.debug("Transcription finished")
+                        logger.debug("transcription finished")
                         return
 
                 except APIError:
                     raise
                 except Exception as e:
-                    logger.exception(f"Error processing message: {e}")
+                    logger.debug("failed to process Soniox STT message; skipping it", exc_info=e)
 
         except asyncio.CancelledError:
             # Normal shutdown — don't trigger reconnect.

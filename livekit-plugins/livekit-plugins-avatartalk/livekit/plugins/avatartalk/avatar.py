@@ -94,7 +94,7 @@ class AvatarSession(BaseAvatarSession):
         )
 
         logger.debug(
-            "Starting Avatartalk agent session",
+            "starting Avatartalk agent session",
             extra={"avatar": self._avatar, "room_name": room.name},
         )
         try:
@@ -129,4 +129,4 @@ class AvatarSession(BaseAvatarSession):
                 ),
             )
         except AvatarTalkException as e:
-            logger.error(e)
+            logger.error("AvatarTalk session failed", exc_info=e)

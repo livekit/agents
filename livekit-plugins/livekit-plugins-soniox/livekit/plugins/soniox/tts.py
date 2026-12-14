@@ -351,7 +351,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         if self._connection is not None and not self._connection.closed and self._stream_id:
             self._connection.cancel_stream(self._stream_id)
             logger.debug(
-                "Sent cancellation for Soniox TTS stream",
+                "sent cancellation for Soniox TTS stream",
                 extra={"stream_id": self._stream_id},
             )
 
@@ -545,10 +545,13 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         retry_interval = self._conn_options._interval_for_retry(active.attempt)
         logger.warning(
-            "Soniox TTS stream failed: %s, retrying in %ss",
-            exc,
-            retry_interval,
-            extra={"stream_id": active.stream_id, "attempt": active.attempt + 1},
+            "Soniox TTS stream failed; retrying",
+            extra={
+                "stream_id": active.stream_id,
+                "attempt": active.attempt + 1,
+                "retry_interval_s": retry_interval,
+            },
+            exc_info=exc,
         )
         await asyncio.sleep(retry_interval)
 
@@ -678,7 +681,7 @@ class _Connection:
             self._is_current = False
             raise
 
-        logger.debug("Soniox TTS WebSocket connection established!")
+        logger.debug("Soniox TTS WebSocket connection established")
         self._send_task = asyncio.create_task(self._send_loop(), name="soniox-tts-send")
         self._recv_task = asyncio.create_task(self._recv_loop(), name="soniox-tts-recv")
         self._keepalive_task = asyncio.create_task(
@@ -819,10 +822,6 @@ class _Connection:
                 if not stream_id:
                     # Connection-level message (only errors are expected here).
                     if resp.get("error_code"):
-                        logger.error(
-                            f"Soniox TTS connection-level error: "
-                            f"{resp.get('error_code')} - {resp.get('error_message')}"
-                        )
                         self._fail_all(
                             APIStatusError(
                                 message=resp.get("error_message", "Unknown error"),
@@ -836,15 +835,13 @@ class _Connection:
 
                 stream = self._streams.get(stream_id)
                 if stream is None:
-                    logger.debug(f"Ignoring message for unknown stream {stream_id}")
+                    logger.debug(
+                        "ignored a message for an unknown stream", extra={"stream_id": stream_id}
+                    )
                     continue
 
                 # Per-stream error.
                 if resp.get("error_code"):
-                    logger.error(
-                        f"Soniox TTS error: {resp.get('error_code')} - {resp.get('error_message')}",
-                        extra={"stream_id": stream_id},
-                    )
                     if not stream.waiter.done():
                         code: int = resp.get("error_code", 500)
                         # 408/429 are transient (timeout, rate limit); 5xx is
@@ -909,7 +906,7 @@ class _Connection:
                 if self._ws is not None and not self._ws.closed:
                     await self._ws.send_str(KEEPALIVE_MESSAGE)
         except Exception as e:
-            logger.warning(f"Soniox TTS keepalive error: {e}")
+            logger.warning("Soniox TTS keepalive error", exc_info=e)
 
     def _fail_all(self, err: BaseException) -> None:
         """Fail all registered streams and mark the connection non-current."""
@@ -938,7 +935,7 @@ class _Connection:
             try:
                 await self._ws.close()
             except Exception as e:
-                logger.debug(f"Error closing Soniox TTS WebSocket: {e}")
+                logger.debug("failed to close Soniox TTS WebSocket", exc_info=e)
 
         # Cancel all loops except the current task (avoid self-deadlock).
         current = asyncio.current_task()

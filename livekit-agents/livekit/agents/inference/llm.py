@@ -36,7 +36,7 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model
+from ._realtime_models import is_duplex_model, is_realtime_model, is_translation_model
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
@@ -184,6 +184,7 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
     "gpt-6-luna": "none",
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
+    "gpt-6.1-terra": "none",
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
     "gpt-5-nano": "minimal",
@@ -316,6 +317,7 @@ OpenAIModels = Literal[
     "openai/gpt-6-luna",
     "openai/gpt-6-sol",
     "openai/gpt-6.1-sol",
+    "openai/gpt-6.1-terra",
     "openai/chat-latest",
     "openai/gpt-oss-120b",
 ]
@@ -892,7 +894,14 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
+
+    Raises:
+        ValueError: If the string names a translation model, which holds no conversation;
+            run one with :class:`livekit.agents.inference.TranslationModel` instead.
     """
+    if is_translation_model(model):
+        raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module
         from .realtime import DuplexModel

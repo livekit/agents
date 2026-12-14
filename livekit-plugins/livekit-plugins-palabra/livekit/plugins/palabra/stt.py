@@ -329,7 +329,7 @@ class SpeechStream(stt.RecognizeStream):
         async def _recv_task(session: SttSession) -> None:
             async for event in session:
                 if isinstance(event, ServerError):
-                    logger.error("palabra stt error: %s", event.code)
+                    logger.error("Palabra STT failed", extra={"error_code": event.code})
                     raise APIError(
                         f"palabra stt error: {event.code}",
                         retryable=event.code in _RETRYABLE_ERROR_CODES,

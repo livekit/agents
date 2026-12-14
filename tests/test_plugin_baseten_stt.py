@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
@@ -389,6 +390,25 @@ async def _run_v2_stream(
     return await _collect(stream)
 
 
+@pytest.mark.parametrize("model", ["whisper", "qwen3-asr", "streaming-v2"])
+async def test_websocket_uses_bearer_authentication(
+    model: Literal["whisper", "qwen3-asr", "streaming-v2"],
+) -> None:
+    ws_connect = Mock(side_effect=aiohttp.ClientConnectionError("connection closed"))
+    async with STT(
+        model=model,
+        api_key="test-key",
+        model_endpoint="wss://test.invalid/ws",
+        http_session=SimpleNamespace(closed=False, ws_connect=ws_connect),
+    ) as provider:
+        async with provider.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
+            with pytest.raises(APIConnectionError):
+                await anext(stream)
+
+    ws_connect.assert_called_once()
+    assert ws_connect.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
+
+
 def _types(events: list[stt.SpeechEvent]) -> list[stt.SpeechEventType]:
     return [ev.type for ev in events]
 
@@ -451,7 +471,7 @@ async def test_client_flush_sends_no_vad_and_asks_livekit_to_flush(
         }
     ]
     # dropped, but not quietly
-    assert any("vad_threshold" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "option", None) == "vad_threshold" for r in caplog.records)
     assert STT(
         model="streaming-v2", api_key="k", model_id="m", segmentation_mode="client_flush"
     ).capabilities.manual_flush
@@ -543,7 +563,7 @@ async def test_refusals_are_logged_and_the_session_goes_on(
     events = await _run_v2_stream(server, partial_transcript_interval_s=0.1)
 
     assert _v2_final_texts(events) == ["hello world"]
-    assert any("partial_interval_s" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "option", None) == "partial_interval_s" for r in caplog.records)
 
 
 async def test_at_capacity_is_retried_on_a_new_connection() -> None:

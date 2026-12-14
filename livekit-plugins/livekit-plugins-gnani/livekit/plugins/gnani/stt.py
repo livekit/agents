@@ -44,6 +44,7 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils.misc import is_given
 
@@ -167,7 +168,7 @@ def _check_deprecated_args(kwargs: dict[str, Any], *, caller: str = "STT.__init_
     """Warn about deprecated kwargs and raise on truly unknown ones."""
     for name in _DEPRECATED_STT_KWARGS:
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and no longer used")
+            logger.warning("ignoring a deprecated option", extra={"option": name})
 
     unknown = set(kwargs) - _DEPRECATED_STT_KWARGS
     if unknown:
@@ -290,7 +291,10 @@ def _merge_keyterms(user: Sequence[str], session: Sequence[str]) -> tuple[str, .
     """User keyterms first, then the framework-managed ones, capped at the API limit."""
     merged = tuple(dict.fromkeys([*user, *session]))
     if len(merged) > MAX_KEYTERMS:
-        logger.warning(f"too many keyterms ({len(merged)}); using the first {MAX_KEYTERMS}")
+        logger.warning(
+            "truncated keyterms to the maximum count",
+            extra={"keyterm_count": len(merged), "max_keyterms": MAX_KEYTERMS},
+        )
         merged = merged[:MAX_KEYTERMS]
     return merged
 
@@ -612,7 +616,6 @@ class STT(stt.STT):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error(f"Gnani STT API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Gnani STT API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -870,7 +873,7 @@ class SpeechStream(stt.RecognizeStream):
                         self._handle_error(connected_data, handshake=True)
                     elif connected_data.get("type") != "connected":
                         logger.warning(
-                            "Unexpected first message from Gnani STT",
+                            "unexpected first message from Gnani STT",
                             extra={"lk.pii.data": connected_data},
                         )
 
@@ -1022,9 +1025,8 @@ class SpeechStream(stt.RecognizeStream):
         if data.get("timeout_reason"):
             # "Session closed: no speech segment received for N seconds."; the server
             # follows up with `session_end` and a normal close. Not a failure.
-            logger.debug(f"Gnani STT session timeout: {message}")
+            logger.debug("Gnani STT session timed out", extra={ATTR_LK_ERROR: message})
             return
-        logger.warning(f"Gnani STT error: {message}")
         self._last_error = message
         if handshake:
             # a rejected handshake is followed by a 1008 close, where the remembered
@@ -1032,12 +1034,17 @@ class SpeechStream(stt.RecognizeStream):
             return
         if _error_matches(message, _UTTERANCE_ERRORS):
             # the reply to speech we sent: that utterance is over
+            logger.debug("Gnani STT rejected an utterance", extra={ATTR_LK_ERROR: message})
             self._note_reply()
             self._end_speech_nowait()
             return
         if _error_matches(message, _SETTINGS_ERRORS):
             # a rejected update_settings answers nothing, so speech still waiting for its
             # transcript stays outstanding
+            logger.warning(
+                "Gnani STT rejected updated settings",
+                extra={ATTR_LK_ERROR: message},
+            )
             return
         # `error` frames carry no code, so an unknown one may be fatal (for example the
         # credits ran out) with the connection left open, and the stream would then run
@@ -1110,7 +1117,7 @@ class SpeechStream(stt.RecognizeStream):
                 self._mark_provider_progress()
 
             elif msg_type == "session_end":
-                logger.debug(f"Gnani STT session ended: {data.get('reason')}")
+                logger.debug("Gnani STT session ended", extra={"lk.pii.reason": data.get("reason")})
                 self._server_ended_session = True
                 return
 

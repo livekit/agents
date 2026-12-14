@@ -271,7 +271,7 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                     elif isinstance(data, self._FlushSentinel):
                         if not self._input_ch.closed:
                             logger.warning(
-                                "Cartesia STT stream.flush() was ignored. See https://docs.cartesia.ai/use-the-api/compare-stt-endpoints for details."
+                                "Cartesia STT stream.flush() was ignored. See https://docs.cartesia.ai/use-the-api/compare-stt-endpoints for details"
                             )
 
                 for frame in audio_bstream.flush():
@@ -301,7 +301,10 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Cartesia STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Cartesia STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
@@ -397,7 +400,7 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             )
             c_request_id = ws._response.headers.get(REQUEST_ID_HEADER)
             logger.debug(
-                "Established new Cartesia STT WebSocket connection",
+                "established new Cartesia STT WebSocket connection",
                 extra={"cartesia_request_id": c_request_id},
             )
         except asyncio.TimeoutError:
@@ -539,5 +542,5 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
 
         # not changing the model and reconnecting since that is likely unexpected behavior
         logger.warning(
-            f"Cartesia STT model={self._model} does not currently support update_options()."
+            "Cartesia STT model does not support live option updates", extra={"model": self._model}
         )
