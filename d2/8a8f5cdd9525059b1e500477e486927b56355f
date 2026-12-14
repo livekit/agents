@@ -1,0 +1,28 @@
+tests/host/test_logging_regressions.py
+  s_506d67733454db::t_45fa1f8b5e4a49 13-14,47,65-96
+  s_506d67733454db::t_8d2dc84dec210e 97-98
+docs/telemetry.md
+  s_506d67733454db::t_665d0bf8febdd9 314-319
+python/livekit-agents/livekit/agents/cli.py
+  s_506d67733454db::t_0822a4ffaf25c6 27,174
+python/livekit-agents/livekit/agents/log.py
+  s_506d67733454db::t_dd5a3bdf264373 9-10,75-85,87-89
+tests/host/test_callback_contexts.py
+  s_506d67733454db::t_4ba6367a76457e 601,610-611,618
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d28a8f5cdd9525059b1e500477e486927b56355f",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
