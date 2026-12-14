@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "certifi>=2025.6.15",
-    "livekit==1.2.1",
+    "livekit==1.3.0",
     "livekit-api>=2.0.1,<3",
     "livekit-local-inference>=0.3.0,<0.4",
     "livekit-protocol==2.0.1",
