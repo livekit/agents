@@ -217,6 +217,9 @@ async fn a_capture_during_a_reload_names_only_the_kept_jobs_that_still_wait() {
         }
     };
     let jobs = vec![kept("AJ_refused"), kept("AJ_ok"), kept("AJ_held")];
+    // Held before the reload runs: it can wait for the worker to register first.
+    callbacks.hold_for_reload(&jobs);
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_refused", "AJ_ok", "AJ_held"]);
     let reload = callbacks.reload(jobs, renew, |_| {});
     tokio::pin!(reload);
     assert!(futures_util::poll!(&mut reload).is_pending());

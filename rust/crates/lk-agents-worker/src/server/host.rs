@@ -340,12 +340,19 @@ impl ServerCallbacks {
         }
     }
 
+    /// Records the kept jobs of a reload as waiting, before `reload` restores them. The caller
+    /// does this as soon as it has the jobs: `reload` can wait a long time before its first
+    /// job, for the worker to register, and a capture in that time must name them.
+    pub(crate) fn hold_for_reload(&self, jobs: &[RunningJobInfo]) {
+        *self.resuming.lock() = jobs.to_vec();
+    }
+
     /// Jobs kept from before a reload, launched once the job processes started. `renew` gives
     /// each job what it needs to launch (token mode: a new join token), or `None` for a job that
     /// must not resume. `launched` hears of each job once its process took it.
     ///
     /// Each job goes through `renew` and its launch before the next one starts, and leaves
-    /// `active_jobs` as a waiting job when its own restore settles.
+    /// the waiting jobs of `hold_for_reload` when its own restore settles.
     pub(crate) async fn reload<R>(
         &self,
         jobs: Vec<RunningJobInfo>,
@@ -355,7 +362,6 @@ impl ServerCallbacks {
     where
         R: Future<Output = Option<RunningJobInfo>>,
     {
-        *self.resuming.lock() = jobs.clone();
         let Some(pool) = self.pool.wait().await.clone() else {
             self.resuming.lock().clear();
             return Err(WorkerError::Failed("a server with no rtc_session runs no job".into()));
@@ -647,6 +653,8 @@ impl ServerJobs for AgentServerRuntime {
     ) -> lk_agents_abi::BoxFuture<'_, Result<(), WorkerError>> {
         let (host, runtime) = (self.host.clone(), self.runtime.clone());
         let token_mode = self.settings().token_mode();
+        // Now, not in the future below: its first step can wait for the worker to register.
+        host.hold_for_reload(&jobs);
         Box::pin(async move {
             let reload = async move {
                 // Token mode: once registered, the worker tells the server that the kept jobs
