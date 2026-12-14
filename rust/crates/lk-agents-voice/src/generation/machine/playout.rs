@@ -430,6 +430,18 @@ impl SegmentFinish {
                 *self = Self::Cutting { source_error: None };
                 AudioPlaybackFinishEffect::Cut(text)
             }
+            // A finish lost past its allowance after the output confirmed progress ends the speech
+            // as a cut the output never reported: heard to that progress. Never a failure that
+            // drops what was heard; with nothing confirmed, the loss is the speech's error.
+            (
+                Self::Waiting { text, source_error: None },
+                AudioPlaybackFinishEvent::Receipt(Err(_)),
+            ) if playout.played > playout.completed => {
+                let position = playout.played - playout.completed;
+                AudioPlaybackFinishEffect::Complete(Ok(
+                    playout.heard(text, Completion::CutUnreported { position })
+                ))
+            }
             (
                 Self::Waiting { source_error: None, .. },
                 AudioPlaybackFinishEvent::Receipt(Err(error)),

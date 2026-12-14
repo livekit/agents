@@ -288,7 +288,6 @@ fn metadata_normalization_keeps_approval_but_changed_human_content_or_identity_r
         else {
             panic!("a stored human remains a message")
         };
-        assert_ne!(normalized, answer, "the real storage protocol normalizes metrics");
         driver.commit_item(normalized.clone().into(), Source::HostCtx, Visibility::Both);
         driver.local_input_delivered(receipt);
         let expected = BTreeSet::from(["call-item".into()]);

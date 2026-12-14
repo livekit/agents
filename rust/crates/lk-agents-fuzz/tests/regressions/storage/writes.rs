@@ -363,6 +363,37 @@ fn many_tool_turns_store_each_message_once() {
     assert!(values <= kept.len(), "{values} values for {} messages", kept.len());
 }
 
+/// The output reports the reply played to its end, then its finish arrives past the allowance
+/// (a slow transport): the reply is saved as heard to the confirmed progress, marked cut as its
+/// finish was never confirmed. It was dropped with the whole turn, the user's words included.
+#[test]
+fn a_late_playback_finish_keeps_the_heard_reply() {
+    let mut inputs = user_says(0, "Book me a table for two.");
+    inputs.extend([
+        Input::LlmText { chat: Ref::new(0), text: AgentText("Which evening works best?".into()) },
+        Input::LlmEnd { chat: Ref::new(0) },
+        Input::Advance { ms: Millis(100) },
+        Input::PlayoutStarted { segment: Ref::new(0) },
+    ]);
+    // Progress every 500 ms to the audio's end (the output refuses progress past it).
+    for _ in 0..10 {
+        inputs.push(Input::Advance { ms: Millis(500) });
+        inputs.push(Input::PlayoutProgressed { segment: Ref::new(0), ms: Millis(500) });
+    }
+    inputs.extend([
+        Input::Advance { ms: Millis(2_500) },
+        Input::PlayoutFinished { segment: Ref::new(0) },
+        Input::Advance { ms: Millis(1_000) },
+    ]);
+    let writes = writes(&inputs);
+
+    let last = writes.last().expect("writes");
+    assert_eq!(
+        last.kept(),
+        ["user: Book me a table for two.", "agent: Which evening works best? (cut)"]
+    );
+}
+
 /// The voice conversation is stored once, as the partition's rows: no write copies it into
 /// immutable `value` journal entries.
 #[test]
