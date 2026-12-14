@@ -72,16 +72,27 @@ async def test_dob_text_mode_confirms_a_date_that_reads_both_ways() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dob_swapping_the_read_back_date_settles_the_order() -> None:
+async def test_dob_corrected_order_is_read_back_before_completing() -> None:
     task = beta.workflows.GetDOBTask()
     await _say(task, "03/04/1990")
-
     await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
-    # both readings before the user has seen a read-back: still ask
+
+    await _say(task, "no, the other way round")
     await task._update_dob_impl(1990, 4, 3, ctx=_text_ctx())
     assert not task.done()
 
-    await _say(task, "no, the other way round")
-    await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
+    confirm_dob = next(t for t in task.tools if t.id == "confirm_dob")
+    await confirm_dob()
     assert task.done()
-    assert task._current_dob == date(1990, 3, 4)
+    assert task._current_dob == date(1990, 4, 3)
+
+
+@pytest.mark.asyncio
+async def test_dob_time_read_back_includes_a_date_that_reads_both_ways() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True)
+    await _say(task, "03/04/1990")
+    await task._update_dob_impl(1990, 3, 4, ctx=_text_ctx())
+
+    update_time = next(t for t in task.tools if t.id == "update_time")
+    response = await update_time(8, 30, ctx=_text_ctx())
+    assert "Repeat the date and time back" in response

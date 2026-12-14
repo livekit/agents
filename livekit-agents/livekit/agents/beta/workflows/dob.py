@@ -111,8 +111,6 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._spell_read_back = False
         # also keeps update_time asking for confirmation
         self._date_order_unconfirmed = False
-        self._read_back_dob: date | None = None
-        self._read_back_turns = 0
 
         super().__init__(
             instructions=Instructions(
@@ -193,15 +191,8 @@ class GetDOBTask(AgentTask[GetDOBResult]):
                 "Date of birth cannot be a future date."
             )
 
-        user_texts = self._user_texts()
-        # swapping day and month after seeing the read-back is the user settling the order
-        swapped = (
-            self._read_back_dob is not None
-            and len(user_texts) > self._read_back_turns
-            and (self._read_back_dob.day, self._read_back_dob.month) == (month, day)
-        )
         self._current_dob = dob
-        self._date_order_unconfirmed = not swapped and _reads_both_ways(user_texts, month, day)
+        self._date_order_unconfirmed = _reads_both_ways(self._user_texts(), month, day)
 
         if not self._confirmation_required(ctx):
             if not self.done():
@@ -217,8 +208,6 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         current_tools = [t for t in self.tools if t.id != "confirm_dob"]
         current_tools.append(confirm_tool)
         await self.update_tools(current_tools)
-        self._read_back_dob = dob
-        self._read_back_turns = len(user_texts)
 
         formatted_date = dob.strftime("%B %d, %Y")
         response = f"The date of birth has been updated to {formatted_date}"
@@ -280,8 +269,10 @@ class GetDOBTask(AgentTask[GetDOBResult]):
                 response = f"The date and time of birth has been updated to {formatted_date} at {formatted_time}"
 
             if self._confirmation_required(ctx):
+                # the date's day/month order is still unconfirmed, so it is read back too
+                read_back = "date and time" if self._date_order_unconfirmed else "time"
                 response += (
-                    "\nRepeat the time back to the user in a natural spoken format.\n"
+                    f"\nRepeat the {read_back} back to the user in a natural spoken format.\n"
                     "Prompt the user for confirmation, do not call `confirm_dob` directly"
                 )
             else:
