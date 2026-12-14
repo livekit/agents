@@ -80,16 +80,18 @@ impl RunStream {
     pub(crate) fn bind(
         &self,
         resources: Arc<RunResources>,
-        build: impl FnOnce(Option<&str>) -> Result<Box<dyn Input>, Invalid>,
+        build: impl FnOnce(crate::telemetry::Cx) -> Result<Box<dyn Input>, Invalid>,
     ) -> Result<(), Invalid> {
         let spawner = (self.0.env.spawner)().map_err(|e| Invalid(e.to_string()))?;
         self.0.policy.lock().attach().map_err(|e| Invalid(e.to_string()))?;
         let _ = self.0.spawner.set(spawner);
         let resources = self.0.resources.get_or_init(|| resources);
-        let input = resources
-            .telemetry_thread()
-            .map_err(|error| Invalid(error.to_string()))
-            .and_then(|thread| build(thread.as_deref()));
+        let input = resources.attribution().map_err(|error| Invalid(error.to_string())).and_then(
+            |identity| {
+                let cx = self.0.env.tracer.root().with_thread(identity.thread.as_deref());
+                crate::telemetry::logs::with(identity, || build(cx))
+            },
+        );
         match input {
             Ok(input) => {
                 let usage = input.usage();
@@ -108,8 +110,8 @@ impl RunStream {
 }
 
 impl Inner {
-    fn telemetry_thread(&self) -> Option<String> {
-        self.resources.get()?.telemetry_thread().ok().flatten()
+    fn attribution(&self) -> crate::telemetry::Attribution {
+        self.resources.get().and_then(|r| r.attribution().ok()).unwrap_or_default()
     }
 
     fn fail_outputs(&self) {
@@ -136,20 +138,23 @@ impl Inner {
         };
         let inner = self.clone();
         let spawner = self.spawner.get().expect("bound stream owns its spawner");
-        self.tasks.spawn_settling(&**spawner, "run stream settlement", settle, async move {
+        let settlement = async move {
             let source = inner.source.lock().await.take();
             if let Some(source) = source {
                 let deadline =
                     inner.env.clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                 let closed = source.close(deadline).await;
                 if !matches!(closed, lk_agents_abi::Closed::Clean) {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = inner.telemetry_thread().as_deref(); "the run's source cleanup missed its deadline: {closed:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, "the run's source cleanup missed its deadline: {closed:?}");
                 }
             }
             let cleanup = match inner.resources.get() {
                 Some(resources) => {
-                    let success = outcome.as_ref().is_ok_and(lk_agents_core::run_stream::accepts_application_writes);
-                    let session = resources.settle_session(success).await.map_err(StreamError::Resources);
+                    let success = outcome
+                        .as_ref()
+                        .is_ok_and(lk_agents_core::run_stream::accepts_application_writes);
+                    let session =
+                        resources.settle_session(success).await.map_err(StreamError::Resources);
                     let clock = &inner.env.clock;
                     let deadline = clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                     let closed = tokio::select! {
@@ -169,7 +174,13 @@ impl Inner {
             let retired = inner.terminal.lock().replace(result);
             drop(retired);
             inner.policy.lock().settled();
-        });
+        };
+        self.tasks.spawn_settling(
+            &**spawner,
+            "run stream settlement",
+            settle,
+            crate::telemetry::logs::scope(self.attribution(), settlement),
+        );
     }
     async fn settled(&self) -> Outcome {
         // Ended unset: the settlement was dropped before it recorded an outcome.
@@ -245,7 +256,10 @@ impl Inner {
                     }
                 }
                 Ok(Some(Message::Incomplete(pending))) => {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(); "the run's cleanup missed its deadline: {pending:?}");
+                    crate::telemetry::logs::with(
+                        self.attribution(),
+                        || log::error!(target: lk_agents_abi::LOG_TARGET, "the run's cleanup missed its deadline: {pending:?}"),
+                    );
                 }
                 other => {
                     drop(input);
@@ -354,13 +368,12 @@ impl stream::RunStream for RunStream {
         })
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
-        let thread = self.0.telemetry_thread();
         let closing = <Self as stream::RunStream>::aclose(self);
-        Box::pin(async move {
+        Box::pin(crate::telemetry::logs::scope(self.0.attribution(), async move {
             if let Err(error) = closing.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread.as_deref(); "the failed stream could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed stream could not close: {error}");
             }
-        })
+        }))
     }
     fn done(&self) -> bool {
         self.0.policy.lock().done()

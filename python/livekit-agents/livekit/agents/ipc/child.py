@@ -37,7 +37,7 @@ from ..job import (
     _JobContextVar,
     callable_name,
 )
-from ..log import logger
+from ..log import _LogFieldsFilter, logger
 from ..storage import DEFAULT_PARTITION_KEY, Storage, _call_thread
 from ..utils import aio, log_exceptions
 
@@ -252,20 +252,9 @@ def log_to_stdout(
 ) -> None:
     from ..cli import setup_logging
 
-    setup_logging(*(config or ("warn", "json"))).addFilter(_Stamp(fields))
+    setup_logging(*(config or ("warn", "json"))).addFilter(_LogFieldsFilter(fields))
     for name, level in levels.items():
         logging.getLogger(name).setLevel(level)
-
-
-class _Stamp(logging.Filter):
-    def __init__(self, fields: dict[str, Any]) -> None:
-        super().__init__()
-        self._fields = fields
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        for key, value in self._fields.items():
-            record.__dict__.setdefault(key, value)
-        return True
 
 
 class PipeEnd:

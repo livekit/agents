@@ -80,22 +80,31 @@ def _add_thread_id(record: logging.LogRecord, fallback: str | None = None) -> No
             setattr(record, semconv.LK_THREAD_ID, thread_id)
 
 
-class _GlobalLogFieldsFilter(logging.Filter):
-    def __init__(self) -> None:
+class _LogFieldsFilter(logging.Filter):
+    """Fill missing fields after logging has merged the caller's extra fields."""
+
+    def __init__(self, fields: Mapping[str, object]) -> None:
         super().__init__()
-        self._fields = {"sdk_version": __version__}
+        self._fields = fields
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        for key, value in self._fields.items():
+            record.__dict__.setdefault(key, value)
+        return True
+
+
+class _GlobalLogFieldsFilter(_LogFieldsFilter):
+    def __init__(self) -> None:
+        fields = {"sdk_version": __version__}
         for field, variable in (
             ("region", "LIVEKIT_REGION_NAME"),
             ("agent_version", "LIVEKIT_AGENT_VERSION"),
             ("agent_deployment", "LIVEKIT_AGENT_DEPLOYMENT"),
         ):
             if value := os.environ.get(variable):
-                self._fields[field] = value
+                fields[field] = value
+        super().__init__(fields)
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # Apply defaults after logging has merged the caller's extra fields.
-        for key, value in self._fields.items():
-            record.__dict__.setdefault(key, value)
-
         _add_thread_id(record)
-        return True
+        return super().filter(record)

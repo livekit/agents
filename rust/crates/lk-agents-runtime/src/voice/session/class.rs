@@ -239,7 +239,7 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
             last_filler: AtomicU64::new(0),
             agents,
             host: HostParts {
-                thread: Default::default(),
+                attribution: Default::default(),
                 events: args.on_event,
                 hooks: args.hooks,
                 closed: Arc::default(),
@@ -864,9 +864,7 @@ impl VoiceSession {
         opening: telemetry::Opening,
     ) {
         if let Stage::Ready(ready) = &mut *self.stage.lock() {
-            if let Some(thread) = trace.thread() {
-                let _ = self.host.thread.set(Arc::from(thread));
-            }
+            let _ = self.host.attribution.set(trace.attribution());
             ready.builder.trace = lk_agents_telemetry::with_clock(&trace, self.time.clock());
             ready.builder.job_ids = job_ids;
             ready.builder.opening = Some(opening);
@@ -881,12 +879,11 @@ impl VoiceSession {
         let remote = self.remote_host();
         let closing = self.close(reason, super::CloseOptions { drain }, None);
         let close_io = self.close_io();
-        let thread = self.host.thread.get().cloned();
         let clock = self.time.clock();
         let eot = self.host.eot.clone().filter(|_| was_running);
         let hooks = self.host.hooks.clone().filter(|_| was_running);
         let closed = Arc::clone(&self.host.closed);
-        Box::pin(async move {
+        Box::pin(telemetry::logs::scope(self.attribution(), async move {
             closed
                 .get_or_init(|| async move {
                     closing.await;
@@ -898,7 +895,7 @@ impl VoiceSession {
                         )
                         .await.is_err()
                     {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "end-of-turn detector cleanup timed out");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "end-of-turn detector cleanup timed out");
                     }
                     if let Some(remote) = remote {
                         remote.aclose().await;
@@ -907,11 +904,11 @@ impl VoiceSession {
                     if let Some(hooks) = &hooks
                         && let Err(error) = hooks.toolset_scopes().release(None).await
                     {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(); "the session toolsets could not close: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, "the session toolsets could not close: {error}");
                     }
                 })
                 .await;
-        })
+        }))
     }
 }
 

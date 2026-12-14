@@ -298,7 +298,7 @@ impl TextSessionRunner for Runner {
     }
 
     fn run(&self, request: TextSessionRequest) -> Result<Updates, Invalid> {
-        self.run_with_output(request, None, None)
+        self.run_with_output(request, None, self.tracer.root())
     }
 
     fn run_stream(
@@ -307,8 +307,8 @@ impl TextSessionRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, |thread| {
-            let updates = self.run_with_output(request, Some(stream.output()), thread)?;
+        stream.bind(resources, |cx| {
+            let updates = self.run_with_output(request, Some(stream.output()), cx)?;
             let control =
                 self.control.lock().as_ref().cloned().expect("started session owns control");
             Ok(Box::new(crate::run_stream::input::Session {
@@ -391,7 +391,7 @@ impl Runner {
         &self,
         request: TextSessionRequest,
         fallback: Option<crate::agent_run::output::Target>,
-        thread: Option<&str>,
+        cx: telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let output =
             request.output.clone().map(crate::agent_run::output::Target::Handler).or(fallback);
@@ -414,7 +414,7 @@ impl Runner {
                 )?;
             live::attach(port, request, agents, self.clock.clone(), output)?
         } else {
-            start(self, spawner, agents, request, output, thread)?
+            start(self, spawner, agents, request, output, cx)?
         };
         *current = Some(control);
         Ok(updates)
@@ -427,7 +427,7 @@ fn start(
     agents: BTreeMap<String, TextSessionAgent>,
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
-    thread: Option<&str>,
+    cx: telemetry::Cx,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -460,7 +460,6 @@ fn start(
     for lost in std::mem::take(&mut session.lost_tools) {
         log::warn!(
             target: lk_agents_abi::LOG_TARGET,
-            (telemetry::log_keys::THREAD_ID) = thread;
             "tool `{}` (call {}) of agent `{}` was running when its worker stopped; its outcome \
              is unknown (it may have taken effect), it is recorded as an internal error and is \
              not run again",
@@ -561,7 +560,7 @@ fn start(
         agents,
         request,
         clock: clock.clone(),
-        cx: runner.tracer.root().with_thread(thread),
+        cx,
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

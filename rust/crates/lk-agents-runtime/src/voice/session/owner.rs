@@ -156,6 +156,13 @@ struct Selection {
 }
 
 impl Inner {
+    fn attribution(&self) -> telemetry::Attribution {
+        let mut identity =
+            self.startup.get().map(|startup| startup.trace.attribution()).unwrap_or_default();
+        identity.thread = self.resolved_thread().map(Arc::from);
+        identity
+    }
+
     fn resolved_thread(&self) -> Option<&str> {
         let startup = self.startup.get()?;
         startup.storage.resolved_thread().or(startup.trace.thread())
@@ -202,7 +209,10 @@ impl SessionEvents for Events {
             && let Some(owner) = self.owner.upgrade()
             && let Err(error) = SessionOwner(owner.clone()).shutdown(Some(close.reason), false)
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = owner.resolved_thread(); "the session owner could not begin cleanup: {error}");
+            telemetry::logs::with(
+                owner.attribution(),
+                || log::warn!(target: lk_agents_abi::LOG_TARGET, "the session owner could not begin cleanup: {error}"),
+            );
         }
         if let Some(host) = &self.host {
             host.event(wire, state);
@@ -266,14 +276,21 @@ impl Inner {
         }))
     }
 
-    async fn open(self: &Arc<Self>, startup: Startup) -> Result<(), StartFailed> {
+    async fn open(self: &Arc<Self>, mut startup: Startup) -> Result<(), StartFailed> {
+        let storage = startup.storage.clone();
+        let ready = storage.open_ready(&startup.trace).await?;
+        if let Some(thread) = ready.thread() {
+            startup.trace = startup.trace.with_thread(Some(thread));
+        }
+        telemetry::logs::scope(startup.trace.attribution(), self.start_ready(startup, ready)).await
+    }
+
+    async fn start_ready(
+        self: &Arc<Self>,
+        startup: Startup,
+        ready: &super::storage::Opened,
+    ) -> Result<(), StartFailed> {
         let Startup { storage, host, trace, job_ids, mut opening } = startup;
-        let ready = storage.open_ready(&trace).await?;
-        // `gen_ai.conversation.id` is the call's thread.
-        let trace = match ready.thread() {
-            Some(thread) => trace.with_thread(Some(thread)),
-            None => trace,
-        };
         // Startup work runs under `session_start`, reserved before the driver opens it.
         let starting = trace.clone().under::<telemetry::SessionStart>(opening.start.context);
         let bindings = host.prepare(&starting).await?.bindings();
@@ -357,7 +374,7 @@ impl Inner {
         let Some(startup) = self.startup.get() else { return };
         let job = startup.trace.job().map(|job| job.0.as_str());
         let thread = self.resolved_thread();
-        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, (telemetry::log_keys::THREAD_ID) = thread; "the session could not start: {error}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job; "the session could not start: {error}");
         if self.session.get().is_some() {
             return;
         }
@@ -472,6 +489,10 @@ impl Inner {
     }
 
     async fn cleanup(&self, reason: CloseReason, drain: bool) {
+        telemetry::logs::scope(self.attribution(), self.finish(reason, drain)).await;
+    }
+
+    async fn finish(&self, reason: CloseReason, drain: bool) {
         if let Some(session) = self.session.get() {
             session.close_session(reason, drain).await;
         }
@@ -482,16 +503,16 @@ impl Inner {
         if let Some(toolsets) = self.toolsets.get()
             && let Err(error) = toolsets.release(None).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.resolved_thread(); "the session toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session toolsets could not close: {error}");
         }
         if let Some(startup) = self.startup.get() {
             startup.storage.aclose().await;
             if let Err(error) = startup.host.closed(&startup.trace).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.resolved_thread(); "the session's closed callback raised: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session's closed callback raised: {error}");
             }
         }
         if let Err(error) = self.finish_recording().await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.resolved_thread(); "the session recording could not finish: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session recording could not finish: {error}");
         }
     }
 }
@@ -612,9 +633,15 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     spawner.as_ref(),
                     "session startup",
                     Box::pin(async move {
-                        let result = inner.open(startup).await;
+                        let result = telemetry::logs::scope(
+                            startup.trace.attribution(),
+                            inner.open(startup),
+                        )
+                        .await;
                         if let Err(error) = &result {
-                            inner.start_failed(error);
+                            telemetry::logs::with(inner.attribution(), || {
+                                inner.start_failed(error)
+                            });
                             // A failed open is terminal and settles every resource acquired so far.
                             let owner = inner.lifecycle.lock().close();
                             let closed = matches!(owner, CloseOwner::Close { .. })

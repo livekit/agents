@@ -297,6 +297,14 @@ the recording decision separately from the application endpoint's admission.
 | Temporality | delta | cumulative unless configured |
 | Transport | OTLP/HTTP protobuf, gzip, with the job's Cloud token | OTLP/HTTP protobuf with configured headers |
 
+Process fields come from SDK setup. Job fields come from dispatch. Storage
+supplies the conversation thread only after it resolves.
+
+Rust keeps this identity in `Cx`. At execution boundaries, `task::logs` scopes
+a copy of the identity to the work. Spawned tasks inherit it without retaining
+the span or recorder. The native log bridge reads it before queuing the record.
+Python resolves the active binding when a log is written or a span starts.
+
 On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 

@@ -119,13 +119,8 @@ impl Delivered {
     }
 
     /// The history the session starts on, before its first event.
-    pub(super) fn open(
-        &self,
-        events: &dyn SessionEvents,
-        items: &[ChatItem],
-        thread: Option<&str>,
-    ) {
-        let hosts = host_items(events, thread, items);
+    pub(super) fn open(&self, events: &dyn SessionEvents, items: &[ChatItem]) {
+        let hosts = host_items(events, items);
         self.publish(|state| state.reload(items, hosts));
     }
 
@@ -135,19 +130,16 @@ impl Delivered {
         &self,
         events: &dyn SessionEvents,
         wire: &mut HostWire,
-        thread: Option<&str>,
     ) -> Arc<SessionState> {
         match wire {
             HostWire::ItemAdded(added) => {
-                if let Some(host) =
-                    host_items(events, thread, std::slice::from_ref(&added.item)).pop()
-                {
+                if let Some(host) = host_items(events, std::slice::from_ref(&added.item)).pop() {
                     added.host_item = Some(host.clone());
                     self.publish(|state| state.add(&added.item, host));
                 }
             }
             HostWire::HistoryReloaded(reloaded) => {
-                let hosts = host_items(events, thread, &reloaded.items);
+                let hosts = host_items(events, &reloaded.items);
                 self.publish(|state| state.reload(&reloaded.items, hosts));
             }
             HostWire::AgentStateChanged(changed) => {
@@ -173,11 +165,7 @@ impl Delivered {
 
 /// The host's objects for `items`; none when the host made none, and the history keeps what it
 /// had.
-fn host_items(
-    events: &dyn SessionEvents,
-    thread: Option<&str>,
-    items: &[ChatItem],
-) -> Vec<HostRef> {
+fn host_items(events: &dyn SessionEvents, items: &[ChatItem]) -> Vec<HostRef> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -186,7 +174,7 @@ fn host_items(
         // A host that keeps no objects (a simulation's) has no history to read.
         Ok(_) => Vec::new(),
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread, error = error.to_string().as_str(); "the host made no history items");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str(); "the host made no history items");
             Vec::new()
         }
     }

@@ -1345,3 +1345,40 @@ async def test_framework_shutdown_leaves_the_applications_tracer_provider_open(
     labels = [{a["key"]: a["value"] for a in span.get("attributes", [])} for span in jobs]
     assert len(jobs) == 2
     assert all(label["customer.label"]["stringValue"] == "kept" for label in labels)
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_native_voice_input_log_inherits_session(
+    thread_storage: Storage, caplog: pytest.LogCaptureFixture, bound: bool
+) -> None:
+    from tests.fakes import until
+
+    class BrokenInput(FakeAudioInput):
+        async def __anext__(self) -> rtc.AudioFrame:
+            raise RuntimeError("input probe")
+
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    thread = Thread(thread_storage, thread_id, partition_key="desk")
+    store = None
+    if bound:
+        activation = await _core._core_ContextStores(thread_storage.threads).bound(
+            thread_id, "desk"
+        )
+        store = ContextStore(activation=activation, thread=thread)
+    async with VoiceSession(
+        vad=FakeVAD(),
+        stt=FakeSTT(["x"]),
+        llm=FakeLLM(["ok"]),
+        tts=FakeTTS(),
+        aec_warmup_duration=None,
+        thread=thread,
+        context=store.bind() if store else None,
+    ) as session:
+        session.input.audio = BrokenInput()
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="Help."))
+        await until(lambda: "audio input failed" in caplog.text, "missing native warning")
+    if store:
+        store._close()
+    record = next(r for r in caplog.records if "audio input failed" in r.getMessage())
+    assert getattr(record, "lk.thread_id", None) == (thread_id if bound else None)
