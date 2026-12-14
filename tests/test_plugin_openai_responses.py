@@ -1174,7 +1174,32 @@ def _read_without_interval(items: list[dict]) -> None:
     del items[2]["start_seconds"]  # a replayed read call requires it
 
 
-@pytest.mark.parametrize("broken", [_unfinished_read, _orphan_read, _read_without_interval])
+async def test_replayed_video_reads_keep_only_input_fields() -> None:
+    items = _hosted_video_read_items()
+    items[2]["server_only"] = "x"  # a field the input schema doesn't take
+    ws = _ScriptedResponsesWS([[*items, _output_message("It says HELLO.")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+
+    extra = await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    stored = extra["openai"]["video_items"]
+    assert "server_only" not in stored[2]
+    # a metadata result's input item has no status
+    assert "status" not in stored[1]
+    assert stored[2]["modalities"] == ["frames"]
+
+
+def _read_without_execution(items: list[dict]) -> None:
+    del items[2]["execution"]  # optional on the output item, required on the input
+
+
+@pytest.mark.parametrize(
+    "broken", [_unfinished_read, _orphan_read, _read_without_interval, _read_without_execution]
+)
 async def test_video_reads_that_cant_be_replayed_are_not_stored(broken) -> None:  # noqa: ANN001
     items = _hosted_video_read_items()
     for it in items[2:]:

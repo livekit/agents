@@ -76,11 +76,28 @@ def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool)
     return {**extra_kwargs, "tool_choice": choice}
 
 
-# fields a replayed item must carry that the output item may leave out
-_VIDEO_REPLAY_REQUIRED: dict[str, tuple[str, ...]] = {
-    "video_read_call": ("start_seconds", "end_seconds", "modalities"),
-    "video_read_call_output": ("output",),
-    "video_metadata_call_output": ("output",),
+# the input-item schema of each replayed video item, as (required, optional) fields; an
+# output item can leave out a required one or carry extras the input rejects
+_VIDEO_REPLAY_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "video_read_call": (
+        (
+            "id",
+            "call_id",
+            "type",
+            "status",
+            "execution",
+            "start_seconds",
+            "end_seconds",
+            "modalities",
+        ),
+        ("compression", "file_id", "frames", "video_id"),
+    ),
+    "video_read_call_output": (
+        ("call_id", "type", "status", "execution", "output"),
+        ("id",),
+    ),
+    "video_metadata_call": (("id", "call_id", "type", "execution"), ("file_id", "video_id")),
+    "video_metadata_call_output": (("call_id", "type", "output"), ("id", "execution")),
 }
 
 
@@ -94,15 +111,21 @@ def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]
     done = {
         (it["type"], it.get("call_id"))
         for it in items
-        if it.get("status", "completed") == "completed"
-        and all(k in it for k in _VIDEO_REPLAY_REQUIRED.get(it["type"], ()))
+        if it["type"] in _VIDEO_REPLAY_FIELDS
+        and it.get("status", "completed") == "completed"
+        and all(k in it for k in _VIDEO_REPLAY_FIELDS[it["type"]][0])
     }
 
     def _paired(it: dict[str, Any]) -> bool:
         call = it["type"].removesuffix("_output")
         return {(call, it.get("call_id")), (f"{call}_output", it.get("call_id"))} <= done
 
-    return [it for it in items if _paired(it)]
+    return [
+        {k: v for k, v in it.items() if k in {*required, *optional}}
+        for it in items
+        if _paired(it)
+        for required, optional in [_VIDEO_REPLAY_FIELDS[it["type"]]]
+    ]
 
 
 def check_idle_timeout(timeout: float | None) -> float | None:
