@@ -22,6 +22,16 @@ if TYPE_CHECKING:
     from .chat_items import ChatItem
     from .usage import Usage
 
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class TelemetryContext:
+    """The identity captured at the start of an operation. Process fields come from the exporter."""
+
+    job: str | None = None
+    thread: str | None = None
+    """The thread returned by storage, never a requested ID."""
+
+
 EndedSpan: TypeAlias = "_HostEndedSpan"
 
 

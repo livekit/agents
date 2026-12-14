@@ -143,7 +143,7 @@ pub struct Cx {
     recorder: Option<Arc<dyn Recorder>>,
     current: Option<Current>,
     conversation: Option<Arc<str>>,
-    attribution: Attribution,
+    attribution: Option<Attribution>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,26 +154,46 @@ struct Current {
     name: Option<&'static str>,
 }
 
-/// Identity shared by spans and logs. Detached tasks can keep it without retaining a recorder.
-#[derive(Clone, Default)]
-pub struct Attribution {
-    pub job: Option<Arc<JobKey>>,
-    pub thread: Option<Arc<str>>,
+/// Spans and tasks share the same snapshot without retaining the recorder.
+pub type Attribution = Arc<host::TelemetryContext>;
+
+impl host::TelemetryContext {
+    pub fn voice(job: Option<JobKey>, thread: Option<&str>) -> Self {
+        Self { job, thread: thread.filter(|id| !id.is_empty()).map(str::to_owned) }
+    }
+
+    pub fn log_fields(&self, mut add: impl FnMut(&'static str, &str)) {
+        if let Some(job) = &self.job {
+            add("job_id", &job.0);
+        }
+        if let Some(thread) = &self.thread {
+            add(spans::common::log_keys::THREAD_ID, thread);
+        }
+    }
+
+    pub fn attributes(&self) -> spans::common::ConversationIdentity {
+        spans::common::ConversationIdentity::new(self.thread.as_deref())
+    }
 }
 
 impl Cx {
     pub fn attribution(&self) -> Attribution {
-        self.attribution.clone()
+        self.attribution.clone().unwrap_or_default()
+    }
+
+    pub fn with_attribution(mut self, context: Attribution) -> Self {
+        self.attribution = Some(context);
+        self
+    }
+
+    fn edit_context(&mut self) -> &mut host::TelemetryContext {
+        Arc::make_mut(self.attribution.get_or_insert_with(Default::default))
     }
 
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
-    pub const NONE: Cx = Cx {
-        recorder: None,
-        current: None,
-        conversation: None,
-        attribution: Attribution { job: None, thread: None },
-    };
+    pub const NONE: Cx =
+        Cx { recorder: None, current: None, conversation: None, attribution: None };
 
     /// A context with no current span, outside any job, recording to `recorder`.
     pub fn root(recorder: Arc<dyn Recorder>) -> Cx {
@@ -213,7 +233,7 @@ impl Cx {
     }
 
     pub fn job(&self) -> Option<&JobKey> {
-        self.attribution.job.as_deref()
+        self.attribution.as_ref()?.job.as_ref()
     }
 
     pub fn conversation(&self) -> Option<&str> {
@@ -221,18 +241,18 @@ impl Cx {
     }
 
     pub fn thread(&self) -> Option<&str> {
-        self.attribution.thread.as_deref()
+        self.attribution.as_ref()?.thread.as_deref()
     }
 
     /// The resolved thread takes precedence over a room or session fallback.
     pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
-        self.attribution.thread = thread.filter(|id| !id.is_empty()).map(Arc::from);
+        self.edit_context().thread = thread.filter(|id| !id.is_empty()).map(str::to_owned);
         self
     }
 
     /// The same context, recording for `job`.
     pub fn with_job(mut self, job: Option<JobKey>) -> Cx {
-        self.attribution.job = job.map(Arc::new);
+        self.edit_context().job = job;
         self
     }
 

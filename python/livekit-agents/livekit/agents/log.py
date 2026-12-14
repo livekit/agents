@@ -7,6 +7,7 @@ from types import TracebackType
 from typing import TypeAlias
 
 from ._generated import semconv
+from ._generated.telemetry import TelemetryContext
 from .version import __version__
 
 DEV_LEVEL = 23
@@ -72,30 +73,34 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-def _add_thread_id(record: logging.LogRecord, fallback: str | None = None) -> None:
-    if not hasattr(record, semconv.LK_THREAD_ID):
-        from .voice.agent_run import current_thread_id
+def _add_context(record: logging.LogRecord, fallback: TelemetryContext | None = None) -> None:
+    from . import telemetry
 
-        if thread_id := current_thread_id() or fallback:
-            setattr(record, semconv.LK_THREAD_ID, thread_id)
+    context = telemetry._current_context()
+    if context is telemetry._EMPTY and fallback is not None:
+        context = fallback
+    if context.thread:
+        record.__dict__.setdefault(semconv.LK_THREAD_ID, context.thread)
 
 
 class _LogFieldsFilter(logging.Filter):
     """Fill missing fields after logging has merged the caller's extra fields."""
 
-    def __init__(self, fields: Mapping[str, object]) -> None:
+    def __init__(self, fields: dict[str, object]) -> None:
         super().__init__()
-        self._fields = fields
+        self.fields = fields
+        self.context: TelemetryContext | None = None
 
     def filter(self, record: logging.LogRecord) -> bool:
-        for key, value in self._fields.items():
+        _add_context(record, self.context)
+        for key, value in self.fields.items():
             record.__dict__.setdefault(key, value)
         return True
 
 
 class _GlobalLogFieldsFilter(_LogFieldsFilter):
     def __init__(self) -> None:
-        fields = {"sdk_version": __version__}
+        fields: dict[str, object] = {"sdk_version": __version__}
         for field, variable in (
             ("region", "LIVEKIT_REGION_NAME"),
             ("agent_version", "LIVEKIT_AGENT_VERSION"),
@@ -104,7 +109,3 @@ class _GlobalLogFieldsFilter(_LogFieldsFilter):
             if value := os.environ.get(variable):
                 fields[field] = value
         super().__init__(fields)
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        _add_thread_id(record)
-        return super().filter(record)

@@ -418,7 +418,7 @@ impl Trace {
             parent.children_end = parent.children_end.max(at);
         }
         let every = EverySpan {
-            thread: common::ThreadIdentity::new(self.thread.as_deref()),
+            conversation: common::ConversationIdentity::voice(self.thread.as_deref()),
             conversation_id: self.conversation_id.clone(),
             error_type,
             cancelled: (!ended).then_some(true),

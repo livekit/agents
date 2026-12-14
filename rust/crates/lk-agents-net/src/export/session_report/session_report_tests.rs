@@ -316,8 +316,10 @@ fn job_exporter(url: &str) -> Exporter {
     let key = JobKey("AJ_1".into());
     let identity = SessionIdentity {
         room_id: Some("RM_1".into()),
-        job_id: Some("AJ_1".into()),
-        thread_id: None,
+        context: std::sync::Arc::new(lk_agents_abi::telemetry::host::TelemetryContext::voice(
+            Some(key.clone()),
+            None,
+        )),
         room_name: Some("room".into()),
         agent_name: None,
     };

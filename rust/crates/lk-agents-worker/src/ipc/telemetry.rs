@@ -102,6 +102,10 @@ pub(crate) fn start_job(
     let job = &start.info.job;
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
+    let context = std::sync::Arc::new(lk_agents_abi::telemetry::host::TelemetryContext::voice(
+        Some(key.clone()),
+        thread,
+    ));
     if let Some(exporter) = exporter() {
         if let Some(cloud) = cloud {
             exporter.configure_cloud(cloud.clone());
@@ -110,8 +114,7 @@ pub(crate) fn start_job(
             key.clone(),
             SessionIdentity {
                 room_id: known(&room.sid),
-                job_id: known(&job.id),
-                thread_id: thread.and_then(known),
+                context: context.clone(),
                 room_name: known(&room.name),
                 agent_name: known(&job.agent_name),
             },
@@ -128,7 +131,7 @@ pub(crate) fn start_job(
         },
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
-    let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_thread(thread);
+    let cx = tracer.root().continuing(parent).with_attribution(context);
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {

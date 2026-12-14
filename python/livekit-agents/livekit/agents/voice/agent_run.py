@@ -44,6 +44,7 @@ from .._generated.agent_run import (
 from .._generated.run_result import Output_T
 from .._generated.session_snapshot import FrameId
 from .._generated.storage_constants import DEFAULT_PARTITION_KEY
+from .._generated.telemetry import TelemetryContext
 from .._generated.tool_report import (
     ToolCompletion,
     ToolOutcomeCancelled,
@@ -110,6 +111,7 @@ class RunHooks:
     does not phrase its questions, the agent facing the person does.
     """
 
+    telemetry: TelemetryContext = dataclasses.field(kw_only=True, default_factory=TelemetryContext)
     checkpoint: Callable[[], Awaitable[bool]] | None = None
     on_result: Callable[[RunResult[Any]], None] | None = None
     output: _core._core_HandlerTurn | None = None
@@ -125,27 +127,6 @@ class RunHooks:
 _run_hooks = contextvars.ContextVar[RunHooks | None]("agents_run_hooks", default=None)
 
 
-def current_thread_id() -> str | None:
-    """The conversation thread of a voice callback, text run, A2A handler or job."""
-    from ..job import get_job_context
-
-    binding = _BindingContextVar.get(None)
-    if isinstance(binding, _VoiceBinding):
-        store = binding.session._store
-    elif binding is not None:
-        store = binding.hooks.store if binding.hooks is not None else None
-        store = store or binding._store
-    else:
-        hooks = _run_hooks.get()
-        store = hooks.store if hooks is not None else None
-    if store is not None and (thread_id := store._activation.resolved_thread_id):
-        return thread_id
-    if isinstance(binding, _TextRun):
-        return binding.caller_thread_id
-    job = get_job_context(required=False)
-    return job.thread.id if job is not None and job.thread is not None else None
-
-
 def door_hooks() -> RunHooks | None:
     # none inside another run's tool: that delegation is controlled by its caller
     return None if isinstance(_BindingContextVar.get(None), _TextRun) else _run_hooks.get()
@@ -155,6 +136,10 @@ _HooksToken = tuple[contextvars.Token[RunHooks | None], contextvars.Token[Any]]
 
 
 def set_run_hooks(hooks: RunHooks | None) -> _HooksToken:
+    if hooks is not None:
+        parent = telemetry._job_context()
+        thread = hooks.store._activation.resolved_thread_id if hooks.store is not None else None
+        hooks.telemetry = dataclasses.replace(parent, thread=thread or parent.thread)
     # the turn is a root: a door reached in process from another run's tool is not nested in it
     return _run_hooks.set(hooks), _BindingContextVar.set(None)
 
@@ -178,7 +163,7 @@ class _TextRun(Generic[Context_T]):
         self.agent = agent
         self.context = context
         self.hooks = hooks
-        self.caller_thread_id = current_thread_id()
+        self.telemetry = telemetry._current_context()
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
@@ -243,6 +228,8 @@ class _TextRun(Generic[Context_T]):
             if self._store is None:
                 self._store = ContextStore(activation=resources.activation)
                 resources.retain_hydration(self._store)
+        if resolved := self.store._activation.resolved_thread_id:
+            self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
 
 
 def run_resources(

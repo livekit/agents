@@ -13,7 +13,15 @@ from opentelemetry.util.types import AttributeValue
 
 from livekit.agents._core import SpanKind, StatusCode
 
-from .telemetry import EndedSpan, EvaluationRecord, Outcome, ReportTag, SessionReport, SpanContext
+from .telemetry import (
+    EndedSpan,
+    EvaluationRecord,
+    Outcome,
+    ReportTag,
+    SessionReport,
+    SpanContext,
+    TelemetryContext,
+)
 
 class TelemetrySpan:
     """A span started through the host's OpenTelemetry API (an application span, or a framework span
@@ -28,12 +36,9 @@ class TelemetrySpan:
         kind: SpanKind | HostSpanKind | None = None,
         start_time: int | None = None,
         ids: SpanContext | None = None,
-        job: str | None = None,
-        thread: str | None = None,
+        telemetry: TelemetryContext | None = None,
     ) -> Self:
-        """`parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
-        job it belongs to.
-        """
+        """A missing parent starts a trace. The SDK bridge supplies IDs for an existing span."""
     @property
     def context(self) -> SpanContext: ...
     def is_recording(self) -> bool:
@@ -71,14 +76,9 @@ def configure(
     the `OTEL_EXPORTER_OTLP_*` environment.
     """
 
-def _core_telemetry_export(
-    span: EndedSpan,
-    *,
-    job: str | None = None,
-    thread: str | None = None,
-) -> None:
+def _core_telemetry_export(span: EndedSpan, *, telemetry: TelemetryContext | None = None) -> None:
     """Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-    counted on `job`'s sessions.
+    using the context captured when the span started.
     """
 
 def set_capture_content(enabled: bool) -> None:

@@ -2,7 +2,18 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::record::{SpanContext, SpanKind};
+use super::record::{JobKey, SpanContext, SpanKind};
+
+/// The identity captured at the start of an operation. Process fields come from the exporter.
+#[crate::host(record(module = "telemetry", extract))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TelemetryContext {
+    #[host(default = None)]
+    pub job: Option<JobKey>,
+    /// The thread returned by storage, never a requested ID.
+    #[host(default = None)]
+    pub thread: Option<String>,
+}
 
 /// A span started through the host's OpenTelemetry API (an application span, or a framework span
 /// around host-only code). Ended once; recorded by the process's exporter.
@@ -12,8 +23,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
     #[host(env)]
     type Env;
 
-    /// `parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
-    /// job it belongs to.
+    /// A missing parent starts a trace. The SDK bridge supplies IDs for an existing span.
     #[host(new)]
     #[allow(clippy::too_many_arguments, reason = "Preserve the public Python signature")]
     fn new(
@@ -24,8 +34,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] kind: Option<SpanKind>,
         #[host(kw, default = None)] start_time: Option<u64>,
         #[host(kw, default = None)] ids: Option<SpanContext>,
-        #[host(kw, default = None)] job: Option<String>,
-        #[host(kw, default = None)] thread: Option<String>,
+        #[host(kw, default = None)] telemetry: Option<TelemetryContext>,
     ) -> Self;
 
     #[host(getter)]
@@ -112,12 +121,11 @@ pub trait Telemetry {
     ) -> Result<(), TelemetryConfigError>;
 
     /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-    /// counted on `job`'s sessions.
+    /// using the context captured when the span started.
     #[host(function)]
     fn _core_telemetry_export(
         span: EndedSpan,
-        #[host(kw, default = None)] job: Option<String>,
-        #[host(kw, default = None)] thread: Option<String>,
+        #[host(kw, default = None)] telemetry: Option<TelemetryContext>,
     );
 
     /// Whether model request and response messages and judge explanations are recorded.

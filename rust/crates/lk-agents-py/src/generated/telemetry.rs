@@ -51,10 +51,9 @@ pub struct TelemetrySpan(pub(crate) ::std::sync::Arc<TelemetrySpanImpl>);
 
 #[pymethods]
 impl TelemetrySpan {
-    /// `parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
-    /// job it belongs to.
+    /// A missing parent starts a trace. The SDK bridge supplies IDs for an existing span.
     #[new]
-    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, job = None, thread = None))]
+    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, telemetry = None))]
     fn new(
         py: Python<'_>,
         name: ::std::string::String,
@@ -64,8 +63,7 @@ impl TelemetrySpan {
         #[pyo3(from_py_with = _extract_host_span_new_start_time)]
         start_time: HostSpanNewStartTimeInput,
         ids: Option<Bound<'_, PyAny>>,
-        job: ::std::option::Option<::std::string::String>,
-        thread: ::std::option::Option<::std::string::String>,
+        telemetry: Option<Bound<'_, PyAny>>,
     ) -> PyResult<TelemetrySpan> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
@@ -78,9 +76,12 @@ impl TelemetrySpan {
         let ids = ids
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
+        let telemetry = telemetry
+            .map(|v| crate::generated::records::telemetry::telemetry_context_from_py(v.as_any()))
+            .transpose()?;
         let out = py.detach(|| {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::new(
-                &env, name, scope, parent, kind, start_time, ids, job, thread,
+                &env, name, scope, parent, kind, start_time, ids, telemetry,
             )
         });
         ::pyo3::PyResult::Ok(TelemetrySpan(::std::sync::Arc::new(out)))
@@ -258,19 +259,21 @@ pub fn configure(
 }
 
 /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-/// counted on `job`'s sessions.
+/// using the context captured when the span started.
 #[pyfunction]
-#[pyo3(signature = (span, *, job = None, thread = None))]
+#[pyo3(signature = (span, *, telemetry = None))]
 pub fn _core_telemetry_export(
     py: Python<'_>,
     span: Bound<'_, PyAny>,
-    job: ::std::option::Option<::std::string::String>,
-    thread: ::std::option::Option<::std::string::String>,
+    telemetry: Option<Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let span = crate::generated::records::telemetry::ended_span_from_py(span.as_any())?;
+    let telemetry = telemetry
+        .map(|v| crate::generated::records::telemetry::telemetry_context_from_py(v.as_any()))
+        .transpose()?;
     py.detach(|| {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_export(
-            span, job, thread,
+            span, telemetry,
         )
     });
     Ok(())

@@ -25,6 +25,7 @@ import multiprocessing as mp
 import os
 import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -42,7 +43,7 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import _add_thread_id, _GlobalLogFieldsFilter, logger
+from .log import _add_context, _GlobalLogFieldsFilter, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -165,8 +166,7 @@ class _ContextLogFieldsFilter(logging.Filter):
                     return True
 
         # A process job also owns records drained outside the caller's Python context.
-        thread = self.job_ctx.thread
-        _add_thread_id(record, thread.id if thread is not None else None)
+        _add_context(record, self.job_ctx._telemetry)
         for key, value in self.job_ctx._log_fields.items():
             if not hasattr(record, key):
                 setattr(record, key, value)
@@ -197,6 +197,7 @@ class JobContext:
         self._info = info
         self._room = room
         self._run = run
+        self._telemetry = replace(telemetry._CALL, job=info.job.id)
         # The first session is the primary one, which the job reports.
         self._sessions: list[VoiceSession] = []
 

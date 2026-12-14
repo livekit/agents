@@ -32,16 +32,20 @@ pub struct SessionIdentity {
 
 /// The resolved conversation thread on spans, logs and Cloud metrics.
 #[derive(Attrs)]
-pub struct ThreadIdentity {
+pub struct ConversationIdentity {
     /// The conversation thread ID, when the call or text run has a thread.
     #[attr("lk.thread_id")]
     pub lk_thread_id: Option<String>,
 }
 
-impl ThreadIdentity {
+impl ConversationIdentity {
     pub fn is_key(key: &str) -> bool {
         // Block the unqualified spelling too so metadata cannot add a second ID.
         matches!(key, log_keys::THREAD_ID | "thread_id")
+    }
+
+    pub fn voice(thread: Option<&str>) -> Self {
+        Self::new(thread)
     }
 
     pub fn new(thread: Option<&str>) -> Self {
@@ -83,7 +87,7 @@ pub struct EverySpan {
     #[attr(otel::GEN_AI_CONVERSATION_ID)]
     pub conversation_id: Option<String>,
     #[attrs]
-    pub thread: ThreadIdentity,
+    pub conversation: ConversationIdentity,
     /// On a recorded failure.
     #[attr(otel::ERROR_TYPE)]
     pub error_type: Option<ErrorType>,

@@ -146,8 +146,10 @@ pub(crate) fn key(job: &str) -> JobKey {
 pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
         room_id: Some(format!("RM_{job}")),
-        job_id: Some(job.to_owned()),
-        thread_id: (job == "AJ_1").then(|| "AT_1".into()),
+        context: std::sync::Arc::new(lk_agents_abi::telemetry::host::TelemetryContext::voice(
+            Some(JobKey(job.to_owned())),
+            (job == "AJ_1").then_some("AT_1"),
+        )),
         room_name: Some("private-room".into()),
         agent_name: Some("front-desk".into()),
     }

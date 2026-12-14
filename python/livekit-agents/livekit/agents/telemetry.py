@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import dataclasses
 import platform
 import threading
 import traceback
@@ -16,6 +18,7 @@ from opentelemetry.util._decorator import _agnosticcontextmanager
 from . import _core
 from ._generated import facades_telemetry as _facades, public_telemetry as _public, semconv
 from ._generated.public_telemetry import *  # noqa: F403
+from ._generated.telemetry import TelemetryContext as _TelemetryContext
 
 __all__: list[str] = []
 __all__ += _public.__all__
@@ -85,17 +88,38 @@ def _current() -> SpanContext:
     return trace.get_current_span().get_span_context()
 
 
-def _job_id() -> str | None:
+_EMPTY = _TelemetryContext()
+_CALL = _EMPTY
+_starting = contextvars.ContextVar[_TelemetryContext | None]("starting_job", default=None)
+
+
+def _job_context() -> _TelemetryContext:
     from .job import get_job_context
 
     job = get_job_context(required=False)
-    return job.job.id if job is not None else None
+    return job._telemetry if job is not None else _starting.get() or _EMPTY
 
 
-def _current_thread_id() -> str | None:
-    from .voice.agent_run import current_thread_id
+def _current_context() -> _TelemetryContext:
+    """The snapshot owned by the active run, voice session, request or job."""
+    from .voice import _BindingContextVar, _VoiceBinding
+    from .voice.agent_run import _run_hooks
 
-    return current_thread_id()
+    job = _job_context()
+    binding = _BindingContextVar.get(None)
+    if isinstance(binding, _VoiceBinding):
+        host = binding.session._host
+        context = host.telemetry if host is not None else job
+    elif binding is not None:
+        context = binding.telemetry
+    else:
+        hooks = _run_hooks.get()
+        context = hooks.telemetry if hooks is not None else job
+
+    # A callback can keep its binding after leaving the job that created it.
+    if context.job != job.job:
+        return dataclasses.replace(context, job=job.job)
+    return context
 
 
 class _Span(_facades._Span):
@@ -142,8 +166,7 @@ class _Tracer(trace.Tracer):
             parent=trace.get_current_span(context).get_span_context(),
             kind=kind,
             start_time=start_time,
-            job=_job_id(),
-            thread=_current_thread_id(),
+            telemetry=_current_context(),
         )
         span = _Span(core)
         if attributes:
@@ -190,14 +213,14 @@ def _bridge() -> Any:
         def __init__(self) -> None:
             # A span can end in another task, after its job or turn has exited.
             self._owners: dict[
-                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], str | None, str | None]
+                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], _TelemetryContext]
             ] = {}
 
         def on_start(
             self, span: trace.Span, parent_context: otel_context.Context | None = None
         ) -> None:
-            job, thread = _job_id(), _current_thread_id()
-            if job or thread:
+            identity = _current_context()
+            if identity != _EMPTY:
                 context = span.get_span_context()
                 key = (context.trace_id, context.span_id)
 
@@ -206,15 +229,14 @@ def _bridge() -> Any:
 
                 # The SDK passes a different ReadableSpan to on_end. If the original is
                 # abandoned instead, its weak reference releases the captured identity.
-                self._owners[key] = (weakref.ref(span, discard), job, thread)
+                self._owners[key] = (weakref.ref(span, discard), identity)
 
         def on_end(self, span: ReadableSpan) -> None:
             context = span.get_span_context()
             if context is None:
                 return
             owner = self._owners.pop((context.trace_id, context.span_id), None)
-            job, thread = owner[1:] if owner is not None else (None, None)
-            _core._core_telemetry_export(span, job=job, thread=thread)
+            _core._core_telemetry_export(span, telemetry=owner[1] if owner is not None else None)
 
         def shutdown(self) -> None:
             self._owners.clear()

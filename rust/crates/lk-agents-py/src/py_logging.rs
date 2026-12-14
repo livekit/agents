@@ -32,7 +32,6 @@ pub mod interfaces {
 }
 
 use crate::generated::accessors as access;
-use lk_agents_abi::telemetry::spans::common;
 use log::Level;
 use log::LevelFilter;
 use log::Log;
@@ -237,16 +236,14 @@ impl Forwarder {
         let mut key_values = Vec::new();
         let _ = record.key_values().visit(&mut KeyValues(&mut key_values));
         if record.target() == lk_agents_abi::LOG_TARGET {
-            let identity = lk_agents_runtime::telemetry::logs::current().unwrap_or_default();
-            let mut add = |key: &str, value: Option<&str>| {
-                if let Some(value) = value
-                    && !key_values.iter().any(|(name, _)| name == key)
-                {
-                    key_values.push((key.to_owned(), Field::Str(value.to_owned())));
-                }
-            };
-            add("job_id", identity.job.as_ref().map(|job| job.0.as_str()));
-            add(common::log_keys::THREAD_ID, identity.thread.as_deref());
+            let identity = lk_agents_runtime::telemetry::logs::current();
+            if let Some(context) = identity {
+                context.log_fields(|key, value| {
+                    if !key_values.iter().any(|(name, _)| name == key) {
+                        key_values.push((key.to_owned(), Field::Str(value.to_owned())));
+                    }
+                });
+            }
         }
         let line = Line {
             level: record.level(),

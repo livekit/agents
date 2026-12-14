@@ -49,8 +49,7 @@ impl ProcessIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionIdentity {
     pub room_id: Option<String>,
-    pub job_id: Option<String>,
-    pub thread_id: Option<String>,
+    pub context: lk_agents_abi::telemetry::Attribution,
     pub room_name: Option<String>,
     pub agent_name: Option<String>,
 }
