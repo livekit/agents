@@ -3,7 +3,10 @@ thread's SQLite store."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,6 +14,7 @@ import pytest
 
 from livekit.agents._generated.tool_report import (
     ToolOutcomeInputRequired,
+    ToolOutcomeToolError,
     ToolOutcomeUpdate,
     ToolOutcomeValue,
     ToolReport,
@@ -586,3 +590,192 @@ async def test_evidence_check_is_off_without_an_open_task(open_store: OpenStore)
     turn = ChatContext([FunctionCallOutput(call_id="c1", output="ok", is_error=False)])
     assert await session.reply(turn) == "Your refund of $31 is on its way."
     await ledger.aclose()
+
+
+# --- review fixes -------------------------------------------------------------------------
+
+
+def test_a_partial_number_is_not_backed() -> None:
+    assert not backed_by("Your order 412 is cancelled.", "Order 4412 is cancelled.")
+    assert backed_by("Your order 4412 is cancelled.", "Order 4412 is cancelled.")
+
+
+class GatedStore:
+    """A store whose next transaction, once armed, waits before it commits."""
+
+    def __init__(self, inner: ContextStore) -> None:
+        self._inner = inner
+        self.read_done = asyncio.Event()
+        self.release = asyncio.Event()
+        self._armed = False
+
+    def arm(self) -> None:
+        self._armed = True
+
+    @asynccontextmanager
+    async def independent_transaction(self) -> AsyncIterator[Any]:
+        gated, self._armed = self._armed, False
+        async with self._inner.independent_transaction() as tx:
+            if not gated:
+                yield tx
+                return
+
+            class Tx:
+                async def fetch(self, sql: str, params: Any = None) -> Any:
+                    rows = await tx.fetch(sql, params)
+                    return rows
+
+                async def execute(self, sql: str, params: Any = None) -> None:
+                    await tx.execute(sql, params)
+
+            yield Tx()
+            self.read_done.set()
+            await self.release.wait()
+
+
+async def test_a_racing_write_does_not_erase_a_newer_one(open_store: OpenStore) -> None:
+    store = await open_store("default")
+    gated = GatedStore(store)
+    front, back = TaskLedger(gated), TaskLedger(store)
+    await back.apply("task-1", TaskStarted(), default=entry(created_at=0))
+    await front.read()  # the table exists before the gated transaction
+
+    gated.arm()
+    progress = asyncio.create_task(front.apply("task-1", TaskProgressed("Found the order")))
+    await gated.read_done.wait()
+    await back.apply("task-1", ToolRan("cancel_order", write=True))
+    gated.release.set()
+    await progress
+
+    (row,) = await back.read()
+    assert [e.tool for e in row.effects] == ["cancel_order"]
+    assert row.progress == "Found the order"
+
+
+async def test_wrap_continues_a_repeated_multiline_request(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("default"))
+
+    async def respond(ctx: Any, raw_arguments: dict[str, object]) -> object:
+        ctx.function_call.extra["lk.delegation.task_id"] = "task-1"
+        await ctx.update("Looking up the orders")
+        return ToolReport(outcome=ToolOutcomeInputRequired(question="Which email?"))
+
+    remote = FakeRemote(respond)
+    toolset = await ledger.wrap(remote, recent_caller_turns=1).setup()
+    request = "Cancel order 4412.\nKeep order 4413."
+    try:
+        (tool,) = toolset.tools
+        await tool(FakeRunContext("call-1", "cancel one keep the other"), {"request": request})
+        await tool(FakeRunContext("call-2", "the same again"), {"request": request})
+    finally:
+        await toolset.aclose()
+    assert remote.calls[1] == {"request": request, "task_id": "task-1"}
+
+
+async def test_an_explicit_id_of_another_delegate_leaves_that_task_alone(
+    open_store: OpenStore,
+) -> None:
+    ledger = TaskLedger(await open_store("default"))
+    other = entry("working", task_id="task-9", agent="https://backend.example/shipping/v1")
+    await ledger.write(other)
+
+    async def respond(ctx: Any, raw_arguments: dict[str, object]) -> object:
+        return ToolReport(outcome=ToolOutcomeToolError(message="unknown task id task-9"))
+
+    toolset = await ledger.wrap(FakeRemote(respond)).setup()
+    try:
+        (tool,) = toolset.tools
+        await tool(FakeRunContext("call-1"), {"request": "Refund it", "task_id": "task-9"})
+    finally:
+        await toolset.aclose()
+    shipping = await ledger.get("task-9")
+    assert shipping is not None and shipping.state == "working"
+
+
+async def test_a_forwarded_follow_up_does_not_complete_the_task(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("default"))
+    release = asyncio.Event()
+
+    calls = 0
+
+    async def respond(ctx: Any, raw_arguments: dict[str, object]) -> object:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            # the runtime hands the input to the original call and acknowledges it
+            return ToolReport(
+                outcome=ToolOutcomeValue(
+                    text="This request is already tracked by the existing remote task."
+                )
+            )
+        ctx.function_call.extra["lk.delegation.task_id"] = "task-1"
+        await ctx.update("Booking the appointment")
+        await release.wait()
+        return ToolReport(outcome=ToolOutcomeValue(text="Booked for Tuesday at nine."))
+
+    toolset = await ledger.wrap(FakeRemote(respond)).setup()
+    try:
+        (tool,) = toolset.tools
+        first = asyncio.create_task(tool(FakeRunContext("call-1"), {"request": "Book Tuesday"}))
+        while [row.state for row in await ledger.read()] != ["working"]:
+            await asyncio.sleep(0.01)
+        await tool(FakeRunContext("call-2"), {"request": "Book Tuesday"})
+        (open_row,) = await ledger.read()
+        assert open_row.state == "working"
+        release.set()
+        await first
+    finally:
+        await toolset.aclose()
+    (done,) = await ledger.read()
+    assert done.state == "completed" and done.result == "Booked for Tuesday at nine."
+
+
+async def test_a_confirmed_cancel_closes_the_task(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("default"))
+    await ledger.write(
+        entry(
+            "input-required", agent="https://backend.example/back_office/v1", question="Which date?"
+        )
+    )
+    remote = FakeRemote(lambda ctx, args: asyncio.sleep(0))
+
+    async def cancel(ctx: Any, raw_arguments: dict[str, object]) -> object:
+        return ToolReport(outcome=ToolOutcomeValue(text="The task is cancelled; it has stopped."))
+
+    cancel_tool = function_tool(
+        cancel,
+        raw_schema={
+            "name": "cancel_back_office",
+            "description": "Cancel a task.",
+            "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}},
+        },
+    )
+    inner = remote.as_tool()
+    remote.as_tool = lambda: Toolset(id="back_office", tools=[*inner.tools, cancel_tool])  # type: ignore[method-assign]
+    toolset = await ledger.wrap(remote).setup()
+    try:
+        tool = next(t for t in toolset.tools if t.info.name == "cancel_back_office")
+        await tool(FakeRunContext("call-1"), {"task_id": "task-1"})
+    finally:
+        await toolset.aclose()
+    row = await ledger.get("task-1")
+    assert row is not None and row.state == "cancelled"
+
+
+async def test_held_sentences_and_refused_events_stay_out_of_the_logs(
+    open_store: OpenStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    ledger = TaskLedger(await open_store("default"))
+    await ledger.apply("task-1", TaskCompleted("done"), default=entry(created_at=0))
+    caplog.set_level(logging.DEBUG)
+    await ledger._note("task-1", TaskAsked("Is your account 99881234?"))
+
+    await ledger.apply("task-2", TaskStarted(), default=entry(task_id="task-2", created_at=0))
+    session = FakeSession([["Your account 55501234 is closed."]])
+    ledger.install(session, evidence_check=True)
+    turn = ChatContext([FunctionCallOutput(call_id="c1", output="ok", is_error=False)])
+    await session.reply(turn)
+    await ledger.aclose()
+
+    logged = " ".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    assert "99881234" not in logged and "55501234" not in logged

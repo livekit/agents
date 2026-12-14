@@ -49,6 +49,7 @@ import inspect
 import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -176,6 +177,8 @@ class TaskEntry:
     effects: list[TaskEffect] = field(default_factory=list)
     created_at: float = 0.0
     updated_at: float = 0.0
+    original: str = ""
+    """The delegation text as first sent, without caller turns or follow-ups."""
 
     @property
     def open(self) -> bool:
@@ -189,7 +192,7 @@ class TaskEntry:
     @property
     def request_line(self) -> str:
         """The delegation text alone, without the caller's turns."""
-        return self.request.split("\n", 1)[0]
+        return self.original or self.request.split("\n", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -390,7 +393,7 @@ def backed_by(sentence: str, evidence: str) -> bool:
     values = _specifics(sentence)
     if not values:
         return False
-    seen = evidence.lower().replace(",", "")
+    seen = set(_specifics(evidence.replace(",", "")))
     found = sum(1 for value in values if value in seen)
     return found * 3 >= len(values) * 2
 
@@ -446,14 +449,30 @@ _CREATE = (
     "task_id TEXT PRIMARY KEY, agent TEXT NOT NULL, request TEXT NOT NULL, "
     "state TEXT NOT NULL, question TEXT, agreed_input TEXT, progress TEXT, progress_at REAL, "
     "result TEXT, failure TEXT, effects TEXT NOT NULL, created_at REAL NOT NULL, "
-    "updated_at REAL NOT NULL)"
+    "updated_at REAL NOT NULL, original TEXT NOT NULL DEFAULT '', "
+    "version INTEGER NOT NULL DEFAULT 0, applied TEXT NOT NULL DEFAULT '[]')"
 )
 _COLUMNS = (
     "task_id, agent, request, state, question, agreed_input, progress, progress_at, result, "
-    "failure, effects, created_at, updated_at"
+    "failure, effects, created_at, updated_at, original"
 )
 _SELECT = f"SELECT {_COLUMNS} FROM {LEDGER_TABLE}"
-_UPSERT = f"INSERT OR REPLACE INTO {LEDGER_TABLE} ({_COLUMNS}) VALUES ({', '.join('?' * 13)})"
+_UPSERT = f"INSERT OR REPLACE INTO {LEDGER_TABLE} ({_COLUMNS}) VALUES ({', '.join('?' * 14)})"
+_SELECT_VERSIONED = f"SELECT {_COLUMNS}, version, applied FROM {LEDGER_TABLE}"
+# A write lands only on the version it was computed from; the writer then looks for its token.
+_INSERT_NEW = (
+    f"INSERT OR IGNORE INTO {LEDGER_TABLE} ({_COLUMNS}, version, applied) "
+    f"VALUES ({', '.join('?' * 16)})"
+)
+_UPDATE_IF = (
+    f"UPDATE {LEDGER_TABLE} SET agent = ?, request = ?, state = ?, question = ?, "
+    "agreed_input = ?, progress = ?, progress_at = ?, result = ?, failure = ?, effects = ?, "
+    "created_at = ?, updated_at = ?, original = ?, version = ?, applied = ? "
+    "WHERE task_id = ? AND version = ?"
+)
+# How many write tokens a row keeps, and how often a contended write is tried again.
+_APPLIED_TOKENS = 32
+_WRITE_ATTEMPTS = 8
 _DELETE = f"DELETE FROM {LEDGER_TABLE} WHERE task_id = ?"
 
 
@@ -475,6 +494,7 @@ def _row(entry: TaskEntry) -> list[SqlValue]:
         effects,
         entry.created_at,
         entry.updated_at,
+        entry.original,
     ]
 
 
@@ -512,6 +532,18 @@ def _entry(row: Row) -> TaskEntry:
         effects=effects,
         created_at=_number(row[11]) or 0.0,
         updated_at=_number(row[12]) or 0.0,
+        original=_text(row[13]) or "",
+    )
+
+
+def _versioned(row: Row) -> tuple[TaskEntry, int, list[str]]:
+    """The entry of a ``_SELECT_VERSIONED`` row, its version and its write tokens."""
+    version = row[14]
+    tokens = json.loads(_text(row[15]) or "[]")
+    return (
+        _entry(row),
+        int(version) if isinstance(version, int) else 0,
+        [t for t in tokens if isinstance(t, str)],
     )
 
 
@@ -522,15 +554,18 @@ class TaskLedger:
     """The ledger over one thread's store.
 
     Reads and writes each run in their own independent transaction, so an entry commits even
-    when the turn around it is interrupted or rolled back. A read-modify-write (``apply``) reads
-    and writes inside one transaction; two writers racing on the same row leave the later write,
-    which the events tolerate: a late progress line or a repeated outcome changes nothing.
+    when the turn around it is interrupted or rolled back. A transaction reads committed rows and
+    applies its writes when it ends, so a read-modify-write (``apply``, ``adopt``) is a
+    conditional write: it lands only on the row version it read, and a writer that lost the race
+    reads the row again and reapplies its event.
     """
 
     def __init__(self, store: LedgerStore) -> None:
         self._store = store
         self._table_ready = False
         self._background = _Background()
+        # the delegation calls running in this process, each with the entry it is on
+        self._live: set[_CallWatcher] = set()
 
     async def _ensure_table(self) -> None:
         # a transaction reads only what was committed before its first write, so the table is
@@ -563,16 +598,22 @@ class TaskLedger:
     async def apply(
         self, task_id: str, event: TaskEvent, *, default: TaskEntry | None = None
     ) -> TaskEntry:
-        """Read the entry, apply ``event`` and write the result, in one transaction.
+        """Read the entry, apply ``event`` and write the result on the version read.
 
         An unknown task raises ``KeyError`` unless ``default`` supplies the entry to start from.
         """
         await self._ensure_table()
-        now = time.time()
-        async with self._store.independent_transaction() as tx:
-            rows = await tx.fetch(f"{_SELECT} WHERE task_id = ?", [task_id])
+        token = uuid.uuid4().hex
+        for _ in range(_WRITE_ATTEMPTS):
+            now = time.time()
+            async with self._store.independent_transaction() as tx:
+                rows = await tx.fetch(f"{_SELECT_VERSIONED} WHERE task_id = ?", [task_id])
+            version: int | None = None
+            tokens: list[str] = []
             if rows:
-                entry = _entry(rows[0])
+                entry, version, tokens = _versioned(rows[0])
+                if token in tokens:
+                    return entry
             elif default is not None:
                 entry = replace(default, task_id=task_id)
                 if not entry.created_at:
@@ -580,8 +621,21 @@ class TaskLedger:
             else:
                 raise KeyError(task_id)
             entry = transition(entry, event, now=now)
-            await tx.execute(_UPSERT, _row(entry))
-        return entry
+            await self._write_if(entry, version, tokens, token)
+        raise TaskLedgerError(f"task {task_id} kept changing; {type(event).__name__} not recorded")
+
+    async def _write_if(
+        self, entry: TaskEntry, version: int | None, tokens: list[str], token: str
+    ) -> None:
+        """Write ``entry`` with ``token`` if its row is still at ``version`` (``None``: absent)."""
+        applied = json.dumps([*tokens, token][-_APPLIED_TOKENS:])
+        async with self._store.independent_transaction() as tx:
+            if version is None:
+                await tx.execute(_INSERT_NEW, [*_row(entry), 1, applied])
+            else:
+                await tx.execute(
+                    _UPDATE_IF, [*_row(entry)[1:], version + 1, applied, entry.task_id, version]
+                )
 
     async def adopt(self, pending_id: str, task_id: str) -> TaskEntry | None:
         """Give the frontend's pending entry the task id its peer assigned.
@@ -591,31 +645,50 @@ class TaskLedger:
         Returns the entry now under ``task_id``, or ``None`` when neither row exists.
         """
         await self._ensure_table()
-        async with self._store.independent_transaction() as tx:
-            rows = await tx.fetch(f"{_SELECT} WHERE task_id IN (?, ?)", [pending_id, task_id])
-            found = {entry.task_id: entry for entry in (_entry(row) for row in rows)}
+        token = uuid.uuid4().hex
+        for _ in range(_WRITE_ATTEMPTS):
+            async with self._store.independent_transaction() as tx:
+                rows = await tx.fetch(
+                    f"{_SELECT_VERSIONED} WHERE task_id IN (?, ?)", [pending_id, task_id]
+                )
+            found = {
+                row_entry.task_id: (row_entry, version, tokens)
+                for row_entry, version, tokens in map(_versioned, rows)
+            }
             pending = found.get(pending_id)
             recorded = found.get(task_id)
-            if pending is None and recorded is None:
-                return None
+            if recorded is not None and token in recorded[2]:
+                if pending is not None:
+                    async with self._store.independent_transaction() as tx:
+                        await tx.execute(_DELETE, [pending_id])
+                return recorded[0]
             if pending is None:
-                return recorded
+                return recorded[0] if recorded is not None else None
+            first = pending[0]
             if recorded is None:
-                merged = replace(pending, task_id=task_id, effects=list(pending.effects))
+                merged = replace(first, task_id=task_id, effects=list(first.effects))
+                version: int | None = None
+                tokens: list[str] = []
             else:
+                kept, version, tokens = recorded
                 merged = replace(
-                    recorded,
-                    request=pending.request
-                    if len(pending.request) >= len(recorded.request)
-                    else recorded.request,
-                    agent=pending.agent or recorded.agent,
-                    created_at=min(pending.created_at, recorded.created_at)
-                    or max(pending.created_at, recorded.created_at),
-                    effects=list(recorded.effects),
+                    kept,
+                    request=first.request
+                    if len(first.request) >= len(kept.request)
+                    else kept.request,
+                    agent=first.agent or kept.agent,
+                    original=first.original or kept.original,
+                    created_at=min(first.created_at, kept.created_at)
+                    or max(first.created_at, kept.created_at),
+                    effects=list(kept.effects),
                 )
-            await tx.execute(_DELETE, [pending_id])
-            await tx.execute(_UPSERT, _row(merged))
-        return merged
+            await self._write_if(merged, version, tokens, token)
+            async with self._store.independent_transaction() as tx:
+                rows = await tx.fetch(f"{_SELECT_VERSIONED} WHERE task_id = ?", [task_id])
+                if rows and token in _versioned(rows[0])[2]:
+                    await tx.execute(_DELETE, [pending_id])
+                    return _versioned(rows[0])[0]
+        raise TaskLedgerError(f"task {task_id} kept changing; the pending entry was not adopted")
 
     async def flush(self) -> None:
         """Wait for the background reads ``install`` started."""
@@ -695,12 +768,18 @@ class TaskLedger:
 
     async def _claim(self, task_id: str, *, agent: str, message: str) -> None:
         now = time.time()
-        default = TaskEntry(task_id=task_id, agent=agent, request=message, created_at=now)
+        default = TaskEntry(
+            task_id=task_id, agent=agent, request=message, created_at=now, original=message
+        )
         entry = await self.get(task_id)
         if entry is None:
             # the frontend may hold the task under a pending id: the same request, not ended
             for pending in await self.read():
-                if pending.pending_id and pending.open and pending.request_line == message:
+                if (
+                    pending.pending_id
+                    and pending.open
+                    and _normalized(pending.request_line) == _normalized(message)
+                ):
                     adopted = await self.adopt(pending.task_id, task_id)
                     entry = adopted if adopted is not None else None
                     break
@@ -712,9 +791,11 @@ class TaskLedger:
         """Apply an event the flow must survive: a refused or failed write is logged."""
         try:
             await self.apply(task_id, event)
-        except (TaskLedgerError, KeyError) as e:
+        except (TaskLedgerError, KeyError):
+            # the event's text can hold the caller's details: log its kind only
             logger.warning(
-                "task ledger refused an event", extra={"taskId": task_id, "error": str(e)}
+                "task ledger refused an event",
+                extra={"taskId": task_id, "event": type(event).__name__},
             )
         except Exception:
             logger.exception("task ledger write failed", extra={"taskId": task_id})
@@ -940,6 +1021,7 @@ class _LedgerToolset(Toolset):
         self._recent = recent_caller_turns
         self._inner = remote.as_tool()
         self._tool: _LedgerTool | None = None
+        self._cancels: dict[str, _LedgerCancelTool] = {}
         super().__init__(id=f"{self._inner.id}:ledger")
 
     def _toolset_dependencies(self) -> Sequence[Toolset]:
@@ -965,7 +1047,18 @@ class _LedgerToolset(Toolset):
             return []
         if self._tool is None or self._tool._expert is not expert:
             self._tool = _LedgerTool(self._ledger, self._remote, expert, self._recent)
-        return [self._tool, *(tool for tool in inner if tool is not expert)]
+        others: list[Tool | Toolset] = []
+        for tool in inner:
+            if tool is expert:
+                continue
+            if isinstance(tool, RawFunctionTool) and tool.info.name.startswith("cancel_"):
+                cancel = self._cancels.get(tool.info.name)
+                if cancel is None or cancel._inner is not tool:
+                    cancel = self._cancels[tool.info.name] = _LedgerCancelTool(self._ledger, tool)
+                others.append(cancel)
+            else:
+                others.append(tool)
+        return [self._tool, *others]
 
 
 class _LedgerTool(_ExpertTool):
@@ -1014,6 +1107,7 @@ class _LedgerTool(_ExpertTool):
                 request=_with_caller_turns(request, ctx, self._recent),
                 created_at=time.time(),
                 updated_at=time.time(),
+                original=request,
             )
             await ledger.write(entry)
         else:
@@ -1025,21 +1119,60 @@ class _LedgerTool(_ExpertTool):
                 arguments["task_id"] = entry.task_id
 
         watcher = _CallWatcher(ledger, entry)
+        # A follow-up to a task whose original call is still running is handed to that call; this
+        # call's reply only acknowledges the hand-over, and the original call records the outcome.
+        forwarded = match is not None and any(
+            live.entry.task_id == match.task_id for live in ledger._live
+        )
         observed = _ObservedContext(ctx, watcher)
+        ledger._live.add(watcher)
         try:
             report = await self._call(observed, arguments)
         except asyncio.CancelledError:
             # the local wait stopped; the remote work, and its ledger entry, go on
             raise
         except Exception as e:
-            await watcher.adopt_id(ctx)
-            await watcher.note(TaskFailed(f"{type(e).__name__}: {e}"))
+            if not forwarded:
+                await watcher.adopt_id(ctx)
+                await watcher.note(TaskFailed(f"{type(e).__name__}: {e}"))
             raise
+        finally:
+            ledger._live.discard(watcher)
+        if forwarded:
+            return _with_entry(report, await ledger.get(entry.task_id) or watcher.entry)
         await watcher.adopt_id(ctx)
         event = _report_event(report)
         if event is not None:
             await watcher.note(event)
         return _with_entry(report, watcher.entry)
+
+
+# The runtime's reply when the frontend model's cancel is confirmed: the task's observed state
+# is cancelled. A refused or unconfirmed cancel leaves the ledger entry as it is.
+_CANCEL_CONFIRMED = "The task is cancelled; it has stopped."
+
+
+class _LedgerCancelTool(RawFunctionTool[..., object]):
+    """The remote's cancel tool, recording a confirmed cancellation on the ledger."""
+
+    def __init__(self, ledger: TaskLedger, inner: RawFunctionTool[..., object]) -> None:
+        tool = function_tool(self._invoke, raw_schema=inner.info.raw_schema)
+        super().__init__(tool._func, tool.info)
+        self._ledger = ledger
+        self._inner = inner
+
+    async def _invoke(self, ctx: RunContext[Any], raw_arguments: dict[str, object]) -> object:
+        result = self._inner(ctx, raw_arguments)
+        report = await result if inspect.isawaitable(result) else result
+        task_id = raw_arguments.get("task_id")
+        outcome = report.outcome if isinstance(report, ToolReport) else None
+        if (
+            isinstance(task_id, str)
+            and isinstance(outcome, ToolOutcomeValue)
+            and outcome.text == _CANCEL_CONFIRMED
+        ):
+            await self._ledger._note(task_id, TaskCancelled())
+        return report
 
 
 class _Background:
@@ -1078,10 +1211,10 @@ class _CallWatcher:
     async def note(self, event: TaskEvent) -> None:
         try:
             self.entry = await self._ledger.apply(self.entry.task_id, event)
-        except (TaskLedgerError, KeyError) as e:
+        except (TaskLedgerError, KeyError):
             logger.warning(
                 "task ledger refused an event",
-                extra={"taskId": self.entry.task_id, "error": str(e)},
+                extra={"taskId": self.entry.task_id, "event": type(event).__name__},
             )
         except Exception:
             logger.exception("task ledger write failed", extra={"taskId": self.entry.task_id})
@@ -1198,9 +1331,12 @@ def _continuation(
 ) -> TaskEntry | None:
     """The open task of ``agent`` this request continues, if any."""
     if isinstance(explicit, str) and explicit:
+        # an explicit id names one task of this delegate, or none: never another delegate's
+        # task, and never a text match in its place
         for entry in entries:
-            if entry.task_id == explicit and entry.open:
+            if entry.task_id == explicit and entry.open and entry.agent == agent:
                 return entry
+        return None
     wanted = _normalized(request)
     continues = wanted.startswith("continue")
     opened = [entry for entry in entries if entry.open and entry.agent == agent]
@@ -1293,7 +1429,7 @@ class _EvidenceGuard:
             logger.info(
                 "a reply sentence was held: its numbers or ids are not in the ledger or the "
                 "run's tool outputs",
-                extra={"sentence": _clip(sentence, 120)},
+                extra={"chars": len(sentence)},
             )
             return ""
         self.said = True
