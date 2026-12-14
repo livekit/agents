@@ -348,6 +348,10 @@ class Agent:
 
         This is a good opportunity to update the chat context or edit the new message before it is
         sent to the LLM.
+
+        In a pipeline session, raise ``StopResponse`` to discard this turn. The session cancels
+        any preemptive reply for the turn and leaves the message out of conversation history.
+        The session may still emit ``user_input_transcribed``.
         """
         pass
 

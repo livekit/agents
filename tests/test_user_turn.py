@@ -1087,3 +1087,46 @@ async def test_reused_preemptive_reply_keeps_extra_set_in_on_user_turn_completed
         assert item.role == "user" and item.extra.get("source") == "voice"
     finally:
         await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+@pytest.mark.parametrize("new_turn", [False, True])
+async def test_stop_response_cancels_only_its_own_preemptive_reply(
+    new_turn: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm, session = await _start_preemptive_session()
+    activity = session._activity
+    assert activity is not None and activity._audio_recognition is not None
+    recognition = activity._audio_recognition
+
+    async def stop_response(turn_ctx: ChatContext, new_message: ChatMessage) -> None:
+        if new_turn:
+            await recognition._on_stt_event(
+                _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, "Another question")
+            )
+        raise StopResponse()
+
+    monkeypatch.setattr(session.current_agent, "on_user_turn_completed", stop_response)
+    try:
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, _TRANSCRIPT)
+        )
+        assert activity._preemptive_generation is not None
+        handle = activity._preemptive_generation.speech_handle
+        await asyncio.wait_for(llm.started.wait(), 2.0)
+
+        await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+        await recognition._on_stt_event(SpeechEvent(type=SpeechEventType.END_OF_SPEECH))
+        await _await_delivery(session)
+
+        assert not _user_transcripts(session.current_agent)
+        assert not any(item.type == "message" for item in session.history.items)
+        assert handle.interrupted
+        await asyncio.wait_for(llm.cancelled.wait(), 2.0)
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+        if new_turn:
+            assert activity._preemptive_generation is not None
+            assert not activity._preemptive_generation.speech_handle.interrupted
+        else:
+            assert activity._preemptive_generation is None
+    finally:
+        await session.aclose()
