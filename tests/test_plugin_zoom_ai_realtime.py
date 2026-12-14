@@ -991,7 +991,9 @@ async def test_interrupt_cancels_and_truncate_aligns_history(
     await session.aclose()
 
 
-async def _interrupted_reply(conn: Conn, session: RealtimeSession) -> llm.GenerationCreatedEvent:
+async def _interrupted_reply(
+    conn: Conn, session: RealtimeSession, heard: str = "Your order"
+) -> llm.GenerationCreatedEvent:
     """Start a reply, then truncate it to what the caller heard before Zoom ends it."""
     gens: list[llm.GenerationCreatedEvent] = []
     session.on("generation_created", gens.append)
@@ -1015,8 +1017,8 @@ async def _interrupted_reply(conn: Conn, session: RealtimeSession) -> llm.Genera
     session.truncate(
         message_id="item_9",
         modalities=["audio"],
-        audio_end_ms=600,
-        audio_transcript="Your order",
+        audio_end_ms=600 if heard else 0,
+        audio_transcript=heard,
     )
     return gens[0]
 
@@ -1041,6 +1043,44 @@ async def test_interrupted_reply_keeps_only_what_was_heard(
     (item,) = session.chat_ctx.items
     assert isinstance(item, llm.ChatMessage)
     assert item.text_content == "Your order"
+    await session.aclose()
+
+
+async def test_interrupted_reply_ignores_a_late_response_done_for_another_response(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    session = await start(make_model(url, http))
+    conn = await fake.conn()
+    gen = await _interrupted_reply(conn, session)
+    # a late response.done for an earlier response, then the interrupted one's
+    await conn.emit("response.done", response={"id": "resp_8", "status": "completed"})
+    await conn.emit(
+        "response.output_audio_transcript.delta",
+        response_id="resp_9",
+        item_id="item_9",
+        delta="ships Thursday.",
+    )
+    await conn.emit("response.done", response={"id": "resp_9", "status": "cancelled"})
+    await asyncio.wait_for(collect(gen), 2)
+    (item,) = session.chat_ctx.items
+    assert isinstance(item, llm.ChatMessage)
+    assert item.content == ["Your order"]
+    await session.aclose()
+
+
+async def test_interrupted_reply_nothing_heard_stays_empty(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    session = await start(make_model(url, http))
+    conn = await fake.conn()
+    gen = await _interrupted_reply(conn, session, heard="")
+    await conn.emit("response.done", response={"id": "resp_9", "status": "cancelled"})
+    await asyncio.wait_for(collect(gen), 2)
+    (item,) = session.chat_ctx.items
+    assert isinstance(item, llm.ChatMessage)
+    assert item.content == []
     await session.aclose()
 
 

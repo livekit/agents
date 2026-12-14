@@ -51,7 +51,7 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import aiohttp
 from pydantic import BaseModel
@@ -70,6 +70,10 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
+
+if TYPE_CHECKING:
+    # the engine's event types; openai is a dependency of livekit-agents
+    from openai.types.realtime import ResponseDoneEvent
 
 from ..log import logger
 from ..stt import _tracking_id
@@ -853,24 +857,36 @@ class RealtimeSession(_engine.RealtimeSession):
             self._zoom_conversation_started = True
             self._zoom_claim_response(event)
         elif event_type == "response.done":
-            self._zoom_apply_truncated()
             self._zoom_active_response = None
             self._zoom_active_cancelled = False
             self._zoom_pump_replies()
 
-    def _zoom_apply_truncated(self) -> None:
-        # runs before the engine stores each message's transcript at response.done
+    def _handle_response_done(self, event: ResponseDoneEvent) -> None:
+        # The engine appends each message's generated transcript here; for a message truncate()
+        # already stored what was heard of, it appends that instead.
+        heard: dict[str, str] = {}
         gen = self._current_generation
-        if isinstance(gen, _engine._ResponseGeneration):
+        response_id = event.response.id if event.response else None
+        # the engine ignores a response.done for a response other than the current one
+        if isinstance(gen, _engine._ResponseGeneration) and (
+            not response_id or response_id == gen.response_id
+        ):
             for message_id, message in gen.messages.items():
-                if (heard := self._zoom_truncated.get(message_id)) is None:
-                    continue
-                message.audio_transcript = heard
-                # truncate already stored it; the engine appends it again
-                remote = self._remote_chat_ctx.get(message_id)
-                if remote and isinstance(remote.item, llm.ChatMessage):
-                    remote.item.content = []
-        self._zoom_truncated.clear()
+                if (text := self._zoom_truncated.get(message_id)) is not None:
+                    heard[message_id] = text
+                    message.audio_transcript = text
+                    self._zoom_set_content(message_id, [])
+            self._zoom_truncated.clear()
+        super()._handle_response_done(event)
+        for message_id, text in heard.items():
+            if not text:
+                # nothing was heard: keep the message empty, not [""]
+                self._zoom_set_content(message_id, [])
+
+    def _zoom_set_content(self, message_id: str, content: list[llm.ChatContent]) -> None:
+        remote = self._remote_chat_ctx.get(message_id)
+        if remote and isinstance(remote.item, llm.ChatMessage):
+            remote.item.content = content
 
     def _zoom_fix_item_added(self, event: dict[str, Any]) -> None:
         # The first item of a connection has no previous_item_id, which the engine reads as
