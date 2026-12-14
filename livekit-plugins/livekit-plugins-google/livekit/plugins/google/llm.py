@@ -19,9 +19,8 @@ import json
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Any, cast
-
-import httpx
 
 import google.auth.credentials
 from google.auth._default_async import default_async
@@ -30,6 +29,7 @@ from google.genai import Client, types
 from google.genai.errors import APIError, ClientError, ServerError
 from livekit.agents import APIConnectionError, APIStatusError, llm, utils
 from livekit.agents.llm import ToolChoice, utils as llm_utils
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -364,7 +364,15 @@ class LLM(llm.LLM):
                     ssl_ctx = mtls.get_default_ssl_context()
                 except Exception:
                     logger.warning("failed to load the default client certificate", exc_info=True)
-            client_async_args["transport"] = httpx.AsyncHTTPTransport(verify=ssl_ctx or True)
+            # ask genai for its backend first, since the transport type would decide it
+            try:
+                from google.genai._api_client import _get_http_client_backend
+
+                backend = _get_http_client_backend(client_http_options)
+            except ImportError:
+                backend = "httpx2"
+            http = import_module(backend)
+            client_async_args["transport"] = http.AsyncHTTPTransport(verify=ssl_ctx or True)
             client_http_options.async_client_args = client_async_args
         self._client = Client(
             api_key=gemini_api_key,
@@ -540,8 +548,8 @@ class LLM(llm.LLM):
                 # Gemini 3 and Gemma 4 configure thinking with a level, not a token budget
                 if _budget is not None and _level is None:
                     logger.warning(
-                        f"Model {self._opts.model} does not support thinking_budget. "
-                        "Please use thinking_level instead. Ignoring thinking_budget."
+                        "ignoring thinking_budget for this model; use thinking_level",
+                        extra={"model": self._opts.model},
                     )
                 if _level is None and _is_gemini_3_model(self._opts.model):
                     # only default the level where the accepted levels are known
@@ -663,7 +671,16 @@ class LLMStream(llm.LLMStream):
                 self._llm._opts.http_options.timeout is None
             )
             if is_given(self._llm._opts.http_options):
-                http_options = self._llm._opts.http_options.model_copy()
+                # Gen AI deep-copies each request config. Keep live HTTP clients and
+                # transports on the SDK client where they were configured.
+                http_options = self._llm._opts.http_options.model_copy(
+                    update={
+                        "httpx_client": None,
+                        "httpx_async_client": None,
+                        "client_args": None,
+                        "async_client_args": None,
+                    }
+                )
                 if http_options.timeout is None:
                     http_options.timeout = timeout_ms
             else:
@@ -778,7 +795,7 @@ class LLMStream(llm.LLMStream):
 
                         if len(response.candidates) > 1:
                             logger.warning(
-                                "gemini llm: there are multiple candidates in the response, returning response from the first one."  # noqa: E501
+                                "gemini llm: there are multiple candidates in the response, returning response from the first one"
                             )
 
                         candidate = response.candidates[0]
@@ -836,7 +853,7 @@ class LLMStream(llm.LLMStream):
                     if stream_error is not None:
                         logger.warning(
                             "gemini llm: the stream ended early, resuming from the last checkpoint",
-                            extra={"model": self._model, "error": str(stream_error)},
+                            extra={"model": self._model, ATTR_LK_ERROR: str(stream_error)},
                         )
                     continuation_token = checkpoint
                     continue

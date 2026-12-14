@@ -602,7 +602,10 @@ async def test_transport_errors_do_not_expose_provider_payloads(
         assert all(private not in repr(event.error) for event in errors)
         assert private not in caplog.text
         if max_retry:
-            assert any("retrying in" in record.getMessage() for record in caplog.records)
+            assert any(
+                "realtime provider connection failed; retrying" == record.getMessage()
+                for record in caplog.records
+            )
     finally:
         with contextlib.suppress(APIError):
             await session.aclose()
@@ -897,6 +900,29 @@ async def test_a_reply_is_asked_for_as_commentary_to_speak_now(
         assert ask["type"] == "session.commentary.append"
         assert ask["delegation_id"] is None
         assert ask["content"] == f"{gpt_live_model._ASK_INSTRUCTED}\n\nGreet the caller."
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_results_the_caller_missed_go_back_as_commentary_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    ws = _connect_hook(monkeypatch)
+
+    model = GPTLiveModel(api_key="sk-test", resend_unheard_results=enabled)
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.05)
+        sent = len(ws.sent)
+        session._send_unheard_results_note("The cancellation failed.")
+        await asyncio.sleep(0.05)
+        appended = [
+            e["content"] for e in ws.sent[sent:] if e["type"] == "session.commentary.append"
+        ]
+        assert appended == (["The cancellation failed."] if enabled else [])
     finally:
         await session.aclose()
         await model.aclose()
@@ -2480,8 +2506,12 @@ def test_inference_provider_pinning_warns_only_when_explicitly_passed(
 
     if kwargs:
         assert len(caplog.messages) == 1
-        assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-        assert "Omit this argument" in caplog.text
+        assert any(
+            getattr(record, "options", None) == "provider"
+            and "March 1, 2027" in record.removal
+            and "Omit this argument" in record.hint
+            for record in caplog.records
+        )
     else:
         assert not caplog.messages
 

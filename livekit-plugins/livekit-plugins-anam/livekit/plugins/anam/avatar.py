@@ -107,7 +107,7 @@ class AvatarSession(BaseAvatarSession):
         async with AnamAPI(
             api_key=self._api_key, api_url=self._api_url, conn_options=self._conn_options
         ) as anam_api:
-            logger.debug("Starting Anam engine session...")
+            logger.debug("starting Anam engine session")
             session_details = await anam_api.start_session(
                 persona_config=self._persona_config,
                 livekit_url=livekit_url,

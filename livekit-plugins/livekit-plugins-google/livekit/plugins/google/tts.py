@@ -158,11 +158,12 @@ class TTS(tts.TTS):
             ):
                 model_name = "chirp_3"
                 logger.debug(
-                    f"using {model_name} model for voice {voice_name or voice_cloning_key}"
+                    "selected a Google TTS voice model",
+                    extra={"model": model_name},
                 )
             else:
                 model_name = "gemini-2.5-flash-tts"
-                logger.debug(f"using default {model_name} model")
+                logger.debug("selected the default Google TTS model", extra={"model": model_name})
 
         voice_params = texttospeech.VoiceSelectionParams(
             language_code=lang,
@@ -377,8 +378,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         if encoding not in (texttospeech.AudioEncoding.OGG_OPUS, texttospeech.AudioEncoding.PCM):
             enc_name = texttospeech.AudioEncoding._member_names_[encoding]
             logger.warning(
-                f"encoding {enc_name} isn't supported by the streaming_synthesize, "
-                "fallbacking to PCM"
+                "unsupported streaming encoding; using PCM", extra={"encoding": enc_name}
             )
             encoding = texttospeech.AudioEncoding.PCM  # type: ignore
 

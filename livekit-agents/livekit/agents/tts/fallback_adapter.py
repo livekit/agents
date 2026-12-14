@@ -119,7 +119,14 @@ class FallbackAdapter(
         for t in tts:
             needs_resampling = sample_rate != t.sample_rate
             if needs_resampling:
-                logger.info(f"resampling {t.label} from {t.sample_rate}Hz to {sample_rate}Hz")
+                logger.info(
+                    "resampling TTS audio",
+                    extra={
+                        "tts": t.label,
+                        "input_sample_rate_hz": t.sample_rate,
+                        "output_sample_rate_hz": sample_rate,
+                    },
+                )
 
             self._status.append(
                 _TTSStatus(
@@ -274,12 +281,16 @@ class FallbackChunkedStream(ChunkedStream):
 
         except Exception as e:
             if recovering:
-                logger.warning("%s recovery failed: %s", tts.label, e, extra={"streamed": False})
+                logger.warning(
+                    "TTS recovery failed",
+                    extra={"streamed": False, "tts": tts.label},
+                    exc_info=e,
+                )
                 raise
 
             logger.warning(
-                f"{tts.label} error, switching to next TTS",
-                extra={"streamed": False},
+                "TTS failed; switching to the next model",
+                extra={"streamed": False, "tts": tts.label},
             )
             raise
 
@@ -301,7 +312,7 @@ class FallbackChunkedStream(ChunkedStream):
                         pass
 
                     tts_status.available = True
-                    logger.info(f"tts.FallbackAdapter, {tts.label} recovered")
+                    logger.info("TTS recovered", extra={"tts": tts.label})
                     self._tts.emit(
                         "tts_availability_changed",
                         AvailabilityChangedEvent(tts=tts, available=True),
@@ -318,7 +329,7 @@ class FallbackChunkedStream(ChunkedStream):
 
         all_failed = all(not tts_status.available for tts_status in self._tts._status)
         if all_failed:
-            logger.error("all TTSs are unavailable, retrying..")
+            logger.error("all TTSs are unavailable, retrying")
 
         output_emitter.initialize(
             request_id=utils.shortuuid(),
@@ -367,7 +378,8 @@ class FallbackChunkedStream(ChunkedStream):
 
                     if output_emitter.pushed_duration() > 0.0:
                         logger.warning(
-                            f"{tts.label} already synthesized of audio, ignoring fallback"
+                            "TTS produced audio before failing; skipping fallback",
+                            extra={"tts": tts.label},
                         )
                         # the caller heard this instance's audio: it served, partially
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
@@ -454,16 +466,15 @@ class FallbackSynthesizeStream(SynthesizeStream):
         except Exception as e:
             if recovering:
                 logger.warning(
-                    "%s recovery failed: %s",
-                    tts.label,
-                    e,
-                    extra={"streamed": True},
+                    "TTS recovery failed",
+                    extra={"streamed": True, "tts": tts.label},
+                    exc_info=e,
                 )
                 raise
 
             logger.exception(
-                f"{tts.label} error, switching to next TTS",
-                extra={"streamed": True},
+                "TTS failed; switching to the next model",
+                extra={"streamed": True, "tts": tts.label},
             )
             raise
         finally:
@@ -479,7 +490,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
         all_failed = all(not tts_status.available for tts_status in self._fallback_adapter._status)
         if all_failed:
-            logger.error("all TTSs are unavailable, retrying..")
+            logger.error("all TTSs are unavailable, retrying")
 
         # a retry (SynthesizeStream._main_task) replays the whole input into a fresh
         # _input_ch, which _forward_input_task below records again: start empty, or the
@@ -578,7 +589,8 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
                         if output_emitter.pushed_duration() > 0.0:
                             logger.warning(
-                                f"{tts.label} already synthesized of audio, ignoring the current segment for the tts fallback"  # noqa: E501
+                                "TTS produced audio before failing; skipping fallback for this segment",
+                                extra={"tts": tts.label},
                             )
                             # the caller heard this instance's audio: it served, partially
                             _record_fallback_served(
@@ -638,7 +650,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                         pass
 
                     tts_status.available = True
-                    logger.info(f"tts.FallbackAdapter, {tts.label} recovered")
+                    logger.info("TTS recovered", extra={"tts": tts.label})
                     self._tts.emit(
                         "tts_availability_changed",
                         AvailabilityChangedEvent(tts=tts, available=True),

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from google import genai
 from google.genai import _interactions as genai_errors, decisions as genai_decisions, types
+from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIError,
@@ -94,6 +95,7 @@ class DecisionModel(llm.DecisionModel):
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         try:
             raw = await self._client.aio.decisions.with_raw_response.create(
