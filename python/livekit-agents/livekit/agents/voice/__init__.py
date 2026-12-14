@@ -340,6 +340,7 @@ class Agent(Generic[Context_T, Output_T]):
         context: Context_T | BoundContext[Context_T] | None = None,
         retries: int | AgentRetries | None = None,
         delegation: DelegationOptions | None = None,
+        conn_options: APIConnectOptions | None = None,
     ) -> RunResult[Output_T]:
         """Run the model and tool loop until an accepted output or a request for human input.
 
@@ -349,6 +350,9 @@ class Agent(Generic[Context_T, Output_T]):
             context: Application data and dependencies, read as ``ctx.context``.
             retries: The agent's retry budgets for this run (``AgentRetries``); an int sets both.
             delegation: Conversation-wide response routing, using a separate model.
+            conn_options: The model requests' connection options, retries and timeouts, for
+                example a longer read timeout for a reasoning model; the framework default
+                when omitted.
         """
         from ..storage.session_state import BoundContext
         from .agent_run import door_hooks
@@ -358,9 +362,9 @@ class Agent(Generic[Context_T, Output_T]):
                 raise ValueError("explicit history cannot be combined with a bound context")
             from ..text_session import TextSession
 
-            return await TextSession(agent=self, delegation=delegation).run(
-                message, context=context, retries=retries
-            )
+            return await TextSession(
+                agent=self, delegation=delegation, conn_options=conn_options
+            ).run(message, context=context, retries=retries)
 
         hooks = door_hooks()
         async with self.run_stream(
@@ -369,6 +373,7 @@ class Agent(Generic[Context_T, Output_T]):
             context=context,
             retries=retries,
             delegation=delegation,
+            conn_options=conn_options,
         ) as stream:
             if hooks is not None and hooks.on_token is not None:
                 async for delta in stream.stream_text(delta=True):
@@ -383,6 +388,7 @@ class Agent(Generic[Context_T, Output_T]):
         context: Context_T | BoundContext[Context_T] | None = None,
         retries: int | AgentRetries | None = None,
         delegation: DelegationOptions | None = None,
+        conn_options: APIConnectOptions | None = None,
     ) -> RunStream[RunResult[Output_T]]:
         """``run()`` as an async context manager streaming text and events; it starts on entry::
 
@@ -400,9 +406,9 @@ class Agent(Generic[Context_T, Output_T]):
                 raise ValueError("explicit history cannot be combined with a bound context")
             from ..text_session import TextSession
 
-            return TextSession(agent=self, delegation=delegation).run_stream(
-                message, context=context, retries=retries
-            )
+            return TextSession(
+                agent=self, delegation=delegation, conn_options=conn_options
+            ).run_stream(message, context=context, retries=retries)
 
         if delegation is not None:
             if message_history is not None:
@@ -411,9 +417,9 @@ class Agent(Generic[Context_T, Output_T]):
                 )
             from ..text_session import TextSession
 
-            return TextSession(agent=self, delegation=delegation).run_stream(
-                message, context=context, retries=retries
-            )
+            return TextSession(
+                agent=self, delegation=delegation, conn_options=conn_options
+            ).run_stream(message, context=context, retries=retries)
 
         async def start(stream: _core._core_RunStream) -> _Started[RunResult[Output_T]]:
             run = await start_run(
@@ -423,7 +429,7 @@ class Agent(Generic[Context_T, Output_T]):
                 message_history=message_history,
                 context=context,
                 retries=retries,
-                conn_options=DEFAULT_API_CONNECT_OPTIONS,
+                conn_options=conn_options or DEFAULT_API_CONNECT_OPTIONS,
             )
 
             def settle(finished: RunFinished | None) -> RunResult[Output_T]:
