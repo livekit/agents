@@ -74,7 +74,7 @@ class TTS(tts.TTS):
         Args:
             voice: A voice id from ``GET /v1/voices`` (built-in or one of your cloned voices).
             model: ``yoob-tts-1``.
-            quality: ``best`` (default) or ``fast`` (quicker first sound).
+            quality: ``best`` (default), ``best_all`` or ``fast`` (quicker first sound).
             instructions: Free-text delivery, e.g. ``"warm voice, softly spoken"``.
                 Inline tags such as ``[laughing]`` or ``[whisper] ... [/whisper]`` in the text work too.
             speed: 0.5 to 2.0.

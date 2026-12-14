@@ -33,58 +33,15 @@ from .models import DEFAULT_BASE_URL, STT_SAMPLE_RATE, STTModels
 # Without a language, a stream transcribes English (the API's default).
 _DEFAULT_LANGUAGE = "en"
 
-# English names the API reports in verbose_json, mapped to codes.
-_LANGUAGE_CODES = {
-    "english": "en",
-    "german": "de",
-    "spanish": "es",
-    "french": "fr",
-    "italian": "it",
-    "dutch": "nl",
-    "portuguese": "pt",
-    "polish": "pl",
-    "russian": "ru",
-    "ukrainian": "uk",
-    "swedish": "sv",
-    "danish": "da",
-    "finnish": "fi",
-    "czech": "cs",
-    "slovak": "sk",
-    "slovenian": "sl",
-    "croatian": "hr",
-    "bulgarian": "bg",
-    "romanian": "ro",
-    "hungarian": "hu",
-    "greek": "el",
-    "estonian": "et",
-    "latvian": "lv",
-    "lithuanian": "lt",
-    "maltese": "mt",
-    "arabic": "ar",
-    "hebrew": "he",
-    "hindi": "hi",
-    "bengali": "bn",
-    "japanese": "ja",
-    "korean": "ko",
-    "chinese": "zh",
-    "thai": "th",
-    "vietnamese": "vi",
-    "indonesian": "id",
-    "malay": "ms",
-    "turkish": "tr",
-    "persian": "fa",
-}
-
 
 def _language_code(name: str | None) -> LanguageCode:
-    name = (name or _DEFAULT_LANGUAGE).strip()
-    return LanguageCode(_LANGUAGE_CODES.get(name.lower(), name))
+    return LanguageCode(name or _DEFAULT_LANGUAGE)
 
 
 @dataclass
 class _STTOptions:
     model: STTModels | str
-    language: str | None
+    language: LanguageCode | None
     interim_results: bool
     base_url: str
     api_key: str
@@ -139,7 +96,7 @@ class STT(stt.STT):
             raise ValueError("Yoob API key is required: pass api_key or set YOOB_API_KEY")
         self._opts = _STTOptions(
             model=model,
-            language=language,
+            language=LanguageCode(language) if language else None,
             interim_results=interim_results,
             base_url=(base_url or os.environ.get("YOOB_BASE_URL") or DEFAULT_BASE_URL).rstrip("/"),
             api_key=key,
@@ -170,7 +127,11 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        lang = language if is_given(language) else self._opts.language
+        lang = (
+            (LanguageCode(language) if language else None)
+            if is_given(language)
+            else self._opts.language
+        )
         frame = rtc.combine_audio_frames(buffer)
         wav = io.BytesIO()
         with wave.open(wav, "wb") as w:
@@ -184,6 +145,7 @@ class STT(stt.STT):
                 params={
                     "model": self._opts.model,
                     "response_format": "verbose_json",
+                    "emotion": 0,
                     **({"language": lang} if lang else {}),
                 },
                 data=wav.getvalue(),
@@ -213,7 +175,6 @@ class STT(stt.STT):
                     text=data.get("text") or "",
                     start_time=float(segments[0].get("start", 0)) if segments else 0.0,
                     end_time=float(segments[-1].get("end", 0)) if segments else 0.0,
-                    confidence=1.0,
                 )
             ],
         )
@@ -226,7 +187,7 @@ class STT(stt.STT):
     ) -> SpeechStream:
         opts = replace(self._opts)
         if is_given(language):
-            opts.language = language
+            opts.language = LanguageCode(language) if language else None
         stream = SpeechStream(stt=self, opts=opts, conn_options=conn_options)
         self._streams.add(stream)
         return stream
@@ -469,7 +430,6 @@ class SpeechStream(stt.SpeechStream):
             text=str(ev.get("text") or ""),
             start_time=float(ev.get("start") or 0.0) + self.start_time_offset,
             end_time=float(ev.get("end") or 0.0) + self.start_time_offset,
-            confidence=1.0,
             words=_words(ev.get("words"), self.start_time_offset),
         )
 

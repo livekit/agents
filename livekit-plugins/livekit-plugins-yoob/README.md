@@ -2,7 +2,7 @@
 
 [Yoob](https://yoob.com) speech, transcription and avatars for [LiveKit Agents](https://docs.livekit.io/agents/).
 
-LiveKit docs: [speech-to-text](https://docs.livekit.io/agents/models/stt/yoob/) and [text-to-speech](https://docs.livekit.io/agents/models/tts/yoob/) (live with the next release).
+LiveKit docs: [speech-to-text](https://docs.livekit.io/agents/models/stt/yoob/), [text-to-speech](https://docs.livekit.io/agents/models/tts/yoob/) and [avatar](https://docs.livekit.io/agents/models/avatar/plugins/yoob/) (live with the next release).
 
 - `yoob.TTS`: Overtone expressive speech. Understands inline tags such as `[laughing]`, `[sigh]` and `[whisper] ... [/whisper]`, plus free-text `instructions`. Supports `synthesize()` (one request, audio streamed back) and `stream()` (text pushed as the LLM writes it, over one socket). 48 kHz mono.
 - `yoob.AvatarSession`: A Yoob character as the agent's face, rendered on the user's own device (web, iOS or Android). No avatar server and no video track: the user's app plays the agent's voice through the character.
@@ -35,7 +35,7 @@ session = AgentSession(
 | Argument | Default | |
 |---|---|---|
 | `voice` | `w1243` | A built-in voice id or one of your cloned voices (`GET /v1/voices`). |
-| `quality` | `best` | `fast` gives a quicker first sound. |
+| `quality` | `best` | `best`, `best_all` or `fast` (quicker first sound). |
 | `instructions` | none | Delivery, e.g. `"warm voice, softly spoken"`. |
 | `speed` | none | 0.5 to 2.0. |
 | `seed` | none | Makes renders repeatable. |
@@ -93,15 +93,7 @@ iOS (`YoobLiveKit`): `let agent = try await YoobAgentAvatar.wait(in: room)`, the
 | `character` | `astrid` | A Yoob character id, for example `astrid` or `luna-realistic`. |
 | `version` | newest | Pin a character version. |
 | `max_sessions_per_minute` | `6` | Sessions one participant may open per minute. |
-| `api_key`, `api_base` | env | `YOOB_API_KEY`, `YOOB_API_BASE` (default `https://app.yoob.com`). |
+| `api_key`, `api_url` | env | `YOOB_API_KEY`, `YOOB_API_URL` (default `https://app.yoob.com`). |
 
 Only the people in the call can open sessions (not agents). Avatar minutes are billed to the workspace of the Yoob API
 key, from the device's heartbeats; the device ends its session when it leaves the call.
-
-## Tests
-
-Yoob runs in this repository's shared suites (`tests/test_tts.py`, `tests/test_stt.py`) against the live API:
-
-```bash
-YOOB_API_KEY=... uv run pytest tests/test_tts.py tests/test_stt.py -k yoob
-```

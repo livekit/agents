@@ -1,5 +1,6 @@
-"""Yoob STT and TTS plugin tests: offline, against a local fake of the API
-(``WS /v1/audio/transcriptions/stream``, ``WS /v1/audio/speech/stream``, ``POST /v1/audio/transcriptions``).
+"""Yoob STT, TTS and avatar plugin tests: offline, against a local fake of the API
+(``WS /v1/audio/transcriptions/stream``, ``WS /v1/audio/speech/stream``, ``POST /v1/audio/transcriptions``,
+``POST /api/v1/avatar/sessions``).
 
 Async tests run by pytest-asyncio (``asyncio_mode = "auto"`` in the repo's pytest config).
 """
@@ -666,7 +667,57 @@ async def test_recognize_sends_the_language_and_reports_the_detected_one():
     finally:
         await runner.cleanup()
     assert seen["query"]["model"] == "yoob-asr-pro-v1" and seen["query"]["language"] == "es"
+    # the plugin doesn't use emotion, so it isn't asked for (and isn't billed)
+    assert seen["query"]["emotion"] == "0"
     assert ev.alternatives[0].language == "es"
+    # Yoob returns no confidence, so the SpeechData default stays
+    assert (
+        ev.alternatives[0].confidence
+        == stt.SpeechData(language=ev.alternatives[0].language, text="").confidence
+    )
+
+
+async def test_languages_are_normalized_before_they_are_sent():
+    from livekit.plugins.yoob import STT
+
+    queries: list[dict[str, str]] = []
+
+    async def ws_stt(request: web.Request) -> web.WebSocketResponse:
+        queries.append(dict(request.query))
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str(json.dumps(_READY))
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["type"] == "stop":
+                await ws.send_str(json.dumps({"type": "done"}))
+                await ws.close()
+        return ws
+
+    async def transcribe(request: web.Request) -> web.Response:
+        queries.append(dict(request.query))
+        await request.read()
+        return web.json_response({"text": "Hallo.", "language": "german", "segments": []})
+
+    runner, base = await _serve(
+        {"/v1/audio/transcriptions/stream": ws_stt, "/v1/audio/transcriptions": transcribe}
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            s = STT(api_key="k", base_url=base, http_session=session, language="de_de")
+            for lang in (None, "German"):
+                stream = s.stream(
+                    conn_options=APIConnectOptions(max_retry=0),
+                    **({"language": lang} if lang else {}),
+                )
+                stream.push_frame(_frame())
+                stream.end_input()
+                _ = [ev async for ev in stream]
+                await stream.aclose()
+            ev = await s.recognize([_frame()], language="Spanish")
+    finally:
+        await runner.cleanup()
+    assert [q.get("language") for q in queries] == ["de-DE", "de", "es"]
+    assert ev.alternatives[0].language == "de"
 
 
 def _socket(*, fail_writes: bool, final: str = "") -> AsyncMock:
@@ -770,3 +821,264 @@ async def test_a_connection_that_fails_before_reading_audio_is_retried():
     assert connections == 2
     finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
     assert [f.alternatives[0].text for f in finals] == ["9600 bytes"]  # all three 100 ms frames
+
+
+# --- AvatarSession: the agent's half of a character rendered on the user's device ---
+
+_FAST = APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=2.0)
+_SESSION = {"session_token": "st", "download_token": "dt", "heartbeat_seconds": 15}
+
+
+class _FakeAvatarApi:
+    def __init__(self, statuses: list[int] | None = None, body: str | None = None) -> None:
+        self.statuses = statuses or []
+        self.body = body
+        self.requests: list[dict[str, Any]] = []
+        self.headers: list[str] = []
+
+    async def create(self, request: web.Request) -> web.Response:
+        self.headers.append(request.headers.get("Authorization", ""))
+        self.requests.append(await request.json())
+        status = self.statuses.pop(0) if self.statuses else 200
+        if status >= 400:
+            return web.json_response(
+                {"error": "no credit", "code": "payment_required"}, status=status
+            )
+        return web.Response(
+            text=self.body or json.dumps(_SESSION), status=status, content_type="application/json"
+        )
+
+
+async def _serve_avatar_api(fake: _FakeAvatarApi) -> tuple[web.AppRunner, str]:
+    app = web.Application()
+    app.router.add_post("/api/v1/avatar/sessions", fake.create)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+def _participant(kind: int) -> MagicMock:
+    participant = MagicMock()
+    participant.kind = kind
+    return participant
+
+
+def _room() -> MagicMock:
+    room = MagicMock()
+    room.isconnected.return_value = True
+    room.local_participant.set_attributes = AsyncMock()
+    room.remote_participants = {
+        "user-1": _participant(rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD),
+        "other-agent": _participant(rtc.ParticipantKind.PARTICIPANT_KIND_AGENT),
+    }
+    return room
+
+
+def _call(caller: str) -> rtc.RpcInvocationData:
+    return rtc.RpcInvocationData(
+        request_id="r1",
+        caller_identity=caller,
+        payload="",
+        response_timeout=10.0,
+        method="yoob.avatar.session",
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("livekit.plugins.yoob.avatar.get_job_context", lambda *a, **k: None)
+
+
+async def _avatar(base: str, **kwargs: Any):
+    from livekit.plugins.yoob import AvatarSession
+
+    avatar = AvatarSession(api_key="yoob_test_k", api_url=base, conn_options=_FAST, **kwargs)
+    avatar._http_session = aiohttp.ClientSession()
+    return avatar
+
+
+async def test_start_announces_the_character_and_answers_the_users_device() -> None:
+    fake = _FakeAvatarApi()
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base, character="luna-realistic", version="2026.11.15.1")
+        room, agent_session = _room(), MagicMock()
+        await avatar.start(agent_session, room)
+
+        room.local_participant.set_attributes.assert_awaited_once_with(
+            {"yoob.avatar.character": "luna-realistic", "yoob.avatar.version": "2026.11.15.1"}
+        )
+        (method, handler), _ = room.local_participant.register_rpc_method.call_args
+        assert method == "yoob.avatar.session"
+        # the agent's own audio is left alone: the device plays it through the character
+        agent_session.output.replace_audio_tail.assert_not_called()
+
+        answer = await handler(_call("user-1"))
+        assert json.loads(answer) == _SESSION
+        assert fake.headers == ["Bearer yoob_test_k"]
+        assert fake.requests == [{"characters": ["luna-realistic"]}]
+        await avatar.wait_for_join(timeout=0.1)
+
+        await avatar.aclose()
+        room.local_participant.unregister_rpc_method.assert_called_once_with("yoob.avatar.session")
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_only_people_in_the_call_get_sessions() -> None:
+    fake = _FakeAvatarApi()
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base)
+        room = _room()
+        await avatar.start(MagicMock(), room)
+        for caller in ("other-agent", "not-in-room"):
+            with pytest.raises(rtc.RpcError):
+                await avatar._on_session_request(_call(caller))
+        assert fake.requests == []
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_sessions_per_minute_are_capped() -> None:
+    fake = _FakeAvatarApi()
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base, max_sessions_per_minute=2)
+        await avatar.start(MagicMock(), _room())
+        await avatar._on_session_request(_call("user-1"))
+        await avatar._on_session_request(_call("user-1"))
+        with pytest.raises(rtc.RpcError) as raised:
+            await avatar._on_session_request(_call("user-1"))
+        assert "too many" in raised.value.message
+        assert len(fake.requests) == 2
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_refusal_reaches_the_device_and_is_not_retried() -> None:
+    fake = _FakeAvatarApi(statuses=[402])
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base)
+        await avatar.start(MagicMock(), _room())
+        with pytest.raises(rtc.RpcError) as raised:
+            await avatar._on_session_request(_call("user-1"))
+        assert "payment_required" in (raised.value.data or "")
+        assert "yoob_test_k" not in (raised.value.data or "") + raised.value.message
+        assert len(fake.requests) == 1
+        with pytest.raises(TimeoutError):
+            await avatar.wait_for_join(timeout=0.05)
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_server_errors_are_retried() -> None:
+    fake = _FakeAvatarApi(statuses=[503, 503])
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base)
+        await avatar.start(MagicMock(), _room())
+        assert json.loads(await avatar._on_session_request(_call("user-1"))) == _SESSION
+        assert len(fake.requests) == 3
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_slow_api_gives_up_before_the_devices_rpc_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The device's RPC call times out after 15 s by default; a 10 s attempt timeout with retries
+    # must not outlast it, so the attempts share one budget (shortened here).
+    monkeypatch.setattr("livekit.plugins.yoob.avatar._SESSION_BUDGET", 1.0)
+    requests = 0
+
+    async def slow(request: web.Request) -> web.Response:
+        nonlocal requests
+        requests += 1
+        await asyncio.sleep(5)
+        return web.json_response(_SESSION)
+
+    app = web.Application()
+    app.router.add_post("/api/v1/avatar/sessions", slow)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    base = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"  # type: ignore[union-attr]
+    try:
+        avatar = await _avatar(base)
+        avatar._conn_options = APIConnectOptions(max_retry=3, retry_interval=0.01, timeout=10.0)
+        await avatar.start(MagicMock(), _room())
+        started = time.monotonic()
+        with pytest.raises(rtc.RpcError):
+            await avatar._on_session_request(_call("user-1"))
+        assert time.monotonic() - started < 2.0
+        assert requests == 1
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_server_errors_stop_retrying_when_the_budget_runs_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("livekit.plugins.yoob.avatar._SESSION_BUDGET", 1.5)
+    fake = _FakeAvatarApi(statuses=[503] * 10)
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base)
+        avatar._conn_options = APIConnectOptions(max_retry=10, retry_interval=0.4, timeout=10.0)
+        await avatar.start(MagicMock(), _room())
+        started = time.monotonic()
+        with pytest.raises(rtc.RpcError):
+            await avatar._on_session_request(_call("user-1"))
+        assert time.monotonic() - started < 1.5
+        assert len(fake.requests) == 2
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_invalid_session_is_not_retried() -> None:
+    fake = _FakeAvatarApi(body="not json")
+    runner, base = await _serve_avatar_api(fake)
+    try:
+        avatar = await _avatar(base)
+        await avatar.start(MagicMock(), _room())
+        with pytest.raises(rtc.RpcError):
+            await avatar._on_session_request(_call("user-1"))
+        assert len(fake.requests) == 1
+        await avatar._http_session.close()
+    finally:
+        await runner.cleanup()
+
+
+async def test_unreachable_api_is_an_rpc_error() -> None:
+    avatar = await _avatar("http://127.0.0.1:9")
+    await avatar.start(MagicMock(), _room())
+    with pytest.raises(rtc.RpcError):
+        await avatar._on_session_request(_call("user-1"))
+    await avatar._http_session.close()
+
+
+async def test_setup_errors_fail_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.plugins.yoob import AvatarSession, YoobAvatarException
+
+    monkeypatch.delenv("YOOB_API_KEY", raising=False)
+    with pytest.raises(YoobAvatarException):
+        AvatarSession()
+    with pytest.raises(YoobAvatarException):
+        AvatarSession(api_key="k", character="../astrid")
+    room = _room()
+    room.isconnected.return_value = False
+    with pytest.raises(YoobAvatarException):
+        await AvatarSession(api_key="k").start(MagicMock(), room)

@@ -7,6 +7,7 @@ name = "livekit-plugins-yoob"
 dynamic = ["version"]
 description = "Yoob speech (TTS), transcription (STT) and avatar plugin for LiveKit Agents"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.10.0"
 authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
 keywords = ["voice", "ai", "realtime", "audio", "livekit", "yoob", "tts", "stt", "avatar"]

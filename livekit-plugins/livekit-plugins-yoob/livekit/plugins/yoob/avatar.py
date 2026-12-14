@@ -21,7 +21,7 @@ from livekit.agents import (
 
 from .log import logger
 
-DEFAULT_API_BASE = "https://app.yoob.com"
+DEFAULT_API_URL = "https://app.yoob.com"
 DEFAULT_CHARACTER = "astrid"
 
 #: The agent's attributes that tell the user's device which character to show.
@@ -32,6 +32,9 @@ RPC_SESSION = "yoob.avatar.session"
 
 # LiveKit RPC answers are limited to 15 KiB.
 _MAX_RPC_RESPONSE_BYTES = 15 * 1024
+# The device's RPC call gives up after 15 s by default, so every attempt and the waits between them
+# fit in 12 s, which leaves the answer time to reach the device before it stops waiting.
+_SESSION_BUDGET = 12.0
 
 
 class YoobAvatarException(Exception):
@@ -56,7 +59,7 @@ class AvatarSession:
         character: str = DEFAULT_CHARACTER,
         version: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        api_base: NotGivenOr[str] = NOT_GIVEN,
+        api_url: NotGivenOr[str] = NOT_GIVEN,
         max_sessions_per_minute: int = 6,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
@@ -66,7 +69,7 @@ class AvatarSession:
                 The characters are listed at https://app.yoob.com.
             version: Pin a character version. The newest one is used by default.
             api_key: Defaults to the ``YOOB_API_KEY`` environment variable. Keys come from https://app.yoob.com.
-            api_base: Defaults to ``YOOB_API_BASE`` or https://app.yoob.com.
+            api_url: Defaults to ``YOOB_API_URL`` or https://app.yoob.com.
             max_sessions_per_minute: Sessions one participant may open per minute. The SDK opens one when the
                 character loads and another when it resumes after a long pause, so a few are plenty.
         """
@@ -76,9 +79,7 @@ class AvatarSession:
         if not character or not all(c.isalnum() or c == "-" for c in character):
             raise YoobAvatarException(f"invalid Yoob character id: {character!r}")
         self._api_key = key
-        self._api_base = (api_base or os.environ.get("YOOB_API_BASE") or DEFAULT_API_BASE).rstrip(
-            "/"
-        )
+        self._api_url = (api_url or os.environ.get("YOOB_API_URL") or DEFAULT_API_URL).rstrip("/")
         self._character = character
         self._version = version
         self._max_per_minute = max(1, max_sessions_per_minute)
@@ -91,10 +92,6 @@ class AvatarSession:
     @property
     def provider(self) -> str:
         return "yoob"
-
-    @property
-    def character(self) -> str:
-        return self._character
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         """Announce the character and answer the user's device. Call it after the room is connected.
@@ -175,23 +172,30 @@ class AvatarSession:
         return body
 
     async def _open_session(self) -> tuple[int, str]:
-        """POST /api/v1/avatar/sessions with the agent's key: (status, body). Retries network errors and 5xx."""
+        """POST /api/v1/avatar/sessions with the agent's key: (status, body). Retries network errors and 5xx.
+
+        All attempts and the waits between them end within ``_SESSION_BUDGET``, before the device's RPC call
+        times out, so a session is never opened for a device that already gave up.
+        """
         session = self._ensure_http_session()
         payload: dict[str, object] = {"characters": [self._character]}
+        deadline = time.monotonic() + _SESSION_BUDGET
         attempts = self._conn_options.max_retry + 1
         for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            # retry only if the wait and a useful next attempt still fit in the budget
+            last = attempt + 1 >= attempts or remaining < self._conn_options.retry_interval + 1.0
             try:
                 async with session.post(
-                    f"{self._api_base}/api/v1/avatar/sessions",
+                    f"{self._api_url}/api/v1/avatar/sessions",
                     headers={"Authorization": f"Bearer {self._api_key}"},
                     json=payload,
                     timeout=aiohttp.ClientTimeout(
-                        sock_connect=self._conn_options.timeout,
-                        sock_read=self._conn_options.timeout,
+                        total=max(0.1, min(self._conn_options.timeout, remaining))
                     ),
                 ) as response:
                     body = await response.text()
-                    if response.status < 500 or attempt + 1 >= attempts:
+                    if response.status < 500 or last:
                         if response.status < 400:
                             try:
                                 json.loads(body)
@@ -203,7 +207,7 @@ class AvatarSession:
                                 ) from e
                         return response.status, body
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                if attempt + 1 >= attempts:
+                if last or deadline - time.monotonic() < self._conn_options.retry_interval + 1.0:
                     logger.warning("failed to reach the yoob avatar api", exc_info=e)
                     raise rtc.RpcError(
                         rtc.RpcError.ErrorCode.APPLICATION_ERROR, "Yoob could not be reached"
