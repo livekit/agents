@@ -611,3 +611,22 @@ async def test_connect_stamps_call_and_transport_connected() -> None:
     )
     await ctx.connect()
     assert 0 < ctx._connect_called_mono <= ctx._connected_mono
+
+
+async def test_a_failed_start_leaves_a_well_formed_trace(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    """session_start ends before agent_session, its parent, even when the start rolls back."""
+    from .fake_realtime import FakeRealtimeModel
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"))
+
+    [root] = _spans(span_exporter, "agent_session")
+    [start] = _spans(span_exporter, "session_start")
+    assert start.end_time is not None and root.end_time is not None
+    assert start.end_time <= root.end_time
+    assert_trace_well_formed(span_exporter.get_finished_spans())

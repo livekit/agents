@@ -32,6 +32,7 @@ from livekit.agents import (
     TurnHandlingOptions,
     UserInputTranscribedEvent,
     UserStateChangedEvent,
+    cli,
     function_tool,
     inference,
     vad,
@@ -55,6 +56,7 @@ from livekit.agents.voice.audio_recognition import AudioRecognition, _EndOfTurnI
 from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.agents.voice.events import AgentState, FunctionToolsExecutedEvent, UserState
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities, PlaybackFinishedEvent
+from livekit.agents.voice.run_result import RunResult
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
@@ -3041,3 +3043,210 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
     assert session.input.audio is audio_input
+
+
+async def test_a_failed_start_leaves_no_pending_run_so_a_retry_can_capture_one() -> None:
+    """The run a failed start opened ends with it, or every later run would be refused."""
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert session._global_run_state is None
+    # the session span and the context start() attached end with the failed attempt
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+
+    model.bring_up_error = None
+    run = await session.start(Agent(instructions="hi"), capture_run=True)
+    assert run is not None
+    await session.aclose()
+
+
+async def test_a_cancelled_start_rolls_back_like_a_failed_one() -> None:
+    """A start cancelled mid bring-up (e.g. job shutdown) closes what it opened too."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi"), capture_run=True))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    await model.active_session.update_entered.wait()
+
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert model.active_session.closed
+    assert session._activity is None
+    assert session._global_run_state is None
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+
+    model.block_bring_up = None
+    run = await session.start(Agent(instructions="hi"), capture_run=True)
+    assert run is not None
+    await session.aclose()
+
+
+async def test_a_cancelled_start_returns_only_once_its_rollback_has_closed_the_model() -> None:
+    """Cancelling start waits on the rollback, so a close that hangs holds up the canceller."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi")))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    rt_session = model.active_session
+    await rt_session.update_entered.wait()
+    rt_session.block_aclose = release = asyncio.Event()
+
+    start.cancel()
+    # bounded, so a start that skips its rollback fails here rather than hanging the test
+    await asyncio.wait_for(rt_session.aclose_entered.wait(), timeout=1.0)
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not start.done()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert rt_session.closed
+    assert session._activity is None
+
+
+async def test_a_cancelled_start_gives_up_on_a_close_that_never_returns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Job shutdown cancels a start and waits for it with no limit of its own: a close that
+    hangs is given up on and logged, so the job can still shut down."""
+    model = FakeRealtimeModel()
+    model.block_bring_up = asyncio.Event()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(session.start(Agent(instructions="hi")))
+    while not model.created_sessions:
+        await asyncio.sleep(0)
+    rt_session = model.active_session
+    await rt_session.update_entered.wait()
+    rt_session.block_aclose = asyncio.Event()  # never set
+
+    with caplog.at_level(logging.ERROR, logger="livekit.agents"):
+        start.cancel()
+        done, _ = await asyncio.wait({start}, timeout=60.0)
+    assert start in done and start.cancelled()
+    assert any("timed out closing part" in m for m in caplog.messages)
+    assert session._activity is None
+
+
+async def test_start_refuses_capture_run_while_a_run_is_pending_before_setting_up() -> None:
+    """The refusal comes before any setup, so it leaves nothing behind to roll back."""
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    pending = RunResult(output_type=None, session=session)
+    session._global_run_state = pending
+    with pytest.raises(RuntimeError, match="nested runs are not supported"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert not model.created_sessions
+    assert session._session_span is None
+    assert session._session_ctx_token is None
+    assert session._global_run_state is pending
+
+
+async def test_a_restart_refused_before_setting_up_leaves_the_last_runs_context_alone() -> None:
+    """A closed session keeps its last token until a restart replaces it: a restart refused
+    before that point has nothing of its own to detach."""
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    await session.start(Agent(instructions="hi"))
+    await session.aclose()
+    token = session._session_ctx_token
+    assert token is not None
+
+    session._global_run_state = RunResult(output_type=None, session=session)
+    with pytest.raises(RuntimeError, match="nested runs are not supported"):
+        await session.start(Agent(instructions="hi"), capture_run=True)
+    assert session._session_ctx_token is token
+    session._global_run_state = None
+
+
+async def test_a_run_that_fails_after_start_leaves_the_session_running() -> None:
+    """start(capture_run=True) waits for its run after the session has started: the caller
+    giving up on that wait (e.g. a timeout) is no failed start, so nothing is rolled back."""
+    on_enter_entered = asyncio.Event()
+    release_on_enter = asyncio.Event()
+
+    class SlowOnEnter(Agent):
+        async def on_enter(self) -> None:
+            on_enter_entered.set()
+            await release_on_enter.wait()
+
+    session = AgentSession(llm=FakeRealtimeModel())
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                session.start(SlowOnEnter(instructions="hi"), capture_run=True), timeout=1.0
+            )
+        assert on_enter_entered.is_set()
+
+        assert session._started
+        assert not session._start_failed
+        assert session._activity is not None
+        # the rollback would have ended and dropped these
+        assert session._session_span is not None
+        assert session._session_ctx_token is not None
+        assert session._root_span_context is not None
+    finally:
+        release_on_enter.set()
+        await asyncio.wait_for(session.aclose(), timeout=5.0)
+
+
+async def test_the_next_primary_does_not_send_clients_the_events_of_a_failed_start() -> None:
+    """The job's session host outlives a failed start, and only starts sending with the next
+    primary: what the failed one queued (e.g. its handoff) must not reach clients then."""
+    from .test_session_host import InMemoryTransport
+
+    class FailedAgent(Agent):
+        pass
+
+    class FreshAgent(Agent):
+        pass
+
+    transport = InMemoryTransport()
+    console = SimpleNamespace(
+        enabled=True,
+        io_acquired=False,
+        record=False,
+        acquire_io=lambda **_: None,
+        _tcp_transport=transport,
+        _tcp_audio_input=None,
+        _tcp_audio_output=None,
+    )
+    job_ctx = MagicMock()
+    job_ctx._primary_agent_session = None
+    job_ctx._session_host = None
+    job_ctx._redaction_enabled = False
+    job_ctx.job.enable_recording = False
+
+    with (
+        patch("livekit.agents.voice.agent_session.get_job_context", return_value=job_ctx),
+        patch.object(cli.AgentsConsole, "get_instance", return_value=console),
+    ):
+        model = FakeRealtimeModel()
+        model.bring_up_error = RuntimeError("cannot start")
+        failed = AgentSession(llm=model)
+        with pytest.raises(RuntimeError, match="cannot start"):
+            await failed.start(FailedAgent(instructions="hi"))
+        assert job_ctx._session_host is not None
+
+        model.bring_up_error = None
+        fresh = AgentSession(llm=model)
+        await fresh.start(FreshAgent(instructions="hi"))
+        await asyncio.sleep(0.1)
+        await fresh.aclose()
+        await job_ctx._session_host.aclose()
+
+    handoffs = [
+        msg.event.conversation_item_added.item.agent_handoff.new_agent_id
+        for msg in transport.sent
+        if msg.event.conversation_item_added.item.HasField("agent_handoff")
+    ]
+    assert handoffs == ["fresh_agent"]
