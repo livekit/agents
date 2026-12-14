@@ -10,12 +10,12 @@ use crate::drive::StorageSetup;
 use crate::record::{DurableWrite, StorageOperation, StorageStep};
 use lk_agents_abi::SpawnerExt as _;
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
-use lk_agents_abi::storage::voice::{
+use lk_agents_abi::storage::{StorageError, Unacknowledged, Unapplied};
+use lk_agents_abi::telemetry::Cx;
+use lk_agents_abi::voice::store::{
     StorageWork, VoiceHistory, VoiceStorage, VoiceStorageCommand, VoiceStorageEvent,
     VoiceStore as _,
 };
-use lk_agents_abi::storage::{StorageError, Unacknowledged, Unapplied};
-use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::{ChatItem, ChatMessage, Clock, Role, StreamInput, Ts};
 use lk_agents_runtime::net::owned::Background;
 use lk_agents_runtime::net::signal;
@@ -24,11 +24,11 @@ use lk_agents_runtime::storage::sql::{BatchResult, Row, SqlValue, Statement, Sta
 use lk_agents_runtime::storage::testing::{Dying, TempDir, Wrapped, lessee};
 use lk_agents_runtime::storage::thread::LeaseTiming;
 use lk_agents_runtime::storage::thread::lease::Holder;
-use lk_agents_runtime::storage::voice::VoiceStore;
 use lk_agents_runtime::storage::{
     CommitOptions, ItemRow, PartitionAccess, RunOptions, Storage as _, Thread, ThreadDbConnection,
     WhenHeld,
 };
+use lk_agents_runtime::voice::store::VoiceStore;
 
 // The voice partition runs on storage's own code (`VoiceStore`, `Partition`, `Lease`, renewal, fenced
 // commit) over the production SQLite backend in a directory of the run's own: its workers are
@@ -65,17 +65,17 @@ pub struct FakeStore {
     voice: Arc<VoiceStore>,
     pub port: Arc<dyn VoiceStorage>,
     database: Arc<FakeDatabase>,
-    _session_sink: lk_agents_runtime::storage::context::store::SessionSinkGuard,
+    _session_sink: lk_agents_runtime::persistence::context::store::SessionSinkGuard,
 }
 
 impl FakeStore {
     /// The production bound view, over the same activation the voice store checkpoints.
     pub fn session_sink(&self) -> Arc<dyn lk_agents_abi::text_session::SessionStateSink> {
         use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding as _};
-        let view = lk_agents_runtime::storage::session_state::SessionState::new(None)
+        let view = lk_agents_runtime::persistence::session_state::SessionState::new(None)
             .expect("an empty conversation view is valid");
         Arc::new(
-            lk_agents_runtime::storage::session_binding::SessionBinding::new(
+            lk_agents_runtime::persistence::session_binding::SessionBinding::new(
                 self.voice.activation(),
                 view,
             )
@@ -462,7 +462,7 @@ impl FakeDatabase {
             (false, false, true) => DurableWrite::Renewal,
             (false, false, false) => DurableWrite::Release,
         };
-        let (items, _) =
+        let items =
             lk_agents_runtime::storage::testing::conversation(&self.observer, PARTITION_KEY)
                 .await
                 .expect("the partition reads back");
@@ -601,7 +601,7 @@ impl ThreadDbConnection for FakeConnection {
 impl FakeConnection {
     async fn query_once(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         let db = &self.db;
-        let session_read = statement.kind() == Some(StatementKind::SessionItemsRead);
+        let session_read = statement.kind() == Some(StatementKind::ValuesRead);
         let plan = db.plan(false, false, None);
         let layer = db.layer(false, false);
         if !db.wait(plan.before).await {
@@ -738,7 +738,7 @@ struct RecordedStore {
 
 impl RecordedStore {
     async fn record_checkpoint(&self, sequence: u64) {
-        let (items, _) = lk_agents_runtime::storage::testing::conversation(
+        let items = lk_agents_runtime::storage::testing::conversation(
             &self.database.observer,
             PARTITION_KEY,
         )
@@ -755,7 +755,7 @@ impl VoiceStorage for RecordedStore {
 
     fn conversation(
         &self,
-        progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
+        progress: lk_agents_abi::voice::store::VoiceConversationProgress,
     ) -> StorageWork<'_, VoiceHistory> {
         let sequence = progress.sequence;
         self.registry

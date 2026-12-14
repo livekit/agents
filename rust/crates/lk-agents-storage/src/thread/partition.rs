@@ -1,4 +1,4 @@
-use crate::sql::{SqlValue, Table};
+use crate::sql::{Bind, FromCell, SqlValue, Table};
 use crate::thread::db::{Acquire, Acquired, EventWrite, Receive};
 use crate::thread::run::{
     LEASE_WAIT_TIMEOUT, LOOKUP_LIMIT, RunOutcome, RunSummary, SUBMIT_CHANNEL, TaskState,
@@ -136,6 +136,19 @@ impl Partition {
     /// The whole history; how another partition reads it.
     pub async fn history(&self) -> Result<Vec<ItemRow>, StorageError> {
         self.thread.read(SelectItems { partition_key: &self.name }, ItemRow::from_row).await
+    }
+
+    /// The immutable values of `keys` this partition stored, by key; a missing key is absent.
+    pub async fn values(
+        &self,
+        keys: &std::collections::BTreeSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, Value>, StorageError> {
+        let keys = serde_json::to_value(keys).map_err(|e| StorageError::Invalid(e.to_string()))?;
+        let read = SelectValues { partition_key: &self.name, keys: SqlValue::json(&keys) };
+        let rows = self.thread.conn.query(read.bind()).await?;
+        rows.into_iter()
+            .map(|row| Ok((String::from_cell(&row[0])?, Value::from_cell(&row[1])?)))
+            .collect()
     }
 
     pub async fn info(&self) -> Result<Option<PartitionRow>, StorageError> {
@@ -277,11 +290,7 @@ impl Partition {
                 (None, false, None, items, Tasks::new(self.clone()), picked_up, Vec::new())
             }
         };
-        // The acquired run owns cleanup before loading referenced snapshot content can wait.
-        // A canceled read must end its journal row as well as release its lease.
-        let mut run = Run {
-            session_items: Default::default(),
-            stored_state: state.clone(),
+        Ok(Run {
             partition_key: self.clone(),
             lease,
             access: opts.access,
@@ -303,19 +312,9 @@ impl Partition {
             usage: Usage::default(),
             outcome: RunOutcome::Completed,
             reason: None,
+            values: Vec::new(),
             finished: false,
-        };
-        let (state, session_items) = crate::session_snapshot::hydrate(
-            &*self.thread.conn,
-            &self.name,
-            run.state.take(),
-            &run.history,
-        )
-        .await?;
-        run.loaded_state = state.clone();
-        run.state = state;
-        run.session_items = session_items;
-        Ok(run)
+        })
     }
 
     /// The acquire, polled with backoff while another holder has the partition, as `when_held` says.

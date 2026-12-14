@@ -89,7 +89,9 @@ The engine has three layers:
 | Shared `Thread`, `Partition`, `Run` and `Lease` | Typed reads, submission, partition acquisition and renewal, fencing and managed commits           |
 | `ThreadDbConnection`                       | Execute the shared engine's reads and atomic statement batches against Cloud or local SQLite |
 
-`lk-agents-storage` is a plain async crate that owns all database interaction:
+`lk-agents-storage` is a plain async crate that owns all database interaction and knows
+nothing about sessions, voice or chat routing: a run's state is opaque JSON, written only
+when its bytes changed, beside immutable keyed values the state may refer to. It owns
 both backends, retries, fencing, lease renewal, resolution of lost
 acknowledgments, pools and resources, reaching the network through
 `lk-agents-net`. Every failure is a precise typed error: a database failure is
@@ -109,13 +111,17 @@ The crate groups implementation by responsibility:
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backends/`  | Backend contracts; `agentdb/` and `sqlite/` each hold the backend (`mod.rs`) and its connection (`connection.rs`), and SQLite its cross-process `lifecycle.rs`                         |
 | `thread/`    | `Thread` (`mod.rs`), `Partition` (`partition.rs`), `Run` and its commit (`run.rs`), lease ownership (`lease.rs`), batched operations (`db.rs`) and every thread-database statement (`schema.rs`) |
-| `context/`   | Context scope validation and activation (`mod.rs`), the host's field store (`store.rs`) and application transactions (`transaction.rs`)                                                |
+| `context.rs` | Context scope rows, the state size budget and application statements                                                                                                                  |
 | `storage.rs` | The host's `Storage` class, `ctx.thread`, and the thread and run handles                                                                                                               |
-| `voice.rs`   | Voice-session storage over a thread partition                                                                                                                                               |
 | `http/`      | Generated ThreadService contract, request handling and the local listener                                                                                                              |
 | `sql.rs`     | Bound statements, typed results, row decoding and schema splitting                                                                                                                     |
 | `cursor.rs`  | Opaque page cursors                                                                                                                                                                    |
 | `testing.rs` | Test support: temporary local storage and thread fixtures                                                                                                                              |
+
+The session layer over it lives in `lk-agents-runtime`: `persistence/` holds the field store
+(`context/`), the routing state (`session_state/`), its compact snapshot (`snapshot.rs`:
+`SessionRun` hydrates a run's state as it opens and packs it as it writes) and the bindings;
+`voice/store/` is the voice session's store.
 
 SQL is declared with `statement!` beside the database it runs on: the thread database's in
 `thread/schema.rs`, the local registry's in `backends/sqlite/mod.rs`.
@@ -455,7 +461,7 @@ effects have their own commit boundaries.
   fields or releasing the lease. It renews the lease, and leaves the routing state as stored
   when it did not change. The routing state's root history refers to the partition's
   `items` rows written with it, so a voice conversation is stored once in `items` and once in
-  the journal. Private frames keep immutable `session_item` journal entries holding
+  the journal. Private frames keep immutable `value` journal entries holding
   referenced history revisions; a private fork can retain an older revision of an edited
   item. Only the compact routing state and its references count against the context-state
   budget.
@@ -495,10 +501,10 @@ replay its body automatically.
 ### Session checkpoints and reconciliation
 
 Persistence serves both session kinds. A session decides when its state is ready
-to save; storage owns database runs, reconciliation, item diffs, fencing and retries.
+to save and how it is packed; storage owns database runs, item diffs, fencing and retries.
 
 Voice's `agent_session::storage` coordinator owns checkpoint timing and receipt
-barriers for delivered speech and tool steps. `VoiceStore` is the
+barriers for delivered speech and tool steps. The runtime's `VoiceStore` is the
 storage adapter for overlapping speech owners.
 `SessionBinding` owns explicit binding, live session views and text checkpoint
 publication through `ContextStore` and native `SessionState`. Both adapters use
@@ -748,7 +754,7 @@ One journal per thread, shared by every partition. Each event carries:
 | `run_ended`               | how the run ended: `outcome` (`completed`, `input-required`, `failed`, `canceled`, `rejected`) and `reason`           |
 | `usage`                   | the run's model requests, tokens and tool calls                                                                       |
 | `conversation_item_added` | an item entered the history: a message, a function call, a function call output                                       |
-| `session_item`            | an immutable item revision or ordered list of revision references used by compact session routing of private frames and remote work |
+| `value`                   | an immutable value a partition's state refers to by key: the session snapshot's item revisions and revision lists |
 | `tool_execution_updated`  | one call's lifecycle: started, a progress update from `ctx.update()`, ended                                           |
 | `error`                   | a failure the runtime recorded                                                                                        |
 

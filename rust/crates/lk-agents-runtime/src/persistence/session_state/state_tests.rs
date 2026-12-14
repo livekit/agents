@@ -8,8 +8,9 @@ fn dropping_an_unclosed_binding_releases_its_native_state_and_control_store() {
 
     let view = SessionState::new(None).unwrap();
     let weak = Arc::downgrade(&view.0);
-    let store = crate::context::store::ContextStore::new(Vec::new(), None, false).unwrap();
-    let binding = crate::session_binding::SessionBinding::new(store, view).unwrap();
+    let store =
+        crate::persistence::context::store::ContextStore::new(Vec::new(), None, false).unwrap();
+    let binding = crate::persistence::session_binding::SessionBinding::new(store, view).unwrap();
     assert!(weak.upgrade().is_some());
     drop(binding);
     assert!(weak.upgrade().is_none(), "abandoned startup must not retain the view/store cycle");
@@ -123,8 +124,12 @@ fn remote_views_group_observations_and_keep_their_bound_or_detached_owner() {
 fn joined_control_readback_never_replaces_newer_local_progress_or_a_rebound_view() {
     use lk_agents_abi::storage::context::ContextActivation as _;
     let original = snapshot_value(initial_voice("desk".into(), vec![])).unwrap();
-    let store =
-        crate::context::store::ContextStore::new(vec![], Some(original.clone()), false).unwrap();
+    let store = crate::persistence::context::store::ContextStore::new(
+        vec![],
+        Some(original.clone()),
+        false,
+    )
+    .unwrap();
     let view = SessionState::from_value(original.clone()).unwrap();
     view.bind_control(store.clone()).unwrap();
     let expected = view.0.lock().clone();
@@ -156,7 +161,7 @@ fn joined_control_readback_never_replaces_newer_local_progress_or_a_rebound_view
     assert_eq!(unchanged._to_json(), saved._to_json(), "an unchanged joined view may advance");
     let expected = unchanged.0.lock().clone();
     store.close();
-    let next = crate::context::store::ContextStore::new(vec![], None, false).unwrap();
+    let next = crate::persistence::context::store::ContextStore::new(vec![], None, false).unwrap();
     unchanged.bind_control(next).unwrap();
     unchanged.publish_control_if(&store, &expected, &local);
     assert_eq!(

@@ -79,7 +79,7 @@ class _TurnHost:
         thread = self._thread
         if thread.id != ctx.thread_id:
             thread = Thread(thread._storage, ctx.thread_id, partition_key=ctx.partition_key)
-        activation = await thread._storage.threads._core_turn_store(
+        activation = await _core._core_ContextStores(thread._storage.threads).turn(
             ctx.thread_id,
             ctx.partition_key,
             ctx.context_scopes,

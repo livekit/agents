@@ -314,7 +314,7 @@ pub enum GenerationStep {
     ChatCtxUpdated {
         /// Accepted private context and its actual observed database baseline. A conflicting
         /// foreign edit wins until this owner has read it, even if the local edit came later.
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     TtsRequested {
         speech: SpeechId,

@@ -15,7 +15,7 @@ pub enum SpeechHistory {
     /// The speech takes the partition using conversation items, never its private model prompt.
     /// The core replans from the reconciled record before the model reads it.
     VoicePartition {
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
         /// Immutable configured root; transient speaking roles cannot select a saved child.
         root_agent: String,
     },
@@ -97,17 +97,17 @@ pub enum VoiceEffect {
         checkpoint: u64,
         speech: SpeechId,
         agent: String,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     StorageAbort(SpeechId),
     StorageCommit {
         speech: SpeechId,
         /// Shares the checkpoint sequence: a late older snapshot cannot replace this one.
         sequence: u64,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     /// Recognition checkpoints and accepted conversation without a corresponding speech.
-    SaveConversation(Box<lk_agents_abi::storage::voice::VoiceConversationProgress>),
+    SaveConversation(Box<lk_agents_abi::voice::store::VoiceConversationProgress>),
     Outputs(crate::agent_session::Outputs),
     SessionView(Arc<crate::agent_session::SessionView>),
     Closing,

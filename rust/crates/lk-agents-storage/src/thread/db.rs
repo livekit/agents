@@ -67,7 +67,8 @@ pub struct Fence {
 /// Every write of a run, as one batch.
 #[derive(Debug, Default)]
 pub struct Commit {
-    pub(crate) session_items: Vec<crate::session_snapshot::SessionItemWrite>,
+    /// Immutable values by key, written before the state that refers to them.
+    pub values: Vec<(String, Value)>,
     pub run_id: String,
     pub items: Vec<crate::thread::run::PlacedItem>,
     pub delete_items: Vec<String>,
@@ -75,7 +76,7 @@ pub struct Commit {
     pub tasks: Vec<TaskWrite>,
     /// `None` keeps the stored snapshot.
     pub state: Option<Value>,
-    /// The unchanged routing snapshot still counts toward the aggregate state budget.
+    /// The unchanged state still counts toward the aggregate state budget.
     pub loaded_state: Option<Value>,
     /// The partition's loaded scopes; staged replacements are substituted before size accounting.
     pub context_scopes: Vec<ContextScope>,
@@ -159,7 +160,7 @@ pub struct Acquire<'a> {
     pub wait_ms: i64,
     pub run_id: &'a str,
     /// The run's task: a `submitted` row of it orders the acquire behind older waiters; empty
-    /// for a run with no row (a voice turn).
+    /// for a run with no row.
     pub task_id: &'a str,
     pub run_started: EventWrite,
     /// What the batch does with `task_id`'s row under the lease.
@@ -435,7 +436,7 @@ pub(crate) async fn commit(
 
 /// A fenced intermediate write. It excludes application saves and does not end the run.
 /// It renews the lease for `lease_ms`.
-pub(crate) async fn session_checkpoint(
+pub(crate) async fn checkpoint_run(
     conn: &dyn ThreadDbConnection,
     partition_key: &str,
     fence: &Fence,
@@ -490,7 +491,7 @@ fn add_app_writes(
         b.add(AssertFence { partition_key, version: fence.version, token: fence.token.as_str() });
     }
     for write in &c.app_writes {
-        b.0.push(crate::context::transaction::statement(write)?);
+        b.0.push(crate::context::statement(write)?);
     }
     Ok(())
 }
@@ -504,15 +505,15 @@ fn add_fenced_rows(
     terminal: bool,
 ) -> Result<(), StorageError> {
     let (version, token) = (fence.version, fence.token.as_str());
-    for item in &c.session_items {
-        b.add(InsertSessionItem {
+    for (key, value) in &c.values {
+        b.add(InsertValue {
             partition_key,
             version,
             token,
-            key: &item.key,
+            key,
             run_id: &c.run_id,
             occurred_at_ms: c.run_ended.occurred_at_ms,
-            value: SqlValue::json(&item.value),
+            value: SqlValue::json(value),
         });
     }
     for write in &c.scope_writes {

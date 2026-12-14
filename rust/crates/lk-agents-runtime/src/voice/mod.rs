@@ -19,6 +19,7 @@ pub mod remote_session;
 pub mod resources;
 pub mod session;
 pub mod speech_handle;
+pub mod store;
 pub mod transcription;
 pub mod workflows;
 
@@ -59,7 +60,7 @@ pub use speech_handle::SpeechHandle;
 pub struct VoiceRuntime {
     publications: session::shared::Publications,
     driver: VoiceDriver,
-    storage: Option<Arc<dyn lk_agents_abi::storage::voice::VoiceStorage>>,
+    storage: Option<Arc<dyn lk_agents_abi::voice::store::VoiceStorage>>,
     session_sink: Option<Arc<dyn lk_agents_abi::text_session::SessionStateSink>>,
     delegation: Option<lk_agents_abi::delegation::DelegationOptions>,
     conversation_port: Arc<crate::session::CommandPort>,

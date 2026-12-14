@@ -17,6 +17,7 @@ from livekit.agents import (
     TextSession,
     VoiceSession,
     VoiceTask,
+    _core,
     persisted,
 )
 from livekit.agents.llm import ChatContext
@@ -214,9 +215,9 @@ async def test_voice_reloads_root_questions_but_refuses_a_saved_text_child_betwe
     storage = SQLiteStorage(directory=tmp_path)
     thread_id = (await storage.threads.create_thread()).thread_id
     thread = Thread(storage, thread_id, partition_key="desk")
-    activation = await storage.threads._core_context_store(thread_id, "desk")
+    activation = await _core._core_ContextStores(storage.threads).bound(thread_id, "desk")
     store = ContextStore(activation=activation, scope_id="root:desk", thread=thread)
-    other_activation = await storage.threads._core_context_store(thread_id, "desk")
+    other_activation = await _core._core_ContextStores(storage.threads).bound(thread_id, "desk")
     text_store = ContextStore(activation=other_activation, scope_id="root:desk", thread=thread)
     child = Agent(
         name="booking", instructions="Book.", output_type=str, llm=FakeLLM([tool_call("date")])
@@ -292,7 +293,7 @@ async def test_voice_close_preserves_the_applications_context_store_for_a_text_t
     if storage is not None:
         thread_id = (await storage.threads.create_thread()).thread_id
         thread = Thread(storage, thread_id, partition_key="desk")
-        activation = await storage.threads._core_context_store(thread_id, "desk")
+        activation = await _core._core_ContextStores(storage.threads).bound(thread_id, "desk")
         store = ContextStore(activation=activation, scope_id="root:desk", thread=thread)
     else:
         store = ContextStore()

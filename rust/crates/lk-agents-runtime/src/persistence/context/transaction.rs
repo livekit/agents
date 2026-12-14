@@ -1,11 +1,11 @@
 use parking_lot::Mutex;
 
 use lk_agents_abi::storage::context::{AppStatement, AppTransaction};
-use serde_json::{Number, Value};
+use serde_json::Value;
 
 use super::store::{ContextStore, Database};
-use crate::StorageError;
-use crate::sql::{SqlValue, Statement};
+use lk_agents_storage::StorageError;
+use lk_agents_storage::context::{cell, statement};
 
 // Both data planes execute reads and atomic batches, never an interactive transaction: writes are
 // staged and applied together at the end, so a read after a write in the same transaction is refused.
@@ -104,40 +104,4 @@ impl AppTransaction for Transaction {
         state.ended = true;
         state.staged.clear();
     }
-}
-
-/// An application statement as the data plane executes it.
-pub fn statement(s: &AppStatement) -> Result<Statement, StorageError> {
-    let params = s.params.iter().map(param).collect::<Result<_, _>>()?;
-    Ok(Statement::app(s.sql.clone(), params))
-}
-
-fn param(value: &Value) -> Result<SqlValue, StorageError> {
-    let invalid = || {
-        StorageError::Invalid(format!(
-            "SQL parameter {value}: expected null, a boolean, an integer, a float or a string"
-        ))
-    };
-    Ok(match value {
-        Value::Null => SqlValue::Null,
-        Value::Bool(b) => (*b).into(),
-        Value::Number(n) if n.is_f64() => SqlValue::Double(n.as_f64().ok_or_else(invalid)?),
-        Value::Number(n) => SqlValue::Int(n.as_i64().ok_or_else(invalid)?),
-        Value::String(s) => SqlValue::Text(s.clone()),
-        Value::Array(_) | Value::Object(_) => return Err(invalid()),
-    })
-}
-
-fn cell(value: &SqlValue) -> Result<Value, StorageError> {
-    Ok(match value {
-        SqlValue::Null => Value::Null,
-        SqlValue::Int(i) => (*i).into(),
-        SqlValue::Double(d) => Number::from_f64(*d).map_or(Value::Null, Value::Number),
-        SqlValue::Text(s) => s.clone().into(),
-        SqlValue::Blob(_) => {
-            return Err(StorageError::Invalid(
-                "a BLOB column cannot be read as an application row value: select hex(...)".into(),
-            ));
-        }
-    })
 }

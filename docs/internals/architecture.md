@@ -255,7 +255,7 @@ audio; it does not authorize playback, route room tracks, or report what a perso
 | `lk-agents-abi` | Public export declarations and typed boundary records: chat items, events, effects, errors and resource descriptions; contracts and data, plus the hand-written Python plugin bases (`stt.py`, `tts.py`, `llm.py`, `realtime.py`, `vad.py`) beside their proxy traits |
 | `lk-agents-core` | Shared AgentRun, request planning, the attempt machine every retried request shares (connection limits, retry allowance and backoff, total deadline, cleanup), tool/approval/recovery and output acceptance; backend TextSession routing/frame composition; A2A endpoint policies and task transitions (`lk_agents_core::a2a`) over ABI-declared storage request/result records and error types; MCP tool listing, schema rendering, result and error mapping, pagination, close decisions and HTTP response classification; chat formatting, tool-argument processing, JSON repair, tool search and deterministic run/event assertions; speech tokenization and expressive markup (`lk_agents_core::tokenize`, `lk_agents_core::markup`); telemetry destination policy, metric admission and session report records (`lk_agents_core::telemetry`); no voice lifecycle or transport dependency |
 | `lk-agents-voice` | Frontend/session lifecycle, recognition, speech scheduling, interruption and media coordination; transcript pacing decisions; composes agent execution from `lk-agents-core` |
-| `lk-agents-storage` | Async database I/O, AgentDB and SQLite backends, shared thread/run/lease engine; see [storage](storage.md#rust-interface) for contracts and typed errors |
+| `lk-agents-storage` | Async database I/O, AgentDB and SQLite backends, shared thread/run/lease engine with opaque state; no session, voice or routing knowledge; see [storage](storage.md#rust-interface) for contracts and typed errors |
 | `lk-agents-media` | Synchronous decoding, encoding, TTS audio framing, image preparation and conversion, resampling, media filters, recording files and sample arithmetic; optional native codecs; synchronous CPU work with no async runtime; the one worker pool primitive (bounded plain threads with per-class admission) and the process's media pool |
 | `lk-agents-net` | Async I/O: the shared transport: HTTP with per-limit deadlines, SSE, WebSocket connect, owned tasks and gateway token signing; the host stream adapter through which native sources reach the host (one pull at a time, a close that settles the pull in flight); the delegation A2A client for remote agent calls; telemetry's export (`lk_agents_net::export`): the OTLP exporter for every telemetry destination and the process's exporter slot, the LiveKit Cloud session report and recording upload with its own bounded admission, the host span (`_core.TelemetrySpan`) and `Tagger` classes, event-loop stall recording, the job's sampled stack profile (`export/profile`, pprof, carried by the recording upload) and the worker's Prometheus exposition (`export/prometheus.rs`); the process environment value (`lk_agents_net::env::ProcessEnv`) and the process's blocking I/O pool |
 | `lk-agents-telemetry` | Span recording: `Trace` and `ManualSpan` for sans-I/O machines; the process `Tracer`, `Cx`'s recorder, `ScopedSpan` and `start`/`end`/`event`/`measure` for async work. Depends only on ABI; no executor or transport |
@@ -467,6 +467,7 @@ lk-agents-runtime/src/
   host/           HostInvoker: invocation lifecycle, scope admission, owned callback tasks
   telemetry.rs    the process exporter's install and exit flush, a running session as a stall reaches it
   output_validation.rs  an accepted output's live value and its persisted form
+  persistence/    the session layer over storage: field stores, routing state, its compact snapshot, bindings
   agent_run/      AgentRun driver: runs effects (host calls, model streams); the declared AgentRunner
   run_stream/     a streaming run's host-facing stream and its input
   toolsets/       shared toolset groups, scopes and lifetimes over core's toolset decisions
@@ -493,6 +494,7 @@ lk-agents-runtime/src/
     keyterm_detection.rs keyterm extraction's provider stream, reported to voice's detection pass
     console.rs          the console TCP port adapter
     remote_session/     host runtime loops and drain, room byte-stream transport
+    store/              the voice session's partition store: turns' acquires, checkpoints and commits
     workflows/          DTMF publish/collect; warm transfer dialing, room watching, its LiveKit and Twilio requests (TransferApi over lk-agents-net)
   room_io/        RoomIo owner, participant input readers, audio and transcription output, pre-connect receiver
   avatar/         data-stream audio output, receiver and runner, each implementing its ABI class directly

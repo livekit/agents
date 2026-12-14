@@ -29297,7 +29297,18 @@ pub mod voice_session {
                 if v.is_none() {
                     Ok(None)
                 } else {
-                    (crate::py_objects::native::<dyn ::lk_agents_abi::storage::voice::VoiceStorage>(v.as_any()).and_then(|native| native.ok_or_else(|| ::pyo3::exceptions::PyTypeError::new_err(concat!("VoiceSessionArgs.storage", ": expected a native voice storage manager"))))).map(Some)
+                    (crate::py_objects::native::<dyn ::lk_agents_abi::voice::store::VoiceStorage>(
+                        v.as_any(),
+                    )
+                    .and_then(|native| {
+                        native.ok_or_else(|| {
+                            ::pyo3::exceptions::PyTypeError::new_err(concat!(
+                                "VoiceSessionArgs.storage",
+                                ": expected a native voice storage manager"
+                            ))
+                        })
+                    }))
+                    .map(Some)
                 }
             })?,
             session_sink: crate::py_values::attr_with(

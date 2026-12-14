@@ -120,10 +120,10 @@ pub trait Implementations: 'static {
         >;
     type RemoteContextView: ::lk_agents_abi::session::remote::RemoteContextView<Task = Self::RemoteTaskView>;
     type RemoteTaskView: ::lk_agents_abi::session::remote::RemoteTaskView;
-    type Storage: ::lk_agents_abi::storage::Storage<
-            Thread = Self::Thread,
-            ContextActivation = Self::ContextActivation,
-            ThreadServer = Self::ThreadServer,
+    type Storage: ::lk_agents_abi::storage::Storage<Thread = Self::Thread, ThreadServer = Self::ThreadServer>;
+    type ContextStores: ::lk_agents_abi::storage::context::ContextStores<
+            Namespace = Self::Storage,
+            Activation = Self::ContextActivation,
         >;
     type ContextActivation: ::lk_agents_abi::storage::context::ContextActivation<
             Transaction = Self::AppTransaction,
@@ -141,7 +141,6 @@ pub trait Implementations: 'static {
             Activation = Self::ContextActivation,
             View = Self::PersistedSessionState,
         >;
-    type VoiceStore: ::lk_agents_abi::storage::voice::VoiceStore<ContextActivation = Self::ContextActivation>;
     type SpeechNormalizer: ::lk_agents_abi::stt::events::SpeechNormalizer;
     type FallbackStt: ::lk_agents_abi::stt::fallback::FallbackStt;
     type InferenceStt: ::lk_agents_abi::stt::inference::InferenceStt;
@@ -248,6 +247,7 @@ pub trait Implementations: 'static {
             VoiceStore = Self::VoiceStore,
         >;
     type SpeechHandle: ::lk_agents_abi::voice::speech_handle::SpeechHandle;
+    type VoiceStore: ::lk_agents_abi::voice::store::VoiceStore<ContextActivation = Self::ContextActivation>;
     type WorkflowChecks: ::lk_agents_abi::voice::workflows::WorkflowChecks;
     type DtmfIo: ::lk_agents_abi::voice::workflows::dtmf::DtmfIo;
     type WarmTransfer: ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer;
@@ -399,6 +399,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<session::RemoteContextState>()?;
     m.add_class::<session::RemoteTask>()?;
     m.add_class::<storage::Storage>()?;
+    m.add_class::<storage::CoreContextStores>()?;
     m.add_class::<storage::CoreContextActivation>()?;
     m.add_class::<storage::CoreAppTransaction>()?;
     m.add_class::<storage::Thread>()?;
@@ -407,7 +408,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<storage::CoreThreadServer>()?;
     m.add_class::<storage::CorePersistedSessionState>()?;
     m.add_class::<storage::CoreSessionBinding>()?;
-    m.add_class::<storage::CoreVoiceStore>()?;
     m.add_class::<stt::SpeechNormalizer>()?;
     m.add_class::<stt::FallbackStt>()?;
     m.add_class::<stt::FallbackRecognizeStream>()?;
@@ -532,6 +532,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<voice::CoreSessionOwner>()?;
     m.add_class::<voice::CoreSessionStorage>()?;
     m.add_class::<voice::SpeechHandle>()?;
+    m.add_class::<voice::CoreVoiceStore>()?;
     m.add_function(wrap_pyfunction!(voice::dtmf_capture_plan, m)?)?;
     m.add_function(wrap_pyfunction!(voice::email_capture_plan, m)?)?;
     m.add_function(wrap_pyfunction!(voice::email_read_back, m)?)?;

@@ -16,7 +16,7 @@ struct HeldCheckpoint {
     release: signal::Cell<bool>,
 }
 impl SessionCheckpoint for HeldCheckpoint {
-    fn history(&self) -> Option<lk_agents_abi::storage::voice::VoiceHistory> {
+    fn history(&self) -> Option<lk_agents_abi::voice::store::VoiceHistory> {
         None
     }
     fn commit(
@@ -111,7 +111,7 @@ async fn held_local_response(revise: bool) {
     runtime.handle(
         VoiceEvent::StorageReloaded {
             read: Vec::new(),
-            history: lk_agents_abi::storage::voice::VoiceHistory {
+            history: lk_agents_abi::voice::store::VoiceHistory {
                 items: history.clone(),
                 stored: history,
                 revision: (1, 1),

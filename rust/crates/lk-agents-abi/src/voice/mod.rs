@@ -13,6 +13,7 @@ pub mod session_options;
 pub mod session_owner;
 pub mod session_storage;
 pub mod speech_handle;
+pub mod store;
 pub mod workflows;
 
 pub mod console;

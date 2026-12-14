@@ -327,7 +327,7 @@ class JobContext:
 
         thread = self._thread
         activation = (
-            await thread._storage.threads._core_context_store(thread.id, partition_key)
+            await _core._core_ContextStores(thread._storage.threads).bound(thread.id, partition_key)
             if thread is not None
             else None
         )

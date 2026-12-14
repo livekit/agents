@@ -5,9 +5,9 @@ use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding
 use lk_agents_abi::text_session::{SessionSnapshot, SessionStateSink};
 use lk_agents_abi::{BoxFuture, ChatItem};
 
-use crate::StorageError;
-use crate::context::store::ContextStore;
-use crate::session_state::SessionState;
+use crate::persistence::context::store::ContextStore;
+use crate::persistence::session_state::SessionState;
+use lk_agents_storage::StorageError;
 
 pub struct SessionBinding {
     store: ContextStore,
@@ -159,7 +159,7 @@ impl SessionStateSink for SessionBinding {
 
     fn checkpoint_voice<'a>(
         &'a self,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     ) -> BoxFuture<
         'a,
         Result<std::sync::Arc<dyn lk_agents_abi::session::SessionCheckpoint>, StorageError>,
@@ -172,7 +172,7 @@ impl SessionStateSink for SessionBinding {
 
     fn stage_voice(&self, state: SessionSnapshot) -> Result<(), StorageError> {
         self.ensure_open()?;
-        self.store.stage_session(crate::session_state::snapshot_value(state)?)
+        self.store.stage_session(crate::persistence::session_state::snapshot_value(state)?)
     }
 
     fn restore(&self) -> Result<Option<SessionSnapshot>, StorageError> {
@@ -194,7 +194,7 @@ impl SessionStateSink for SessionBinding {
     ) -> BoxFuture<'a, Result<serde_json::Value, StorageError>> {
         Box::pin(async move {
             self.ensure_open()?;
-            self.store.stage_session(crate::session_state::snapshot_value(state)?)?;
+            self.store.stage_session(crate::persistence::session_state::snapshot_value(state)?)?;
             self.flush(None).await?;
             self.store
                 .committed_session()

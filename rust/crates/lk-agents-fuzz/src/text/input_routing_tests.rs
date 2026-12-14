@@ -9,9 +9,9 @@ use lk_agents_abi::session::InputRequestState;
 use lk_agents_abi::storage::context::ContextActivation as _;
 use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding as _};
 use lk_agents_abi::text_session::SessionSnapshot;
-use lk_agents_runtime::storage::context::store::ContextStore;
-use lk_agents_runtime::storage::session_binding::SessionBinding;
-use lk_agents_runtime::storage::session_state::SessionState;
+use lk_agents_runtime::persistence::context::store::ContextStore;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_state::SessionState;
 use serde_json::Value;
 
 fn text(value: &str) -> ChoiceDelta {

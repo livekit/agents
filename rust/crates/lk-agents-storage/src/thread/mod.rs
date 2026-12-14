@@ -2,8 +2,6 @@ pub mod db;
 pub mod lease;
 mod partition;
 pub mod run;
-mod session_checkpoint;
-pub use session_checkpoint::SessionCheckpointData;
 pub mod schema;
 
 #[cfg(test)]
@@ -352,6 +350,29 @@ impl Thread {
         &self.conn
     }
 
+    /// One read over committed records.
+    pub async fn query(&self, read: Statement) -> Result<Vec<crate::sql::Row>, StorageError> {
+        self.conn.query(read).await
+    }
+
+    /// `statements` in one atomic batch, applied once: the batch records its request id first,
+    /// so a resend after a lost acknowledgment that finds the record reports the commit instead
+    /// of applying it again.
+    pub async fn apply_once(&self, statements: Vec<Statement>) -> Result<(), StorageError> {
+        let id = crate::shortuuid("write_");
+        let (id, statements, conn) = (id.as_str(), &statements, &*self.conn);
+        let write = || async move {
+            let mut batch = vec![RecordAppliedWrite { id }.bind()];
+            batch.extend(statements.iter().cloned());
+            conn.batch(batch).await.map(drop)
+        };
+        let applied = || async move {
+            let rows = conn.query(SelectAppliedWrite { id }.bind()).await?;
+            Ok((!rows.is_empty()).then_some(()))
+        };
+        self.resend(StorageWrite::Context).probed(write, applied).await
+    }
+
     fn schema_missing(&self) -> bool {
         self.schema.lock().is_none()
     }
@@ -393,7 +414,7 @@ impl Thread {
     }
 
     /// Applies the DDL when the schema is missing.
-    pub(crate) async fn ensure_schema(&self) -> Result<(), StorageError> {
+    pub async fn ensure_schema(&self) -> Result<(), StorageError> {
         if self.refresh_schema().await? {
             return Ok(());
         }

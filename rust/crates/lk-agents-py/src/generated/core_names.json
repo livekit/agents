@@ -124,6 +124,7 @@
     "_core_AppTransaction",
     "_core_AvatarLifecycle",
     "_core_ContextActivation",
+    "_core_ContextStores",
     "_core_Credentials",
     "_core_HandlerTurn",
     "_core_JudgeRunner",

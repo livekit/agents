@@ -1,34 +1,34 @@
-use crate::StorageError;
-use crate::context::store::ContextStore;
-use crate::testing::Backend;
-use crate::voice::VoiceStore;
+use crate::persistence::context::store::ContextStore;
+use crate::voice::store::VoiceStore;
 use lk_agents_abi::storage::context::{ContextActivation as _, ContextField};
-use lk_agents_abi::storage::voice::{
+use lk_agents_abi::telemetry::Cx;
+use lk_agents_abi::voice::store::{
     VoiceHistory, VoiceStorage as _, VoiceStorageCommand, VoiceStorageEvent, VoiceStore as _,
 };
-use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
+use lk_agents_storage::StorageError;
+use lk_agents_storage::testing::Backend;
 use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
 async fn a_delayed_voice_checkpoint_receipt_preserves_later_live_input() {
-    use crate::Storage as _;
-    use crate::testing::{Faults, TempDir, Wrapped, tasks};
+    use lk_agents_storage::Storage as _;
+    use lk_agents_storage::testing::{Faults, TempDir, Wrapped, tasks};
     use std::sync::Arc;
 
     let dir = TempDir::new("voice_checkpoint_receipt_");
-    let storage = crate::backends::sqlite::SqliteStorage::open(
+    let storage = lk_agents_storage::backends::sqlite::SqliteStorage::open(
         &dir.0,
-        crate::thread::LeaseTiming::default(),
+        lk_agents_storage::thread::LeaseTiming::default(),
         tasks(),
     )
     .await
     .unwrap();
     let faults = Arc::<Faults>::default();
     let shared = faults.clone();
-    let wrap = move |conn: crate::backends::sqlite::FileConnection| {
-        Arc::new(shared.over(Box::new(conn))) as Arc<dyn crate::ThreadDbConnection>
+    let wrap = move |conn: lk_agents_storage::backends::sqlite::FileConnection| {
+        Arc::new(shared.over(Box::new(conn))) as Arc<dyn lk_agents_storage::ThreadDbConnection>
     };
     let storage = Arc::new(Wrapped { storage: Arc::new(storage), wrap });
     let thread_id = storage.create_thread(Default::default()).await.unwrap().thread_id;
@@ -54,7 +54,8 @@ async fn a_delayed_voice_checkpoint_receipt_preserves_later_live_input() {
         std::time::UNIX_EPOCH,
     ));
     let live =
-        crate::session_state::voice_value("desk".into(), vec![later], Some(&before)).unwrap();
+        crate::persistence::session_state::voice_value("desk".into(), vec![later], Some(&before))
+            .unwrap();
     activation.stage_session(live.clone()).unwrap();
     release.resolve(());
     receipt.wait().await.unwrap().unwrap();
@@ -129,16 +130,20 @@ async fn a_voice_turn_reloads_remote_state_written_by_a_text_turn_between_speech
     let local = store.finish(Some(1), 1, initial).await.unwrap();
 
     let thread = fixture.thread().await;
-    let holder = crate::Holder::new("text");
-    let mut text =
-        thread.partition("desk").open(crate::RunOptions::new("text", ""), &holder).await.unwrap();
+    let holder = lk_agents_storage::Holder::new("text");
+    let text = thread
+        .partition("desk")
+        .open(lk_agents_storage::RunOptions::new("text", ""), &holder)
+        .await
+        .unwrap();
+    let mut text = crate::persistence::snapshot::SessionRun::new(text).await.unwrap();
     let mut updated = text.state().cloned().unwrap();
     let mut remote =
         lk_agents_abi::delegation::remote::RemoteAgentState::new("https://booking.test".into());
     remote.default_context_id = Some("continued-trip".into());
     updated["state"]["remote_agents"]["booking"] = serde_json::to_value(remote).unwrap();
     text.set_state(updated);
-    text.commit(crate::CommitOptions::default()).await.unwrap();
+    text.commit(lk_agents_storage::CommitOptions::default()).await.unwrap();
 
     store.acquire(2, local).await.unwrap();
     let resumed = store.activation().session_state().unwrap();
@@ -266,9 +271,9 @@ async fn a_late_save_reopens_ownership_instead_of_acknowledging_an_absent_run() 
 /// acquire reads under ownership and reconciles them, including writes before store binding.
 #[tokio::test]
 async fn a_first_acquire_preserves_rows_absent_from_supplied_history() {
-    use crate::thread::run::ItemRow;
-    use crate::{CommitOptions, Holder, RunOptions};
     use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
+    use lk_agents_storage::thread::run::ItemRow;
+    use lk_agents_storage::{CommitOptions, Holder, RunOptions};
     let fixture = Backend::Sqlite.fixture(None).await;
     let thread = fixture.thread().await;
     let foreign = ChatItem::Message(ChatMessage::text(
@@ -392,7 +397,7 @@ async fn settling_one_overlapping_speech_persists_its_interrupted_item() {
 /// back once.
 #[tokio::test]
 async fn an_accepted_turn_without_a_reply_commits_on_its_own() {
-    use lk_agents_abi::storage::voice::VoiceConversationProgress;
+    use lk_agents_abi::voice::store::VoiceConversationProgress;
     let fixture = Backend::Sqlite.fixture(None).await;
     let thread = fixture.thread().await;
     let store = VoiceStore::bound(
@@ -444,7 +449,10 @@ async fn restarting_voice_refuses_to_replay_a_tool_with_an_unknown_outcome() {
     let thread = fixture.thread().await;
     let mut run = thread
         .partition("desk")
-        .open(crate::RunOptions::new("crashed", ""), &crate::Holder::new("old"))
+        .open(
+            lk_agents_storage::RunOptions::new("crashed", ""),
+            &lk_agents_storage::Holder::new("old"),
+        )
         .await
         .unwrap();
     let call = ChatItem::FunctionCall(lk_agents_abi::FunctionCall {
@@ -456,13 +464,14 @@ async fn restarting_voice_refuses_to_replay_a_tool_with_an_unknown_outcome() {
         extra: Default::default(),
         group_id: None,
     });
-    run.checkpoint_session(
-        crate::session_state::voice_value("desk".into(), vec![call.clone()], None).unwrap(),
+    run.checkpoint(
+        crate::persistence::session_state::voice_value("desk".into(), vec![call.clone()], None)
+            .unwrap(),
         vec![lk_agents_abi::llm::chat_context::protocol::encode_chat_item(&call)],
     )
     .await
     .unwrap();
-    run.abandon(crate::RunOutcome::Failed, "worker-lost").await.unwrap();
+    run.abandon(lk_agents_storage::RunOutcome::Failed, "worker-lost").await.unwrap();
     let restored = VoiceStore::bound(
         fixture.storage.clone(),
         fixture.thread_id.clone(),
@@ -708,9 +717,9 @@ async fn a_turns_partition_metrics_record_under_the_calls_job() {
 /// edits are kept.
 #[tokio::test]
 async fn a_turns_edit_survives_another_writers_commit() {
-    use crate::thread::run::ItemRow;
-    use crate::{CommitOptions, Holder, RunOptions};
     use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
+    use lk_agents_storage::thread::run::ItemRow;
+    use lk_agents_storage::{CommitOptions, Holder, RunOptions};
     let said = |id: &str, role, text: &str| {
         ChatItem::Message(ChatMessage::text(id, role, text, std::time::UNIX_EPOCH))
     };
@@ -784,9 +793,9 @@ async fn a_turns_edit_survives_another_writers_commit() {
 
 #[tokio::test]
 async fn a_late_snapshot_keeps_its_own_baseline_after_another_turn_reads_a_foreign_edit() {
-    use crate::thread::run::ItemRow;
-    use crate::{CommitOptions, Holder, RunOptions};
     use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
+    use lk_agents_storage::thread::run::ItemRow;
+    use lk_agents_storage::{CommitOptions, Holder, RunOptions};
 
     let said = |text| {
         ChatItem::Message(ChatMessage::text("reply", Role::Assistant, text, std::time::UNIX_EPOCH))
@@ -899,19 +908,19 @@ async fn an_in_flight_receipt_does_not_turn_our_previous_write_into_a_foreign_ed
 /// so the call goes on. Before, the refusal ended the call as a storage failure.
 #[tokio::test(start_paused = true)]
 async fn a_commit_refused_by_an_idle_eviction_is_sent_again_and_the_call_goes_on() {
-    use crate::Storage as _;
-    use crate::testing::{Faults, TempDir, Wrapped, WriteFault, tasks};
+    use lk_agents_storage::Storage as _;
+    use lk_agents_storage::testing::{Faults, TempDir, Wrapped, WriteFault, tasks};
     use std::sync::Arc;
     let dir = TempDir::new("evicted_commit_");
-    let storage = crate::backends::sqlite::SqliteStorage::open(
+    let storage = lk_agents_storage::backends::sqlite::SqliteStorage::open(
         &dir.0,
-        crate::thread::LeaseTiming::default(),
+        lk_agents_storage::thread::LeaseTiming::default(),
         tasks(),
     );
     let faults = Arc::<Faults>::default();
     let shared = faults.clone();
-    let wrap = move |conn: crate::backends::sqlite::FileConnection| {
-        Arc::new(shared.over(Box::new(conn))) as Arc<dyn crate::ThreadDbConnection>
+    let wrap = move |conn: lk_agents_storage::backends::sqlite::FileConnection| {
+        Arc::new(shared.over(Box::new(conn))) as Arc<dyn lk_agents_storage::ThreadDbConnection>
     };
     let storage = Arc::new(Wrapped { storage: Arc::new(storage.await.unwrap()), wrap });
     let thread_id = storage.create_thread(Default::default()).await.unwrap().thread_id;

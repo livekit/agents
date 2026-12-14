@@ -373,65 +373,6 @@ impl Storage {
         })
     }
 
-    /// A runtime-supplied field store whose explicit saves commit outside a managed turn.
-    #[pyo3(signature = (thread_id, partition_key))]
-    fn _core_context_store<'py>(
-        &self,
-        py: Python<'py>,
-        thread_id: ::std::string::String,
-        partition_key: ::std::string::String,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        crate::py_calls::check_pid()?;
-        let this = ::std::sync::Arc::clone(&self.0);
-        crate::py_calls::future_into_py(py, async move {
-            let out = <StorageImpl as ::lk_agents_abi::storage::Storage>::_core_context_store(&this, thread_id, partition_key)
-                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
-            Python::attach(|py| {
-                ::pyo3::IntoPyObjectExt::into_py_any(
-                    super::storage::CoreContextActivation(::std::sync::Arc::new(out)),
-                    py,
-                )
-            })
-        })
-    }
-
-    /// A managed turn's field store over the scopes and routing state its run loaded: saves
-    /// and `transaction()` writes stage for the turn's commit.
-    #[pyo3(signature = (thread_id, partition_key, scopes, *, routing_state = None, read_only = false))]
-    fn _core_turn_store<'py>(
-        &self,
-        py: Python<'py>,
-        thread_id: ::std::string::String,
-        partition_key: ::std::string::String,
-        scopes: Bound<'_, PyAny>,
-        routing_state: Option<Bound<'_, PyAny>>,
-        read_only: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        crate::py_calls::check_pid()?;
-        let scopes = scopes.try_iter().and_then(|items| {
-            items
-                .map(|item| {
-                    let item = item?;
-                    crate::generated::records::storage_context::context_scope_from_py(item.as_any())
-                })
-                .collect::<PyResult<Vec<_>>>()
-        })?;
-        let routing_state = routing_state
-            .map(|v| crate::py_values::value_from_py(v.as_any(), "routing_state"))
-            .transpose()?;
-        let this = ::std::sync::Arc::clone(&self.0);
-        crate::py_calls::future_into_py(py, async move {
-            let out = <StorageImpl as ::lk_agents_abi::storage::Storage>::_core_turn_store(&this, thread_id, partition_key, scopes, routing_state, read_only)
-                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
-            Python::attach(|py| {
-                ::pyo3::IntoPyObjectExt::into_py_any(
-                    super::storage::CoreContextActivation(::std::sync::Arc::new(out)),
-                    py,
-                )
-            })
-        })
-    }
-
     /// Releases backend resources once open handles settled; repeat-safe.
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
@@ -454,6 +395,92 @@ inventory::submit! {
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),
         },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/storage/context.rs.
+type CoreContextStoresImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::ContextStores;
+
+/// The context stores of one storage namespace's partitions.
+#[pyclass(frozen, name = "_core_ContextStores", module = "livekit.agents._core")]
+pub struct CoreContextStores(pub(crate) ::std::sync::Arc<CoreContextStoresImpl>);
+
+#[pymethods]
+impl CoreContextStores {
+    #[new]
+    #[pyo3(signature = (namespace))]
+    fn new(py: Python<'_>, namespace: Bound<'_, PyAny>) -> PyResult<CoreContextStores> {
+        crate::py_calls::check_pid()?;
+        let namespace = namespace
+            .cast::<super::storage::Storage>()
+            .map(|value| ::std::sync::Arc::clone(&value.get().0))
+            .map_err(::pyo3::PyErr::from)?;
+        let out = py.detach(|| {
+            <CoreContextStoresImpl as ::lk_agents_abi::storage::context::ContextStores>::new(
+                namespace,
+            )
+        });
+        ::pyo3::PyResult::Ok(CoreContextStores(::std::sync::Arc::new(out)))
+    }
+
+    /// A field store whose explicit saves commit outside a managed turn.
+    #[pyo3(signature = (thread_id, partition_key))]
+    fn bound<'py>(
+        &self,
+        py: Python<'py>,
+        thread_id: ::std::string::String,
+        partition_key: ::std::string::String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <CoreContextStoresImpl as ::lk_agents_abi::storage::context::ContextStores>::bound(&this, thread_id, partition_key)
+                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    super::storage::CoreContextActivation(::std::sync::Arc::new(out)),
+                    py,
+                )
+            })
+        })
+    }
+
+    /// A managed turn's field store over the scopes and routing state its run loaded: saves
+    /// and `transaction()` writes stage for the turn's commit.
+    #[pyo3(signature = (thread_id, partition_key, scopes, *, routing_state = None, read_only = false))]
+    fn turn<'py>(
+        &self,
+        py: Python<'py>,
+        thread_id: ::std::string::String,
+        partition_key: ::std::string::String,
+        scopes: Bound<'_, PyAny>,
+        routing_state: Option<Bound<'_, PyAny>>,
+        read_only: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let scopes = scopes.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::storage_context::context_scope_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let routing_state = routing_state
+            .map(|v| crate::py_values::value_from_py(v.as_any(), "routing_state"))
+            .transpose()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <CoreContextStoresImpl as ::lk_agents_abi::storage::context::ContextStores>::turn(&this, thread_id, partition_key, scopes, routing_state, read_only)
+                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    super::storage::CoreContextActivation(::std::sync::Arc::new(out)),
+                    py,
+                )
+            })
+        })
     }
 }
 
@@ -2030,77 +2057,6 @@ inventory::submit! {
         read: |obj| match obj.cast::<CoreSessionBinding>() {
             Ok(this) => {
                 let native: ::std::sync::Arc<dyn ::lk_agents_abi::text_session::SessionStateSink> = this.get().0.clone();
-                Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
-            }
-            Err(_) => Ok(crate::py_objects::Taken::Other),
-        },
-    }
-}
-
-// Declared in rust/crates/lk-agents-abi/src/storage/voice.rs.
-type CoreVoiceStoreImpl =
-    <crate::generated::implementations::Selected as super::Implementations>::VoiceStore;
-
-/// The stable context store and initial snapshot belonging to one live call's partition.
-#[pyclass(frozen, name = "_core_VoiceStore", module = "livekit.agents._core")]
-pub struct CoreVoiceStore(pub(crate) ::std::sync::Arc<CoreVoiceStoreImpl>);
-
-#[pymethods]
-impl CoreVoiceStore {
-    /// `None` preserves the application's explicit constructor history.
-    #[getter]
-    fn initial_history<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-        crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
-            <CoreVoiceStoreImpl as ::lk_agents_abi::storage::voice::VoiceStore>::initial_history(
-                &self.0,
-            )
-        });
-        out.map(|value| {
-            ::pyo3::PyResult::Ok(
-                ::pyo3::types::PyList::new(
-                    py,
-                    value
-                        .into_iter()
-                        .map(|x| crate::generated::records::chat_items::chat_item_to_py(py, x))
-                        .collect::<PyResult<Vec<_>>>()?,
-                )?
-                .into_any(),
-            )
-        })
-        .transpose()
-    }
-
-    #[getter]
-    fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
-        crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
-            <CoreVoiceStoreImpl as ::lk_agents_abi::storage::voice::VoiceStore>::activation(&self.0)
-        });
-        ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
-    }
-
-    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::py_calls::check_pid()?;
-        let this = ::std::sync::Arc::clone(&self.0);
-        crate::py_calls::future_into_py(py, async move {
-            let () = <CoreVoiceStoreImpl as ::lk_agents_abi::storage::voice::VoiceStore>::aclose(&this, )
-                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
-            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
-        })
-    }
-}
-
-// Wherever the host passes a `::lk_agents_abi::storage::voice::VoiceStorage`, an instance of this class is itself.
-inventory::submit! {
-    crate::py_objects::HostNative {
-        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::storage::voice::VoiceStorage>(),
-        read: |obj| match obj.cast::<CoreVoiceStore>() {
-            Ok(this) => {
-                let native: ::std::sync::Arc<dyn ::lk_agents_abi::storage::voice::VoiceStorage> = this.get().0.clone();
                 Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),

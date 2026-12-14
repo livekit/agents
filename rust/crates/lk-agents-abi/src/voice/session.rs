@@ -349,7 +349,7 @@ pub struct VoiceSessionArgs {
     #[host(default = None)]
     pub chat_ctx: Option<Vec<ChatItem>>,
     #[host(default = None)]
-    pub storage: Option<Arc<dyn crate::storage::voice::VoiceStorage>>,
+    pub storage: Option<Arc<dyn crate::voice::store::VoiceStorage>>,
     /// The bound conversation view; execution resources never enter its snapshot.
     #[host(default = None)]
     pub session_sink: Option<Arc<dyn crate::text_session::SessionStateSink>>,

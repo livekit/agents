@@ -230,7 +230,7 @@ async def partition() -> object:
 async def transaction() -> object:
     async with _storage() as storage:
         thread_id = (await storage.threads.create_thread()).thread_id
-        activation = await storage.threads._core_context_store(thread_id, "desk")
+        activation = await _core._core_ContextStores(storage.threads).bound(thread_id, "desk")
         store = ContextStore(activation=activation, thread=Thread(storage, thread_id))
         async with store.transaction() as tx:
             await tx.fetch("SELECT 1")

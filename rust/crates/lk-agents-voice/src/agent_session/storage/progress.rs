@@ -6,7 +6,7 @@
 //! crate. Every result (including task death) returns through the session queue.
 
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::voice::{VoiceConversationProgress, VoiceHistory};
+use lk_agents_abi::voice::store::{VoiceConversationProgress, VoiceHistory};
 use lk_agents_abi::{ChatItem, Ts};
 
 use crate::agent_session::VoiceDriver;

@@ -874,7 +874,7 @@ mod tests {
     // `if let Ok` with no `else`.
     #[test]
     fn an_awaited_outcome_dropped_unread_fails() {
-        let path = "crates/lk-agents-storage/src/voice.rs";
+        let path = "crates/lk-agents-runtime/src/voice/store/mod.rs";
         assert_eq!(errors(path, "async fn f() { let _ = run.abandon(o).await; }").len(), 1);
         let unread = "async fn f() { if let Ok(s) = db.snapshot().await { use_it(s); } }";
         assert_eq!(errors(path, unread).len(), 1);

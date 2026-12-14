@@ -166,38 +166,24 @@ pub async fn lessee(conn: &dyn ThreadDbConnection, partition_key: &str) -> Optio
     }
 }
 
-/// Read conversation rows and immutable snapshot content through an existing observer.
-/// Fault injection on the executing owner must not corrupt the test's database inspection.
+/// The partition's conversation rows, read through an existing observer: fault injection on
+/// the executing owner must not corrupt the test's database inspection.
 pub async fn conversation(
     conn: &dyn ThreadDbConnection,
     partition_key: &str,
-) -> Result<(Vec<lk_agents_abi::ChatItem>, Option<serde_json::Value>), StorageError> {
+) -> Result<Vec<lk_agents_abi::ChatItem>, StorageError> {
     use crate::sql::Table;
-    use crate::thread::schema::{ItemRow, PartitionRow, SelectItems, SelectPartition};
+    use crate::thread::schema::{ItemRow, SelectItems};
 
-    let rows = conn
-        .query(SelectItems { partition_key }.bind())
+    conn.query(SelectItems { partition_key }.bind())
         .await?
-        .iter()
-        .map(|row| ItemRow::from_row(row))
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    let items = rows
         .iter()
         .map(|row| {
-            lk_agents_abi::llm::chat_context::protocol::decode_chat_item(row.payload.clone())
+            let row = ItemRow::from_row(row)?;
+            lk_agents_abi::llm::chat_context::protocol::decode_chat_item(row.payload)
                 .map_err(StorageError::from)
         })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    let state = conn
-        .query(SelectPartition { partition_key }.bind())
-        .await?
-        .into_iter()
-        .next()
-        .map(|row| PartitionRow::from_row(&row))
-        .transpose()?
-        .and_then(|partition| partition.state);
-    let state = crate::session_snapshot::hydrate(conn, partition_key, state, &rows).await?.0;
-    Ok((items, state))
+        .collect()
 }
 
 /// The thread's journal entries of `partition_key`, oldest first, through an observer.

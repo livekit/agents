@@ -1,8 +1,8 @@
-use crate::context::store::ContextStore;
-use crate::testing::Backend;
-use crate::{CommitOptions, RunOptions, StorageError};
+use crate::persistence::context::store::ContextStore;
 use lk_agents_abi::storage::context::{AppTransaction as _, ContextActivation as _, ContextField};
 use lk_agents_abi::telemetry::Cx;
+use lk_agents_storage::testing::Backend;
+use lk_agents_storage::{CommitOptions, RunOptions, StorageError};
 use serde_json::{Value, json};
 
 fn field(name: &str, value: Value) -> ContextField {
@@ -56,7 +56,8 @@ async fn a_checkpoint_acknowledges_only_the_state_it_wrote_before_new_input_arri
     .await
     .unwrap();
     store.begin_session().await.unwrap();
-    let first = crate::session_state::voice_value("desk".into(), vec![], None).unwrap();
+    let first =
+        crate::persistence::session_state::voice_value("desk".into(), vec![], None).unwrap();
     store.stage_session(first.clone()).unwrap();
     let (committed, stored) = lk_agents_net::signal::once();
     let (release, released) = lk_agents_net::signal::once();
@@ -81,8 +82,12 @@ async fn a_checkpoint_acknowledges_only_the_state_it_wrote_before_new_input_arri
         "Friday",
         std::time::UNIX_EPOCH,
     );
-    let newer =
-        crate::session_state::voice_value("desk".into(), vec![human.into()], Some(&first)).unwrap();
+    let newer = crate::persistence::session_state::voice_value(
+        "desk".into(),
+        vec![human.into()],
+        Some(&first),
+    )
+    .unwrap();
     store.stage_session(newer.clone()).unwrap();
     release.resolve(());
     result.wait().await.unwrap().unwrap();
@@ -124,7 +129,9 @@ async fn standalone_session_owns_a_run_and_settles_only_explicit_app_saves() {
         .await
         .unwrap();
     store
-        .stage_session(crate::session_state::voice_value("desk".into(), vec![], None).unwrap())
+        .stage_session(
+            crate::persistence::session_state::voice_value("desk".into(), vec![], None).unwrap(),
+        )
         .unwrap();
     store.flush_session(vec![]).await.unwrap();
     let thread = fixture.thread().await;
@@ -174,7 +181,8 @@ async fn direct_context_saves_survive_reload_and_refuse_stale_activations(backen
     let fields = vec![field("draft", json!("first"))];
     let a = first.load("root:desk".into(), "Booking".into(), fields.clone()).await.unwrap();
     let b = stale.load("root:desk".into(), "Booking".into(), fields.clone()).await.unwrap();
-    let session = crate::session_state::voice_value("desk".into(), vec![], None).unwrap();
+    let session =
+        crate::persistence::session_state::voice_value("desk".into(), vec![], None).unwrap();
     let saved = first
         .save(
             "root:desk".into(),
@@ -211,7 +219,10 @@ async fn direct_context_saves_survive_reload_and_refuse_stale_activations(backen
                 "Booking".into(),
                 b.revision,
                 vec![field("draft", json!("stale"))],
-                Some(crate::session_state::voice_value("stale".into(), vec![], None).unwrap())
+                Some(
+                    crate::persistence::session_state::voice_value("stale".into(), vec![], None)
+                        .unwrap()
+                )
             )
             .await,
         Err(StorageError::VersionConflict { .. })
@@ -295,7 +306,7 @@ async fn application_transactions_commit_on_exit_or_with_the_turn(backend: Backe
     let thread = fixture.thread().await;
     let mut run = thread
         .partition("desk")
-        .open(RunOptions::new("r1", "AST_1"), &crate::Holder::new("test"))
+        .open(RunOptions::new("r1", "AST_1"), &lk_agents_storage::Holder::new("test"))
         .await
         .unwrap();
     run.stage_statements(turn.statements());
@@ -323,13 +334,13 @@ async fn a_turns_application_writes_never_apply_after_a_takeover(backend: Backen
     let (s1, s2) = (fixture.thread().await, fixture.thread().await);
     let mut stale = s1
         .partition("desk")
-        .open(RunOptions::new("r1", "AST_1"), &crate::Holder::new("test"))
+        .open(RunOptions::new("r1", "AST_1"), &lk_agents_storage::Holder::new("test"))
         .await
         .unwrap();
     stale.lease().unwrap().release(None).await.unwrap();
     let mut fresh = s2
         .partition("desk")
-        .open(RunOptions::new("r2", "AST_2"), &crate::Holder::new("test"))
+        .open(RunOptions::new("r2", "AST_2"), &lk_agents_storage::Holder::new("test"))
         .await
         .unwrap();
     fresh.commit(CommitOptions::default()).await.unwrap();
@@ -347,21 +358,21 @@ async fn a_turns_application_writes_never_apply_after_a_takeover(backend: Backen
 /// The SQLite backend on paused time, every thread connection under the returned faults: the
 /// store, one thread's id, and the directory it lives in.
 async fn faulty_store() -> (
-    std::sync::Arc<dyn crate::Storage>,
-    std::sync::Arc<crate::testing::Faults>,
+    std::sync::Arc<dyn lk_agents_storage::Storage>,
+    std::sync::Arc<lk_agents_storage::testing::Faults>,
     String,
-    crate::testing::TempDir,
+    lk_agents_storage::testing::TempDir,
 ) {
-    use crate::Storage as _;
-    use crate::testing::{Faults, TempDir, Wrapped, tasks};
+    use lk_agents_storage::Storage as _;
+    use lk_agents_storage::testing::{Faults, TempDir, Wrapped, tasks};
     use std::sync::Arc;
     let dir = TempDir::new("faulty_store_");
-    let lease = crate::thread::LeaseTiming::default();
-    let storage = crate::backends::sqlite::SqliteStorage::open(&dir.0, lease, tasks());
+    let lease = lk_agents_storage::thread::LeaseTiming::default();
+    let storage = lk_agents_storage::backends::sqlite::SqliteStorage::open(&dir.0, lease, tasks());
     let faults = Arc::<Faults>::default();
     let shared = faults.clone();
-    let wrap = move |conn: crate::backends::sqlite::FileConnection| {
-        Arc::new(shared.over(Box::new(conn))) as Arc<dyn crate::ThreadDbConnection>
+    let wrap = move |conn: lk_agents_storage::backends::sqlite::FileConnection| {
+        Arc::new(shared.over(Box::new(conn))) as Arc<dyn lk_agents_storage::ThreadDbConnection>
     };
     let storage = Wrapped { storage: Arc::new(storage.await.unwrap()), wrap };
     let thread = storage.create_thread(Default::default()).await.unwrap().thread_id;
@@ -374,12 +385,12 @@ async fn faulty_store() -> (
 /// of failing a stale revision.
 #[tokio::test(start_paused = true)]
 async fn a_direct_save_unknown_at_its_deadline_is_reloaded_by_the_next_save() {
-    use crate::testing::WriteFault;
+    use lk_agents_storage::testing::WriteFault;
     let (storage, faulty, thread, _dir) = faulty_store().await;
     let store = ContextStore::bound(storage, thread, "desk".into(), Cx::NONE).await.unwrap();
     let first = vec![field("draft", json!("first"))];
     let loaded = store.load("root:desk".into(), "Booking".into(), first.clone()).await.unwrap();
-    let outage = crate::deadline::REQUEST_WAIT * 2;
+    let outage = lk_agents_storage::deadline::REQUEST_WAIT * 2;
     faulty.fail_next_commit(WriteFault::LoseAckAfter);
     faulty.unreachable_after_commit_for(outage);
     let lost = store.save("root:desk".into(), "Booking".into(), loaded.revision, first, None).await;
@@ -398,7 +409,7 @@ async fn a_direct_save_unknown_at_its_deadline_is_reloaded_by_the_next_save() {
 /// after: the next save never carries the refused values.
 #[tokio::test(start_paused = true)]
 async fn a_refused_direct_save_keeps_none_of_its_values() {
-    use crate::testing::WriteFault;
+    use lk_agents_storage::testing::WriteFault;
     let (storage, faulty, thread, _dir) = faulty_store().await;
     let store = ContextStore::bound(storage, thread, "desk".into(), Cx::NONE).await.unwrap();
     let fields = vec![field("draft", json!("refused"))];
@@ -415,7 +426,7 @@ async fn a_refused_direct_save_keeps_none_of_its_values() {
 /// under its request id: it commits once and reports the commit.
 #[tokio::test(start_paused = true)]
 async fn a_lost_application_transaction_applies_once() {
-    use crate::testing::WriteFault;
+    use lk_agents_storage::testing::WriteFault;
     let (storage, faulty, thread, _dir) = faulty_store().await;
     let store = ContextStore::bound(storage, thread, "desk".into(), Cx::NONE).await.unwrap();
     let tx = store.transaction(true).await.unwrap();
@@ -430,7 +441,7 @@ async fn a_lost_application_transaction_applies_once() {
     assert_eq!(notes(&store).await, [[json!("once")]]);
 }
 
-crate::contract!(
+lk_agents_storage::contract!(
     direct_context_saves_survive_reload_and_refuse_stale_activations,
     several_context_declarations_share_one_direct_scope,
     application_transactions_commit_on_exit_or_with_the_turn,
@@ -474,15 +485,19 @@ async fn an_idle_control_checkpoints_only_session_state_and_releases_its_short_o
     store.begin_session().await.unwrap();
     store
         .stage_session(
-            crate::session_state::voice_value("desk".into(), vec![item.clone()], None).unwrap(),
+            crate::persistence::session_state::voice_value("desk".into(), vec![item.clone()], None)
+                .unwrap(),
         )
         .unwrap();
     store.flush_session(vec![item]).await.unwrap();
     store.finish_session(false).await.unwrap();
-    let view =
-        crate::session_state::SessionState::new(Some(store.load_session_snapshot().await.unwrap()))
+    let view = crate::persistence::session_state::SessionState::new(Some(
+        store.load_session_snapshot().await.unwrap(),
+    ))
+    .unwrap();
+    let binding =
+        crate::persistence::session_binding::SessionBinding::new(store.clone(), view.clone())
             .unwrap();
-    let binding = crate::session_binding::SessionBinding::new(store.clone(), view.clone()).unwrap();
     binding.close();
     let control = store.control_binding(view.clone());
     let thread = fixture.thread().await;

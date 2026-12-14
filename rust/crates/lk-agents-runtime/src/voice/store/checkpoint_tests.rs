@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use lk_agents_abi::storage::context::{ContextActivation as _, ContextField};
-use lk_agents_abi::storage::voice::{VoiceHistory, VoiceStorage as _, VoiceStore as _};
 use lk_agents_abi::telemetry::Cx;
+use lk_agents_abi::voice::store::{VoiceHistory, VoiceStorage as _, VoiceStore as _};
 use serde_json::json;
 
 use super::VoiceStore;
-use crate::context::store::ContextStore;
-use crate::testing::Backend;
+use crate::persistence::context::store::ContextStore;
+use lk_agents_storage::testing::Backend;
 
 fn name(value: &str) -> Vec<ContextField> {
     vec![ContextField {
@@ -35,7 +35,9 @@ async fn an_idle_checkpoint_releases_its_partition_and_leaves_application_saves_
     let loaded = activation.load("app".into(), "Person".into(), name("")).await.unwrap();
     let scope = store.acquire_checkpoint(VoiceHistory::default()).await.unwrap();
     activation
-        .stage_session(crate::session_state::voice_value("desk".into(), vec![], None).unwrap())
+        .stage_session(
+            crate::persistence::session_state::voice_value("desk".into(), vec![], None).unwrap(),
+        )
         .unwrap();
     let mut save = std::pin::pin!(activation.save(
         "app".into(),
@@ -131,7 +133,7 @@ async fn an_abandoned_speech_cannot_make_an_old_checkpoint_release_a_new_run() {
     let old = store.acquire_checkpoint(VoiceHistory::default()).await.unwrap();
     store.abandon(1).await.unwrap();
     let current = store.acquire_checkpoint(VoiceHistory::default()).await.unwrap();
-    assert!(matches!(old.commit().await, Err(crate::StorageError::Cancelled(_))));
+    assert!(matches!(old.commit().await, Err(lk_agents_storage::StorageError::Cancelled(_))));
     assert_eq!(store.state.lock().await.active.as_ref().unwrap().controls, 1);
     current.commit().await.unwrap();
     assert!(store.state.lock().await.active.is_none());
@@ -141,14 +143,14 @@ async fn an_abandoned_speech_cannot_make_an_old_checkpoint_release_a_new_run() {
 
 #[tokio::test]
 async fn a_refused_final_commit_releases_the_partition_pinned_by_a_checkpoint() {
-    use crate::Storage as _;
-    use crate::testing::{Faults, TempDir, Wrapped, WriteFault, tasks};
+    use lk_agents_storage::Storage as _;
+    use lk_agents_storage::testing::{Faults, TempDir, Wrapped, WriteFault, tasks};
 
     let dir = TempDir::new("refused_checkpoint_");
     let sqlite = Arc::new(
-        crate::backends::sqlite::SqliteStorage::open(
+        lk_agents_storage::backends::sqlite::SqliteStorage::open(
             &dir.0,
-            crate::thread::LeaseTiming::default(),
+            lk_agents_storage::thread::LeaseTiming::default(),
             tasks(),
         )
         .await
@@ -156,8 +158,8 @@ async fn a_refused_final_commit_releases_the_partition_pinned_by_a_checkpoint() 
     );
     let faults = Arc::<Faults>::default();
     let shared = faults.clone();
-    let wrap = move |conn: crate::backends::sqlite::FileConnection| {
-        Arc::new(shared.over(Box::new(conn))) as Arc<dyn crate::ThreadDbConnection>
+    let wrap = move |conn: lk_agents_storage::backends::sqlite::FileConnection| {
+        Arc::new(shared.over(Box::new(conn))) as Arc<dyn lk_agents_storage::ThreadDbConnection>
     };
     let storage = Arc::new(Wrapped { storage: sqlite.clone(), wrap });
     let thread_id = storage.create_thread(Default::default()).await.unwrap().thread_id;
@@ -177,13 +179,13 @@ async fn a_refused_final_commit_releases_the_partition_pinned_by_a_checkpoint() 
     let history = store.checkpoint(1, 1, "desk".into(), history).await.unwrap();
     store.finish(Some(1), 2, history).await.unwrap();
     faults.fail_next_commit(WriteFault::RefuseTooLarge);
-    assert!(matches!(scope.commit().await, Err(crate::StorageError::TooLarge { .. })));
+    assert!(matches!(scope.commit().await, Err(lk_agents_storage::StorageError::TooLarge { .. })));
     let observer = sqlite.connect(&thread_id).await.unwrap();
     assert!(
-        crate::testing::lessee(&observer, "desk").await.is_none(),
+        lk_agents_storage::testing::lessee(&observer, "desk").await.is_none(),
         "a refused commit cannot strand its lease"
     );
-    crate::ThreadDbConnection::close(&observer).await;
+    lk_agents_storage::ThreadDbConnection::close(&observer).await;
     store.aclose().await.unwrap();
     storage.delete_thread(&thread_id).await.unwrap();
     storage.close().await;
@@ -191,14 +193,14 @@ async fn a_refused_final_commit_releases_the_partition_pinned_by_a_checkpoint() 
 
 #[tokio::test]
 async fn canceling_a_checkpoint_waiter_after_the_write_applied_cannot_roll_it_back() {
-    use crate::Storage as _;
-    use crate::testing::{Faults, TempDir, Wrapped, tasks};
+    use lk_agents_storage::Storage as _;
+    use lk_agents_storage::testing::{Faults, TempDir, Wrapped, tasks};
 
     let dir = TempDir::new("cancel_checkpoint_receipt_");
     let sqlite = Arc::new(
-        crate::backends::sqlite::SqliteStorage::open(
+        lk_agents_storage::backends::sqlite::SqliteStorage::open(
             &dir.0,
-            crate::thread::LeaseTiming::default(),
+            lk_agents_storage::thread::LeaseTiming::default(),
             tasks(),
         )
         .await
@@ -206,8 +208,8 @@ async fn canceling_a_checkpoint_waiter_after_the_write_applied_cannot_roll_it_ba
     );
     let faults = Arc::<Faults>::default();
     let shared = faults.clone();
-    let wrap = move |conn: crate::backends::sqlite::FileConnection| {
-        Arc::new(shared.over(Box::new(conn))) as Arc<dyn crate::ThreadDbConnection>
+    let wrap = move |conn: lk_agents_storage::backends::sqlite::FileConnection| {
+        Arc::new(shared.over(Box::new(conn))) as Arc<dyn lk_agents_storage::ThreadDbConnection>
     };
     let storage = Arc::new(Wrapped { storage: sqlite.clone(), wrap });
     let thread_id = storage.create_thread(Default::default()).await.unwrap().thread_id;
@@ -217,7 +219,8 @@ async fn canceling_a_checkpoint_waiter_after_the_write_applied_cannot_roll_it_ba
             .unwrap(),
     );
     let activation = store.activation();
-    let initial = crate::session_state::voice_value("desk".into(), vec![], None).unwrap();
+    let initial =
+        crate::persistence::session_state::voice_value("desk".into(), vec![], None).unwrap();
     activation.stage_session(initial.clone()).unwrap();
     let scope = store.acquire_checkpoint(VoiceHistory::default()).await.unwrap();
     let mut received = initial;
@@ -242,15 +245,20 @@ async fn canceling_a_checkpoint_waiter_after_the_write_applied_cannot_roll_it_ba
         Some(received.clone()),
         "the native acknowledgement must describe the applied checkpoint"
     );
+    let thread = storage.open(&thread_id).await.unwrap();
+    let partition = thread.partition("desk");
+    let raw = partition.info().await.unwrap().unwrap().state;
+    let rows = partition.history().await.unwrap();
+    let (saved, _) = crate::persistence::snapshot::hydrate(&partition, raw, &rows).await.unwrap();
+    thread.close().await;
     let observer = sqlite.connect(&thread_id).await.unwrap();
-    let (_, saved) = crate::testing::conversation(&observer, "desk").await.unwrap();
     assert_eq!(
         saved,
         Some(received),
         "cleanup cannot replace the applied checkpoint with older state"
     );
-    assert!(crate::testing::lessee(&observer, "desk").await.is_none());
-    crate::ThreadDbConnection::close(&observer).await;
+    assert!(lk_agents_storage::testing::lessee(&observer, "desk").await.is_none());
+    lk_agents_storage::ThreadDbConnection::close(&observer).await;
     store.aclose().await.unwrap();
     storage.delete_thread(&thread_id).await.unwrap();
     storage.close().await;

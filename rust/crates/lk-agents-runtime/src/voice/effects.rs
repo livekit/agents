@@ -113,7 +113,7 @@ impl VoiceRuntime {
     }
 
     fn perform_voice_effect(&mut self, effect: VoiceEffect) {
-        use lk_agents_abi::storage::voice::VoiceStorageCommand;
+        use lk_agents_abi::voice::store::VoiceStorageCommand;
         use lk_agents_voice::agent_session::effects::AudioOp;
         use lk_agents_voice::agent_session::effects::VoiceEffect as E;
         // VoiceDriver journalled each effect when it was produced.
@@ -808,12 +808,12 @@ impl VoiceRuntime {
 /// for a partition another holder has: an abandoned acquire releases whatever it may have taken.
 async fn reload_history(
     handle: &super::SpeechHandle,
-    storage: Arc<dyn lk_agents_abi::storage::voice::VoiceStorage>,
-    local: lk_agents_abi::storage::voice::VoiceHistory,
+    storage: Arc<dyn lk_agents_abi::voice::store::VoiceStorage>,
+    local: lk_agents_abi::voice::store::VoiceHistory,
     queue: &crate::voice::session::Tx,
     sink: Option<Arc<dyn lk_agents_abi::text_session::SessionStateSink>>,
     root_agent: &str,
-) -> Result<Option<lk_agents_abi::storage::voice::VoiceHistory>, lk_agents_abi::storage::StorageError>
+) -> Result<Option<lk_agents_abi::voice::store::VoiceHistory>, lk_agents_abi::storage::StorageError>
 {
     let speech = handle.id();
     let request = StorageRequest::Acquire;
@@ -843,9 +843,7 @@ async fn reload_history(
                 .send(VoiceEvent::StorageReloaded { read: local.items, history: history.clone() });
             let _ = queue.send(VoiceEvent::StorageAnswered { speech, request, result: Ok(()) });
             let _ = storage.clone().dispatch(
-                lk_agents_abi::storage::voice::VoiceStorageCommand::ObserveLoss {
-                    speech: speech.0,
-                },
+                lk_agents_abi::voice::store::VoiceStorageCommand::ObserveLoss { speech: speech.0 },
                 Arc::new(super::session::storage::StorageReporter::observer(queue.clone())),
             );
             Ok(Some(history))

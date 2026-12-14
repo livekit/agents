@@ -816,8 +816,15 @@ async fn session_checkpoints_keep_ownership_and_do_not_commit_application_saves(
         },
     ));
     let item = message("partial", ChatRole::Assistant, "delivered").payload;
-    run.checkpoint_session(json!({"step": 1}), vec![item.clone()]).await.unwrap();
+    run.stage_values(vec![("step/0".into(), json!({"kept": true}))]);
+    run.checkpoint(json!({"step": 1}), vec![item.clone()]).await.unwrap();
     assert_eq!(thread.partition(PARTITION_KEY).history().await.unwrap().len(), 1);
+    let keys = ["step/0".to_owned(), "missing".to_owned()].into();
+    assert_eq!(
+        thread.partition(PARTITION_KEY).values(&keys).await.unwrap(),
+        [("step/0".to_owned(), json!({"kept": true}))].into(),
+        "a staged value is written with the checkpoint; a key never written is absent"
+    );
     assert_eq!(
         thread.partition(PARTITION_KEY).info().await.unwrap().unwrap().state,
         Some(json!({"step": 1}))
@@ -840,7 +847,7 @@ async fn session_checkpoints_keep_ownership_and_do_not_commit_application_saves(
         )
         .await;
     assert!(matches!(other, Err(StorageError::Rejected { .. })));
-    run.checkpoint_session(json!({"step": 2}), vec![item]).await.unwrap();
+    run.checkpoint(json!({"step": 2}), vec![item]).await.unwrap();
     assert_eq!(thread.partition(PARTITION_KEY).history().await.unwrap().len(), 1);
     run.commit(CommitOptions::default()).await.unwrap();
     assert_eq!(
@@ -876,7 +883,7 @@ async fn a_checkpoint_with_a_lost_ack_recovers_state_and_task_and_journal_togeth
             .unwrap();
         run.events().append(JournalEvent::Error { error: "observation lost".into() });
         faults.fail_next_commit(fault);
-        let outcome = run.checkpoint_session(json!({"remote": "input_required"}), vec![]).await;
+        let outcome = run.checkpoint(json!({"remote": "input_required"}), vec![]).await;
         let task = partition.task("remote-task").await.unwrap();
         let state = partition.info().await.unwrap().unwrap().state;
         let events = thread.journal(0, 100).await.unwrap();

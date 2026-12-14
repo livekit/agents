@@ -18,9 +18,9 @@ use lk_agents_runtime::net::http::exchange::ResponsePolicy;
 use lk_agents_runtime::net::http::port::{HttpExchangePort, HttpResponse};
 use lk_agents_runtime::net::http::{HeaderMap, Method, Reporter, Sent, StatusCode};
 use lk_agents_runtime::net::transport::HttpRequest;
-use lk_agents_runtime::storage::context::store::ContextStore;
-use lk_agents_runtime::storage::session_binding::SessionBinding;
-use lk_agents_runtime::storage::session_state::SessionState;
+use lk_agents_runtime::persistence::context::store::ContextStore;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_state::SessionState;
 use serde_json::Value;
 
 const ENDPOINT: &str = "https://booking.test";

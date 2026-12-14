@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
-use lk_agents_abi::storage::voice::VoiceHistory;
+use lk_agents_abi::voice::store::VoiceHistory;
 use serde_json::Value;
 
-use super::Run;
-use crate::StorageError;
+use crate::persistence::snapshot::SessionRun as Run;
+use lk_agents_storage::StorageError;
 
 #[derive(Clone)]
 pub struct SessionCheckpointData {
@@ -29,12 +29,10 @@ impl Run {
             .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
             .collect::<Result<Vec<_>, _>>()?;
         let revision = history.revision;
-        let merged =
-            crate::voice::reconcile_history(&stored, history, &BTreeMap::new()).map_err(|_| {
-                StorageError::VersionConflict {
-                    partition_key: self.partition_key.name().to_owned(),
-                    expected: revision.0,
-                }
+        let merged = crate::voice::store::reconcile_history(&stored, history, &BTreeMap::new())
+            .map_err(|_| StorageError::VersionConflict {
+                partition_key: self.partition().name().to_owned(),
+                expected: revision.0,
             })?;
         Ok(SessionCheckpointData {
             state,
@@ -58,7 +56,7 @@ impl Run {
         let current = self.state();
         if current != Some(&proposed) && observed != Some(&proposed) {
             return Err(StorageError::VersionConflict {
-                partition_key: self.partition_key.name().to_owned(),
+                partition_key: self.partition().name().to_owned(),
                 expected: history.revision.0,
             });
         }
@@ -72,7 +70,7 @@ impl Run {
 impl SessionCheckpointData {
     pub async fn commit(self, run: &mut Run) -> Result<Self, StorageError> {
         let rows = self.history.items.iter().map(encode_chat_item).collect();
-        run.checkpoint_session(self.state.clone(), rows).await?;
+        run.checkpoint(self.state.clone(), rows).await?;
         Ok(self)
     }
 }

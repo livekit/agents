@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
-use crate::sql::{Bind, FromCell, SqlValue};
-use crate::thread::schema::SelectSessionItems;
-use crate::{ItemRow, StorageError, ThreadDbConnection};
+use lk_agents_storage::{
+    CommitOptions, Committed, ItemRow, Partition, Run, StorageError, shortuuid,
+};
 
 /// The stored session format. A snapshot of another version is refused, never migrated.
-const STORAGE_VERSION: u64 = 2;
+const STORAGE_VERSION: u64 = 3;
 
 /// The root frame's history, stored as a reference to the partition's own `items` rows.
 const PARTITION_HISTORY: &str = "partition:items";
@@ -31,7 +31,7 @@ impl PartitionViews {
             .filter(|row| row.stored())
             .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
             .collect::<Result<Vec<_>, _>>()?;
-        let dialogue = crate::session_state::dialogue(&history);
+        let dialogue = crate::persistence::session_state::dialogue(&history);
         Ok(Self { history: to_value(&history)?, dialogue: to_value(&dialogue)? })
     }
 
@@ -73,12 +73,6 @@ fn partition_reference(value: &Value) -> bool {
 pub(crate) struct SessionItems {
     /// Canonical encoded value -> immutable journal key; shared fork prefixes reuse entries.
     values: BTreeMap<String, String>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SessionItemWrite {
-    pub key: String,
-    pub value: Value,
 }
 
 fn invalid(message: impl Into<String>) -> StorageError {
@@ -157,7 +151,7 @@ impl SessionItems {
         &mut self,
         value: &Value,
         operation: &str,
-        writes: &mut Vec<SessionItemWrite>,
+        writes: &mut Vec<(String, Value)>,
         referenced: &mut BTreeMap<String, String>,
     ) -> Result<String, StorageError> {
         let encoded = serde_json::to_string(value).map_err(|error| invalid(error.to_string()))?;
@@ -165,7 +159,7 @@ impl SessionItems {
             Some(key) => key.clone(),
             None => {
                 let key = format!("{operation}/{}", writes.len());
-                writes.push(SessionItemWrite { key: key.clone(), value: value.clone() });
+                writes.push((key.clone(), value.clone()));
                 self.values.insert(encoded.clone(), key.clone());
                 key
             }
@@ -183,7 +177,7 @@ impl SessionItems {
         state: &Value,
         operation: &str,
         items: &[ItemRow],
-    ) -> Result<(Value, Vec<SessionItemWrite>), StorageError> {
+    ) -> Result<(Value, Vec<(String, Value)>), StorageError> {
         let mut packed = state.clone();
         if content(&mut packed).is_none() {
             return Ok((packed, Vec::new()));
@@ -225,20 +219,6 @@ impl SessionItems {
     }
 }
 
-async fn read_values(
-    conn: &dyn ThreadDbConnection,
-    partition_key: &str,
-    keys: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Value>, StorageError> {
-    let keys = serde_json::to_value(keys).map_err(|error| invalid(error.to_string()))?;
-    let rows = conn
-        .query(SelectSessionItems { partition_key, keys: SqlValue::json(&keys) }.bind())
-        .await?;
-    rows.into_iter()
-        .map(|row| Ok((String::from_cell(&row[0])?, Value::from_cell(&row[1])?)))
-        .collect()
-}
-
 fn reference_list(value: &Value) -> Result<Vec<String>, StorageError> {
     value
         .as_array()
@@ -257,8 +237,7 @@ fn reference_list(value: &Value) -> Result<Vec<String>, StorageError> {
 /// and the checkpoint that published the references inserted them in the same transaction.
 /// `items` are the partition's rows, read with the snapshot.
 pub(crate) async fn hydrate(
-    conn: &dyn ThreadDbConnection,
-    partition_key: &str,
+    stored: &Partition,
     state: Option<Value>,
     items: &[ItemRow],
 ) -> Result<(Option<Value>, SessionItems), StorageError> {
@@ -294,7 +273,7 @@ pub(crate) async fn hydrate(
                 .to_owned(),
         );
     }
-    let lists = read_values(conn, partition_key, &keys).await?;
+    let lists = stored.values(&keys).await?;
     let mut item_keys = BTreeSet::new();
     let mut cache = SessionItems::default();
     for value in &content {
@@ -314,7 +293,7 @@ pub(crate) async fn hydrate(
             item_keys.extend(reference_list(&lists[key])?);
         }
     }
-    let values = read_values(conn, partition_key, &item_keys).await?;
+    let values = stored.values(&item_keys).await?;
     for (key, value) in &values {
         cache.values.insert(
             serde_json::to_string(value).map_err(|error| invalid(error.to_string()))?,
@@ -372,6 +351,70 @@ pub(crate) fn routing_budget(state: &Value) -> Value {
     routing
 }
 
+/// A run whose state is the session's routing snapshot: hydrated as it opens, packed as it
+/// writes, its referenced content written once.
+pub struct SessionRun {
+    run: Run,
+    items: SessionItems,
+    state: Option<Value>,
+}
+
+impl SessionRun {
+    /// A failed read drops `run`, which ends and releases it.
+    pub async fn new(run: Run) -> Result<Self, StorageError> {
+        let (state, items) = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
+        Ok(Self { run, items, state })
+    }
+
+    pub fn state(&self) -> Option<&Value> {
+        self.state.as_ref()
+    }
+
+    pub fn set_state(&mut self, state: Value) {
+        self.state = Some(state);
+    }
+
+    /// The history and the routing state, durable without ending the run.
+    pub async fn checkpoint(
+        &mut self,
+        state: Value,
+        history: Vec<livekit_protocol::agent::chat_context::ChatItem>,
+    ) -> Result<(), StorageError> {
+        let rows: Vec<ItemRow> =
+            history.iter().cloned().filter_map(|i| i.item.map(ItemRow::new)).collect();
+        let mut items = self.items.clone();
+        let (packed, values) = items.pack(&state, &shortuuid("checkpoint_"), &rows)?;
+        self.run.stage_values(values);
+        self.run.checkpoint(packed, history).await?;
+        self.items = items;
+        self.state = Some(state);
+        Ok(())
+    }
+
+    pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {
+        if let Some(state) = &self.state {
+            let (packed, values) =
+                self.items.clone().pack(state, &shortuuid("session_item_"), self.run.history())?;
+            self.run.set_state(packed);
+            self.run.stage_values(values);
+        }
+        self.run.commit(opts).await
+    }
+}
+
+impl std::ops::Deref for SessionRun {
+    type Target = Run;
+    fn deref(&self) -> &Run {
+        &self.run
+    }
+}
+
+impl std::ops::DerefMut for SessionRun {
+    fn deref_mut(&mut self) -> &mut Run {
+        &mut self.run
+    }
+}
+
 #[cfg(test)]
-#[path = "session_snapshot_tests.rs"]
+#[path = "snapshot_tests.rs"]
 mod tests;

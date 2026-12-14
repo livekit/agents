@@ -19,7 +19,7 @@ pub enum StorageStep {
         history: Vec<lk_agents_abi::ChatItem>,
     },
     ConversationRequested {
-        progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
+        progress: lk_agents_abi::voice::store::VoiceConversationProgress,
     },
     ConversationAnswered {
         sequence: u64,

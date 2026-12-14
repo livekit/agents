@@ -10,13 +10,15 @@ use serde_json::Value;
 
 use super::ContextActivation as Activation;
 use super::transaction::Transaction;
-use crate::backends::with_thread;
-use crate::sql::{Bind as _, Row, Statement};
-use crate::telemetry::Cx;
-use crate::thread::run::RunOutcome;
-use crate::thread::schema::{RecordAppliedWrite, SelectAppliedWrite};
-use crate::{CommitOptions, Holder, RunOptions, Storage, StorageError, Thread, shortuuid};
+use crate::persistence::snapshot::SessionRun;
 use lk_agents_abi::storage::thread::AbandonReason;
+use lk_agents_abi::telemetry::Cx;
+use lk_agents_storage::backends::with_thread;
+use lk_agents_storage::sql::{Row, Statement};
+use lk_agents_storage::thread::run::RunOutcome;
+use lk_agents_storage::{
+    CommitOptions, Holder, RunOptions, Storage, StorageError, Thread, shortuuid,
+};
 
 #[path = "store_control.rs"]
 mod control;
@@ -47,7 +49,7 @@ impl Drop for SessionSinkGuard {
 
 #[derive(Clone)]
 pub struct ContextStore {
-    pub(crate) session_view: Arc<Mutex<Option<crate::session_state::SessionState>>>,
+    pub(crate) session_view: Arc<Mutex<Option<crate::persistence::session_state::SessionState>>>,
     owned_session: Arc<tokio::sync::Mutex<Option<session::OwnedSession>>>,
     control_attempts: Arc<
         Mutex<
@@ -117,29 +119,12 @@ impl Database {
 
     /// One read over committed records.
     pub(crate) async fn query(&self, read: Statement) -> Result<Vec<Row>, StorageError> {
-        self.with_thread(async |thread| thread.conn().query(read).await).await
+        self.with_thread(async |thread| thread.query(read).await).await
     }
 
-    /// An application transaction's statements in one atomic batch, applied once: the batch
-    /// records its request id first, so a resend after a lost acknowledgment that finds the
-    /// record reports the commit instead of applying it again.
+    /// An application transaction's statements in one atomic batch, applied once.
     pub(crate) async fn batch(&self, statements: Vec<Statement>) -> Result<(), StorageError> {
-        let id = shortuuid("write_");
-        let (id, statements) = (id.as_str(), &statements);
-        self.with_thread(async |thread| {
-            let conn = &**thread.conn();
-            let write = || async move {
-                let mut batch = vec![RecordAppliedWrite { id }.bind()];
-                batch.extend(statements.iter().cloned());
-                conn.batch(batch).await.map(drop)
-            };
-            let applied = || async move {
-                let rows = conn.query(SelectAppliedWrite { id }.bind()).await?;
-                Ok((!rows.is_empty()).then_some(()))
-            };
-            thread.resend(crate::telemetry::StorageWrite::Context).probed(write, applied).await
-        })
-        .await
+        self.with_thread(async |thread| thread.apply_once(statements).await).await
     }
 
     async fn snapshot(&self) -> Result<(Vec<ContextScope>, Option<Value>), StorageError> {
@@ -148,13 +133,8 @@ impl Database {
             let partition = thread.partition(&self.partition_key);
             let routing = partition.info().await?.and_then(|partition_key| partition_key.state);
             let items = partition.history().await?;
-            let (routing, _) = crate::session_snapshot::hydrate(
-                &**thread.conn(),
-                &self.partition_key,
-                routing,
-                &items,
-            )
-            .await?;
+            let (routing, _) =
+                crate::persistence::snapshot::hydrate(&partition, routing, &items).await?;
             Ok((scopes, routing))
         })
         .await
@@ -187,11 +167,12 @@ impl Database {
         &self,
         thread: &Thread,
         writes: Vec<ContextScopeWrite>,
-    ) -> Result<crate::Run, StorageError> {
+    ) -> Result<SessionRun, StorageError> {
         let mut options = RunOptions::new(shortuuid("context_"), "");
         options.channel = Some("context".into());
-        options.kind = crate::thread::run::PartitionKind::Context;
-        let mut run = thread.partition(&self.partition_key).open(options, &self.holder).await?;
+        options.kind = lk_agents_storage::thread::run::PartitionKind::Context;
+        let run = thread.partition(&self.partition_key).open(options, &self.holder).await?;
+        let mut run = SessionRun::new(run).await?;
         // The lease serializes direct and conversational saves for this scope's partition.
         // Check before any writes so a stale direct save has a typed refusal.
         for write in &writes {
@@ -249,7 +230,7 @@ impl ContextStore {
 
     pub(crate) fn acknowledge_session_checkpoint(&self, state: Value) -> Result<(), StorageError> {
         self.ensure_control_process()?;
-        let checked = crate::session_state::SessionState::from_value(state.clone())?;
+        let checked = crate::persistence::session_state::SessionState::from_value(state.clone())?;
         let view = self.session_view.lock().clone();
         let mut activation = self.activation.lock();
         if activation.closed() {
@@ -315,7 +296,7 @@ impl ContextStore {
 
     pub(crate) async fn voice_checkpoint(
         &self,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     ) -> Result<Arc<dyn lk_agents_abi::session::SessionCheckpoint>, StorageError> {
         self.activation.lock().ensure_open()?;
         let sink = self.session_sink.lock().clone();
@@ -349,7 +330,7 @@ impl ContextStore {
         use lk_agents_abi::storage::session::PersistedSessionState as _;
         let value = self.activation.lock().session_state();
         let Some(value) = value else { return Ok(None) };
-        let view = crate::session_state::SessionState::from_value(value)?;
+        let view = crate::persistence::session_state::SessionState::from_value(value)?;
         let Some(agent) = view.current_agent()? else {
             return Ok(None);
         };
@@ -365,7 +346,7 @@ impl ContextStore {
         let view = self.session_view.lock().clone();
         let checked = view
             .as_ref()
-            .map(|_| crate::session_state::SessionState::from_value(saved.clone()))
+            .map(|_| crate::persistence::session_state::SessionState::from_value(saved.clone()))
             .transpose()?;
         let mut activation = self.activation.lock();
         if activation.session_state() == expected {
@@ -538,9 +519,42 @@ impl ContextStore {
     }
 }
 
+/// The context stores of one storage namespace's partitions.
+pub struct ContextStores(Arc<lk_agents_storage::storage::Namespace>);
+
+impl lk_agents_abi::storage::context::ContextStores for ContextStores {
+    type Namespace = lk_agents_storage::storage::Namespace;
+    type Activation = ContextStore;
+
+    fn new(namespace: Arc<Self::Namespace>) -> Self {
+        Self(namespace)
+    }
+
+    async fn bound(
+        &self,
+        thread_id: String,
+        partition_key: String,
+    ) -> Result<ContextStore, StorageError> {
+        ContextStore::bound(self.0.storage().await?, thread_id, partition_key, self.0.cx()).await
+    }
+
+    async fn turn(
+        &self,
+        thread_id: String,
+        partition_key: String,
+        scopes: Vec<ContextScope>,
+        routing_state: Option<Value>,
+        read_only: bool,
+    ) -> Result<ContextStore, StorageError> {
+        let (storage, cx) = (self.0.storage().await?, self.0.cx());
+        ContextStore::turn(storage, thread_id, partition_key, scopes, routing_state, read_only, cx)
+            .await
+    }
+}
+
 impl HostContextActivation for ContextStore {
     type Transaction = Transaction;
-    type View = crate::session_state::SessionState;
+    type View = crate::persistence::session_state::SessionState;
 
     fn new(
         scopes: Vec<ContextScope>,
@@ -581,7 +595,7 @@ impl HostContextActivation for ContextStore {
             self.settle_lost_save(database).await?;
         }
         if let Some(state) = &session {
-            crate::session_state::SessionState::from_value(state.clone())?;
+            crate::persistence::session_state::SessionState::from_value(state.clone())?;
             if self.session_view.lock().is_some() {
                 return Err(StorageError::Invalid(
                     "cannot replace session state while it is bound".into(),
@@ -706,7 +720,7 @@ impl HostContextActivation for ContextStore {
         let mut activation = self.activation.lock();
         let checked = view
             .as_ref()
-            .map(|_| crate::session_state::SessionState::from_value(state.clone()))
+            .map(|_| crate::persistence::session_state::SessionState::from_value(state.clone()))
             .transpose()?;
         activation.stage_session(state)?;
         if self.database.is_none() {

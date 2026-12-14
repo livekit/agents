@@ -401,7 +401,7 @@ impl Driver {
         }
         match &self.request.session_sink {
             Some(sink) => sink.publish(&self.cx, state).await,
-            None => lk_agents_storage::session_state::snapshot_value(state),
+            None => crate::persistence::session_state::snapshot_value(state),
         }
     }
 

@@ -1,7 +1,6 @@
 //! A bound task control borrows one short fenced owner and writes only framework state.
 
 use super::*;
-use crate::Unapplied;
 use lk_agents_abi::session::SessionCommands;
 use lk_agents_abi::session::control::{
     BoundSessionControl, ControlOwner, RemoteCancellation, RemoteControlRef, SessionControlScope,
@@ -11,11 +10,12 @@ use lk_agents_abi::text_session::SessionSnapshot;
 use lk_agents_abi::{BoxFuture, Closed};
 use lk_agents_net::owned::Owned;
 use lk_agents_net::signal;
+use lk_agents_storage::Unapplied;
 
 /// One explicitly associated view and its existing store; no endpoint or credential registry.
 struct ControlBinding {
     store: ContextStore,
-    view: crate::session_state::SessionState,
+    view: crate::persistence::session_state::SessionState,
 }
 
 impl std::ops::Deref for ControlBinding {
@@ -28,7 +28,7 @@ impl std::ops::Deref for ControlBinding {
 impl ContextStore {
     pub(crate) fn control_binding(
         &self,
-        view: crate::session_state::SessionState,
+        view: crate::persistence::session_state::SessionState,
     ) -> Arc<dyn BoundSessionControl> {
         Arc::new(ControlBinding { store: self.clone(), view })
     }
@@ -44,9 +44,9 @@ struct ControlScope {
 
 struct ControlResource {
     store: ContextStore,
-    view: crate::session_state::SessionState,
+    view: crate::persistence::session_state::SessionState,
     thread: Thread,
-    run: Option<crate::Run>,
+    run: Option<SessionRun>,
     _operation: tokio::sync::OwnedMutexGuard<()>,
     done: signal::Producer<Option<Result<(), StorageError>>>,
     completed: bool,
@@ -169,13 +169,13 @@ impl BoundSessionControl for ControlBinding {
             let loaded = async {
                 let mut options = RunOptions::new(shortuuid("control_"), "");
                 options.channel = Some("control".into());
-                options.kind = crate::PartitionKind::Context;
+                options.kind = lk_agents_storage::PartitionKind::Context;
                 let run = owner
                     .thread
                     .partition(&database.partition_key)
                     .open(options, &database.holder)
                     .await?;
-                owner.run = Some(run);
+                owner.run = Some(SessionRun::new(run).await?);
                 let value = owner
                     .run
                     .as_ref()
@@ -187,7 +187,7 @@ impl BoundSessionControl for ControlBinding {
                             "this bound partition has no saved conversation".into(),
                         )
                     })?;
-                let checked = crate::session_state::SessionState::from_value(value)?;
+                let checked = crate::persistence::session_state::SessionState::from_value(value)?;
                 let snapshot = checked._snapshot_data()?.ok_or_else(|| {
                     StorageError::Invalid("this bound partition has no saved conversation".into())
                 })?;
@@ -223,16 +223,16 @@ impl SessionControlScope for ControlScope {
 
     fn checkpoint(&mut self, state: SessionSnapshot) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async move {
-            let value = crate::session_state::snapshot_value(state.clone())?;
+            let value = crate::persistence::session_state::snapshot_value(state.clone())?;
             let run = self.owner.run.as_mut().expect("the control scope retains its run");
             // Preserve the partition's delivered rows. Task control edits neither app data
             // nor voice/text dialogue, and must not synthesize a replacement history.
             let history = run.history().iter().map(|row| row.payload.clone()).collect();
-            run.checkpoint_session(value.clone(), history).await?;
+            run.checkpoint(value.clone(), history).await?;
             self.owner.store.checkpointed_session(self.expected.clone(), value.clone())?;
             self.owner.view.publish_control(
                 &self.owner.store,
-                &crate::session_state::SessionState::from_value(value.clone())?,
+                &crate::persistence::session_state::SessionState::from_value(value.clone())?,
             );
             self.expected = Some(value);
             self.snapshot = state;

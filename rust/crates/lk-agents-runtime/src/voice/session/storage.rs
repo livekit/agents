@@ -1,19 +1,17 @@
+use crate::persistence::context::store::{ContextStore, SessionSinkGuard};
 use crate::telemetry;
 use crate::voice::VoiceRuntime;
 use crate::voice::session::Tx;
+use crate::voice::store::VoiceStore;
 use lk_agents_abi::StreamInput;
 use lk_agents_abi::errors::{ApiError, ProviderError};
 use lk_agents_abi::storage::Unapplied;
 use lk_agents_abi::storage::context::ContextActivation as _;
-use lk_agents_abi::storage::voice::VoiceStore as _;
-use lk_agents_abi::storage::voice::{VoiceStorageCommand, VoiceStorageEvent};
+use lk_agents_abi::voice::store::VoiceStore as _;
+use lk_agents_abi::voice::store::{VoiceStorageCommand, VoiceStorageEvent};
 use lk_agents_abi::{ChatItem, storage::StorageError};
 use lk_agents_net::env::ProcessEnv;
-use lk_agents_storage::{
-    context::store::{ContextStore, SessionSinkGuard},
-    storage::Namespace,
-    voice::VoiceStore,
-};
+use lk_agents_storage::storage::Namespace;
 use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
 use lk_agents_voice::agent_session::{StorageRequest, VoiceEvent};
 use std::sync::Arc;
@@ -105,15 +103,15 @@ impl SessionStorage {
                 history,
             });
         };
-        let store = namespace
-            .voice_store(
-                thread_id.clone(),
-                self.partition_key.clone(),
-                history,
-                cx.clone(),
-                activation,
-            )
-            .await?;
+        let store = VoiceStore::bound_with_activation(
+            namespace.storage().await?,
+            thread_id.clone(),
+            self.partition_key.clone(),
+            history,
+            cx.clone(),
+            activation,
+        )
+        .await?;
         let store = Arc::new(store);
         let session_sink = store.activation().attach_session_sink(store.session_sink())?;
         Ok(Opened {
@@ -344,7 +342,7 @@ struct ConversationReceipt {
 }
 
 impl ConversationReceipt {
-    fn settle(mut self, result: Result<lk_agents_abi::storage::voice::VoiceHistory, StorageError>) {
+    fn settle(mut self, result: Result<lk_agents_abi::voice::store::VoiceHistory, StorageError>) {
         let read = self.read.take().expect("the receipt is owed once");
         let _ =
             self.tx.send(VoiceEvent::ConversationSaved { sequence: self.sequence, read, result });
@@ -369,7 +367,7 @@ impl Drop for ConversationReceipt {
 impl VoiceRuntime {
     pub(in crate::voice) fn save_conversation(
         &self,
-        progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
+        progress: lk_agents_abi::voice::store::VoiceConversationProgress,
     ) {
         let receipt = ConversationReceipt {
             tx: self.reports.clone(),

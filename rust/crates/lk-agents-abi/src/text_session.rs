@@ -208,7 +208,7 @@ pub trait SessionStateSink: Send + Sync {
 
     fn checkpoint_voice<'a>(
         &'a self,
-        history: crate::storage::voice::VoiceHistory,
+        history: crate::voice::store::VoiceHistory,
     ) -> crate::BoxFuture<
         'a,
         Result<Arc<dyn crate::session::SessionCheckpoint>, crate::storage::StorageError>,

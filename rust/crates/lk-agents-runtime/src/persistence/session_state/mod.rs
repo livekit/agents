@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::StorageError;
+use lk_agents_storage::StorageError;
 
 mod host;
 pub mod remote;
@@ -38,7 +38,7 @@ enum State {
 pub struct SessionState(
     Arc<Mutex<Envelope>>,
     Arc<Mutex<Option<Weak<dyn lk_agents_abi::session::SessionCommands>>>>,
-    Arc<Mutex<Option<crate::context::store::ContextStore>>>,
+    Arc<Mutex<Option<crate::persistence::context::store::ContextStore>>>,
     lk_agents_net::env::ProcessStamp,
 );
 
@@ -82,7 +82,7 @@ impl SessionState {
     /// A late old control cannot publish over a view explicitly rebound to a new store.
     pub(crate) fn publish_control(
         &self,
-        store: &crate::context::store::ContextStore,
+        store: &crate::persistence::context::store::ContextStore,
         checked: &Self,
     ) {
         if self.ensure_control_process().is_err() || store.ensure_control_process().is_err() {
@@ -100,7 +100,7 @@ impl SessionState {
 
     fn control_unchanged(
         &self,
-        store: &crate::context::store::ContextStore,
+        store: &crate::persistence::context::store::ContextStore,
         expected: &Envelope,
     ) -> bool {
         if self.ensure_control_process().is_err() || store.ensure_control_process().is_err() {
@@ -115,7 +115,7 @@ impl SessionState {
     /// store binding remain unchanged. A newer owner checkpoint or explicit edit wins.
     fn publish_control_if(
         &self,
-        store: &crate::context::store::ContextStore,
+        store: &crate::persistence::context::store::ContextStore,
         expected: &Envelope,
         checked: &Self,
     ) {
@@ -160,7 +160,7 @@ impl SessionState {
 
     pub(crate) fn bind_control(
         &self,
-        store: crate::context::store::ContextStore,
+        store: crate::persistence::context::store::ContextStore,
     ) -> Result<(), StorageError> {
         self.ensure_control_process()?;
         store.ensure_control_process()?;
@@ -178,7 +178,7 @@ impl SessionState {
         Ok(())
     }
 
-    pub(crate) fn unbind_commands(&self, store: &crate::context::store::ContextStore) {
+    pub(crate) fn unbind_commands(&self, store: &crate::persistence::context::store::ContextStore) {
         if self.ensure_control_process().is_err() || store.ensure_control_process().is_err() {
             return;
         }
@@ -190,7 +190,7 @@ impl SessionState {
 }
 
 fn initial_voice(agent: String, history: Vec<ChatItem>) -> SessionSnapshot {
-    let session_id = crate::shortuuid("session_");
+    let session_id = lk_agents_storage::shortuuid("session_");
     let mut state = SessionSnapshot::new(session_id.clone(), session_id, agent);
     let chat_history = dialogue(&history);
     let root = state.frames.get_mut(&state.root_frame_id).expect("new conversations have a root");

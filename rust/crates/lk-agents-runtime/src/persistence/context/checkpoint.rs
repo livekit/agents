@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lk_agents_abi::session::SessionCheckpoint;
 use lk_agents_abi::storage::context::ContextActivation as _;
-use lk_agents_abi::storage::voice::VoiceHistory;
+use lk_agents_abi::voice::store::VoiceHistory;
 use lk_agents_abi::{BoxFuture, Closed};
 use lk_agents_net::owned::{Background, Owned};
 use lk_agents_net::signal;
@@ -12,8 +12,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::store::ContextStore;
-use crate::voice::VoiceStore;
-use crate::{StorageError, Unapplied};
+use crate::voice::store::VoiceStore;
+use lk_agents_storage::{StorageError, Unapplied};
 
 pub(crate) struct Checkpoint(Mutex<Scope>);
 
@@ -54,7 +54,7 @@ impl Checkpoint {
                     // The fenced storage operation has its own bound; an outer timeout must not
                     // cut its release in half.
                     let result = scope.store.release_checkpoint(&scope.run_id).await;
-                    crate::telemetry::cleanup_failed(
+                    crate::persistence::cleanup_failed(
                         "voice",
                         "releasing a conversation checkpoint",
                         result.clone(),

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lk_agents_abi::ChatItem;
 use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
-use lk_agents_abi::storage::voice::VoiceHistory;
+use lk_agents_abi::voice::store::VoiceHistory;
 
 use super::conversational;
 

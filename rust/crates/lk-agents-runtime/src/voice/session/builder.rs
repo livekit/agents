@@ -47,7 +47,7 @@ pub struct SessionCores {
     pub shared: Arc<SessionShared>,
     /// Where host events and taps go.
     pub peer: PeerHandle,
-    pub storage: Option<Arc<dyn lk_agents_abi::storage::voice::VoiceStorage>>,
+    pub storage: Option<Arc<dyn lk_agents_abi::voice::store::VoiceStorage>>,
     pub session_sink: Option<Arc<dyn lk_agents_abi::text_session::SessionStateSink>>,
     pub delegation: Option<lk_agents_abi::delegation::DelegationOptions>,
     pub(crate) conversation_port: Arc<crate::session::CommandPort>,
@@ -197,7 +197,7 @@ pub struct DriverBuilder {
     pub session_id: Option<String>,
     /// What the session's ids (speeches, chat items) are drawn from. `None` draws one at start.
     pub id_seed: Option<u64>,
-    pub storage: Option<Arc<dyn lk_agents_abi::storage::voice::VoiceStorage>>,
+    pub storage: Option<Arc<dyn lk_agents_abi::voice::store::VoiceStorage>>,
     pub session_sink: Option<Arc<dyn lk_agents_abi::text_session::SessionStateSink>>,
     pub delegation: Option<lk_agents_abi::delegation::DelegationOptions>,
     /// Where the driver's steps go: nowhere in production.
@@ -334,7 +334,7 @@ impl DriverBuilder {
         // persistence; the default uses that same command and checkpoint path in memory.
         if self.session_sink.is_none() {
             self.session_sink =
-                Some(Arc::new(lk_agents_storage::session_binding::SessionBinding::memory()));
+                Some(Arc::new(crate::persistence::session_binding::SessionBinding::memory()));
         }
         let session_id =
             self.session_id.take().unwrap_or_else(|| lk_agents_net::strings::shortuuid("AS_"));

@@ -112,7 +112,7 @@ local child or one synthetic task.
 | `core::delegation::remote` | Remote interaction decisions, journal projection, accepted terminal observations, control recovery and model-facing result content |
 | `core::session` | Local agent contexts, response reservations, remote eligibility and source ownership across text turns |
 | `runtime::delegation::{local, remote}` | Host/body and network execution of those decisions, owned observations and cleanup |
-| `storage::session_state` | Generated bound/detached views, native encoding and command capability tied to a live store |
+| `runtime::persistence::session_state` | Generated bound/detached views, native encoding and command capability tied to a live store |
 
 The journal appends wire observations. Mutable dispatch facts and task/input state live beside
 it. A late stale working poll remains evidence but cannot reopen an accepted terminal task.

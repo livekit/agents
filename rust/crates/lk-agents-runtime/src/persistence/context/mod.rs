@@ -3,12 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::storage::context::{
     ContextField, ContextManifest, ContextScope, ContextScopeWrite, ContextValues,
 };
-use serde::Serialize;
-use serde_json::{Map, Value};
-
-use crate::StorageError;
-use crate::sql::{Bind, Cells, Row, SqlValue, Statement};
-use crate::thread::db::{Fence, STATE_LIMIT};
+use lk_agents_storage::StorageError;
+use lk_agents_storage::context::check_state_size;
+use serde_json::Value;
 
 pub(crate) mod checkpoint;
 pub mod store;
@@ -129,7 +126,7 @@ impl ContextActivation {
             session
                 .as_ref()
                 .or(self.routing_state.as_ref())
-                .map(crate::session_snapshot::routing_budget)
+                .map(crate::persistence::snapshot::routing_budget)
                 .as_ref(),
             self.scopes.values().filter(|other| other.scope_id != scope_id).chain([&scope]),
         )?;
@@ -160,7 +157,7 @@ impl ContextActivation {
             return Err(StorageError::Invalid("session writes require an exclusive turn".into()));
         }
         check_state_size(
-            Some(&crate::session_snapshot::routing_budget(&state)),
+            Some(&crate::persistence::snapshot::routing_budget(&state)),
             self.scopes.values(),
         )?;
         self.routing_state = Some(state);
@@ -267,100 +264,9 @@ fn check_manifest(
     Ok(())
 }
 
-/// The complete keyed data snapshot, counting every scope once and excluding schema metadata.
-pub fn check_state_size<'a>(
-    routing: Option<&Value>,
-    scopes: impl IntoIterator<Item = &'a ContextScope>,
-) -> Result<(), StorageError> {
-    #[derive(Serialize)]
-    struct Snapshot<'a> {
-        scopes: BTreeMap<&'a str, &'a Map<String, Value>>,
-        routing: Option<&'a Value>,
-    }
-    let snapshot = Snapshot {
-        scopes: scopes.into_iter().map(|scope| (scope.scope_id.as_str(), &scope.fields)).collect(),
-        routing,
-    };
-    struct Budget {
-        bytes: usize,
-        exceeded: bool,
-    }
-    impl std::io::Write for Budget {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self.bytes.saturating_add(bytes.len());
-            if self.bytes >= STATE_LIMIT {
-                self.exceeded = true;
-                return Err(std::io::Error::other("state exceeds its byte budget"));
-            }
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut budget = Budget { bytes: 0, exceeded: false };
-    let result = serde_json::to_writer(&mut budget, &snapshot);
-    if budget.exceeded {
-        return Err(StorageError::TooLarge { what: "state".into(), limit: STATE_LIMIT });
-    }
-    result.map_err(|error| StorageError::NotSerializable("state".into(), error.to_string()))
-}
-
-pub fn scopes_from_rows(rows: &[Row]) -> Result<Vec<ContextScope>, StorageError> {
-    rows.iter()
-        .map(|row| {
-            let columns =
-                Cells::new(row, &["scope_id", "revision", "fields", "contracts", "manifests"])?;
-            let fields: Value = columns.get(2)?;
-            let contracts: Value = columns.get(3)?;
-            let manifests: Value = columns.get(4)?;
-            Ok(ContextScope {
-                scope_id: columns.get(0)?,
-                revision: columns.get(1)?,
-                fields: serde_json::from_value(fields).map_err(decode)?,
-                contracts: serde_json::from_value(contracts).map_err(decode)?,
-                manifests: serde_json::from_value(manifests).map_err(decode)?,
-            })
-        })
-        .collect()
-}
-
-fn decode(error: serde_json::Error) -> StorageError {
-    StorageError::Invalid(format!("context scope: {error}"))
-}
-
-/// A revision mismatch fails a NOT NULL constraint, rolling back the enclosing batch. A
-/// mismatched partition fence writes nothing, so the commit reports VersionConflict.
-pub fn scope_write(
-    partition_key: &str,
-    write: &ContextScopeWrite,
-    fence: Option<&Fence>,
-) -> Result<Statement, StorageError> {
-    if write.scope.scope_id.is_empty()
-        || write.expected_revision < 0
-        || write.scope.revision <= write.expected_revision
-    {
-        return Err(StorageError::Invalid("invalid context scope revision write".into()));
-    }
-    Ok(crate::thread::schema::UpsertScope {
-        scope_id: &write.scope.scope_id,
-        partition_key,
-        expected_revision: write.expected_revision,
-        revision: write.scope.revision,
-        fields: SqlValue::json(&write.scope.fields),
-        contracts: SqlValue::json(&write.scope.contracts),
-        manifests: SqlValue::json(&write.scope.manifests),
-        version: fence.map(|fence| fence.version),
-        token: fence.map(|fence| fence.token.as_str()),
-    }
-    .bind())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends::sqlite::{batch, query};
     use serde_json::json;
 
     fn field(name: &str, value: Value) -> ContextField {
@@ -416,79 +322,5 @@ mod tests {
         assert_eq!(activation.writes(), before);
         activation.close();
         assert!(activation.load("a", "Booking", &fields).is_err());
-    }
-
-    #[test]
-    fn the_complete_encoded_state_must_be_strictly_under_the_limit() {
-        let mut scope = ContextScope { scope_id: "root".into(), ..Default::default() };
-        let empty = serde_json::to_vec(&json!({
-            "scopes": {"root": {"draft": ""}}, "routing": null,
-        }))
-        .unwrap()
-        .len();
-        scope.fields.insert("draft".into(), json!("x".repeat(STATE_LIMIT - empty - 1)));
-        assert!(check_state_size(None, [&scope]).is_ok());
-        scope.fields.insert("draft".into(), json!("x".repeat(STATE_LIMIT - empty)));
-        assert!(matches!(check_state_size(None, [&scope]), Err(StorageError::TooLarge { .. })));
-
-        scope.fields.insert("draft".into(), json!("x".repeat(32_000)));
-        let routing = json!({"frames": "x".repeat(34_000)});
-        assert!(matches!(
-            check_state_size(Some(&routing), [&scope]),
-            Err(StorageError::TooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn scope_saves_are_durable_and_stale_revisions_rollback_the_entire_batch() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        batch(&mut conn, &crate::thread::db::bootstrap()).unwrap();
-        let field = ContextField {
-            name: "draft".into(),
-            schema: json!({"type": "string"}),
-            value: json!("saved"),
-        };
-        let mut activation = ContextActivation::new(Vec::new(), None, false).unwrap();
-        activation.load("root", "Booking", std::slice::from_ref(&field)).unwrap();
-        activation.save("root", "Booking", 0, &[field], None).unwrap();
-        let first = activation.writes().remove(0);
-        batch(&mut conn, &[scope_write("desk", &first, None).unwrap()]).unwrap();
-        let saved = scopes_from_rows(
-            &query(&conn, &crate::thread::schema::SelectScopes { partition_key: "desk" }.bind())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved, vec![first.scope.clone()]);
-        assert!(
-            scopes_from_rows(
-                &query(
-                    &conn,
-                    &crate::thread::schema::SelectScopes { partition_key: "other" }.bind()
-                )
-                .unwrap()
-            )
-            .unwrap()
-            .is_empty()
-        );
-
-        let stale = scope_write("desk", &first, None).unwrap();
-        let result = batch(&mut conn, &[Statement::raw("CREATE TABLE partial (body TEXT)"), stale]);
-        assert!(result.is_err());
-        assert!(
-            query(&conn, &Statement::raw("SELECT name FROM sqlite_master WHERE name = 'partial'"))
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            scopes_from_rows(
-                &query(
-                    &conn,
-                    &crate::thread::schema::SelectScopes { partition_key: "desk" }.bind()
-                )
-                .unwrap()
-            )
-            .unwrap(),
-            saved
-        );
     }
 }

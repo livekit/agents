@@ -277,7 +277,7 @@ async fn checkpoint_lost_ack_retries_once_and_abort_keeps_the_committed_prefix()
     let item =
         crate::thread::tests::message("partial", ChatRole::Assistant, "accepted prefix").payload;
     fault.fail_next_commit(WriteFault::LoseAckAfter);
-    run.checkpoint_session(json!({"accepted": 1}), vec![item]).await.unwrap();
+    run.checkpoint(json!({"accepted": 1}), vec![item]).await.unwrap();
     assert_eq!(thread.partition(PARTITION_KEY).history().await.unwrap().len(), 1);
     assert_eq!(
         thread

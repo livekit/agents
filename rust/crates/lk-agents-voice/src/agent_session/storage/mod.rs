@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::voice::VoiceHistory;
+use lk_agents_abi::voice::store::VoiceHistory;
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunEffect;
 

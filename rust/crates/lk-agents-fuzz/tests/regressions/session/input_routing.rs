@@ -20,7 +20,7 @@ use lk_agents_fuzz::check::check_all;
 use lk_agents_fuzz::drive::{OPENING_AGENT, Run, Setup, simulate};
 use lk_agents_fuzz::fakes::{FakeLlm, Registry};
 use lk_agents_fuzz::input::{AgentText, Input, Millis, Ref, ToolArgs, TurnMode, UserText};
-use lk_agents_runtime::storage::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
 use lk_agents_voice::tool_executor::{ToolOutcome, ToolReport, VoiceAgentFrame};
 use parking_lot::Mutex;
 use serde_json::json;

@@ -4918,10 +4918,10 @@ impl CoreSessionStorage {
     fn voice_store(
         &self,
         py: Python<'_>,
-    ) -> PyResult<::std::option::Option<super::storage::CoreVoiceStore>> {
+    ) -> PyResult<::std::option::Option<super::voice::CoreVoiceStore>> {
         crate::py_calls::check_pid()?;
         let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::voice_store(&self.0));
-        out.map(|value| ::pyo3::PyResult::Ok(super::storage::CoreVoiceStore(value))).transpose()
+        out.map(|value| ::pyo3::PyResult::Ok(super::voice::CoreVoiceStore(value))).transpose()
     }
 
     #[getter]
@@ -5238,6 +5238,77 @@ inventory::submit! {
         read: |obj| match obj.cast::<SpeechHandle>() {
             Ok(this) => {
                 let native: ::std::sync::Arc<dyn ::lk_agents_abi::voice::speech_handle::Speech> = this.get().0.clone();
+                Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/voice/store.rs.
+type CoreVoiceStoreImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::VoiceStore;
+
+/// The stable context store and initial snapshot belonging to one live call's partition.
+#[pyclass(frozen, name = "_core_VoiceStore", module = "livekit.agents._core")]
+pub struct CoreVoiceStore(pub(crate) ::std::sync::Arc<CoreVoiceStoreImpl>);
+
+#[pymethods]
+impl CoreVoiceStore {
+    /// `None` preserves the application's explicit constructor history.
+    #[getter]
+    fn initial_history<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| {
+            <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::initial_history(
+                &self.0,
+            )
+        });
+        out.map(|value| {
+            ::pyo3::PyResult::Ok(
+                ::pyo3::types::PyList::new(
+                    py,
+                    value
+                        .into_iter()
+                        .map(|x| crate::generated::records::chat_items::chat_item_to_py(py, x))
+                        .collect::<PyResult<Vec<_>>>()?,
+                )?
+                .into_any(),
+            )
+        })
+        .transpose()
+    }
+
+    #[getter]
+    fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| {
+            <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::activation(&self.0)
+        });
+        ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
+    }
+
+    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::aclose(&this, )
+                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::voice::store::VoiceStorage`, an instance of this class is itself.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::voice::store::VoiceStorage>(),
+        read: |obj| match obj.cast::<CoreVoiceStore>() {
+            Ok(this) => {
+                let native: ::std::sync::Arc<dyn ::lk_agents_abi::voice::store::VoiceStorage> = this.get().0.clone();
                 Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),

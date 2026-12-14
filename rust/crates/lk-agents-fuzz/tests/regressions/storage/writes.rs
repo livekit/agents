@@ -19,8 +19,8 @@ struct Wrote {
     at_ms: u64,
     write: DurableWrite,
     items: Vec<ChatItem>,
-    /// Immutable `session_item` journal entries, every write so far.
-    session_items: usize,
+    /// Immutable `value` journal entries, every write so far.
+    values: usize,
     /// How long after the write its lease lapses; `None` once released.
     lease_left_ms: Option<i64>,
 }
@@ -130,7 +130,7 @@ fn writes_with(setup: &Setup, inputs: &[Input]) -> Vec<Wrote> {
                 at_ms: at.at_ms,
                 write: *write,
                 items: items.clone(),
-                session_items: journal.iter().filter(|e| e.r#type == "session_item").count(),
+                values: journal.iter().filter(|e| e.r#type == "value").count(),
                 lease_left_ms: lease_until_ms.map(|until| until - WALL_EPOCH_MS - at.at_ms as i64),
             }),
             _ => None,
@@ -140,11 +140,11 @@ fn writes_with(setup: &Setup, inputs: &[Input]) -> Vec<Wrote> {
         .collect();
     for wrote in &writes {
         eprintln!(
-            "{:>6} ms {:?} lease {:?} session_items {} kept {:?}",
+            "{:>6} ms {:?} lease {:?} values {} kept {:?}",
             wrote.at_ms,
             wrote.write,
             wrote.lease_left_ms,
-            wrote.session_items,
+            wrote.values,
             wrote.kept()
         );
     }
@@ -305,7 +305,7 @@ fn writes_renew_the_lease_and_a_crash_frees_it_within_thirty_seconds() {
 }
 
 /// The voice conversation is stored once, as the partition's rows: no write copies it into
-/// immutable `session_item` journal entries.
+/// immutable `value` journal entries.
 #[test]
 fn the_voice_history_is_not_copied_into_the_journal() {
     let mut inputs = user_says(0, "Book me a table for two.");
@@ -325,5 +325,5 @@ fn the_voice_history_is_not_copied_into_the_journal() {
     let writes = writes(&inputs);
 
     assert_eq!(kinds(&writes), [Acquire, Commit, Acquire, Commit]);
-    assert_eq!(writes.last().map(|wrote| wrote.session_items), Some(0));
+    assert_eq!(writes.last().map(|wrote| wrote.values), Some(0));
 }

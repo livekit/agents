@@ -163,11 +163,11 @@ from ._generated._core_storage import (
     Thread as Thread,
     _core_AppTransaction as _core_AppTransaction,
     _core_ContextActivation as _core_ContextActivation,
+    _core_ContextStores as _core_ContextStores,
     _core_PersistedSessionState as _core_PersistedSessionState,
     _core_SessionBinding as _core_SessionBinding,
     _core_ThreadHandle as _core_ThreadHandle,
     _core_ThreadServer as _core_ThreadServer,
-    _core_VoiceStore as _core_VoiceStore,
 )
 from ._generated._core_stt import (
     FallbackRecognizeStream as FallbackRecognizeStream,
@@ -320,6 +320,7 @@ from ._generated._core_voice import (
     _core_SessionOwner as _core_SessionOwner,
     _core_SessionState as _core_SessionState,
     _core_SessionStorage as _core_SessionStorage,
+    _core_VoiceStore as _core_VoiceStore,
     card_expired as card_expired,
     default_session_models as default_session_models,
     dtmf_capture_plan as dtmf_capture_plan,

@@ -5,7 +5,7 @@ use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
 
 pub(super) struct OwnedSession {
     thread: Thread,
-    run: crate::Run,
+    run: SessionRun,
 }
 
 impl ContextStore {
@@ -29,11 +29,12 @@ impl ContextStore {
         let operation = self.lock_managed().await;
         self.settle_lost_save(database).await?;
         let thread = database.open().await?;
-        let run = match thread
-            .partition(&database.partition_key)
-            .open(RunOptions::new(shortuuid("session_"), ""), &database.holder)
-            .await
-        {
+        let partition = thread.partition(&database.partition_key);
+        let opened = async {
+            let options = RunOptions::new(shortuuid("session_"), "");
+            SessionRun::new(partition.open(options, &database.holder).await?).await
+        };
+        let run = match opened.await {
             Ok(run) => run,
             Err(error) => {
                 thread.close().await;
@@ -59,7 +60,7 @@ impl ContextStore {
         let active = owned.as_mut().ok_or_else(|| {
             StorageError::Invalid("durable session checkpoints require an active binding".into())
         })?;
-        active.run.checkpoint_session(state, history.iter().map(encode_chat_item).collect()).await
+        active.run.checkpoint(state, history.iter().map(encode_chat_item).collect()).await
     }
 
     /// Only a standalone binding is settled here. Managed transport turns settle externally.

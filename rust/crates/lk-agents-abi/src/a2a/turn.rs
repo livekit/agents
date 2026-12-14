@@ -144,7 +144,7 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
 
     fn acquire_session_checkpoint(
         &self,
-        _history: crate::storage::voice::VoiceHistory,
+        _history: crate::voice::store::VoiceHistory,
     ) -> crate::BoxFuture<'_, Result<Arc<dyn crate::session::SessionCheckpoint>, StorageError>>
     {
         Box::pin(async {

@@ -12,7 +12,12 @@ impl VoiceStore {
         let mut state = self.state.lock().await;
         let result: Result<Arc<dyn SessionCheckpoint>, StorageError> = async {
             let history = self
-                .begin_locked(&mut state, None, local, crate::thread::run::PartitionKind::Context)
+                .begin_locked(
+                    &mut state,
+                    None,
+                    local,
+                    lk_agents_storage::thread::run::PartitionKind::Context,
+                )
                 .await?;
             let active = state.active.as_mut().expect("acquisition installed the run");
             active.controls += 1;
@@ -23,7 +28,7 @@ impl VoiceStore {
                 Arc::clone(&self.background.clock),
             );
             let checkpoint: Arc<dyn SessionCheckpoint> =
-                Arc::new(crate::context::checkpoint::Checkpoint::voice(
+                Arc::new(crate::persistence::context::checkpoint::Checkpoint::voice(
                     Arc::clone(self),
                     run_id,
                     history,
@@ -64,9 +69,10 @@ impl VoiceStore {
             let routing = current.as_ref().ok_or_else(|| {
                 StorageError::Invalid("the voice conversation has no state".into())
             })?;
-            let agent = crate::session_state::agent_name(routing)?.ok_or_else(|| {
-                StorageError::Invalid("voice checkpoint has no current agent".into())
-            })?;
+            let agent =
+                crate::persistence::session_state::agent_name(routing)?.ok_or_else(|| {
+                    StorageError::Invalid("voice checkpoint has no current agent".into())
+                })?;
             // Keep the acquired snapshot's immutable baseline while including newly admitted
             // canonical words. The latest view is not permission to overwrite an unread row.
             for item in self
@@ -86,14 +92,18 @@ impl VoiceStore {
                 .into_iter()
                 .filter(conversational)
                 .collect();
-            let routing = crate::session_state::voice_value(agent, merged.clone(), Some(routing))?;
+            let routing = crate::persistence::session_state::voice_value(
+                agent,
+                merged.clone(),
+                Some(routing),
+            )?;
             let rows: Vec<_> = merged.iter().map(encode_chat_item).collect();
             state
                 .active
                 .as_mut()
                 .expect("the reconciled checkpoint retains its run")
                 .run
-                .checkpoint_session(routing.clone(), rows.clone())
+                .checkpoint(routing.clone(), rows.clone())
                 .await?;
             state.wrote(&rows)?;
             state.version =

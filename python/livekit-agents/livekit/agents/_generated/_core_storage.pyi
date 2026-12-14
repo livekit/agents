@@ -131,13 +131,15 @@ class Storage:
         """
     async def open(self, thread_id: str) -> Thread:
         """The existing thread's handle. Takes no lease."""
-    async def _core_context_store(
-        self,
-        thread_id: str,
-        partition_key: str,
-    ) -> _core_ContextActivation:
-        """A runtime-supplied field store whose explicit saves commit outside a managed turn."""
-    async def _core_turn_store(
+    async def aclose(self) -> None:
+        """Releases backend resources once open handles settled; repeat-safe."""
+
+class _core_ContextStores:
+    """The context stores of one storage namespace's partitions."""
+    def __new__(cls, namespace: Storage) -> Self: ...
+    async def bound(self, thread_id: str, partition_key: str) -> _core_ContextActivation:
+        """A field store whose explicit saves commit outside a managed turn."""
+    async def turn(
         self,
         thread_id: str,
         partition_key: str,
@@ -149,8 +151,6 @@ class Storage:
         """A managed turn's field store over the scopes and routing state its run loaded: saves
         and `transaction()` writes stage for the turn's commit.
         """
-    async def aclose(self) -> None:
-        """Releases backend resources once open handles settled; repeat-safe."""
 
 class _core_ContextActivation:
     """Activation state and revision/schema decisions. Application type validation stays in the host."""
@@ -403,12 +403,3 @@ class _core_SessionBinding:
     @property
     def closed(self) -> bool: ...
     def close(self) -> None: ...
-
-class _core_VoiceStore:
-    """The stable context store and initial snapshot belonging to one live call's partition."""
-    @property
-    def initial_history(self) -> list[ChatItem] | None:
-        """`None` preserves the application's explicit constructor history."""
-    @property
-    def activation(self) -> _core_ContextActivation: ...
-    async def aclose(self) -> None: ...

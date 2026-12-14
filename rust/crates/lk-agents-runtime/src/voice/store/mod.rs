@@ -7,22 +7,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::thread::run::{ItemRow, RunOutcome};
 use livekit_protocol::agent::chat_context::ChatItem as StoredItem;
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::context::ContextActivation as _;
 use lk_agents_abi::storage::thread::AbandonReason;
-use lk_agents_abi::storage::voice::{
+use lk_agents_abi::voice::store::{
     StorageWork, VoiceHistory, VoiceStorage, VoiceStorageCommand, VoiceStorageEvent,
     VoiceStore as HostVoiceStore,
 };
 use lk_agents_abi::{ChatContent, ChatItem, Role};
+use lk_agents_storage::thread::run::{ItemRow, RunOutcome};
 
-use crate::backends::with_thread;
-use crate::context::store::ContextStore;
-use crate::telemetry::Cx;
-use crate::{CommitOptions, Holder, Lease, Run, RunOptions, Storage, Thread, shortuuid};
+use crate::persistence::context::store::ContextStore;
+use crate::persistence::snapshot::SessionRun as Run;
+use lk_agents_abi::telemetry::Cx;
+use lk_agents_storage::backends::with_thread;
+use lk_agents_storage::{CommitOptions, Holder, Lease, RunOptions, Storage, Thread, shortuuid};
 
 mod checkpoint;
 mod history;
@@ -320,7 +321,12 @@ impl VoiceStore {
     ) -> Result<VoiceHistory, StorageError> {
         let mut state = self.state.lock().await;
         let result = self
-            .begin_locked(&mut state, speech, local, crate::thread::run::PartitionKind::Voice)
+            .begin_locked(
+                &mut state,
+                speech,
+                local,
+                lk_agents_storage::thread::run::PartitionKind::Voice,
+            )
             .await;
         let diagnostics = std::mem::take(&mut state.diagnostics);
         drop(state);
@@ -333,7 +339,7 @@ impl VoiceStore {
         state: &mut State,
         speech: Option<u64>,
         local: VoiceHistory,
-        kind: crate::thread::run::PartitionKind,
+        kind: lk_agents_storage::thread::run::PartitionKind,
     ) -> Result<VoiceHistory, StorageError> {
         if *self.closing.lock() {
             return Err(StorageError::Invalid("the voice store has closed".into()));
@@ -350,7 +356,7 @@ impl VoiceStore {
                 .collect::<Result<Vec<_>, _>>()?;
             let history = state.reconcile(stored, local, &self.partition_key)?;
             let active = state.active.as_mut().expect("the existing run was reconciled");
-            if kind == crate::thread::run::PartitionKind::Voice
+            if kind == lk_agents_storage::thread::run::PartitionKind::Voice
                 && let Some(operation) = active.operation.take()
             {
                 self.activation.assume_managed(&operation);
@@ -365,14 +371,15 @@ impl VoiceStore {
         let mut options = RunOptions::new(shortuuid("voice_"), "");
         options.channel = Some(
             match kind {
-                crate::thread::run::PartitionKind::Context => "context",
+                lk_agents_storage::thread::run::PartitionKind::Context => "context",
                 _ => "voice",
             }
             .into(),
         );
         options.kind = kind;
-        let mut run = match thread.partition(&self.partition_key).open(options, &self.holder).await
-        {
+        let partition = thread.partition(&self.partition_key);
+        let opened = async { Run::new(partition.open(options, &self.holder).await?).await };
+        let mut run = match opened.await {
             Ok(run) => run,
             Err(error) => {
                 thread.close().await;
@@ -393,7 +400,7 @@ impl VoiceStore {
             // by another frontend. Only a partition without saved state needs the locally
             // initialized conversation; the voice ledger carries uncommitted speech history.
             let session = run.state().cloned().or_else(|| self.activation.session_state());
-            if kind == crate::thread::run::PartitionKind::Context {
+            if kind == lk_agents_storage::thread::run::PartitionKind::Context {
                 self.activation.rebase_checkpoint(
                     run.context_scopes().to_vec(),
                     run.state().cloned(),
@@ -416,7 +423,7 @@ impl VoiceStore {
             Err(error) => {
                 let abandoned =
                     run.abandon(RunOutcome::Failed, AbandonReason::VoiceLoad.as_str()).await;
-                crate::telemetry::cleanup_failed(
+                crate::persistence::cleanup_failed(
                     &self.partition_key,
                     "abandoning the run",
                     abandoned,
@@ -431,7 +438,8 @@ impl VoiceStore {
             run,
             speeches: speech.into_iter().collect(),
             controls: 0,
-            operation: (kind == crate::thread::run::PartitionKind::Context).then_some(fields),
+            operation: (kind == lk_agents_storage::thread::run::PartitionKind::Context)
+                .then_some(fields),
         });
         // Acquiring writes nothing beyond the lease: the turn's first checkpoint or its commit
         // publishes what it read, after rejecting stale submissions.
@@ -449,7 +457,12 @@ impl VoiceStore {
         // them and turn a successful receipt into an acknowledgement of nothing.
         let result = async {
             let history = self
-                .begin_locked(&mut state, speech, history, crate::thread::run::PartitionKind::Voice)
+                .begin_locked(
+                    &mut state,
+                    speech,
+                    history,
+                    lk_agents_storage::thread::run::PartitionKind::Voice,
+                )
                 .await?;
             self.finish_locked(&mut state, speech, sequence, history).await
         }
@@ -494,7 +507,7 @@ impl VoiceStore {
                 .activation
                 .session_state()
                 .as_ref()
-                .map(crate::session_state::agent_name)
+                .map(crate::persistence::session_state::agent_name)
                 .transpose()?
                 .flatten()
                 .unwrap_or_default();
@@ -537,7 +550,7 @@ impl VoiceStore {
             let current = self.activation.session_state();
             let agent = current
                 .as_ref()
-                .map(crate::session_state::agent_name)
+                .map(crate::persistence::session_state::agent_name)
                 .transpose()?
                 .flatten()
                 .unwrap_or_default();
@@ -548,7 +561,8 @@ impl VoiceStore {
                 .filter(|row| row.stored())
                 .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
                 .collect::<Result<_, _>>()?;
-            let routing = crate::session_state::voice_value(agent, history, current.as_ref())?;
+            let routing =
+                crate::persistence::session_state::voice_value(agent, history, current.as_ref())?;
             self.activation.stage_session(routing.clone())?;
             active.run.set_state(routing);
             active.run.stage_scopes(self.activation.writes());
@@ -565,7 +579,7 @@ impl VoiceStore {
                     .run
                     .abandon(RunOutcome::Failed, AbandonReason::VoiceEncode.as_str())
                     .await;
-                crate::telemetry::cleanup_failed(
+                crate::persistence::cleanup_failed(
                     &self.partition_key,
                     "abandoning the run",
                     abandoned,
@@ -611,15 +625,18 @@ impl VoiceStore {
         let history: Vec<_> =
             rendered.iter().filter(|item| conversational(item)).cloned().collect();
         let expected = self.activation.session_state();
-        let routing =
-            crate::session_state::voice_value(agent, stored_history(&history), expected.as_ref())?;
+        let routing = crate::persistence::session_state::voice_value(
+            agent,
+            stored_history(&history),
+            expected.as_ref(),
+        )?;
         let rows: Vec<StoredItem> = history.iter().map(encode_chat_item).collect();
         state
             .active
             .as_mut()
             .expect("the caller holds the active run")
             .run
-            .checkpoint_session(routing.clone(), rows.clone())
+            .checkpoint(routing.clone(), rows.clone())
             .await?;
         state.wrote(&rows)?;
         state.version = state.active.as_ref().expect("checkpoint kept its run").run.version();
@@ -637,7 +654,11 @@ impl VoiceStore {
         }
         if let Some(lease) = run.lease() {
             let released = lease.release(None).await;
-            crate::telemetry::cleanup_failed(&self.partition_key, "releasing the lease", released);
+            crate::persistence::cleanup_failed(
+                &self.partition_key,
+                "releasing the lease",
+                released,
+            );
         }
     }
 
@@ -669,6 +690,7 @@ impl VoiceStore {
         async move {
             let Some(lease) = lease else { return Ok(false) };
             tokio::select! {
+                biased;
                 _ = lease.lost() => {
                     lost.store(true, Ordering::Release);
                     Ok(true)
@@ -747,7 +769,7 @@ impl VoiceStorage for VoiceStore {
     }
     fn conversation(
         &self,
-        progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
+        progress: lk_agents_abi::voice::store::VoiceConversationProgress,
     ) -> StorageWork<'_, VoiceHistory> {
         Box::pin(self.finish(None, progress.sequence, progress.history))
     }
@@ -849,7 +871,7 @@ impl HostVoiceStore for VoiceStore {
 }
 
 #[cfg(test)]
-#[path = "voice_tests.rs"]
+#[path = "store_tests.rs"]
 mod tests;
 
 /// The activation can outlive a turn without keeping the call's storage alive.
