@@ -1213,7 +1213,6 @@ async def test_video_is_dropped_from_a_request_without_video_read() -> None:
     [
         ("gpt-6.3-astra", True),
         ("openai/gpt-6.3-astra", True),
-        ("gpt-6.3-astra-2026-12-01", True),
         ("gpt-6.3-astra-mini", False),
         ("gpt-4.1", False),
     ],

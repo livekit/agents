@@ -429,6 +429,14 @@ def _fingerprint_default(value: Any) -> Any:
     return str(value)
 
 
+def _replay_media(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """The hosted video reads an assistant message keeps for replay (see below)."""
+    openai_extra = extra.get("openai")
+    if not isinstance(openai_extra, dict):
+        return []
+    return list(openai_extra.get("video_items") or [])
+
+
 def _without_replay_media(extra: dict[str, Any]) -> dict[str, Any]:
     """``extra`` without the hosted video reads an assistant message keeps for replay.
 
@@ -872,7 +880,16 @@ class ChatContext:
     @overload
     def to_provider_format(
         self,
-        format: Literal["openai", "openai.responses"],
+        format: Literal["openai"],
+        *,
+        inject_dummy_user_message: bool = True,
+        prompt_cache_breakpoints: bool = False,
+    ) -> tuple[list[dict], Literal[None]]: ...
+
+    @overload
+    def to_provider_format(
+        self,
+        format: Literal["openai.responses"],
         *,
         inject_dummy_user_message: bool = True,
         prompt_cache_breakpoints: bool = False,

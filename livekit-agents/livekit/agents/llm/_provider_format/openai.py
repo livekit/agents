@@ -199,12 +199,13 @@ def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | Non
     if not audio.frame:
         return None
     # the history is resent every turn; encode each clip once, and again only if its samples
-    # change. A digest, not the frames' identities: AudioFrame.data can be written in place
-    digest = hashlib.blake2b(digest_size=16)
-    for frame in audio.frame:
-        digest.update(f"{frame.sample_rate}:{frame.num_channels}:".encode())
-        digest.update(frame.data)
-    key = digest.digest()
+    # change. A frame over a read-only buffer can't change, so its identity is its key (the
+    # frame itself: an id() of a freed one can be reused); a writable one is hashed, since
+    # AudioFrame.data can be written in place
+    key = tuple(
+        frame if frame.data.readonly else hashlib.blake2b(frame.data, digest_size=16).digest()
+        for frame in audio.frame
+    )
     cached_key, url = audio._cache.get("wav_data_url", (None, None))
     if cached_key != key:
         url = None
@@ -290,7 +291,7 @@ def to_responses_chat_ctx(
         if group.message:
             if video_input and group.message.role == "assistant":
                 # the hosted reads behind this answer; a resent history must carry them
-                items.extend(group.message.extra.get("openai", {}).get("video_items", []))
+                items.extend(llm.chat_context._replay_media(group.message.extra))
             msg = _to_responses_chat_item(
                 group.message,
                 prompt_cache_breakpoints=prompt_cache_breakpoints,

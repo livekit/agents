@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import re
 from collections.abc import AsyncGenerator
 from typing import Any, Protocol, cast
 
@@ -53,9 +52,8 @@ _AUDIO_VIDEO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
 
 
 def _reads_audio_and_video(model: str) -> bool:
-    # dated snapshots (gpt-6.3-astra-2026-12-01) share the alias's capabilities
-    name = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model.rsplit("/", 1)[-1])
-    return name in _AUDIO_VIDEO_INPUT_MODELS
+    # exact names, like the other per-model capabilities in the openai plugin's models.py
+    return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
 
 
 # models already warned that they were sent a request without VideoRead
