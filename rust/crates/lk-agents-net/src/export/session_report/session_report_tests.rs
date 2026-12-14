@@ -347,8 +347,12 @@ async fn the_records_are_flushed_before_the_upload() {
         let (key, clock) = (key.clone(), clock.clone());
         async move {
             let (exporter, endpoint) = (job_exporter(&url), cloud(&url));
-            let outputs =
-                ReportOutputs { exporter: Some(&exporter), cloud: Some(&endpoint), clock: &*clock };
+            let outputs = ReportOutputs {
+                thread: None,
+                exporter: Some(&exporter),
+                cloud: Some(&endpoint),
+                clock: &*clock,
+            };
             export(outputs, &key, &report(), &options, false, Duration::from_secs(10))
                 .await
                 .unwrap();
@@ -417,7 +421,8 @@ async fn a_job_s_profile_is_written_beside_its_audio_and_not_uploaded_yet() {
     let options = RecordingOptions { audio: true, ..RecordingOptions::default() };
     let (url, mut rx) = peer(vec![]).await;
     let (endpoint, clock) = (cloud(&url), clock());
-    let outputs = ReportOutputs { exporter: None, cloud: Some(&endpoint), clock: &*clock };
+    let outputs =
+        ReportOutputs { thread: None, exporter: None, cloud: Some(&endpoint), clock: &*clock };
     export(outputs, &key, &report, &options, false, Duration::from_secs(10)).await.unwrap();
     crate::export::profile::forget(&key, &profile);
 

@@ -405,6 +405,32 @@ class FailingClose(Toolset):
 
 
 @pytest.mark.parametrize("resolved", [True, False])
+async def test_failed_say_stream_logs_only_the_resolved_thread(
+    run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture, resolved: bool
+) -> None:
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+
+    async def broken() -> AsyncIterator[str]:
+        yield "Hello."
+        raise ValueError("stream failed")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with VoiceSession(tts=FakeTTS(seconds=0.1), context=ctx.store.bind()) as session:
+            await session.start(Agent(name="desk", instructions="Help."), room=None)
+            await session.say(broken())
+        ctx.shutdown("done")
+
+    await run_job(
+        entrypoint, agent_proto.Job(id="AJ_say", thread_id=thread_id), storage=thread_storage
+    )
+    _core.flush_logs()
+    [error] = [r for r in caplog.records if "the stream it speaks raised" in r.getMessage()]
+    assert getattr(error, "thread_id", None) == (thread_id if resolved else None)
+
+
+@pytest.mark.parametrize("resolved", [True, False])
 async def test_voice_toolset_cleanup_logs_the_resolved_thread(
     run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture, resolved: bool
 ) -> None:

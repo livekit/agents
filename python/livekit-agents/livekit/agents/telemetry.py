@@ -207,9 +207,6 @@ def _bridge() -> Any:
                 # The SDK passes a different ReadableSpan to on_end. If the original is
                 # abandoned instead, its weak reference releases the captured identity.
                 self._owners[key] = (weakref.ref(span, discard), job, thread)
-            if thread:
-                span.set_attribute(semconv.LK_THREAD_ID, thread)
-                span.set_attribute(semconv.THREAD_ID, thread)
 
         def on_end(self, span: ReadableSpan) -> None:
             context = span.get_span_context()

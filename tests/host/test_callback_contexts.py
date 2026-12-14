@@ -23,7 +23,7 @@ from aiohttp import web
 from google.protobuf.json_format import MessageToDict
 from opentelemetry import trace
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
@@ -658,6 +658,34 @@ async def test_native_tool_warning_keeps_the_a2a_thread(
         r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
     ]
     assert getattr(warning, "thread_id", None) == thread_id
+
+
+async def test_bridge_preserves_the_application_span_attribute_budget(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+    collector: Collector,
+) -> None:
+    provider = TracerProvider(span_limits=SpanLimits(max_attributes=2), shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(telemetry._bridge())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("customer")
+    attributes = {"app.first": 1, "app.second": 2}
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        with tracer.start_as_current_span("app.full", attributes=attributes):
+            return "ok"
+
+    async with a2a_door(handler) as door:
+        response = await door.post("/v1", json=message_send("hello"))
+    provider.shutdown()
+    [original] = exporter.get_finished_spans()
+    assert original.attributes == attributes
+    thread = response.json()["result"]["task"]["contextId"]
+    await collector.exported("app.full")
+    [copy] = [s for s in collector.spans.values() if s["name"] == "app.full"]
+    fields = {a["key"]: a["value"] for a in copy["attributes"]}
+    assert fields["thread_id"] == fields["lk.thread_id"] == {"stringValue": thread}
+    assert attributes.keys() <= fields.keys()
 
 
 async def test_application_attributes_cannot_supply_or_replace_thread_ids(

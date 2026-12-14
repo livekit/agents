@@ -147,10 +147,24 @@ fn shape(records: &[LogRecord]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[test]
+fn report_logs_use_the_primary_sessions_resolved_thread() {
+    for thread in [None, Some("AT_session")] {
+        let logs = records(&report(), &RecordingOptions::default(), thread);
+        assert!(!logs.is_empty());
+        for log in logs {
+            let fields = attrs(&log);
+            for key in ["thread_id", "lk.thread_id"] {
+                assert_eq!(fields.get(key).and_then(Value::as_str), thread);
+            }
+        }
+    }
+}
+
 // Catches: a record's scope, body, order, timestamp or attribute shape drifting from 1.8.10's.
 #[test]
 fn records_match_the_1_8_10_shapes() {
-    let records = records(&report(), &RecordingOptions::default());
+    let records = records(&report(), &RecordingOptions::default(), None);
     let expected: Vec<(String, String)> = [
         ("chat_history", "session report"),
         ("chat_history", "chat item"),
@@ -273,7 +287,7 @@ fn recording_options_decide_the_outputs() {
         (RecordingOptions { redaction: true, ..Default::default() }, true, true, true, true),
     ];
     for (options, summary, items, transcript, audio) in cases {
-        let records = records(&report, &options);
+        let records = records(&report, &options, None);
         let bodies: Vec<String> = shape(&records).into_iter().map(|(_, b)| b).collect();
         assert_eq!(bodies.contains(&"session report".to_owned()), summary, "{options:?}");
         assert_eq!(bodies.contains(&"chat item".to_owned()), items, "{options:?}");

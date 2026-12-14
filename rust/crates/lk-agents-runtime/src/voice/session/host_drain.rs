@@ -28,7 +28,7 @@ impl HostDrain {
         let mut answering = lk_agents_net::task::ScopedTasks::new(Arc::clone(&self.tasks));
         let mut forwarded = 0;
         if let Some(events) = &self.events {
-            self.delivered.open(events.as_ref(), &self.history);
+            self.delivered.open(events.as_ref(), &self.history, self.session.thread());
         }
         while let Some(ev) = runner.next_host_event().await {
             match ev {
@@ -102,7 +102,7 @@ impl HostDrain {
 
     fn deliver(&self, mut wire: HostWire) {
         let state = match &self.events {
-            Some(events) => self.delivered.apply(events.as_ref(), &mut wire),
+            Some(events) => self.delivered.apply(events.as_ref(), &mut wire, self.session.thread()),
             None => self.delivered.latest(),
         };
         let closed = match &wire {

@@ -283,6 +283,7 @@ impl Inner {
         };
         let exporter = telemetry::exporter();
         let outputs = telemetry::ReportOutputs {
+            thread: self.session.get().and_then(telemetry::Cx::thread),
             exporter: exporter.as_deref(),
             cloud: self.cloud.as_ref().filter(|_| self.observability_url.is_some()),
             clock: &*self.clock,

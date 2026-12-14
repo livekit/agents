@@ -388,6 +388,33 @@ async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
     }
 }
 
+#[tokio::test]
+async fn cloud_report_logs_prefer_the_session_thread_and_fall_back_to_the_job() {
+    use crate::export::session_report::{self, ReportOutputs};
+    use lk_agents_abi::telemetry::report::{RecordingOptions, SessionReport};
+
+    let (url, mut rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&url));
+    let job = key("AJ_1");
+    exporter.open_job(job.clone(), identity("AJ_1"));
+    exporter.register_job(&job, recording());
+    let report = SessionReport { job_id: "AJ_1".into(), ..Default::default() };
+    let clock = crate::clock::RealClock::new();
+    for (thread, expected) in [(Some("AT_session"), "AT_session"), (None, "AT_1")] {
+        let outputs =
+            ReportOutputs { thread, exporter: Some(&exporter), cloud: None, clock: &clock };
+        session_report::export(outputs, &job, &report, &RecordingOptions::default(), false, LIMIT)
+            .await
+            .unwrap();
+        let logs: ExportLogsServiceRequest = received(&mut rx)[0].decode();
+        let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+        for key in ["thread_id", "lk.thread_id"] {
+            assert_eq!(attr(&record.attributes, key).cloned(), string(expected));
+        }
+    }
+}
+
 // Catches: Cloud stripping `lk.pii.*` itself (ingest does), Cloud keeping GenAI content or
 // exception text for a redacted session, the application endpoint receiving PII without
 // `allow_pii`, at any depth, or `configure(metadata=)` missing from Cloud's copy or overriding

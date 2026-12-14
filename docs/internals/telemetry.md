@@ -300,11 +300,11 @@ the recording decision separately from the application endpoint's admission.
 On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 
-The identity stamp is the one place job identity is written. It uses protocol's
-shared keys, and also the spellings Cloud's consumers read today, until they read
-the shared keys:
+The exporter writes the room and job aliases for existing Cloud consumers.
+The thread alias matches the field name in structured logs. Both thread keys
+carry the same resolved ID.
 
-| Identity | Shared key (protocol) | Also written for current Cloud consumers |
+| Identity | Namespaced key | Additional key |
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
