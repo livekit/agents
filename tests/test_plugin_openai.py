@@ -666,3 +666,7 @@ async def test_with_vlmrun_timeout_outlasts_the_gateway_first_token_deadline(
         vlmrun_transport, _user_ctx(), conn_options=APIConnectOptions(timeout=10.0)
     )
     assert req.extensions["timeout"]["read"] == 10.0, "an explicit timeout is kept"
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx(), conn_options=APIConnectOptions())
+    assert req.extensions["timeout"]["read"] == APIConnectOptions().timeout, (
+        "an explicit APIConnectOptions() equal to the default keeps the framework timeout"
+    )

@@ -270,7 +270,8 @@ XAIChatModels = Literal[
     "grok-2-1212",
 ]
 
-# Chat models on the VLM Run gateway (GET https://gateway.vlm.run/openai/models, task "chat")
+# Chat models on the VLM Run gateway that take text alone (GET https://gateway.vlm.run/openai/models:
+# task "chat" and capabilities.supports_text_only)
 VLMRunChatModels = Literal[
     "qwen/qwen3.8-27b",
     "qwen/qwen4-35b-a3b",
