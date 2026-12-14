@@ -813,6 +813,7 @@ class SpeechStream(stt.SpeechStream):
             self._opts.bit_depth = bit_depth
         if channels is not None:
             self._opts.channels = channels
+            self._num_channels = channels
         if region is not None:
             self._opts.region = region
         if encoding is not None:
