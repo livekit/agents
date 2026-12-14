@@ -43,6 +43,7 @@ from ..voice.background_audio import (
     PlayHandle,
 )
 from ..voice.events import RunContext
+from ._spelling import join_spelled_identifiers
 
 if TYPE_CHECKING:
     from ..voice.io import TurnHandlingOptions
@@ -54,6 +55,7 @@ __all__ = [
     "WarmTransfer",
     "WorkflowInstructions",
     "is_expired",
+    "join_spelled_identifiers",
     "normalize_date_of_birth",
     "receive_dtmf",
 ]
