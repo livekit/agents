@@ -311,7 +311,12 @@ Service.
 
 ## Logs
 
-Each process writes its logs to standard output; every record a job writes
+Each process writes its logs to standard output. The SDK includes `sdk_version` on
+every log record. When set, `LIVEKIT_AGENT_VERSION` and `LIVEKIT_AGENT_DEPLOYMENT`
+supply `agent_version` and `agent_deployment`. Explicit fields in `extra` take
+precedence.
+
+Every record a job writes
 carries its `room_id`, `job_id` and agent identity. On LiveKit Cloud hosting,
 the hosted agent's log collector ingests them into the session view. The
 framework does not export process logs over OTLP, so a self-hosted agent's

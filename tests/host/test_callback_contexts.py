@@ -598,7 +598,7 @@ async def test_a2a_logs_and_spans_share_the_new_thread(
     collector: Collector,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from livekit.agents.log import _global_log_fields_filter
+    from livekit.agents.log import _GlobalLogFieldsFilter
 
     agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(["ok"]))
     logger = logging.getLogger("test.thread")
@@ -607,14 +607,15 @@ async def test_a2a_logs_and_spans_share_the_new_thread(
         logger.warning("inside")
         return await TextSession(agent=agent).run(ctx.message)
 
-    caplog.handler.addFilter(_global_log_fields_filter)
+    fields_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields_filter)
     try:
         async with a2a_door(handler) as door:
             response = await door.post("/v1", json=message_send("hello"))
             thread_id = response.json()["result"]["task"]["contextId"]
         logger.warning("outside")
     finally:
-        caplog.handler.removeFilter(_global_log_fields_filter)
+        caplog.handler.removeFilter(fields_filter)
 
     inside, outside = [r for r in caplog.records if r.name == logger.name]
     assert getattr(inside, "thread_id", None) == thread_id

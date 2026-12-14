@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from types import TracebackType
 from typing import TypeAlias
 
+from .version import __version__
+
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
 logging.addLevelName(DEV_LEVEL, "DEV")
@@ -69,15 +71,22 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-# Set by LiveKit Cloud on deployed agents and inherited by job processes; unset elsewhere.
-_deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
-
-
 class _GlobalLogFieldsFilter(logging.Filter):
-    # Never overwrites an attribute already on the record, so extra={"region": ...} wins.
+    def __init__(self) -> None:
+        super().__init__()
+        self._fields = {"sdk_version": __version__}
+        for field, variable in (
+            ("region", "LIVEKIT_REGION_NAME"),
+            ("agent_version", "LIVEKIT_AGENT_VERSION"),
+            ("agent_deployment", "LIVEKIT_AGENT_DEPLOYMENT"),
+        ):
+            if value := os.environ.get(variable):
+                self._fields[field] = value
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if _deployed_region is not None and not hasattr(record, "region"):
-            record.region = _deployed_region
+        # Apply defaults after logging has merged the caller's extra fields.
+        for key, value in self._fields.items():
+            record.__dict__.setdefault(key, value)
 
         if not hasattr(record, "thread_id"):
             from .voice.agent_run import current_thread_id
@@ -86,13 +95,3 @@ class _GlobalLogFieldsFilter(logging.Filter):
                 record.thread_id = thread_id
 
         return True
-
-
-_global_log_fields_filter = _GlobalLogFieldsFilter()
-
-
-def _add_global_log_fields(handler: logging.Handler) -> None:
-    # A filter, not a record factory: the factory runs before makeRecord applies `extra`,
-    # so a user-provided extra={"region": ...} would raise KeyError.
-    if _global_log_fields_filter not in handler.filters:
-        handler.addFilter(_global_log_fields_filter)

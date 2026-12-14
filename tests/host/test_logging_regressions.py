@@ -10,7 +10,8 @@ from typing import Literal
 
 import pytest
 
-from livekit.agents import cli, log as agent_log
+from livekit.agents import cli
+from livekit.agents.version import __version__
 
 
 @pytest.mark.parametrize("style", ["json", "dev", "console"])
@@ -43,7 +44,7 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     """Logging preserves user fields and rendering; https://github.com/livekit/agents/pull/4040 https://github.com/livekit/agents/pull/4142 https://github.com/livekit/agents/pull/4146 https://github.com/livekit/agents/pull/4169."""
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(agent_log, "_deployed_region", "cloud-region")
+    monkeypatch.setenv("LIVEKIT_REGION_NAME", "cloud-region")
     factory = logging.getLogRecordFactory()
     handler = cli.setup_logging("info", "json")
     try:
@@ -59,6 +60,40 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
+
+
+@pytest.mark.parametrize("value", ["hosted", "", None])
+def test_log_version_fields_before_job_start(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, f"{value}-{suffix}" if value else "")
+
+    handler = cli.setup_logging("info", "json")
+    try:
+        logger = logging.getLogger("customer.startup")
+        logger.info("starting")
+        custom = {"agent_version": "custom", "agent_deployment": "test", "sdk_version": "override"}
+        logger.info("ready", extra=custom)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    default, explicit = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert default["sdk_version"] == __version__
+    assert "thread_id" not in default
+    if value:
+        assert default["agent_version"] == "hosted-v2"
+        assert default["agent_deployment"] == "hosted-blue"
+    else:
+        assert "agent_version" not in default
+        assert "agent_deployment" not in default
+    assert custom.items() <= explicit.items()
 
 
 class _Customer:
