@@ -37,7 +37,7 @@ from ..job import (
     _JobContextVar,
     callable_name,
 )
-from ..log import logger
+from ..log import _LogFieldsFilter, _starting_channel, logger
 from ..storage import DEFAULT_PARTITION_KEY, Storage, _call_thread
 from ..utils import aio, log_exceptions
 
@@ -125,16 +125,19 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        run = self._start_job(job.info)
-        if self._args.storage is not None:
-            self._job_ctx._thread = await _call_thread(
-                self._args.storage, job.info.job, partition_key=self._args.partition_key
-            )
-        self.log_fields[semconv.LK_CHANNEL] = "voice"
-        thread = self._job_ctx.thread
-        if thread is not None:
-            self.log_fields[semconv.LK_THREAD_ID] = thread.id
-        await self._job_ctx._prepare_store(self._args.partition_key)
+        token = _starting_channel.set("voice")
+        try:
+            run = self._start_job(job.info)
+            if self._args.storage is not None:
+                self._job_ctx._thread = await _call_thread(
+                    self._args.storage, job.info.job, partition_key=self._args.partition_key
+                )
+            thread = self._job_ctx.thread
+            if thread is not None:
+                self.log_fields[semconv.LK_THREAD_ID] = thread.id
+            await self._job_ctx._prepare_store(self._args.partition_key)
+        finally:
+            _starting_channel.reset(token)
         # The root span must exist before the job task can run.
         run.start_trace(job, thread.id if thread is not None else None)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
@@ -253,20 +256,9 @@ def log_to_stdout(
 ) -> None:
     from ..cli import setup_logging
 
-    setup_logging(*(config or ("warn", "json"))).addFilter(_Stamp(fields))
+    setup_logging(*(config or ("warn", "json"))).addFilter(_LogFieldsFilter(fields))
     for name, level in levels.items():
         logging.getLogger(name).setLevel(level)
-
-
-class _Stamp(logging.Filter):
-    def __init__(self, fields: dict[str, Any]) -> None:
-        super().__init__()
-        self._fields = fields
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        for key, value in self._fields.items():
-            record.__dict__.setdefault(key, value)
-        return True
 
 
 class PipeEnd:

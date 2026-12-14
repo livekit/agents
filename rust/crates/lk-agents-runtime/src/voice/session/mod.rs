@@ -202,8 +202,7 @@ pub struct RemoteSessionConfig {
 /// What only a host-built session carries.
 #[derive(Default)]
 struct HostParts {
-    // Cleanup and stream tasks can outlive the running stage.
-    thread: std::sync::OnceLock<Arc<str>>,
+    attribution: std::sync::OnceLock<telemetry::Attribution>,
     events: Option<Arc<dyn SessionEvents>>,
     /// Without it the hook calls are the embedder's to answer (`Command::HookDone`).
     hooks: Option<Arc<dyn SessionHooks>>,
@@ -235,6 +234,10 @@ struct ModelRefs {
 type Leg<T> = Maybe<Option<Arc<T>>>;
 
 impl VoiceSession {
+    fn attribution(&self) -> telemetry::Attribution {
+        self.host.attribution.get().cloned().unwrap_or_default()
+    }
+
     pub fn time(&self) -> &Timebase {
         &self.time
     }
@@ -374,7 +377,6 @@ impl VoiceSession {
             // Drained whether or not anybody listens: the queue is unbounded.
             let (drained_tx, drained) = tokio::sync::oneshot::channel();
             let runner = SessionRunner {
-                session: peer.session.clone(),
                 events,
                 reported: None,
                 speeches,
@@ -459,7 +461,7 @@ impl VoiceSession {
         let opening =
             self.open(executor, remote.clone(), move |runner| Box::pin(drain.run(runner)))?;
         let room_io = self.room_io.clone();
-        Ok(Box::pin(async move {
+        Ok(Box::pin(telemetry::logs::scope(self.attribution(), async move {
             let connect = async {
                 match &job {
                     Some(job) => job.connect(&startup).await,
@@ -474,7 +476,7 @@ impl VoiceSession {
             }
             room_io.session_started().map_err(|error| StartFailed::Driver(error.to_string()))?;
             Ok(())
-        }))
+        })))
     }
 
     /// `None` detaches. Safe before or after `open`.
@@ -661,7 +663,7 @@ impl VoiceSession {
             // A stopped receiver has already closed the session.
             let _ = api.send(Command::Close(Close { reason, drain: options.drain, error }));
             if time.timeout(CLOSE_WATCHDOG, api.closed()).await.is_err() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = session.thread(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, timeout_ms = CLOSE_WATCHDOG.as_millis() as u64; "voice session close watchdog fired");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = CLOSE_WATCHDOG.as_millis() as u64; "voice session close watchdog fired");
                 let overrun =
                     telemetry::TeardownOverrun { stage: telemetry::TeardownStage::SessionClose };
                 telemetry::measure(&session, &overrun, 1u64);
@@ -678,7 +680,7 @@ impl VoiceSession {
             if let Some(drained) = drained
                 && time.timeout(HOST_TEARDOWN_TIMEOUT, drained).await.is_err()
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = session.thread(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session host drain timed out");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session host drain timed out");
             }
             drop(loop_tasks);
         }
@@ -689,12 +691,11 @@ impl VoiceSession {
     pub fn close_io(&self) -> impl Future<Output = ()> + Send + 'static {
         let room_io = Arc::clone(&self.room_io);
         let outputs = self.outputs.clone();
-        let thread = self.host.thread.get().cloned();
         let time = self.time.clone();
         async move {
             outputs.aclose().await;
             if time.timeout(HOST_TEARDOWN_TIMEOUT, room_io.aclose()).await.is_err() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session room cleanup timed out");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session room cleanup timed out");
             }
         }
     }
@@ -860,17 +861,11 @@ impl VoiceSession {
                 &session.clone().under::<telemetry::UpdateAgent>(reserved.context),
             );
             update.activation = Some(telemetry::Activation { update: reserved, activity });
-            let span = session.clone().under::<telemetry::StartAgentActivity>(activity.context);
+            let span = session.under::<telemetry::StartAgentActivity>(activity.context);
             let span = telemetry::start(&span, telemetry::SetupToolsets);
             let scopes = hooks.toolset_scopes().clone();
-            let set_up = Self::set_up_toolsets(
-                scopes.as_ref(),
-                hooks.as_ref(),
-                &tools,
-                scope,
-                session.thread(),
-            )
-            .await;
+            let set_up =
+                Self::set_up_toolsets(scopes.as_ref(), hooks.as_ref(), &tools, scope).await;
             telemetry::end(span, set_up.as_ref().map(|_| ()));
             let (activation, set_up) = match set_up {
                 Ok(ready) => ready,
@@ -890,11 +885,15 @@ impl VoiceSession {
                 drop(handoff_turn);
                 pending.submitted();
             } else {
-                Self::discard_refused(scopes.as_ref(), activation, session.thread()).await;
+                Self::discard_refused(scopes.as_ref(), activation).await;
             }
         };
         self.tasks
-            .try_spawn(self.spawner.as_ref(), "handoff", handoff)
+            .try_spawn(
+                self.spawner.as_ref(),
+                "handoff",
+                telemetry::logs::scope(self.attribution(), handoff),
+            )
             .then_some(())
             .ok_or(SessionRefused::LoopEnded)
     }
@@ -905,13 +904,12 @@ impl VoiceSession {
         hooks: &dyn SessionHooks,
         tools: &HostRef,
         scope: u64,
-        thread: Option<&str>,
     ) -> Result<(u64, Vec<lk_agents_abi::agent::FunctionToolInfo>), HostError> {
         let activation = scopes.acquire(scope, hooks.toolset_resources(tools)?).await?;
         match hooks.tool_infos(tools) {
             Ok(infos) => Ok((activation, infos)),
             Err(error) => {
-                Self::discard_refused(scopes, activation, thread).await;
+                Self::discard_refused(scopes, activation).await;
                 Err(error)
             }
         }
@@ -920,10 +918,9 @@ impl VoiceSession {
     async fn discard_refused(
         scopes: &dyn lk_agents_abi::llm::toolsets::ScopesPort,
         activation: u64,
-        thread: Option<&str>,
     ) {
         if let Err(error) = scopes.discard(activation).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread, (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL; "the refused agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "the refused agent toolsets could not close: {error}");
         }
     }
 
@@ -988,7 +985,7 @@ impl VoiceSession {
         self.tasks.spawn(
             self.spawner.as_ref(),
             "say feed",
-            pusher.feed(source, clock, self.host.thread.get().cloned()),
+            telemetry::logs::scope(self.attribution(), pusher.feed(source, clock)),
         );
     }
 }
@@ -1000,7 +997,6 @@ fn origin_of(origin: Option<VoiceCommandOrigin>) -> VoiceCommandOrigin {
 /// One stream, in emission order, so ordering between items, handoffs and completions needs no
 /// barrier. Dropping the runner releases a waiting [`close`](VoiceSession::close).
 pub struct SessionRunner {
-    session: telemetry::Cx,
     events: shared::HostEvents,
     /// The last event's `reported` writer, finished when the host asks for the next event.
     reported: Option<lk_agents_net::signal::Producer<bool>>,
@@ -1048,7 +1044,7 @@ impl SessionRunner {
                 let text = t.ev.best_alternative().map(|a| a.text.as_str()).unwrap_or_default();
                 let shown = self.room_io.on_user_input_transcribed(text, t.is_final, &t.segment);
                 if let Err(error) = shown.await {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.session.thread(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL; "user transcript not published: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, "user transcript not published: {error}");
                 }
             }
             VoiceHostEvent::Session(SessionEvent::UserInputCorrected { segment, text, .. }) => {
@@ -1126,7 +1122,6 @@ impl<T: Send + 'static> Pusher<T> {
         self,
         mut source: Box<dyn lk_agents_abi::StreamOutput<T>>,
         clock: Arc<dyn lk_agents_abi::Clock>,
-        thread: Option<Arc<str>>,
     ) {
         let ended = loop {
             let next = tokio::select! {
@@ -1147,7 +1142,7 @@ impl<T: Send + 'static> Pusher<T> {
         self.end();
         source.close(clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
         if let Err(error) = ended {
-            log::error!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL; "say(): the stream it speaks raised: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, "say(): the stream it speaks raised: {error}");
         }
     }
 }

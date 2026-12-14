@@ -460,7 +460,6 @@ fn start(
     for lost in std::mem::take(&mut session.lost_tools) {
         log::warn!(
             target: lk_agents_abi::LOG_TARGET,
-            (telemetry::log_keys::THREAD_ID) = cx.thread(), (telemetry::log_keys::CHANNEL) = cx.channel();
             "tool `{}` (call {}) of agent `{}` was running when its worker stopped; its outcome \
              is unknown (it may have taken effect), it is recorded as an internal error and is \
              not run again",

@@ -170,7 +170,7 @@ async fn borrowed_thread_and_context_remain_usable_after_the_request() {
     )
     .unwrap();
     bound.open().unwrap().await.unwrap();
-    assert_eq!(bound.telemetry_thread().unwrap().as_ref(), Some(&info.thread_id));
+    assert_eq!(bound.attribution().unwrap().thread.as_deref(), Some(info.thread_id.as_str()));
     assert!(bound.thread_id().unwrap().is_none());
     assert!(bound.namespace().unwrap().is_none());
     bound.aclose().await.unwrap();

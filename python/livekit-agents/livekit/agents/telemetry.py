@@ -93,9 +93,9 @@ def _job_id() -> str | None:
 
 
 def _current_conversation() -> tuple[str | None, str | None]:
-    from .voice.agent_run import current_channel, current_thread_id
+    from .voice.agent_run import current_conversation
 
-    return current_thread_id(), current_channel()
+    return current_conversation()
 
 
 class _Span(_facades._Span):

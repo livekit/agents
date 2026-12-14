@@ -22,8 +22,7 @@ pub struct RunResources(Arc<Inner>);
 
 struct Inner {
     env: ProcessEnv,
-    caller_thread: Option<String>,
-    channel: Option<String>,
+    caller: crate::telemetry::Attribution,
     lifecycle: Mutex<OwnerLifecycle>,
     plan: StoragePlan,
     inputs: Mutex<Option<Inputs>>,
@@ -62,12 +61,17 @@ struct Hydration {
 }
 
 impl Inner {
-    fn telemetry_thread(&self) -> Option<String> {
-        self.opened
+    fn attribution(&self) -> crate::telemetry::Attribution {
+        let mut identity = self.caller.clone();
+        if let Some(thread) = self
+            .opened
             .get()
             .and_then(|opened| opened.activation.as_ref())
             .and_then(ContextStore::resolved_thread_id)
-            .or_else(|| self.caller_thread.clone())
+        {
+            identity.thread = Some(thread.into());
+        }
+        identity
     }
 
     async fn acquire(&self) -> Outcome {
@@ -140,12 +144,12 @@ impl Inner {
         };
         for binding in bindings {
             if let Err(error) = binding.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = self.channel.as_deref(); "the session binding could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
             }
         }
         for view in views {
             if let Err(error) = view.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = self.channel.as_deref(); "the run's context hydration could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
             }
         }
     }
@@ -177,7 +181,7 @@ impl Inner {
             let _ = self.lifecycle.lock().close();
             self.closing.cancel();
         }
-        let cleanup = self.cleanup().await;
+        let cleanup = crate::telemetry::logs::scope(self.attribution(), self.cleanup()).await;
         if let Some(started) = started {
             // Startup reports its original failure only after partial acquisition settles.
             started.resolve(result);
@@ -194,7 +198,9 @@ impl Inner {
             match (self.env.spawner)() {
                 Ok(spawner) => {
                     let inner = self.clone();
-                    let close = async move { inner.cleanup().await };
+                    let close = async move {
+                        crate::telemetry::logs::scope(inner.attribution(), inner.cleanup()).await
+                    };
                     self.tasks.spawn_settling(
                         &*spawner,
                         "unopened run resources close",
@@ -224,13 +230,9 @@ impl Drop for RunResources {
 
 impl RunResources {
     /// Returns the activation's thread or the caller's fallback. Fails until open completes.
-    pub(crate) fn telemetry_thread(&self) -> Result<Option<String>, ResourceError> {
+    pub(crate) fn attribution(&self) -> Result<crate::telemetry::Attribution, ResourceError> {
         self.0.ready()?;
-        Ok(self.0.telemetry_thread())
-    }
-
-    pub(crate) fn channel(&self) -> Option<&str> {
-        self.0.channel.as_deref()
+        Ok(self.0.attribution())
     }
 
     pub(crate) async fn settle_session(&self, success: bool) -> Outcome {
@@ -282,8 +284,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         let ((started_tx, started), (closed_tx, closed)) = (signal::once(), signal::once());
         Ok(Self(Arc::new(Inner {
             env: env.clone(),
-            caller_thread: cx.thread().map(str::to_owned),
-            channel: cx.channel().map(str::to_owned),
+            caller: cx.attribution(),
             lifecycle: Mutex::default(),
             plan,
             inputs: Mutex::new(Some(Inputs { namespace, thread_id, activation, partition_key })),
@@ -343,11 +344,13 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
                 None
             }
         };
-        if let Some(view) = retired
-            && let Err(error) = view.release()
-        {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.0.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = self.0.channel.as_deref(); "the run's context hydration could not release: {error}");
-        }
+        crate::telemetry::logs::with(self.0.attribution(), || {
+            if let Some(view) = retired
+                && let Err(error) = view.release()
+            {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+            }
+        });
     }
 
     fn retain_binding(&self, view: Arc<dyn BindingCleanup>) {
@@ -360,11 +363,13 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
                 None
             }
         };
-        if let Some(view) = retired
-            && let Err(error) = view.release()
-        {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.0.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = self.0.channel.as_deref(); "the session binding could not release: {error}");
-        }
+        crate::telemetry::logs::with(self.0.attribution(), || {
+            if let Some(view) = retired
+                && let Err(error) = view.release()
+            {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+            }
+        });
     }
 
     fn aclose(&self) -> BoxFuture<'static, Outcome> {
@@ -373,13 +378,11 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         Box::pin(async move { wait(&inner.closed).await })
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
-        let thread = self.0.telemetry_thread();
-        let channel = self.0.channel.clone();
         let closed = self.aclose();
-        Box::pin(async move {
+        Box::pin(crate::telemetry::logs::scope(self.0.attribution(), async move {
             if let Err(error) = closed.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread.as_deref(), (crate::telemetry::log_keys::CHANNEL) = channel.as_deref(); "the failed run's resources could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed run's resources could not close: {error}");
             }
-        })
+        }))
     }
 }

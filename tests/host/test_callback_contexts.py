@@ -1384,9 +1384,17 @@ async def test_job_reports_only_the_thread_returned_by_storage(
 
     monkeypatch.setattr(child, "_call_thread", resolve)
     job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested")
-    await run_job(entrypoint, job, storage=thread_storage)
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    log_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(log_filter)
+    try:
+        await run_job(entrypoint, job, storage=thread_storage)
+    finally:
+        caplog.handler.removeFilter(log_filter)
     before, during = [r for r in caplog.records if r.name == logger.name]
     assert not hasattr(before, "lk.thread_id")
+    assert getattr(before, "lk.channel", None) == "voice"
     assert getattr(during, "lk.channel", None) == "voice"
     assert getattr(during, "lk.thread_id", None) == (thread_id if resolved else None)
     await collector.exported(
@@ -1401,8 +1409,7 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     for span in collector.spans.values():
         fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
         assert "thread_id" not in fields
-        if span["name"] != "app.resolving":
-            assert fields.get("lk.channel") == {"stringValue": "voice"}, span["name"]
+        assert fields.get("lk.channel") == {"stringValue": "voice"}, span["name"]
         if resolved and span["name"] != "app.resolving":
             assert fields.get("lk.thread_id") == {"stringValue": thread_id}, span["name"]
         else:
@@ -1467,3 +1474,65 @@ async def test_framework_shutdown_leaves_the_applications_tracer_provider_open(
     labels = [{a["key"]: a["value"] for a in span.get("attributes", [])} for span in jobs]
     assert len(jobs) == 2
     assert all(label["customer.label"]["stringValue"] == "kept" for label in labels)
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_native_voice_input_log_inherits_session(
+    thread_storage: Storage, caplog: pytest.LogCaptureFixture, bound: bool
+) -> None:
+    from tests.fakes import until
+
+    class BrokenInput(FakeAudioInput):
+        async def __anext__(self) -> rtc.AudioFrame:
+            raise RuntimeError("input probe")
+
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    thread = Thread(thread_storage, thread_id, partition_key="desk")
+    store = None
+    if bound:
+        activation = await _core._core_ContextStores(thread_storage.threads).bound(
+            thread_id, "desk"
+        )
+        store = ContextStore(activation=activation, thread=thread)
+    async with VoiceSession(
+        vad=FakeVAD(),
+        stt=FakeSTT(["x"]),
+        llm=FakeLLM(["ok"]),
+        tts=FakeTTS(),
+        aec_warmup_duration=None,
+        thread=thread,
+        context=store.bind() if store else None,
+    ) as session:
+        session.input.audio = BrokenInput()
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="Help."))
+        await until(lambda: "audio input failed" in caplog.text, "missing native warning")
+    if store:
+        store._close()
+    record = next(r for r in caplog.records if "audio input failed" in r.getMessage())
+    assert getattr(record, "lk.thread_id", None) == (thread_id if bound else None)
+    assert getattr(record, "lk.channel", None) == "voice"
+
+
+async def test_request_without_channel_does_not_inherit_the_job_channel(
+    run_job: RunJob, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents.voice.agent_run import RunHooks, reset_run_hooks, set_run_hooks
+
+    logger = logging.getLogger("test.request_channel")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        token = set_run_hooks(RunHooks())
+        try:
+            logger.warning("request")
+            assert telemetry._current_conversation()[1] is None
+        finally:
+            reset_run_hooks(token)
+        logger.warning("job")
+        ctx.shutdown("done")
+
+    await run_job(entrypoint, agent_proto.Job(id="AJ_request"))
+    assert [getattr(r, "lk.channel", None) for r in caplog.records if r.name == logger.name] == [
+        None,
+        "voice",
+    ]

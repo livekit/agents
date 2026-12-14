@@ -34,6 +34,14 @@ impl Publisher {
     }
 
     async fn emit(&self, events: Vec<StreamResponse>, task_id: &str) {
+        let identity = crate::telemetry::Cx::NONE
+            .with_thread(Some(self.context.as_str()))
+            .with_channel(self.channel.as_deref())
+            .attribution();
+        crate::telemetry::logs::scope(identity, self.deliver(events, task_id)).await;
+    }
+
+    async fn deliver(&self, events: Vec<StreamResponse>, task_id: &str) {
         for event in events {
             let frame = wire::success(self.request_id.clone(), event, None);
             let mut state = self.state.lock().await;
@@ -43,7 +51,7 @@ impl Publisher {
                 Delivery::Detach(failure) => {
                     let sent = sender.try_send(Ok(failure));
                     debug_assert!(sent, "the last slot is kept for the detaching error");
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.context.as_str(), (crate::telemetry::log_keys::CHANNEL) = self.channel.as_deref(), taskId = task_id; "detached a slow A2A observer");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "detached a slow A2A observer");
                     false
                 }
             };

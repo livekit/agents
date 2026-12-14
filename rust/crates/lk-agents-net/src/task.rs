@@ -120,11 +120,36 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
-/// `fut` in the current task's host context, for a task spawned with it.
+/// Capture identity before the logging bridge queues the record on another thread.
+pub mod logs {
+    use lk_agents_abi::telemetry::Attribution;
+
+    tokio::task_local! {
+        static ACTIVE: Attribution;
+    }
+
+    pub fn current() -> Option<Attribution> {
+        ACTIVE.try_with(Clone::clone).ok()
+    }
+
+    pub fn scope<F: Future>(identity: Attribution, future: F) -> impl Future<Output = F::Output> {
+        ACTIVE.scope(identity, future)
+    }
+
+    pub fn with<T>(identity: Attribution, f: impl FnOnce() -> T) -> T {
+        ACTIVE.sync_scope(identity, f)
+    }
+}
+
+/// Carry the host context and log identity into a spawned task.
 pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
-    match host_context() {
+    let future = match host_context() {
         Some(context) => in_host_context(context, fut),
         None => Box::pin(fut),
+    };
+    match logs::current() {
+        Some(identity) => Box::pin(logs::scope(identity, future)),
+        None => future,
     }
 }
 
@@ -581,6 +606,29 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn spawned_logs_keep_their_origin_across_yields_and_restore_the_caller() {
+        let child = |thread: &'static str| {
+            let identity = lk_agents_abi::telemetry::Cx::NONE
+                .with_thread(Some(thread))
+                .with_channel(Some(thread))
+                .attribution();
+            logs::with(identity, || {
+                inherit(async move {
+                    tokio::task::yield_now().await;
+                    let active = logs::current().unwrap();
+                    assert_eq!(active.thread.as_deref(), Some(thread));
+                    assert_eq!(active.channel.as_deref(), Some(thread));
+                })
+            })
+        };
+        let a = child("a");
+        let b = child("b");
+        assert!(logs::current().is_none());
+        tokio::join!(a, b);
+        assert!(logs::current().is_none());
+    }
 
     #[tokio::test]
     async fn closing_task_admission_refuses_future_work_and_settles_admitted_work() {

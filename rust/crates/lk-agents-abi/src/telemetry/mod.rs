@@ -142,10 +142,8 @@ pub trait Recorder: Send + Sync {
 pub struct Cx {
     recorder: Option<Arc<dyn Recorder>>,
     current: Option<Current>,
-    job: Option<Arc<JobKey>>,
     conversation: Option<Arc<str>>,
-    thread: Option<Arc<str>>,
-    channel: Option<Arc<str>>,
+    attribution: Attribution,
 }
 
 #[derive(Clone, Copy)]
@@ -156,16 +154,26 @@ struct Current {
     name: Option<&'static str>,
 }
 
+/// Identity shared by spans and logs. Detached tasks can keep it without retaining a recorder.
+#[derive(Clone, Default)]
+pub struct Attribution {
+    pub job: Option<Arc<JobKey>>,
+    pub thread: Option<Arc<str>>,
+    pub channel: Option<Arc<str>>,
+}
+
 impl Cx {
+    pub fn attribution(&self) -> Attribution {
+        self.attribution.clone()
+    }
+
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
     pub const NONE: Cx = Cx {
         recorder: None,
         current: None,
-        job: None,
         conversation: None,
-        thread: None,
-        channel: None,
+        attribution: Attribution { job: None, thread: None, channel: None },
     };
 
     /// A context with no current span, outside any job, recording to `recorder`.
@@ -206,7 +214,7 @@ impl Cx {
     }
 
     pub fn job(&self) -> Option<&JobKey> {
-        self.job.as_deref()
+        self.attribution.job.as_deref()
     }
 
     pub fn conversation(&self) -> Option<&str> {
@@ -214,27 +222,27 @@ impl Cx {
     }
 
     pub fn channel(&self) -> Option<&str> {
-        self.channel.as_deref()
+        self.attribution.channel.as_deref()
     }
 
     pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
-        self.channel = channel.map(Arc::from);
+        self.attribution.channel = channel.map(Arc::from);
         self
     }
 
     pub fn thread(&self) -> Option<&str> {
-        self.thread.as_deref()
+        self.attribution.thread.as_deref()
     }
 
     /// The resolved thread takes precedence over a room or session fallback.
     pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
-        self.thread = thread.filter(|id| !id.is_empty()).map(Arc::from);
+        self.attribution.thread = thread.filter(|id| !id.is_empty()).map(Arc::from);
         self
     }
 
     /// The same context, recording for `job`.
     pub fn with_job(mut self, job: Option<JobKey>) -> Cx {
-        self.job = job.map(Arc::new);
+        self.attribution.job = job.map(Arc::new);
         self
     }
 

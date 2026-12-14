@@ -28,7 +28,7 @@ impl HostDrain {
         let mut answering = lk_agents_net::task::ScopedTasks::new(Arc::clone(&self.tasks));
         let mut forwarded = 0;
         if let Some(events) = &self.events {
-            self.delivered.open(events.as_ref(), &self.history, self.session.thread());
+            self.delivered.open(events.as_ref(), &self.history);
         }
         while let Some(ev) = runner.next_host_event().await {
             match ev {
@@ -102,7 +102,7 @@ impl HostDrain {
 
     fn deliver(&self, mut wire: HostWire) {
         let state = match &self.events {
-            Some(events) => self.delivered.apply(events.as_ref(), &mut wire, self.session.thread()),
+            Some(events) => self.delivered.apply(events.as_ref(), &mut wire),
             None => self.delivered.latest(),
         };
         let closed = match &wire {
@@ -113,7 +113,7 @@ impl HostDrain {
             (Some(remote), Some(events), HostWire::Error(error)) => {
                 // The host's record of the error, else the error's own text.
                 let message = events.error_message(error).unwrap_or_else(|e| {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.session.thread(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, error = e.to_string().as_str(); "error record unreadable");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "error record unreadable");
                     error.error.to_string()
                 });
                 remote.forward_error(message);
@@ -171,7 +171,7 @@ pub(super) async fn answer_hook(
             Some(agent) => {
                 let outcome =
                     hooks.on_exit(&under(span), &agent).await.map(|()| HookOutcome::Returned);
-                close_toolsets_later(hooks.as_ref(), scope, spawner.as_ref(), &tasks, session);
+                close_toolsets_later(hooks.as_ref(), scope, spawner.as_ref(), &tasks);
                 outcome
             }
             None => Ok(HookOutcome::Failed),
@@ -239,12 +239,11 @@ fn close_toolsets_later(
     scope: u64,
     spawner: &dyn Spawner,
     tasks: &Arc<TaskSet>,
-    session: telemetry::Cx,
 ) {
     let scopes = hooks.toolset_scopes().clone();
     let close = async move {
         if let Err(error) = scopes.release(Some(scope)).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = session.thread(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL; "the agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "the agent toolsets could not close: {error}");
         }
     };
     tasks.spawn(spawner, "agent toolsets close", close);

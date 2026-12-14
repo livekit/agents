@@ -8,6 +8,7 @@ use std::time::Duration;
 use lk_agents_abi::FunctionCall;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::metrics::base::AgentMetrics;
+pub use lk_agents_abi::telemetry::Attribution;
 use lk_agents_abi::telemetry::decl::{BoolString, GenAiContent, Label, json};
 use lk_agents_abi::telemetry::host::{EndedSpan, TelemetryConfigError};
 use lk_agents_abi::telemetry::instruments::{
@@ -25,6 +26,7 @@ use lk_agents_net::export::productstats::{self, ProductStats};
 pub use lk_agents_net::export::profile;
 pub use lk_agents_net::export::stall::stall_message;
 pub(crate) use lk_agents_net::export::stall::{Blocked, event_loop_blocked};
+pub use lk_agents_net::task::logs;
 use parking_lot::Mutex;
 use serde_json::Value as JsonValue;
 
