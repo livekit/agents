@@ -61,6 +61,11 @@ _SOFT_CAPABILITIES = (
 )
 
 # child events re-emitted on the wrapper
+# How long a swap waits for the old child to close before bringing up the next model. Past it
+# the close finishes in the background: a provider can take seconds to close gracefully
+# (GPT-Live waits up to 5 s for ``session.close``) and the caller would hear that as dead air.
+_SWAP_CLOSE_WAIT = 0.5
+
 _FORWARDED_EVENTS: tuple[EventTypes, ...] = (
     "input_speech_started",
     "input_speech_stopped",
@@ -209,6 +214,8 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
 
         # audio during a swap is dropped; replaying it would lag the model behind realtime
         self._swapping = False
+        # old children still closing in the background after a swap
+        self._pending_closes: set[asyncio.Task[None]] = set()
 
         self._active_index = 0
         self._active_bound = False
@@ -244,6 +251,26 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             await child.aclose()
         finally:
             child.off("metrics_collected", metrics_forwarder)
+
+    async def _close_child_bounded(self, child: RealtimeSession) -> None:
+        """Close ``child`` but wait at most ``_SWAP_CLOSE_WAIT``; the rest runs in the background
+        and is awaited by ``aclose``."""
+
+        async def _close() -> None:
+            try:
+                await self._close_child(child)
+            except Exception:
+                logger.debug("failed to close the old realtime session", exc_info=True)
+
+        task = asyncio.create_task(_close(), name="_FallbackRealtimeSession._close_child")
+        self._pending_closes.add(task)
+        task.add_done_callback(self._pending_closes.discard)
+        _, pending = await asyncio.wait({task}, timeout=_SWAP_CLOSE_WAIT)
+        if pending:
+            logger.debug(
+                "old realtime session still closing, continuing the swap",
+                extra={"wait": _SWAP_CLOSE_WAIT},
+            )
 
     def on(
         self,
@@ -376,8 +403,7 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             self._swapping = True
             try:
                 # close the old child; best-effort since the provider may already be dead
-                with contextlib.suppress(Exception):
-                    await self._close_child(self._active)
+                await self._close_child_bounded(self._active)
 
                 # cascade to further models if one fails to start
                 error = await _bring_up(target_index)
@@ -525,3 +551,5 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
         if self._swap_task is not None:
             await aio.cancel_and_wait(self._swap_task)
         await self._close_child(self._active)
+        if self._pending_closes:
+            await asyncio.gather(*self._pending_closes, return_exceptions=True)

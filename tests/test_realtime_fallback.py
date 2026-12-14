@@ -643,3 +643,30 @@ async def test_forwards_metrics_the_old_child_reports_on_swap() -> None:
 
     assert old.closed is True
     assert [m.request_id for m in seen] == ["session_close"]
+
+
+async def test_swap_does_not_wait_for_a_slow_close() -> None:
+    # GPT-Live waits up to 5 s for session.close; the caller would hear that as dead air
+    primary = FakeRealtimeModel()
+    backup = FakeRealtimeModel()
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+    session = adapter.session()
+    session.on("error", lambda _ev: None)
+    old = primary.active_session
+    old.block_aclose = asyncio.Event()
+
+    old.emit_error(recoverable=False)
+    # the old child's close is held open, so this only finishes if the swap stops waiting for it
+    assert session._swap_task is not None
+    await asyncio.wait_for(asyncio.shield(session._swap_task), timeout=2.0)
+
+    assert old.aclose_entered.is_set() and old.closed is False
+    assert session._active is backup.active_session
+
+    # aclose still waits for the background close
+    close_task = asyncio.create_task(session.aclose())
+    await asyncio.sleep(0.1)
+    assert not close_task.done()
+    old.block_aclose.set()
+    await close_task
+    assert old.closed is True
