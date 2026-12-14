@@ -24,10 +24,28 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class TelemetryContext:
-    """The identity captured at the start of an operation. Process fields come from the exporter."""
+class TelemetryProcess:
+    sdk_version: str
+    agent_version: str | None = None
+    agent_deployment: str | None = None
+    region: str | None = None
+    cloud_agent_id: str | None = None
 
-    job: str | None = None
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class TelemetryJob:
+    job_id: str
+    room_id: str | None = None
+    room_name: str | None = None
+    agent_name: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class TelemetryContext:
+    """Inherited fields for one operation. A run can override its thread or channel independently."""
+
+    process: TelemetryProcess | None = None
+    job: TelemetryJob | None = None
     thread: str | None = None
     """The thread returned by storage, never a requested ID."""
 

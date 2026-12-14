@@ -64,7 +64,12 @@ impl HostSpan {
             events: Vec::new(),
             status: Status::Unset,
         };
-        HostSpan { tracer, context, job: telemetry.job, open: Mutex::new(Some(open)) }
+        HostSpan {
+            tracer,
+            context,
+            job: telemetry.job.map(|job| job.job_id),
+            open: Mutex::new(Some(open)),
+        }
     }
 }
 

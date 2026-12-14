@@ -75,22 +75,31 @@ async def test_job_version_fields_override_defaults_but_preserve_extra(
 
     # A preceding handler could add job fields to the shared record before this filter runs.
     monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
     monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
     logger = logging.getLogger("test.versions")
 
     async def entrypoint(ctx: JobContext) -> None:
         ctx.log_context_fields["agent_version"] = "job"
+        ctx.log_context_fields["room"] = "masked"
         logger.warning("job")
-        logger.warning("explicit", extra={"agent_version": "explicit"})
+        logger.warning("explicit", extra={"agent_version": "explicit", "room": "custom"})
         ctx.shutdown("done")
 
     fields_filter = _GlobalLogFieldsFilter()
     caplog.handler.addFilter(fields_filter)
     try:
-        await run_job(entrypoint, agent.Job(id="AJ_versions"))
+        await run_job(entrypoint, agent.Job(id="AJ_versions", room=models.Room(name="private")))
         logger.warning("outside")
     finally:
         caplog.handler.removeFilter(fields_filter)
+    assert [getattr(r, "room", None) for r in caplog.records if r.name == logger.name] == [
+        "masked",
+        "custom",
+        None,
+    ]
     assert [getattr(r, "agent_version", None) for r in caplog.records if r.name == logger.name] == [
         "job",
         "explicit",

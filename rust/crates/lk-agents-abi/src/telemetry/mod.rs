@@ -158,13 +158,25 @@ struct Current {
 pub type Attribution = Arc<host::TelemetryContext>;
 
 impl host::TelemetryContext {
-    pub fn voice(job: Option<JobKey>, thread: Option<&str>) -> Self {
-        Self { job, thread: thread.filter(|id| !id.is_empty()).map(str::to_owned) }
+    pub fn voice(job: Option<host::TelemetryJob>, thread: Option<&str>) -> Self {
+        Self { process: None, job, thread: thread.filter(|id| !id.is_empty()).map(str::to_owned) }
+    }
+
+    /// Keep room metadata only when it belongs to the active native job.
+    pub fn set_job(&mut self, key: Option<JobKey>) {
+        if self.job.as_ref().map(|job| &job.job_id) != key.as_ref() {
+            self.job = key.map(|job_id| host::TelemetryJob {
+                job_id,
+                room_id: None,
+                room_name: None,
+                agent_name: None,
+            });
+        }
     }
 
     pub fn log_fields(&self, mut add: impl FnMut(&'static str, &str)) {
         if let Some(job) = &self.job {
-            add("job_id", &job.0);
+            add("job_id", &job.job_id.0);
         }
         if let Some(thread) = &self.thread {
             add(spans::common::log_keys::THREAD_ID, thread);
@@ -233,7 +245,7 @@ impl Cx {
     }
 
     pub fn job(&self) -> Option<&JobKey> {
-        self.attribution.as_ref()?.job.as_ref()
+        Some(&self.attribution.as_ref()?.job.as_ref()?.job_id)
     }
 
     pub fn conversation(&self) -> Option<&str> {
@@ -252,7 +264,7 @@ impl Cx {
 
     /// The same context, recording for `job`.
     pub fn with_job(mut self, job: Option<JobKey>) -> Cx {
-        self.edit_context().job = job;
+        self.edit_context().set_job(job);
         self
     }
 

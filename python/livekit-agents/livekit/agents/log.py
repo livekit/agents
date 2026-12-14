@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Mapping
 from types import TracebackType
 from typing import TypeAlias
 
 from ._generated import semconv
 from ._generated.telemetry import TelemetryContext
-from .version import __version__
 
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
@@ -77,10 +75,17 @@ def _add_context(record: logging.LogRecord, fallback: TelemetryContext | None = 
     from . import telemetry
 
     context = telemetry._current_context()
-    if context is telemetry._EMPTY and fallback is not None:
+    if context is telemetry._process and fallback is not None:
         context = fallback
     if context.thread:
         record.__dict__.setdefault(semconv.LK_THREAD_ID, context.thread)
+    job = context.job or (fallback.job if fallback else None)
+    if job is not None:
+        record.__dict__.setdefault("job_id", job.job_id)
+        if job.room_name is not None:
+            record.__dict__.setdefault("room", job.room_name)
+        if job.room_id is not None:
+            record.__dict__.setdefault("room_id", job.room_id)
 
 
 class _LogFieldsFilter(logging.Filter):
@@ -100,12 +105,11 @@ class _LogFieldsFilter(logging.Filter):
 
 class _GlobalLogFieldsFilter(_LogFieldsFilter):
     def __init__(self) -> None:
-        fields: dict[str, object] = {"sdk_version": __version__}
-        for field, variable in (
-            ("region", "LIVEKIT_REGION_NAME"),
-            ("agent_version", "LIVEKIT_AGENT_VERSION"),
-            ("agent_deployment", "LIVEKIT_AGENT_DEPLOYMENT"),
-        ):
-            if value := os.environ.get(variable):
-                fields[field] = value
+        from . import telemetry
+
+        process = telemetry._process_fields()
+        fields: dict[str, object] = {"sdk_version": process.sdk_version}
+        for key in ("region", "agent_version", "agent_deployment"):
+            if value := getattr(process, key):
+                fields[key] = value
         super().__init__(fields)

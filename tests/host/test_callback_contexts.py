@@ -1246,7 +1246,11 @@ async def test_job_reports_only_the_thread_returned_by_storage(
 
     async def entrypoint(ctx: JobContext) -> None:
         context = telemetry._current_context()
-        assert context.job == ctx.job.id
+        assert context.job is not None
+        assert context.job.job_id == ctx.job.id
+        assert context.job.room_id == "RM_context"
+        assert context.job.room_name == "test-room"
+        assert context.job.agent_name == "desk"
         assert context.thread == (thread_id if resolved else None)
         with collector.tracer.start_as_current_span("app.running"):
             logger.warning("running")
@@ -1276,9 +1280,14 @@ async def test_job_reports_only_the_thread_returned_by_storage(
         ctx.shutdown("done")
 
     monkeypatch.setattr(child, "_call_thread", resolve)
-    job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested")
+    job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested", agent_name="desk")
+    job.room.sid = "RM_context"
+    job.room.name = "test-room"
     await run_job(entrypoint, job, storage=thread_storage)
     before, during = [r for r in caplog.records if r.name == logger.name]
+    assert during.__dict__["job_id"] == "AJ_resolved"
+    assert during.__dict__["room_id"] == "RM_context"
+    assert during.__dict__["room"] == "test-room"
     assert not hasattr(before, "lk.thread_id")
     assert getattr(during, "lk.thread_id", None) == (thread_id if resolved else None)
     await collector.exported(

@@ -26,6 +26,7 @@ from livekit import rtc
 
 from .. import _core, telemetry
 from .._generated.cli import LogLevel, LogStyle
+from .._generated.telemetry import TelemetryJob
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
 from ..job import (
@@ -125,7 +126,7 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        token = telemetry._starting.set(telemetry._CALL)
+        token = telemetry._starting.set(telemetry._process)
         try:
             run = self._start_job(job.info)
             if self._args.storage is not None:
@@ -138,7 +139,7 @@ class _JobProc:
                     self._job_ctx._telemetry, thread=thread.id
                 )
                 self.log_filter.context = self._job_ctx._telemetry
-                telemetry._starting.set(dataclasses.replace(telemetry._CALL, thread=thread.id))
+                telemetry._starting.set(dataclasses.replace(self._job_ctx._telemetry, job=None))
             await self._job_ctx._prepare_store(self._args.partition_key)
         finally:
             telemetry._starting.reset(token)
@@ -156,9 +157,16 @@ class _JobProc:
         await self._tasks.aclose()
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
-        job = info.job
-        self.log_filter.context = telemetry._CALL
-        self.log_filter.fields.update(job_id=job.id, room=job.room.name, room_id=job.room.sid)
+        attribution = dataclasses.replace(
+            telemetry._job_context(),
+            job=TelemetryJob(
+                job_id=info.job.id,
+                room_id=info.job.room.sid or None,
+                room_name=info.job.room.name or None,
+                agent_name=info.job.agent_name or None,
+            ),
+        )
+        self.log_filter.context = attribution
         if info.fake_job:
             self._room = cast(rtc.Room, _mock_room())
         else:
@@ -180,6 +188,7 @@ class _JobProc:
         self._job_ctx = JobContext(
             proc=self._job_proc,
             info=info,
+            attribution=attribution,
             room=self._room,
             run=self._run,
             server_env=self._server_env,

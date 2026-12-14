@@ -297,7 +297,9 @@ the recording decision separately from the application endpoint's admission.
 | Temporality | delta | cumulative unless configured |
 | Transport | OTLP/HTTP protobuf, gzip, with the job's Cloud token | OTLP/HTTP protobuf with configured headers |
 
-Process fields come from SDK setup. Job fields come from dispatch. Storage
+`TelemetryContext` inherits SDK version, deployment, agent version and region
+from process setup. Dispatch adds the job ID, room ID, room name and agent
+name. The job fields are absent outside a job. Storage
 supplies the conversation thread only after it resolves.
 
 The Rust ABI defines `TelemetryContext` and generates its immutable Python

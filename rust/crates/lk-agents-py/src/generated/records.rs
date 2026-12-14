@@ -23121,6 +23121,120 @@ pub mod telemetry {
     use pyo3::prelude::*;
 
     // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
+    static TELEMETRY_PROCESS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn telemetry_process_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::telemetry::host::TelemetryProcess> {
+        let py = obj.py();
+        if !obj.is_instance(TELEMETRY_PROCESS.import(
+            py,
+            "livekit.agents._generated.telemetry",
+            "TelemetryProcess",
+        )?)? {
+            return Err(super::not_a(obj, "TelemetryProcess"));
+        }
+        Ok(::lk_agents_abi::telemetry::host::TelemetryProcess {
+            sdk_version: crate::py_values::attr_with(
+                obj,
+                "TelemetryProcess",
+                "sdk_version",
+                |v| v.extract::<::std::string::String>(),
+            )?,
+            agent_version: crate::py_values::attr_with(
+                obj,
+                "TelemetryProcess",
+                "agent_version",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+            agent_deployment: crate::py_values::attr_with(
+                obj,
+                "TelemetryProcess",
+                "agent_deployment",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+            region: crate::py_values::attr_with(obj, "TelemetryProcess", "region", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+            cloud_agent_id: crate::py_values::attr_with(
+                obj,
+                "TelemetryProcess",
+                "cloud_agent_id",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
+    static TELEMETRY_JOB: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn telemetry_job_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::telemetry::host::TelemetryJob> {
+        let py = obj.py();
+        if !obj.is_instance(TELEMETRY_JOB.import(
+            py,
+            "livekit.agents._generated.telemetry",
+            "TelemetryJob",
+        )?)? {
+            return Err(super::not_a(obj, "TelemetryJob"));
+        }
+        Ok(::lk_agents_abi::telemetry::host::TelemetryJob {
+            job_id: crate::py_values::attr_with(obj, "TelemetryJob", "job_id", |v| {
+                crate::generated::records::from_representation::<
+                    ::lk_agents_abi::telemetry::record::JobKey,
+                    ::std::string::String,
+                >(v.extract::<::std::string::String>()?)
+            })?,
+            room_id: crate::py_values::attr_with(obj, "TelemetryJob", "room_id", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+            room_name: crate::py_values::attr_with(obj, "TelemetryJob", "room_name", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+            agent_name: crate::py_values::attr_with(obj, "TelemetryJob", "agent_name", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
     static TELEMETRY_CONTEXT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
         ::pyo3::sync::PyOnceLock::new();
 
@@ -23136,15 +23250,18 @@ pub mod telemetry {
             return Err(super::not_a(obj, "TelemetryContext"));
         }
         Ok(::lk_agents_abi::telemetry::host::TelemetryContext {
+            process: crate::py_values::attr_with(obj, "TelemetryContext", "process", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::telemetry::telemetry_process_from_py(v)).map(Some)
+                }
+            })?,
             job: crate::py_values::attr_with(obj, "TelemetryContext", "job", |v| {
                 if v.is_none() {
                     Ok(None)
                 } else {
-                    (crate::generated::records::from_representation::<
-                        ::lk_agents_abi::telemetry::record::JobKey,
-                        ::std::string::String,
-                    >(v.extract::<::std::string::String>()?))
-                    .map(Some)
+                    (crate::generated::records::telemetry::telemetry_job_from_py(v)).map(Some)
                 }
             })?,
             thread: crate::py_values::attr_with(obj, "TelemetryContext", "thread", |v| {

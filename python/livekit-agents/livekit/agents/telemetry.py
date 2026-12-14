@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import os
 import platform
 import threading
 import traceback
@@ -18,7 +19,10 @@ from opentelemetry.util._decorator import _agnosticcontextmanager
 from . import _core
 from ._generated import facades_telemetry as _facades, public_telemetry as _public, semconv
 from ._generated.public_telemetry import *  # noqa: F403
-from ._generated.telemetry import TelemetryContext as _TelemetryContext
+from ._generated.telemetry import (
+    TelemetryContext as _TelemetryContext,
+    TelemetryProcess as _TelemetryProcess,
+)
 
 __all__: list[str] = []
 __all__ += _public.__all__
@@ -31,12 +35,27 @@ async def _shutdown() -> None:
 _provider_adopted = False
 
 
-def _install() -> None:
-    # Adopts the global provider if unset and bridges an SDK provider; any other is left alone.
-    global _provider_adopted
+def _process_fields() -> _TelemetryProcess:
     from .version import __version__
 
-    _core._core_telemetry_install(__version__, python_version=platform.python_version())
+    global _process
+    if _process.process is not None:
+        return _process.process
+    fields = _TelemetryProcess(
+        sdk_version=__version__,
+        region=os.getenv("LIVEKIT_REGION_NAME") or None,
+        agent_version=os.getenv("LIVEKIT_AGENT_VERSION") or None,
+        agent_deployment=os.getenv("LIVEKIT_AGENT_DEPLOYMENT") or None,
+        cloud_agent_id=os.getenv("LIVEKIT_AGENT_ID") or None,
+    )
+    _process = _TelemetryContext(process=fields)
+    return fields
+
+
+def _install() -> None:
+    global _provider_adopted
+    fields = _process_fields()
+    _core._core_telemetry_install(fields, python_version=platform.python_version())
     if _provider_adopted:
         return
     _provider_adopted = True
@@ -88,8 +107,10 @@ def _current() -> SpanContext:
     return trace.get_current_span().get_span_context()
 
 
-_EMPTY = _TelemetryContext()
-_CALL = _EMPTY
+# Logging and the exporter share the environment from the first setup.
+_process = _TelemetryContext()
+
+
 _starting = contextvars.ContextVar[_TelemetryContext | None]("starting_job", default=None)
 
 
@@ -97,7 +118,7 @@ def _job_context() -> _TelemetryContext:
     from .job import get_job_context
 
     job = get_job_context(required=False)
-    return job._telemetry if job is not None else _starting.get() or _EMPTY
+    return job._telemetry if job is not None else _starting.get() or _process
 
 
 def _current_context() -> _TelemetryContext:
@@ -117,8 +138,8 @@ def _current_context() -> _TelemetryContext:
         context = hooks.telemetry if hooks is not None else job
 
     # A callback can keep its binding after leaving the job that created it.
-    if context.job != job.job:
-        return dataclasses.replace(context, job=job.job)
+    if context.job is not job.job:
+        return dataclasses.replace(context, process=job.process, job=job.job)
     return context
 
 
@@ -220,7 +241,7 @@ def _bridge() -> Any:
             self, span: trace.Span, parent_context: otel_context.Context | None = None
         ) -> None:
             identity = _current_context()
-            if identity != _EMPTY:
+            if identity != _process:
                 context = span.get_span_context()
                 key = (context.trace_id, context.span_id)
 

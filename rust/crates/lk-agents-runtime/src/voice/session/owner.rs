@@ -609,14 +609,14 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
-                let context = telemetry::host::TelemetryContext::voice(job, cx.thread());
                 let trace = self
                     .0
                     .env
                     .tracer
                     .root()
                     .continuing(cx.span())
-                    .with_attribution(Arc::new(context));
+                    .with_attribution(cx.attribution())
+                    .with_job(job);
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;

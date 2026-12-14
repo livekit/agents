@@ -174,7 +174,7 @@ fn env_app() -> Option<AppConfig> {
 pub struct Telemetry;
 
 impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
-    fn _core_telemetry_install(sdk_version: String, python_version: Option<String>) {
+    fn _core_telemetry_install(fields: host::TelemetryProcess, python_version: Option<String>) {
         let process = &*PROCESS;
         if process.slot.get().is_some() {
             return;
@@ -186,11 +186,11 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
             }
         };
         productstats::install(|| {
-            let resource = productstats::resource(&sdk_version, python_version.as_deref());
+            let resource = productstats::resource(&fields.sdk_version, python_version.as_deref());
             ProductStats::start(&*spawner, crate::process::host_clock(), resource)
         });
         let exporter = process.slot.install(|| {
-            let identity = ProcessIdentity::from_env(SdkName::Python, sdk_version);
+            let identity = ProcessIdentity { sdk_name: SdkName::Python, fields };
             Exporter::start(&*spawner, crate::process::host_clock(), identity, Limits::default())
         });
         exporter.configure_app(process.app.lock().clone().or_else(env_app));
