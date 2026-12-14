@@ -121,7 +121,7 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     }
 
     fn set_attribute(&self, key: String, value: Value) {
-        if common::ConversationIdentity::is_key(&key) {
+        if common::ConversationAttributes::is_key(&key) {
             return;
         }
         let Some(value) = json(&value) else { return };

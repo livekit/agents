@@ -24,7 +24,7 @@ use super::config::{CloudRecording, ProcessIdentity, TelemetryContext};
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
-            Some(_) if common::ConversationIdentity::is_key(key.as_ref()) => {}
+            Some(_) if common::ConversationAttributes::is_key(key.as_ref()) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }

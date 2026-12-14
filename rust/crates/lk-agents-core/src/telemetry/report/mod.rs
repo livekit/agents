@@ -52,10 +52,10 @@ pub fn records(
 ) -> Vec<LogRecord> {
     let job = JobKey(report.job_id.clone());
     let mut out = Vec::new();
-    let identity = common::ConversationIdentity::voice(thread);
+    let conversation = common::ConversationAttributes::voice(thread);
     let mut push = |decl: &dyn Decl, at: u64, error: bool| {
         let mut record = decl.log(at, error, &job);
-        identity.write(&mut record.attributes);
+        conversation.write(&mut record.attributes);
         out.push(record);
     };
 
