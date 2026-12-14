@@ -183,8 +183,8 @@ impl host::TelemetryContext {
         }
     }
 
-    pub fn attributes(&self) -> spans::common::ConversationIdentity {
-        spans::common::ConversationIdentity::new(self.thread.as_deref())
+    pub fn attributes(&self) -> spans::common::ConversationAttributes {
+        spans::common::ConversationAttributes::new(self.thread.as_deref())
     }
 }
 

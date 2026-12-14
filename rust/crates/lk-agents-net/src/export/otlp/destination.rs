@@ -228,7 +228,7 @@ impl State {
     pub fn configure_app(&mut self, mut config: Option<AppConfig>, now: u64) {
         // Process metadata cannot supply conversation fields for either destination.
         if let Some(app) = &mut config {
-            app.metadata.retain(|(key, _)| !common::ConversationIdentity::is_key(key.as_ref()));
+            app.metadata.retain(|(key, _)| !common::ConversationAttributes::is_key(key.as_ref()));
         }
         let next = config.map(|config| AppDestination {
             metrics: Aggregator::new(config.temporality, now),
