@@ -416,30 +416,6 @@ async fn capture_after_kept_job(listener: tokio::net::TcpListener) -> Vec<String
     reply.jobs.into_iter().map(|job| from_proto(job).unwrap().job.id).collect()
 }
 
-// Token mode: a second reload comes while the kept job still waits for its new token, so no job
-// process has it yet. Catches a capture that names only the launched jobs: the CLI then restarts
-// the worker with no job, and the call is lost.
-#[tokio::test]
-async fn a_capture_during_a_reload_names_the_jobs_that_wait_to_resume() {
-    let server = Arc::new(ExpiredTokenServer {
-        updated: lk_agents_net::signal::Shared::new(false),
-        reloaded: Mutex::default(),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let peer = tokio::spawn(capture_after_kept_job(listener));
-    let served = serve_dev_channel(
-        addr,
-        "test".into(),
-        "wss://sfu".into(),
-        String::new(),
-        String::new(),
-        server,
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(5), served).await.unwrap().unwrap();
-    assert_eq!(peer.await.unwrap(), ["AJ_kept"]);
-}
-
 /// A fake server whose reload fails, as when a job process does not start.
 struct FailedReloadServer;
 

@@ -835,9 +835,9 @@ impl Worker {
             return;
         }
         // Forget the requests whose askers stopped waiting.
-        self.job_token_requests.retain(|_, reply| !reply.is_closed());
+        self.job_token_requests.retain(|_, (_, reply)| !reply.is_closed());
         let request_id = shortuuid("JT_");
-        self.job_token_requests.insert(request_id.clone(), reply);
+        self.job_token_requests.insert(request_id.clone(), (job_id.clone(), reply));
         let request = pb::CreateJobTokenRequest { request_id, job_id, claims };
         self.queue(wrap(pb::worker_message::Message::CreateJobToken(request)), outbox);
     }
@@ -862,8 +862,18 @@ impl Worker {
 
     /// The server's answer to a job token request.
     fn on_job_token(&mut self, response: pb::CreateJobTokenResponse) {
-        let Some(reply) = self.job_token_requests.remove(&response.request_id) else { return };
-        let result = if response.error.is_empty() {
+        let Some((job_id, reply)) = self.job_token_requests.remove(&response.request_id) else {
+            return;
+        };
+        // A kept job that the server terminated while it waited for this token must not launch.
+        let terminated = self.migrating.get(&job_id) == Some(&true);
+        if terminated || !response.error.is_empty() {
+            // The job is not adopted, so forget it here.
+            self.migrating.remove(&job_id);
+        }
+        let result = if terminated {
+            Err(ApiError::new(ErrorKind::Auth, "the LiveKit server terminated the job"))
+        } else if response.error.is_empty() {
             Ok(JobToken { token: response.token, expires_at: response.expires_at })
         } else {
             let error = format!("the LiveKit server refused the job token: {}", response.error);

@@ -225,6 +225,8 @@ pub struct ServerCallbacks {
     pools: PoolFactory,
     /// The job processes once the host started them; `None` when the server runs no jobs.
     pool: Arc<tokio::sync::SetOnce<Option<Arc<dyn JobPool>>>>,
+    /// The kept jobs of a reload whose restore has not settled: no job process has them yet.
+    resuming: Arc<Mutex<Vec<RunningJobInfo>>>,
     /// The user gave a `load_fnc` the worker may call (not on Cloud).
     user_load: bool,
     /// The server has a voice door.
@@ -238,6 +240,7 @@ impl ServerCallbacks {
             proxy,
             pools,
             pool: Arc::default(),
+            resuming: Arc::default(),
             user_load: true,
             has_rtc: false,
             mounted: Mounted::default(),
@@ -311,8 +314,16 @@ impl ServerCallbacks {
         }
     }
 
+    /// The jobs on a job process, and the kept jobs of a reload that still wait for one. A
+    /// capture for the next reload must name both, or that reload drops the jobs that wait.
     pub(crate) fn active_jobs(&self) -> Vec<RunningJobInfo> {
-        self.pool().map(|pool| pool.active_jobs()).unwrap_or_default()
+        let mut jobs = self.pool().map(|pool| pool.active_jobs()).unwrap_or_default();
+        for info in self.resuming.lock().iter() {
+            if !jobs.iter().any(|job| job.job.id == info.job.id) {
+                jobs.push(info.clone());
+            }
+        }
+        jobs
     }
 
     pub(crate) async fn join_jobs(&self) {
@@ -329,25 +340,39 @@ impl ServerCallbacks {
         }
     }
 
-    /// Jobs kept from before a reload, launched once the job processes started.
-    /// `launched` hears of each job once its process took it.
-    pub(crate) async fn reload(
+    /// Jobs kept from before a reload, launched once the job processes started. `renew` gives
+    /// each job what it needs to launch (token mode: a new join token), or `None` for a job that
+    /// must not resume. `launched` hears of each job once its process took it.
+    ///
+    /// Each job goes through `renew` and its launch before the next one starts, and leaves
+    /// `active_jobs` as a waiting job when its own restore settles.
+    pub(crate) async fn reload<R>(
         &self,
         jobs: Vec<RunningJobInfo>,
+        renew: impl Fn(RunningJobInfo) -> R,
         launched: impl Fn(RunningJobInfo),
-    ) -> Result<(), WorkerError> {
+    ) -> Result<(), WorkerError>
+    where
+        R: Future<Output = Option<RunningJobInfo>>,
+    {
+        *self.resuming.lock() = jobs.clone();
         let Some(pool) = self.pool.wait().await.clone() else {
+            self.resuming.lock().clear();
             return Err(WorkerError::Failed("a server with no rtc_session runs no job".into()));
         };
         for info in jobs {
-            log::info!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(); "reloading job");
-            // One job that fails to launch must not stop the jobs after it.
-            match pool.launch(info.clone()).await {
-                Ok(()) => launched(info),
-                Err(error) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), error:% = error; "cannot reload job")
+            let id = info.job.id.clone();
+            if let Some(info) = renew(info).await {
+                log::info!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(); "reloading job");
+                // One job that fails to launch must not stop the jobs after it.
+                match pool.launch(info.clone()).await {
+                    Ok(()) => launched(info),
+                    Err(error) => {
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(), error:% = error; "cannot reload job")
+                    }
                 }
             }
+            self.resuming.lock().retain(|waiting| waiting.job.id != id);
         }
         Ok(())
     }
@@ -624,10 +649,28 @@ impl ServerJobs for AgentServerRuntime {
         let token_mode = self.settings().token_mode();
         Box::pin(async move {
             let reload = async move {
-                let jobs = if token_mode { renew_join_tokens(&runtime, jobs).await } else { jobs };
+                // Token mode: once registered, the worker tells the server that the kept jobs
+                // now run on it. The server refuses a job token before that.
+                let worker = if token_mode {
+                    let worker = runtime.registered_worker().await;
+                    if let Some(worker) = &worker
+                        && worker.send(WorkerCommand::MigrateJobs(jobs.clone())).is_err()
+                    {
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, "the worker stopped before the kept jobs were migrated");
+                    }
+                    worker
+                } else {
+                    runtime.worker().await
+                };
+                let renew = async |info| {
+                    if token_mode {
+                        renew_join_token(worker.as_ref(), info).await
+                    } else {
+                        Some(info)
+                    }
+                };
                 // A launched kept job is the worker's like any other: it reports its status,
                 // takes the server's termination, and is re-sent after a reconnect.
-                let worker = runtime.worker().await;
                 let adopt = |info| {
                     if let Some(worker) = &worker
                         && worker.send(WorkerCommand::AdoptJob(Box::new(info))).is_err()
@@ -635,7 +678,7 @@ impl ServerJobs for AgentServerRuntime {
                         log::debug!(target: lk_agents_abi::LOG_TARGET, "the worker stopped before a kept job was adopted");
                     }
                 };
-                host.reload(jobs, adopt).await
+                host.reload(jobs, renew, adopt).await
             };
             self.spawner.run(reload).await
         })
@@ -646,38 +689,29 @@ impl ServerJobs for AgentServerRuntime {
     }
 }
 
-/// Token mode: gets a new join token for each kept job of a reload. There is no key to extend
-/// the old one. Once registered, the worker tells the server that the kept jobs now run on it,
-/// then asks for each job's token with the claims of its old one. A job the server refuses ends
-/// with a warning: a self-hosted server, for example, keeps no job across a worker restart.
-async fn renew_join_tokens(
-    runtime: &server::ServerRuntime,
-    jobs: Vec<RunningJobInfo>,
-) -> Vec<RunningJobInfo> {
-    let worker = runtime.registered_worker().await;
-    if let Some(worker) = &worker
-        && worker.send(WorkerCommand::MigrateJobs(jobs.clone())).is_err()
-    {
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "the worker stopped before the kept jobs were migrated");
-    }
-    let mut kept = Vec::new();
-    for mut info in jobs {
-        let token = match (&worker, job_token::reload_claims(&info.token)) {
-            (Some(worker), Ok(claims)) => worker.create_job_token(&info.job.id, &claims).await,
-            (None, _) => Err(ApiError::new(ErrorKind::Connection, "the worker is not registered")),
-            (_, Err(error)) => Err(error),
-        };
-        match token {
-            Ok(token) => {
-                info.token = token.token;
-                kept.push(info);
-            }
-            Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), error:% = error; "job ended on reload. reload is only supported when LiveKit API key and secret are defined")
-            }
+/// Token mode: gets a new join token for a kept job of a reload, with the claims of its old
+/// one. There is no key to extend the old one. `None` for a job that does not resume, with a
+/// warning: the server terminated it, or refuses the token (a self-hosted server, for example,
+/// keeps no job across a worker restart).
+async fn renew_join_token(
+    worker: Option<&crate::WorkerClient>,
+    mut info: RunningJobInfo,
+) -> Option<RunningJobInfo> {
+    let token = match (worker, job_token::reload_claims(&info.token)) {
+        (Some(worker), Ok(claims)) => worker.create_job_token(&info.job.id, &claims).await,
+        (None, _) => Err(ApiError::new(ErrorKind::Connection, "the worker is not registered")),
+        (_, Err(error)) => Err(error),
+    };
+    match token {
+        Ok(token) => {
+            info.token = token.token;
+            Some(info)
+        }
+        Err(error) => {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), error:% = error; "job ended on reload. reload is only supported when LiveKit API key and secret are defined");
+            None
         }
     }
-    kept
 }
 
 #[cfg(test)]

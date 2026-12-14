@@ -141,6 +141,25 @@ fn options() -> ServerStart {
     }
 }
 
+fn kept(id: &str) -> RunningJobInfo {
+    RunningJobInfo {
+        accept_arguments: Default::default(),
+        job: livekit_protocol::Job { id: id.into(), ..Default::default() },
+        url: String::new(),
+        token: String::new(),
+        worker_id: String::new(),
+        fake_job: false,
+        received_at: None,
+        accepted_at: None,
+        assigned_at: None,
+        launched_at: 0.0,
+    }
+}
+
+fn ids(jobs: Vec<RunningJobInfo>) -> Vec<String> {
+    jobs.into_iter().map(|info| info.job.id).collect()
+}
+
 // A reload of two kept jobs where the first fails to launch. Catches a reload that stops at the
 // failure, so the jobs after it never resume, or one that reports the failed job as launched.
 #[tokio::test]
@@ -153,23 +172,63 @@ async fn a_kept_job_that_fails_to_launch_does_not_stop_the_jobs_after_it() {
     assert!(futures_util::poll!(&mut run).is_pending());
     tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
 
-    let kept = |id: &str| RunningJobInfo {
-        accept_arguments: Default::default(),
-        job: livekit_protocol::Job { id: id.into(), ..Default::default() },
-        url: String::new(),
-        token: String::new(),
-        worker_id: String::new(),
-        fake_job: false,
-        received_at: None,
-        accepted_at: None,
-        assigned_at: None,
-        launched_at: 0.0,
-    };
     let launched = parking_lot::Mutex::new(Vec::new());
-    let reload = callbacks
-        .reload(vec![kept("AJ_fails"), kept("AJ_ok")], |info| launched.lock().push(info.job.id));
+    let reload = callbacks.reload(
+        vec![kept("AJ_fails"), kept("AJ_ok")],
+        |info| async move { Some(info) },
+        |info| launched.lock().push(info.job.id),
+    );
     tokio::time::timeout(Duration::from_secs(1), reload).await.unwrap().unwrap();
     assert_eq!(*launched.lock(), ["AJ_ok"]);
+    assert!(callbacks.active_jobs().is_empty());
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
+}
+
+// A reload of three kept jobs: the server refuses the first, the second launches, and the third
+// still waits for its join token. The capture for the next reload comes then. Catches a capture
+// without the job that waits (the next reload drops its call), and one that still names a job
+// whose restore has settled (the next reload revives a job that ended).
+#[tokio::test]
+async fn a_capture_during_a_reload_names_only_the_kept_jobs_that_still_wait() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let (asked, release) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let renew = |info: RunningJobInfo| {
+        let (asked, release) = (&asked, &release);
+        async move {
+            match info.job.id.as_str() {
+                "AJ_refused" => None,
+                "AJ_held" => {
+                    asked.notify_one();
+                    release.notified().await;
+                    Some(info)
+                }
+                _ => Some(info),
+            }
+        }
+    };
+    let jobs = vec![kept("AJ_refused"), kept("AJ_ok"), kept("AJ_held")];
+    let reload = callbacks.reload(jobs, renew, |_| {});
+    tokio::pin!(reload);
+    assert!(futures_util::poll!(&mut reload).is_pending());
+    tokio::select! {
+        _ = &mut reload => panic!("the reload ended before the held token"),
+        _ = asked.notified() => {}
+    }
+    // The fake pool reports no job, so `AJ_ok` is not named again after its launch.
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_held"]);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), reload).await.unwrap().unwrap();
+    assert!(callbacks.active_jobs().is_empty());
 
     host.release_close.add_permits(1);
     assert_eq!(runtime.close().await, Ok(()));

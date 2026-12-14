@@ -1038,9 +1038,9 @@ async fn kept_jobs_are_migrated_before_their_token_requests() {
     stop(handle, task).await;
 }
 
-// Token mode: the server terminates a kept job after its migration and before its launch.
-// Catches a termination that is ignored because the job is not active yet: the job then
-// launches and runs a call that has ended.
+// Token mode: the server terminates a kept job that has its join token and is not adopted yet.
+// Catches a termination that is ignored because the job is not active: the job then runs on
+// for a call that has ended.
 #[tokio::test(start_paused = true)]
 async fn a_kept_job_terminated_before_its_launch_ends_when_it_is_adopted() {
     use lk_agents_abi::SpawnerExt as _;
@@ -1089,6 +1089,32 @@ async fn a_kept_job_terminated_before_its_launch_ends_when_it_is_adopted() {
     assert_eq!(ended.expect("the terminated kept job runs on").unwrap(), "AJ_1");
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(terminated.try_recv().is_err(), "a kept job with no termination runs on");
+    stop(handle, task).await;
+}
+
+// Token mode: the server terminates a kept job while its join token request waits for the
+// answer. Catches a token that still reaches the reload: the job then launches and runs its
+// entrypoint for a call that has ended.
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_terminated_before_its_token_gets_no_token() {
+    let (handle, peer, mut sent, task) = registered().await;
+    handle.send(WorkerCommand::MigrateJobs(vec![kept_job()])).unwrap();
+    let asking = ask(&handle, CLAIMS);
+    let request = until_sent(&mut sent, |m| matches!(m.message, Some(Sent::CreateJobToken(_))));
+    let Some(Sent::CreateJobToken(request)) = request.await.message else { unreachable!() };
+    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
+    let termination = server_message::Message::Termination(termination);
+    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    peer.send(answer(&request.request_id, "signed", "")).unwrap();
+    let error = asking.await.unwrap().unwrap_err();
+    assert!(error.message.contains("terminated the job"), "{error}");
+
+    // The termination is spent: a later request for the same job id gets its token.
+    let asking = ask(&handle, CLAIMS);
+    let request = until_sent(&mut sent, |m| matches!(m.message, Some(Sent::CreateJobToken(_))));
+    let Some(Sent::CreateJobToken(request)) = request.await.message else { unreachable!() };
+    peer.send(answer(&request.request_id, "signed", "")).unwrap();
+    assert_eq!(asking.await.unwrap().unwrap().token, "signed");
     stop(handle, task).await;
 }
 

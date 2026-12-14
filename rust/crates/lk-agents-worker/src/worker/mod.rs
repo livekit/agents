@@ -304,9 +304,10 @@ pub struct Worker {
     /// Places the dispatch timeline in unix time.
     wall: WallAnchor,
     /// Token mode: the job token requests the server has not answered yet, by request id.
-    job_token_requests: HashMap<String, oneshot::Sender<Result<JobToken, ApiError>>>,
+    job_token_requests: HashMap<String, (JobId, oneshot::Sender<Result<JobToken, ApiError>>)>,
     /// Kept jobs of a reload that are migrated but not yet adopted. `true`: the server terminated
-    /// the job in that time, so it ends when it is adopted.
+    /// the job in that time. It then gets no join token, so it does not launch; one that already
+    /// has its token ends when it is adopted.
     migrating: HashMap<JobId, bool>,
 }
 
