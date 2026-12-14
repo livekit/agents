@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use lk_agents_abi::telemetry::decl::json;
+use lk_agents_abi::telemetry::decl::{Attrs, json};
 use lk_agents_abi::telemetry::host::{EndedSpan, HostSpan as _, StatusCode};
 use lk_agents_abi::telemetry::record::{
     EventRecord, JobKey, Key, KeyValues, Record, SpanContext, SpanKind, SpanRecord, Status,
 };
+use lk_agents_abi::telemetry::spans::common::ThreadIdentity;
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -44,19 +45,22 @@ impl HostSpan {
         start_time: Option<u64>,
         ids: Option<SpanContext>,
         job: Option<String>,
+        thread: Option<String>,
     ) -> Self {
         let parent = parent.and_then(SpanContext::valid);
         let context = match ids.and_then(SpanContext::valid) {
             Some(ids) => ids,
             None => tracer.root().continuing(parent).child_context(),
         };
+        let mut attributes = KeyValues::new();
+        ThreadIdentity::new(thread.as_deref()).write(&mut attributes);
         let open = Open {
             name,
             scope,
             kind: kind.unwrap_or_default(),
             parent: parent.map(|p| p.span_id),
             start: start_time.unwrap_or_else(|| tracer.now_nanos()),
-            attributes: KeyValues::new(),
+            attributes,
             events: Vec::new(),
             status: Status::Unset,
         };
@@ -65,7 +69,7 @@ impl HostSpan {
 }
 
 /// Records a span the application's OpenTelemetry SDK ended, as its host span would have.
-pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>) {
+pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>, thread: Option<String>) {
     let Some(ids) = span.context else { return };
     let host = HostSpan::open(
         tracer,
@@ -76,6 +80,7 @@ pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>) {
         span.start_time,
         Some(ids),
         job,
+        thread,
     );
     for (key, value) in span.attributes {
         host.set_attribute(key, value);
@@ -99,8 +104,9 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
         start_time: Option<u64>,
         ids: Option<SpanContext>,
         job: Option<String>,
+        thread: Option<String>,
     ) -> Self {
-        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, job)
+        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, job, thread)
     }
 
     fn context(&self) -> SpanContext {
@@ -112,6 +118,9 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     }
 
     fn set_attribute(&self, key: String, value: Value) {
+        if ThreadIdentity::is_key(&key) {
+            return;
+        }
         let Some(value) = json(&value) else { return };
         if let Some(open) = self.open.lock().as_mut() {
             match open.attributes.iter_mut().find(|(k, _)| *k == key) {

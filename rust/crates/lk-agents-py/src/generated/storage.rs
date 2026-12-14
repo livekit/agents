@@ -494,6 +494,7 @@ impl CoreContextStores {
 // Declared in rust/crates/lk-agents-abi/src/storage/context.rs.
 type CoreContextActivationImpl =
     <crate::generated::implementations::Selected as super::Implementations>::ContextActivation;
+type ContextActivationResolvedThreadIdOutput = ::std::option::Option<::std::string::String>;
 
 fn _extract_context_activation_save_revision(
     obj: &Bound<'_, PyAny>,
@@ -530,6 +531,17 @@ impl CoreContextActivation {
             .transpose()?;
         let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::new(scopes, routing_state, read_only)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreContextActivation(::std::sync::Arc::new(out)))
+    }
+
+    /// The partition opened by storage. In-memory activations have no thread.
+    #[getter]
+    fn resolved_thread_id(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<ContextActivationResolvedThreadIdOutput> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::resolved_thread_id(&self.0));
+        ::pyo3::PyResult::Ok(out)
     }
 
     /// Check manifests before restoring values or accepting defaults for absent fields.

@@ -80,13 +80,17 @@ impl RunStream {
     pub(crate) fn bind(
         &self,
         resources: Arc<RunResources>,
-        build: impl FnOnce() -> Result<Box<dyn Input>, Invalid>,
+        build: impl FnOnce(Option<&str>) -> Result<Box<dyn Input>, Invalid>,
     ) -> Result<(), Invalid> {
         let spawner = (self.0.env.spawner)().map_err(|e| Invalid(e.to_string()))?;
         self.0.policy.lock().attach().map_err(|e| Invalid(e.to_string()))?;
         let _ = self.0.spawner.set(spawner);
-        let _ = self.0.resources.set(resources);
-        match build() {
+        let resources = self.0.resources.get_or_init(|| resources);
+        let input = resources
+            .telemetry_thread()
+            .map_err(|error| Invalid(error.to_string()))
+            .and_then(|thread| build(thread.as_deref()));
+        match input {
             Ok(input) => {
                 let usage = input.usage();
                 let retired = self.0.usage.lock().replace(usage);
@@ -104,6 +108,10 @@ impl RunStream {
 }
 
 impl Inner {
+    fn telemetry_thread(&self) -> Option<String> {
+        self.resources.get()?.telemetry_thread().ok().flatten()
+    }
+
     fn fail_outputs(&self) {
         let pending = std::mem::take(&mut *self.exact_outputs.lock());
         for (_, done) in pending {
@@ -135,7 +143,7 @@ impl Inner {
                     inner.env.clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                 let closed = source.close(deadline).await;
                 if !matches!(closed, lk_agents_abi::Closed::Clean) {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "the run's source cleanup missed its deadline: {closed:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = inner.telemetry_thread().as_deref(); "the run's source cleanup missed its deadline: {closed:?}");
                 }
             }
             let cleanup = match inner.resources.get() {
@@ -237,7 +245,7 @@ impl Inner {
                     }
                 }
                 Ok(Some(Message::Incomplete(pending))) => {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "the run's cleanup missed its deadline: {pending:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = self.telemetry_thread().as_deref(); "the run's cleanup missed its deadline: {pending:?}");
                 }
                 other => {
                     drop(input);
@@ -346,10 +354,11 @@ impl stream::RunStream for RunStream {
         })
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
+        let thread = self.0.telemetry_thread();
         let closing = <Self as stream::RunStream>::aclose(self);
         Box::pin(async move {
             if let Err(error) = closing.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed stream could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = thread.as_deref(); "the failed stream could not close: {error}");
             }
         })
     }

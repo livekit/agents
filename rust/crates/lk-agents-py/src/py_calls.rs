@@ -38,7 +38,7 @@ pub mod interfaces {
     /// The host's current OpenTelemetry span, read at an entry and activated for a call.
     #[lk_agents_host_derive::host(interface(
         module = "livekit.agents.telemetry",
-        attrs(_activate, _current)
+        attrs(_activate, _current, _current_thread_id)
     ))]
     pub struct TelemetryModule;
 
@@ -571,7 +571,7 @@ impl Called {
 static ACTIVATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CURRENT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-/// `livekit.agents.telemetry`'s `_activate` or `_current`, resolved once.
+/// A hook on `livekit.agents.telemetry`, resolved once.
 fn telemetry_hook<'py>(
     py: Python<'py>,
     slot: &'static PyOnceLock<Py<PyAny>>,
@@ -686,11 +686,18 @@ pub fn entered() -> lk_agents_abi::invoke::CallContext {
     lk_agents_abi::invoke::CallContext { host_context, ..Default::default() }
 }
 
-/// The caller's span and job at a `_core` call's entry, recording to the process tracer: the
-/// requests the call makes carry that job's identity.
+/// Carry the caller's span, job and resolved thread into native requests.
 pub fn entry_cx() -> PyResult<telemetry::Cx> {
-    let (caller, job) = Python::attach(|py| Ok::<_, PyErr>((current_span(py), current_job(py)?)))?;
-    Ok(lk_agents_runtime::telemetry::tracer().root().continuing(caller).with_job(job))
+    static THREAD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    Python::attach(|py| {
+        let current = telemetry_hook(py, &THREAD, access::TelemetryModule::_current_thread_id)?;
+        let thread = current.call0()?.extract::<Option<String>>()?;
+        Ok(lk_agents_runtime::telemetry::tracer()
+            .root()
+            .continuing(current_span(py))
+            .with_job(current_job(py)?)
+            .with_thread(thread.as_deref()))
+    })
 }
 
 /// The job of the calling context: its `JobContext`'s run, once that run started its trace.

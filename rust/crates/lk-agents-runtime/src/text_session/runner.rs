@@ -307,11 +307,8 @@ impl TextSessionRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        use lk_agents_abi::agent::resources::RunResources as _;
-        let thread = resources.thread_id().map_err(|error| Invalid(error.to_string()))?;
-        stream.bind(resources, || {
-            let updates =
-                self.run_with_output(request, Some(stream.output()), thread.as_deref())?;
+        stream.bind(resources, |thread| {
+            let updates = self.run_with_output(request, Some(stream.output()), thread)?;
             let control =
                 self.control.lock().as_ref().cloned().expect("started session owns control");
             Ok(Box::new(crate::run_stream::input::Session {
@@ -463,6 +460,7 @@ fn start(
     for lost in std::mem::take(&mut session.lost_tools) {
         log::warn!(
             target: lk_agents_abi::LOG_TARGET,
+            thread_id = thread;
             "tool `{}` (call {}) of agent `{}` was running when its worker stopped; its outcome \
              is unknown (it may have taken effect), it is recorded as an internal error and is \
              not run again",

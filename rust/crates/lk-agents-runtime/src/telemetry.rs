@@ -233,8 +233,8 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
         Ok(())
     }
 
-    fn _core_telemetry_export(span: EndedSpan, job: Option<String>) {
-        lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, job);
+    fn _core_telemetry_export(span: EndedSpan, job: Option<String>, thread: Option<String>) {
+        lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, job, thread);
     }
 
     fn _core_set_capture_content(enabled: bool) {

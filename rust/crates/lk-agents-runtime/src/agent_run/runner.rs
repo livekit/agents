@@ -68,11 +68,9 @@ impl AgentRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        use lk_agents_abi::agent::resources::RunResources as _;
-        let thread = resources.thread_id().map_err(|error| Invalid(error.to_string()))?;
-        stream.bind(resources, || {
+        stream.bind(resources, |thread| {
             let invocation = request.invocation_id.clone();
-            let updates = self.start(request, Some(stream.output()), thread.as_deref())?;
+            let updates = self.start(request, Some(stream.output()), thread)?;
             let usage = updates.run.usage();
             Ok(Box::new(crate::run_stream::input::Direct {
                 source: Box::new(updates),

@@ -69,7 +69,7 @@ class TextSession(Generic[Context_T, Output_T]):
                 hooks = (
                     replace(hooks, store=context.store)
                     if hooks is not None
-                    else RunHooks(store=context.store, thread=context.store._thread)
+                    else RunHooks(store=context.store)
                 )
             resources: _core._core_RunResources | None = None
             try:

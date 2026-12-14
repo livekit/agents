@@ -22,6 +22,7 @@ pub struct RunResources(Arc<Inner>);
 
 struct Inner {
     env: ProcessEnv,
+    caller_thread: Option<String>,
     lifecycle: Mutex<OwnerLifecycle>,
     plan: StoragePlan,
     inputs: Mutex<Option<Inputs>>,
@@ -60,6 +61,14 @@ struct Hydration {
 }
 
 impl Inner {
+    fn telemetry_thread(&self) -> Option<String> {
+        self.opened
+            .get()
+            .and_then(|opened| opened.activation.as_ref())
+            .and_then(ContextStore::resolved_thread_id)
+            .or_else(|| self.caller_thread.clone())
+    }
+
     async fn acquire(&self) -> Outcome {
         let inputs = self.inputs.lock().take().ok_or(ResourceError::Closed)?;
         let mut acquired = Opened::default();
@@ -130,12 +139,12 @@ impl Inner {
         };
         for binding in bindings {
             if let Err(error) = binding.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.telemetry_thread().as_deref(); "the session binding could not release: {error}");
             }
         }
         for view in views {
             if let Err(error) = view.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.telemetry_thread().as_deref(); "the run's context hydration could not release: {error}");
             }
         }
     }
@@ -213,6 +222,12 @@ impl Drop for RunResources {
 }
 
 impl RunResources {
+    /// A borrowed activation can carry a thread even when the run has no delegation grant.
+    pub(crate) fn telemetry_thread(&self) -> Result<Option<String>, ResourceError> {
+        self.0.ready()?;
+        Ok(self.0.telemetry_thread())
+    }
+
     pub(crate) async fn settle_session(&self, success: bool) -> Outcome {
         if let Some(activation) = self.0.opened.get().and_then(|opened| opened.activation.as_ref())
         {
@@ -255,12 +270,14 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         activation: Option<ContextStore>,
         partition_key: String,
         toolsets: Vec<Arc<dyn ToolsetHooks>>,
+        cx: lk_agents_abi::telemetry::Cx,
     ) -> Result<Self, ResourceError> {
         let plan = StoragePlan::new(namespace.is_some(), thread_id.is_some(), activation.is_some())
             .ok_or(ResourceError::ThreadStorage)?;
         let ((started_tx, started), (closed_tx, closed)) = (signal::once(), signal::once());
         Ok(Self(Arc::new(Inner {
             env: env.clone(),
+            caller_thread: cx.thread().map(str::to_owned),
             lifecycle: Mutex::default(),
             plan,
             inputs: Mutex::new(Some(Inputs { namespace, thread_id, activation, partition_key })),
@@ -323,7 +340,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         if let Some(view) = retired
             && let Err(error) = view.release()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.0.telemetry_thread().as_deref(); "the run's context hydration could not release: {error}");
         }
     }
 
@@ -340,7 +357,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         if let Some(view) = retired
             && let Err(error) = view.release()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.0.telemetry_thread().as_deref(); "the session binding could not release: {error}");
         }
     }
 
@@ -350,10 +367,11 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         Box::pin(async move { wait(&inner.closed).await })
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
+        let thread = self.0.telemetry_thread();
         let closed = self.aclose();
         Box::pin(async move {
             if let Err(error) = closed.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed run's resources could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = thread.as_deref(); "the failed run's resources could not close: {error}");
             }
         })
     }

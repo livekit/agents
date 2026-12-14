@@ -42,6 +42,10 @@ pub struct ThreadIdentity {
 }
 
 impl ThreadIdentity {
+    pub fn is_key(key: &str) -> bool {
+        matches!(key, "thread_id" | "lk.thread_id")
+    }
+
     pub fn new(thread: Option<&str>) -> Self {
         Self { lk_thread_id: thread.map(str::to_owned), thread_id: thread.map(str::to_owned) }
     }

@@ -54,8 +54,10 @@ impl Input for Fake {
 }
 async fn owner(held: bool) -> (RunStream, Arc<RunResources>, Arc<State>, mpsc::Sender<Message>) {
     let env = ProcessEnv::current_runtime();
-    let resources =
-        Arc::new(RunResources::new(&env, None, None, None, "agent".into(), vec![]).unwrap());
+    let resources = Arc::new(
+        RunResources::new(&env, None, None, None, "agent".into(), vec![], env.tracer.root())
+            .unwrap(),
+    );
     resources.open().unwrap().await.unwrap();
     let stream = RunStream::new(&env);
     stream.enter().unwrap();
@@ -70,7 +72,7 @@ async fn owner(held: bool) -> (RunStream, Arc<RunResources>, Arc<State>, mpsc::S
     });
     let (send, messages) = mpsc::channel(8);
     stream
-        .bind(resources.clone(), || Ok(Box::new(Fake { state: state.clone(), messages })))
+        .bind(resources.clone(), |_| Ok(Box::new(Fake { state: state.clone(), messages })))
         .unwrap();
     (stream, resources, state, send)
 }
@@ -268,8 +270,10 @@ async fn a_hung_resource_close_is_bounded_by_the_teardown_deadline() {
     let env = ProcessEnv::current_runtime();
     let lifetime = Arc::new(crate::toolsets::lifetime::Lifetime::new(&env));
     let hooks = vec![Arc::new(HungClose(lifetime)) as _];
-    let resources =
-        Arc::new(RunResources::new(&env, None, None, None, "agent".into(), hooks).unwrap());
+    let resources = Arc::new(
+        RunResources::new(&env, None, None, None, "agent".into(), hooks, env.tracer.root())
+            .unwrap(),
+    );
     resources.open().unwrap().await.unwrap();
     let stream = RunStream::new(&env);
     stream.enter().unwrap();
@@ -283,7 +287,7 @@ async fn a_hung_resource_close_is_bounded_by_the_teardown_deadline() {
         deliveries: Mutex::default(),
         usage: lk_agents_net::signal::signal(Usage::default()).0,
     });
-    stream.bind(resources, || Ok(Box::new(Fake { state, messages }))).unwrap();
+    stream.bind(resources, |_| Ok(Box::new(Fake { state, messages }))).unwrap();
     let limit = lk_agents_abi::HOST_TEARDOWN_TIMEOUT * 3;
     let closed = tokio::time::timeout(limit, stream.aclose()).await;
     assert!(matches!(closed, Ok(Err(_))), "the close outlived its deadline: {closed:?}");

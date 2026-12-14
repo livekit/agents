@@ -132,17 +132,16 @@ def current_thread_id() -> str | None:
     binding = _BindingContextVar.get(None)
     if isinstance(binding, _VoiceBinding):
         store = binding.session._store
-        thread = store._thread if store is not None else None
     elif binding is not None:
         store = binding.hooks.store if binding.hooks is not None else None
         store = store or binding._store
-        thread = store._thread if store is not None else None
     else:
         hooks = _run_hooks.get()
-        thread = hooks.thread if hooks is not None else None
-    if thread is None and (job := get_job_context(required=False)) is not None:
-        thread = job.thread
-    return thread.id if thread is not None else None
+        store = hooks.store if hooks is not None else None
+    if store is not None and (thread_id := store._activation.resolved_thread_id):
+        return thread_id
+    job = get_job_context(required=False)
+    return job.thread.id if job is not None and job.thread is not None else None
 
 
 def door_hooks() -> RunHooks | None:

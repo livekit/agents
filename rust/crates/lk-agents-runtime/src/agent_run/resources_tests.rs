@@ -77,8 +77,8 @@ impl ToolsetHooks for Hooks {
 }
 
 fn resources(hooks: Vec<Arc<dyn ToolsetHooks>>) -> RunResources {
-    RunResources::new(&ProcessEnv::current_runtime(), None, None, None, "agent".into(), hooks)
-        .unwrap()
+    let env = ProcessEnv::current_runtime();
+    RunResources::new(&env, None, None, None, "agent".into(), hooks, env.tracer.root()).unwrap()
 }
 
 struct Hydrated {
@@ -159,6 +159,22 @@ async fn borrowed_thread_and_context_remain_usable_after_the_request() {
     )
     .await
     .unwrap();
+    let bound = RunResources::new(
+        &env,
+        None,
+        None,
+        Some(activation.clone()),
+        "agent".into(),
+        vec![],
+        env.tracer.root().with_thread(Some("caller")),
+    )
+    .unwrap();
+    bound.open().unwrap().await.unwrap();
+    assert_eq!(bound.telemetry_thread().unwrap().as_ref(), Some(&info.thread_id));
+    assert!(bound.thread_id().unwrap().is_none());
+    assert!(bound.namespace().unwrap().is_none());
+    bound.aclose().await.unwrap();
+
     let owner = RunResources::new(
         &env,
         Some(namespace.clone()),
@@ -166,6 +182,7 @@ async fn borrowed_thread_and_context_remain_usable_after_the_request() {
         Some(activation.clone()),
         "agent".into(),
         vec![],
+        env.tracer.root(),
     )
     .unwrap();
     owner.open().unwrap().await.unwrap();
@@ -192,6 +209,7 @@ async fn a_new_context_over_borrowed_storage_ends_only_that_context() {
         None,
         "agent".into(),
         vec![],
+        env.tracer.root(),
     )
     .unwrap();
     owner.open().unwrap().await.unwrap();

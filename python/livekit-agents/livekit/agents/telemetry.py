@@ -91,12 +91,10 @@ def _job_id() -> str | None:
     return job.job.id if job is not None else None
 
 
-def _set_thread(span: trace.Span) -> None:
+def _current_thread_id() -> str | None:
     from .voice.agent_run import current_thread_id
 
-    if thread_id := current_thread_id():
-        span.set_attribute(semconv.LK_THREAD_ID, thread_id)
-        span.set_attribute(semconv.THREAD_ID, thread_id)
+    return current_thread_id()
 
 
 class _Span(_facades._Span):
@@ -144,11 +142,11 @@ class _Tracer(trace.Tracer):
             kind=kind,
             start_time=start_time,
             job=_job_id(),
+            thread=_current_thread_id(),
         )
         span = _Span(core)
         if attributes:
             span.set_attributes(attributes)
-        _set_thread(span)
         return span
 
     @_agnosticcontextmanager
@@ -188,13 +186,27 @@ def _bridge() -> Any:
     from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
     class Bridge(SpanProcessor):
+        def __init__(self) -> None:
+            # A span can end in another task, after its job or turn has exited.
+            self._owners: dict[tuple[int, int], tuple[str | None, str | None]] = {}
+
         def on_start(
             self, span: trace.Span, parent_context: otel_context.Context | None = None
         ) -> None:
-            _set_thread(span)
+            job, thread = _job_id(), _current_thread_id()
+            if job or thread:
+                context = span.get_span_context()
+                self._owners[context.trace_id, context.span_id] = (job, thread)
+            if thread:
+                span.set_attribute(semconv.LK_THREAD_ID, thread)
+                span.set_attribute(semconv.THREAD_ID, thread)
 
         def on_end(self, span: ReadableSpan) -> None:
-            _core._core_telemetry_export(span, job=_job_id())
+            context = span.get_span_context()
+            if context is None:
+                return
+            job, thread = self._owners.pop((context.trace_id, context.span_id), (None, None))
+            _core._core_telemetry_export(span, job=job, thread=thread)
 
     return Bridge()
 

@@ -25,6 +25,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] start_time: Option<u64>,
         #[host(kw, default = None)] ids: Option<SpanContext>,
         #[host(kw, default = None)] job: Option<String>,
+        #[host(kw, default = None)] thread: Option<String>,
     ) -> Self;
 
     #[host(getter)]
@@ -113,7 +114,11 @@ pub trait Telemetry {
     /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
     /// counted on `job`'s sessions.
     #[host(function)]
-    fn _core_telemetry_export(span: EndedSpan, #[host(kw, default = None)] job: Option<String>);
+    fn _core_telemetry_export(
+        span: EndedSpan,
+        #[host(kw, default = None)] job: Option<String>,
+        #[host(kw, default = None)] thread: Option<String>,
+    );
 
     /// Whether model request and response messages and judge explanations are recorded.
     #[host(function, name = "set_capture_content", path = "livekit.agents.telemetry")]
