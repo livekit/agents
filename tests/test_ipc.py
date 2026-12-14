@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing.context import BaseContext
+from pathlib import Path
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,7 @@ import pytest
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
+from livekit.agents.ipc.proc_client import _dump_stack_traces_impl
 from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
 from livekit.agents.voice.events import CloseReason
@@ -1469,3 +1471,25 @@ async def test_job_token_round_trip_through_ipc() -> None:
         (fake_job.job.id, '{"video": {"roomList": true}}'),
         (fake_job.job.id, '{"sha256": "x"}'),
     ]
+
+
+async def test_stack_dump_keeps_a_stack_the_locale_encoding_cannot_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source line with text outside the locale encoding (cp1252 on Windows) is still dumped."""
+    monkeypatch.setenv("LK_DUMP_STACK_TRACES", "1")
+    monkeypatch.setenv("LK_DUMP_DIR", str(tmp_path))
+
+    async def _stuck() -> None:
+        await asyncio.sleep(60)  # こんにちは
+
+    task = asyncio.create_task(_stuck(), name="stuck")
+    await asyncio.sleep(0)  # let the task reach its await
+    try:
+        _dump_stack_traces_impl()
+    finally:
+        await utils.aio.cancel_and_wait(task)
+
+    text = "".join(dump.read_text(encoding="utf-8") for dump in tmp_path.glob("*.stacktrace"))
+    assert "Could not get stack" not in text
+    assert "await asyncio.sleep(60)  # こんにちは" in text
