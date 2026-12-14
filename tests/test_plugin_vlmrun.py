@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -10,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import httpx2 as httpx
 import pytest
+import yarl
+from multidict import CIMultiDict, CIMultiDictProxy
 
 from livekit import rtc
 from livekit.agents import APIError, APIStatusError, llm, utils
@@ -1340,6 +1343,105 @@ async def test_realtime_rejected_upgrade_is_not_retried(status: int) -> None:
         await _until(lambda: errors)
         assert http_session.ws_connect.call_count == 1
         assert [e.recoverable for e in errors] == [False]
+    finally:
+        await sess.aclose()
+
+
+_SENTINEL_KEY = "vlm-SENTINEL-key-0000"
+
+
+def _handshake_error(url: str, headers: dict[str, str], status: int) -> aiohttp.ClientError:
+    info = aiohttp.RequestInfo(
+        yarl.URL(url), "GET", CIMultiDictProxy(CIMultiDict(headers)), yarl.URL(url)
+    )
+    return aiohttp.WSServerHandshakeError(
+        info, (), status=status, message="Invalid response status", headers=CIMultiDict()
+    )
+
+
+class _Records(logging.Handler):
+    def __init__(self, records: list[logging.LogRecord]) -> None:
+        super().__init__()
+        self.records = records
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("status", "on_edge"), [(429, False), (502, False), (503, False), (401, True)]
+)
+async def test_realtime_failed_upgrade_keeps_the_key_out_of_logs_and_errors(
+    status: int, on_edge: bool
+) -> None:
+    # aiohttp's handshake error keeps the request headers, Authorization included, in its repr
+    async def connect(url: str, *, headers: dict[str, str], **kwargs: Any) -> Any:
+        if on_edge and url == "wss://gateway.vlm.run/v1/ws":
+            return _redirect()
+        raise _handshake_error(url, headers, status)
+
+    records: list[logging.LogRecord] = []
+    handler = _Records(records)
+    vlm_logger = logging.getLogger("livekit.plugins.vlmrun")
+    vlm_logger.addHandler(handler)
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=connect)
+    sess = vlmrun.RealtimeModel(
+        api_key=_SENTINEL_KEY,
+        http_session=http_session,
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.1),
+    ).session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(5)
+    finally:
+        await sess.aclose()
+        vlm_logger.removeHandler(handler)
+    formatter = logging.Formatter()
+    logged = [formatter.format(r) + repr(vars(r)) for r in records]
+    shown = [f"{e.error!s} {e.error!r} {vars(e.error)!r}" for e in errors]
+    for secret in (_SENTINEL_KEY, "edge-secret"):
+        assert not [t for t in logged if secret in t], "the key reached a log record"
+        assert not [t for t in shown if secret in t], "the key reached an error event"
+    first = errors[0].error
+    assert isinstance(first, APIStatusError) and first.status_code == status
+    assert [e.recoverable for e in errors] == [True, False]
+    assert records, "the retry was logged"
+
+
+@pytest.mark.virtual_time
+async def test_realtime_reply_waiting_for_the_read_slot_survives_a_dropped_socket() -> None:
+    first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
+    sess, _ = _realtime(first, second)
+    sess.push_video(_frame())
+    try:
+        await _until(lambda: sess._connected.is_set())
+        await asyncio.sleep(10)
+        await sess.generate_reply()
+        waiting = sess.generate_reply(instructions="Say hi.")
+        await asyncio.sleep(0.5)
+        assert not waiting.done(), "the second reply waits for the read slot"
+        first.push_drop()
+        await asyncio.wait_for(waiting, 5)
+        assert [m for m in second.sent if isinstance(m, bytes)], "sent on the reopened session"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_tools_warning_is_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    @llm.function_tool
+    async def lookup() -> str:
+        """Look something up."""
+        return "ok"
+
+    sess, _ = _realtime(_FakeWS(_CREATED))
+    try:
+        with caplog.at_level("WARNING", logger="livekit.plugins.vlmrun"):
+            await sess.update_tools([lookup])
+            await sess.update_tools([lookup])
+        assert sum("do not take tools" in r.message for r in caplog.records) == 1
     finally:
         await sess.aclose()
 

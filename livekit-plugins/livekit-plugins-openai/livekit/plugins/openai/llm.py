@@ -1058,9 +1058,11 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your VLM Run API key, either using the argument or by setting
         the ``VLMRUN_API_KEY`` environment variable.
 
-        Requests time out after 70 s by default, because the gateway allows a model up to 60 s
-        to its first token. Pass ``conn_options`` to ``chat()``, or
-        ``AgentSession(conn_options=...)``, to change it. Every model in ``VLMRunChatModels``
+        Requests time out after 70 s by default, above the 60 s the gateway allows the default
+        model, ``qwen/qwen3.8-27b``, to its first token. The gateway allows ``google/gemini-*``
+        models 120 s, so pass a longer timeout for them: ``conn_options`` to ``chat()``, or
+        ``AgentSession(conn_options=...)``. Under a ``FallbackAdapter``, the adapter's
+        ``attempt_timeout`` applies instead. Every model in ``VLMRunChatModels``
         takes tools except ``qwen/qwen3.5-0.8b``. A ``temperature`` or ``top_p`` the model does
         not take raises ``ValueError``.
 
@@ -1258,8 +1260,10 @@ class LLMStream(_LLMStream):
         await super()._run()
 
 
-# The gateway allows a model up to 60 s to its first token
-# (https://docs.vlm.run/gateway/error-codes), past the framework's 10 s default.
+# Above the 60 s the gateway allows the default model, qwen/qwen3.8-27b, to its first token
+# (https://docs.vlm.run/gateway/error-codes), and past the framework's 10 s default. The
+# gateway allows google/gemini-* models 120 s, so callers pass a longer timeout for them. Under
+# a FallbackAdapter, the adapter's attempt_timeout applies instead.
 _VLMRUN_CONN_OPTIONS = APIConnectOptions(timeout=70.0)
 # supported_parameters on GET https://gateway.vlm.run/openai/models; the gateway answers 400
 _VLMRUN_UNSUPPORTED_SAMPLING: dict[str, tuple[str, ...]] = {
