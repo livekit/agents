@@ -331,6 +331,9 @@ impl Worker {
                 // "safe to ignore" when we do not hold the job.
                 if self.active.iter().any(|j| j.job.id == t.job_id) {
                     self.terminate_job(t.job_id);
+                } else if let Some(terminated) = self.migrating.get_mut(&t.job_id) {
+                    // A kept job of a reload that has not launched yet.
+                    *terminated = true;
                 }
             }
             Some(M::Register(_)) => {}
@@ -849,7 +852,12 @@ impl Worker {
             self.queue(migrate_jobs([&info]), outbox);
         }
         self.dispositions.insert(info.job.id.clone(), JobStatus::JsRunning);
+        let terminated = self.migrating.remove(&info.job.id) == Some(true);
+        let id = info.job.id.clone();
         self.active.push(info);
+        if terminated {
+            self.terminate_job(id);
+        }
     }
 
     /// The server's answer to a job token request.

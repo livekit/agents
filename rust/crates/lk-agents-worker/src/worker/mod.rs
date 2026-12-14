@@ -305,6 +305,9 @@ pub struct Worker {
     wall: WallAnchor,
     /// Token mode: the job token requests the server has not answered yet, by request id.
     job_token_requests: HashMap<String, oneshot::Sender<Result<JobToken, ApiError>>>,
+    /// Kept jobs of a reload that are migrated but not yet adopted. `true`: the server terminated
+    /// the job in that time, so it ends when it is adopted.
+    migrating: HashMap<JobId, bool>,
 }
 
 impl Drop for Worker {
@@ -824,6 +827,7 @@ impl Worker {
             previous_status: None,
 
             job_token_requests: HashMap::new(),
+            migrating: HashMap::new(),
         };
 
         (worker, client)
@@ -978,6 +982,7 @@ impl Worker {
                 self.request_job_token(job_id, claims, reply, outbox)
             }
             WorkerCommand::MigrateJobs(jobs) => {
+                self.migrating.extend(jobs.iter().map(|info| (info.job.id.clone(), false)));
                 if self.conn == ConnState::Registered {
                     self.queue(jobs::migrate_jobs(&jobs), outbox);
                 }

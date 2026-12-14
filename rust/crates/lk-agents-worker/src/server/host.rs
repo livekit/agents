@@ -341,8 +341,13 @@ impl ServerCallbacks {
         };
         for info in jobs {
             log::info!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(); "reloading job");
-            pool.launch(info.clone()).await?;
-            launched(info);
+            // One job that fails to launch must not stop the jobs after it.
+            match pool.launch(info.clone()).await {
+                Ok(()) => launched(info),
+                Err(error) => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), error:% = error; "cannot reload job")
+                }
+            }
         }
         Ok(())
     }

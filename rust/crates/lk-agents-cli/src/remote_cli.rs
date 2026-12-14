@@ -131,6 +131,9 @@ async fn serve_dev_channel(
     // register, and a worker with an expired token registers only after the loop reads the next
     // `Credentials`.
     let mut reload = None;
+    // The kept jobs of a reload that has not ended. A capture must name them too: the next
+    // reload comes before they launch, and they are not yet in `running_jobs`.
+    let mut pending: Vec<RunningJobInfo> = Vec::new();
     loop {
         let message = {
             // `recv` reads a frame in parts, so it stays pinned while the reload ends.
@@ -138,7 +141,14 @@ async fn serve_dev_channel(
             loop {
                 tokio::select! {
                     message = &mut next => break message,
-                    result = finish(&mut reload) => result?,
+                    // A failed reload must not close the channel: the CLI still sends the
+                    // next worker tokens on it.
+                    result = finish(&mut reload) => {
+                        pending.clear();
+                        if let Err(err) = result {
+                            log::error!(target: lk_agents_abi::LOG_TARGET, "cannot reload the kept jobs: {err}");
+                        }
+                    }
                 }
             }
         };
@@ -147,12 +157,19 @@ async fn serve_dev_channel(
             Some(Message::GetRunningJobsResponse(kept)) if !kept.jobs.is_empty() => {
                 let jobs = kept_jobs(kept.jobs, &url, &api_key, &api_secret);
                 if !jobs.is_empty() {
+                    pending = jobs.clone();
                     reload = Some(server.reload_jobs(jobs));
                 }
             }
             // The CLI asks before restarting this process, to resume these jobs after the reload.
             Some(Message::GetRunningJobsRequest(_)) => {
-                let jobs = server.running_jobs().into_iter().map(to_proto).collect();
+                let mut jobs = server.running_jobs();
+                for job in &pending {
+                    if !jobs.iter().any(|running| running.job.id == job.job.id) {
+                        jobs.push(job.clone());
+                    }
+                }
+                let jobs = jobs.into_iter().map(to_proto).collect();
                 let reply = Message::GetRunningJobsResponse(GetRunningAgentJobsResponse { jobs });
                 send(&mut stream, reply).await.map_err(io)?;
             }

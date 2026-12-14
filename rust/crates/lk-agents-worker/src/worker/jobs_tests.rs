@@ -1038,6 +1038,60 @@ async fn kept_jobs_are_migrated_before_their_token_requests() {
     stop(handle, task).await;
 }
 
+// Token mode: the server terminates a kept job after its migration and before its launch.
+// Catches a termination that is ignored because the job is not active yet: the job then
+// launches and runs a call that has ended.
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_terminated_before_its_launch_ends_when_it_is_adopted() {
+    use lk_agents_abi::SpawnerExt as _;
+    struct RecordingHost(tokio::sync::mpsc::UnboundedSender<JobId>);
+    #[async_trait::async_trait]
+    impl WorkerHost for RecordingHost {
+        async fn on_job_request(&self, _: JobRequest) -> JobDecision {
+            std::future::pending().await
+        }
+        async fn launch_job(&self, _: RunningJobInfo) -> HostResult<JobId> {
+            Err(HostError::new("no launch"))
+        }
+        async fn terminate_job(&self, id: JobId) -> HostResult {
+            let _ = self.0.send(id);
+            Ok(())
+        }
+        async fn user_load(&self) -> Option<HostResult<f32>> {
+            Some(Ok(0.0))
+        }
+    }
+    let RuntimeRig { mut runtime, handle, peer, mut sent, .. } = runtime_rig();
+    let (terminate, mut terminated) = tokio::sync::mpsc::unbounded_channel();
+    runtime.host = Arc::new(RecordingHost(terminate));
+    let mut notifications = handle.subscribe();
+    peer.send(register_message("worker")).unwrap();
+    let task =
+        lk_agents_net::task::TokioSpawner::current().spawn(async move { runtime.run().await });
+    while !matches!(notifications.recv().await.unwrap(), WorkerNotification::Registered(_)) {}
+
+    let other = RunningJobInfo {
+        job: protocol::Job { id: "AJ_2".into(), ..Default::default() },
+        ..kept_job()
+    };
+    handle.send(WorkerCommand::MigrateJobs(vec![kept_job(), other.clone()])).unwrap();
+    until_sent(&mut sent, |m| matches!(m.message, Some(Sent::MigrateJob(_)))).await;
+    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
+    let termination = server_message::Message::Termination(termination);
+    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    // The worker reads the termination before the next command.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(terminated.try_recv().is_err(), "the job has no process yet");
+
+    handle.send(WorkerCommand::AdoptJob(Box::new(other))).unwrap();
+    handle.send(WorkerCommand::AdoptJob(Box::new(kept_job()))).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(1), terminated.recv()).await;
+    assert_eq!(ended.expect("the terminated kept job runs on").unwrap(), "AJ_1");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(terminated.try_recv().is_err(), "a kept job with no termination runs on");
+    stop(handle, task).await;
+}
+
 /// A register response from a server that reports `agent_protocol`.
 fn register_on(worker_id: &str, agent_protocol: i32) -> Result<ServerMessage, TransportError> {
     let server_info = protocol::ServerInfo { agent_protocol, ..Default::default() };

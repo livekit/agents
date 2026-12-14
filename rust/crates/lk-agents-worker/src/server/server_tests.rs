@@ -95,8 +95,8 @@ impl JobPool for Pool {
     async fn start(&self) -> Result<(), HostError> {
         Ok(())
     }
-    async fn launch(&self, _: RunningJobInfo) -> Result<(), HostError> {
-        Ok(())
+    async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError> {
+        if info.job.id == "AJ_fails" { Err("the job process did not start".into()) } else { Ok(()) }
     }
     async fn terminate(&self, _: &str) {}
     fn set_target_idle(&self, _: usize) {}
@@ -139,6 +139,41 @@ fn options() -> ServerStart {
         context: Default::default(),
         asyncio_debug: false,
     }
+}
+
+// A reload of two kept jobs where the first fails to launch. Catches a reload that stops at the
+// failure, so the jobs after it never resume, or one that reports the failed job as launched.
+#[tokio::test]
+async fn a_kept_job_that_fails_to_launch_does_not_stop_the_jobs_after_it() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let kept = |id: &str| RunningJobInfo {
+        accept_arguments: Default::default(),
+        job: livekit_protocol::Job { id: id.into(), ..Default::default() },
+        url: String::new(),
+        token: String::new(),
+        worker_id: String::new(),
+        fake_job: false,
+        received_at: None,
+        accepted_at: None,
+        assigned_at: None,
+        launched_at: 0.0,
+    };
+    let launched = parking_lot::Mutex::new(Vec::new());
+    let reload = callbacks
+        .reload(vec![kept("AJ_fails"), kept("AJ_ok")], |info| launched.lock().push(info.job.id));
+    tokio::time::timeout(Duration::from_secs(1), reload).await.unwrap().unwrap();
+    assert_eq!(*launched.lock(), ["AJ_ok"]);
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
 }
 
 #[tokio::test]

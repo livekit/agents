@@ -393,3 +393,88 @@ async fn a_pending_reload_does_not_block_the_next_worker_token() {
     peer.await.unwrap();
     assert_eq!(*server.reloaded.lock(), ["AJ_kept"]);
 }
+
+/// Sends the kept job `AJ_kept`, then asks for the running jobs, as the CLI does at the next
+/// reload. Returns the ids in the answer.
+async fn capture_after_kept_job(listener: tokio::net::TcpListener) -> Vec<String> {
+    let kept = livekit_protocol::agent::RunningAgentJobInfo {
+        job: livekit_protocol::Job { id: "AJ_kept".into(), ..Default::default() }.encode_to_vec(),
+        ..Default::default()
+    };
+    let (mut socket, _) = listener.accept().await.unwrap();
+    recv(&mut socket).await.unwrap().unwrap();
+    recv(&mut socket).await.unwrap().unwrap();
+    let response = livekit_protocol::agent::GetRunningAgentJobsResponse { jobs: vec![kept] };
+    send(&mut socket, Message::GetRunningJobsResponse(response)).await.unwrap();
+    let request = livekit_protocol::agent::GetRunningAgentJobsRequest {};
+    send(&mut socket, Message::GetRunningJobsRequest(request)).await.unwrap();
+    let reply = recv(&mut socket).await.unwrap().unwrap();
+    let Some(Message::GetRunningJobsResponse(reply)) = reply.message else { panic!("{reply:?}") };
+    // Lets the worker register, so the reload ends and the channel closes.
+    let credentials = livekit_protocol::agent::Credentials::default();
+    send(&mut socket, Message::Credentials(credentials)).await.unwrap();
+    reply.jobs.into_iter().map(|job| from_proto(job).unwrap().job.id).collect()
+}
+
+// Token mode: a second reload comes while the kept job still waits for its new token, so no job
+// process has it yet. Catches a capture that names only the launched jobs: the CLI then restarts
+// the worker with no job, and the call is lost.
+#[tokio::test]
+async fn a_capture_during_a_reload_names_the_jobs_that_wait_to_resume() {
+    let server = Arc::new(ExpiredTokenServer {
+        updated: lk_agents_net::signal::Shared::new(false),
+        reloaded: Mutex::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(capture_after_kept_job(listener));
+    let served = serve_dev_channel(
+        addr,
+        "test".into(),
+        "wss://sfu".into(),
+        String::new(),
+        String::new(),
+        server,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), served).await.unwrap().unwrap();
+    assert_eq!(peer.await.unwrap(), ["AJ_kept"]);
+}
+
+/// A fake server whose reload fails, as when a job process does not start.
+struct FailedReloadServer;
+
+impl ServerJobs for FailedReloadServer {
+    fn running_jobs(&self) -> Vec<RunningJobInfo> {
+        Vec::new()
+    }
+    fn reload_jobs(
+        &self,
+        _: Vec<RunningJobInfo>,
+    ) -> lk_agents_abi::BoxFuture<'_, Result<(), lk_agents_abi::worker::ipc_host::WorkerError>>
+    {
+        Box::pin(async {
+            Err(lk_agents_abi::worker::ipc_host::WorkerError::Failed("no job process".into()))
+        })
+    }
+    fn update_token(&self, _: String) {}
+}
+
+// Catches a failed reload that closes the dev channel: the worker runs on, but the CLI can send
+// it no new worker token, so it cannot reconnect after the current one expires.
+#[tokio::test]
+async fn a_failed_reload_keeps_the_dev_channel_open() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(capture_after_kept_job(listener));
+    let served = serve_dev_channel(
+        addr,
+        "test".into(),
+        "wss://sfu".into(),
+        String::new(),
+        String::new(),
+        Arc::new(FailedReloadServer),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), served).await.unwrap().unwrap();
+    // The answer came, so the channel was open after the reload failed.
+    peer.await.unwrap();
+}
