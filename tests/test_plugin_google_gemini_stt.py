@@ -437,7 +437,8 @@ def _live_config(disabled: bool):
     )
 
 
-async def test_manual_activity_wraps_only_nonempty_segments() -> None:
+@pytest.mark.parametrize("framework_flush", [True, False])
+async def test_manual_activity_wraps_only_nonempty_segments(framework_flush: bool) -> None:
     from google.genai import types
 
     ends = asyncio.Queue[None]()
@@ -455,8 +456,11 @@ async def test_manual_activity_wraps_only_nonempty_segments() -> None:
         session.send_realtime_input.side_effect = lambda **kw: (
             ends.put_nowait(None) if "activity_end" in kw else None
         )
-        async with STT(api_key="k", realtime_input_config=_live_config(True)).stream() as stream:
-            assert stream.manual_flush
+        engine = STT(api_key="k", realtime_input_config=_live_config(True))
+        if not framework_flush:
+            engine.capabilities.manual_flush = False
+        async with engine.stream() as stream:
+            assert stream.manual_flush is framework_flush
             stream.flush()
             stream.push_frame(_frame())
             stream.push_frame(_speech_frame())

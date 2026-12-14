@@ -875,8 +875,11 @@ class RecognizeStream(stt.RecognizeStream):
         async with self._client.aio.live.connect(model=self._opts.model, config=config) as session:
             drain_started = asyncio.Event()
             final_required = asyncio.Event()
+            # Custom STT nodes can opt out of framework flushes and still flush explicitly.
+            inputs = config.realtime_input_config
+            detection = inputs.automatic_activity_detection if inputs is not None else None
             activity_ended = (
-                asyncio.Event() if self._vad is not None or self.manual_flush else None
+                asyncio.Event() if detection is not None and detection.disabled else None
             )
 
             async def send() -> None:
