@@ -480,6 +480,7 @@ class RecognizeStream(ABC):
         self._num_channels = num_channels
         self._pushed_sr = 0
         self._resampler: rtc.AudioResampler | None = None
+        self._resampler_channels = 0
 
         self._start_time: float = time.time()
         self._context: BaseModel | None = None
@@ -810,13 +811,15 @@ class RecognizeStream(ABC):
         self._pushed_sr = frame.sample_rate
 
         if self._needed_sr and self._needed_sr != frame.sample_rate:
-            if not self._resampler:
+            # a resampler serves one channel count, and an options update can change it
+            if not self._resampler or self._resampler_channels != frame.num_channels:
                 self._resampler = rtc.AudioResampler(
                     frame.sample_rate,
                     self._needed_sr,
                     num_channels=frame.num_channels,
                     quality=rtc.AudioResamplerQuality.HIGH,
                 )
+                self._resampler_channels = frame.num_channels
 
         if self._resampler:
             frames = self._resampler.push(frame)

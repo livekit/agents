@@ -575,3 +575,25 @@ async def test_mono_stream_mixes_stereo_input_to_mono(input_rate: int) -> None:
         assert sum(f.samples_per_channel for f in frames) == 800
     finally:
         await stream.aclose()
+
+
+async def test_resampler_follows_a_channel_count_update() -> None:
+    """A stream whose channel count changes mid-stream resamples the new frames intact."""
+    stream = _IdleStream(
+        stt=_DummySTT(), conn_options=DEFAULT_API_CONNECT_OPTIONS, sample_rate=16000
+    )
+    try:
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), 2400)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+        _queued_frames(stream)
+
+        stream._num_channels = 2  # as an options update does, e.g. Gladia's `channels`
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {2}
+        assert sum(f.samples_per_channel for f in frames) == 800
+    finally:
+        await stream.aclose()
