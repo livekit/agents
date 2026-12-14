@@ -365,6 +365,8 @@ impl Lease {
     /// Releases without writing anything else but, when given, the `run_ended` event of `run_id`.
     /// Both are keyed by the token, so a lost acknowledgment is sent again.
     pub async fn release(&self, ended: Option<(&str, &EventWrite)>) -> Result<(), StorageError> {
+        // A renewal racing the release would take it for a lost lease.
+        self.stop();
         let Fence { partition_key, token, holder, .. } = &self.inner.fence;
         let (db, conn) = (&self.inner.db, self.inner.db.conn());
         let batch = || async move {
