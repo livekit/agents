@@ -47,11 +47,9 @@ from ._utils import (
 
 CartesiaModels = Literal[
     "cartesia",
+    "cartesia/sonic-3.6",
     "cartesia/sonic-3.5",
     "cartesia/sonic-3",
-    "cartesia/sonic-2",
-    "cartesia/sonic-turbo",
-    "cartesia/sonic",
     "cartesia/sonic-3-latest",
     "cartesia/sonic-latest",
 ]
@@ -133,11 +131,11 @@ class FallbackModel(TypedDict):
     Options in ``extra_kwargs`` are passed through to the provider.
 
     Example:
-        >>> FallbackModel(model="cartesia/sonic-3", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
+        >>> FallbackModel(model="cartesia/sonic-3.6", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
     """
 
     model: str
-    """Model name (e.g. "cartesia/sonic-3", "inworld/inworld-tts-2", "rime/coda")."""
+    """Model name (e.g. "cartesia/sonic-3.6", "inworld/inworld-tts-2", "rime/coda")."""
 
     voice: str
     """Voice to use for the model. An empty string selects the model's default voice."""
