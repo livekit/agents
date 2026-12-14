@@ -48,7 +48,13 @@ await session.start(
   (default 15 s) sets how much of the transcript a frame is read with.
 - The model does not take tools or earlier conversation turns.
 - A gateway session lasts up to 10 minutes and is billed by the second it is open; the plugin
-  opens a new session when one ends. See [Realtime Live](https://docs.vlm.run/gateway/realtime-live).
+  opens a new session when one ends. After 30 s with nothing sent the gateway closes the
+  session, and the plugin opens the next one only when there is audio to send or a reply to
+  make. A dropped connection is retried up to `conn_options.max_retry` times. See
+  [Realtime Live](https://docs.vlm.run/gateway/realtime-live).
+- `google/gemma4-e2b-it` hears audio too (`vlm-run/live-preview` is its alias). A model that
+  reads frames only, such as `geopavlakos/hamer`, is opened without audio, so give the session
+  an STT for it.
 
 ## Chat completions
 

@@ -67,7 +67,8 @@ SUPPORTED_SAMPLING: dict[str, frozenset[str]] = {
 }
 
 # Models on the gateway's realtime WebSocket (https://docs.vlm.run/gateway/realtime) that answer
-# a prompt with text. vlm-run/live-preview also hears audio.
+# a prompt with text and hear audio. vlm-run/live-preview is an alias of google/gemma4-e2b-it
+# (GET https://gateway.vlm.run/openai/models).
 RealtimeModels = Literal[
     "vlm-run/live-preview",
     "google/gemma4-e2b-it",
