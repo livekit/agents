@@ -364,6 +364,30 @@ fn only_span(request: &Received) -> super::proto::trace::v1::Span {
     traces.resource_spans[0].scope_spans[0].spans[0].clone()
 }
 
+#[tokio::test]
+async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
+    let (cloud_url, mut cloud_rx) = endpoint(ok).await;
+    let (app_url, mut app_rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&cloud_url));
+    exporter.configure_app(Some(AppConfig::with_endpoint(&app_url)));
+    exporter.open_job(key("AJ_1"), identity("AJ_1"));
+    exporter.register_job(&key("AJ_1"), recording());
+    exporter.record(span(
+        "agent_run",
+        Some("AJ_1"),
+        vec![("thread_id".into(), "AT_run".into()), ("lk.thread_id".into(), "AT_run".into())],
+    ));
+    assert!(exporter.flush(None, LIMIT).await);
+    for rx in [&mut cloud_rx, &mut app_rx] {
+        let span = only_span(&received(rx)[0]);
+        for key in ["thread_id", "lk.thread_id"] {
+            assert_eq!(attr(&span.attributes, key).cloned(), string("AT_run"));
+        }
+        assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_1"));
+    }
+}
+
 // Catches: Cloud stripping `lk.pii.*` itself (ingest does), Cloud keeping GenAI content or
 // exception text for a redacted session, the application endpoint receiving PII without
 // `allow_pii`, at any depth, or `configure(metadata=)` missing from Cloud's copy or overriding

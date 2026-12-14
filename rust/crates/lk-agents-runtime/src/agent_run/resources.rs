@@ -222,7 +222,7 @@ impl Drop for RunResources {
 }
 
 impl RunResources {
-    /// A borrowed activation can carry a thread even when the run has no delegation grant.
+    /// Returns the activation's thread or the caller's fallback. Fails until open completes.
     pub(crate) fn telemetry_thread(&self) -> Result<Option<String>, ResourceError> {
         self.0.ready()?;
         Ok(self.0.telemetry_thread())

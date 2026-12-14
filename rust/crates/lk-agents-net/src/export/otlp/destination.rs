@@ -4,7 +4,7 @@ use std::sync::Arc;
 use super::proto::metrics::v1::Metric;
 use lk_agents_abi::telemetry::record::{JobKey, KeyValues, LogRecord, Record, SpanRecord};
 
-use lk_agents_abi::telemetry::spans::common::ThreadIdentity;
+use lk_agents_abi::telemetry::spans::common;
 
 use super::config::{AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, SessionIdentity};
 use super::metrics::Aggregator;
@@ -228,7 +228,7 @@ impl State {
     pub fn configure_app(&mut self, mut config: Option<AppConfig>, now: u64) {
         // Process metadata must never invent or replace a resolved thread on either destination.
         if let Some(app) = &mut config {
-            app.metadata.retain(|(key, _)| !ThreadIdentity::is_key(key.as_ref()));
+            app.metadata.retain(|(key, _)| !common::ThreadIdentity::is_key(key.as_ref()));
         }
         let next = config.map(|config| AppDestination {
             metrics: Aggregator::new(config.temporality, now),

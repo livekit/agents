@@ -5,7 +5,7 @@ use lk_agents_abi::telemetry::host::{EndedSpan, HostSpan as _, StatusCode};
 use lk_agents_abi::telemetry::record::{
     EventRecord, JobKey, Key, KeyValues, Record, SpanContext, SpanKind, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::ThreadIdentity;
+use lk_agents_abi::telemetry::spans::common;
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -53,7 +53,7 @@ impl HostSpan {
             None => tracer.root().continuing(parent).child_context(),
         };
         let mut attributes = KeyValues::new();
-        ThreadIdentity::new(thread.as_deref()).write(&mut attributes);
+        common::ThreadIdentity::new(thread.as_deref()).write(&mut attributes);
         let open = Open {
             name,
             scope,
@@ -118,7 +118,7 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     }
 
     fn set_attribute(&self, key: String, value: Value) {
-        if ThreadIdentity::is_key(&key) {
+        if common::ThreadIdentity::is_key(&key) {
             return;
         }
         let Some(value) = json(&value) else { return };

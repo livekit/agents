@@ -6,9 +6,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import gc
 import gzip
 import json
 import logging
+import threading
+import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -699,6 +702,105 @@ async def test_application_attributes_cannot_supply_or_replace_thread_ids(
                     assert key not in fields
 
 
+@pytest.mark.parametrize("session", [False, True])
+async def test_nested_text_callbacks_inherit_only_the_a2a_telemetry_thread(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+    collector: Collector,
+    caplog: pytest.LogCaptureFixture,
+    session: bool,
+) -> None:
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    outer = Agent(name="desk", instructions="Help.", llm=FakeLLM([tool_call("child"), "ok"]))
+    inner = Agent(name="inner", instructions="Help.", llm=FakeLLM([tool_call("note"), "ok"]))
+
+    @inner.tool
+    async def note() -> str:
+        """Note the request."""
+        with collector.tracer.start_as_current_span("app.inner"):
+            logging.getLogger("test.nested").warning("nested")
+        return "ok"
+
+    @outer.tool
+    async def child() -> str:
+        """Ask the other agent."""
+        if session:
+            await TextSession(agent=inner).run("go")
+        else:
+            await inner.run("go")
+        return "ok"
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        return await TextSession(agent=outer).run(ctx.message)
+
+    fields = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields)
+    try:
+        async with a2a_door(handler) as door:
+            response = await door.post("/v1", json=message_send("hello"))
+    finally:
+        caplog.handler.removeFilter(fields)
+    thread_id = response.json()["result"]["task"]["contextId"]
+    [record] = [r for r in caplog.records if r.name == "test.nested"]
+    assert getattr(record, "thread_id", None) == thread_id
+    await collector.exported("app.inner", "agent_run")
+    for span in collector.spans.values():
+        if span["name"] in ("app.inner", "agent_run", "function_tool"):
+            attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
+            assert attrs["thread_id"] == attrs["lk.thread_id"] == {"stringValue": thread_id}
+
+
+@pytest.mark.parametrize("exists", [True, False])
+async def test_a2a_request_thread_on_invalid_delegation(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+    thread_storage: Storage,
+    collector: Collector,
+    exists: bool,
+) -> None:
+    async def handler(ctx: A2ASessionContext) -> object:
+        pytest.fail("the request should not reach the handler")
+
+    thread_id = (await thread_storage.threads.create_thread()).thread_id if exists else "AT_missing"
+    request = message_send("hello", context_id=thread_id)
+    params = request["params"]
+    assert isinstance(params, dict)
+    params["message"]["metadata"] = {"https://livekit.io/a2a/ext/agents/v1/partitionChain": "bad"}
+    async with a2a_door(handler) as door:
+        response = await door.post("/v1", json=request)
+    if exists:
+        assert "invalid delegation" in response.json()["error"]["message"]
+    await collector.exported("a2a_request")
+    [span] = [s for s in collector.spans.values() if s["name"] == "a2a_request"]
+    attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
+    for key in ("thread_id", "lk.thread_id"):
+        assert attrs.get(key) == ({"stringValue": thread_id} if exists else None)
+
+
+async def test_bridge_releases_abandoned_span_owners(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+) -> None:
+    provider = TracerProvider(shutdown_on_exit=False)
+    bridge = telemetry._bridge()
+    provider.add_span_processor(bridge)
+    tracer = provider.get_tracer("customer")
+    held: list[trace.Span] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        held.append(tracer.start_span("abandoned"))
+        held.append(tracer.start_span("open"))
+        return "ok"
+
+    async with a2a_door(handler) as door:
+        await door.post("/v1", json=message_send("hello"))
+    assert len(bridge._owners) == 2
+    abandoned = weakref.ref(held.pop(0))
+    gc.collect()
+    assert abandoned() is None
+    assert len(bridge._owners) == 1
+    provider.shutdown()
+    assert not bridge._owners
+
+
 async def test_a2a_handler_failure_logs_keep_the_resolved_thread(
     a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
     caplog: pytest.LogCaptureFixture,
@@ -977,6 +1079,53 @@ async def test_a_reply_asked_for_right_after_start_is_exported_in_the_sessions_t
 
     traces = {s["name"]: s["traceId"] for s in collector.spans.values()}
     assert traces["agent_turn"] == traces["agent_session"]
+
+
+async def test_job_uses_the_bound_runs_thread_for_logs_and_spans(
+    run_job: RunJob,
+    thread_storage: Storage,
+    collector: Collector,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job_id = (await thread_storage.threads.create_thread()).thread_id
+    store_id = (await thread_storage.threads.create_thread()).thread_id
+    stores: list[ContextStore] = []
+    ready, done = threading.Event(), threading.Event()
+
+    async def lend(ctx: JobContext) -> None:
+        stores.append(ctx.store)
+        ready.set()
+        await asyncio.to_thread(done.wait, 5)
+        ctx.shutdown("done")
+
+    async def use(ctx: JobContext) -> None:
+        agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([tool_call("note"), "ok"]))
+
+        @agent.tool
+        async def note() -> str:
+            """Note the request."""
+            with collector.tracer.start_as_current_span("app.bound"):
+                logging.getLogger("test.bound").warning("bound")
+            return "ok"
+
+        try:
+            assert await asyncio.to_thread(ready.wait, 5)
+            await TextSession(agent=agent).run("go", context=stores[0].bind())
+        finally:
+            done.set()
+        ctx.shutdown("done")
+
+    await asyncio.gather(
+        run_job(lend, agent_proto.Job(id="AJ_store", thread_id=store_id), storage=thread_storage),
+        run_job(use, agent_proto.Job(id="AJ_job", thread_id=job_id), storage=thread_storage),
+    )
+    [record] = [r for r in caplog.records if r.name == "test.bound"]
+    assert getattr(record, "thread_id", None) == store_id
+    await collector.exported("agent_run", "app.bound")
+    for span in collector.spans.values():
+        if span["name"] in ("app.bound", "agent_run"):
+            attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
+            assert attrs["thread_id"] == attrs["lk.thread_id"] == {"stringValue": store_id}
 
 
 @pytest.mark.parametrize("token", [None, "remote-token"])

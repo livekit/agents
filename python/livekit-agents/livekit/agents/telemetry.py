@@ -4,6 +4,7 @@ import asyncio
 import platform
 import threading
 import traceback
+import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -188,7 +189,9 @@ def _bridge() -> Any:
     class Bridge(SpanProcessor):
         def __init__(self) -> None:
             # A span can end in another task, after its job or turn has exited.
-            self._owners: dict[tuple[int, int], tuple[str | None, str | None]] = {}
+            self._owners: dict[
+                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], str | None, str | None]
+            ] = {}
 
         def on_start(
             self, span: trace.Span, parent_context: otel_context.Context | None = None
@@ -196,7 +199,14 @@ def _bridge() -> Any:
             job, thread = _job_id(), _current_thread_id()
             if job or thread:
                 context = span.get_span_context()
-                self._owners[context.trace_id, context.span_id] = (job, thread)
+                key = (context.trace_id, context.span_id)
+
+                def discard(_ref: weakref.ReferenceType[trace.Span]) -> None:
+                    self._owners.pop(key, None)
+
+                # The SDK passes a different ReadableSpan to on_end. If the original is
+                # abandoned instead, its weak reference releases the captured identity.
+                self._owners[key] = (weakref.ref(span, discard), job, thread)
             if thread:
                 span.set_attribute(semconv.LK_THREAD_ID, thread)
                 span.set_attribute(semconv.THREAD_ID, thread)
@@ -205,8 +215,12 @@ def _bridge() -> Any:
             context = span.get_span_context()
             if context is None:
                 return
-            job, thread = self._owners.pop((context.trace_id, context.span_id), (None, None))
+            owner = self._owners.pop((context.trace_id, context.span_id), None)
+            job, thread = owner[1:] if owner is not None else (None, None)
             _core._core_telemetry_export(span, job=job, thread=thread)
+
+        def shutdown(self) -> None:
+            self._owners.clear()
 
     return Bridge()
 

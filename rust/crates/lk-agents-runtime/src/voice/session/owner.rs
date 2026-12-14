@@ -156,6 +156,11 @@ struct Selection {
 }
 
 impl Inner {
+    fn resolved_thread(&self) -> Option<&str> {
+        let startup = self.startup.get()?;
+        startup.storage.resolved_thread().or(startup.trace.thread())
+    }
+
     /// Reports and avatar item events share the running session's recording timeline.
     fn wall(&self) -> std::time::SystemTime {
         self.session.get().map_or_else(|| self.env.clock.wall(), |session| session.time.wall())
@@ -195,9 +200,9 @@ impl SessionEvents for Events {
         }
         if let HostWire::Close(close) = &wire
             && let Some(owner) = self.owner.upgrade()
-            && let Err(error) = SessionOwner(owner).shutdown(Some(close.reason), false)
+            && let Err(error) = SessionOwner(owner.clone()).shutdown(Some(close.reason), false)
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session owner could not begin cleanup: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = owner.resolved_thread(); "the session owner could not begin cleanup: {error}");
         }
         if let Some(host) = &self.host {
             host.event(wire, state);
@@ -351,7 +356,7 @@ impl Inner {
     fn start_failed(&self, error: &StartFailed) {
         let Some(startup) = self.startup.get() else { return };
         let job = startup.trace.job().map(|job| job.0.as_str());
-        let thread = startup.storage.resolved_thread().or(startup.trace.thread());
+        let thread = self.resolved_thread();
         log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, thread_id = thread; "the session could not start: {error}");
         if self.session.get().is_some() {
             return;
@@ -477,16 +482,16 @@ impl Inner {
         if let Some(toolsets) = self.toolsets.get()
             && let Err(error) = toolsets.release(None).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.resolved_thread(); "the session toolsets could not close: {error}");
         }
         if let Some(startup) = self.startup.get() {
             startup.storage.aclose().await;
             if let Err(error) = startup.host.closed(&startup.trace).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session's closed callback raised: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.resolved_thread(); "the session's closed callback raised: {error}");
             }
         }
         if let Err(error) = self.finish_recording().await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session recording could not finish: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.resolved_thread(); "the session recording could not finish: {error}");
         }
     }
 }

@@ -113,7 +113,7 @@ impl HostDrain {
             (Some(remote), Some(events), HostWire::Error(error)) => {
                 // The host's record of the error, else the error's own text.
                 let message = events.error_message(error).unwrap_or_else(|e| {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "error record unreadable");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.session.thread(), error = e.to_string().as_str(); "error record unreadable");
                     error.error.to_string()
                 });
                 remote.forward_error(message);
@@ -171,7 +171,7 @@ pub(super) async fn answer_hook(
             Some(agent) => {
                 let outcome =
                     hooks.on_exit(&under(span), &agent).await.map(|()| HookOutcome::Returned);
-                close_toolsets_later(hooks.as_ref(), scope, spawner.as_ref(), &tasks);
+                close_toolsets_later(hooks.as_ref(), scope, spawner.as_ref(), &tasks, session);
                 outcome
             }
             None => Ok(HookOutcome::Failed),
@@ -239,11 +239,12 @@ fn close_toolsets_later(
     scope: u64,
     spawner: &dyn Spawner,
     tasks: &Arc<TaskSet>,
+    session: telemetry::Cx,
 ) {
     let scopes = hooks.toolset_scopes().clone();
     let close = async move {
         if let Err(error) = scopes.release(Some(scope)).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = session.thread(); "the agent toolsets could not close: {error}");
         }
     };
     tasks.spawn(spawner, "agent toolsets close", close);

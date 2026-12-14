@@ -339,8 +339,7 @@ impl Inner {
         }
     }
 
-    /// The thread a message is for: the one it names, else a new one in the grant's scope;
-    /// `None` when the named thread does not exist.
+    /// Storage's resolved thread ID after authorization, or `None` for an unknown thread.
     async fn context(
         &self,
         principal: &AuthPrincipal,
@@ -356,12 +355,12 @@ impl Inner {
                 (info.thread_id, Some(info.scope))
             }
             Some(context) => match self.namespace.storage().await?.get_thread(context).await {
-                Ok(info) => (context.to_owned(), Some(info.scope)),
+                Ok(info) => (info.thread_id, Some(info.scope)),
                 Err(StorageError::NotFound(_)) => (context.to_owned(), None),
                 Err(error) => return Err(error.into()),
             },
         };
-        authorize(principal, AuthOperation::Write, &id, scope.as_deref())?;
+        authorize(principal, AuthOperation::Write, context.unwrap_or(&id), scope.as_deref())?;
         Ok(scope.is_some().then_some(id))
     }
 
@@ -376,7 +375,7 @@ impl Inner {
         sender: &Sender,
         call: TurnCall<'_>,
     ) -> Result<Vec<DoorFrame>, DoorError> {
-        let context = match self.context(principal, message.context_id.as_deref()).await? {
+        let resolved = match self.context(principal, message.context_id.as_deref()).await? {
             Some(context) => context,
             None => {
                 let unknown = message.context_id.unwrap_or_default();
@@ -389,6 +388,8 @@ impl Inner {
                 return Ok(rpc::unpersisted(id, &row, &unknown, streaming, history));
             }
         };
+        call.span.set_thread(&resolved);
+        let context = message.context_id.take().unwrap_or(resolved);
         let target = lk_agents_abi::a2a::remote::DelegationPartition {
             storage_location: lk_agents_abi::storage::Storage::location(&*self.namespace),
             storage_project: lk_agents_abi::storage::Storage::project_id(&*self.namespace),
@@ -405,7 +406,6 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        call.span.set_thread(thread.id());
         let continuing = match message.task_id.clone() {
             None => None,
             Some(task_id) => {

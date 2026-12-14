@@ -19,10 +19,12 @@ use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 
 use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
-/// Sets each key, replacing a producer's value: the stamp is the one place identity is written.
+/// A record's resolved thread takes precedence over the job fallback. Other job fields
+/// are authoritative. Application metadata and host attributes cannot set thread keys.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
+            Some(_) if common::ThreadIdentity::is_key(key.as_ref()) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }

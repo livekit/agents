@@ -8,7 +8,7 @@ use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, JobKey, Key, KeyValues, Measurement, Number, Record, SpanContext,
     SpanKind, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, ThreadIdentity};
+use lk_agents_abi::telemetry::spans::common::{self, EverySpan, Exception};
 use lk_agents_abi::telemetry::spans::session::AgentSession;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -418,7 +418,7 @@ impl Trace {
             parent.children_end = parent.children_end.max(at);
         }
         let every = EverySpan {
-            thread: ThreadIdentity::new(self.thread.as_deref()),
+            thread: common::ThreadIdentity::new(self.thread.as_deref()),
             conversation_id: self.conversation_id.clone(),
             error_type,
             cancelled: (!ended).then_some(true),

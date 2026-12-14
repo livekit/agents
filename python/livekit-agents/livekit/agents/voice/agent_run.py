@@ -140,6 +140,8 @@ def current_thread_id() -> str | None:
         store = hooks.store if hooks is not None else None
     if store is not None and (thread_id := store._activation.resolved_thread_id):
         return thread_id
+    if isinstance(binding, _TextRun):
+        return binding.caller_thread_id
     job = get_job_context(required=False)
     return job.thread.id if job is not None and job.thread is not None else None
 
@@ -176,6 +178,7 @@ class _TextRun(Generic[Context_T]):
         self.agent = agent
         self.context = context
         self.hooks = hooks
+        self.caller_thread_id = current_thread_id()
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options

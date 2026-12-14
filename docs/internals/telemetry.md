@@ -297,6 +297,9 @@ the recording decision separately from the application endpoint's admission.
 | Temporality | delta | cumulative unless configured |
 | Transport | OTLP/HTTP protobuf, gzip, with the job's Cloud token | OTLP/HTTP protobuf with configured headers |
 
+On spans and logs, the resolved run or session thread takes precedence over
+the job thread. Cloud metrics use the job thread. Application metrics omit it.
+
 The identity stamp is the one place job identity is written. It uses protocol's
 shared keys, and also the spellings Cloud's consumers read today, until they read
 the shared keys:

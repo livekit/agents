@@ -41,7 +41,7 @@ impl Publisher {
                 Delivery::Detach(failure) => {
                     let sent = sender.try_send(Ok(failure));
                     debug_assert!(sent, "the last slot is kept for the detaching error");
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "detached a slow A2A observer");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.context.as_str(), taskId = task_id; "detached a slow A2A observer");
                     false
                 }
             };

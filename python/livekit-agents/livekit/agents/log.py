@@ -71,6 +71,14 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
+def _add_thread_id(record: logging.LogRecord, fallback: str | None = None) -> None:
+    if not hasattr(record, "thread_id"):
+        from .voice.agent_run import current_thread_id
+
+        if thread_id := current_thread_id() or fallback:
+            record.thread_id = thread_id
+
+
 class _GlobalLogFieldsFilter(logging.Filter):
     def __init__(self) -> None:
         super().__init__()
@@ -88,10 +96,5 @@ class _GlobalLogFieldsFilter(logging.Filter):
         for key, value in self._fields.items():
             record.__dict__.setdefault(key, value)
 
-        if not hasattr(record, "thread_id"):
-            from .voice.agent_run import current_thread_id
-
-            if thread_id := current_thread_id():
-                record.thread_id = thread_id
-
+        _add_thread_id(record)
         return True
