@@ -42,6 +42,7 @@ from livekit.agents.llm import (
     FunctionToolCall,
     InputTranscriptionCompleted,
     RawFunctionTool,
+    RealtimeModelFallbackAdapter,
     ToolFlag,
     Toolset,
     ToolsetError,
@@ -68,7 +69,7 @@ from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_io import FakeAudioInput, FakeAudioOutput
 from .fake_llm import FakeLLM
-from .fake_realtime import FakeRealtimeModel
+from .fake_realtime import FakeRealtimeModel, fake_capabilities
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -3669,3 +3670,44 @@ async def test_failed_start_restores_caller_audio_output() -> None:
         assert session.output.audio is session._room_io.audio_output
     finally:
         await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+
+
+def _user_lines(chat_ctx: ChatContext) -> list[str | None]:
+    return [
+        item.text_content
+        for item in chat_ctx.items
+        if item.type == "message" and item.role == "user"
+    ]
+
+
+async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+
+    async with AgentSession(llm=model) as session:
+        await session.start(Agent(instructions="test"))
+        model.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_close",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+    assert _user_lines(session.history) == ["thank you, take care"]
+
+
+async def test_a_turn_still_open_when_the_model_is_swapped_reaches_the_next_model() -> None:
+    primary = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    backup = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+
+    async with AgentSession(llm=adapter) as session:
+        await session.start(Agent(instructions="test"))
+        primary.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_swap",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+        await adapter.restart_session(switch_model=True)
+
+        assert _user_lines(session.history) == ["thank you, take care"]
+        assert _user_lines(backup.active_session.chat_ctx) == ["thank you, take care"]

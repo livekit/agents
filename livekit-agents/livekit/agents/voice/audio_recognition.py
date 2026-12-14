@@ -356,6 +356,7 @@ class AudioRecognition:
         self._stt_turn_ended = False
 
         self._sample_rate: int | None = None
+        self._num_channels = 1
 
         # set on END_OF_SPEECH, cleared on START_OF_SPEECH; _speaking is its inverse.
         # exposed as an event so _wait_for_inactive can level-wait on it
@@ -858,6 +859,7 @@ class AudioRecognition:
         speech). VAD and the interruption channel always receive ``frame``.
         """
         self._sample_rate = frame.sample_rate
+        self._num_channels = frame.num_channels
         if self._stt_pipeline is not None:
             # a node that declared no timeline counts from this frame (see input_started_at)
             if self._stt_pipeline.input_started_at is None:
@@ -1196,7 +1198,7 @@ class AudioRecognition:
                 if can_flush and self._stt_pipeline is not None:
                     self._stt_flush_requested = self._stt_pipeline.flush()
                 elif audio_detached and self._sample_rate:
-                    silence = utils.audio.silence_frame(0.2, self._sample_rate)
+                    silence = utils.audio.silence_frame(0.2, self._sample_rate, self._num_channels)
                     num_frames = max(0, int(math.ceil(stt_flush_duration / silence.duration)))
                     for _ in range(num_frames):
                         self._push_audio(silence)

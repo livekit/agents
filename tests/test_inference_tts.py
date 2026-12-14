@@ -42,6 +42,27 @@ def _make_tts(model: str = "cartesia/sonic-3", **kwargs: Any) -> TTS:
 
 
 @pytest.mark.parametrize(
+    ("model", "provider_key"),
+    [
+        ("cartesia/sonic-3", "cartesia"),
+        ("cartesia/sonic-3.6", "cartesia"),
+        ("cartesia/sonic-latest", "cartesia"),
+        ("cartesia/sonic-2", ""),
+        ("cartesia/sonic-turbo", ""),
+        ("cartesia/sonic", ""),
+        ("inworld/inworld-tts-2", "inworld"),
+        ("inworld/inworld-tts-2-flash", ""),
+        ("inworld/inworld-tts-1.5-max", ""),
+        ("fishaudio/s3-pro", "fishaudio"),
+    ],
+)
+def test_applies_markup_only_to_models_that_support_expressive_mode(
+    model: str, provider_key: str
+) -> None:
+    assert _make_tts(model).markup._provider_key() == provider_key
+
+
+@pytest.mark.parametrize(
     ("model_str", "expected_model", "expected_voice"),
     [
         ("cartesia", "cartesia", None),
