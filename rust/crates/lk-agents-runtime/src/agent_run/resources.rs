@@ -69,7 +69,7 @@ impl Inner {
             .and_then(|opened| opened.activation.as_ref())
             .and_then(ContextStore::resolved_thread_id)
         {
-            identity.thread = Some(thread.into());
+            Arc::make_mut(&mut identity).thread = Some(thread);
         }
         identity
     }

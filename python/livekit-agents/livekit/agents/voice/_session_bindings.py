@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
 import functools
 import weakref
 from collections import deque
@@ -13,7 +14,7 @@ from typing_extensions import TypeVar
 
 from livekit import rtc
 
-from .. import _core, inference, llm, stt, tts
+from .. import _core, inference, llm, stt, telemetry, tts
 from .._generated.connect import SessionConnectOptions as SessionConnectOptions
 from .._generated.keyterms import STTContextOptions
 from .._generated.remote_session import (
@@ -360,6 +361,9 @@ class SessionHost:
         self.chat_ctx = chat_ctx
         self.io = io
         self._owns_io = False
+        self.telemetry = dataclasses.replace(
+            telemetry._job_context(), channel=telemetry._CALL.channel
+        )
         thread = session._thread if session._bound_context is not None else None
         self.storage = _core._core_SessionStorage(
             thread._storage.threads if thread is not None else None,
@@ -409,6 +413,8 @@ class SessionHost:
         else:
             session._store = ContextStore(activation=storage.activation, scope_id=storage.scope_id)
 
+        if resolved := session._store._activation.resolved_thread_id:
+            self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
         hooks = session._hooks = _AgentHooks(session)
         frame = session._frame(agent)
         model = _VoiceBinding(session, agent).llm

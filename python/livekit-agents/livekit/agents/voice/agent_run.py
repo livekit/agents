@@ -44,6 +44,7 @@ from .._generated.agent_run import (
 from .._generated.run_result import Output_T
 from .._generated.session_snapshot import FrameId
 from .._generated.storage_constants import DEFAULT_PARTITION_KEY
+from .._generated.telemetry import TelemetryContext
 from .._generated.tool_report import (
     ToolCompletion,
     ToolOutcomeCancelled,
@@ -110,6 +111,7 @@ class RunHooks:
     does not phrase its questions, the agent facing the person does.
     """
 
+    telemetry: TelemetryContext = dataclasses.field(kw_only=True, default_factory=TelemetryContext)
     checkpoint: Callable[[], Awaitable[bool]] | None = None
     on_result: Callable[[RunResult[Any]], None] | None = None
     output: _core._core_HandlerTurn | None = None
@@ -126,37 +128,6 @@ class RunHooks:
 _run_hooks = contextvars.ContextVar[RunHooks | None]("agents_run_hooks", default=None)
 
 
-def current_conversation(*, fallback_channel: str | None = None) -> tuple[str | None, str | None]:
-    """Resolve the thread and request channel once for logs, spans and nested runs."""
-    from ..job import get_job_context
-    from ..log import _starting_channel
-
-    job = get_job_context(required=False)
-    binding = _BindingContextVar.get(None)
-    if isinstance(binding, _VoiceBinding):
-        store = binding.session._store
-        channel: str | None = "voice"
-    elif binding is not None:
-        store = binding.hooks.store if binding.hooks is not None else None
-        store = store or binding._store
-        thread = store._activation.resolved_thread_id if store is not None else None
-        return thread or binding.caller_thread_id, binding.channel
-    else:
-        hooks = _run_hooks.get()
-        store = hooks.store if hooks is not None else None
-        if hooks is not None:
-            channel = hooks.channel
-        elif job is not None:
-            channel = "voice"
-        else:
-            channel = _starting_channel.get() or fallback_channel
-
-    thread = store._activation.resolved_thread_id if store is not None else None
-    if thread is None and job is not None and job.thread is not None:
-        thread = job.thread.id
-    return thread, channel
-
-
 def door_hooks() -> RunHooks | None:
     # none inside another run's tool: that delegation is controlled by its caller
     return None if isinstance(_BindingContextVar.get(None), _TextRun) else _run_hooks.get()
@@ -166,6 +137,12 @@ _HooksToken = tuple[contextvars.Token[RunHooks | None], contextvars.Token[Any]]
 
 
 def set_run_hooks(hooks: RunHooks | None) -> _HooksToken:
+    if hooks is not None:
+        parent = telemetry._job_context()
+        thread = hooks.store._activation.resolved_thread_id if hooks.store is not None else None
+        hooks.telemetry = dataclasses.replace(
+            parent, thread=thread or parent.thread, channel=hooks.channel
+        )
     # the turn is a root: a door reached in process from another run's tool is not nested in it
     return _run_hooks.set(hooks), _BindingContextVar.set(None)
 
@@ -189,7 +166,7 @@ class _TextRun(Generic[Context_T]):
         self.agent = agent
         self.context = context
         self.hooks = hooks
-        self.caller_thread_id, self.channel = current_conversation()
+        self.telemetry = telemetry._current_context()
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
@@ -254,6 +231,8 @@ class _TextRun(Generic[Context_T]):
             if self._store is None:
                 self._store = ContextStore(activation=resources.activation)
                 resources.retain_hydration(self._store)
+        if resolved := self.store._activation.resolved_thread_id:
+            self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
 
 
 def run_resources(

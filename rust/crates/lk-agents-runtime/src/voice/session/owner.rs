@@ -159,7 +159,7 @@ impl Inner {
     fn attribution(&self) -> telemetry::Attribution {
         let mut identity =
             self.startup.get().map(|startup| startup.trace.attribution()).unwrap_or_default();
-        identity.thread = self.resolved_thread().map(Arc::from);
+        Arc::make_mut(&mut identity).thread = self.resolved_thread().map(str::to_owned);
         identity
     }
 
@@ -609,15 +609,14 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
+                let context = telemetry::host::TelemetryContext::voice(job, cx.thread());
                 let trace = self
                     .0
                     .env
                     .tracer
                     .root()
                     .continuing(cx.span())
-                    .with_job(job)
-                    .with_thread(cx.thread())
-                    .with_channel(Some(crate::telemetry::VOICE_CHANNEL));
+                    .with_attribution(Arc::new(context));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;

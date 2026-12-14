@@ -33,11 +33,12 @@ pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
 
 /// A job's identity: the room name is content, which the caller keeps off resources.
 fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::SessionIdentity {
+    let job_id = job.context.job.as_ref().map(|key| key.0.clone()).filter(|id| !id.is_empty());
     common::SessionIdentity {
         lk_room_id: job.room_id.clone(),
         room_id: job.room_id.clone(),
-        lk_job_id: job.job_id.clone(),
-        job_id: job.job_id.clone(),
+        lk_job_id: job_id.clone(),
+        job_id,
         room_name: job.room_name.clone().map(Content),
         agent_name: job.agent_name.clone(),
         cloud_agent_id: process.cloud_agent_id.clone(),
@@ -49,7 +50,7 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
 pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    common::ConversationIdentity::voice(job.thread_id.as_deref()).write(&mut out);
+    job.context.attributes().write(&mut out);
     out
 }
 

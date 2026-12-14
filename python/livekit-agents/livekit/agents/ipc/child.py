@@ -12,6 +12,7 @@ if current_process().name == "job_proc":
 import asyncio
 import contextlib
 import contextvars
+import dataclasses
 import logging
 import os
 import socket
@@ -24,7 +25,6 @@ from typing import Any, TypeVar, cast
 from livekit import rtc
 
 from .. import _core, telemetry
-from .._generated import semconv
 from .._generated.cli import LogLevel, LogStyle
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
@@ -37,7 +37,7 @@ from ..job import (
     _JobContextVar,
     callable_name,
 )
-from ..log import _LogFieldsFilter, _starting_channel, logger
+from ..log import _LogFieldsFilter, logger
 from ..storage import DEFAULT_PARTITION_KEY, Storage, _call_thread
 from ..utils import aio, log_exceptions
 
@@ -66,7 +66,7 @@ def job_main(args: JobArgs) -> None:
     _core.init(_core.Role.Job)
     os.environ.update(args.env)
     job_proc = _JobProc(args, JobExecutorType.PROCESS)
-    log_to_stdout(args.log_config, args.logger_levels, job_proc.log_fields)
+    log_to_stdout(args.log_config, args.logger_levels, job_proc.log_filter)
     serve_parent(cast("socket.socket | PipeEnd", args.mp_cch), job_proc)
 
     import traceback
@@ -106,7 +106,7 @@ class _JobProc:
         self._executor_type = executor_type
         self._server_env = dict(args.env)
         self._tasks = aio.TaskSet()
-        self.log_fields: dict[str, Any] = {"pid": os.getpid()}
+        self.log_filter = _LogFieldsFilter({"pid": os.getpid()})
         self._client: _core.IpcClient
         self._loop_monitor = telemetry._LoopMonitor()
 
@@ -125,7 +125,7 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        token = _starting_channel.set("voice")
+        token = telemetry._starting.set(telemetry._CALL)
         try:
             run = self._start_job(job.info)
             if self._args.storage is not None:
@@ -134,10 +134,14 @@ class _JobProc:
                 )
             thread = self._job_ctx.thread
             if thread is not None:
-                self.log_fields[semconv.LK_THREAD_ID] = thread.id
+                self._job_ctx._telemetry = dataclasses.replace(
+                    self._job_ctx._telemetry, thread=thread.id
+                )
+                self.log_filter.context = self._job_ctx._telemetry
+                telemetry._starting.set(dataclasses.replace(telemetry._CALL, thread=thread.id))
             await self._job_ctx._prepare_store(self._args.partition_key)
         finally:
-            _starting_channel.reset(token)
+            telemetry._starting.reset(token)
         # The root span must exist before the job task can run.
         run.start_trace(job, thread.id if thread is not None else None)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
@@ -153,7 +157,8 @@ class _JobProc:
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
         job = info.job
-        self.log_fields.update(job_id=job.id, room=job.room.name, room_id=job.room.sid)
+        self.log_filter.context = telemetry._CALL
+        self.log_filter.fields.update(job_id=job.id, room=job.room.name, room_id=job.room.sid)
         if info.fake_job:
             self._room = cast(rtc.Room, _mock_room())
         else:
@@ -252,11 +257,11 @@ def thread_main(args: JobArgs) -> None:
 
 
 def log_to_stdout(
-    config: tuple[LogLevel, LogStyle] | None, levels: dict[str, int], fields: dict[str, Any]
+    config: tuple[LogLevel, LogStyle] | None, levels: dict[str, int], log_filter: _LogFieldsFilter
 ) -> None:
     from ..cli import setup_logging
 
-    setup_logging(*(config or ("warn", "json"))).addFilter(_LogFieldsFilter(fields))
+    setup_logging(*(config or ("warn", "json"))).addFilter(log_filter)
     for name, level in levels.items():
         logging.getLogger(name).setLevel(level)
 

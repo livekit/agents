@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lk_agents_abi::telemetry::decl::{Attrs, json};
-use lk_agents_abi::telemetry::host::{EndedSpan, HostSpan as _, StatusCode};
+use lk_agents_abi::telemetry::host::{self, EndedSpan, HostSpan as _, StatusCode};
 use lk_agents_abi::telemetry::record::{
     EventRecord, JobKey, Key, KeyValues, Record, SpanContext, SpanKind, SpanRecord, Status,
 };
@@ -44,9 +44,7 @@ impl HostSpan {
         kind: Option<SpanKind>,
         start_time: Option<u64>,
         ids: Option<SpanContext>,
-        job: Option<String>,
-        thread: Option<String>,
-        channel: Option<String>,
+        telemetry: Option<host::TelemetryContext>,
     ) -> Self {
         let parent = parent.and_then(SpanContext::valid);
         let context = match ids.and_then(SpanContext::valid) {
@@ -54,8 +52,8 @@ impl HostSpan {
             None => tracer.root().continuing(parent).child_context(),
         };
         let mut attributes = KeyValues::new();
-        common::ConversationIdentity::new(thread.as_deref(), channel.as_deref())
-            .write(&mut attributes);
+        let telemetry = telemetry.unwrap_or_default();
+        telemetry.attributes().write(&mut attributes);
         let open = Open {
             name,
             scope,
@@ -66,18 +64,12 @@ impl HostSpan {
             events: Vec::new(),
             status: Status::Unset,
         };
-        HostSpan { tracer, context, job: job.map(JobKey), open: Mutex::new(Some(open)) }
+        HostSpan { tracer, context, job: telemetry.job, open: Mutex::new(Some(open)) }
     }
 }
 
 /// Records a span the application's OpenTelemetry SDK ended, as its host span would have.
-pub fn record_ended(
-    tracer: Tracer,
-    span: EndedSpan,
-    job: Option<String>,
-    thread: Option<String>,
-    channel: Option<String>,
-) {
+pub fn record_ended(tracer: Tracer, span: EndedSpan, telemetry: Option<host::TelemetryContext>) {
     let Some(ids) = span.context else { return };
     let host = HostSpan::open(
         tracer,
@@ -87,9 +79,7 @@ pub fn record_ended(
         Some(span.kind),
         span.start_time,
         Some(ids),
-        job,
-        thread,
-        channel,
+        telemetry,
     );
     for (key, value) in span.attributes {
         host.set_attribute(key, value);
@@ -112,22 +102,9 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
         kind: Option<SpanKind>,
         start_time: Option<u64>,
         ids: Option<SpanContext>,
-        job: Option<String>,
-        thread: Option<String>,
-        channel: Option<String>,
+        telemetry: Option<host::TelemetryContext>,
     ) -> Self {
-        HostSpan::open(
-            env.tracer.clone(),
-            name,
-            scope,
-            parent,
-            kind,
-            start_time,
-            ids,
-            job,
-            thread,
-            channel,
-        )
+        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, telemetry)
     }
 
     fn context(&self) -> SpanContext {

@@ -55,7 +55,7 @@ pub(crate) use lk_agents_abi::telemetry::spans::session::{
 pub(crate) use lk_agents_abi::telemetry::spans::text::{
     A2aRequest, AgentRun, AgentRunEnd, RunStatus,
 };
-pub(crate) use lk_agents_core::telemetry::{VOICE_CHANNEL, gen_ai, log_keys};
+pub(crate) use lk_agents_core::telemetry::{gen_ai, log_keys};
 pub(crate) use lk_agents_inference::telemetry::{
     LlmEnd, LlmTrace, TtsTrace, model_labels, provider_name,
 };
@@ -235,19 +235,8 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
         Ok(())
     }
 
-    fn _core_telemetry_export(
-        span: EndedSpan,
-        job: Option<String>,
-        thread: Option<String>,
-        channel: Option<String>,
-    ) {
-        lk_agents_net::export::host::record_ended(
-            PROCESS.tracer.clone(),
-            span,
-            job,
-            thread,
-            channel,
-        );
+    fn _core_telemetry_export(span: EndedSpan, telemetry: Option<host::TelemetryContext>) {
+        lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, telemetry);
     }
 
     fn _core_set_capture_content(enabled: bool) {

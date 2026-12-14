@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextvars
 import logging
 import os
 from collections.abc import Mapping
@@ -8,6 +7,7 @@ from types import TracebackType
 from typing import TypeAlias
 
 from ._generated import semconv
+from ._generated.telemetry import TelemetryContext
 from .version import __version__
 
 DEV_LEVEL = 23
@@ -73,42 +73,36 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-# Dispatch establishes the channel before storage or the job context is available.
-_starting_channel = contextvars.ContextVar[str | None]("starting_channel", default=None)
+def _add_context(record: logging.LogRecord, fallback: TelemetryContext | None = None) -> None:
+    from . import telemetry
 
-
-def _add_conversation_fields(
-    record: logging.LogRecord, *, thread: str | None = None, channel: str | None = None
-) -> None:
-    from .voice.agent_run import current_conversation
-
-    active_thread, active_channel = current_conversation(fallback_channel=channel)
-
-    if not hasattr(record, semconv.LK_THREAD_ID) and (value := active_thread or thread):
-        setattr(record, semconv.LK_THREAD_ID, value)
-    if active_channel:
-        record.__dict__.setdefault(semconv.LK_CHANNEL, active_channel)
+    context = telemetry._current_context()
+    if context is telemetry._EMPTY and fallback is not None:
+        context = fallback
+    if context.thread:
+        record.__dict__.setdefault(semconv.LK_THREAD_ID, context.thread)
+    if context.channel:
+        record.__dict__.setdefault(semconv.LK_CHANNEL, context.channel)
 
 
 class _LogFieldsFilter(logging.Filter):
     """Fill missing fields after logging has merged the caller's extra fields."""
 
-    def __init__(self, fields: Mapping[str, object]) -> None:
+    def __init__(self, fields: dict[str, object]) -> None:
         super().__init__()
-        self._fields = fields
+        self.fields = fields
+        self.context: TelemetryContext | None = None
 
     def filter(self, record: logging.LogRecord) -> bool:
-        # A child process also drains records outside the job's Python context.
-        if "job_id" in self._fields and not hasattr(record, semconv.LK_CHANNEL):
-            _add_conversation_fields(record, channel="voice")
-        for key, value in self._fields.items():
+        _add_context(record, self.context)
+        for key, value in self.fields.items():
             record.__dict__.setdefault(key, value)
         return True
 
 
 class _GlobalLogFieldsFilter(_LogFieldsFilter):
     def __init__(self) -> None:
-        fields = {"sdk_version": __version__}
+        fields: dict[str, object] = {"sdk_version": __version__}
         for field, variable in (
             ("region", "LIVEKIT_REGION_NAME"),
             ("agent_version", "LIVEKIT_AGENT_VERSION"),
@@ -117,7 +111,3 @@ class _GlobalLogFieldsFilter(_LogFieldsFilter):
             if value := os.environ.get(variable):
                 fields[field] = value
         super().__init__(fields)
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        _add_conversation_fields(record)
-        return super().filter(record)

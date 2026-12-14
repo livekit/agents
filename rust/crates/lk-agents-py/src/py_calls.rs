@@ -38,7 +38,7 @@ pub mod interfaces {
     /// The host's current OpenTelemetry span, read at an entry and activated for a call.
     #[lk_agents_host_derive::host(interface(
         module = "livekit.agents.telemetry",
-        attrs(_activate, _current, _current_conversation)
+        attrs(_activate, _current, _current_context)
     ))]
     pub struct TelemetryModule;
 
@@ -688,17 +688,17 @@ pub fn entered() -> lk_agents_abi::invoke::CallContext {
 
 /// Carry the caller's span, job and conversation identity into native requests.
 pub fn entry_cx() -> PyResult<telemetry::Cx> {
-    static CONVERSATION: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     Python::attach(|py| {
-        let current =
-            telemetry_hook(py, &CONVERSATION, access::TelemetryModule::_current_conversation)?;
-        let (thread, channel) = current.call0()?.extract::<(Option<String>, Option<String>)>()?;
+        let current = telemetry_hook(py, &CONTEXT, access::TelemetryModule::_current_context)?;
+        let mut context =
+            crate::generated::records::telemetry::telemetry_context_from_py(&current.call0()?)?;
+        // Only a started native job may route inference or enable job recording.
+        context.job = current_job(py)?;
         Ok(lk_agents_runtime::telemetry::tracer()
             .root()
             .continuing(current_span(py))
-            .with_job(current_job(py)?)
-            .with_thread(thread.as_deref())
-            .with_channel(channel.as_deref()))
+            .with_attribution(Arc::new(context)))
     })
 }
 

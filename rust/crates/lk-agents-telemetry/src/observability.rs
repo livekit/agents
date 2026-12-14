@@ -13,7 +13,7 @@ use lk_agents_abi::telemetry::decl::{
 use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, Key, Measurement, Record, RecordSink, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{self, EverySpan, Exception, GENAI_CONTENT};
+use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, GENAI_CONTENT};
 use parking_lot::Mutex;
 
 pub use crate::span::Reserved;
@@ -330,7 +330,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
-            conversation: common::ConversationIdentity::new(self.cx.thread(), self.cx.channel()),
+            conversation: self.cx.attribution().attributes(),
             conversation_id: self.cx.conversation().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),

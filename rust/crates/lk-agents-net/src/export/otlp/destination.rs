@@ -226,7 +226,7 @@ impl State {
     /// Replaces the application destination for subsequent records; the old one is exported once
     /// more by the next take.
     pub fn configure_app(&mut self, mut config: Option<AppConfig>, now: u64) {
-        // Process metadata must never invent or replace a resolved thread or channel on either destination.
+        // Process metadata cannot supply conversation fields for either destination.
         if let Some(app) = &mut config {
             app.metadata.retain(|(key, _)| !common::ConversationIdentity::is_key(key.as_ref()));
         }

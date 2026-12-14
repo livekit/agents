@@ -15,7 +15,7 @@ import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import TypedDict
+from typing import Required, TypedDict
 
 import httpx
 import pytest
@@ -796,7 +796,7 @@ async def test_bridge_preserves_the_application_span_attribute_budget(
     thread = response.json()["result"]["task"]["contextId"]
     await collector.exported("app.full")
     [copy] = [s for s in collector.spans.values() if s["name"] == "app.full"]
-    fields = {a["key"]: a["value"] for a in copy["attributes"]}
+    fields = {a["key"]: a["value"] for a in copy.get("attributes", [])}
     assert "thread_id" not in fields
     assert fields["lk.thread_id"] == {"stringValue": thread}
     assert fields["lk.channel"] == {"stringValue": "a2a"}
@@ -1028,7 +1028,7 @@ class OtlpAttribute(TypedDict):
 
 
 class OtlpSpan(TypedDict, total=False):
-    name: str
+    name: Required[str]
     traceId: str
     spanId: str
     parentSpanId: str
@@ -1364,6 +1364,10 @@ async def test_job_reports_only_the_thread_returned_by_storage(
             return Thread(storage, thread_id, partition_key=partition_key) if resolved else None
 
     async def entrypoint(ctx: JobContext) -> None:
+        context = telemetry._current_context()
+        assert context.job == ctx.job.id
+        assert context.thread == (thread_id if resolved else None)
+        assert context.channel == "voice"
         with collector.tracer.start_as_current_span("app.running"):
             logger.warning("running")
         agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([tool_call("hello"), "ok"]))
@@ -1371,6 +1375,15 @@ async def test_job_reports_only_the_thread_returned_by_storage(
         @agent.tool
         async def hello() -> str:
             """Say hello."""
+            from livekit.agents.voice import _BindingContextVar
+
+            # Reuse the binding in a task with no active job.
+            detached = contextvars.Context()
+            detached.run(_BindingContextVar.set, _BindingContextVar.get())
+            snapshot = detached.run(telemetry._current_context)
+            assert snapshot.job is None
+            assert snapshot.thread == context.thread
+            assert snapshot.channel == "voice"
             with collector.tracer.start_as_current_span("app.hello"):
                 return "hello"
 
@@ -1380,6 +1393,7 @@ async def test_job_reports_only_the_thread_returned_by_storage(
             await TextSession(agent=agent).run("go")
         else:
             await TextSession(agent=agent).run("go", context=ctx.store.bind())
+        assert telemetry._current_context() is context
         ctx.shutdown("done")
 
     monkeypatch.setattr(child, "_call_thread", resolve)
@@ -1525,7 +1539,7 @@ async def test_request_without_channel_does_not_inherit_the_job_channel(
         token = set_run_hooks(RunHooks())
         try:
             logger.warning("request")
-            assert telemetry._current_conversation()[1] is None
+            assert telemetry._current_context().channel is None
         finally:
             reset_run_hooks(token)
         logger.warning("job")

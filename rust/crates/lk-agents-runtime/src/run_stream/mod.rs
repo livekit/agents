@@ -88,13 +88,8 @@ impl RunStream {
         let resources = self.0.resources.get_or_init(|| resources);
         let input = resources.attribution().map_err(|error| Invalid(error.to_string())).and_then(
             |identity| {
-                let cx = self
-                    .0
-                    .env
-                    .tracer
-                    .root()
-                    .with_thread(identity.thread.as_deref())
-                    .with_channel(identity.channel.as_deref());
+                // A text run inherits attribution without enrolling the run in job recording.
+                let cx = self.0.env.tracer.root().with_attribution(identity.clone()).with_job(None);
                 crate::telemetry::logs::with(identity, || build(cx))
             },
         );
