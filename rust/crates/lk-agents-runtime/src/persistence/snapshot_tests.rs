@@ -76,7 +76,7 @@ async fn compact_checkpoints_reuse_values_and_preserve_private_revisions() {
     assert_eq!(journal.iter().filter(|row| row.r#type == "value").count(), 3);
     let raw = partition.info().await.unwrap().unwrap().state;
     assert!(serde_json::to_string(&raw).unwrap().len() < 1000);
-    let (restored, _) = hydrate(&partition, raw, &[]).await.unwrap();
+    let restored = hydrate(&partition, raw, &[]).await.unwrap();
     assert_eq!(restored, Some(state.clone()));
 
     // One fork edits the shared item; the other must keep the exact old revision.
@@ -218,7 +218,7 @@ async fn long_histories_do_not_grow_the_routing_snapshot() {
     run.checkpoint(state.clone(), vec![]).await.unwrap();
     let raw = partition.info().await.unwrap().unwrap().state;
     assert!(serde_json::to_string(&raw).unwrap().len() < 1000);
-    let (hydrated, _) = hydrate(&partition, raw, &[]).await.unwrap();
+    let hydrated = hydrate(&partition, raw, &[]).await.unwrap();
     assert_eq!(hydrated, Some(state));
     run.commit(CommitOptions::default()).await.unwrap();
     fixture.cleanup(&[&thread]).await;
@@ -261,7 +261,7 @@ async fn long_history_checkpoint_latency_benchmark() {
         writes.push(checkpoint_started.elapsed());
         let read_started = std::time::Instant::now();
         let raw = partition.info().await.unwrap().unwrap().state;
-        let (restored, _) = hydrate(&partition, raw, &[]).await.unwrap();
+        let restored = hydrate(&partition, raw, &[]).await.unwrap();
         reads.push(read_started.elapsed());
         assert_eq!(restored.as_ref(), Some(&state));
     }
