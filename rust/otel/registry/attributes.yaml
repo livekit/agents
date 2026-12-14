@@ -186,7 +186,6 @@ groups:
       - {id: lk.simulation.run_id, type: string, stability: development, brief: Simulation run the session belongs to.}
       - {id: lk.thread_id, type: string, stability: development, brief: "The conversation thread ID, when the call or text run has a thread."}
       - {id: room_id, type: string, stability: development, brief: "The room session id: Cloud's ingest, session view and Agent Insights find a job by it."}
-      - {id: thread_id, type: string, stability: development, brief: The conversation thread ID under the same key as structured logs.}
   - id: registry.livekit.agents.endpoint
     type: attribute_group
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::endpoint`.

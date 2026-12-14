@@ -626,13 +626,14 @@ async def test_a2a_logs_and_spans_share_the_new_thread(
         caplog.handler.removeFilter(fields_filter)
 
     inside, outside = [r for r in caplog.records if r.name == logger.name]
-    assert getattr(inside, "thread_id", None) == thread_id
-    assert not hasattr(outside, "thread_id")
+    assert getattr(inside, "lk.thread_id", None) == thread_id
+    assert not hasattr(outside, "lk.thread_id")
     await collector.exported("a2a_request", "agent_run")
     for span in collector.spans.values():
         if span["name"] in ("a2a_request", "agent_run"):
             fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
-            assert fields["lk.thread_id"] == fields["thread_id"] == {"stringValue": thread_id}
+            assert "thread_id" not in fields
+            assert fields["lk.thread_id"] == {"stringValue": thread_id}
 
 
 async def test_native_tool_warning_keeps_the_a2a_thread(
@@ -657,7 +658,8 @@ async def test_native_tool_warning_keeps_the_a2a_thread(
     [warning] = [
         r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
     ]
-    assert getattr(warning, "thread_id", None) == thread_id
+    assert not hasattr(warning, "thread_id")
+    assert getattr(warning, "lk.thread_id", None) == thread_id
 
 
 async def test_bridge_preserves_the_application_span_attribute_budget(
@@ -684,7 +686,8 @@ async def test_bridge_preserves_the_application_span_attribute_budget(
     await collector.exported("app.full")
     [copy] = [s for s in collector.spans.values() if s["name"] == "app.full"]
     fields = {a["key"]: a["value"] for a in copy["attributes"]}
-    assert fields["thread_id"] == fields["lk.thread_id"] == {"stringValue": thread}
+    assert "thread_id" not in fields
+    assert fields["lk.thread_id"] == {"stringValue": thread}
     assert attributes.keys() <= fields.keys()
 
 
@@ -723,11 +726,11 @@ async def test_application_attributes_cannot_supply_or_replace_thread_ids(
         assert len(spans) == 2
         for span in spans:
             fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
-            for key in ("thread_id", "lk.thread_id"):
-                if name == "app.inside":
-                    assert fields[key] == {"stringValue": thread_id}
-                else:
-                    assert key not in fields
+            assert "thread_id" not in fields
+            if name == "app.inside":
+                assert fields["lk.thread_id"] == {"stringValue": thread_id}
+            else:
+                assert "lk.thread_id" not in fields
 
 
 @pytest.mark.parametrize("session", [False, True])
@@ -770,12 +773,13 @@ async def test_nested_text_callbacks_inherit_only_the_a2a_telemetry_thread(
         caplog.handler.removeFilter(fields)
     thread_id = response.json()["result"]["task"]["contextId"]
     [record] = [r for r in caplog.records if r.name == "test.nested"]
-    assert getattr(record, "thread_id", None) == thread_id
+    assert getattr(record, "lk.thread_id", None) == thread_id
     await collector.exported("app.inner", "agent_run")
     for span in collector.spans.values():
         if span["name"] in ("app.inner", "agent_run", "function_tool"):
             attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
-            assert attrs["thread_id"] == attrs["lk.thread_id"] == {"stringValue": thread_id}
+            assert "thread_id" not in attrs
+            assert attrs["lk.thread_id"] == {"stringValue": thread_id}
 
 
 @pytest.mark.parametrize("exists", [True, False])
@@ -800,8 +804,8 @@ async def test_a2a_request_thread_on_invalid_delegation(
     await collector.exported("a2a_request")
     [span] = [s for s in collector.spans.values() if s["name"] == "a2a_request"]
     attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
-    for key in ("thread_id", "lk.thread_id"):
-        assert attrs.get(key) == ({"stringValue": thread_id} if exists else None)
+    assert "thread_id" not in attrs
+    assert attrs.get("lk.thread_id") == ({"stringValue": thread_id} if exists else None)
 
 
 async def test_bridge_releases_abandoned_span_owners(
@@ -853,7 +857,7 @@ async def test_a2a_handler_failure_logs_keep_the_resolved_thread(
     [thread_id] = threads
     failures = [r for r in caplog.records if "the a2a_session handler raised" in r.getMessage()]
     assert any("ValueError: handler failure" in r.getMessage() for r in failures)
-    assert all(getattr(r, "thread_id", None) == thread_id for r in failures)
+    assert all(getattr(r, "lk.thread_id", None) == thread_id for r in failures)
 
 
 async def test_an_a2a_turn_continues_the_callers_trace(
@@ -1148,12 +1152,13 @@ async def test_job_uses_the_bound_runs_thread_for_logs_and_spans(
         run_job(use, agent_proto.Job(id="AJ_job", thread_id=job_id), storage=thread_storage),
     )
     [record] = [r for r in caplog.records if r.name == "test.bound"]
-    assert getattr(record, "thread_id", None) == store_id
+    assert getattr(record, "lk.thread_id", None) == store_id
     await collector.exported("agent_run", "app.bound")
     for span in collector.spans.values():
         if span["name"] in ("app.bound", "agent_run"):
             attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
-            assert attrs["thread_id"] == attrs["lk.thread_id"] == {"stringValue": store_id}
+            assert "thread_id" not in attrs
+            assert attrs["lk.thread_id"] == {"stringValue": store_id}
 
 
 @pytest.mark.parametrize("token", [None, "remote-token"])
@@ -1204,7 +1209,7 @@ async def test_a_thread_handle_does_not_resolve_an_in_memory_text_store(
     [warning] = [
         r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
     ]
-    assert not hasattr(warning, "thread_id")
+    assert not hasattr(warning, "lk.thread_id")
     await collector.exported("agent_run", "llm_request", "function_tool", "app.hello")
     for span in collector.spans.values():
         assert not {"thread_id", "lk.thread_id"}.intersection(
@@ -1262,8 +1267,8 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested")
     await run_job(entrypoint, job, storage=thread_storage)
     before, during = [r for r in caplog.records if r.name == logger.name]
-    assert not hasattr(before, "thread_id")
-    assert getattr(during, "thread_id", None) == (thread_id if resolved else None)
+    assert not hasattr(before, "lk.thread_id")
+    assert getattr(during, "lk.thread_id", None) == (thread_id if resolved else None)
     await collector.exported(
         "app.resolving",
         "job_entrypoint",
@@ -1275,11 +1280,11 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     )
     for span in collector.spans.values():
         fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
-        for key in ("lk.thread_id", "thread_id"):
-            if resolved and span["name"] != "app.resolving":
-                assert fields.get(key) == {"stringValue": thread_id}, span["name"]
-            else:
-                assert key not in fields, span["name"]
+        assert "thread_id" not in fields
+        if resolved and span["name"] != "app.resolving":
+            assert fields.get("lk.thread_id") == {"stringValue": thread_id}, span["name"]
+        else:
+            assert "lk.thread_id" not in fields, span["name"]
 
 
 async def test_a_jobs_callback_spans_nest_under_their_job_spans(

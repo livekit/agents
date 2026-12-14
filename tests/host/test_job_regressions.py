@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import json
 import logging
 import sys
 import types
@@ -16,7 +18,7 @@ import pytest
 from aiohttp import web
 
 from livekit import api
-from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core
+from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core, cli
 from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
@@ -33,7 +35,11 @@ KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
 
 @pytest.mark.parametrize("resolved", [True, False])
 async def test_job_logs_carry_only_the_resolved_thread(
-    run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture, resolved: bool
+    run_job: RunJob,
+    thread_storage: Storage,
+    caplog: pytest.LogCaptureFixture,
+    resolved: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     thread_id = (
         (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
@@ -44,11 +50,22 @@ async def test_job_logs_carry_only_the_resolved_thread(
         ctx.shutdown("done")
 
     job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
-    await run_job(entrypoint, job, storage=thread_storage)
-    logging.getLogger("app").warning("outside job")
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    try:
+        await run_job(entrypoint, job, storage=thread_storage)
+        logging.getLogger("app").warning("outside job")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    lines = [json.loads(line) for line in output.getvalue().splitlines() if "inside job" in line]
+    [logged] = lines
+    assert "thread_id" not in logged
+    assert logged.get("lk.thread_id") == (thread_id if resolved else None)
     inside, outside = [r for r in caplog.records if r.name == "app"]
-    assert getattr(inside, "thread_id", None) == (thread_id if resolved else None)
-    assert not hasattr(outside, "thread_id")
+    assert getattr(inside, "lk.thread_id", None) == (thread_id if resolved else None)
+    assert not hasattr(outside, "lk.thread_id")
 
 
 async def test_job_version_fields_override_defaults_but_preserve_extra(

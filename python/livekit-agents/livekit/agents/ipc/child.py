@@ -24,6 +24,7 @@ from typing import Any, TypeVar, cast
 from livekit import rtc
 
 from .. import _core, telemetry
+from .._generated import semconv
 from .._generated.cli import LogLevel, LogStyle
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
@@ -131,7 +132,7 @@ class _JobProc:
             )
         thread = self._job_ctx.thread
         if thread is not None:
-            self.log_fields["thread_id"] = thread.id
+            self.log_fields[semconv.LK_THREAD_ID] = thread.id
         await self._job_ctx._prepare_store(self._args.partition_key)
         # The root span must exist before the job task can run.
         run.start_trace(job, thread.id if thread is not None else None)

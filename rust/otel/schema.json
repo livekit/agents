@@ -6440,11 +6440,6 @@
           "required": false
         },
         {
-          "key": "thread_id",
-          "type": "string",
-          "required": false
-        },
-        {
           "key": "error.type",
           "type": "string",
           "required": false,

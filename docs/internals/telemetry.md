@@ -301,14 +301,13 @@ On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 
 The exporter writes the room and job aliases for existing Cloud consumers.
-The thread alias matches the field name in structured logs. Both thread keys
-carry the same resolved ID.
+Structured logs and OTLP records use the same key for the resolved thread.
 
 | Identity | Namespaced key | Additional key |
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
-| Conversation thread (spans, logs and Cloud metrics) | `lk.thread_id` | `thread_id` |
+| Conversation thread (spans, logs and Cloud metrics) | `lk.thread_id` | |
 | Room name | `lk.pii.room_name` | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |
 | SDK (resource) | `lk.sdk.name`, `lk.sdk.version` | |

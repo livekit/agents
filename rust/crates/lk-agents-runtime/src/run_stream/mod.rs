@@ -143,7 +143,7 @@ impl Inner {
                     inner.env.clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                 let closed = source.close(deadline).await;
                 if !matches!(closed, lk_agents_abi::Closed::Clean) {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = inner.telemetry_thread().as_deref(); "the run's source cleanup missed its deadline: {closed:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = inner.telemetry_thread().as_deref(); "the run's source cleanup missed its deadline: {closed:?}");
                 }
             }
             let cleanup = match inner.resources.get() {
@@ -245,7 +245,7 @@ impl Inner {
                     }
                 }
                 Ok(Some(Message::Incomplete(pending))) => {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = self.telemetry_thread().as_deref(); "the run's cleanup missed its deadline: {pending:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(); "the run's cleanup missed its deadline: {pending:?}");
                 }
                 other => {
                     drop(input);
@@ -358,7 +358,7 @@ impl stream::RunStream for RunStream {
         let closing = <Self as stream::RunStream>::aclose(self);
         Box::pin(async move {
             if let Err(error) = closing.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = thread.as_deref(); "the failed stream could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread.as_deref(); "the failed stream could not close: {error}");
             }
         })
     }

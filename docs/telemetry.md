@@ -42,8 +42,9 @@ telemetry.configure(
 | `metadata=` | none | none |
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
 
-The SDK reserves `thread_id` and `lk.thread_id` in process metadata and application
-span attributes. It exports these keys only after storage resolves a thread.
+After storage resolves a thread, the SDK adds `lk.thread_id` to structured logs,
+spans, session report logs, and Cloud metrics. It ignores `lk.thread_id` and
+`thread_id` in process metadata and application span attributes.
 
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier

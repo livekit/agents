@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from types import TracebackType
 from typing import TypeAlias
 
+from ._generated import semconv
 from .version import __version__
 
 DEV_LEVEL = 23
@@ -72,11 +73,11 @@ logging.setLoggerClass(_logger_class)
 
 
 def _add_thread_id(record: logging.LogRecord, fallback: str | None = None) -> None:
-    if not hasattr(record, "thread_id"):
+    if not hasattr(record, semconv.LK_THREAD_ID):
         from .voice.agent_run import current_thread_id
 
         if thread_id := current_thread_id() or fallback:
-            record.thread_id = thread_id
+            setattr(record, semconv.LK_THREAD_ID, thread_id)
 
 
 class _GlobalLogFieldsFilter(logging.Filter):

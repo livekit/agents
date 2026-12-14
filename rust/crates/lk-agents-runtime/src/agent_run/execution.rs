@@ -224,7 +224,7 @@ impl Execution {
                 log_repaired_arguments(self.cx.thread(), &call_id, &error, repaired)
             }
             AgentRunEffect::IncompleteCleanup { pending } => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = self.cx.thread(); "agent run cleanup missed its deadline: {}", pending.join(", "));
+                log::error!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.cx.thread(); "agent run cleanup missed its deadline: {}", pending.join(", "));
                 return Some(RunUpdate::IncompleteCleanup(pending));
             }
             AgentRunEffect::Finished { result, input_requirements } => {
@@ -553,7 +553,7 @@ fn log_repaired_arguments(thread: Option<&str>, call_id: &str, error: &str, repa
     };
     log::warn!(
         target: lk_agents_abi::LOG_TARGET,
-        thread_id = thread,
+        (telemetry::log_keys::THREAD_ID) = thread,
         call_id = call_id,
         (telemetry::log_keys::REPAIRED) = repaired.as_str(),
         (telemetry::log_keys::ERROR) = error;
@@ -651,7 +651,7 @@ async fn stream_request(
                 });
                 let closed = stream.close(deadline).await;
                 if closed != lk_agents_abi::Closed::Clean {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = trace.cx().thread(), request = request.0, outcome:? = closed; "cancelled model request cleanup incomplete");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = trace.cx().thread(), request = request.0, outcome:? = closed; "cancelled model request cleanup incomplete");
                 }
                 let error = ApiError::cancelled("the request was cancelled").into();
                 break Report::Core(AgentRunEvent::LlmFailed { request, error });

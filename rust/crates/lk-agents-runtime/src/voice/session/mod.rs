@@ -661,7 +661,7 @@ impl VoiceSession {
             // A stopped receiver has already closed the session.
             let _ = api.send(Command::Close(Close { reason, drain: options.drain, error }));
             if time.timeout(CLOSE_WATCHDOG, api.closed()).await.is_err() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = session.thread(), timeout_ms = CLOSE_WATCHDOG.as_millis() as u64; "voice session close watchdog fired");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = session.thread(), timeout_ms = CLOSE_WATCHDOG.as_millis() as u64; "voice session close watchdog fired");
                 let overrun =
                     telemetry::TeardownOverrun { stage: telemetry::TeardownStage::SessionClose };
                 telemetry::measure(&session, &overrun, 1u64);
@@ -678,7 +678,7 @@ impl VoiceSession {
             if let Some(drained) = drained
                 && time.timeout(HOST_TEARDOWN_TIMEOUT, drained).await.is_err()
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = session.thread(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session host drain timed out");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = session.thread(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session host drain timed out");
             }
             drop(loop_tasks);
         }
@@ -694,7 +694,7 @@ impl VoiceSession {
         async move {
             outputs.aclose().await;
             if time.timeout(HOST_TEARDOWN_TIMEOUT, room_io.aclose()).await.is_err() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = thread.as_deref(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session room cleanup timed out");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "voice session room cleanup timed out");
             }
         }
     }
@@ -923,7 +923,7 @@ impl VoiceSession {
         thread: Option<&str>,
     ) {
         if let Err(error) = scopes.discard(activation).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = thread; "the refused agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread; "the refused agent toolsets could not close: {error}");
         }
     }
 
@@ -1048,7 +1048,7 @@ impl SessionRunner {
                 let text = t.ev.best_alternative().map(|a| a.text.as_str()).unwrap_or_default();
                 let shown = self.room_io.on_user_input_transcribed(text, t.is_final, &t.segment);
                 if let Err(error) = shown.await {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.session.thread(); "user transcript not published: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.session.thread(); "user transcript not published: {error}");
                 }
             }
             VoiceHostEvent::Session(SessionEvent::UserInputCorrected { segment, text, .. }) => {
@@ -1147,7 +1147,7 @@ impl<T: Send + 'static> Pusher<T> {
         self.end();
         source.close(clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
         if let Err(error) = ended {
-            log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = thread.as_deref(); "say(): the stream it speaks raised: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(); "say(): the stream it speaks raised: {error}");
         }
     }
 }

@@ -36,18 +36,16 @@ pub struct ThreadIdentity {
     /// The conversation thread ID, when the call or text run has a thread.
     #[attr("lk.thread_id")]
     pub lk_thread_id: Option<String>,
-    /// The conversation thread ID under the same key as structured logs.
-    #[attr("thread_id")]
-    pub thread_id: Option<String>,
 }
 
 impl ThreadIdentity {
     pub fn is_key(key: &str) -> bool {
-        matches!(key, "thread_id" | "lk.thread_id")
+        // Block the unqualified spelling too so metadata cannot add a second ID.
+        matches!(key, log_keys::THREAD_ID | "thread_id")
     }
 
     pub fn new(thread: Option<&str>) -> Self {
-        Self { lk_thread_id: thread.map(str::to_owned), thread_id: thread.map(str::to_owned) }
+        Self { lk_thread_id: thread.map(str::to_owned) }
     }
 }
 
@@ -193,6 +191,7 @@ pub const GENAI_CONTENT: &[&str] = &[
 /// Keys of process log lines and session diagnostics. Logs never reach OTLP; the hosted log
 /// sidecar redacts content keys by their `lk.pii.` prefix.
 pub mod log_keys {
+    pub const THREAD_ID: &str = "lk.thread_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

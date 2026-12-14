@@ -154,9 +154,8 @@ fn report_logs_use_the_primary_sessions_resolved_thread() {
         assert!(!logs.is_empty());
         for log in logs {
             let fields = attrs(&log);
-            for key in ["thread_id", "lk.thread_id"] {
-                assert_eq!(fields.get(key).and_then(Value::as_str), thread);
-            }
+            assert_eq!(fields.get("lk.thread_id").and_then(Value::as_str), thread);
+            assert!(fields.get("thread_id").is_none());
         }
     }
 }

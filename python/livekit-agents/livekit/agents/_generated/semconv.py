@@ -216,7 +216,6 @@ SESSION_TAGS: Final = "session.tags"
 SEVERITY: Final = "severity"
 STAGE: Final = "stage"
 TAG: Final = "tag"
-THREAD_ID: Final = "thread_id"
 USAGE: Final = "usage"
 WRITE: Final = "write"
 

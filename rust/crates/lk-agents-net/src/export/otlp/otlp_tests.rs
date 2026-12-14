@@ -265,7 +265,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
             assert_eq!(attr(a, "job_id").cloned(), string(&job));
             let thread = (job == "AJ_1").then(|| Any::StringValue("AT_1".into()));
             assert_eq!(attr(a, "lk.thread_id"), thread.as_ref());
-            assert_eq!(attr(a, "thread_id"), thread.as_ref());
+            assert_eq!(attr(a, "thread_id"), None);
             assert_eq!(attr(a, "room_id").cloned(), string(&format!("RM_{job}")));
             assert_eq!(attr(a, "lk.pii.room_name").cloned(), string("private-room"));
             assert_eq!(attr(a, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
@@ -287,7 +287,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
     assert_eq!(scope_logs.scope.as_ref().unwrap().name, "chat_history");
     let record = &scope_logs.log_records[0];
     assert_eq!(attr(&record.attributes, "job_id").cloned(), string("AJ_1"));
-    assert_eq!(attr(&record.attributes, "thread_id").cloned(), string("AT_1"));
+    assert_eq!(attr(&record.attributes, "thread_id"), None);
     assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string("AT_1"));
     assert_eq!(attr(&record.attributes, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
 }
@@ -376,14 +376,13 @@ async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
     exporter.record(span(
         "agent_run",
         Some("AJ_1"),
-        vec![("thread_id".into(), "AT_run".into()), ("lk.thread_id".into(), "AT_run".into())],
+        vec![("lk.thread_id".into(), "AT_run".into())],
     ));
     assert!(exporter.flush(None, LIMIT).await);
     for rx in [&mut cloud_rx, &mut app_rx] {
         let span = only_span(&received(rx)[0]);
-        for key in ["thread_id", "lk.thread_id"] {
-            assert_eq!(attr(&span.attributes, key).cloned(), string("AT_run"));
-        }
+        assert_eq!(attr(&span.attributes, "lk.thread_id").cloned(), string("AT_run"));
+        assert_eq!(attr(&span.attributes, "thread_id"), None);
         assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_1"));
     }
 }
@@ -409,9 +408,8 @@ async fn cloud_report_logs_prefer_the_session_thread_and_fall_back_to_the_job() 
             .unwrap();
         let logs: ExportLogsServiceRequest = received(&mut rx)[0].decode();
         let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
-        for key in ["thread_id", "lk.thread_id"] {
-            assert_eq!(attr(&record.attributes, key).cloned(), string(expected));
-        }
+        assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string(expected));
+        assert_eq!(attr(&record.attributes, "thread_id"), None);
     }
 }
 
@@ -448,7 +446,7 @@ async fn each_destination_applies_its_own_content_policy() {
         assert_eq!(attr(a, "gen_ai.request.model").cloned(), string("gpt"));
         assert_eq!(attr(a, "deployment.environment").cloned(), string("prod"));
         assert_eq!(attr(a, "lk.job_id").cloned(), string("AJ_1"));
-        assert_eq!(attr(a, "thread_id").cloned(), string("AT_1"));
+        assert_eq!(attr(a, "thread_id"), None);
         assert_eq!(attr(a, "lk.thread_id").cloned(), string("AT_1"));
         let event = &cloud.events[0].attributes;
         let message = if redaction { REDACTED_EXCEPTION } else { "secret failure" };
@@ -523,7 +521,7 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_1"));
     for (_, points) in &cloud {
         for (_, labels) in points {
-            assert_eq!(attr(labels, "thread_id").cloned(), string("AT_1"));
+            assert_eq!(attr(labels, "thread_id"), None);
             assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
         }
     }

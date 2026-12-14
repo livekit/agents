@@ -427,7 +427,7 @@ async def test_failed_say_stream_logs_only_the_resolved_thread(
     )
     _core.flush_logs()
     [error] = [r for r in caplog.records if "the stream it speaks raised" in r.getMessage()]
-    assert getattr(error, "thread_id", None) == (thread_id if resolved else None)
+    assert getattr(error, "lk.thread_id", None) == (thread_id if resolved else None)
 
 
 @pytest.mark.parametrize("resolved", [True, False])
@@ -452,7 +452,7 @@ async def test_voice_toolset_cleanup_logs_the_resolved_thread(
     [warning] = [
         r for r in caplog.records if "the agent toolsets could not close" in r.getMessage()
     ]
-    assert getattr(warning, "thread_id", None) == (thread_id if resolved else None)
+    assert getattr(warning, "lk.thread_id", None) == (thread_id if resolved else None)
 
 
 @pytest.mark.parametrize("entrypoint", ["agent.run", "TextSession.run"])

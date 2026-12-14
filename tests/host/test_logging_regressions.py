@@ -86,7 +86,7 @@ def test_log_version_fields_before_job_start(
 
     default, explicit = [json.loads(line) for line in output.getvalue().splitlines()]
     assert default["sdk_version"] == __version__
-    assert "thread_id" not in default
+    assert "lk.thread_id" not in default and "thread_id" not in default
     if value:
         assert default["agent_version"] == "hosted-v2"
         assert default["agent_deployment"] == "hosted-blue"
