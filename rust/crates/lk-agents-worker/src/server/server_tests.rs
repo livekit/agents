@@ -14,6 +14,8 @@ use super::settings::tests::settings;
 use crate::RunningJobInfo;
 use host::{JobPool, PoolFactory};
 
+type SnapshotHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 struct Host {
     started: Arc<tokio::sync::Notify>,
@@ -25,6 +27,8 @@ struct Host {
     fail_start: bool,
     /// The host's start panics.
     panic_start: bool,
+    /// Runs once in the pool's next `active_jobs`, after the pool took its snapshot.
+    on_snapshot: Arc<parking_lot::Mutex<Option<SnapshotHook>>>,
 }
 
 impl Host {
@@ -37,6 +41,7 @@ impl Host {
             start_gate: None,
             fail_start: false,
             panic_start: false,
+            on_snapshot: Arc::default(),
         }
     }
 }
@@ -101,6 +106,9 @@ impl JobPool for Pool {
     async fn terminate(&self, _: &str) {}
     fn set_target_idle(&self, _: usize) {}
     fn active_jobs(&self) -> Vec<RunningJobInfo> {
+        if let Some(hook) = self.0.on_snapshot.lock().take() {
+            hook();
+        }
         Vec::new()
     }
     async fn join(&self) {
@@ -524,4 +532,43 @@ fn a_simulated_job_names_its_agent_and_room() {
     )
     .unwrap();
     assert_eq!(named.accept_arguments.identity, minted.accept_arguments.identity);
+}
+
+// A kept job that launches between the two reads of a capture: after the pool gave its jobs,
+// before the waiting jobs are read. Catches a capture that names the job on neither list, so
+// the next reload drops it.
+#[tokio::test]
+async fn a_capture_names_a_kept_job_that_launches_during_it() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let jobs = vec![kept("AJ_ok")];
+    callbacks.hold_for_reload(&jobs);
+    let reloader = callbacks.clone();
+    let reload = Arc::new(parking_lot::Mutex::new(None));
+    let started = reload.clone();
+    *host.on_snapshot.lock() = Some(Box::new(move || {
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(reloader.reload(jobs, |info| async { Some(info) }, |_| {}))
+        });
+        // The reload ends here, or it waits for the capture to end.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *started.lock() = Some(thread);
+    }));
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_ok"]);
+    let thread = reload.lock().take().unwrap();
+    thread.join().unwrap().unwrap();
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
 }

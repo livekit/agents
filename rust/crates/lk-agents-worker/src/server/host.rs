@@ -317,8 +317,11 @@ impl ServerCallbacks {
     /// The jobs on a job process, and the kept jobs of a reload that still wait for one. A
     /// capture for the next reload must name both, or that reload drops the jobs that wait.
     pub(crate) fn active_jobs(&self) -> Vec<RunningJobInfo> {
+        // Locked before the pool is read: a job leaves the waiting jobs after its launch, so
+        // one that launches during this call is on one of the two lists.
+        let resuming = self.resuming.lock();
         let mut jobs = self.pool().map(|pool| pool.active_jobs()).unwrap_or_default();
-        for info in self.resuming.lock().iter() {
+        for info in resuming.iter() {
             if !jobs.iter().any(|job| job.job.id == info.job.id) {
                 jobs.push(info.clone());
             }
