@@ -21,7 +21,7 @@ import time
 from collections.abc import Generator, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, overload
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, field_serializer
 from typing_extensions import TypedDict
 
 from livekit import rtc
@@ -433,7 +433,8 @@ def _without_replay_media(extra: dict[str, Any]) -> dict[str, Any]:
     """``extra`` without the hosted video reads an assistant message keeps for replay.
 
     Their frames and audio are data URLs, megabytes a read: they are sent back to the
-    provider, but kept out of serialized transcripts, telemetry and session events.
+    provider, but kept out of every serialized form (transcripts, session reports,
+    telemetry and session events).
     """
     openai_extra = extra.get("openai")
     if not isinstance(openai_extra, dict) or "video_items" not in openai_extra:
@@ -453,6 +454,10 @@ class ChatMessage(_ChatItemBase):
     metrics: MetricsReport = Field(default_factory=lambda: MetricsReport())
     created_at: float = Field(default_factory=time.time)
     hash: bytes | None = Field(default=None, deprecated="hash is deprecated")
+
+    @field_serializer("extra")
+    def _serialize_extra(self, extra: dict[str, Any]) -> dict[str, Any]:
+        return _without_replay_media(extra)
 
     @property
     def text_content(self) -> str | None:
@@ -834,7 +839,6 @@ class ChatContext:
                 item = item.model_copy()
                 if exclude_image:
                     item.content = [c for c in item.content if not isinstance(c, ImageContent)]
-                    item.extra = _without_replay_media(item.extra)
                 if exclude_audio:
                     item.content = [c for c in item.content if not isinstance(c, AudioContent)]
                 # only strip the <expr/> dialect, and only in assistant messages

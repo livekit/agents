@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from collections.abc import AsyncGenerator
 from typing import Any, Protocol, cast
 
@@ -53,8 +54,8 @@ _AUDIO_VIDEO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
 
 def _reads_audio_and_video(model: str) -> bool:
     # dated snapshots (gpt-6.3-astra-2026-12-01) share the alias's capabilities
-    name = model.rsplit("/", 1)[-1]
-    return any(name == m or name.startswith(f"{m}-") for m in _AUDIO_VIDEO_INPUT_MODELS)
+    name = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model.rsplit("/", 1)[-1])
+    return name in _AUDIO_VIDEO_INPUT_MODELS
 
 
 # models already warned that they were sent a request without VideoRead
@@ -77,15 +78,33 @@ def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool)
     return {**extra_kwargs, "tool_choice": choice}
 
 
-def _replayable_video_items(output: Any) -> list[dict[str, Any]]:
-    """The completed video calls and results of a response, as input items.
+# fields a replayed item must carry that the output item may leave out
+_VIDEO_REPLAY_REQUIRED: dict[str, tuple[str, ...]] = {
+    "video_read_call": ("start_seconds", "end_seconds", "modalities"),
+    "video_read_call_output": ("output",),
+    "video_metadata_call_output": ("output",),
+}
+
+
+def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The video calls of a response that can be replayed as input items, with their results.
 
     A history resent in full (``store=False``, or after an interrupted reply) carries
-    them ahead of the answer they produced; only completed calls can be replayed.
+    them ahead of the answer they produced. Only a completed call with its completed
+    result can be replayed; one without the other is rejected.
     """
-    items = [it.model_dump(exclude_none=True) for it in output if it.type.startswith("video_")]
-    unfinished = {it.get("call_id") for it in items if it.get("status", "completed") != "completed"}
-    return [it for it in items if it.get("call_id") not in unfinished]
+    done = {
+        (it["type"], it.get("call_id"))
+        for it in items
+        if it.get("status", "completed") == "completed"
+        and all(k in it for k in _VIDEO_REPLAY_REQUIRED.get(it["type"], ()))
+    }
+
+    def _paired(it: dict[str, Any]) -> bool:
+        call = it["type"].removesuffix("_output")
+        return {(call, it.get("call_id")), (f"{call}_output", it.get("call_id"))} <= done
+
+    return [it for it in items if _paired(it)]
 
 
 def check_idle_timeout(timeout: float | None) -> float | None:
@@ -313,7 +332,8 @@ class ResponsesLLMStream(llm.LLMStream):
         self._held_commentary: list[str] = []
         self._answer_started = False
         self._phase: str | None = None
-        self._video_items: list[Any] = []
+        self._video_items: list[dict[str, Any]] = []
+        self._text_sent = False
         self._prev_resp = prev_resp
         self._input_items: list[dict[str, Any]] = []
 
@@ -350,6 +370,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._answer_started = False
         self._phase = None
         self._video_items = []
+        self._text_sent = False
         self._tool_ctx = llm.ToolContext(self.tools)
         tool_schemas = cast(
             list[ToolParam],
@@ -556,6 +577,12 @@ class ResponsesLLMStream(llm.LLMStream):
             self._handle_response_failed(event)
         if isinstance(event, ResponseIncompleteEvent):
             self._handle_response_incomplete(event)
+        if chunk is not None and chunk.delta and chunk.delta.content and not self._text_sent:
+            # the reads go on the reply with its first text: past it the stream neither retries
+            # nor falls back, so they can't outlive the attempt that made them
+            self._text_sent = True
+            if self._video_items:
+                chunk.delta.extra = {**(chunk.delta.extra or {}), **self._openai_extra()}
         if chunk is not None:
             self._event_ch.send_nowait(chunk)
         return chunk
@@ -609,7 +636,13 @@ class ResponsesLLMStream(llm.LLMStream):
                 )
 
         self._response_completed = True
-        video_items = _replayable_video_items(event.response.output)
+        video_items = _replayable_video_items(
+            [
+                it.model_dump(exclude_none=True)
+                for it in event.response.output
+                if it.type.startswith("video_")
+            ]
+        )
 
         def _output_wire_items() -> list[dict[str, Any]]:
             # the output as the agent stores it: the spoken text as one assistant message,
@@ -701,25 +734,29 @@ class ResponsesLLMStream(llm.LLMStream):
             # Models like gpt-5.3-codex label assistant messages as intermediate
             # `commentary` or the `final_answer`
             self._phase = event.item.phase
-            chunk = self._openai_extra_chunk()
+            chunk = llm.ChatChunk(
+                id=self._response_id,
+                delta=llm.ChoiceDelta(role="assistant", content=None, extra=self._openai_extra()),
+            )
         elif event.item.type.startswith("video_"):
-            # stored on the assistant message as each read finishes, so a resent history
-            # replays them, even after a reply interrupted before response.completed
-            self._video_items.append(event.item)
-            chunk = self._openai_extra_chunk()
+            # stored on the assistant message, so a resent history replays the reads, even
+            # after a reply interrupted before response.completed
+            self._video_items.append(event.item.model_dump(exclude_none=True))
+            if self._text_sent:
+                chunk = llm.ChatChunk(
+                    id=self._response_id,
+                    delta=llm.ChoiceDelta(role="assistant", extra=self._openai_extra()),
+                )
         return chunk
 
-    def _openai_extra_chunk(self) -> llm.ChatChunk:
+    def _openai_extra(self) -> dict[str, Any]:
         # extra merges shallowly, so every chunk carries all of extra["openai"]
         extra: dict[str, Any] = {}
         if self._phase is not None:
             extra["phase"] = self._phase
-        if video_items := _replayable_video_items(self._video_items):
+        if self._text_sent and (video_items := _replayable_video_items(self._video_items)):
             extra["video_items"] = video_items
-        return llm.ChatChunk(
-            id=self._response_id,
-            delta=llm.ChoiceDelta(role="assistant", content=None, extra={"openai": extra}),
-        )
+        return {"openai": extra}
 
     def _handle_response_output_text_delta(
         self, event: ResponseTextDeltaEvent

@@ -884,9 +884,17 @@ class _ScriptedResponsesWS:
         frames = [
             {"type": "response.created", "sequence_number": 0, "response": response},
             *(
-                {"type": "response.output_item.done", "sequence_number": 1, "output_index": i}
-                | {"item": item}
+                frame
                 for i, item in enumerate(output)
+                for frame in [
+                    *(
+                        {**_TEXT_DELTA, "item_id": item["id"], "delta": part["text"]}
+                        for part in item.get("content", [])
+                        if item["type"] == "message"
+                    ),
+                    {"type": "response.output_item.done", "sequence_number": 1}
+                    | {"output_index": i, "item": item},
+                ]
             ),
             {
                 "type": "response.completed",
@@ -1066,11 +1074,12 @@ async def test_hosted_video_read_is_spoken(caplog: pytest.LogCaptureFixture) -> 
 
     text = "".join(c.delta.content for c in chunks if c.delta and c.delta.content)
     assert text == "It says HELLO."
-    # the reads reach the stored reply before any text, so a reply interrupted mid-stream
-    # still replays them
-    first_text = next(i for i, c in enumerate(chunks) if c.delta and c.delta.content)
-    extras = [c.delta.extra for c in chunks[:first_text] if c.delta and c.delta.extra]
-    assert len(extras[-1]["openai"]["video_items"]) == 4
+    # the reads ride on the first text, so a reply interrupted mid-stream still replays them,
+    # and none reach the reply before the stream is past retrying
+    first_text = next(c for c in chunks if c.delta and c.delta.content)
+    assert first_text.delta and first_text.delta.extra
+    assert len(first_text.delta.extra["openai"]["video_items"]) == 4
+    assert not any(c.delta.extra for c in chunks[: chunks.index(first_text)] if c.delta)
     # the read results carry frames as data URLs; only the call id is logged
     logged = [r.__dict__["lk.pii.result"] for r in caplog.records if hasattr(r, "tool_type")]
     assert logged == [{"call_id": "vr_1"}] * 4
@@ -1153,11 +1162,24 @@ async def test_resent_history_replays_the_video_reads(resend: str) -> None:
     assert question == {"role": "user", "content": "What shape is shown?"}
 
 
-async def test_unfinished_video_reads_are_not_replayed() -> None:
-    items = _hosted_video_read_items()
+def _unfinished_read(items: list[dict]) -> None:
     items[2]["status"] = items[3]["status"] = "incomplete"
+
+
+def _orphan_read(items: list[dict]) -> None:
+    del items[3]  # the call finished, its result never came
+
+
+def _read_without_interval(items: list[dict]) -> None:
+    del items[2]["start_seconds"]  # a replayed read call requires it
+
+
+@pytest.mark.parametrize("broken", [_unfinished_read, _orphan_read, _read_without_interval])
+async def test_video_reads_that_cant_be_replayed_are_not_stored(broken) -> None:  # noqa: ANN001
+    items = _hosted_video_read_items()
     for it in items[2:]:
         it["call_id"] = "vr_2"
+    broken(items)
     ws = _ScriptedResponsesWS([[*items, _output_message("It says HELLO.")]])
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
@@ -1192,6 +1214,7 @@ async def test_video_is_dropped_from_a_request_without_video_read() -> None:
         ("gpt-6.3-astra", True),
         ("openai/gpt-6.3-astra", True),
         ("gpt-6.3-astra-2026-12-01", True),
+        ("gpt-6.3-astra-mini", False),
         ("gpt-4.1", False),
     ],
 )
@@ -1242,6 +1265,37 @@ async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
     assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
     # once per model, not every turn
     assert caplog.text.count("model can't read video") == 1
+
+
+async def test_video_reads_of_a_failed_attempt_are_not_stored() -> None:
+    # the first attempt reads the video, then the socket drops before any text; the retry
+    # answers without reading, so the reply must not carry the first attempt's reads
+    read = _stream_frames(_hosted_video_read_items())[:-1]
+    answer = _stream_frames([_phase_message("m", None, "It says HELLO.")])
+
+    class _FlakyWS(_ReplayResponsesWS):
+        def generate_response(self, payload: dict, **kwargs):  # noqa: ANN003, ANN201
+            self._frames = read if self.attempts == 0 else answer
+            return super().generate_response(payload, **kwargs)
+
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = _FlakyWS([])  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+
+    extra: dict = {}
+    async with llm_model.chat(
+        chat_ctx=chat_ctx,
+        tools=[openai_tools.VideoRead()],
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0, timeout=5.0),
+    ) as stream:
+        async for chunk in stream:
+            if chunk.delta and chunk.delta.extra:
+                extra.update(chunk.delta.extra)
+    await llm_model.aclose()
+
+    assert llm_model._ws.attempts == 2  # type: ignore[union-attr]
+    assert "video_items" not in extra.get("openai", {})
 
 
 @pytest.mark.parametrize(

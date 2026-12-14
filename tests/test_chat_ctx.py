@@ -1104,11 +1104,13 @@ def test_responses_replays_video_items_ahead_of_their_answer(video_input: bool) 
     assert items[1:] == ([*_VIDEO_ITEMS, answer] if video_input else [answer])
 
 
-def test_to_dict_drops_replayed_video_items_with_images() -> None:
+def test_replayed_video_items_are_never_serialized() -> None:
+    # their frames are data URLs, megabytes a read: sent to the provider, never serialized
     chat_ctx = _answered_video_ctx()
+    expected = {"openai": {"phase": "final_answer"}}
 
-    assert chat_ctx.to_dict()["items"][1]["extra"] == {"openai": {"phase": "final_answer"}}
-    kept = chat_ctx.to_dict(exclude_image=False)["items"][1]["extra"]
-    assert kept["openai"]["video_items"] == _VIDEO_ITEMS
+    assert chat_ctx.to_dict()["items"][1]["extra"] == expected
+    assert chat_ctx.to_dict(exclude_image=False)["items"][1]["extra"] == expected
+    assert chat_ctx.items[1].model_dump(mode="json")["extra"] == expected
     # the stored message keeps them
     assert chat_ctx.items[1].extra["openai"]["video_items"] == _VIDEO_ITEMS  # type: ignore[union-attr]
