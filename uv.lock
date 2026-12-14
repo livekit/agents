@@ -87,6 +87,7 @@ members = [
     "livekit-plugins-palabra",
     "livekit-plugins-perplexity",
     "livekit-plugins-phonic",
+    "livekit-plugins-pronunciada",
     "livekit-plugins-protoface",
     "livekit-plugins-resemble",
     "livekit-plugins-reson8",
@@ -1923,6 +1924,44 @@ wheels = [
 ]
 
 [[package]]
+name = "kaldi-native-fbank"
+version = "1.23.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/28/a2055eb4434b4ae5bc9f17184f44507cecc60c6d45764a3b18359f1ff811/kaldi_native_fbank-1.23.3.tar.gz", hash = "sha256:af54eb91319c28f1a6ed37b15ff1bbb9006438a990bae040bb0c51d2c650f8b8", size = 198506, upload-time = "2026-11-19T12:05:34.917Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/59/e84c2cea553b3e36a1d04b0d47f49bf06f79e963d4c5ac350e696e9b26cc/kaldi_native_fbank-1.23.3-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:5c3aeb82ec77bdab65ad328c30b5f67db592df7c951ccd4143c3d9b653c5069b", size = 847823, upload-time = "2026-11-19T15:35:21.384Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/3d/993846980473d2433d71916d8703cb1195e2d3214c9a55f63a0ec97b1b8c/kaldi_native_fbank-1.23.3-cp312-cp312-macosx_10_15_x86_64.whl", hash = "sha256:237be1d5ef2873ed7035c8d18f4a91d7dd63b56db5cd2136814613ef3f3ddca4", size = 483219, upload-time = "2026-11-19T15:47:15.065Z" },
+    { url = "https://files.pythonhosted.org/packages/27/44/b2c945c7520bd021b48beff70fe8b12b1061f21741c51b4174e5170fd7ab/kaldi_native_fbank-1.23.3-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:c3270c8b93636717964e15dc6144fe620cab345ba0348b6b8086a3967478ec14", size = 450655, upload-time = "2026-11-19T16:17:59.448Z" },
+    { url = "https://files.pythonhosted.org/packages/60/76/a8a0ba7dae115f72b926ee49f8e5897b64ad158acb2ac462cf584c19ac31/kaldi_native_fbank-1.23.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6156694b9705814c5b923f14f1523c3c7182ff10408ae77b2ec2cc8a7eb28e3a", size = 508113, upload-time = "2026-11-19T12:08:53.182Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/12/5ec7531f90e14a60317a7de5ea8918318db8dfbbf1bb2477c0d129dda0e1/kaldi_native_fbank-1.23.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d9df921b59621faeeeea91bf9241d1efca6256bc8774a2801b0ff5d78147a78d", size = 549754, upload-time = "2026-11-19T12:06:12.92Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/c1/106c7cfa3166e8d3bc7fc1bce74c529747be50637f441d04a175b93e63a3/kaldi_native_fbank-1.23.3-cp312-cp312-manylinux_2_34_armv7l.manylinux_2_35_armv7l.whl", hash = "sha256:f8a66c54aa5da4dc1e319b56c01108461ca82b5628e0acda1362854d8024d239", size = 424260, upload-time = "2026-11-19T11:18:59.457Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/d9/fcd3ba44d3db0b2e0a0d2077ccb24cb58d5449235c318e7c708d2bff82c3/kaldi_native_fbank-1.23.3-cp312-cp312-win32.whl", hash = "sha256:40ad78787626c279ee38056af97cc577518c3818dc1ef0e655f2772a511c018f", size = 377913, upload-time = "2026-11-19T12:09:41.299Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/2b/260b9fd448611f4ff4db671285585089e2fce626812f78c2e57dfedd4f0d/kaldi_native_fbank-1.23.3-cp312-cp312-win_amd64.whl", hash = "sha256:078b0b05925212ac43d1dc6a47af16f3a27c56bcd11f718a52d3943e4fbe174f", size = 432437, upload-time = "2026-11-19T12:07:27.447Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/76/0a195c56843b6a95b8574e0793bb5ea4338df488f48d235d97a7f007d9b2/kaldi_native_fbank-1.23.3-cp312-cp312-win_arm64.whl", hash = "sha256:7174701081162de9d89f2c1b178e1f55837399b14eba643c8242b7b751ba7c91", size = 407427, upload-time = "2026-11-19T11:13:09.223Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/5f/048bb285a8639ab9e4318f49c748287d6656723d659b08778b5ef445bec5/kaldi_native_fbank-1.23.3-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:8bd3b9de4aa4d00576f0a2426dc3bc7c4b751c80ebe8a27f1eedaf6323c3982d", size = 847895, upload-time = "2026-11-19T15:26:46.05Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/ff/d89ae636d3d4539ca556dc1779eb9453b433feb2c7c069cbc4546108d292/kaldi_native_fbank-1.23.3-cp313-cp313-macosx_10_15_x86_64.whl", hash = "sha256:373308fb6e580ec40e3fb11e052d573759bbda7c40f8fe168b42a81700894e2c", size = 483245, upload-time = "2026-11-19T15:14:13.794Z" },
+    { url = "https://files.pythonhosted.org/packages/43/77/fe87e88c4fce00e62b6b1594f54d50cc057dfba033e606778443d4986933/kaldi_native_fbank-1.23.3-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:af7c2dbeda7993de1457a5e69f7ff2dd890b072ac61be716d9dd2a672042c666", size = 450715, upload-time = "2026-11-19T15:32:41.249Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/a8/3755996c3e349fe5ab0d5fd8793adfc5d1b323180c0aefd393dd108f9d6a/kaldi_native_fbank-1.23.3-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f39e46a60b710ae9d449819d7f8da76c63c840b96d2778eb4456ce8b7a5d6a2b", size = 508936, upload-time = "2026-11-19T12:08:46.944Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/1a/0d5d5c55209fd93a03cfc1b90979623f0c6f5d71e75a782c16698318ecd6/kaldi_native_fbank-1.23.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:434f17a14dcd1ee623e07ff5fb8fb1e9bade28c26eca498243460c103e9a0d9e", size = 549957, upload-time = "2026-11-19T12:05:34.955Z" },
+    { url = "https://files.pythonhosted.org/packages/35/6f/b7190068e02c2997160b7b3302a9466f17ebfaad0bf13eaa41f3f4adf939/kaldi_native_fbank-1.23.3-cp313-cp313-manylinux_2_34_armv7l.manylinux_2_35_armv7l.whl", hash = "sha256:1d1f8a6051e5c97223bd3028cf512b7333d86e986f51f8157616d5147e1d63be", size = 424341, upload-time = "2026-11-19T11:19:10.844Z" },
+    { url = "https://files.pythonhosted.org/packages/23/cd/de9b7437e57e1a909806a638879fe3358ac36e9c4c75212f5d07578569df/kaldi_native_fbank-1.23.3-cp313-cp313-win32.whl", hash = "sha256:03cc3920acaa7ae60239a859739ca2d1c36731960cfe414f4ce5bed342c435c1", size = 377800, upload-time = "2026-11-19T12:08:45.16Z" },
+    { url = "https://files.pythonhosted.org/packages/77/23/b1b1918fa8072d261d167f9bd03b088979d92e71100d6d117999cf28543c/kaldi_native_fbank-1.23.3-cp313-cp313-win_amd64.whl", hash = "sha256:e8d1d06e1fd9f872c3055b3b014686a84139781d9372c7e62c178c40aca4bf81", size = 436211, upload-time = "2026-11-19T12:05:53.915Z" },
+    { url = "https://files.pythonhosted.org/packages/65/58/9c3333f846bb6c0ac9bc5d53fcace744f18b1b74de18a19d890cbf712bb8/kaldi_native_fbank-1.23.3-cp313-cp313-win_arm64.whl", hash = "sha256:83afef5c6700669735f1001a83cdd38f4bccb8e5aa72f1878419042e58e12a75", size = 407376, upload-time = "2026-11-19T11:12:58.564Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/99/e526ccd0c6a2316c31b025eac0d87a4c9c17847c5b268db5a0d582a525b8/kaldi_native_fbank-1.23.3-cp314-cp314-android_24_arm64_v8a.whl", hash = "sha256:9daae4c0961acaed820bd8695d2f0e0c1caa870cb4aa36269c98741ff5af8136", size = 479970, upload-time = "2026-11-19T12:09:48.089Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/06/80541dc58ca8a9304c8dc78456f169b0e16f4bd7af669c03671a6b4a9ffc/kaldi_native_fbank-1.23.3-cp314-cp314-android_24_armeabi_v7a.whl", hash = "sha256:85cc09accd9fe2b682e28ed6d7dc3451112b4f2e593577505dcd071c260954de", size = 452533, upload-time = "2026-11-19T12:09:49.036Z" },
+    { url = "https://files.pythonhosted.org/packages/74/08/98d0cfa62e04d7f45483ff32266854fbbf2698ad6cdb3e363e68a9ec49a6/kaldi_native_fbank-1.23.3-cp314-cp314-android_24_x86_64.whl", hash = "sha256:a2cad357e46c202fd5054758635fc772bebe43f41e1a1c5f993b7d326af4019c", size = 507665, upload-time = "2026-11-19T12:09:50.263Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/63/ec3f42e61b263694e6f8306c071effeae0d816547b3f89f1c7730935ffd0/kaldi_native_fbank-1.23.3-cp314-cp314-macosx_10_15_universal2.whl", hash = "sha256:d5e303d0f9331d2f263d77990c89948d289f3393de5a756f47f61aebe148ff38", size = 848547, upload-time = "2026-11-19T12:10:33.164Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/77/1b9a525264e0234e33e925a5a3ddad8f10737c94ccd645a28880a0d113f8/kaldi_native_fbank-1.23.3-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:5268b17a707a1b468ae8642c582998759a52ac4f9005e6bb2676fd1cf281942c", size = 483088, upload-time = "2026-11-19T16:16:41.604Z" },
+    { url = "https://files.pythonhosted.org/packages/75/79/c2d8501ccc3472bcb944283b0d59fcc9fd3155b9d175b5f33421d4d5b2fa/kaldi_native_fbank-1.23.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:c043aa56c4ea43be751f45d21d9efc142692ee0c569387e513a68cf1ef930b5f", size = 451588, upload-time = "2026-11-19T16:04:56.398Z" },
+    { url = "https://files.pythonhosted.org/packages/97/c5/c7a7c2336e8c5a496e99d7b6c0b2eaed848d8291abcd8f3bb94ff1c27180/kaldi_native_fbank-1.23.3-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:00edf16b88922206f5b481e86e5ed8a163788a00781c8b0219bd0f216bbb8680", size = 510593, upload-time = "2026-11-19T12:06:07.173Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/b4/b9d53146fe2891acd7b663e5ea3c4049054503860dff25b5094c65b61d7e/kaldi_native_fbank-1.23.3-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:8e50b28f28cbec980c5aaf93ba97afc1e3e5b9af3e617dde28fa15bb1501ce0d", size = 551574, upload-time = "2026-11-19T12:05:23.588Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/06/5a2c9a1bb7326020271d9fbe1ff803d91a5797097bb7397b1f9ef6b5f356/kaldi_native_fbank-1.23.3-cp314-cp314-manylinux_2_34_armv7l.manylinux_2_35_armv7l.whl", hash = "sha256:b2e10796d490410415eaee20e8b3ad7529895bb323cce04b2e87c7cf2e9c6881", size = 423757, upload-time = "2026-11-19T11:19:03.854Z" },
+    { url = "https://files.pythonhosted.org/packages/20/6c/990196c36b35e744dba37f3dded668bc0933465f72db099158f866c72bf8/kaldi_native_fbank-1.23.3-cp314-cp314-win32.whl", hash = "sha256:12a6d1d72f57bbad1dc849be1ff89dce9747f35cd582bdee1aafe3b58e5a47e4", size = 382993, upload-time = "2026-11-19T12:06:35.249Z" },
+    { url = "https://files.pythonhosted.org/packages/0b/5a/23b8e3a8dd643831ecc4b6b578b46960f82800df9ab04820a75728091b44/kaldi_native_fbank-1.23.3-cp314-cp314-win_amd64.whl", hash = "sha256:a997210b310bc71723d7fa75b988bcb259b16edea78f514bbc404e7cb187149a", size = 441690, upload-time = "2026-11-19T12:05:33.008Z" },
+    { url = "https://files.pythonhosted.org/packages/58/e1/f2ea51e77cae9db79379447e793e03b9694c732be0f337d743a023d6de78/kaldi_native_fbank-1.23.3-cp314-cp314-win_arm64.whl", hash = "sha256:fca78ff02ab07f7fc69ff76f94cb02d548b7e8e2b93d876f793a080d54b1ea07", size = 417253, upload-time = "2026-11-19T11:13:18.211Z" },
+]
+
+[[package]]
 name = "langchain-core"
 version = "1.4.9"
 source = { registry = "https://pypi.org/simple" }
@@ -2334,6 +2373,9 @@ perplexity = [
 phonic = [
     { name = "livekit-plugins-phonic" },
 ]
+pronunciada = [
+    { name = "livekit-plugins-pronunciada" },
+]
 protoface = [
     { name = "livekit-plugins-protoface" },
 ]
@@ -2501,6 +2543,7 @@ requires-dist = [
     { name = "livekit-plugins-palabra", marker = "extra == 'palabra'", editable = "livekit-plugins/livekit-plugins-palabra" },
     { name = "livekit-plugins-perplexity", marker = "extra == 'perplexity'", editable = "livekit-plugins/livekit-plugins-perplexity" },
     { name = "livekit-plugins-phonic", marker = "extra == 'phonic'", editable = "livekit-plugins/livekit-plugins-phonic" },
+    { name = "livekit-plugins-pronunciada", marker = "extra == 'pronunciada'", editable = "livekit-plugins/livekit-plugins-pronunciada" },
     { name = "livekit-plugins-protoface", marker = "extra == 'protoface'", editable = "livekit-plugins/livekit-plugins-protoface" },
     { name = "livekit-plugins-resemble", marker = "extra == 'resemble'", editable = "livekit-plugins/livekit-plugins-resemble" },
     { name = "livekit-plugins-reson8", marker = "extra == 'reson8'", editable = "livekit-plugins/livekit-plugins-reson8" },
@@ -2555,7 +2598,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "watchfiles", specifier = ">=1.0" },
 ]
-provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "browser", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
+provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "browser", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "pronunciada", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
@@ -3695,6 +3738,22 @@ requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
     { name = "phonic", specifier = ">=0.33.9" },
     { name = "websockets", specifier = ">=11.0" },
+]
+
+[[package]]
+name = "livekit-plugins-pronunciada"
+source = { editable = "livekit-plugins/livekit-plugins-pronunciada" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "numpy" },
+    { name = "pronunciada" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "numpy", specifier = ">=1.26.0" },
+    { name = "pronunciada", specifier = ">=1.3" },
 ]
 
 [[package]]
@@ -5321,6 +5380,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/1b/fb/d9aa83ffe43ce1f19e557c0971d04b90561b0cfd50762aafb01968285553/prometheus_client-0.25.0.tar.gz", hash = "sha256:5e373b75c31afb3c86f1a52fa1ad470c9aace18082d39ec0d2f918d11cc9ba28", size = 86035, upload-time = "2026-04-09T19:53:42.359Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8d/9b/d4b1e644385499c8346fa9b622a3f030dce14cd6ef8a1871c221a17a67e7/prometheus_client-0.25.0-py3-none-any.whl", hash = "sha256:d5aec89e349a6ec230805d0df882f3807f74fd6c1a2fa86864e3c2279059fed1", size = 64154, upload-time = "2026-04-09T19:53:41.324Z" },
+]
+
+[[package]]
+name = "pronunciada"
+version = "1.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "kaldi-native-fbank" },
+    { name = "numpy" },
+    { name = "onnxruntime" },
+    { name = "soundfile" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a3/a7/c710afaa0afa0d96b9fd9624ff0603452d40db8ef755cf385554e39a4890/pronunciada-1.3.0.tar.gz", hash = "sha256:d6c2d893000df2789d7a0eee6648a896da0ecf4819a0642261f6dfc7d95372b4", size = 38103150, upload-time = "2026-12-07T07:55:11.017Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4b/96/45cf73786fcb3bde1cdd8dd326eb156aa3905f33d6290c2331155d4e89d0/pronunciada-1.3.0-py3-none-any.whl", hash = "sha256:5207edb42a2546ea9fe7e3cc72041549a05bc2a0c2722e250a9dc4255d14e9d8", size = 37984922, upload-time = "2026-12-07T07:55:08.299Z" },
 ]
 
 [[package]]
