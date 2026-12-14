@@ -23,7 +23,7 @@ classifiers = [
 dependencies = ["livekit-agents>=1.9.2"]
 
 [project.urls]
-Documentation = "https://docs.vartaloop.ai"
+Documentation = "https://docs.livekit.io"
 Website = "https://vartaloop.ai/"
 Source = "https://github.com/livekit/agents"
 

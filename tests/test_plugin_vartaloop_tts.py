@@ -94,6 +94,7 @@ def test_request_body_sends_only_what_differs_from_the_server_defaults():
         seed=7,
         temperature=0.5,
         postfx=False,
+        roman_hindi="off",
         raw=True,
     )
     body = _request_body(tts._opts, text="hi", request_id="r2")
@@ -105,12 +106,36 @@ def test_request_body_sends_only_what_differs_from_the_server_defaults():
     assert body["seed"] == 7
     assert body["temperature"] == 0.5
     assert body["postfx"] is False
+    assert body["roman_hindi"] == "off"
     assert body["raw"] is True
+    assert "sample_rate" not in body  # 24000 is the server default
     assert "model" not in body  # the server picks the model from the voice
 
-    tts.update_options(expression="neutral", profile="default", speed=None)
+    tts.update_options(expression="neutral", profile="default", speed=None, roman_hindi="auto")
     body = _request_body(tts._opts, text="hi", request_id="r3")
     assert "style" not in body and "profile" not in body and "speed" not in body
+    assert "roman_hindi" not in body
+
+
+@pytest.mark.parametrize("rate", [16000, 8000])
+def test_a_lower_sample_rate_is_resampled_on_the_server(rate: int):
+    from livekit.plugins.vartaloop import TTS
+    from livekit.plugins.vartaloop.tts import _request_body
+
+    tts = TTS(api_key=SECRET_API_KEY, sample_rate=rate)
+    assert tts.sample_rate == rate
+    assert _request_body(tts._opts, text="hi", request_id="r")["sample_rate"] == rate
+
+
+def test_the_api_key_is_read_from_vartaloop_api_key_only(monkeypatch: pytest.MonkeyPatch):
+    from livekit.plugins.vartaloop import TTS
+
+    monkeypatch.delenv("VARTALOOP_API_KEY", raising=False)
+    monkeypatch.setenv("VARTALAAP_API_KEY", SECRET_API_KEY)
+    with pytest.raises(ValueError):
+        TTS()
+    monkeypatch.setenv("VARTALOOP_API_KEY", SECRET_API_KEY)
+    assert TTS()._opts.api_key == SECRET_API_KEY
 
 
 def test_options_are_validated():
@@ -121,10 +146,16 @@ def test_options_are_validated():
     with pytest.raises(ValueError):
         TTS(api_key=SECRET_API_KEY, digits="de")
     with pytest.raises(ValueError):
-        TTS(api_key=SECRET_API_KEY, sample_rate=16000)
+        TTS(api_key=SECRET_API_KEY, sample_rate=44100)
+    with pytest.raises(ValueError):
+        TTS(api_key=SECRET_API_KEY, expression="warm")  # every request would be a 400
+    with pytest.raises(ValueError):
+        TTS(api_key=SECRET_API_KEY, roman_hindi="on")
     tts = TTS(api_key=SECRET_API_KEY)
     with pytest.raises(ValueError):
         tts.update_options(profile="radio")
+    with pytest.raises(ValueError):
+        tts.update_options(expression="warm")
     assert tts.model == "narad"
     assert tts.provider == "Vartaloop"
     assert tts.capabilities.streaming is True
@@ -526,155 +557,3 @@ def test_which_status_codes_are_retried(status: int, retryable: bool):
     from livekit.plugins.vartaloop.tts import _status_error
 
     assert _status_error(status, "error", request_id=None).retryable is retryable
-
-
-# expressive voices (hx_ Hinglish v5, x_ English (US)): tags across the sentences of a reply
-
-
-def _carry(sentences: list[str], expression: str | None = None) -> list[str]:
-    from livekit.plugins.vartaloop._tags import TagCarry
-
-    carry = TagCarry()
-    out = [carry.prepare(s, expression=expression) for s in sentences]
-    return [s for s in out if s is not None]
-
-
-def test_a_mood_spanning_sentences_is_reopened_in_each():
-    assert _carry(
-        ["<warm> Namaste, swagat hai.", "Aapka suite taiyaar hai. </warm>", "Plain."]
-    ) == [
-        "<warm> Namaste, swagat hai.",
-        "<warm> Aapka suite taiyaar hai. </warm>",
-        "Plain.",
-    ]
-
-
-def test_tags_cut_off_on_their_own_are_never_sent_alone():
-    # the sentence tokenizer leaves a closing tag (or a lone sound) after the full stop
-    assert _carry(["<cheerful> Kuch aur?", "</cheerful>"]) == ["<cheerful> Kuch aur?"]
-    assert _carry(["Sorry.", "<sighs>", "Galti humari thi."]) == [
-        "Sorry.",
-        "<sighs> Galti humari thi.",
-    ]
-
-
-def test_intensity_is_carried_with_its_mood():
-    assert _carry(["<very> <happy> Jeet gaye!", "Party kab hai? </happy>"]) == [
-        "<very> <happy> Jeet gaye!",
-        "<very> <happy> Party kab hai? </happy>",
-    ]
-
-
-def test_expression_wraps_only_sentences_without_a_mood():
-    assert _carry(["Hello there.", "<sad> Bad news. </sad>"], expression="excited") == [
-        "<excited> Hello there. </excited>",
-        "<sad> Bad news. </sad>",
-    ]
-
-
-def test_expression_on_an_expressive_voice_is_a_mood_never_a_style():
-    from livekit.plugins.vartaloop.tts import TTS, _prepare_text, _request_body
-
-    tts = TTS(api_key=SECRET_API_KEY, voice="hx_bela", expression="whisper")
-    body = _request_body(tts._opts, text=_prepare_text(tts._opts, "Ek raaz."), request_id="r")
-    assert "style" not in body
-    assert body["text"] == "<whispers> Ek raaz. </whispers>"
-    with pytest.raises(ValueError):
-        TTS(api_key=SECRET_API_KEY, voice="x_becca", expression="glad")
-    # today's voices keep `style`
-    plain = TTS(api_key=SECRET_API_KEY, voice="saanvi", expression="excited")
-    assert _request_body(plain._opts, text="Hi", request_id="r")["style"] == "excited"
-
-
-def test_tags_are_removed_for_a_voice_that_would_read_them_aloud():
-    from livekit.plugins.vartaloop.tts import TTS, _prepare_text
-
-    tts = TTS(api_key=SECRET_API_KEY, voice="saanvi")
-    assert _prepare_text(tts._opts, "<warm> Namaste, <laughs> kaise ho? </warm> <b>") == (
-        "Namaste, kaise ho? <b>"
-    )
-
-
-def test_roman_hindi_is_sent_only_when_off():
-    from livekit.plugins.vartaloop.tts import TTS, _request_body
-
-    tts = TTS(api_key=SECRET_API_KEY)
-    assert "roman_hindi" not in _request_body(tts._opts, text="x", request_id="r")
-    tts.update_options(roman_hindi="off")
-    assert _request_body(tts._opts, text="x", request_id="r")["roman_hindi"] == "off"
-    with pytest.raises(ValueError):
-        tts.update_options(roman_hindi="maybe")
-
-
-def test_a_mood_closed_at_the_start_of_a_sentence_is_not_reopened():
-    assert _carry(["<warm> Swagat hai.", "</warm> <whispers> Ek raaz?"]) == [
-        "<warm> Swagat hai.",
-        "<whispers> Ek raaz?",
-    ]
-
-
-def test_a_sound_after_the_last_sentence_is_kept_for_the_end():
-    from livekit.plugins.vartaloop._tags import TagCarry
-
-    carry = TagCarry()
-    assert carry.prepare("<whispers> Khaas hai.") == "<whispers> Khaas hai."
-    assert carry.prepare("</whispers> <laughs>") is None
-    assert carry.finish() == "<laughs>"
-    assert carry.finish() is None
-
-
-def test_every_untagged_sentence_gets_the_expression_even_in_a_shared_request():
-    # a sentence after the carried mood's closer, and sentences batched with a tagged one
-    assert _carry(
-        ["<warm> Welcome to our hotel.", "</warm> Your room is ready now."], "excited"
-    ) == [
-        "<warm> Welcome to our hotel.",
-        "<excited> Your room is ready now. </excited>",
-    ]
-    assert _carry(["<sad> Bad news. </sad> Good news too. <laughs> Really!"], "excited") == [
-        "<sad> Bad news. </sad> <excited> Good news too. <laughs> Really! </excited>"
-    ]
-
-
-def test_angle_brackets_that_are_not_tags_are_spoken():
-    assert _carry(["<button>."]) == ["<button>."]
-
-
-async def test_tagged_text_through_the_default_tokenizer():
-    from livekit.agents import tokenize
-    from livekit.plugins.vartaloop._tags import TagCarry
-
-    reply = (
-        "<warm> Welcome to our hotel. Hi.</warm> Your room is ready now, on the fourth floor. "
-        "<whispers> The chef made something special. </whispers> <laughs>"
-    )
-    stream = tokenize.basic.SentenceTokenizer().stream()
-    for i in range(0, len(reply), 7):
-        stream.push_text(reply[i : i + 7])
-    stream.end_input()
-    carry = TagCarry()
-    sent = [t async for ev in stream if (t := carry.prepare(ev.token.strip(), expression="calm"))]
-    if tail := carry.finish():
-        sent.append(tail)
-    # every request has its words under a mood, and none is a bare closing tag
-    for text in sent:
-        bare = _strip_moods_and_words_inside(text)
-        assert not any(c.isalnum() for c in bare), (text, sent)
-    assert "<calm> Your room is ready now, on the fourth floor. </calm>" in " ".join(sent)
-    assert sent[-1].endswith("<laughs>")
-
-
-def _strip_moods_and_words_inside(text: str) -> str:
-    """What of ``text`` is outside every mood pair (sounds and pauses excepted)."""
-    import re
-
-    from livekit.plugins.vartaloop._tags import MOODS
-
-    depth, out = 0, []
-    for piece in re.split(r"(</?[A-Za-z]+>)", text):
-        m = re.fullmatch(r"<(/?)([A-Za-z]+)>", piece)
-        if m and m.group(2) in MOODS:
-            depth += -1 if m.group(1) else 1
-        elif not m and depth == 0:
-            out.append(piece)
-    return "".join(out)

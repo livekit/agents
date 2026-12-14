@@ -52,24 +52,18 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
-from . import _tags
 from .log import logger
-from .models import (
-    TTSDigits,
-    TTSExpressions,
-    TTSModels,
-    TTSProfiles,
-    TTSRomanHindi,
-    TTSVoices,
-)
+from .models import TTSDigits, TTSExpressions, TTSProfiles, TTSRomanHindi, TTSVoices
 from .version import __version__
 
 DEFAULT_BASE_URL = "https://api.vartaloop.ai"
-DEFAULT_MODEL = "narad"
+MODEL = "narad"  # reported for telemetry; the voice picks the model on the server
 DEFAULT_VOICE = "saanvi"
 API_KEY_ENV = "VARTALOOP_API_KEY"
-_LEGACY_API_KEY_ENV = "VARTALAAP_API_KEY"  # the product's earlier name, still honoured
 SAMPLE_RATE = 24000
+# Output rates the API delivers; anything but 24000 is resampled on the server.
+SAMPLE_RATES = (8000, 16000, 24000)
+EXPRESSIONS = ("neutral", "excited", "sad", "whisper")
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
@@ -83,7 +77,6 @@ _HTTP_TOTAL_TIMEOUT = 120.0
 
 @dataclass
 class _TTSOptions:
-    model: TTSModels | str
     voice: TTSVoices | str
     expression: TTSExpressions | str
     digits: TTSDigits | str
@@ -116,21 +109,9 @@ def _check_options(o: _TTSOptions) -> None:
         raise ValueError("profile must be default or telephony")
     if o.roman_hindi is not None and o.roman_hindi not in ("auto", "off"):
         raise ValueError("roman_hindi must be auto or off")
-    if _tags.is_expressive(o.voice):
-        _tags.expression_mood(o.expression)  # an expression with no matching mood is refused here
-
-
-def _expression_mood(opts: _TTSOptions) -> str | None:
-    """The mood that plays ``expression`` on an expressive voice (``None`` on the others)."""
-    return _tags.expression_mood(opts.expression) if _tags.is_expressive(opts.voice) else None
-
-
-def _prepare_text(opts: _TTSOptions, text: str) -> str:
-    """One whole text for ``POST /v1/tts``: the expression as a mood on an expressive voice, the
-    tags removed on a voice that would read them out as words."""
-    if not _tags.is_expressive(opts.voice):
-        return _tags.strip_tags(text)
-    return _tags.TagCarry().prepare(text, expression=_expression_mood(opts)) or text
+    if o.expression not in EXPRESSIONS:
+        # the API answers 400 `unknown style` for every request: refuse it up front
+        raise ValueError(f"expression must be one of {', '.join(EXPRESSIONS)}")
 
 
 def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str, Any]:
@@ -145,8 +126,7 @@ def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str,
         "format": "pcm16",
         "request_id": request_id,
     }
-    if opts.expression and opts.expression != "neutral" and not _tags.is_expressive(opts.voice):
-        # the expressive voices take their direction as tags in the text, never as `style`
+    if opts.expression and opts.expression != "neutral":
         body["style"] = opts.expression
     if opts.digits:
         body["digits"] = opts.digits
@@ -162,6 +142,8 @@ def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str,
         body["profile"] = opts.profile
     if opts.roman_hindi is not None and opts.roman_hindi != "auto":
         body["roman_hindi"] = opts.roman_hindi
+    if opts.sample_rate != SAMPLE_RATE:
+        body["sample_rate"] = opts.sample_rate
     if opts.raw:
         body["raw"] = True
     return body
@@ -172,7 +154,6 @@ class TTS(tts.TTS):
         self,
         *,
         api_key: str | None = None,
-        model: TTSModels | str = DEFAULT_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         expression: TTSExpressions | str = "neutral",
         digits: TTSDigits | str = "auto",
@@ -195,18 +176,12 @@ class TTS(tts.TTS):
         Args:
             api_key (str, optional): The Vartaloop API key (``vt_live_…``). Read from the
                 ``VARTALOOP_API_KEY`` environment variable when not given.
-            model (TTSModels | str, optional): The model family. Defaults to ``narad``.
             voice (TTSVoices | str, optional): The voice id. Defaults to ``saanvi``. The voice
-                decides the language and the model: Hinglish text to a Hinglish voice, English
-                text to an English one. Voices starting ``hx_`` (Hinglish v5 Expressive, e.g.
-                ``hx_bela``, ``hx_sahil``) and ``x_`` (English (US) Expressive, e.g. ``x_becca``,
-                ``x_stanley``) take direction as tags in the text: ``<warm> … </warm>``,
-                ``<laughs>``, ``<pause>``. ``GET /v1/voices`` lists the ids.
+                decides the language and so the text normaliser: Hinglish text to a Hinglish voice,
+                English text to an English one. ``GET /v1/voices`` lists the ids.
             expression (TTSExpressions | str, optional): Delivery of the voice: ``neutral``
                 (default), ``excited``, ``sad`` or ``whisper``. A voice without that expression
-                plays neutral. On an expressive voice it is sent as a mood tag around every
-                sentence that has no mood of its own, and any of the 82 moods is accepted
-                (``warm``, ``calm``, ``reassuring``, ...).
+                plays neutral; any other name is refused.
             digits (TTSDigits | str, optional): The language digits are read in for Hinglish
                 voices: ``auto`` (default), ``hi``, ``mixed`` or ``en``.
             speed (float, optional): Speaking pace, 0.5 to 2.0; the pitch stays the same. Unset
@@ -222,8 +197,8 @@ class TTS(tts.TTS):
                 written.
             raw (bool, optional): Skip the server's text normaliser (the text is already
                 normalised). Defaults to False.
-            sample_rate (int, optional): Output sample rate. The API produces 24 kHz; this must
-                be 24000.
+            sample_rate (int, optional): Output sample rate: 24000 (default, the model's own),
+                16000 or 8000, resampled on the server.
             base_url (str, optional): The API base URL. Defaults to ``https://api.vartaloop.ai``.
             http_session (aiohttp.ClientSession | None, optional): An existing aiohttp session to
                 use. If not provided, the agents' shared session is used.
@@ -236,21 +211,16 @@ class TTS(tts.TTS):
             sample_rate=sample_rate,
             num_channels=NUM_CHANNELS,
         )
-        vartaloop_api_key = (
-            api_key or os.environ.get(API_KEY_ENV) or os.environ.get(_LEGACY_API_KEY_ENV)
-        )
+        vartaloop_api_key = api_key or os.environ.get(API_KEY_ENV)
         if not vartaloop_api_key:
             raise ValueError(
                 "Vartaloop API key is required, either as argument or set"
                 f" {API_KEY_ENV} environment variable"
             )
-        if sample_rate != SAMPLE_RATE:
-            raise ValueError(
-                f"Vartaloop TTS produces {SAMPLE_RATE} Hz audio; sample_rate must be it"
-            )
+        if sample_rate not in SAMPLE_RATES:
+            raise ValueError("sample_rate must be 24000, 16000 or 8000")
 
         self._opts = _TTSOptions(
-            model=model,
             voice=voice,
             expression=expression,
             digits=digits,
@@ -281,7 +251,7 @@ class TTS(tts.TTS):
 
     @property
     def model(self) -> str:
-        return self._opts.model
+        return MODEL
 
     @property
     def provider(self) -> str:
@@ -344,7 +314,6 @@ class TTS(tts.TTS):
     def update_options(
         self,
         *,
-        model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice: NotGivenOr[TTSVoices | str] = NOT_GIVEN,
         expression: NotGivenOr[TTSExpressions | str] = NOT_GIVEN,
         digits: NotGivenOr[TTSDigits | str] = NOT_GIVEN,
@@ -362,10 +331,8 @@ class TTS(tts.TTS):
         sentence on and the pooled WebSocket is kept. Options not given keep their value.
 
         Args:
-            model (TTSModels | str, optional): The model family.
             voice (TTSVoices | str, optional): The voice id.
-            expression (TTSExpressions | str, optional): ``neutral``, ``excited``, ``sad``,
-                ``whisper``; on an expressive voice any of the 82 moods.
+            expression (TTSExpressions | str, optional): ``neutral``, ``excited``, ``sad``, ``whisper``.
             digits (TTSDigits | str, optional): ``auto``, ``hi``, ``mixed`` or ``en``.
             speed (float | None, optional): Pace 0.5 to 2.0; ``None`` returns to the voice's pace.
             temperature (float | None, optional): Sampling noise 0 to 2.
@@ -376,8 +343,6 @@ class TTS(tts.TTS):
             raw (bool, optional): Skip the normaliser.
         """
         opts = replace(self._opts)
-        if is_given(model):
-            opts.model = model
         if is_given(voice):
             opts.voice = voice
         if is_given(expression):
@@ -431,8 +396,7 @@ class ChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = utils.shortuuid()
-        text = _prepare_text(self._opts, self._input_text)
-        body = _request_body(self._opts, text=text, request_id=request_id)
+        body = _request_body(self._opts, text=self._input_text, request_id=request_id)
         body["stream"] = True
 
         try:
@@ -502,8 +466,6 @@ class SynthesizeStream(tts.SynthesizeStream):
         )
 
         sent_tokenizer_stream = self._tts._sentence_tokenizer.stream()
-        # moods that span sentences and tags cut off on their own, see _tags.TagCarry
-        tag_carry = _tags.TagCarry()
         # utterances sent and not yet ended: (request_id, segment_id), in order
         pending: deque[tuple[str, str]] = deque()
         # set once a message is on the wire, or when there is nothing to send
@@ -521,36 +483,18 @@ class SynthesizeStream(tts.SynthesizeStream):
             sent_tokenizer_stream.end_input()
 
         async def _send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            segment_id = request_id
             try:
                 async for ev in sent_tokenizer_stream:
-                    # the owning TTS's current options: an update_options() between two
-                    # sentences applies to the next one, the socket stays
-                    opts = self._tts._opts
                     text = ev.token.strip()
-                    if _tags.is_expressive(opts.voice):
-                        text = tag_carry.prepare(text, expression=_expression_mood(opts)) or ""
-                    else:
-                        text = _tags.strip_tags(text)
                     if not text:
                         continue
                     utt_id = utils.shortuuid()
-                    body = _request_body(opts, text=text, request_id=utt_id)
-                    segment_id = ev.segment_id or request_id
-                    pending.append((utt_id, segment_id))
+                    # the owning TTS's current options: an update_options() between two
+                    # sentences applies to the next one, the socket stays
+                    body = _request_body(self._tts._opts, text=text, request_id=utt_id)
+                    pending.append((utt_id, ev.segment_id or request_id))
                     self._mark_started()
                     await ws.send_str(json.dumps(body))
-                    sent_or_done.set()
-                    utterance_sent.set()
-
-                tail = tag_carry.finish()  # a sound after the last sentence (`… hai. <laughs>`)
-                if tail and _tags.is_expressive(self._tts._opts.voice):
-                    utt_id = utils.shortuuid()
-                    pending.append((utt_id, segment_id))
-                    self._mark_started()
-                    await ws.send_str(
-                        json.dumps(_request_body(self._tts._opts, text=tail, request_id=utt_id))
-                    )
                     sent_or_done.set()
                     utterance_sent.set()
             finally:
