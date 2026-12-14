@@ -467,9 +467,18 @@ impl VoiceDriver {
                 self.command_origin = origin;
                 self.session.providers.extend(command.resources());
                 // Past the close's hard edge no command takes effect: its promise is answered.
-                // A `Close` joins; a hook's answer is still read.
+                // A `Close` joins; a hook's answer and a detached body's result are still read:
+                // the host is owed that its call ended.
                 let late = self.session.closing_past_edge()
-                    && !matches!(command, Command::Close(_) | Command::HookDone { .. });
+                    && !matches!(
+                        command,
+                        Command::Close(_)
+                            | Command::HookDone { .. }
+                            | Command::Speech(crate::agent_session::SpeechCommand::ToolUpdate {
+                                update: crate::agent_session::ToolUpdate::Final { .. },
+                                ..
+                            })
+                    );
                 if late {
                     self.refuse_command(command);
 
