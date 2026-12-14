@@ -561,6 +561,42 @@ async def test_timed_out_reply_is_cancelled_when_it_arrives(
         assert [g.response_id for g in generations] == [generation.response_id]
 
 
+async def test_late_discarded_response_keeps_the_running_reply(
+    voice_live: _FakeVoiceLive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A response cancelled before creation must not close the reply that is streaming."""
+    monkeypatch.setattr(realtime_model, "_GENERATE_REPLY_TIMEOUT", 0.05)
+    voice_live.on_response = _ignore
+    async with _session(voice_live, modalities=["text"]) as session:
+        with pytest.raises(llm.RealtimeError, match="timed out"):
+            await session.generate_reply()
+
+        conn = voice_live.connections[0]
+        abandoned = voice_live.sent("response.create")[0]
+
+        # the next reply is created and starts streaming before the abandoned one is created
+        monkeypatch.setattr(realtime_model, "_GENERATE_REPLY_TIMEOUT", 5.0)
+        pending = session.generate_reply()
+        await _wait_until(lambda: voice_live.sent("response.create")[1:])
+        running = voice_live.sent("response.create")[1]
+        await _created(conn, "resp_running", _metadata(running))
+        generation = await asyncio.wait_for(pending, 5)
+        await _add_message(conn, "resp_running", "item_running", part_type="text")
+        await _text(conn, "resp_running", "item_running", "Hello")
+        message = await _first(generation.message_stream)
+        assert await _first(message.text_stream) == "Hello"
+
+        # the abandoned response is created late: it is cancelled, the running reply survives
+        await _created(conn, "resp_late", _metadata(abandoned))
+        await _wait_until(lambda: voice_live.sent("response.cancel"))
+        assert voice_live.sent("response.cancel")[0]["response_id"] == "resp_late"
+
+        await _text(conn, "resp_running", "item_running", " world")
+        assert await _first(message.text_stream) == " world"
+        await _done(conn, "resp_running")
+        assert await _collect(message.text_stream) == []
+
+
 async def test_discarded_reply_created_before_its_output_is_announced(
     voice_live: _FakeVoiceLive, monkeypatch: pytest.MonkeyPatch
 ) -> None:
