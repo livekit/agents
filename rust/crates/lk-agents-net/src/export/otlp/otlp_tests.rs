@@ -466,8 +466,12 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     let labels = &cloud[0].1[0].1;
     assert_eq!(attr(labels, "model_name").cloned(), string("gpt"));
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_1"));
-    assert_eq!(attr(labels, "thread_id"), None);
-    assert_eq!(attr(labels, "lk.thread_id"), None);
+    for (_, points) in &cloud {
+        for (_, labels) in points {
+            assert_eq!(attr(labels, "thread_id").cloned(), string("AT_1"));
+            assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+        }
+    }
     assert_eq!(attr(labels, "room_id").cloned(), string("RM_AJ_1"));
 
     let app: Vec<_> = received(&mut app_rx).iter().map(sums).collect();
@@ -476,7 +480,30 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
         app.iter().map(|(t, p)| (*t, p[0].0)).collect::<Vec<_>>(),
         [(cumulative, 5), (cumulative, 109)]
     );
-    assert_eq!(app[0].1[0].1.len(), 1, "only declared labels");
+    for (_, points) in app {
+        for (_, labels) in points {
+            assert_eq!(labels.len(), 1, "only declared labels");
+            assert_eq!(attr(&labels, "model_name").cloned(), string("gpt"));
+        }
+    }
+}
+
+// Catches: an unresolved thread reported as an empty ID or a room ID.
+#[tokio::test]
+async fn cloud_metrics_omit_thread_labels_without_a_resolved_thread() {
+    let (url, mut rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&url));
+    exporter.open_job(key("AJ_2"), identity("AJ_2"));
+    exporter.register_job(&key("AJ_2"), recording());
+    exporter.record(counter(Some("AJ_2"), 1));
+    assert!(exporter.flush(None, LIMIT).await);
+
+    let (_, points) = sums(&received(&mut rx)[0]);
+    let labels = &points[0].1;
+    assert_eq!(attr(labels, "job_id").cloned(), string("AJ_2"));
+    assert_eq!(attr(labels, "thread_id"), None);
+    assert_eq!(attr(labels, "lk.thread_id"), None);
 }
 
 // Catches: a full queue blocking or growing instead of dropping.

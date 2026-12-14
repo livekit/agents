@@ -280,8 +280,7 @@ fn cloud_request(
     payload: Cloud,
 ) -> (Signal, encode::Body) {
     let resource = encode::cloud_resource(process, identity);
-    let mut stamp = encode::cloud_stamp(process, identity, recording);
-    encode::add_thread(&mut stamp, identity);
+    let stamp = encode::cloud_stamp(process, identity, recording);
     let policy = ContentPolicy::cloud(recording.redaction);
     match payload {
         Cloud::Spans(mut spans) => {
@@ -340,8 +339,7 @@ fn stamp_app_spans(
     let stamped = spans.into_iter().map(|mut queued| {
         policy.span(&mut queued.span);
         if let Some(job) = &queued.job {
-            let mut stamp = encode::app_stamp(process, job);
-            encode::add_thread(&mut stamp, job);
+            let mut stamp = encode::job_stamp(process, job);
             policy.attributes(&mut stamp);
             encode::stamp(&mut queued.span.attributes, &stamp);
         }

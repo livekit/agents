@@ -337,7 +337,11 @@ step's start, `preemptive_generation_discarded` (`lk.speech_id`).
 
 ### Metrics
 
-Cloud measurements carry the job identity; the `M` labels are `model_provider`
+Cloud measurements carry the job identity. Once storage resolves a thread, Cloud
+adds `thread_id` and `lk.thread_id` to each data point. Application OTLP metrics
+and Prometheus omit both labels.
+
+The `M` labels are `model_provider`
 and `model_name`, the `G` labels `gen_ai.operation.name`, `gen_ai.provider.name`,
 `gen_ai.request.model` and `gen_ai.response.model`.
 

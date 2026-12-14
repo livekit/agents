@@ -30,7 +30,7 @@ pub struct SessionIdentity {
     pub deployment_id: Option<String>,
 }
 
-/// The resolved conversation thread, on spans and logs only.
+/// The resolved conversation thread on spans, logs and Cloud metrics.
 #[derive(Attrs)]
 pub struct ThreadIdentity {
     /// The conversation thread ID, when the call or text run has a thread.
