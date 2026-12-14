@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -446,7 +447,20 @@ async def test_live_input_config_controls_segment_flush(disabled: bool | None) -
         connect = client_cls.return_value.aio.live.connect
         session = AsyncMock()
         connect.return_value.__aenter__.return_value = session
-        session.receive = MagicMock(side_effect=_one_turn())
+
+        sent_before_ack = []
+
+        async def receive() -> AsyncIterator[_Message]:
+            yield _Message(_ServerContent(generation_complete=True))
+            if disabled:
+                await asyncio.sleep(0.1)
+                sent_before_ack.extend(
+                    tuple(c.kwargs) for c in session.send_realtime_input.await_args_list
+                )
+                yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END))
+            await asyncio.Future()
+
+        session.receive = receive
 
         engine = STT(api_key="k", realtime_input_config=config)
         stream = engine.stream()
@@ -465,6 +479,7 @@ async def test_live_input_config_controls_segment_flush(disabled: bool | None) -
     assert connect.call_args.kwargs["config"].realtime_input_config == config
     sent = [tuple(call.kwargs) for call in session.send_realtime_input.await_args_list]
     if disabled:
+        assert sent_before_ack == sent[:4]
         assert sent == [
             ("activity_start",),
             ("audio",),
@@ -476,6 +491,44 @@ async def test_live_input_config_controls_segment_flush(disabled: bool | None) -
         ]
     else:
         assert sent == [("audio",), ("audio",), ("audio",), ("audio_stream_end",)]
+
+
+@pytest.mark.parametrize("max_retry", [0, 1])
+async def test_manual_flush_timeout_preserves_queued_audio_for_retry(max_retry: int) -> None:
+    from google.genai import types
+
+    from livekit.agents import APIConnectOptions, APITimeoutError
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        first, retry = AsyncMock(), AsyncMock()
+        connect = client_cls.return_value.aio.live.connect
+        connect.return_value.__aenter__.side_effect = [first, retry]
+        first.receive = MagicMock(side_effect=_one_turn())
+        retry.receive = MagicMock(side_effect=_one_turn())
+        engine = STT(
+            api_key="k",
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=True),
+            ),
+        )
+        async with engine.stream(
+            conn_options=APIConnectOptions(max_retry=max_retry, final_response_timeout=0.5)
+        ) as stream:
+            stream.push_frame(_frame())
+            stream.flush()
+            stream.push_frame(_frame())
+            stream.end_input()
+            if max_retry:
+                _ = [event async for event in stream]
+            else:
+                with pytest.raises(APITimeoutError):
+                    _ = [event async for event in stream]
+
+        segment = [("activity_start",), ("audio",), ("activity_end",)]
+        assert [tuple(c.kwargs) for c in first.send_realtime_input.await_args_list] == segment
+        assert [tuple(c.kwargs) for c in retry.send_realtime_input.await_args_list] == (
+            segment if max_retry else []
+        )
 
 
 def test_unary_model_rejects_live_input_config() -> None:

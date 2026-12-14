@@ -381,7 +381,8 @@ class STT(stt.STT):
                 16 kHz.
             realtime_input_config: Live input settings, including automatic activity detection.
                 Set ``automatic_activity_detection.disabled=True`` to finalize audio on
-                ``stream.flush()``. In an AgentSession, use local VAD with
+                ``stream.flush()``. Audio for the next segment stays queued until Gemini
+                acknowledges the end of the previous segment. In an AgentSession, use local VAD with
                 ``turn_detection="vad"`` or commit turns manually.
                 Google recommends manual endpointing for smart mode on "gemini-transcribe-live-1".
             sample_rate: Sample rate in Hz. Defaults to 16000.
@@ -857,16 +858,19 @@ class RecognizeStream(stt.RecognizeStream):
         async with self._client.aio.live.connect(model=self._opts.model, config=config) as session:
             drain_started = asyncio.Event()
             final_required = asyncio.Event()
+            activity_ended = asyncio.Event() if self.manual_flush else None
 
             async def send() -> None:
-                await self._send_loop(session)
+                await self._send_loop(session, activity_ended=activity_ended)
                 drain_started.set()
                 if not self.manual_flush:
                     await session.send_realtime_input(audio_stream_end=True)
 
             async def receive() -> None:
                 while True:
-                    completed = await self._receive_loop(session, final_required=final_required)
+                    completed = await self._receive_loop(
+                        session, final_required=final_required, activity_ended=activity_ended
+                    )
                     if not completed:
                         raise APIConnectionError("Gemini STT connection closed unexpectedly")
 
@@ -930,16 +934,15 @@ class RecognizeStream(stt.RecognizeStream):
             )
             raise APIConnectionError(f"Gemini STT connection failed ({type(e).__name__})") from None
 
-    async def _send_loop(self, session: Any) -> None:
+    async def _send_loop(self, session: Any, *, activity_ended: asyncio.Event | None) -> None:
         sample_rate = self._opts.sample_rate
-        manual_flush = self.manual_flush
         activity_started = False
 
         async for data in self._input_ch:
             if isinstance(data, rtc.AudioFrame):
                 pcm_data = data.data.tobytes()
                 if pcm_data:
-                    if manual_flush and not activity_started:
+                    if activity_ended is not None and not activity_started:
                         await session.send_realtime_input(activity_start=types.ActivityStart())
                         activity_started = True
                     await session.send_realtime_input(
@@ -951,9 +954,16 @@ class RecognizeStream(stt.RecognizeStream):
                     self._unreported_audio += data.duration
                     if self._unreported_audio >= MAX_UNREPORTED_AUDIO:
                         self._report_usage()
-            elif isinstance(data, self._FlushSentinel) and activity_started:
+            elif activity_started and activity_ended is not None:
+                activity_ended.clear()
                 await session.send_realtime_input(activity_end=types.ActivityEnd())
                 activity_started = False
+                # Gemini can drop a new activity_start until it acknowledges the previous
+                # end. Leave subsequent frames in the input queue, including across retries.
+                if not (self._input_ch.closed and self._input_ch.empty()):
+                    await asyncio.wait_for(
+                        activity_ended.wait(), timeout=self._conn_options.final_response_timeout
+                    )
 
     def _send(
         self,
@@ -974,7 +984,11 @@ class RecognizeStream(stt.RecognizeStream):
             self._report_usage()
 
     async def _receive_loop(
-        self, session: Any, *, final_required: asyncio.Event | None = None
+        self,
+        session: Any,
+        *,
+        final_required: asyncio.Event | None = None,
+        activity_ended: asyncio.Event | None = None,
     ) -> bool:
         default_lang = (
             self._opts.language
@@ -1112,6 +1126,8 @@ class RecognizeStream(stt.RecognizeStream):
                         lang = default_lang
 
                 if va_type == types.VoiceActivityType.ACTIVITY_END:
+                    if activity_ended is not None:
+                        activity_ended.set()
                     self._mark_provider_progress()
                     was_speaking = self._speaking
                     had_final = self._speech_has_final
