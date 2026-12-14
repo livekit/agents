@@ -42,6 +42,7 @@ class FakeChariot:
     start_delay: float = 0.0  # delay before the first ASR session starts
     asr_drop: bool = False  # drop the first ASR connection after its first transcript
     refuse_message: dict[str, Any] | None = None  # sent once after the first audio; stays open
+    refuse_commit: bool = False  # refuse the next input.commit, keeping its audio uncommitted
     expiring_after: str | None = None  # announce the session's end once, after this event
     vad_commit_bytes: int = 0  # with commit_strategy=vad, commit after this much audio
     vad_commit_lag_bytes: int = 0  # delay the first commit until this much later audio arrived
@@ -240,6 +241,12 @@ class FakeChariot:
                 event = json.loads(msg.data)
                 self.received.append(event)
                 if event["type"] == "input.commit":
+                    if self.refuse_commit:
+                        self.refuse_commit = False
+                        await ws.send_json(
+                            {"type": "error", "message": "unknown message type: input.commit"}
+                        )
+                        continue
                     self.commits += 1
                     text = f"segment {self.commits}"
                     end = committed + heard / bytes_per_second
@@ -576,6 +583,43 @@ async def test_stt_refused_message_keeps_the_stream_running() -> None:
     assert fake.connections == 1
 
 
+async def test_stt_refused_commit_still_answers_its_flush() -> None:
+    # a refused commit leaves its audio for the next one: the flush it was sent for gets an
+    # empty final at once, and later flushes are answered as before
+    fake = FakeChariot(refuse_commit=True)
+    async with stt_server(fake) as stt:
+        errors: list[Any] = []
+        stt.on("error", errors.append)
+        stream = stt.stream(conn_options=NO_RETRY)
+        events: list[stt.SpeechEvent] = []
+
+        async def read() -> None:
+            async for ev in stream:
+                events.append(ev)
+
+        reader = asyncio.create_task(read())
+        finals = lambda: [  # noqa: E731
+            ev.alternatives[0].text for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.flush()
+        await wait_until(lambda: finals() == [""])
+        for frame in _frames(100):
+            stream.push_frame(frame)
+        stream.flush()
+        await wait_until(lambda: finals() == ["", "segment 1"])
+        stream.flush()  # nothing new and nothing pending: answered at once, without a commit
+        await wait_until(lambda: finals() == ["", "segment 1", ""])
+        stream.end_input()
+        await reader
+    alts = [ev.alternatives[0] for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT]
+    # the commit after the refused one covers the audio of both turns
+    assert alts[1].end_time - alts[1].start_time == pytest.approx(0.2, abs=1e-3)
+    assert fake.commits == 1
+    assert errors == []
+
+
 async def test_stt_server_vad_lets_the_server_split_utterances() -> None:
     fake = FakeChariot()
     vad: chariot.VADOptions = {"silence_duration_ms": 600}
@@ -601,6 +645,19 @@ async def test_stt_server_vad_lets_the_server_split_utterances() -> None:
         "true",
     )
     assert "language" not in query  # detected
+
+
+async def test_stt_stream_flushes_by_its_own_server_vad_option() -> None:
+    # the agent asks the stream whether to flush: server VAD set on the stream alone counts
+    async with stt_server(FakeChariot()) as stt:
+        stream = stt.stream(conn_options=NO_RETRY)
+        assert stream.manual_flush
+        stream.update_options(server_vad={})
+        assert not stream.manual_flush
+        assert stt.capabilities.manual_flush  # the STT keeps its own setting
+        stream.update_options(server_vad=None)
+        assert stream.manual_flush
+        await stream.aclose()
 
 
 async def test_stt_finals_carry_their_place_in_the_audio() -> None:

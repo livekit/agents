@@ -356,6 +356,11 @@ class SpeechStream(stt.SpeechStream):
         if is_given(language) or is_given(mode) or is_given(style) or is_given(server_vad):
             self._reconnect_event.set()
 
+    @property
+    def manual_flush(self) -> bool:
+        # server VAD can be set on this stream alone, apart from the STT's capability
+        return self._opts.server_vad is None
+
     async def _run(self) -> None:
         try:
             await self._run_sessions()
@@ -725,6 +730,13 @@ class SpeechStream(stt.SpeechStream):
                 raise error  # a close code: the server ends the session after it
             # a refused message, on a connection that stays open
             logger.warning("Chariot STT refused a message: %s", error.message)
+            if self._pending_commits:
+                # keepalives are always accepted, so the oldest commit was refused: the server
+                # keeps its audio for the next commit, and the flush it was sent for gets an
+                # empty final instead of waiting out its timeout
+                self._pending_commits -= 1
+                self._emit_final("", None, self._audio_sent, self._audio_sent, local=True)
+                self._end_speech()
         return False
 
 
