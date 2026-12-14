@@ -611,6 +611,15 @@ async def test_with_vlmrun_route_key_and_client_header(vlmrun_transport: _VLMRun
     assert "temperature" not in body, "unset sampling fields are not sent"
 
 
+def test_with_vlmrun_lists_the_gateway_chat_models() -> None:
+    from typing import get_args
+
+    from livekit.plugins.openai.models import VLMRunChatModels
+
+    # task "chat" on GET https://gateway.vlm.run/openai/models, 2026-12-14
+    assert "google/gemini-robotics-er-2-preview" in get_args(VLMRunChatModels)
+
+
 def test_with_vlmrun_requires_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VLMRUN_API_KEY", raising=False)
     with pytest.raises(ValueError, match="VLMRUN_API_KEY"):

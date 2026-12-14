@@ -1069,7 +1069,8 @@ class LLM(llm.LLM):
         api_key = api_key or os.environ.get("VLMRUN_API_KEY")
         if not api_key:
             raise ValueError(
-                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY environment variable"  # noqa: E501
+                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY "
+                "environment variable"
             )
 
         return _VLMRunLLM(

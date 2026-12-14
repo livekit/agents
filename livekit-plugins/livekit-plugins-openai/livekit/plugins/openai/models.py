@@ -283,6 +283,7 @@ VLMRunChatModels = Literal[
     "google/gemini-3.8-flash",
     "google/gemini-4-argon",
     "google/gemini-4-carbon",
+    "google/gemini-robotics-er-2-preview",
     "moonshotai/kimi-k3",
     "minimax/minimax-m3",
     "meta/muse-glimmer-30b",
