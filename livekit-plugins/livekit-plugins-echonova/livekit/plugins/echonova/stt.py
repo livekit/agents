@@ -400,6 +400,10 @@ class SpeechStream(stt.SpeechStream):
         if is_given(language) and language != self._opts.language:
             self._opts.language = language
             if not self._input_ch.closed:
+                # audio still held by the resampler was spoken before the change
+                if self._resampler:
+                    for frame in self._resampler.flush():
+                        self._input_ch.send_nowait(frame)
                 # in order with the audio, so no frame lands in the wrong session
                 self._input_ch.send_nowait(_SessionBoundary())
 
