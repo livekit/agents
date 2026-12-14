@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,6 +11,7 @@ import aiohttp
 import httpx2 as httpx
 import pytest
 
+from livekit import rtc
 from livekit.agents import APIError, APIStatusError, llm, utils
 from livekit.agents.llm import ChatContext, decisions
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -458,3 +462,245 @@ async def test_default_session_comes_from_the_http_context(
 
     assert set(response.results) == set(QUESTIONS)
     http.post.assert_called_once()
+
+
+def test_deprecated_llm_names_its_replacement(caplog: pytest.LogCaptureFixture) -> None:
+    vlmrun.LLM(api_key="vlm-test")
+    assert "openai.LLM.with_vlmrun()" in caplog.text
+
+
+_CREATED = {
+    "type": "session.created",
+    "session_id": "s1",
+    "model": "google/gemma4-e2b-it",
+    "max_frame_bytes": 2097152,
+    "audio": {"sample_rate": 16000, "format": "pcm16"},
+}
+
+
+class _FakeWS:
+    def __init__(self, *events: dict[str, Any]) -> None:
+        self.inbox: asyncio.Queue[Any] = asyncio.Queue()
+        self.sent: list[Any] = []
+        self.close_code: int | None = None
+        self.closed = False
+        for event in events:
+            self.push(event)
+
+    def push(self, event: dict[str, Any]) -> None:
+        self.inbox.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event)))
+
+    def push_close(self, code: int, reason: str = "") -> None:
+        self.close_code = code
+        self.inbox.put_nowait(
+            SimpleNamespace(type=aiohttp.WSMsgType.CLOSE, data=code, extra=reason)
+        )
+        self.inbox.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None, extra=None))
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(json.loads(data))
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    async def receive(self, timeout: float | None = None) -> Any:
+        return await self.inbox.get()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _realtime(ws: _FakeWS, **kwargs: Any) -> tuple[vlmrun.RealtimeSession, MagicMock]:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(return_value=ws)
+    kwargs.setdefault("api_key", "vlm-test")
+    model = vlmrun.RealtimeModel(http_session=http_session, **kwargs)
+    return model.session(), http_session
+
+
+async def _until(check: Any) -> None:
+    for _ in range(200):
+        if check():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition not reached")
+
+
+def _frame() -> rtc.VideoFrame:
+    return rtc.VideoFrame(4, 4, rtc.VideoBufferType.RGBA, b"\x80" * 64)
+
+
+async def test_realtime_opens_live_preview_with_audio_and_a_bearer_key() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, http = _realtime(ws)
+    await sess.update_instructions("Describe the camera.")
+    try:
+        await _until(lambda: ws.sent)
+        url = http.ws_connect.call_args.args[0]
+        assert url == "wss://gateway.vlm.run/v1/ws"
+        assert http.ws_connect.call_args.kwargs["headers"]["Authorization"] == "Bearer vlm-test"
+        create = ws.sent[0]
+        assert (create["type"], create["version"]) == ("session.create", "v1alpha")
+        assert create["model"] == "vlm-run/live-preview", "default model"
+        assert create["audio"] == {"sample_rate": 16000, "context_s": 15.0}
+        assert sess.realtime_model.capabilities.user_transcription
+        assert not sess.realtime_model.capabilities.audio_output, "replies are text, for a TTS"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_frame_only_model_sends_no_audio_settings() -> None:
+    ws = _FakeWS({**_CREATED, "audio": None})
+    sess, _ = _realtime(ws, model="google/gemma4-e2b-it")
+    try:
+        await _until(lambda: ws.sent)
+        assert "audio" not in ws.sent[0]
+        assert not sess.realtime_model.capabilities.user_transcription
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_reply_sends_the_latest_frame_and_streams_its_text() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Describe the camera.")
+    sess.push_video(_frame())
+    try:
+        event = await sess.generate_reply(instructions="Name the animal.")
+        assert ws.sent[1] == {"type": "session.update", "prompt": "Name the animal."}
+        assert isinstance(ws.sent[2], bytes) and ws.sent[2][:2] == b"\xff\xd8", "one JPEG"
+        ws.push(
+            {
+                "type": "realtime.delta.v1alpha",
+                "item_id": 1,
+                "frame_id": 0,
+                "content": {"object": "img.transcribe.text", "text": "A cat."},
+            }
+        )
+        texts = [
+            "".join([t async for t in message.text_stream])
+            async for message in event.message_stream
+        ]
+        assert texts == ["A cat."]
+        assert sess.chat_ctx.items[-1].text_content == "A cat."
+
+        await sess.generate_reply()
+        assert ws.sent[3] == {"type": "session.update", "prompt": "Describe the camera."}, (
+            "the agent's instructions are restored after a one-off reply"
+        )
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_reply_without_video_fails() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    try:
+        with pytest.raises(llm.RealtimeError, match="video"):
+            await sess.generate_reply()
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_dropped_frame_ends_the_reply_and_reports_an_error() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    sess.push_video(_frame())
+    try:
+        event = await sess.generate_reply()
+        ws.push({"type": "frame.dropped", "frame": 1, "inflight": 1, "reason": "busy"})
+        texts = [
+            "".join([t async for t in message.text_stream])
+            async for message in event.message_stream
+        ]
+        assert texts == [""]
+        assert errors and errors[0].recoverable
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_speech_pieces_become_interim_then_final_transcripts() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    transcripts: list[llm.InputTranscriptionCompleted] = []
+    sess.on("input_audio_transcription_completed", transcripts.append)
+
+    def piece(text: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "type": "realtime.delta.v1alpha",
+            "item_id": 3,
+            "content": {
+                "object": "aud.transcribe.segments",
+                "items": [{"segment_id": 1, "start_ts": 0.5, "text": text, **extra}],
+            },
+        }
+
+    ws.push(piece(" What is"))
+    ws.push(piece(" the weather", end_ts=1.9))
+    try:
+        await _until(lambda: len(transcripts) == 2)
+        assert [(t.transcript, t.is_final) for t in transcripts] == [
+            ("What is", False),
+            ("What is the weather", True),
+        ]
+        assert transcripts[0].item_id == transcripts[1].item_id
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_audio_is_sent_as_16khz_pcm16() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        sess.push_audio(rtc.AudioFrame(b"\x01\x00" * 1600, 16000, 1, 1600))
+        await _until(lambda: len(ws.sent) == 2)
+        event = ws.sent[1]
+        assert event["type"] == "input_audio_buffer.append"
+        assert len(base64.b64decode(event["audio"])) == 3200, "100 ms of 16 kHz PCM16"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_refusal_at_open_is_not_recoverable() -> None:
+    ws = _FakeWS({"type": "error", "error_type": "authentication_error", "message": "needs a key"})
+    sess, _ = _realtime(ws)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await _until(lambda: errors)
+        assert not errors[0].recoverable
+        assert "needs a key" in str(errors[0].error)
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_reopens_after_the_gateway_ends_the_session() -> None:
+    first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=[first, second])
+    sess = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session).session()
+    reconnected: list[Any] = []
+    sess.on("session_reconnected", reconnected.append)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        first.push_close(1000, "expired")
+        await asyncio.sleep(2)
+        assert reconnected, "a new session opens after close 1000 'expired'"
+        assert http_session.ws_connect.call_count == 2
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_reply_fails_at_once_when_the_session_was_refused() -> None:
+    ws = _FakeWS({"type": "error", "error_type": "billing_error", "message": "out of credit"})
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        with pytest.raises(llm.RealtimeError, match="not open"):
+            await asyncio.wait_for(sess.generate_reply(), 1)
+    finally:
+        await sess.aclose()

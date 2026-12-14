@@ -65,3 +65,10 @@ SUPPORTED_SAMPLING: dict[str, frozenset[str]] = {
     "meta/muse-glimmer-30b": _TEMPERATURE_TOP_P,
     "meta/muse-spark-1.2": _TEMPERATURE_TOP_P,
 }
+
+# Models on the gateway's realtime WebSocket (https://docs.vlm.run/gateway/realtime) that answer
+# a prompt with text. vlm-run/live-preview also hears audio.
+RealtimeModels = Literal[
+    "vlm-run/live-preview",
+    "google/gemma4-e2b-it",
+]

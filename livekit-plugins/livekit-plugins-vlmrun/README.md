@@ -1,11 +1,15 @@
 # VLM Run plugin for LiveKit Agents
 
-Vision-language models from the [VLM Run gateway](https://docs.vlm.run/gateway/introduction) as an
-LLM for LiveKit agents, through the gateway's OpenAI-compatible chat completions API. Images in the
-chat context (`ImageContent`, including `rtc.VideoFrame` camera frames) are sent to the model.
+VLM Run's realtime vision models on the [VLM Run gateway](https://docs.vlm.run/gateway/introduction)
+WebSocket API, as a `RealtimeModel` for LiveKit agents. `vlm-run/live-preview` hears the room's
+audio and sees its camera in one session: it transcribes the user, and each reply answers the
+agent's instructions about the latest camera frame, read with the recent transcript.
 
 `vlmrun.DecisionModel` answers typed questions (probability, choice, score) through the gateway's
 [System One](https://docs.vlm.run/gateway/system-one) API.
+
+For the gateway's OpenAI-compatible chat completions, use `openai.LLM.with_vlmrun()` from
+`livekit-plugins-openai`. `vlmrun.LLM` still works but is deprecated.
 
 ## Installation
 
@@ -15,26 +19,45 @@ pip install livekit-plugins-vlmrun
 
 ## Pre-requisites
 
-Set `VLMRUN_API_KEY` (from [app.vlm.run](https://app.vlm.run)).
-Set `VLMRUN_GATEWAY_BASE_URL` (or `VLMRUN_GATEWAY_URL`) to use another gateway.
+Set `VLMRUN_API_KEY` (from [app.vlm.run](https://app.vlm.run)); the realtime models need a key
+from a signed-in organization. Set `VLMRUN_GATEWAY_BASE_URL` (or `VLMRUN_GATEWAY_URL`) to use
+another gateway.
 
-## Usage
+## Realtime
+
+```python
+from livekit.agents import Agent, AgentSession, room_io
+from livekit.plugins import silero, vlmrun
+
+session = AgentSession(
+    llm=vlmrun.RealtimeModel(),  # vlm-run/live-preview
+    vad=silero.VAD.load(),
+    tts=...,
+)
+await session.start(
+    agent=Agent(instructions="Answer the user about what the camera shows, in one sentence."),
+    room=ctx.room,
+    room_options=room_io.RoomOptions(video_input=True),
+)
+```
+
+- Replies are text, so the session needs a TTS to speak them.
+- Turns are detected by the session (VAD or a turn detector). The model transcribes the user's
+  speech, so no STT is needed.
+- Each reply sends the latest camera frame, so video input must be on. `transcript_context`
+  (default 15 s) sets how much of the transcript a frame is read with.
+- The model does not take tools or earlier conversation turns.
+- A gateway session lasts up to 10 minutes and is billed by the second it is open; the plugin
+  opens a new session when one ends. See [Realtime Live](https://docs.vlm.run/gateway/realtime-live).
+
+## Chat completions
 
 ```python
 from livekit.agents import AgentSession
-from livekit.plugins import vlmrun
+from livekit.plugins import openai
 
-session = AgentSession(llm=vlmrun.LLM(model="qwen/qwen3.8-27b"), stt=..., tts=...)
+session = AgentSession(llm=openai.LLM.with_vlmrun(model="qwen/qwen3.8-27b"), stt=..., tts=...)
 ```
-
-Tool calling works on `qwen/qwen3.8-27b` and the provider models (`google/gemini-*`,
-`moonshotai/kimi-k3`, `minimax/minimax-m3`, `meta/muse-*`); the provider models need a paid
-account. Sampling settings are sent only when set, because the gateway rejects settings a model
-doesn't support.
-
-Requests time out after 70 s by default, because the gateway allows `qwen/qwen3.8-27b` up to 60 s
-to its first token. Set `AgentSession(conn_options=...)` to change it, or pass `conn_options` to
-`DecisionModel.evaluate()`.
 
 See the [LiveKit docs](https://docs.livekit.io/agents/models/llm/vlmrun/) for more.
 

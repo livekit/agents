@@ -37,6 +37,7 @@ from ._common import (
     openai_base_url,
     resolve_api_key,
 )
+from .log import logger
 from .models import SUPPORTED_SAMPLING, ChatModels
 
 
@@ -57,6 +58,9 @@ class LLM(OpenAILLM):
         max_retries: NotGivenOr[int] = NOT_GIVEN,
     ) -> None:
         """Create a new instance of a VLM Run gateway LLM.
+
+        Deprecated: use ``openai.LLM.with_vlmrun()`` from ``livekit-plugins-openai``, on the
+        same gateway API. This class will be removed in a future release.
 
         The VLM Run gateway serves open-weight and hosted vision-language models through an
         OpenAI-compatible Chat Completions API. Images in the chat context (``ImageContent``,
@@ -90,6 +94,7 @@ class LLM(OpenAILLM):
             extra_body: Gateway-specific fields, such as ``method`` or ``method_params``.
             max_retries: Retries made by the openai client.
         """
+        logger.warning("'vlmrun.LLM' is deprecated; use 'openai.LLM.with_vlmrun()' instead")
         _check_sampling(model, temperature=temperature, top_p=top_p)
 
         key = resolve_api_key(api_key if is_given(api_key) else None)
