@@ -13,7 +13,7 @@ import pytest
 from yarl import URL
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIStatusError, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, stt
 from livekit.plugins import spero
 
 pytestmark = [pytest.mark.unit]
@@ -25,13 +25,17 @@ _ONE_RETRY = APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=5.0)
 class _FakeWS:
     """Mock aiohttp.ClientWebSocketResponse implementing the Spero WS STT protocol."""
 
-    def __init__(self, *, ready: bool = True) -> None:
+    def __init__(self, *, ready: bool = True, auto_final_on_flush: bool = True) -> None:
         self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
         self.sent_texts: list[dict[str, Any]] = []
+        self.sent_frames: list[tuple[str, Any]] = []
         self.audio = bytearray()
         self.binary_frames: list[bytes] = []
         self.closed = False
         self.close_code: int | None = None
+        self.auto_final_on_flush = auto_final_on_flush
+        self.fail_send_after_frames: int | None = None
+        self._finalized_bytes = 0
         if ready:
             self.queue({"type": "ready", "session_id": "spero-sess-1"})
 
@@ -48,22 +52,32 @@ class _FakeWS:
     async def send_str(self, data: str) -> None:
         msg = json.loads(data)
         self.sent_texts.append(msg)
-        if msg["type"] == "flush":
+        self.sent_frames.append(("str", msg))
+        if msg["type"] == "flush" and self.auto_final_on_flush:
+            total_bytes = len(self.audio)
+            turn_s = (total_bytes - self._finalized_bytes) / 32000
+            total_s = total_bytes / 32000
+            self._finalized_bytes = total_bytes
             self.queue(
                 {
                     "type": "final",
                     "turn_id": 1,
                     "text": "Hello Spero",
-                    "audio_s": 0.2,
-                    "total_audio_s": 0.2,
+                    "audio_s": turn_s,
+                    "total_audio_s": total_s,
                     "latency_ms": 80,
                 }
             )
         elif msg["type"] == "stop":
-            self.queue({"type": "session_summary", "total_audio_s": 0.2})
+            self.queue({"type": "session_summary", "total_audio_s": len(self.audio) / 32000})
             self.close_with(1000)
 
     async def send_bytes(self, data: bytes) -> None:
+        if self.fail_send_after_frames is not None and (
+            len(self.binary_frames) >= self.fail_send_after_frames
+        ):
+            raise aiohttp.ClientConnectionResetError("simulated mid-frame write failure")
+        self.sent_frames.append(("bytes", data))
         self.binary_frames.append(data)
         self.audio += data
 
@@ -575,9 +589,175 @@ async def test_replay_buffer_is_capped_and_cleared_on_final() -> None:
 
     # Commit the turn on ws2, then reconnect again: already-finalized audio must not replay.
     stream.flush()
-    await _wait_for(lambda: len(stream._pending_audio) == 0)
+    await _wait_for(lambda: len(stream._replay_items) == 0 and stream._replay_bytes == 0)
     provider.update_options(language="de")
     await _wait_for(lambda: ws2.closed and not ws3.closed)
     stream.end_input()
     await _events(stream)
     assert len(ws3.audio) == 0
+
+
+async def test_final_preserves_newer_audio_across_update_options_reconnect() -> None:
+    ws1 = _FakeWS(auto_final_on_flush=False)
+    ws2 = _FakeWS()
+    http = _FakeHTTPSession(ws1, ws2)
+    provider = _stt(http)
+    stream = provider.stream(conn_options=_NO_RETRY)
+
+    turn1_audio = b"\x01\x00" * 3200  # 0.2s
+    turn2_audio = b"\x02\x00" * 1600  # 0.1s
+    stream.push_frame(
+        rtc.AudioFrame(
+            data=turn1_audio, sample_rate=16000, num_channels=1, samples_per_channel=3200
+        )
+    )
+    stream.flush()
+    await _wait_for(lambda: len(ws1.audio) == 6400 and len(ws1.sent("flush")) == 1)
+
+    stream.push_frame(
+        rtc.AudioFrame(
+            data=turn2_audio, sample_rate=16000, num_channels=1, samples_per_channel=1600
+        )
+    )
+    await _wait_for(lambda: len(ws1.audio) == 9600)
+
+    events: list[stt.SpeechEvent] = []
+
+    async def _collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    ws1.queue(
+        {
+            "type": "final",
+            "turn_id": 1,
+            "text": "Turn one",
+            "audio_s": 0.2,
+            "total_audio_s": 0.2,
+        }
+    )
+    await _wait_for(lambda: any(e.type == stt.SpeechEventType.FINAL_TRANSCRIPT for e in events))
+    assert stream._replay_bytes == 3200
+
+    provider.update_options(language="es")
+    await _wait_for(lambda: len(http.ws_connects) == 2 and len(ws2.audio) == 3200)
+    assert bytes(ws2.audio) == turn2_audio
+    assert ws2.sent("flush") == []
+
+    stream.end_input()
+    await collector
+    finals = [
+        e.alternatives[0].text for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["Turn one", "Hello Spero"]
+
+
+async def test_disconnect_after_flush_replays_audio_and_flush_boundary() -> None:
+    ws1 = _FakeWS(auto_final_on_flush=False)
+    ws2 = _FakeWS(auto_final_on_flush=True)
+    http = _FakeHTTPSession(ws1, ws2)
+    stream = _stt(http).stream(conn_options=_ONE_RETRY)
+
+    turn1_audio = b"\x01\x00" * 3200  # 0.2s (10 chunks)
+    turn2_audio = b"\x02\x00" * 1600  # 0.1s (5 chunks)
+    stream.push_frame(
+        rtc.AudioFrame(
+            data=turn1_audio, sample_rate=16000, num_channels=1, samples_per_channel=3200
+        )
+    )
+    stream.flush()
+    stream.push_frame(
+        rtc.AudioFrame(
+            data=turn2_audio, sample_rate=16000, num_channels=1, samples_per_channel=1600
+        )
+    )
+    await _wait_for(lambda: len(ws1.audio) == 9600 and len(ws1.sent("flush")) == 1)
+
+    events: list[stt.SpeechEvent] = []
+
+    async def _collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    ws1.close_with(4503, "dropped before final")
+
+    await _wait_for(
+        lambda: (
+            len(http.ws_connects) == 2 and len(ws2.audio) == 9600 and len(ws2.sent("flush")) == 1
+        )
+    )
+    replayed_prefix = ws2.sent_frames[:16]
+    assert all(kind == "bytes" for kind, _ in replayed_prefix[:10])
+    assert b"".join(payload for _, payload in replayed_prefix[:10]) == turn1_audio
+    assert replayed_prefix[10] == ("str", {"type": "flush"})
+    assert all(kind == "bytes" for kind, _ in replayed_prefix[11:16])
+    assert b"".join(payload for _, payload in replayed_prefix[11:16]) == turn2_audio
+
+    stream.end_input()
+    await collector
+    finals = [
+        e.alternatives[0].text for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+    ]
+    assert finals == ["Hello Spero", "Hello Spero"]
+
+
+async def test_replayed_partials_do_not_reset_retry_limit() -> None:
+    ws1 = _FakeWS(auto_final_on_flush=False)
+    ws2 = _FakeWS(auto_final_on_flush=False)
+    ws3 = _FakeWS(auto_final_on_flush=False)
+    http = _FakeHTTPSession(ws1, ws2, ws3)
+    stream = _stt(http).stream(conn_options=_ONE_RETRY)
+
+    stream.push_frame(_audio(0.2))
+    await _wait_for(lambda: len(ws1.audio) == 6400)
+    ws1.queue({"type": "partial", "text": "Hel", "audio_s": 0.2})
+
+    events: list[stt.SpeechEvent] = []
+
+    async def _collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+
+    collector = asyncio.create_task(_collect())
+    await _wait_for(lambda: any(e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for e in events))
+    ws1.close_with(4503, "dropped 1")
+
+    await _wait_for(lambda: len(http.ws_connects) == 2 and len(ws2.audio) == 6400)
+    ws2.queue({"type": "partial", "text": "Hel", "audio_s": 0.2})
+    ws2.queue({"type": "partial", "text": "Hello"})  # missing audio_s must also not reset retries
+    await _wait_for(
+        lambda: sum(1 for e in events if e.type == stt.SpeechEventType.INTERIM_TRANSCRIPT) >= 2
+    )
+    ws2.close_with(4503, "dropped 2")
+
+    with pytest.raises(APIConnectionError):
+        await collector
+
+    assert len(http.ws_connects) == 2
+    assert len(http.sessions) == 1  # ws3 was never consumed
+
+
+async def test_mid_frame_write_failure_preserves_unsent_chunks_on_retry() -> None:
+    ws1 = _FakeWS()
+    ws1.fail_send_after_frames = 3
+    ws2 = _FakeWS()
+    http = _FakeHTTPSession(ws1, ws2)
+    stream = _stt(http).stream(conn_options=_ONE_RETRY)
+
+    frame_bytes = b"".join(bytes([i + 1]) * 640 for i in range(10))  # 200 ms = ten 20 ms chunks
+    stream.push_frame(
+        rtc.AudioFrame(
+            data=frame_bytes, sample_rate=16000, num_channels=1, samples_per_channel=3200
+        )
+    )
+
+    await _wait_for(lambda: len(http.ws_connects) == 2 and len(ws2.audio) == 6400)
+    assert len(ws1.binary_frames) == 3
+    assert bytes(ws2.audio) == frame_bytes
+
+    stream.end_input()
+    events = await _events(stream)
+    finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+    assert [e.alternatives[0].text for e in finals] == ["Hello Spero"]

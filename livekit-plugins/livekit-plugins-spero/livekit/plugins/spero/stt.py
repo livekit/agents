@@ -21,6 +21,7 @@ import dataclasses
 import json
 import os
 import weakref
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -558,7 +559,14 @@ class SpeechStream(stt.SpeechStream):
         self._sent_audio_s = 0.0
         self._reported_audio_s = 0.0
         self._reconnect_event = asyncio.Event()
-        self._pending_audio = bytearray()
+        self._replay_items: deque[tuple[str, bytes | None]] = deque()
+        self._replay_bytes = 0
+        self._unsent_items: deque[tuple[str, bytes | None]] = deque()
+        self._conn_sent_bytes = 0
+        self._retired_conn_bytes = 0
+        self._evicted_conn_bytes = 0
+        self._replayed_audio_s = 0.0
+        self._had_new_progress = False
         self._audio_bstream = utils.audio.AudioByteStream(
             sample_rate=SAMPLE_RATE,
             num_channels=1,
@@ -773,7 +781,109 @@ class SpeechStream(stt.SpeechStream):
                 )
             )
         self._last_interim = ""
-        self._pending_audio.clear()
+        self._retire_replay_items(data)
+
+    def _append_replay_item(self, kind: str, payload: bytes | None) -> None:
+        """Append a sent item to the bounded replay queue, evicting oldest entries on overflow."""
+        self._replay_items.append((kind, payload))
+        if kind == "audio" and payload is not None:
+            self._replay_bytes += len(payload)
+
+        evicted_any = False
+        while self._replay_bytes > _MAX_REPLAY_BYTES and self._replay_items:
+            evicted_any = True
+            old_kind, old_payload = self._replay_items.popleft()
+            if old_kind == "audio" and old_payload is not None:
+                evicted = len(old_payload)
+                self._replay_bytes -= evicted
+                self._evicted_conn_bytes += evicted
+
+        if evicted_any:
+            while self._replay_items and self._replay_items[0][0] == "flush":
+                self._replay_items.popleft()
+
+    def _retire_replay_items(self, data: dict[str, Any]) -> None:
+        """Retire only finalized audio/flush entries from the front of the replay queue."""
+        total_audio_s = data.get("total_audio_s")
+        audio_s = data.get("audio_s")
+        already_removed = max(self._retired_conn_bytes, self._evicted_conn_bytes)
+
+        target_bytes: int | None = None
+        if isinstance(total_audio_s, (int, float)) and not isinstance(total_audio_s, bool):
+            final_bytes = max(0, int(round(float(total_audio_s) * SAMPLE_RATE * 2)))
+            target_bytes = min(self._conn_sent_bytes, final_bytes)
+            delta_bytes = max(0, target_bytes - already_removed)
+        elif isinstance(audio_s, (int, float)) and not isinstance(audio_s, bool):
+            turn_bytes = max(0, int(round(float(audio_s) * SAMPLE_RATE * 2)))
+            target_bytes = min(self._conn_sent_bytes, self._retired_conn_bytes + turn_bytes)
+            delta_bytes = max(0, target_bytes - already_removed)
+        else:
+            max_retire = max(0, self._conn_sent_bytes - already_removed)
+            up_to_flush = 0
+            has_flush = False
+            for item_kind, item_payload in self._replay_items:
+                if item_kind == "flush":
+                    has_flush = True
+                    break
+                if item_payload is not None:
+                    up_to_flush += len(item_payload)
+            delta_bytes = min(max_retire, up_to_flush) if has_flush else max_retire
+
+        remaining = delta_bytes
+        retired = 0
+        while remaining > 0 and self._replay_items:
+            item_kind, item_payload = self._replay_items[0]
+            if item_kind == "flush" or item_payload is None:
+                self._replay_items.popleft()
+                continue
+            chunk_len = len(item_payload)
+            if chunk_len <= remaining:
+                self._replay_items.popleft()
+                self._replay_bytes -= chunk_len
+                remaining -= chunk_len
+                retired += chunk_len
+            else:
+                self._replay_items[0] = ("audio", item_payload[remaining:])
+                self._replay_bytes -= remaining
+                retired += remaining
+                remaining = 0
+
+        while self._replay_items and self._replay_items[0][0] == "flush":
+            self._replay_items.popleft()
+
+        if target_bytes is not None:
+            self._retired_conn_bytes = max(self._retired_conn_bytes, target_bytes)
+        else:
+            self._retired_conn_bytes = max(self._retired_conn_bytes, already_removed + retired)
+
+    def _should_mark_partial_progress(self, data: dict[str, Any]) -> bool:
+        """Gate partial progress resets so replayed audio cannot reset the retry budget."""
+        if self._replayed_audio_s == 0.0 or self._had_new_progress:
+            return True
+        audio_s = data.get("audio_s")
+        if isinstance(audio_s, (int, float)) and not isinstance(audio_s, bool):
+            return float(audio_s) > self._replayed_audio_s + 1e-4
+        return False
+
+    async def _send_item(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        kind: str,
+        payload: bytes | None,
+    ) -> None:
+        if kind == "flush":
+            await ws.send_str(json.dumps({"type": "flush"}))
+        elif payload is not None:
+            self._conn_sent_bytes += len(payload)
+            await ws.send_bytes(payload)
+            self._sent_audio_s += len(payload) / (SAMPLE_RATE * 2)
+
+    async def _drain_unsent_items(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        while self._unsent_items:
+            kind, payload = self._unsent_items[0]
+            self._append_replay_item(kind, payload)
+            self._unsent_items.popleft()
+            await self._send_item(ws, kind, payload)
 
     async def _send_task(
         self,
@@ -781,12 +891,11 @@ class SpeechStream(stt.SpeechStream):
         drain_started: asyncio.Event,
     ) -> None:
         try:
-            if self._pending_audio:
-                replay = bytes(self._pending_audio)
-                for offset in range(0, len(replay), _CHUNK_BYTES):
-                    chunk = replay[offset : offset + _CHUNK_BYTES]
-                    await ws.send_bytes(chunk)
-                    self._sent_audio_s += len(chunk) / (SAMPLE_RATE * 2)
+            if self._replay_items:
+                for kind, payload in list(self._replay_items):
+                    await self._send_item(ws, kind, payload)
+
+            await self._drain_unsent_items(ws)
 
             while True:
                 try:
@@ -800,15 +909,11 @@ class SpeechStream(stt.SpeechStream):
                     frames = self._audio_bstream.write(data.data.tobytes())
 
                 for frame in frames:
-                    raw = frame.data.tobytes()
-                    self._pending_audio.extend(raw)
-                    if len(self._pending_audio) > _MAX_REPLAY_BYTES:
-                        del self._pending_audio[: len(self._pending_audio) - _MAX_REPLAY_BYTES]
-                    await ws.send_bytes(raw)
-                    self._sent_audio_s += frame.duration
-
+                    self._unsent_items.append(("audio", frame.data.tobytes()))
                 if isinstance(data, self._FlushSentinel):
-                    await ws.send_str(json.dumps({"type": "flush"}))
+                    self._unsent_items.append(("flush", None))
+
+                await self._drain_unsent_items(ws)
 
             drain_started.set()
             await ws.send_str(json.dumps({"type": "stop"}))
@@ -844,9 +949,12 @@ class SpeechStream(stt.SpeechStream):
 
             kind = data.get("type")
             if kind == "partial":
-                self._mark_provider_progress()
+                if self._should_mark_partial_progress(data):
+                    self._had_new_progress = True
+                    self._mark_provider_progress()
                 self._on_partial(data)
             elif kind == "final":
+                self._had_new_progress = True
                 self._mark_provider_progress()
                 self._on_final(data)
             elif kind == "usage":
@@ -864,6 +972,11 @@ class SpeechStream(stt.SpeechStream):
             ws, monitor = await self._connect()
             self._sent_audio_s = 0.0
             self._reported_audio_s = 0.0
+            self._conn_sent_bytes = 0
+            self._retired_conn_bytes = 0
+            self._evicted_conn_bytes = 0
+            self._replayed_audio_s = self._replay_bytes / (SAMPLE_RATE * 2)
+            self._had_new_progress = False
             drain_started = asyncio.Event()
 
             reconnect = False
@@ -918,7 +1031,9 @@ class SpeechStream(stt.SpeechStream):
                         )
                     self._in_turn = False
                     self._last_interim = ""
-                    self._pending_audio.clear()
+                    self._replay_items.clear()
+                    self._replay_bytes = 0
+                    self._unsent_items.clear()
                 elif not reconnect:
                     self._in_turn = False
                     self._last_interim = ""
