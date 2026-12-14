@@ -538,7 +538,8 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 [[package]]
 name = "device-info"
 version = "0.1.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2ca8e71544c1b67dcdbc2699ab258828aff985e5bc8d5f6b486d90d7df2f848"
 dependencies = [
  "core-foundation",
  "jni 0.21.1",
@@ -1503,9 +1504,11 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "livekit-api"
-version = "0.10.2"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47e53219f2a4c51768631d20e93e5f4f6e18b220713102199893bebff08a474b"
 dependencies = [
+ "async-trait",
  "chrono",
  "http",
  "livekit-protocol",
@@ -1530,8 +1533,9 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.1.7"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78ddef6aeab123c464261ecf1f17187bec1dba58ae5edbdfd7a07396ee62be57"
 dependencies = [
  "livekit-protocol",
 ]
@@ -1539,7 +1543,8 @@ dependencies = [
 [[package]]
 name = "livekit-net"
 version = "0.2.0"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fb7676f2ea3384495fa6d1c56b77305874da9aaacca27e46be78c9410ac35a"
 dependencies = [
  "async-trait",
  "flate2",
@@ -1554,8 +1559,9 @@ dependencies = [
 
 [[package]]
 name = "livekit-protocol"
-version = "0.8.3"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ddcae133e0a7aa5b5ada8a08ad6be1964f343148513e132c0628fea63eebe2d"
 dependencies = [
  "pbjson",
  "pbjson-types",
@@ -1565,16 +1571,18 @@ dependencies = [
 
 [[package]]
 name = "livekit-region"
-version = "0.1.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffaa2c33e776a13b8cfb17ae9c1825799c4d2f59bb431b68bbc3303c488000fd"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "livekit-signaling"
-version = "0.2.0"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b3823333fad76ef025d28da036056b17115757e5408f7cf77fe8441545707b5"
 dependencies = [
  "base64 0.21.7",
  "device-info",
@@ -1597,13 +1605,15 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.4.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c67514ffdfd1b33ff9fefdc52dfacbe421d84cee4ab8c10db757a27114c405ec"
 dependencies = [
  "hmac",
  "jsonwebtoken",
  "livekit-protocol",
  "serde",
+ "serde_json",
  "sha2",
  "signature",
  "thiserror 2.0.20",

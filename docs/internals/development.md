@@ -49,7 +49,7 @@ compiler toolchain, or MSVC build tools). Building FFmpeg from source on macOS
 or Linux also requires Bash, Make, pkg-config, and the Opus development library.
 For Windows and cross compilation, provide a target-compatible static FFmpeg
 installation through `LK_CODECS_FFMPEG_PREFIX`; Windows archives must be built
-with FFmpeg's MSVC toolchain. Cargo fetches the compatible `rust-sdks` revision
+with FFmpeg's MSVC toolchain. Cargo fetches the released `rust-sdks` crates
 pinned in the workspace manifest; no modified sibling checkout is required.
 
 The repository-root `.cargo/config.toml` supplies the same compiler flags when
