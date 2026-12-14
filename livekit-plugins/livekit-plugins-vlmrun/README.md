@@ -20,8 +20,9 @@ pip install livekit-plugins-vlmrun
 ## Pre-requisites
 
 Set `VLMRUN_API_KEY` (from [app.vlm.run](https://app.vlm.run)); the realtime models need a key
-from a signed-in organization. Set `VLMRUN_GATEWAY_BASE_URL` (or `VLMRUN_GATEWAY_URL`) to use
-another gateway.
+from a signed-in organization. `vlmrun.RealtimeModel` and `vlmrun.DecisionModel` read
+`VLMRUN_GATEWAY_BASE_URL` (or `VLMRUN_GATEWAY_URL`) to use another gateway;
+`openai.LLM.with_vlmrun()` takes `base_url` instead.
 
 ## Realtime
 
@@ -56,6 +57,9 @@ await session.start(
   does not hold a gateway session open between replies, but a published microphone sends audio
   (silence included) all the time, so the session stays open. Audio pushed while the next
   session opens (about 1 s) is held, up to 5 s of it, and sent once the session is open.
+  Audio pushed while the plugin waits to retry a failed session is dropped.
+- A reply still out when a session ends gets a recoverable `error` event and an empty text
+  stream, and the transcript context starts over in the new session.
 - `google/gemma4-e2b-it` hears audio too (`vlm-run/live-preview` is its alias). A model that
   reads frames only, such as `geopavlakos/hamer`, is opened without audio, so give the session
   an STT for it.

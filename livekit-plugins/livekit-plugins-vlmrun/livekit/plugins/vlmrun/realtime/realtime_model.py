@@ -52,7 +52,6 @@ _AUDIO_CHUNK_SAMPLES = _SAMPLE_RATE // 10
 _SPEECH = "aud.transcribe.segments"
 _CLOSE_NORMAL = 1000
 _CLOSE_REFUSED = 1008
-_CLOSE_TRY_LATER = 1013
 # the gateway holds a queued session for up to 120 s and sends an event only when the place
 # in line changes
 _OPEN_TIMEOUT = 150.0
@@ -62,20 +61,21 @@ _MAX_RETRY_AFTER = 300.0
 _FINALIZE_AFTER_COMMIT = 2.0
 # generation_created comes once the frame is sent; other realtime plugins wait 5 to 10 s for it
 _REPLY_TIMEOUT = 10.0
+# as in the framework's Responses WebSocket: a peer that stops answering pings is closed
+_HEARTBEAT = 30.0
 # a session that ends sooner than this after it opened does not reset the retry count, so a
 # gateway that accepts and then ends the session at once cannot reopen it in a loop forever
 _STABLE_SESSION = 5.0
-# the most sockets one open may take: /v1/ws, the edge, the fallback, and one new redirect
-_MAX_HOPS = 5
-# audio pushed while a session opens (about 1 s) is held and sent once it is open; the gateway
-# refuses a sender more than 256 chunks ahead, so hold 5 s at most
-_WAKE_AUDIO_CHUNKS = 50
+# the most sockets one open may take: /v1/ws and an edge, twice when a model refuses audio
+_MAX_HOPS = 4
+# audio waiting to be sent, while a session opens (about 1 s) or while the socket is slow; the
+# gateway refuses a sender more than 256 chunks ahead, so keep the newest 5 s at most
+_AUDIO_BACKLOG_CHUNKS = 50
 # the refusal a model that reads frames only gives a session.create with `audio`:
 # "geopavlakos/hamer reads frames only: it takes no input or audio"
 _FRAMES_ONLY_REFUSAL = "reads frames only"
 # an `error` at open is followed by the close that says whether to retry
 _CLOSE_AFTER_ERROR_TIMEOUT = 5.0
-_TRY_LATER_ERRORS = frozenset({"capacity_error", "model_provisioning_error"})
 
 
 @dataclass
@@ -115,35 +115,16 @@ class _Speech:
 
 
 class _Refused(Exception):
-    def __init__(
-        self,
-        error: Exception,
-        error_type: str | None = None,
-        *,
-        code: int | None = None,
-        message: str = "",
-        fallback: str | None = None,
-    ) -> None:
+    def __init__(self, error: Exception, error_type: str | None = None, message: str = "") -> None:
         self.error = error
         self.error_type = error_type
-        self.code = code
         self.message = message
-        self.fallback = fallback
 
 
 class _Retry(Exception):
-    def __init__(
-        self,
-        error: Exception,
-        retry_after: float | None = None,
-        *,
-        code: int | None = None,
-        fallback: str | None = None,
-    ) -> None:
+    def __init__(self, error: Exception, retry_after: float | None = None) -> None:
         self.error = error
         self.retry_after = retry_after
-        self.code = code
-        self.fallback = fallback
 
 
 class RealtimeModel(llm.RealtimeModel):
@@ -168,22 +149,9 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
     Each reply sends the latest video frame, so a reply needs video input. The model does not
-    take tools or earlier conversation turns. A gateway session lasts up to 10 minutes; the
-    plugin then opens a new one, and the transcript context starts over. A reply still out when
-    a session ends gets a recoverable ``error`` event and an empty text stream.
-
-    The gateway ends a session after 30 s with nothing sent, and the plugin opens the next one
-    when there is audio to send or a reply to make, not before, since an open session is billed
-    by the second. This saves money only when no audio is pushed: a published microphone sends
-    audio, silence included, all the time, so with one the session never goes idle. Without an
-    audio track, no session is held open while replies are more than 30 s apart. Audio pushed
-    while the next session opens (about 1 s) is held, up to 5 s of it, and sent once the
-    session is open.
-
-    The plugin asks every model for audio and keeps what ``session.created`` grants. A model
-    that reads frames only (such as ``geopavlakos/hamer``) refuses audio; the plugin then
-    opens it without audio, logs a warning, and turns off ``user_transcription``, so give the
-    ``AgentSession`` an STT for such a model.
+    take tools or earlier conversation turns. A model that reads frames only (such as
+    ``geopavlakos/hamer``) is opened without audio and needs an STT. Sessions, billing, and
+    the idle close are described in the plugin's README.
     """
 
     def __init__(
@@ -217,7 +185,8 @@ class RealtimeModel(llm.RealtimeModel):
                 JPEG, fit within 1024x1024.
             http_session: Optional caller-owned aiohttp session. Defaults to the job's HTTP
                 session.
-            conn_options: Retries after the socket drops or the gateway says to try later.
+            conn_options: Retries after the socket drops or the gateway says to try later;
+                ``timeout`` bounds each WebSocket handshake.
         """
         super().__init__(
             capabilities=llm.RealtimeCapabilities(
@@ -317,9 +286,12 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._slot_free = asyncio.Event()
         self._prompt: str | None = None
         self._prompt_warned = False
-        self._wake_audio: deque[bytes] = deque(maxlen=_WAKE_AUDIO_CHUNKS)
+        self._fallback: str | None = None
+        self._hold_audio = True
+        self._held_audio: deque[bytes] = deque(maxlen=_AUDIO_BACKLOG_CHUNKS)
+        self._audio_q: asyncio.Queue[bytes] | None = None
+        self._audio_dropped = False
         self._max_frame_bytes = 2 * 1024 * 1024
-        self._max_inflight = 1
         self._min_frame_gap = 0.0
         self._last_frame_at = 0.0
         self._frames_sent = 0
@@ -380,6 +352,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         )
         self._reply_tasks.add(task)
         task.add_done_callback(self._reply_tasks.discard)
+
+        def _on_timeout() -> None:
+            if not fut.done():
+                fut.set_exception(
+                    llm.RealtimeError(f"generate_reply timed out after {_REPLY_TIMEOUT:g} s")
+                )
+
+        handle = asyncio.get_running_loop().call_later(_REPLY_TIMEOUT, _on_timeout)
+
+        def _on_done(_: asyncio.Future[llm.GenerationCreatedEvent]) -> None:
+            handle.cancel()
+            # an interrupted or timed-out turn must not still send its frame later, holding the
+            # reply lock and the model's one read slot from the next turn
+            task.cancel()
+
+        fut.add_done_callback(_on_done)
         return fut
 
     def commit_audio(self) -> None:
@@ -394,7 +382,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
     def clear_audio(self) -> None:
         self._bstream.clear()
-        self._wake_audio.clear()
+        self._held_audio.clear()
 
     def interrupt(self) -> None:
         # the gateway still finishes the read, so the reply keeps its slot until it answers
@@ -444,7 +432,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 user_initiated=True,
                 response_id=reply.response_id,
             )
-            if fut.done():  # cancelled while the frame was sent
+            if fut.done():  # timed out or cancelled just as the frame went out
                 reply.close()
                 return
             fut.set_result(event)
@@ -464,37 +452,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 fut.set_exception(llm.RealtimeError("the VLM Run realtime session closed"))
 
     async def _send_frame(self, instructions: str | None) -> _Reply:
+        """Send the latest frame; generate_reply's timeout cancels it at any await."""
         if self._latest_frame is None:
             raise llm.RealtimeError(
                 "a VLM Run reply needs a video frame; enable video input on the AgentSession"
             )
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + _REPLY_TIMEOUT
-
-        async def within(aw: Any, waiting_for: str) -> None:
-            try:
-                await asyncio.wait_for(aw, max(0.0, deadline - loop.time()))
-            except asyncio.TimeoutError:
-                raise llm.RealtimeError(
-                    f"generate_reply timed out after {_REPLY_TIMEOUT:g} s {waiting_for}"
-                ) from None
-
-        if not await _acquire(self._reply_lock, max(0.0, deadline - loop.time())):
-            raise llm.RealtimeError(
-                f"generate_reply timed out after {_REPLY_TIMEOUT:g} s waiting for an earlier reply"
-            )
-        try:
+        async with self._reply_lock:
             if not self._connected.is_set():
                 if self._idle:
                     self._wake.set()
-                await within(self._wait_open(), "waiting for the VLM Run session to open")
-            # the gateway drops a frame with reason `busy` when every read slot is taken, and
-            # with `rate` when it comes sooner than the model's max_fps allows
-            while len(self._replies) >= self._max_inflight:
+                await self._wait_for(self._connected)
+            # the plugin keeps the default max_inflight of 1: the gateway drops a frame with
+            # reason `busy` while a read is out, and with `rate` sooner than max_fps allows
+            while self._replies:
                 self._slot_free.clear()
-                await within(
-                    self._wait_for(self._slot_free), "waiting for the model's previous read"
-                )
+                await self._wait_for(self._slot_free)
             gap = self._last_frame_at + self._min_frame_gap - loop.time()
             if gap > 0:
                 await asyncio.sleep(gap)
@@ -519,23 +492,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                             "changed since then do not reach it until the next session",
                             self._opts.model,
                         )
-                await ws.send_bytes(jpeg)
-                self._last_frame_at = loop.time()
                 self._frames_sent += 1
                 reply = _Reply(
                     response_id=utils.shortuuid("vlmrun-reply-"),
                     frame=self._frames_sent,
                     sent_at=time.time(),
                 )
+                # registered before the send: a send cancelled while it waits on a slow socket
+                # has already queued the frame, which then holds the read slot until answered
                 self._replies[reply.frame] = reply
+                try:
+                    await ws.send_bytes(jpeg)
+                except BaseException:
+                    reply.close()
+                    raise
+                self._last_frame_at = loop.time()
                 return reply
-        finally:
-            self._reply_lock.release()
-
-    async def _wait_open(self) -> None:
-        await self._wait_for(self._connected)
-        if not self._connected.is_set():
-            raise llm.RealtimeError("the VLM Run realtime session is not open")
 
     async def _wait_for(self, event: asyncio.Event) -> None:
         """Wait for ``event``, or until the session stops for good."""
@@ -544,7 +516,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             await asyncio.wait({waiter, self._main_atask}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             waiter.cancel()
-        if self._main_atask.done() and not event.is_set():
+        if not event.is_set():
             raise llm.RealtimeError("the VLM Run realtime session is not open")
 
     @utils.log_exceptions(logger=logger)
@@ -569,7 +541,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             except _Retry as e:
                 error, retry_after = e.error, e.retry_after
             except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
-                error = APIConnectionError(f"VLM Run realtime connection failed: {e}")
+                error = APIConnectionError(f"VLM Run realtime connection failed: {e!r}")
             except Exception as e:
                 logger.exception("VLM Run realtime session failed")
                 error = APIError(f"VLM Run realtime session failed: {e!r}")
@@ -618,16 +590,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 extra={"attempt": num_retries, "retry_interval_s": delay, "error": str(error)},
             )
             num_retries += 1
+            # audio from before a backoff would reach the next session stale, so none is held
+            # while waiting; audio pushed while the next session opens is held as usual
+            self._hold_audio = False
+            self._held_audio.clear()
             await asyncio.sleep(delay)
+            self._hold_audio = True
 
     async def _run_session(self, reconnecting: bool) -> str:
         """Open one gateway session and read it until it ends. Returns the `1000` close reason."""
         http_session = self._model._http_session or utils.http_context.http_session()
         api_url, api_key = self._opts.url, self._opts.api_key
-        url, bearer = api_url, api_key
-        # on an edge, the Models API socket to open if the edge fails
-        on_edge = fell_back = new_redirect = False
-        fallback: str | None = None
+        # after an edge failed, the counted retry opens the redirect's fallback once, as
+        # https://docs.vlm.run/gateway/api-reference/ws-realtime#edge-redirect says to
+        url, bearer = (self._fallback or api_url), api_key
+        self._fallback = None
+        on_edge = False
         audio = self._model._audio
         # the prompt the session opens with, so instructions changed while it opens are sent
         # as session.update with the next reply
@@ -635,14 +613,14 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         for _ in range(_MAX_HOPS):
             t0 = time.perf_counter()
             try:
-                ws = await http_session.ws_connect(
-                    url, headers=client_headers(bearer), max_msg_size=0
+                ws = await asyncio.wait_for(
+                    http_session.ws_connect(
+                        url, headers=client_headers(bearer), max_msg_size=0, heartbeat=_HEARTBEAT
+                    ),
+                    self._model._conn_options.timeout,
                 )
             except aiohttp.WSServerHandshakeError as e:
-                if on_edge and fallback and not fell_back:
-                    url, bearer, on_edge, fell_back = fallback, api_key, False, True
-                    continue
-                if e.status in (401, 403):
+                if e.status in (401, 403) and not on_edge:
                     raise _Refused(
                         APIStatusError(
                             "VLM Run refused the realtime connection",
@@ -665,18 +643,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                     audio = False
                     url, bearer, on_edge = api_url, api_key, False
                     continue
-                # https://docs.vlm.run/gateway/api-reference/ws-realtime: an edge failed when
-                # it closes with 1013 or sends an `error` with `fallback`; open the fallback
-                # once with the API key. An edge's 1008 refused the redirect's secret, so open
-                # /v1/ws again for a new redirect.
-                target = e.fallback or (fallback if e.code == _CLOSE_TRY_LATER else None)
-                if on_edge and target and not fell_back:
-                    url, bearer, on_edge, fell_back = target, api_key, False, True
-                    continue
-                if on_edge and e.code == _CLOSE_REFUSED and not new_redirect:
-                    new_redirect = True
-                    url, bearer, on_edge = api_url, api_key, False
-                    continue
+                if on_edge:
+                    raise _Retry(e.error, e.retry_after if isinstance(e, _Retry) else None) from e
                 raise
             except BaseException:
                 await ws.close()
@@ -684,29 +652,33 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             if created.get("type") == "session.redirect":
                 await ws.close()
                 url, bearer, on_edge = created["url"], created["client_secret"], True
-                fallback = created.get("fallback")
+                self._fallback = created.get("fallback") or None
                 continue
             break
         else:
             raise _Retry(APIConnectionError("VLM Run redirected the realtime session too often"))
 
+        self._fallback = None
         self._report_connection_acquired(time.perf_counter() - t0)
         if created.get("audio") is None:
             self._model._frames_only()
         self._audio = self._model._audio
         self._max_frame_bytes = int(created.get("max_frame_bytes") or self._max_frame_bytes)
-        self._max_inflight = max(1, int(created.get("max_inflight") or 1))
         max_fps = created.get("max_fps")
         self._min_frame_gap = 1.0 / float(max_fps) if max_fps else 0.0
         self._frames_sent = 0
         self._prompt = prompt
         self._ws = ws
         self._opened_at = asyncio.get_running_loop().time()
+        audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=_AUDIO_BACKLOG_CHUNKS)
+        if self._audio:
+            while self._held_audio:
+                audio_q.put_nowait(self._held_audio.popleft())
+        self._held_audio.clear()
+        self._audio_q = audio_q
+        self._audio_dropped = False
+        writer = asyncio.create_task(self._write_audio(ws, audio_q))
         self._connected.set()
-        if not self._audio:
-            self._wake_audio.clear()
-        while self._wake_audio:
-            self._send_audio(self._wake_audio.popleft())
         if reconnecting:
             self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
         logger.debug(
@@ -716,6 +688,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         try:
             return await self._recv(ws)
         finally:
+            self._audio_q = None
+            await utils.aio.cancel_and_wait(writer)
             await ws.close()
 
     def _session_create(self, *, audio: bool, prompt: str) -> dict[str, Any]:
@@ -736,9 +710,19 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         return create
 
     async def _await_created(self, ws: aiohttp.ClientWebSocketResponse) -> dict[str, Any]:
+        error: dict[str, Any] | None = None
         while True:
-            msg = await ws.receive(timeout=_OPEN_TIMEOUT)
+            try:
+                msg = await ws.receive(
+                    timeout=_OPEN_TIMEOUT if error is None else _CLOSE_AFTER_ERROR_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                if error is None:
+                    raise
+                raise self._open_error(error, None) from None
             if msg.type != aiohttp.WSMsgType.TEXT:
+                if error is not None:
+                    raise self._open_error(error, ws.close_code)
                 raise self._close_error(ws.close_code, str(msg.extra or ""))
             event = json.loads(msg.data)
             kind = event.get("type")
@@ -749,16 +733,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                     "VLM Run realtime session queued", extra={"position": event.get("position")}
                 )
             elif kind == "error":
-                raise self._open_error(event, await self._close_code(ws))
-
-    async def _close_code(self, ws: aiohttp.ClientWebSocketResponse) -> int | None:
-        try:
-            while True:
-                msg = await asyncio.wait_for(ws.receive(), _CLOSE_AFTER_ERROR_TIMEOUT)
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    return ws.close_code
-        except asyncio.TimeoutError:
-            return None
+                error = event
 
     async def _recv(self, ws: aiohttp.ClientWebSocketResponse) -> str:
         reason = ""
@@ -892,25 +867,30 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             self._send_audio(chunk.data.tobytes())
 
     def _send_audio(self, pcm: bytes) -> None:
-        if self._ws is None or not self._connected.is_set():
-            self._wake_audio.append(pcm)
+        queue = self._audio_q
+        if queue is None:
+            if self._hold_audio:
+                self._held_audio.append(pcm)
             return
-        self._send_json(
-            {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode("ascii")}
-        )
+        try:
+            queue.put_nowait(pcm)
+        except asyncio.QueueFull:
+            if not self._audio_dropped:
+                self._audio_dropped = True
+                logger.warning("the VLM Run socket is not keeping up; dropping audio")
 
-    def _send_json(self, event: dict[str, Any]) -> None:
-        ws = self._ws
-        if ws is None or ws.closed:
-            return
-        task = asyncio.create_task(self._send_str(ws, json.dumps(event)))
-        self._reply_tasks.add(task)
-        task.add_done_callback(self._reply_tasks.discard)
-
-    async def _send_str(self, ws: aiohttp.ClientWebSocketResponse, data: str) -> None:
-        async with self._send_lock:
-            with contextlib.suppress(aiohttp.ClientError, ConnectionError):
-                await ws.send_str(data)
+    async def _write_audio(
+        self, ws: aiohttp.ClientWebSocketResponse, queue: asyncio.Queue[bytes]
+    ) -> None:
+        with contextlib.suppress(aiohttp.ClientError, ConnectionError):
+            while True:
+                pcm = await queue.get()
+                event = {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(pcm).decode("ascii"),
+                }
+                async with self._send_lock:
+                    await ws.send_str(json.dumps(event))
 
     def _resample(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         # AudioResampler keeps the channel count it is given, so a stereo frame is mixed down
@@ -933,39 +913,21 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             yield frame
 
     def _open_error(self, event: dict[str, Any], code: int | None) -> Exception:
-        """Sort an `error` at open into a refusal or a retry by the close that follows it.
-
-        Per https://docs.vlm.run/gateway/realtime#close-codes, 1008 is a refusal (including the
-        daily session cap, whose `retry_after` can be hours) and 1013 is try later (the plan's
-        sessions are all open, the line is full, or the model is starting).
-        """
+        """Sort an `error` at open by the close after it: 1008 is a refusal (the daily session
+        cap included, whose `retry_after` can be hours), and any other close, or none, is
+        retried through the count (https://docs.vlm.run/gateway/realtime#close-codes)."""
         error_type = event.get("error_type")
-        retry_after = event.get("retry_after")
-        if code == _CLOSE_REFUSED:
-            retry = False
-        elif code is not None:
-            retry = True
-        else:
-            # no close arrived; rate_limit_error is "sessions all open" without retry_after
-            # and the daily cap with it
-            retry = error_type in _TRY_LATER_ERRORS or (
-                error_type == "rate_limit_error" and retry_after is None
-            )
         message = (
             f"VLM Run refused the realtime session ({error_type}, close {code}): "
             f"{event.get('message')}"
         )
-        error = APIError(message, body=event, retryable=retry)
-        fallback = event.get("fallback") or None
-        if retry:
-            return _Retry(
-                error,
-                float(retry_after) if retry_after is not None else None,
-                code=code,
-                fallback=fallback,
-            )
-        return _Refused(
-            error, error_type, code=code, message=str(event.get("message") or ""), fallback=fallback
+        if code == _CLOSE_REFUSED:
+            error = APIError(message, body=event, retryable=False)
+            return _Refused(error, error_type, str(event.get("message") or ""))
+        retry_after = event.get("retry_after")
+        return _Retry(
+            APIError(message, body=event, retryable=True),
+            float(retry_after) if retry_after is not None else None,
         )
 
     def _close_error(self, code: int | None, reason: str) -> Exception:
@@ -976,8 +938,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             retryable=not refused,
         )
         if refused:
-            return _Refused(error, code=code)
-        return _Retry(error, code=code)
+            return _Refused(error)
+        return _Retry(error)
 
     def _emit_error(self, error: Exception, *, recoverable: bool = True) -> None:
         self.emit(
@@ -999,31 +961,6 @@ def _downmix(frame: rtc.AudioFrame) -> rtc.AudioFrame:
         num_channels=1,
         samples_per_channel=frame.samples_per_channel,
     )
-
-
-async def _acquire(lock: asyncio.Lock, timeout: float) -> bool:
-    """Acquire ``lock`` within ``timeout``, without the lost-lock race of
-    ``wait_for(lock.acquire())`` on Python 3.10 and 3.11."""
-    acquire = asyncio.ensure_future(lock.acquire())
-    try:
-        await asyncio.wait({acquire}, timeout=timeout)
-    except BaseException:
-        _give_back(acquire, lock)
-        raise
-    if acquire.done():
-        return True
-    _give_back(acquire, lock)
-    return False
-
-
-def _give_back(acquire: asyncio.Future[Any], lock: asyncio.Lock) -> None:
-    if acquire.done():
-        if not acquire.cancelled():
-            lock.release()
-        return
-    acquire.cancel()
-    # the cancel can arrive after the acquire already won the lock
-    acquire.add_done_callback(lambda f: None if f.cancelled() else lock.release())
 
 
 def _reply_text(content: dict[str, Any]) -> str:
