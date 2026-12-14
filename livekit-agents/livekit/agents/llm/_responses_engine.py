@@ -55,6 +55,33 @@ def _reads_audio_and_video(model: str) -> bool:
     return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
 
 
+def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool) -> dict[str, Any]:
+    """Drop video_read from the tool_choice of a request sent without the tool."""
+    choice = extra_kwargs.get("tool_choice")
+    if choice is None:
+        return extra_kwargs
+    if isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+        allowed = [t for t in choice.get("tools", []) if t.get("type") != "video_read"]
+        choice = {**choice, "tools": allowed} if allowed else None
+    elif isinstance(choice, dict) and choice.get("type") == "video_read":
+        choice = None
+    if choice is None or not has_tools:
+        # a tool_choice naming no tool the request carries (e.g. "required") is rejected
+        return {k: v for k, v in extra_kwargs.items() if k != "tool_choice"}
+    return {**extra_kwargs, "tool_choice": choice}
+
+
+def _replayable_video_items(output: Any) -> list[dict[str, Any]]:
+    """The completed video calls and results of a response, as input items.
+
+    A history resent in full (``store=False``, or after an interrupted reply) carries
+    them ahead of the answer they produced; only completed calls can be replayed.
+    """
+    items = [it.model_dump(exclude_none=True) for it in output if it.type.startswith("video_")]
+    unfinished = {it.get("call_id") for it in items if it.get("status", "completed") != "completed"}
+    return [it for it in items if it.get("call_id") not in unfinished]
+
+
 def check_idle_timeout(timeout: float | None) -> float | None:
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         raise ValueError("stream_idle_timeout must be a finite number greater than 0")
@@ -279,6 +306,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._commentary_ids: set[str] = set()
         self._held_commentary: list[str] = []
         self._answer_started = False
+        self._phase: str | None = None
         self._prev_resp = prev_resp
         self._input_items: list[dict[str, Any]] = []
 
@@ -313,6 +341,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._commentary_ids = set()
         self._held_commentary = []
         self._answer_started = False
+        self._phase = None
         self._tool_ctx = llm.ToolContext(self.tools)
         tool_schemas = cast(
             list[ToolParam],
@@ -333,9 +362,7 @@ class ResponsesLLMStream(llm.LLMStream):
             )
             tool_schemas = [t for t in tool_schemas if t.get("type") != "video_read"]
             video_read = False
-            if not tool_schemas:
-                # a tool_choice with no tools left (e.g. "required") is rejected
-                extra_kwargs = {k: v for k, v in extra_kwargs.items() if k != "tool_choice"}
+            extra_kwargs = _without_video_read_choice(extra_kwargs, has_tools=bool(tool_schemas))
         if video_read and any(t.get("type") == "function" for t in tool_schemas):
             raise APIError(
                 "video_read can't be combined with function tools",
@@ -507,7 +534,11 @@ class ResponsesLLMStream(llm.LLMStream):
                 # with the usage so the caller sees text was sent and never retries it
                 chunk = llm.ChatChunk(
                     id=self._response_id,
-                    delta=llm.ChoiceDelta(content="".join(self._held_commentary), role="assistant"),
+                    delta=llm.ChoiceDelta(
+                        content="".join(self._held_commentary),
+                        role="assistant",
+                        extra=chunk.delta.extra if chunk and chunk.delta else None,
+                    ),
                     usage=chunk.usage if chunk else None,
                 )
                 self._held_commentary = []
@@ -568,6 +599,7 @@ class ResponsesLLMStream(llm.LLMStream):
                 )
 
         self._response_completed = True
+        video_items = _replayable_video_items(event.response.output)
 
         def _output_wire_items() -> list[dict[str, Any]]:
             # the output as the agent stores it: the spoken text as one assistant message,
@@ -585,7 +617,9 @@ class ResponsesLLMStream(llm.LLMStream):
                 )
 
             text = _join(commentary=False) or _join(commentary=True)
-            items: list[dict[str, Any]] = [{"role": "assistant", "content": text}] if text else []
+            items: list[dict[str, Any]] = (
+                [*video_items, {"role": "assistant", "content": text}] if text else []
+            )
             items.extend(
                 {
                     "call_id": item.call_id,
@@ -602,9 +636,19 @@ class ResponsesLLMStream(llm.LLMStream):
         self._llm._prev_resp_id = self._response_id
 
         chunk = None
+        delta = None
+        if video_items:
+            # stored on the assistant message, so a resent history replays the reads. extra
+            # merges shallowly, so the phase taken from the last message is carried along
+            openai_extra: dict[str, Any] = {"video_items": video_items}
+            if self._phase is not None:
+                openai_extra["phase"] = self._phase
+            delta = llm.ChoiceDelta(role="assistant", extra={"openai": openai_extra})
+            chunk = llm.ChatChunk(id=self._response_id, delta=delta)
         if usage := event.response.usage:
             chunk = llm.ChatChunk(
                 id=self._response_id,
+                delta=delta,
                 usage=llm.CompletionUsage(
                     completion_tokens=usage.output_tokens,
                     prompt_tokens=usage.input_tokens,
@@ -656,6 +700,7 @@ class ResponsesLLMStream(llm.LLMStream):
         elif isinstance(event.item, ResponseOutputMessage) and event.item.phase is not None:
             # Models like gpt-5.3-codex label assistant messages as intermediate
             # `commentary` or the `final_answer`
+            self._phase = event.item.phase
             chunk = llm.ChatChunk(
                 id=self._response_id,
                 delta=llm.ChoiceDelta(

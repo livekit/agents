@@ -76,8 +76,8 @@ class VideoRead(OpenAITool):
     tools, so a request carrying both fails before it is sent.
 
     Follow-up turns reuse the read through ``previous_response_id``. When the history is resent
-    in full instead (after an interrupted reply, or with ``store=False``), the video is read
-    again and billed again.
+    in full instead (after an interrupted reply, or with ``store=False``), the completed reads
+    stored on the assistant message are replayed ahead of it.
     """
 
     def __post_init__(self) -> None:

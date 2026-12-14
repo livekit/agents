@@ -821,6 +821,11 @@ class ChatContext:
                 item = item.model_copy()
                 if exclude_image:
                     item.content = [c for c in item.content if not isinstance(c, ImageContent)]
+                    # hosted video reads kept for replay carry their frames as data URLs
+                    openai_extra = item.extra.get("openai")
+                    if isinstance(openai_extra, dict) and "video_items" in openai_extra:
+                        openai_extra = {k: v for k, v in openai_extra.items() if k != "video_items"}
+                        item.extra = {**item.extra, "openai": openai_extra}
                 if exclude_audio:
                     item.content = [c for c in item.content if not isinstance(c, AudioContent)]
                 # only strip the <expr/> dialect, and only in assistant messages

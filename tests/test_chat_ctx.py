@@ -997,6 +997,20 @@ def test_responses_audio_is_encoded_once_until_its_frames_change(
     assert calls == 2
 
 
+def test_responses_audio_is_encoded_again_after_its_samples_are_edited_in_place() -> None:
+    pcm = bytearray((1).to_bytes(2, "little") * 3)
+    frame = rtc.AudioFrame(data=pcm, sample_rate=16000, num_channels=1, samples_per_channel=3)
+    audio = AudioContent(frame=[frame])
+    first = _responses_parts(audio)
+    frame.data[0] = 0  # a mutable buffer is written through; the frame objects are unchanged
+
+    part = _responses_parts(audio)[0]
+    assert part != first[0]
+    prefix = "data:audio/wav;base64,"
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert wav.readframes(wav.getnframes()) == bytes(audio.frame[0].data)
+
+
 def test_responses_audio_without_frames_is_dropped() -> None:
     assert _responses_parts(AudioContent(frame=[]), "hi") == "hi"
 
@@ -1061,3 +1075,40 @@ def test_video_content_round_trips_through_dict() -> None:
     restored = ChatContext.from_dict(chat_ctx.to_dict())
 
     assert restored.items[0].content == chat_ctx.items[0].content  # type: ignore[union-attr]
+
+
+_VIDEO_ITEMS = [
+    {"type": "video_read_call", "id": "vr_1", "call_id": "c1", "status": "completed"},
+    {"type": "video_read_call_output", "call_id": "c1", "status": "completed", "output": "x"},
+]
+
+
+def _answered_video_ctx() -> ChatContext:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+    chat_ctx.add_message(
+        role="assistant",
+        content="A cat.",
+        extra={"openai": {"phase": "final_answer", "video_items": _VIDEO_ITEMS}},
+    )
+    return chat_ctx
+
+
+@pytest.mark.parametrize("video_input", [True, False])
+def test_responses_replays_video_items_ahead_of_their_answer(video_input: bool) -> None:
+    items, _ = _answered_video_ctx().to_provider_format(
+        format="openai.responses", video_input=video_input
+    )
+    answer = {"role": "assistant", "content": "A cat.", "phase": "final_answer"}
+    # a request without video_read rejects the calls as it does the reference
+    assert items[1:] == ([*_VIDEO_ITEMS, answer] if video_input else [answer])
+
+
+def test_to_dict_drops_replayed_video_items_with_images() -> None:
+    chat_ctx = _answered_video_ctx()
+
+    assert chat_ctx.to_dict()["items"][1]["extra"] == {"openai": {"phase": "final_answer"}}
+    kept = chat_ctx.to_dict(exclude_image=False)["items"][1]["extra"]
+    assert kept["openai"]["video_items"] == _VIDEO_ITEMS
+    # the stored message keeps them
+    assert chat_ctx.items[1].extra["openai"]["video_items"] == _VIDEO_ITEMS  # type: ignore[union-attr]

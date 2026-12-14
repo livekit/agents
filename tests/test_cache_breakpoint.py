@@ -259,14 +259,22 @@ def test_breakpoint_after_audio_tags_the_audio_part() -> None:
     [
         (
             ["a", _VIDEO, MARK, "b"],
-            [_tagged("a", "input_text"), _VIDEO_PART, _plain("\nb", "input_text")],
+            [
+                _plain("a", "input_text"),
+                {**_VIDEO_PART, "prompt_cache_breakpoint": BREAKPOINT},
+                _plain("\nb", "input_text"),
+            ],
         ),
-        ([_VIDEO, MARK, "b"], [_VIDEO_PART, _plain("b", "input_text")]),
+        (
+            [_VIDEO, MARK, "b"],
+            [{**_VIDEO_PART, "prompt_cache_breakpoint": BREAKPOINT}, _plain("b", "input_text")],
+        ),
     ],
-    ids=["tags-the-part-before", "nothing-before"],
+    ids=["after-text", "leading"],
 )
-def test_breakpoint_after_video_skips_the_video_reference(content: list, expected: list) -> None:
-    # input_video_reference has no prompt_cache_breakpoint field
+def test_breakpoint_after_video_tags_the_video_reference(content: list, expected: list) -> None:
+    # the API takes the marker on the reference, though openai 3.67's type omits it; moving it
+    # back to the text would cache a shorter prefix
     messages, _ = _ctx(*content, role="user").to_provider_format(
         "openai.responses", prompt_cache_breakpoints=True, video_input=True
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -144,10 +145,8 @@ def _ordered_parts(
             if run:
                 parts.append({"type": text_type, "text": run})
                 run = ""
-            # a video reference can't carry one; the prefix ends at the part before it
-            taggable = [p for p in parts if p["type"] != "input_video_reference"]
-            if breakpoints and taggable and "prompt_cache_breakpoint" not in taggable[-1]:
-                taggable[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
+            if breakpoints and parts and "prompt_cache_breakpoint" not in parts[-1]:
+                parts[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
             continue
         # str or Instructions
         text = str(content)
@@ -199,13 +198,16 @@ def _to_responses_media_content(
 def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | None:
     if not audio.frame:
         return None
-    # the history is resent every turn; encode each clip once, and again only if its frames
-    # change. The cache holds the frames themselves: an id() of a freed frame can be reused
-    frames, url = audio._cache.get("wav_data_url", ((), None))
-    if len(frames) != len(audio.frame) or any(
-        a is not b for a, b in zip(frames, audio.frame, strict=True)
-    ):
-        frames, url = tuple(audio.frame), None
+    # the history is resent every turn; encode each clip once, and again only if its samples
+    # change. A digest, not the frames' identities: AudioFrame.data can be written in place
+    digest = hashlib.blake2b(digest_size=16)
+    for frame in audio.frame:
+        digest.update(f"{frame.sample_rate}:{frame.num_channels}:".encode())
+        digest.update(frame.data)
+    key = digest.digest()
+    cached_key, url = audio._cache.get("wav_data_url", (None, None))
+    if cached_key != key:
+        url = None
         try:
             wav = rtc.combine_audio_frames(audio.frame).to_wav_bytes()
         except ValueError as e:
@@ -217,7 +219,7 @@ def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | Non
             )
         else:
             url = f"data:audio/wav;base64,{base64.b64encode(wav).decode('utf-8')}"
-        audio._cache["wav_data_url"] = (frames, url)
+        audio._cache["wav_data_url"] = (key, url)
     return {"type": "input_audio", "audio_url": url} if url is not None else None
 
 
@@ -274,7 +276,8 @@ def to_responses_chat_ctx(
     :class:`llm.AudioContent` as ``input_audio`` and ``video_input`` each user
     :class:`llm.VideoContent` as ``input_video_reference``; without them they are
     dropped, since a model that can't read them (or a request without the
-    ``video_read`` tool) rejects the part.
+    ``video_read`` tool) rejects the part. With ``video_input``, the completed video calls
+    and results of an assistant answer (``extra["openai"]["video_items"]``) go ahead of it.
     """
     if not prompt_cache_breakpoints:
         chat_ctx = merge_dynamic_instructions(chat_ctx)
@@ -285,6 +288,9 @@ def to_responses_chat_ctx(
             continue
 
         if group.message:
+            if video_input and group.message.role == "assistant":
+                # the hosted reads behind this answer; a resent history must carry them
+                items.extend(group.message.extra.get("openai", {}).get("video_items", []))
             msg = _to_responses_chat_item(
                 group.message,
                 prompt_cache_breakpoints=prompt_cache_breakpoints,
