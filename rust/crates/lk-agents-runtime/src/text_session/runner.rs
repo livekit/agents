@@ -298,7 +298,7 @@ impl TextSessionRunner for Runner {
     }
 
     fn run(&self, request: TextSessionRequest) -> Result<Updates, Invalid> {
-        self.run_with_output(request, None)
+        self.run_with_output(request, None, None)
     }
 
     fn run_stream(
@@ -307,8 +307,11 @@ impl TextSessionRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
+        use lk_agents_abi::agent::resources::RunResources as _;
+        let thread = resources.thread_id().map_err(|error| Invalid(error.to_string()))?;
         stream.bind(resources, || {
-            let updates = self.run_with_output(request, Some(stream.output()))?;
+            let updates =
+                self.run_with_output(request, Some(stream.output()), thread.as_deref())?;
             let control =
                 self.control.lock().as_ref().cloned().expect("started session owns control");
             Ok(Box::new(crate::run_stream::input::Session {
@@ -391,6 +394,7 @@ impl Runner {
         &self,
         request: TextSessionRequest,
         fallback: Option<crate::agent_run::output::Target>,
+        thread: Option<&str>,
     ) -> Result<Updates, Invalid> {
         let output =
             request.output.clone().map(crate::agent_run::output::Target::Handler).or(fallback);
@@ -413,7 +417,7 @@ impl Runner {
                 )?;
             live::attach(port, request, agents, self.clock.clone(), output)?
         } else {
-            start(self, spawner, agents, request, output)?
+            start(self, spawner, agents, request, output, thread)?
         };
         *current = Some(control);
         Ok(updates)
@@ -426,6 +430,7 @@ fn start(
     agents: BTreeMap<String, TextSessionAgent>,
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
+    thread: Option<&str>,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -558,7 +563,7 @@ fn start(
         agents,
         request,
         clock: clock.clone(),
-        cx: runner.tracer.root(),
+        cx: runner.tracer.root().with_thread(thread),
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

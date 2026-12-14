@@ -91,6 +91,14 @@ def _job_id() -> str | None:
     return job.job.id if job is not None else None
 
 
+def _set_thread(span: trace.Span) -> None:
+    from .voice.agent_run import current_thread_id
+
+    if thread_id := current_thread_id():
+        span.set_attribute(semconv.LK_THREAD_ID, thread_id)
+        span.set_attribute(semconv.THREAD_ID, thread_id)
+
+
 class _Span(_facades._Span):
     def set_status(self, status: Status | trace.StatusCode, description: str | None = None) -> None:
         if isinstance(status, Status):
@@ -140,6 +148,7 @@ class _Tracer(trace.Tracer):
         span = _Span(core)
         if attributes:
             span.set_attributes(attributes)
+        _set_thread(span)
         return span
 
     @_agnosticcontextmanager
@@ -179,6 +188,11 @@ def _bridge() -> Any:
     from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
     class Bridge(SpanProcessor):
+        def on_start(
+            self, span: trace.Span, parent_context: otel_context.Context | None = None
+        ) -> None:
+            _set_thread(span)
+
         def on_end(self, span: ReadableSpan) -> None:
             _core._core_telemetry_export(span, job=_job_id())
 

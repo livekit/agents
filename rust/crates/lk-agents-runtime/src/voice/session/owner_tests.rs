@@ -426,7 +426,12 @@ async fn a_thread_whose_partition_does_not_load_fails_the_start() {
     assert_eq!(host.closed.load(Ordering::SeqCst), 1);
     let spans: Vec<_> = (records.0.lock().iter())
         .filter_map(|record| match record {
-            Record::Span(span) => Some((span.name.to_string(), span.status.clone())),
+            Record::Span(span) => {
+                for key in ["thread_id", "lk.thread_id", "gen_ai.conversation.id"] {
+                    assert!(!span.attributes.iter().any(|(k, _)| k == key), "{key}");
+                }
+                Some((span.name.to_string(), span.status.clone()))
+            }
             _ => None,
         })
         .collect();

@@ -96,8 +96,9 @@ async def run_job() -> AsyncIterator[RunJob]:
         session_end: Entrypoint | None = None,
         env: dict[str, str] | None = None,
         fake_job: bool = True,
+        storage: Storage | None = None,
     ) -> None:
-        runner = job_runner(entrypoint, session_end=session_end, env=env)
+        runner = job_runner(entrypoint, session_end=session_end, env=env, storage=storage)
         runners.append(runner)
         await runner.start()
         await runner.initialize()

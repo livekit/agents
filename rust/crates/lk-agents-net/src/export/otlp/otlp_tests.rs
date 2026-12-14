@@ -147,6 +147,7 @@ pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
+        thread_id: (job == "AJ_1").then(|| "AT_1".into()),
         room_name: Some("private-room".into()),
         agent_name: Some("front-desk".into()),
     }
@@ -262,6 +263,9 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
         for span in spans {
             let a = &span.attributes;
             assert_eq!(attr(a, "job_id").cloned(), string(&job));
+            let thread = (job == "AJ_1").then(|| Any::StringValue("AT_1".into()));
+            assert_eq!(attr(a, "lk.thread_id"), thread.as_ref());
+            assert_eq!(attr(a, "thread_id"), thread.as_ref());
             assert_eq!(attr(a, "room_id").cloned(), string(&format!("RM_{job}")));
             assert_eq!(attr(a, "lk.pii.room_name").cloned(), string("private-room"));
             assert_eq!(attr(a, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
@@ -283,6 +287,8 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
     assert_eq!(scope_logs.scope.as_ref().unwrap().name, "chat_history");
     let record = &scope_logs.log_records[0];
     assert_eq!(attr(&record.attributes, "job_id").cloned(), string("AJ_1"));
+    assert_eq!(attr(&record.attributes, "thread_id").cloned(), string("AT_1"));
+    assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string("AT_1"));
     assert_eq!(attr(&record.attributes, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
 }
 
@@ -406,6 +412,7 @@ async fn each_destination_applies_its_own_content_policy() {
         assert_eq!(attr(&options.values, "lk.pii.keyterms").is_some(), allow_pii);
         assert_eq!(attr(&options.values, "model").cloned(), string("gpt"));
         assert_eq!(attr(a, "job_id").cloned(), string("AJ_1"));
+        assert_eq!(attr(a, "lk.thread_id").cloned(), string("AT_1"));
         assert_eq!(attr(a, "deployment.environment").cloned(), string("prod"));
         assert_eq!(attr(a, "lk.redaction.enabled"), None, "session flags are Cloud's");
         let message = if allow_pii { "secret failure" } else { REDACTED_EXCEPTION };
@@ -459,6 +466,8 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     let labels = &cloud[0].1[0].1;
     assert_eq!(attr(labels, "model_name").cloned(), string("gpt"));
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_1"));
+    assert_eq!(attr(labels, "thread_id"), None);
+    assert_eq!(attr(labels, "lk.thread_id"), None);
     assert_eq!(attr(labels, "room_id").cloned(), string("RM_AJ_1"));
 
     let app: Vec<_> = received(&mut app_rx).iter().map(sums).collect();

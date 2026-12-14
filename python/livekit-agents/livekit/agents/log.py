@@ -79,6 +79,12 @@ class _GlobalLogFieldsFilter(logging.Filter):
         if _deployed_region is not None and not hasattr(record, "region"):
             record.region = _deployed_region
 
+        if not hasattr(record, "thread_id"):
+            from .voice.agent_run import current_thread_id
+
+            if thread_id := current_thread_id():
+                record.thread_id = thread_id
+
         return True
 
 
@@ -88,8 +94,5 @@ _global_log_fields_filter = _GlobalLogFieldsFilter()
 def _add_global_log_fields(handler: logging.Handler) -> None:
     # A filter, not a record factory: the factory runs before makeRecord applies `extra`,
     # so a user-provided extra={"region": ...} would raise KeyError.
-    if _deployed_region is None:
-        return
-
     if _global_log_fields_filter not in handler.filters:
         handler.addFilter(_global_log_fields_filter)

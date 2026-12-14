@@ -973,7 +973,7 @@ async fn startup_runs_under_the_spans_start_reserved() {
     .unwrap();
     let trace = (tracer.root().continuing(Some(ENTRYPOINT)))
         .with_job(Some(JobKey(JOB.into())))
-        .with_conversation(Some("AT_thread"));
+        .with_thread(Some("AT_thread"));
     let reserved = crate::telemetry::reserve::<AgentSession>(&trace);
     let start = crate::telemetry::reserve::<SessionStart>(
         &trace.clone().under::<AgentSession>(reserved.context),
@@ -993,6 +993,11 @@ async fn startup_runs_under_the_spans_start_reserved() {
     assert_eq!((started.context, started.parent), (start.context, Some(root.context.span_id)));
     let key = lk_agents_abi::telemetry::semconv::otel::GEN_AI_CONVERSATION_ID;
     for span in &spans {
+        assert!(
+            span.attributes.contains(&("lk.thread_id".into(), "AT_thread".into())),
+            "{}",
+            span.name
+        );
         let conversation = span.attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         assert_eq!(
             conversation,

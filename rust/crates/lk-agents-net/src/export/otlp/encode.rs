@@ -43,6 +43,11 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
     }
 }
 
+/// Keep thread identifiers off metric labels and resources.
+pub(crate) fn add_thread(out: &mut KeyValues, job: &SessionIdentity) {
+    common::ThreadIdentity::new(job.thread_id.as_deref()).write(out);
+}
+
 /// What the application destination stamps on a job's spans, before its content policy.
 pub(crate) fn app_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();

@@ -13,7 +13,9 @@ use lk_agents_abi::telemetry::decl::{
 use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, Key, Measurement, Record, RecordSink, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, GENAI_CONTENT};
+use lk_agents_abi::telemetry::spans::common::{
+    EverySpan, Exception, GENAI_CONTENT, ThreadIdentity,
+};
 use parking_lot::Mutex;
 
 pub use crate::span::Reserved;
@@ -298,6 +300,11 @@ impl<D: SpanDecl> ScopedSpan<D> {
         &self.cx
     }
 
+    /// A request can resolve or create its thread after the span starts.
+    pub fn set_thread(&mut self, thread: &str) {
+        self.cx = self.cx.clone().with_thread(Some(thread));
+    }
+
     /// Ends the span; `None`: dropped without `end`, cancelled.
     fn finish(&self, outcome: Option<&dyn SpanEnd<D>>) {
         let Some(mut open) = self.open.lock().take() else { return };
@@ -320,6 +327,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
+            thread: ThreadIdentity::new(self.cx.thread()),
             conversation_id: self.cx.conversation().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),

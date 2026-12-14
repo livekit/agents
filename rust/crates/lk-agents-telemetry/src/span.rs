@@ -8,7 +8,7 @@ use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, JobKey, Key, KeyValues, Measurement, Number, Record, SpanContext,
     SpanKind, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception};
+use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, ThreadIdentity};
 use lk_agents_abi::telemetry::spans::session::AgentSession;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -94,6 +94,7 @@ pub struct Trace {
     anchor: (Ts, SystemTime),
     job: Option<JobKey>,
     conversation_id: Option<String>,
+    thread: Option<String>,
     open: BTreeMap<u64, Open>,
     opened: u64,
     swept: u32,
@@ -108,6 +109,7 @@ impl Trace {
         wall: SystemTime,
         job: Option<JobKey>,
         conversation_id: Option<String>,
+        thread: Option<String>,
     ) -> Self {
         Trace {
             ids,
@@ -117,6 +119,7 @@ impl Trace {
             anchor: (at, wall),
             job,
             conversation_id,
+            thread,
             open: BTreeMap::new(),
             opened: 0,
             swept: 0,
@@ -415,6 +418,7 @@ impl Trace {
             parent.children_end = parent.children_end.max(at);
         }
         let every = EverySpan {
+            thread: ThreadIdentity::new(self.thread.as_deref()),
             conversation_id: self.conversation_id.clone(),
             error_type,
             cancelled: (!ended).then_some(true),

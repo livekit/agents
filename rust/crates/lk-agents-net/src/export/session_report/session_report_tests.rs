@@ -317,6 +317,7 @@ fn job_exporter(url: &str) -> Exporter {
     let identity = SessionIdentity {
         room_id: Some("RM_1".into()),
         job_id: Some("AJ_1".into()),
+        thread_id: None,
         room_name: Some("room".into()),
         agent_name: None,
     };

@@ -164,6 +164,9 @@ class _ContextLogFieldsFilter(logging.Filter):
                 if ctx != self.job_ctx:
                     return True
 
+        if (thread := self.job_ctx.thread) is not None:
+            record.__dict__.setdefault("thread_id", thread.id)
+
         for key, value in self.job_ctx._log_fields.items():
             if not hasattr(record, key):
                 setattr(record, key, value)

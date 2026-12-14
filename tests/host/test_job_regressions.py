@@ -21,6 +21,7 @@ from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
+from livekit.agents.storage import Storage
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
 from tests.fakes import FakeLLM, tool_call
@@ -28,6 +29,26 @@ from tests.fakes import FakeLLM, tool_call
 from .conftest import RunJob
 
 KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_job_logs_carry_only_the_resolved_thread(
+    run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture, resolved: bool
+) -> None:
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+
+    async def entrypoint(ctx: JobContext) -> None:
+        logging.getLogger("app").warning("inside job")
+        ctx.shutdown("done")
+
+    job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
+    await run_job(entrypoint, job, storage=thread_storage)
+    logging.getLogger("app").warning("outside job")
+    inside, outside = [r for r in caplog.records if r.name == "app"]
+    assert getattr(inside, "thread_id", None) == (thread_id if resolved else None)
+    assert not hasattr(outside, "thread_id")
 
 
 @pytest.fixture

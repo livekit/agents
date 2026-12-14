@@ -305,6 +305,7 @@ the shared keys:
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
+| Conversation thread (spans and logs only) | `lk.thread_id` | `thread_id` |
 | Room name | `lk.pii.room_name` | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |
 | SDK (resource) | `lk.sdk.name`, `lk.sdk.version` | |

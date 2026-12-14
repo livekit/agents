@@ -125,6 +125,26 @@ class RunHooks:
 _run_hooks = contextvars.ContextVar[RunHooks | None]("agents_run_hooks", default=None)
 
 
+def current_thread_id() -> str | None:
+    """The conversation thread of a voice callback, text run, A2A handler or job."""
+    from ..job import get_job_context
+
+    binding = _BindingContextVar.get(None)
+    if isinstance(binding, _VoiceBinding):
+        store = binding.session._store
+        thread = store._thread if store is not None else None
+    elif binding is not None:
+        store = binding.hooks.store if binding.hooks is not None else None
+        store = store or binding._store
+        thread = store._thread if store is not None else None
+    else:
+        hooks = _run_hooks.get()
+        thread = hooks.thread if hooks is not None else None
+    if thread is None and (job := get_job_context(required=False)) is not None:
+        thread = job.thread
+    return thread.id if thread is not None else None
+
+
 def door_hooks() -> RunHooks | None:
     # none inside another run's tool: that delegation is controlled by its caller
     return None if isinstance(_BindingContextVar.get(None), _TextRun) else _run_hooks.get()

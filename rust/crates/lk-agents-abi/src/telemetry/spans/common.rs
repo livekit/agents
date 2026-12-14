@@ -30,6 +30,23 @@ pub struct SessionIdentity {
     pub deployment_id: Option<String>,
 }
 
+/// The resolved conversation thread, on spans and logs only.
+#[derive(Attrs)]
+pub struct ThreadIdentity {
+    /// The conversation thread ID, when the call or text run has a thread.
+    #[attr("lk.thread_id")]
+    pub lk_thread_id: Option<String>,
+    /// The conversation thread ID under the same key as structured logs.
+    #[attr("thread_id")]
+    pub thread_id: Option<String>,
+}
+
+impl ThreadIdentity {
+    pub fn new(thread: Option<&str>) -> Self {
+        Self { lk_thread_id: thread.map(str::to_owned), thread_id: thread.map(str::to_owned) }
+    }
+}
+
 /// The session's recording flags, stamped by the Cloud destination next to the job's identity on
 /// every span and log record: Cloud's ingest decides redaction per record from them.
 #[derive(Attrs)]
@@ -63,6 +80,8 @@ pub struct EverySpan {
     /// The conversation's thread id (`AT_...`); for a call without a thread, the room session id.
     #[attr(otel::GEN_AI_CONVERSATION_ID)]
     pub conversation_id: Option<String>,
+    #[attrs]
+    pub thread: ThreadIdentity,
     /// On a recorded failure.
     #[attr(otel::ERROR_TYPE)]
     pub error_type: Option<ErrorType>,

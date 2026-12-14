@@ -265,7 +265,10 @@ impl Inner {
         let Startup { storage, host, trace, job_ids, mut opening } = startup;
         let ready = storage.open_ready(&trace).await?;
         // `gen_ai.conversation.id` is the call's thread.
-        let trace = trace.with_conversation(ready.thread());
+        let trace = match ready.thread() {
+            Some(thread) => trace.with_thread(Some(thread)),
+            None => trace,
+        };
         // Startup work runs under `session_start`, reserved before the driver opens it.
         let starting = trace.clone().under::<telemetry::SessionStart>(opening.start.context);
         let bindings = host.prepare(&starting).await?.bindings();
@@ -348,7 +351,7 @@ impl Inner {
     fn start_failed(&self, error: &StartFailed) {
         let Some(startup) = self.startup.get() else { return };
         let job = startup.trace.job().map(|job| job.0.as_str());
-        let thread = startup.storage.supplied_thread();
+        let thread = startup.storage.resolved_thread().or(startup.trace.thread());
         log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, thread_id = thread; "the session could not start: {error}");
         if self.session.get().is_some() {
             return;
@@ -358,6 +361,7 @@ impl Inner {
             parent: trace.span(),
             job: trace.job().cloned(),
             conversation: thread.map(str::to_owned),
+            thread: thread.map(str::to_owned),
             job_ids: startup.job_ids.clone(),
             ids: Some(telemetry::seeded_ids(telemetry::random_seed())),
             opening: Some(startup.opening),
@@ -579,7 +583,14 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
-                let trace = self.0.env.tracer.root().continuing(cx.span()).with_job(job);
+                let trace = self
+                    .0
+                    .env
+                    .tracer
+                    .root()
+                    .continuing(cx.span())
+                    .with_job(job)
+                    .with_thread(cx.thread());
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;
