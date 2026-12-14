@@ -514,7 +514,7 @@ class _FakeWS:
         self.sent.append(data)
 
     async def receive(self, timeout: float | None = None) -> Any:
-        return await self.inbox.get()
+        return await asyncio.wait_for(self.inbox.get(), timeout)
 
     async def close(self) -> None:
         self.closed = True
@@ -541,6 +541,37 @@ async def _until(check: Any) -> None:
 
 def _frame() -> rtc.VideoFrame:
     return rtc.VideoFrame(4, 4, rtc.VideoBufferType.RGBA, b"\x80" * 64)
+
+
+def _reply_delta(frame_id: int, text: str) -> dict[str, Any]:
+    return {
+        "type": "realtime.delta.v1alpha",
+        "item_id": frame_id + 1,
+        "frame_id": frame_id,
+        "content": {"object": "img.transcribe.text", "text": text},
+    }
+
+
+async def _texts(event: llm.GenerationCreatedEvent) -> list[str]:
+    async def read() -> list[str]:
+        return [
+            "".join([t async for t in message.text_stream])
+            async for message in event.message_stream
+        ]
+
+    return await asyncio.wait_for(read(), 1)
+
+
+def _speech_100ms() -> rtc.AudioFrame:
+    return rtc.AudioFrame(b"\x01\x00" * 1600, 16000, 1, 1600)
+
+
+def _appended(ws: _FakeWS) -> list[bytes]:
+    return [
+        base64.b64decode(m["audio"])
+        for m in ws.sent
+        if isinstance(m, dict) and m.get("type") == "input_audio_buffer.append"
+    ]
 
 
 async def test_realtime_opens_live_preview_with_audio_and_a_bearer_key() -> None:
@@ -611,20 +642,49 @@ async def test_realtime_session_created_without_audio_turns_off_transcription() 
         await sess.aclose()
 
 
-async def test_realtime_bad_request_refused_again_without_audio_is_fatal() -> None:
-    sockets = [_FakeWS(), _FakeWS()]
-    for ws in sockets:
-        ws.push_error(1008, error_type="invalid_request_error", message="unknown field")
-    sess, http = _realtime(*sockets)
+async def test_realtime_other_bad_request_is_not_taken_for_frames_only() -> None:
+    ws = _FakeWS()
+    ws.push_error(1008, error_type="invalid_request_error", message="unknown field")
+    sess, http = _realtime(ws)
     errors: list[llm.RealtimeModelError] = []
     sess.on("error", errors.append)
     try:
         await _until(lambda: errors)
-        assert http.ws_connect.call_count == 2
+        assert http.ws_connect.call_count == 1, "no second open without audio"
         assert not errors[0].recoverable and "unknown field" in str(errors[0].error)
         assert sess.realtime_model.capabilities.user_transcription, (
-            "a refusal without audio too does not mark the model frames-only"
+            "a refusal that is not about audio does not mark the model frames-only"
         )
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.parametrize("seconds", [-1.0, 60.5])
+def test_realtime_transcript_context_must_be_0_to_60(seconds: float) -> None:
+    with pytest.raises(ValueError, match="0 to 60"):
+        vlmrun.RealtimeModel(api_key="vlm-test", transcript_context=seconds)
+
+
+def test_realtime_transcript_context_bounds_are_allowed() -> None:
+    for seconds in (0.0, 60.0, None):
+        vlmrun.RealtimeModel(api_key="vlm-test", transcript_context=seconds)
+
+
+async def test_realtime_frames_only_model_logs_dropped_instructions_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = _FakeWS({**_CREATED, "audio": None})
+    sess, _ = _realtime(ws, model="some/frames-model")
+    sess.push_video(_frame())
+    try:
+        with caplog.at_level("WARNING", logger="livekit.plugins.vlmrun"):
+            await sess.generate_reply(instructions="Count the hands.")
+            for frame_id in (0, 1):
+                ws.push(_reply_delta(frame_id, "ok"))
+                if frame_id == 0:
+                    await sess.generate_reply(instructions="Count the fingers.")
+        assert not any(m.get("type") == "session.update" for m in ws.sent if isinstance(m, dict))
+        assert sum("prompt only when a session opens" in r.message for r in caplog.records) == 1
     finally:
         await sess.aclose()
 
@@ -646,10 +706,7 @@ async def test_realtime_reply_sends_the_latest_frame_and_streams_its_text() -> N
                 "content": {"object": "img.transcribe.text", "text": "A cat."},
             }
         )
-        texts = [
-            "".join([t async for t in message.text_stream])
-            async for message in event.message_stream
-        ]
+        texts = await _texts(event)
         assert texts == ["A cat."]
         assert sess.chat_ctx.items[-1].text_content == "A cat."
 
@@ -671,16 +728,17 @@ async def test_realtime_reply_without_video_fails() -> None:
         await sess.aclose()
 
 
+@pytest.mark.virtual_time
 async def test_realtime_second_reply_waits_for_the_first_read() -> None:
     # the gateway drops a frame sent while its one read slot is taken (reason `busy`)
-    ws = _FakeWS({**_CREATED, "max_inflight": 1, "max_fps": 10.0})
+    ws = _FakeWS({**_CREATED, "max_inflight": 1})
     sess, _ = _realtime(ws)
     sess.push_video(_frame())
     try:
         first = sess.generate_reply()
         second = sess.generate_reply(instructions="Say hi.")
         event1 = await first
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(5)
         frames = [m for m in ws.sent if isinstance(m, bytes)]
         assert len(frames) == 1, "the second frame waits while the first read is out"
         assert not second.done()
@@ -702,11 +760,7 @@ async def test_realtime_second_reply_waits_for_the_first_read() -> None:
                 "content": {"object": "img.transcribe.text", "text": "hi"},
             }
         )
-        texts = []
-        for event in (event1, event2):
-            async for message in event.message_stream:
-                texts.append("".join([t async for t in message.text_stream]))
-        assert texts == ["first", "hi"]
+        assert await _texts(event1) + await _texts(event2) == ["first", "hi"]
     finally:
         await sess.aclose()
 
@@ -778,10 +832,7 @@ async def test_realtime_dropped_frame_ends_the_reply_and_reports_an_error() -> N
     try:
         event = await sess.generate_reply()
         ws.push({"type": "frame.dropped", "frame": 1, "inflight": 1, "reason": "busy"})
-        texts = [
-            "".join([t async for t in message.text_stream])
-            async for message in event.message_stream
-        ]
+        texts = await _texts(event)
         assert texts == [""]
         assert errors and errors[0].recoverable
     finally:
@@ -1027,5 +1078,583 @@ async def test_realtime_idle_close_reopens_for_a_reply() -> None:
         await sess.generate_reply()
         assert http.ws_connect.call_count == 2
         assert any(isinstance(m, bytes) for m in second.sent), "the frame goes on the new session"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_retry_count_resets_after_a_clean_session() -> None:
+    # two failed opens, two sessions that expire, then one failed open: with max_retry=2 the
+    # last failure is the first since a session ran cleanly, so it is retried
+    expiring = [_FakeWS(_CREATED), _FakeWS(_CREATED)]
+    last = _FakeWS(_CREATED)
+    refused = aiohttp.ClientConnectionError("refused")
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(
+        side_effect=[refused, refused, expiring[0], expiring[1], refused, last]
+    )
+    sess = vlmrun.RealtimeModel(
+        api_key="vlm-test",
+        http_session=http_session,
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=1.0),
+    ).session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        for ws in expiring:
+            await asyncio.sleep(5)
+            assert sess._ws is ws
+            await asyncio.sleep(60)
+            ws.push_close(1000, "expired")
+        await asyncio.sleep(10)
+        assert http_session.ws_connect.call_count == 6
+        assert sess._ws is last and not sess._main_atask.done()
+        assert all(e.recoverable for e in errors), "a long call is not killed by old failures"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_session_that_ends_at_once_is_retried_through_the_count() -> None:
+    sockets = []
+    for _ in range(3):
+        ws = _FakeWS(_CREATED)
+        ws.push_close(1000, "ended")
+        sockets.append(ws)
+    sess, http = _realtime(*sockets, conn_options=APIConnectOptions(max_retry=2))
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        await asyncio.sleep(30)
+        assert sess._main_atask.done()
+        assert http.ws_connect.call_count == 3
+        assert [e.recoverable for e in errors] == [True, True, False]
+        assert loop.time() - started >= 2.0, "waits 1 s before each reopen"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_instructions_changed_while_opening_are_sent_with_the_reply() -> None:
+    ws = _FakeWS()
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Describe the camera.")
+    sess.push_video(_frame())
+    try:
+        await _until(lambda: ws.sent)
+        assert ws.sent[0]["prompt"] == "Describe the camera."
+        await sess.update_instructions("Name the animal.")
+        ws.push(_CREATED)
+        await sess.generate_reply()
+        assert ws.sent[1] == {"type": "session.update", "prompt": "Name the animal."}
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("end", ["expired", "dropped"])
+async def test_realtime_reply_cut_off_by_the_session_end_reports_an_error(end: str) -> None:
+    first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
+    sess, _ = _realtime(first, second)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    sess.push_video(_frame())
+    try:
+        await _until(lambda: sess._connected.is_set())
+        await asyncio.sleep(10)
+        event = await sess.generate_reply()
+        if end == "expired":
+            first.push_close(1000, "expired")
+        else:
+            first.push_drop()
+        texts = await _texts(event)
+        assert texts == [""], "the cut-off reply's text stream ends"
+        cut = [e for e in errors if "ended before it replied" in str(e.error)]
+        assert len(cut) == 1 and cut[0].recoverable
+        await asyncio.sleep(3)
+        assert sess._ws is second
+        await asyncio.wait_for(sess.generate_reply(), 1)
+        assert [m for m in second.sent if isinstance(m, bytes)], "no read slot is left stuck"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_unexpected_failure_reports_an_error_and_reopens() -> None:
+    first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
+    first.inbox.put_nowait(SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data="not json"))
+    sess, http = _realtime(first, second)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(3)
+        assert errors and errors[0].recoverable
+        assert "failed" in str(errors[0].error)
+        assert http.ws_connect.call_count == 2 and sess._ws is second
+    finally:
+        await sess.aclose()
+
+
+def _redirect(edge: str = "wss://edge.example/v1/ws") -> _FakeWS:
+    return _FakeWS(
+        {
+            "type": "session.redirect",
+            "url": edge,
+            "client_secret": "edge-secret",
+            "expires_at": 0,
+            "fallback": "wss://gateway.vlm.run/v1/ws?edge=none",
+        }
+    )
+
+
+def _opened(http: MagicMock) -> list[tuple[str, str]]:
+    return [
+        (c.args[0], c.kwargs["headers"]["Authorization"]) for c in http.ws_connect.call_args_list
+    ]
+
+
+async def test_realtime_redirect_opens_the_edge_with_its_secret() -> None:
+    first, edge = _redirect(), _FakeWS(_CREATED)
+    sess, http = _realtime(first, edge)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        assert _opened(http) == [
+            ("wss://gateway.vlm.run/v1/ws", "Bearer vlm-test"),
+            ("wss://edge.example/v1/ws", "Bearer edge-secret"),
+        ]
+        assert edge.sent[0] == first.sent[0], "the same session.create"
+        assert not errors
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("failure", ["close-1013", "error-with-fallback", "upgrade-503"])
+async def test_realtime_failed_edge_opens_the_fallback_with_the_api_key(failure: str) -> None:
+    edge = _FakeWS()
+    if failure == "close-1013":
+        edge.push_close(1013)
+    elif failure == "error-with-fallback":
+        edge.push_error(
+            1011,
+            error_type="server_error",
+            message="edge cannot serve it",
+            fallback="wss://gateway.vlm.run/v1/ws?edge=none",
+        )
+    fallback = _FakeWS(_CREATED)
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    upgrade_503 = aiohttp.WSServerHandshakeError(MagicMock(), (), status=503)
+    http_session.ws_connect = AsyncMock(
+        side_effect=[_redirect(), upgrade_503 if failure == "upgrade-503" else edge, fallback]
+    )
+    sess = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session).session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(1)
+        assert _opened(http_session)[2] == (
+            "wss://gateway.vlm.run/v1/ws?edge=none",
+            "Bearer vlm-test",
+        )
+        assert sess._ws is fallback and not errors
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_edge_1008_opens_v1_ws_again_for_a_new_redirect() -> None:
+    edge = _FakeWS()
+    edge.push_error(1008, error_type="authentication_error", message="secret expired")
+    second_edge = _FakeWS(_CREATED)
+    sess, http = _realtime(_redirect(), edge, _redirect("wss://edge2.example/v1/ws"), second_edge)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(1)
+        assert [url for url, _ in _opened(http)] == [
+            "wss://gateway.vlm.run/v1/ws",
+            "wss://edge.example/v1/ws",
+            "wss://gateway.vlm.run/v1/ws",
+            "wss://edge2.example/v1/ws",
+        ]
+        assert sess._ws is second_edge and not errors
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_error_on_the_fallback_is_final() -> None:
+    edge, fallback = _FakeWS(), _FakeWS()
+    edge.push_close(1013)
+    fallback.push_error(1008, error_type="billing_error", message="out of credit")
+    sess, http = _realtime(_redirect(), edge, fallback)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(3)
+        assert http.ws_connect.call_count == 3
+        assert [e.recoverable for e in errors] == [False]
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_stereo_audio_is_mixed_down_to_mono() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    left, right = (1000).to_bytes(2, "little"), (3000).to_bytes(2, "little")
+    try:
+        await _until(lambda: sess._connected.is_set())
+        sess.push_audio(rtc.AudioFrame((left + right) * 1600, 16000, 2, 1600))
+        await _until(lambda: _appended(ws))
+        await asyncio.sleep(0)
+        audio = b"".join(_appended(ws))
+        assert len(audio) == 3200, "100 ms of mono, not 200 ms"
+        assert audio == (2000).to_bytes(2, "little") * 1600, "the two channels averaged"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_audio_that_wakes_an_idle_session_is_sent_once_it_opens() -> None:
+    first, second = _FakeWS(_CREATED), _FakeWS()
+    sess, http = _realtime(first, second)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        first.push_close(1000, "idle")
+        await asyncio.sleep(60)
+        sess.push_audio(_speech_100ms())
+        await asyncio.sleep(1)
+        assert http.ws_connect.call_count == 2 and not sess._connected.is_set()
+        second.push(_CREATED)
+        await _until(lambda: _appended(second))
+        assert _appended(second) == [b"\x01\x00" * 1600], "the waking audio is not lost"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_audio_held_while_opening_is_capped_at_5_s() -> None:
+    ws = _FakeWS()
+    sess, _ = _realtime(ws)
+    try:
+        await _until(lambda: ws.sent)
+        for _ in range(100):
+            sess.push_audio(_speech_100ms())
+        ws.push(_CREATED)
+        await _until(lambda: len(_appended(ws)) == 50)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(_appended(ws)) == 50, "the newest 5 s, under the gateway's 256-chunk limit"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_reply_lock_wait_times_out_without_keeping_the_lock() -> None:
+    from livekit.plugins.vlmrun.realtime import realtime_model
+
+    lock = asyncio.Lock()
+    await lock.acquire()
+    assert not await realtime_model._acquire(lock, 1.0)
+    waiter = asyncio.create_task(realtime_model._acquire(lock, 5.0))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    lock.release()
+    await asyncio.sleep(0)
+    assert not lock.locked(), "a timed-out or cancelled wait does not take the lock"
+    assert await realtime_model._acquire(lock, 1.0) and lock.locked()
+
+
+def _frames(ws: _FakeWS) -> list[bytes]:
+    return [m for m in ws.sent if isinstance(m, bytes)]
+
+
+@pytest.mark.virtual_time
+async def test_realtime_frames_keep_to_max_fps() -> None:
+    ws = _FakeWS({**_CREATED, "max_inflight": 2, "max_fps": 2.0})
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        await sess.generate_reply()
+        second = sess.generate_reply()
+        await asyncio.sleep(0.4)
+        assert len(_frames(ws)) == 1, "the next frame waits 1/max_fps"
+        await asyncio.sleep(0.2)
+        assert len(_frames(ws)) == 2 and second.done()
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_max_inflight_comes_from_session_created() -> None:
+    ws = _FakeWS({**_CREATED, "max_inflight": 2})
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        await asyncio.wait_for(sess.generate_reply(), 1)
+        await asyncio.wait_for(sess.generate_reply(), 1)
+        assert len(_frames(ws)) == 2, "two reads out at once"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_stable_sessions_that_drop_keep_reconnecting() -> None:
+    sockets = [_FakeWS(_CREATED) for _ in range(4)]
+    sess, http = _realtime(*sockets, conn_options=APIConnectOptions(max_retry=2))
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        for ws in sockets[:3]:
+            await asyncio.sleep(1)
+            assert sess._ws is ws
+            await asyncio.sleep(10)
+            ws.push_drop()
+        await asyncio.sleep(3)
+        assert http.ws_connect.call_count == 4 and sess._ws is sockets[3]
+        assert [e.recoverable for e in errors] == [True, True, True]
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_sessions_that_drop_at_once_stop_after_max_retry() -> None:
+    sockets = [_FakeWS(_CREATED) for _ in range(3)]
+    for ws in sockets:
+        ws.push_drop()
+    sess, http = _realtime(*sockets, conn_options=APIConnectOptions(max_retry=2))
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(30)
+        assert http.ws_connect.call_count == 3 and sess._main_atask.done()
+        assert [e.recoverable for e in errors] == [True, True, False]
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_waits_for_the_read_slot_and_the_reply_lock_are_bounded() -> None:
+    ws = _FakeWS({**_CREATED, "max_inflight": 1})
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    loop = asyncio.get_running_loop()
+    try:
+        await sess.generate_reply()
+        started = loop.time()
+        second, third = sess.generate_reply(), sess.generate_reply()
+        with pytest.raises(llm.RealtimeError, match="timed out after 10 s waiting for the model"):
+            await second
+        with pytest.raises(llm.RealtimeError, match="timed out after 10 s"):
+            await third
+        assert loop.time() - started == pytest.approx(10.0, abs=0.5)
+        assert len(_frames(ws)) == 1
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_realtime_rejected_upgrade_is_not_retried(status: int) -> None:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(
+        side_effect=aiohttp.WSServerHandshakeError(MagicMock(), (), status=status)
+    )
+    sess = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session).session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await _until(lambda: sess._main_atask.done())
+        assert http_session.ws_connect.call_count == 1
+        assert [e.recoverable for e in errors] == [False]
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_try_later_error_without_a_close_is_retried() -> None:
+    full, opened = _FakeWS(), _FakeWS(_CREATED)
+    full.push_error(None, error_type="capacity_error", message="line is full")
+    sess, http = _realtime(full, opened)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(4)
+        assert http.ws_connect.call_count == 1, "waits for the close that says what to do"
+        await asyncio.sleep(3)
+        assert http.ws_connect.call_count == 2 and sess._ws is opened
+        assert [e.recoverable for e in errors] == [True]
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_daily_cap_without_a_close_is_a_refusal() -> None:
+    ws = _FakeWS()
+    ws.push_error(None, error_type="rate_limit_error", message="daily cap", retry_after=3600)
+    sess, http = _realtime(ws)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(10)
+        assert http.ws_connect.call_count == 1
+        assert [e.recoverable for e in errors] == [False]
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_first_open_is_not_a_reconnect() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    reconnected: list[Any] = []
+    sess.on("session_reconnected", reconnected.append)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        assert not reconnected
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_interrupt_ends_the_reply_and_drops_its_late_answer() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        event = await sess.generate_reply()
+        sess.interrupt()
+        assert await _texts(event) == [""]
+        ws.push(_reply_delta(0, "late"))
+        await _until(lambda: not sess._replies)
+        assert not any(item.text_content == "late" for item in sess.chat_ctx.items)
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_commit_audio_sends_the_partial_chunk() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    try:
+        await _until(lambda: sess._connected.is_set())
+        sess.push_audio(rtc.AudioFrame(b"\x01\x00" * 800, 16000, 1, 800))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not _appended(ws), "50 ms waits for a full 100 ms chunk"
+        sess.commit_audio()
+        await _until(lambda: _appended(ws))
+        assert _appended(ws) == [b"\x01\x00" * 800]
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_commit_audio_finalizes_an_open_transcript_after_2_s() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    transcripts: list[llm.InputTranscriptionCompleted] = []
+    sess.on("input_audio_transcription_completed", transcripts.append)
+    ws.push(
+        {
+            "type": "realtime.delta.v1alpha",
+            "item_id": 1,
+            "content": {
+                "object": "aud.transcribe.segments",
+                "items": [{"segment_id": 1, "start_ts": 0.0, "text": "hello there"}],
+            },
+        }
+    )
+    try:
+        await _until(lambda: transcripts)
+        sess.commit_audio()
+        await asyncio.sleep(1.9)
+        assert [t.is_final for t in transcripts] == [False]
+        await asyncio.sleep(0.2)
+        assert [(t.transcript, t.is_final) for t in transcripts][-1] == ("hello there", True)
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_retry_after_is_capped_at_300_s() -> None:
+    full, opened = _FakeWS(), _FakeWS(_CREATED)
+    full.push_error(1013, error_type="capacity_error", message="line is full", retry_after=5000)
+    sess, http = _realtime(full, opened)
+    try:
+        await asyncio.sleep(299)
+        assert http.ws_connect.call_count == 1
+        await asyncio.sleep(2)
+        assert http.ws_connect.call_count == 2 and sess._ws is opened
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_frame_over_max_frame_bytes_fails_the_reply() -> None:
+    ws = _FakeWS({**_CREATED, "max_frame_bytes": 10})
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        with pytest.raises(llm.RealtimeError, match="larger than VLM Run accepts"):
+            await asyncio.wait_for(sess.generate_reply(), 1)
+        assert not _frames(ws)
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_error_events_mid_session() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    sess.push_video(_frame())
+    try:
+        event = await sess.generate_reply()
+        ws.push({"type": "error", "error_type": "invalid_request_error", "message": "bad chunk"})
+        ws.push({"type": "error", "frame": 1, "message": "frame unreadable"})
+        assert await _texts(event) == [""], "a frame's error ends its reply"
+        await _until(lambda: len(errors) == 2)
+        assert "bad chunk" in str(errors[0].error) and "frame unreadable" in str(errors[1].error)
+        assert all(e.recoverable for e in errors)
+        assert sess._connected.is_set(), "an error event does not end the session"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_reply_cancelled_as_it_wins_the_lock_gives_it_back() -> None:
+    from livekit.plugins.vlmrun.realtime import realtime_model
+
+    lock = asyncio.Lock()
+    waiter = asyncio.create_task(realtime_model._acquire(lock, 5.0))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert lock.locked(), "the acquire won the lock"
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not lock.locked(), "a cancelled wait hands back a lock it had just won"
+
+
+@pytest.mark.virtual_time
+async def test_realtime_fallback_is_opened_only_once() -> None:
+    edge, fallback = _FakeWS(), _FakeWS()
+    edge.push_close(1013)
+    fallback.push_error(
+        1013,
+        error_type="capacity_error",
+        message="line is full",
+        fallback="wss://gateway.vlm.run/v1/ws?edge=none",
+    )
+    sess, http = _realtime(_redirect(), edge, fallback, _FakeWS(_CREATED))
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(3)
+        assert [url for url, _ in _opened(http)] == [
+            "wss://gateway.vlm.run/v1/ws",
+            "wss://edge.example/v1/ws",
+            "wss://gateway.vlm.run/v1/ws?edge=none",
+            "wss://gateway.vlm.run/v1/ws",
+        ], "an error on the fallback goes through the counted retry, from /v1/ws"
+        assert [e.recoverable for e in errors] == [True]
     finally:
         await sess.aclose()
