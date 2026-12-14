@@ -816,14 +816,17 @@ async fn session_checkpoints_keep_ownership_and_do_not_commit_application_saves(
         },
     ));
     let item = message("partial", ChatRole::Assistant, "delivered").payload;
-    run.stage_values(vec![("step/0".into(), json!({"kept": true}))]);
+    // A float whose shortest text parses to a neighbouring value without correct rounding.
+    let kept = json!({"kept": true, "at": 1_797_227_123.580_332_3_f64});
+    run.stage_values(vec![("step/0".into(), kept.clone())]);
     run.checkpoint(json!({"step": 1}), vec![item.clone()]).await.unwrap();
     assert_eq!(thread.partition(PARTITION_KEY).history().await.unwrap().len(), 1);
     let keys = ["step/0".to_owned(), "missing".to_owned()].into();
     assert_eq!(
         thread.partition(PARTITION_KEY).values(&keys).await.unwrap(),
-        [("step/0".to_owned(), json!({"kept": true}))].into(),
-        "a staged value is written with the checkpoint; a key never written is absent"
+        [("step/0".to_owned(), kept)].into(),
+        "a staged value is written with the checkpoint and reads back exactly; a key never \
+         written is absent"
     );
     assert_eq!(
         thread.partition(PARTITION_KEY).info().await.unwrap().unwrap().state,

@@ -13,12 +13,21 @@ pub fn encode_timestamp(t: SystemTime) -> proto::Timestamp {
     proto::Timestamp { seconds: d.as_secs() as i64, nanos: d.subsec_nanos() as i32 }
 }
 
+/// The nanoseconds nearest `t` that decode to `t` exactly: decoding adds them to the seconds in
+/// floating point, so the plain nearest one can land on a neighbouring value. Every epoch time
+/// round-trips, so an unchanged item re-encodes to the same row.
 pub fn encode_epoch_secs(t: f64) -> proto::Timestamp {
-    let nanos = (t * 1e9) as i128;
-    proto::Timestamp {
-        seconds: (nanos.div_euclid(1_000_000_000)) as i64,
-        nanos: (nanos.rem_euclid(1_000_000_000)) as i32,
-    }
+    let whole = t.floor();
+    let nearest = ((t - whole) * 1e9).round() as i64;
+    let stamp = |nanos: i64| proto::Timestamp {
+        seconds: whole as i64 + nanos.div_euclid(1_000_000_000),
+        nanos: nanos.rem_euclid(1_000_000_000) as i32,
+    };
+    [0, -1, 1, -2, 2]
+        .into_iter()
+        .map(|offset| stamp(nearest + offset))
+        .find(|stamp| metric_seconds(Some(*stamp)) == Some(t))
+        .unwrap_or_else(|| stamp(nearest))
 }
 
 /// `ROLES` (`_proto.py:30`). Total, so there is no default arm to get wrong.
@@ -265,6 +274,21 @@ mod tests {
             native_extra(old),
             serde_json::json!({"text": "asked", "n": 42}).as_object().unwrap().clone()
         );
+    }
+
+    /// A stored speaking time decodes to the value encoded. Truncating `t * 1e9` lost up to a
+    /// nanosecond, so each re-encode of an unchanged item moved its time and rewrote its row.
+    #[test]
+    fn epoch_seconds_decode_to_the_value_encoded() {
+        for start in [1_797_226_639.417_412_5_f64, 1_797_226_944.592_172_1, 1_700_000_000.0] {
+            let mut t = start;
+            for _ in 0..100_000 {
+                assert_eq!(metric_seconds(Some(encode_epoch_secs(t))), Some(t), "{t}");
+                t = f64::from_bits(t.to_bits() + 1);
+            }
+        }
+        let small = metric_seconds(Some(encode_epoch_secs(0.123_456_789_123))).unwrap();
+        assert_eq!(metric_seconds(Some(encode_epoch_secs(small))), Some(small));
     }
 
     /// Every chat item variant crosses the proto with all of its fields.
