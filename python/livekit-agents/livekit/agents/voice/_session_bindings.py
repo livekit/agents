@@ -361,9 +361,7 @@ class SessionHost:
         self.chat_ctx = chat_ctx
         self.io = io
         self._owns_io = False
-        self.telemetry = dataclasses.replace(
-            telemetry._job_context(), channel=telemetry._CALL.channel
-        )
+        self.telemetry = telemetry._call_context(telemetry._job_context())
         thread = session._thread if session._bound_context is not None else None
         self.storage = _core._core_SessionStorage(
             thread._storage.threads if thread is not None else None,

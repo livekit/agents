@@ -212,15 +212,16 @@ type TelemetryImpl =
 /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
 /// are opted out of. Later calls do nothing.
 #[pyfunction]
-#[pyo3(signature = (sdk_version, *, python_version = None))]
+#[pyo3(signature = (fields, *, python_version = None))]
 pub fn _core_telemetry_install(
     py: Python<'_>,
-    sdk_version: ::std::string::String,
+    fields: Bound<'_, PyAny>,
     python_version: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
+    let fields = crate::generated::records::telemetry::telemetry_process_from_py(fields.as_any())?;
     py.detach(|| {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_install(
-            sdk_version,
+            fields,
             python_version,
         )
     });

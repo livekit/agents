@@ -694,7 +694,7 @@ pub fn entry_cx() -> PyResult<telemetry::Cx> {
         let mut context =
             crate::generated::records::telemetry::telemetry_context_from_py(&current.call0()?)?;
         // Only a started native job may route inference or enable job recording.
-        context.job = current_job(py)?;
+        context.set_job(current_job(py)?);
         Ok(lk_agents_runtime::telemetry::tracer()
             .root()
             .continuing(current_span(py))

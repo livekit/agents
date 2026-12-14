@@ -47,7 +47,7 @@ spans, session report logs, and Cloud metrics. These signals can also carry
 `lk.channel`, even when there is no thread. Calls use `voice`. A2A requests use
 the [resolved message channel](channels.md). Delegation takes precedence, and
 the default is `a2a`. Nested runs inherit the active channel. Standalone text
-runs omit it.
+runs use `text`.
 
 The SDK ignores `lk.channel`, `lk.thread_id`, and `thread_id` in process metadata
 and application span attributes. Application metrics and Prometheus omit these labels.

@@ -2,6 +2,7 @@
 
 use lk_agents_abi::ATTRIBUTE_SIMULATOR_DISPATCH;
 use lk_agents_abi::telemetry::decl::Seconds;
+use lk_agents_abi::telemetry::host;
 pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerIdleProcesses, WorkerIdleProcessesTarget, WorkerJobs, WorkerLoad,
     WorkerProcessReadyDuration,
@@ -13,7 +14,6 @@ use lk_agents_abi::telemetry::spans::job::{
 use lk_agents_abi::worker::job::{Simulation, StartJob};
 pub(crate) use lk_agents_net::export::exporter;
 pub(crate) use lk_agents_net::export::otlp::CloudEndpoint;
-use lk_agents_net::export::otlp::SessionIdentity;
 pub(crate) use lk_agents_telemetry::Tracer;
 pub(crate) use lk_agents_telemetry::process;
 
@@ -102,24 +102,23 @@ pub(crate) fn start_job(
     let job = &start.info.job;
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
-    let context = std::sync::Arc::new(lk_agents_abi::telemetry::host::TelemetryContext::voice(
-        Some(key.clone()),
+    let context = host::TelemetryContext::voice(
+        Some(host::TelemetryJob {
+            job_id: key.clone(),
+            room_id: known(&room.sid),
+            room_name: known(&room.name),
+            agent_name: known(&job.agent_name),
+        }),
         thread,
-    ));
-    if let Some(exporter) = exporter() {
+    );
+    let context = if let Some(exporter) = exporter() {
         if let Some(cloud) = cloud {
             exporter.configure_cloud(cloud.clone());
         }
-        exporter.open_job(
-            key.clone(),
-            SessionIdentity {
-                room_id: known(&room.sid),
-                context: context.clone(),
-                room_name: known(&room.name),
-                agent_name: known(&job.agent_name),
-            },
-        );
-    }
+        exporter.open_job(key.clone(), context)
+    } else {
+        std::sync::Arc::new(context)
+    };
     lk_agents_net::job_identity::open(
         key.clone(),
         lk_agents_net::job_identity::JobIdentity {

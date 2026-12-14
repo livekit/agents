@@ -167,7 +167,7 @@ set.
 
 | Key | Type | When |
 | --- | --- | --- |
-| `lk.channel` | string | `voice` for calls or the resolved A2A message channel. Omitted on standalone text runs. |
+| `lk.channel` | string | `voice` for calls or the resolved A2A message channel. `text` for standalone text runs. |
 | `lk.thread_id` | string | The conversation thread ID on spans, structured logs and exported logs. Omitted before storage resolves a thread and when no thread exists. |
 | `gen_ai.conversation.id` | string | start: the conversation's thread id (`AT_...`) on every span of a call or text run, the job's startup spans included; the room session id (`RM_...`) for a call without a thread |
 | job identity (Destinations, internals) | string, bool | start, stamped by the destination |

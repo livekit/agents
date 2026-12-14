@@ -4,16 +4,44 @@ use serde_json::Value;
 
 use super::record::{JobKey, SpanContext, SpanKind};
 
-/// The identity captured at the start of an operation. Process fields come from the exporter.
+#[crate::host(record(module = "telemetry", extract))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TelemetryProcess {
+    pub sdk_version: String,
+    #[host(default = None)]
+    pub agent_version: Option<String>,
+    #[host(default = None)]
+    pub agent_deployment: Option<String>,
+    #[host(default = None)]
+    pub region: Option<String>,
+    #[host(default = None)]
+    pub cloud_agent_id: Option<String>,
+}
+
+#[crate::host(record(module = "telemetry", extract))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TelemetryJob {
+    pub job_id: JobKey,
+    #[host(default = None)]
+    pub room_id: Option<String>,
+    #[host(default = None)]
+    pub room_name: Option<String>,
+    #[host(default = None)]
+    pub agent_name: Option<String>,
+}
+
+/// Inherited fields for one operation. A run can override its thread or channel independently.
 #[crate::host(record(module = "telemetry", extract))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TelemetryContext {
     #[host(default = None)]
-    pub job: Option<JobKey>,
+    pub process: Option<TelemetryProcess>,
+    #[host(default = None)]
+    pub job: Option<TelemetryJob>,
     /// The thread returned by storage, never a requested ID.
     #[host(default = None)]
     pub thread: Option<String>,
-    /// The incoming message's resolved channel, or voice for a call.
+    /// The resolved message channel, voice for calls, or text for standalone runs.
     #[host(default = None)]
     pub channel: Option<String>,
 }
@@ -109,7 +137,7 @@ pub trait Telemetry {
     /// are opted out of. Later calls do nothing.
     #[host(function)]
     fn _core_telemetry_install(
-        sdk_version: String,
+        fields: TelemetryProcess,
         #[host(kw, default = None)] python_version: Option<String>,
     );
 

@@ -1306,13 +1306,22 @@ async def test_a_bound_store_does_not_share_the_job_thread_with_a_remote_tool(
     assert thread_id not in json.dumps(message)
 
 
-async def test_a_thread_handle_does_not_resolve_an_in_memory_text_store(
-    collector: Collector, thread_storage: Storage, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("standalone", ["agent", "session"])
+async def test_standalone_text_has_a_channel_without_a_resolved_thread(
+    standalone: str, collector: Collector, thread_storage: Storage, caplog: pytest.LogCaptureFixture
 ) -> None:
     telemetry.configure(endpoint=collector.endpoint, metadata={"lk.channel": "stale"})
     store = ContextStore(thread=Thread(thread_storage, "AT_missing"))
     call = llm.FunctionToolCall(name="hello", arguments='{"name":"Sam",}', call_id="call_1")
-    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([call, "ok"]))
+
+    class Probe(llm.Toolset):
+        def for_run(self, ctx: RunContext) -> llm.Toolset:
+            with collector.tracer.start_as_current_span("app.tools"):
+                return self
+
+    agent = Agent(
+        name="desk", instructions="Help.", llm=FakeLLM([call, "ok"]), tools=[Probe(id="probe")]
+    )
 
     @agent.tool
     async def hello(name: str) -> str:
@@ -1322,18 +1331,21 @@ async def test_a_thread_handle_does_not_resolve_an_in_memory_text_store(
         ):
             return name
 
-    await TextSession(agent=agent).run("go", context=store.bind())
+    if standalone == "agent":
+        await agent.run("go")
+    else:
+        await TextSession(agent=agent).run("go", context=store.bind())
     _core.flush_logs()
     [warning] = [
         r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
     ]
-    assert not hasattr(warning, "lk.channel")
+    assert getattr(warning, "lk.channel") == "text"
     assert not hasattr(warning, "lk.thread_id")
-    await collector.exported("agent_run", "llm_request", "function_tool", "app.hello")
+    await collector.exported("agent_run", "llm_request", "function_tool", "app.hello", "app.tools")
     for span in collector.spans.values():
-        assert not {"thread_id", "lk.thread_id", "lk.channel"}.intersection(
-            a["key"] for a in span.get("attributes", [])
-        )
+        fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
+        assert not {"thread_id", "lk.thread_id"}.intersection(fields)
+        assert fields.get("lk.channel") == {"stringValue": "text"}, span["name"]
 
 
 @pytest.mark.parametrize("run", ["bound", "session", "agent"])
@@ -1365,7 +1377,11 @@ async def test_job_reports_only_the_thread_returned_by_storage(
 
     async def entrypoint(ctx: JobContext) -> None:
         context = telemetry._current_context()
-        assert context.job == ctx.job.id
+        assert context.job is not None
+        assert context.job.job_id == ctx.job.id
+        assert context.job.room_id == "RM_context"
+        assert context.job.room_name == "test-room"
+        assert context.job.agent_name == "desk"
         assert context.thread == (thread_id if resolved else None)
         assert context.channel == "voice"
         with collector.tracer.start_as_current_span("app.running"):
@@ -1397,7 +1413,9 @@ async def test_job_reports_only_the_thread_returned_by_storage(
         ctx.shutdown("done")
 
     monkeypatch.setattr(child, "_call_thread", resolve)
-    job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested")
+    job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested", agent_name="desk")
+    job.room.sid = "RM_context"
+    job.room.name = "test-room"
     from livekit.agents.log import _GlobalLogFieldsFilter
 
     log_filter = _GlobalLogFieldsFilter()
@@ -1407,6 +1425,9 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     finally:
         caplog.handler.removeFilter(log_filter)
     before, during = [r for r in caplog.records if r.name == logger.name]
+    assert during.__dict__["job_id"] == "AJ_resolved"
+    assert during.__dict__["room_id"] == "RM_context"
+    assert during.__dict__["room"] == "test-room"
     assert not hasattr(before, "lk.thread_id")
     assert getattr(before, "lk.channel", None) == "voice"
     assert getattr(during, "lk.channel", None) == "voice"

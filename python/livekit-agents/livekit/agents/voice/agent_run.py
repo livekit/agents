@@ -167,11 +167,17 @@ class _TextRun(Generic[Context_T]):
         self.context = context
         self.hooks = hooks
         self.telemetry = telemetry._current_context()
+        if self.telemetry.channel is None and _run_hooks.get() is None:
+            self.telemetry = dataclasses.replace(self.telemetry, channel="text")
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
-        self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
-        self.tools = ToolContext(self.agent_tools)
+        token = _BindingContextVar.set(self)
+        try:
+            self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
+            self.tools = ToolContext(self.agent_tools)
+        finally:
+            _BindingContextVar.reset(token)
         self.runner: (
             _core.AgentRunner | _core.TextSessionRunner | _core._core_LocalInteraction | None
         ) = None
@@ -240,13 +246,18 @@ def run_resources(
 ) -> _core._core_RunResources:
     thread = hooks.thread if hooks is not None else None
     store = hooks.store if hooks is not None else None
-    return _core._core_RunResources(
-        thread._storage.threads if thread is not None else None,
-        thread.id if thread is not None else None,
-        store._activation if store is not None else None,
-        thread._partition_key if thread is not None else DEFAULT_PARTITION_KEY,
-        [tool for run in runs for tool in run.agent_tools if isinstance(tool, Toolset)],
-    )
+    # The native constructor captures the caller before any of the runs start.
+    token = _BindingContextVar.set(runs[0])
+    try:
+        return _core._core_RunResources(
+            thread._storage.threads if thread is not None else None,
+            thread.id if thread is not None else None,
+            store._activation if store is not None else None,
+            thread._partition_key if thread is not None else DEFAULT_PARTITION_KEY,
+            [tool for run in runs for tool in run.agent_tools if isinstance(tool, Toolset)],
+        )
+    finally:
+        _BindingContextVar.reset(token)
 
 
 async def start_run(

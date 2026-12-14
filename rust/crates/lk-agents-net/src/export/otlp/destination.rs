@@ -6,7 +6,7 @@ use lk_agents_abi::telemetry::record::{JobKey, KeyValues, LogRecord, Record, Spa
 
 use lk_agents_abi::telemetry::spans::common;
 
-use super::config::{AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, SessionIdentity};
+use super::config::{AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, TelemetryContext};
 use super::metrics::Aggregator;
 
 /// Spans one undecided job holds in the exporter before its recording decision.
@@ -72,7 +72,7 @@ enum Decision {
 }
 
 struct Job {
-    identity: Arc<SessionIdentity>,
+    identity: Arc<TelemetryContext>,
     decision: Decision,
     held: Vec<(SpanRecord, usize)>,
     spans: VecDeque<(SpanRecord, usize)>,
@@ -90,14 +90,14 @@ pub(crate) struct AppDestination {
 /// A span for the application endpoint, which mixes jobs: each span carries its job's identity.
 pub(crate) struct AppSpan {
     pub span: SpanRecord,
-    pub job: Option<Arc<SessionIdentity>>,
+    pub job: Option<Arc<TelemetryContext>>,
 }
 
 /// One request's worth of records, taken from the queues; encoded outside the lock.
 pub(crate) enum Batch {
     Cloud {
         job: JobKey,
-        identity: Arc<SessionIdentity>,
+        identity: Arc<TelemetryContext>,
         recording: CloudRecording,
         /// The application's `configure(metadata=)`, stamped on Cloud's spans too.
         metadata: KeyValues,
@@ -159,7 +159,7 @@ impl State {
     }
 
     /// Does nothing when the job is already open.
-    pub fn open_job(&mut self, key: JobKey, identity: SessionIdentity, now: u64) {
+    pub fn open_job(&mut self, key: JobKey, identity: Arc<TelemetryContext>, now: u64) {
         if self.jobs.contains_key(&key) {
             return;
         }
@@ -167,7 +167,7 @@ impl State {
         self.jobs.insert(
             key,
             Job {
-                identity: Arc::new(identity),
+                identity,
                 decision: Decision::Undecided,
                 held: Vec::new(),
                 spans: VecDeque::new(),
@@ -285,7 +285,7 @@ impl State {
     fn record_app(
         &mut self,
         record: &Record,
-        identity: Option<Arc<SessionIdentity>>,
+        identity: Option<Arc<TelemetryContext>>,
         bytes: usize,
     ) -> bool {
         let Some(app) = &mut self.app else { return false };

@@ -68,6 +68,9 @@ def test_log_version_fields_before_job_start(
 ) -> None:
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
     for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -77,6 +80,9 @@ def test_log_version_fields_before_job_start(
     handler = cli.setup_logging("info", "json")
     try:
         logger = logging.getLogger("customer.startup")
+        monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "changed")
+        telemetry._install()
+        assert telemetry._process_fields().agent_version == (f"{value}-v2" if value else None)
         logger.info("starting")
         custom = {"agent_version": "custom", "agent_deployment": "test", "sdk_version": "override"}
         logger.info("ready", extra=custom)
