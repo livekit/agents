@@ -344,12 +344,14 @@ class FallbackChunkedStream(ChunkedStream):
                     async for _ in self._try_synthesize(tts=tts, recovering=True):
                         pass
 
-                    tts_status.available = True
-                    logger.info("TTS recovered", extra={"tts": tts.label})
-                    self._tts.emit(
-                        "tts_availability_changed",
-                        AvailabilityChangedEvent(tts=tts, available=True),
-                    )
+                    # a sticky request may have restored it while this probe ran
+                    if not tts_status.available:
+                        tts_status.available = True
+                        logger.info("TTS recovered", extra={"tts": tts.label})
+                        self._tts.emit(
+                            "tts_availability_changed",
+                            AvailabilityChangedEvent(tts=tts, available=True),
+                        )
                 except Exception:  # exceptions already logged inside _try_synthesize
                     return
 
@@ -694,12 +696,14 @@ class FallbackSynthesizeStream(SynthesizeStream):
                     ):
                         pass
 
-                    tts_status.available = True
-                    logger.info("TTS recovered", extra={"tts": tts.label})
-                    self._tts.emit(
-                        "tts_availability_changed",
-                        AvailabilityChangedEvent(tts=tts, available=True),
-                    )
+                    # a sticky request may have restored it while this probe ran
+                    if not tts_status.available:
+                        tts_status.available = True
+                        logger.info("TTS recovered", extra={"tts": tts.label})
+                        self._tts.emit(
+                            "tts_availability_changed",
+                            AvailabilityChangedEvent(tts=tts, available=True),
+                        )
                 except Exception:
                     return
 

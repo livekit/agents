@@ -1462,3 +1462,76 @@ async def test_sticky_partial_audio_failure_clears_selection(streamed: bool) -> 
         assert last.requests == 0
     finally:
         await adapter.aclose()
+
+
+async def _fail_all_with_held_fallback_probe(
+    adapter: FallbackAdapter,
+    streamed: bool,
+    primary: _ScriptedTTS,
+    fallback: _ScriptedTTS,
+    probe_finish: asyncio.Event,
+) -> None:
+    # both instances fail; the fallback's recovery probe then holds until probe_finish is set
+    fallback.finish = probe_finish
+    with pytest.raises(APIConnectionError):
+        await _speak(adapter, streamed, primary, fallback)
+    fallback.finish = None
+    assert all(not status.available for status in adapter._status)
+    assert fallback.requests == 2  # the failed attempt and the held probe
+
+
+@_streamed
+async def test_sticky_recovery_probe_after_restore_emits_no_second_event(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 10)
+    fallback = _ScriptedTTS("fallback", [down, "ok"])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    probe_finish = asyncio.Event()
+    try:
+        await _fail_all_with_held_fallback_probe(adapter, streamed, primary, fallback, probe_finish)
+
+        # a request serves on the fallback while its probe still runs: sticky restores it
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        assert adapter._status[1].available
+
+        # the probe then succeeds on an instance that is already available
+        probe_finish.set()
+        await _wait_for_recovery(adapter)
+        assert adapter._status[1].available
+        assert [available for name, available in events if name == "fallback"] == [False, True]
+    finally:
+        probe_finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_failure_while_recovery_probe_runs_marks_unavailable(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 10)
+    fallback = _ScriptedTTS("fallback", [down, "ok", "ok", down])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    probe_finish = asyncio.Event()
+    try:
+        await _fail_all_with_held_fallback_probe(adapter, streamed, primary, fallback, probe_finish)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        assert adapter._status[1].available
+
+        # a later request fails on the restored fallback while its probe is still running
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        assert not adapter._status[1].available
+        assert adapter._status[1].selection_id == 0
+        probe = adapter._status[1].recovering_synthesize_task or (
+            adapter._status[1].recovering_stream_task
+        )
+        assert probe is not None and not probe.done()
+        assert [available for name, available in events if name == "fallback"] == [
+            False,
+            True,
+            False,
+        ]
+    finally:
+        probe_finish.set()
+        await adapter.aclose()
