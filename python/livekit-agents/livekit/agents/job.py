@@ -42,7 +42,7 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import logger
+from .log import _GlobalLogFieldsFilter, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -219,7 +219,13 @@ class JobContext:
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
         for handler in root_logger.handlers:
-            handler.addFilter(self._log_filter)
+            # Job fields take precedence over process defaults, after the caller's extra.
+            for index, existing in enumerate(handler.filters):
+                if isinstance(existing, _GlobalLogFieldsFilter):
+                    handler.filters.insert(index, self._log_filter)
+                    break
+            else:
+                handler.addFilter(self._log_filter)
             self._handlers_with_filter.append(handler)
 
     async def _snapshot_session(self) -> None:

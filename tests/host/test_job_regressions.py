@@ -51,6 +51,36 @@ async def test_job_logs_carry_only_the_resolved_thread(
     assert not hasattr(outside, "thread_id")
 
 
+async def test_job_version_fields_override_defaults_but_preserve_extra(
+    run_job: RunJob, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    # A preceding handler could add job fields to the shared record before this filter runs.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
+    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
+    logger = logging.getLogger("test.versions")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        ctx.log_context_fields["agent_version"] = "job"
+        logger.warning("job")
+        logger.warning("explicit", extra={"agent_version": "explicit"})
+        ctx.shutdown("done")
+
+    fields_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields_filter)
+    try:
+        await run_job(entrypoint, agent.Job(id="AJ_versions"))
+        logger.warning("outside")
+    finally:
+        caplog.handler.removeFilter(fields_filter)
+    assert [getattr(r, "agent_version", None) for r in caplog.records if r.name == logger.name] == [
+        "job",
+        "explicit",
+        "host",
+    ]
+
+
 @pytest.fixture
 async def livekit_api() -> AsyncIterator[tuple[str, list[tuple[str, str]]]]:
     """A LiveKit server API answering `DeleteRoom` with the server's key; yields its URL and

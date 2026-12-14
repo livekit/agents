@@ -26,6 +26,10 @@ pub struct Partition {
 }
 
 impl Partition {
+    pub fn thread_id(&self) -> &str {
+        self.thread.id()
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

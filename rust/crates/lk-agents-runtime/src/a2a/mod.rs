@@ -82,7 +82,7 @@ async fn cancel_unanswered(partition_key: Partition, task_id: String) {
     let reason = Value::String(TaskReason::CallerCanceled.as_str().to_owned());
     let metadata = serde_json::Map::from_iter([(REASON_KEY.to_owned(), reason)]);
     if let Err(error) = partition_key.cancel_task(&task_id, metadata).await {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "an unanswered task could not be canceled: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = partition_key.thread_id(), taskId = task_id.as_str(); "an unanswered task could not be canceled: {error}");
     }
 }
 
@@ -328,7 +328,7 @@ impl Turn {
                 }
                 Some(A2aTaskEffect::Finished(answer)) => {
                     if !call.managed.settled(answer.is_err()).await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET,
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.thread.id();
                             "the managed text execution ended without its cleanup receipt");
                     }
                     let now = elapsed();
@@ -338,7 +338,7 @@ impl Turn {
                     }
                     drop((run, lease, submitted));
                     if !holder.wait_released(&*self.clock).await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.thread.id(), partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
                     }
                     return answer.map(|answer| machine.result(answer, self.thread.id(), now));
                 }
@@ -541,7 +541,7 @@ impl Turn {
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
             partition_key.fail_orphan(&task_id, &message).await?;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.thread.id(), partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
         }
         Ok(Completion::Done)
     }
@@ -724,7 +724,7 @@ impl Turn {
     ) -> Result<HandlerEvent, StorageError> {
         let out = HandlerOutput::try_from(output)?;
         if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, thread_id = self.thread.id(), partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
         }
         Ok(HandlerEvent::Output(Box::new(out)))
     }
@@ -736,7 +736,7 @@ impl Turn {
         let Some(handler) = call.handlers.remove(&id) else { return };
         let deadline = self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
         if !handler.close(self.clock.as_ref(), deadline).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the handler did not settle within its deadline; its host task is still running");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, thread_id = self.thread.id(), partition_key = self.partition_key.as_str(); "the handler did not settle within its deadline; its host task is still running");
         }
     }
 }

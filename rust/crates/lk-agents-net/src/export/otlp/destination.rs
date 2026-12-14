@@ -223,7 +223,11 @@ impl State {
 
     /// Replaces the application destination for subsequent records; the old one is exported once
     /// more by the next take.
-    pub fn configure_app(&mut self, config: Option<AppConfig>, now: u64) {
+    pub fn configure_app(&mut self, mut config: Option<AppConfig>, now: u64) {
+        // Process metadata must never invent or replace a resolved thread on either destination.
+        if let Some(app) = &mut config {
+            app.metadata.retain(|(key, _)| !matches!(key.as_ref(), "thread_id" | "lk.thread_id"));
+        }
         let next = config.map(|config| AppDestination {
             metrics: Aggregator::new(config.temporality, now),
             config: Arc::new(config),

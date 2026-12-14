@@ -380,6 +380,8 @@ async fn each_destination_applies_its_own_content_policy() {
         app.metadata = vec![
             ("deployment.environment".into(), "prod".into()),
             ("lk.job_id".into(), "forged".into()),
+            ("thread_id".into(), "stale".into()),
+            ("lk.thread_id".into(), "stale".into()),
         ];
         exporter.configure_app(Some(app));
         exporter.open_job(key("AJ_1"), identity("AJ_1"));
@@ -395,6 +397,8 @@ async fn each_destination_applies_its_own_content_policy() {
         assert_eq!(attr(a, "gen_ai.request.model").cloned(), string("gpt"));
         assert_eq!(attr(a, "deployment.environment").cloned(), string("prod"));
         assert_eq!(attr(a, "lk.job_id").cloned(), string("AJ_1"));
+        assert_eq!(attr(a, "thread_id").cloned(), string("AT_1"));
+        assert_eq!(attr(a, "lk.thread_id").cloned(), string("AT_1"));
         let event = &cloud.events[0].attributes;
         let message = if redaction { REDACTED_EXCEPTION } else { "secret failure" };
         assert_eq!(attr(event, "exception.message").cloned(), string(message));

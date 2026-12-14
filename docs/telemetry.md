@@ -42,6 +42,9 @@ telemetry.configure(
 | `metadata=` | none | none |
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
 
+The SDK ignores `thread_id` and `lk.thread_id` in `metadata`. Only storage can
+supply the resolved thread ID.
+
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and
@@ -313,8 +316,8 @@ Service.
 
 Each process writes its logs to standard output. The SDK includes `sdk_version` on
 every log record. When set, `LIVEKIT_AGENT_VERSION` and `LIVEKIT_AGENT_DEPLOYMENT`
-supply `agent_version` and `agent_deployment`. Explicit fields in `extra` take
-precedence.
+supply `agent_version` and `agent_deployment`. Fields in `ctx.log_context_fields`
+override these defaults. Fields in `extra` take precedence over both.
 
 Every record a job writes
 carries its `room_id`, `job_id` and agent identity. On LiveKit Cloud hosting,

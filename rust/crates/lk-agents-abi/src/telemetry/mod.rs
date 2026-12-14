@@ -142,7 +142,7 @@ pub trait Recorder: Send + Sync {
 pub struct Cx {
     recorder: Option<Arc<dyn Recorder>>,
     current: Option<Current>,
-    job: Option<JobKey>,
+    job: Option<Arc<JobKey>>,
     conversation: Option<Arc<str>>,
     thread: Option<Arc<str>>,
 }
@@ -199,7 +199,7 @@ impl Cx {
     }
 
     pub fn job(&self) -> Option<&JobKey> {
-        self.job.as_ref()
+        self.job.as_deref()
     }
 
     pub fn conversation(&self) -> Option<&str> {
@@ -218,7 +218,7 @@ impl Cx {
 
     /// The same context, recording for `job`.
     pub fn with_job(mut self, job: Option<JobKey>) -> Cx {
-        self.job = job;
+        self.job = job.map(Arc::new);
         self
     }
 

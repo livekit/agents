@@ -36,6 +36,7 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
+    _core,
     llm,
     persisted,
     telemetry,
@@ -601,6 +602,9 @@ async def test_a2a_logs_and_spans_share_the_new_thread(
     from livekit.agents.log import _GlobalLogFieldsFilter
 
     agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(["ok"]))
+    telemetry.configure(
+        endpoint=collector.endpoint, metadata={"thread_id": "stale", "lk.thread_id": "stale"}
+    )
     logger = logging.getLogger("test.thread")
 
     async def handler(ctx: A2ASessionContext) -> object:
@@ -624,7 +628,34 @@ async def test_a2a_logs_and_spans_share_the_new_thread(
     for span in collector.spans.values():
         if span["name"] in ("a2a_request", "agent_run"):
             fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
-            assert fields["lk.thread_id"] == {"stringValue": thread_id}
+            assert fields["lk.thread_id"] == fields["thread_id"] == {"stringValue": thread_id}
+
+
+async def test_a2a_handler_failure_logs_keep_the_resolved_thread(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    threads: list[str] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        threads.append(ctx.thread.id)
+        raise ValueError("handler failure")
+
+    fields_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields_filter)
+    try:
+        async with a2a_door(handler) as door:
+            await door.post("/v1", json=message_send("hello"))
+        _core.flush_logs()
+    finally:
+        caplog.handler.removeFilter(fields_filter)
+
+    [thread_id] = threads
+    failures = [r for r in caplog.records if "the a2a_session handler raised" in r.getMessage()]
+    assert any("ValueError: handler failure" in r.getMessage() for r in failures)
+    assert all(getattr(r, "thread_id", None) == thread_id for r in failures)
 
 
 async def test_an_a2a_turn_continues_the_callers_trace(
@@ -891,6 +922,9 @@ async def test_job_reports_only_the_thread_returned_by_storage(
 ) -> None:
     from livekit.agents.ipc import child
 
+    telemetry.configure(
+        endpoint=collector.endpoint, metadata={"thread_id": "stale", "lk.thread_id": "stale"}
+    )
     logger = logging.getLogger("test.job_thread")
     thread_id = (await thread_storage.threads.create_thread()).thread_id
 
@@ -905,6 +939,8 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     async def entrypoint(ctx: JobContext) -> None:
         with collector.tracer.start_as_current_span("app.running"):
             logger.warning("running")
+        agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(["ok"]))
+        await TextSession(agent=agent).run("go", context=ctx.store.bind())
         ctx.shutdown("done")
 
     monkeypatch.setattr(child, "_call_thread", resolve)
@@ -913,7 +949,9 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     before, during = [r for r in caplog.records if r.name == logger.name]
     assert not hasattr(before, "thread_id")
     assert getattr(during, "thread_id", None) == (thread_id if resolved else None)
-    await collector.exported("app.resolving", "job_entrypoint", "app.running")
+    await collector.exported(
+        "app.resolving", "job_entrypoint", "app.running", "agent_run", "llm_request"
+    )
     for span in collector.spans.values():
         fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
         for key in ("lk.thread_id", "thread_id"):
