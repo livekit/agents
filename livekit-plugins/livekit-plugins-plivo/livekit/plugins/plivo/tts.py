@@ -100,7 +100,9 @@ class _TTSOptions:
         """Return the options as the fields of a request, without those that are None."""
         pcm = {"container": "raw", "encoding": "pcm_s16le", "sample_rate": self.sample_rate}
         language = self.language
-        if language and language.language != "en":  # only English takes a region
+        if language == "en":  # plivo has no plain "en", so let the model detect it
+            language = None
+        elif language and language.language != "en":  # only English takes a region
             language = LanguageCode(language.language)
         fields = {
             "model_id": self.model,
@@ -154,9 +156,9 @@ class TTS(tts.TTS):
             model (TTSModels | str): TTS model to use. Defaults to "koyal-v1".
             voice (str): ID of the voice. Defaults to Hailey, a US English voice.
             language (TTSLanguages | str | None): Language code of the text, such as "hi" or
-                "en-IN". English takes its region ("en-us" becomes "en-US"); other codes use
-                their language component. By default, the TTS model finds the language of each
-                sentence among the voice's languages.
+                "en-IN". English takes its region ("en-us" becomes "en-US"); a plain "en" is left
+                out; other codes use their language component. By default, the TTS model finds the
+                language of each sentence among the voice's languages.
             speed (float | None): Speaking rate, from 0.7 to 1.2. Defaults to 1.0.
             volume (float | None): Volume of the speech, from 0.5 to 2.0. Defaults to 1.0.
             pronunciation_dictionary_id (str | None): ID of a pronunciation dictionary. Its rules
