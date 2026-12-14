@@ -30,6 +30,7 @@ class TelemetrySpan:
         ids: SpanContext | None = None,
         job: str | None = None,
         thread: str | None = None,
+        channel: str | None = None,
     ) -> Self:
         """`parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
         job it belongs to.
@@ -76,6 +77,7 @@ def _core_telemetry_export(
     *,
     job: str | None = None,
     thread: str | None = None,
+    channel: str | None = None,
 ) -> None:
     """Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
     counted on `job`'s sessions.

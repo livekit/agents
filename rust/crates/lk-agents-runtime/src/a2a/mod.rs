@@ -34,6 +34,7 @@ use std::sync::Arc;
 /// One message's live resources while its machine runs: the partition, the open run, a kept lease,
 /// the open handler, the task it submitted.
 struct Call {
+    channel: String,
     partition_key: Partition,
     /// The request's lease owner: its receive, runs and drain carry it.
     holder: Holder,
@@ -53,6 +54,7 @@ struct Call {
 /// Dropped unanswered (the client dropped the turn, or an error ended it) it is canceled in the
 /// background, until the cancel's deadline: no task is left submitted with nobody to run it.
 struct Submitted {
+    channel: String,
     partition_key: Partition,
     task_id: String,
     /// Keeps the thread's connection open for the cancel.
@@ -69,20 +71,21 @@ impl Drop for Submitted {
         }
         let (partition_key, task_id) = (self.partition_key.clone(), self.task_id.clone());
         let open = self.open.take();
+        let channel = self.channel.clone();
         self.cancels.spawn(&*self.spawner, "a2a task cancel", async move {
             let _open = open;
-            cancel_unanswered(partition_key, task_id).await;
+            cancel_unanswered(partition_key, task_id, channel).await;
         });
     }
 }
 
 /// Cancels a task its turn left unanswered, `caller-canceled`; a terminal row stays as it is.
 /// The cancel's own resends own its retries, until its deadline.
-async fn cancel_unanswered(partition_key: Partition, task_id: String) {
+async fn cancel_unanswered(partition_key: Partition, task_id: String, channel: String) {
     let reason = Value::String(TaskReason::CallerCanceled.as_str().to_owned());
     let metadata = serde_json::Map::from_iter([(REASON_KEY.to_owned(), reason)]);
     if let Err(error) = partition_key.cancel_task(&task_id, metadata).await {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = partition_key.thread_id(), taskId = task_id.as_str(); "an unanswered task could not be canceled: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = partition_key.thread_id(), (telemetry::log_keys::CHANNEL) = channel.as_str(), taskId = task_id.as_str(); "an unanswered task could not be canceled: {error}");
     }
 }
 
@@ -251,6 +254,7 @@ impl Turn {
             request_id,
             self.thread.id().to_owned(),
             None,
+            None,
             Some(sender),
         )));
         self
@@ -290,6 +294,7 @@ impl Turn {
         let wall = self.clock.wall().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let wall = wall.as_secs_f64();
         let msg = Message::from_a2a(&message, wall, None)?;
+        let channel = msg.channel.clone();
         let task_id = task_id.unwrap_or_else(|| shortuuid("AST_"));
         let mut machine =
             TaskMachine::new(self.partition_key.clone(), msg, task_id, &self.opts, wall)
@@ -301,6 +306,7 @@ impl Turn {
         })?;
         let (checkpoint, checkpoints) = checkpoint::channel();
         let mut call = Call {
+            channel,
             partition_key,
             holder,
             run: None,
@@ -328,7 +334,7 @@ impl Turn {
                 }
                 Some(A2aTaskEffect::Finished(answer)) => {
                     if !call.managed.settled(answer.is_err()).await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id();
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), (telemetry::log_keys::CHANNEL) = call.channel.as_str();
                             "the managed text execution ended without its cleanup receipt");
                     }
                     let now = elapsed();
@@ -338,7 +344,7 @@ impl Turn {
                     }
                     drop((run, lease, submitted));
                     if !holder.wait_released(&*self.clock).await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), (telemetry::log_keys::CHANNEL) = call.channel.as_str(), partition_key = self.partition_key.as_str(); "an A2A turn ended with its lease release in flight");
                     }
                     return answer.map(|answer| machine.result(answer, self.thread.id(), now));
                 }
@@ -380,6 +386,7 @@ impl Turn {
             }
             Operation::Submit(task) => {
                 call.submitted = Some(Submitted {
+                    channel: call.channel.clone(),
                     partition_key: call.partition_key.clone(),
                     task_id: task.task_id.clone(),
                     open: Some(self.thread.keep_open("a2a task cancel")),
@@ -400,6 +407,9 @@ impl Turn {
                 self.announce_accepted(&call.partition_key, &task_id).await?
             }
             Operation::Open { run_id, task_id, channel, access, pickup } => {
+                if let Some(channel) = &channel {
+                    call.channel.clone_from(channel);
+                }
                 let options = RunOptions {
                     channel,
                     pickup,
@@ -414,7 +424,7 @@ impl Turn {
             }
             Operation::ReadWorking => Completion::Tasks(call.run()?.tasks().working().await?),
             Operation::FailOrphans { reason, failed } => {
-                self.fail_orphans(&call.partition_key, reason, failed).await?
+                self.fail_orphans(&call.partition_key, machine, reason, failed).await?
             }
             Operation::ReadPending(named) => {
                 Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
@@ -536,12 +546,13 @@ impl Turn {
     async fn fail_orphans(
         &self,
         partition_key: &Partition,
+        machine: &TaskMachine,
         reason: lk_agents_abi::storage::thread::TaskReason,
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
             partition_key.fail_orphan(&task_id, &message).await?;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), (telemetry::log_keys::CHANNEL) = machine.task_channel(&task_id).as_deref(), partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
         }
         Ok(Completion::Done)
     }
@@ -709,7 +720,10 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    return self.handler_output((*output).map_err(host_error)?);
+                    return self.handler_output(
+                        (*output).map_err(host_error)?,
+                        handler.channel.as_deref(),
+                    );
                 }
                 None => {
                     return Err(StorageError::Invalid("the handler already returned".into()));
@@ -721,10 +735,11 @@ impl Turn {
     fn handler_output(
         &self,
         output: lk_agents_abi::a2a::turn::HandlerOutput,
+        channel: Option<&str>,
     ) -> Result<HandlerEvent, StorageError> {
         let out = HandlerOutput::try_from(output)?;
         if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), (telemetry::log_keys::CHANNEL) = channel, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
         }
         Ok(HandlerEvent::Output(Box::new(out)))
     }
@@ -733,10 +748,11 @@ impl Turn {
     /// within the host teardown bound.
     async fn close_handler(&self, call: &mut Call) {
         let Some(id) = call.handler_id.take() else { return };
-        let Some(handler) = call.handlers.remove(&id) else { return };
+        let Some(mut handler) = call.handlers.remove(&id) else { return };
+        let channel = handler.channel.take();
         let deadline = self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
         if !handler.close(self.clock.as_ref(), deadline).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), partition_key = self.partition_key.as_str(); "the handler did not settle within its deadline; its host task is still running");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = self.thread.id(), (telemetry::log_keys::CHANNEL) = channel.as_deref(), partition_key = self.partition_key.as_str(); "the handler did not settle within its deadline; its host task is still running");
         }
     }
 }
@@ -863,6 +879,7 @@ mod lease_tests {
         let handler = Handler::open(host, telemetry::Cx::NONE, context(), spawner().unwrap());
         let (checkpoint, checkpoints) = checkpoint::channel();
         let mut call = Call {
+            channel: "a2a".into(),
             partition_key,
             holder,
             run: Some(Run::new(run).await.unwrap()),

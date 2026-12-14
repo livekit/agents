@@ -61,6 +61,7 @@ async def test_job_logs_carry_only_the_resolved_thread(
         handler.close()
     lines = [json.loads(line) for line in output.getvalue().splitlines() if "inside job" in line]
     [logged] = lines
+    assert logged["lk.channel"] == "voice"
     assert "thread_id" not in logged
     assert logged.get("lk.thread_id") == (thread_id if resolved else None)
     inside, outside = [r for r in caplog.records if r.name == "app"]

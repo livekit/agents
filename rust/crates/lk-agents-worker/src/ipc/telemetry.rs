@@ -128,7 +128,12 @@ pub(crate) fn start_job(
         },
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
-    let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_thread(thread);
+    let cx = tracer
+        .root()
+        .continuing(parent)
+        .with_job(Some(key.clone()))
+        .with_thread(thread)
+        .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {

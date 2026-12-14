@@ -145,6 +145,7 @@ pub struct Cx {
     job: Option<Arc<JobKey>>,
     conversation: Option<Arc<str>>,
     thread: Option<Arc<str>>,
+    channel: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,8 +159,14 @@ struct Current {
 impl Cx {
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
-    pub const NONE: Cx =
-        Cx { recorder: None, current: None, job: None, conversation: None, thread: None };
+    pub const NONE: Cx = Cx {
+        recorder: None,
+        current: None,
+        job: None,
+        conversation: None,
+        thread: None,
+        channel: None,
+    };
 
     /// A context with no current span, outside any job, recording to `recorder`.
     pub fn root(recorder: Arc<dyn Recorder>) -> Cx {
@@ -204,6 +211,15 @@ impl Cx {
 
     pub fn conversation(&self) -> Option<&str> {
         self.thread().or(self.conversation.as_deref())
+    }
+
+    pub fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
+        self.channel = channel.map(Arc::from);
+        self
     }
 
     pub fn thread(&self) -> Option<&str> {

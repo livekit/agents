@@ -59,6 +59,7 @@ pub(crate) struct LiveControl {
 
 pub(crate) struct LiveInput {
     pub output: Option<crate::agent_run::output::Target>,
+    pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
@@ -66,6 +67,7 @@ pub(crate) struct LiveInput {
 
 pub(super) struct LiveRequest {
     pub output: Option<crate::agent_run::output::Target>,
+    pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
@@ -115,7 +117,7 @@ impl Driver {
         input: LiveInput,
         effects: &mut VecDeque<SessionEffect>,
     ) {
-        let LiveInput { request, agents, updates, output } = input;
+        let LiveInput { request, agents, updates, output, cx } = input;
         let result = (|| {
             let sink = request.session_sink.as_ref().ok_or_else(|| {
                 StorageError::Invalid("a live turn requires its explicit session binding".into())
@@ -145,8 +147,10 @@ impl Driver {
         })();
         match result {
             Ok((origin, next)) => {
-                self.live_requests
-                    .insert(origin.request_id, LiveRequest { request, agents, updates, output });
+                self.live_requests.insert(
+                    origin.request_id,
+                    LiveRequest { request, agents, updates, output, cx },
+                );
                 effects.extend(next);
             }
             Err(error) => {
@@ -263,12 +267,13 @@ pub(super) fn attach(
     agents: BTreeMap<String, TextSessionAgent>,
     clock: Arc<dyn Clock>,
     output: Option<crate::agent_run::output::Target>,
+    cx: telemetry::Cx,
 ) -> Result<(runner::Updates, runner::Control), Invalid> {
     let live = port.live.as_ref().ok_or_else(|| {
         Invalid("this active conversation does not accept live endpoint turns".into())
     })?;
     let (updates, receiver) = lk_agents_net::outbox::outbox(UPDATE_QUEUE);
-    port.enqueue_live(LiveInput { request, agents, updates, output })
+    port.enqueue_live(LiveInput { request, agents, updates, output, cx })
         .map_err(|error| Invalid(error.to_string()))?;
     Ok((
         runner::Updates {

@@ -72,12 +72,15 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-def _add_thread_id(record: logging.LogRecord, fallback: str | None = None) -> None:
-    if not hasattr(record, semconv.LK_THREAD_ID):
-        from .voice.agent_run import current_thread_id
+def _add_conversation_fields(
+    record: logging.LogRecord, *, thread: str | None = None, channel: str | None = None
+) -> None:
+    from .voice.agent_run import current_channel, current_thread_id
 
-        if thread_id := current_thread_id() or fallback:
-            setattr(record, semconv.LK_THREAD_ID, thread_id)
+    if not hasattr(record, semconv.LK_THREAD_ID) and (value := current_thread_id() or thread):
+        setattr(record, semconv.LK_THREAD_ID, value)
+    if not hasattr(record, semconv.LK_CHANNEL) and (value := current_channel() or channel):
+        setattr(record, semconv.LK_CHANNEL, value)
 
 
 class _GlobalLogFieldsFilter(logging.Filter):
@@ -97,5 +100,5 @@ class _GlobalLogFieldsFilter(logging.Filter):
         for key, value in self._fields.items():
             record.__dict__.setdefault(key, value)
 
-        _add_thread_id(record)
+        _add_conversation_fields(record)
         return True

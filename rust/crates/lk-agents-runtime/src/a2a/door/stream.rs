@@ -15,6 +15,7 @@ pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
 pub struct Publisher {
     request_id: JsonRpcId,
     context: String,
+    channel: Option<String>,
     /// The task a continuation names, announced in place of its receipt.
     continuing: Option<String>,
     state: Mutex<(Publication, Option<Sender>)>,
@@ -24,11 +25,12 @@ impl Publisher {
     pub fn new(
         request_id: JsonRpcId,
         context: String,
+        channel: Option<String>,
         continuing: Option<String>,
         sender: Option<Sender>,
     ) -> Self {
         let publication = Publication::new(shortuuid("art_"));
-        Self { request_id, context, continuing, state: Mutex::new((publication, sender)) }
+        Self { request_id, context, channel, continuing, state: Mutex::new((publication, sender)) }
     }
 
     async fn emit(&self, events: Vec<StreamResponse>, task_id: &str) {
@@ -41,7 +43,7 @@ impl Publisher {
                 Delivery::Detach(failure) => {
                     let sent = sender.try_send(Ok(failure));
                     debug_assert!(sent, "the last slot is kept for the detaching error");
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.context.as_str(), taskId = task_id; "detached a slow A2A observer");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.context.as_str(), (crate::telemetry::log_keys::CHANNEL) = self.channel.as_deref(), taskId = task_id; "detached a slow A2A observer");
                     false
                 }
             };

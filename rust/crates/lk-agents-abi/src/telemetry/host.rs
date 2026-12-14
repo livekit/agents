@@ -26,6 +26,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] ids: Option<SpanContext>,
         #[host(kw, default = None)] job: Option<String>,
         #[host(kw, default = None)] thread: Option<String>,
+        #[host(kw, default = None)] channel: Option<String>,
     ) -> Self;
 
     #[host(getter)]
@@ -118,6 +119,7 @@ pub trait Telemetry {
         span: EndedSpan,
         #[host(kw, default = None)] job: Option<String>,
         #[host(kw, default = None)] thread: Option<String>,
+        #[host(kw, default = None)] channel: Option<String>,
     );
 
     /// Whether model request and response messages and judge explanations are recorded.

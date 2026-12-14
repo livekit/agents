@@ -276,6 +276,8 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
+                let channel = lk_agents_core::a2a::channel_of(&message);
+                span.set_channel(&channel);
                 let call = TurnCall { host_context, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
@@ -423,6 +425,7 @@ impl Inner {
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
+            call.span.cx().channel().map(str::to_owned),
             continuing,
             streaming.then_some(sender.clone()),
         ));

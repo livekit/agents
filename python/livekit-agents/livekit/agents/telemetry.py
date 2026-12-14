@@ -92,10 +92,10 @@ def _job_id() -> str | None:
     return job.job.id if job is not None else None
 
 
-def _current_thread_id() -> str | None:
-    from .voice.agent_run import current_thread_id
+def _current_conversation() -> tuple[str | None, str | None]:
+    from .voice.agent_run import current_channel, current_thread_id
 
-    return current_thread_id()
+    return current_thread_id(), current_channel()
 
 
 class _Span(_facades._Span):
@@ -136,6 +136,7 @@ class _Tracer(trace.Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
     ) -> trace.Span:
+        thread, channel = _current_conversation()
         core = _core.TelemetrySpan(
             name,
             self._scope,
@@ -143,7 +144,8 @@ class _Tracer(trace.Tracer):
             kind=kind,
             start_time=start_time,
             job=_job_id(),
-            thread=_current_thread_id(),
+            thread=thread,
+            channel=channel,
         )
         span = _Span(core)
         if attributes:
@@ -190,14 +192,16 @@ def _bridge() -> Any:
         def __init__(self) -> None:
             # A span can end in another task, after its job or turn has exited.
             self._owners: dict[
-                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], str | None, str | None]
+                tuple[int, int],
+                tuple[weakref.ReferenceType[trace.Span], str | None, str | None, str | None],
             ] = {}
 
         def on_start(
             self, span: trace.Span, parent_context: otel_context.Context | None = None
         ) -> None:
-            job, thread = _job_id(), _current_thread_id()
-            if job or thread:
+            job = _job_id()
+            thread, channel = _current_conversation()
+            if job or thread or channel:
                 context = span.get_span_context()
                 key = (context.trace_id, context.span_id)
 
@@ -206,15 +210,15 @@ def _bridge() -> Any:
 
                 # The SDK passes a different ReadableSpan to on_end. If the original is
                 # abandoned instead, its weak reference releases the captured identity.
-                self._owners[key] = (weakref.ref(span, discard), job, thread)
+                self._owners[key] = (weakref.ref(span, discard), job, thread, channel)
 
         def on_end(self, span: ReadableSpan) -> None:
             context = span.get_span_context()
             if context is None:
                 return
             owner = self._owners.pop((context.trace_id, context.span_id), None)
-            job, thread = owner[1:] if owner is not None else (None, None)
-            _core._core_telemetry_export(span, job=job, thread=thread)
+            job, thread, channel = owner[1:] if owner is not None else (None, None, None)
+            _core._core_telemetry_export(span, job=job, thread=thread, channel=channel)
 
         def shutdown(self) -> None:
             self._owners.clear()

@@ -186,7 +186,7 @@ fn host_items(
         // A host that keeps no objects (a simulation's) has no history to read.
         Ok(_) => Vec::new(),
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread, error = error.to_string().as_str(); "the host made no history items");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread, (crate::telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, error = error.to_string().as_str(); "the host made no history items");
             Vec::new()
         }
     }

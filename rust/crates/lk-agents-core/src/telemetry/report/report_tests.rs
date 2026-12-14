@@ -136,7 +136,7 @@ fn json_of(v: &Otlp) -> Value {
     }
 }
 
-fn attrs(r: &LogRecord) -> Value {
+fn report_fields(r: &LogRecord) -> Value {
     Value::Object(r.attributes.iter().map(|(k, v)| (k.to_string(), json_of(v))).collect())
 }
 
@@ -153,7 +153,7 @@ fn report_logs_use_the_primary_sessions_resolved_thread() {
         let logs = records(&report(), &RecordingOptions::default(), thread);
         assert!(!logs.is_empty());
         for log in logs {
-            let fields = attrs(&log);
+            let fields = report_fields(&log);
             assert_eq!(fields.get("lk.thread_id").and_then(Value::as_str), thread);
             assert!(fields.get("thread_id").is_none());
         }
@@ -163,6 +163,12 @@ fn report_logs_use_the_primary_sessions_resolved_thread() {
 // Catches: a record's scope, body, order, timestamp or attribute shape drifting from 1.8.10's.
 #[test]
 fn records_match_the_1_8_10_shapes() {
+    fn attrs(record: &LogRecord) -> Value {
+        let mut fields = report_fields(record);
+        assert_eq!(fields.as_object_mut().unwrap().remove("lk.channel"), Some(json!("voice")));
+        fields
+    }
+
     let records = records(&report(), &RecordingOptions::default(), None);
     let expected: Vec<(String, String)> = [
         ("chat_history", "session report"),

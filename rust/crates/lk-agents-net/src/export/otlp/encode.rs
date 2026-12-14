@@ -19,12 +19,12 @@ use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 
 use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
-/// A record's resolved thread takes precedence over the job fallback. Other job fields
-/// are authoritative. Application metadata and host attributes cannot set thread keys.
+/// A record's conversation fields take precedence over the job fallback. Other job fields
+/// are authoritative. Application metadata and host attributes cannot set conversation keys.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
-            Some(_) if common::ThreadIdentity::is_key(key.as_ref()) => {}
+            Some(_) if common::ConversationIdentity::is_key(key.as_ref()) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }
@@ -49,7 +49,7 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
 pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    common::ThreadIdentity::new(job.thread_id.as_deref()).write(&mut out);
+    common::ConversationIdentity::voice(job.thread_id.as_deref()).write(&mut out);
     out
 }
 

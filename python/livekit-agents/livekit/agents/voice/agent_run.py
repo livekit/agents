@@ -116,6 +116,7 @@ class RunHooks:
     on_token: Callable[[str], Awaitable[None]] | None = None
     thread: Thread | None = None
     task_id: str | None = None
+    channel: str | None = None
     store: ContextStore | None = None
     delegated: bool = False
     interrupted: bool = False
@@ -144,6 +145,21 @@ def current_thread_id() -> str | None:
         return binding.caller_thread_id
     job = get_job_context(required=False)
     return job.thread.id if job is not None and job.thread is not None else None
+
+
+def current_channel() -> str | None:
+    """The active call or the resolved channel of the incoming A2A message."""
+    from ..job import get_job_context
+
+    binding = _BindingContextVar.get(None)
+    if isinstance(binding, _VoiceBinding):
+        return "voice"
+    if isinstance(binding, _TextRun):
+        return binding.channel
+    hooks = _run_hooks.get()
+    if hooks is not None:
+        return hooks.channel
+    return "voice" if get_job_context(required=False) is not None else None
 
 
 def door_hooks() -> RunHooks | None:
@@ -179,6 +195,7 @@ class _TextRun(Generic[Context_T]):
         self.context = context
         self.hooks = hooks
         self.caller_thread_id = current_thread_id()
+        self.channel = current_channel()
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options

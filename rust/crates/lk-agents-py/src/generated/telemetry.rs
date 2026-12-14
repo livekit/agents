@@ -54,7 +54,7 @@ impl TelemetrySpan {
     /// `parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
     /// job it belongs to.
     #[new]
-    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, job = None, thread = None))]
+    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, job = None, thread = None, channel = None))]
     fn new(
         py: Python<'_>,
         name: ::std::string::String,
@@ -66,6 +66,7 @@ impl TelemetrySpan {
         ids: Option<Bound<'_, PyAny>>,
         job: ::std::option::Option<::std::string::String>,
         thread: ::std::option::Option<::std::string::String>,
+        channel: ::std::option::Option<::std::string::String>,
     ) -> PyResult<TelemetrySpan> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
@@ -80,7 +81,7 @@ impl TelemetrySpan {
             .transpose()?;
         let out = py.detach(|| {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::new(
-                &env, name, scope, parent, kind, start_time, ids, job, thread,
+                &env, name, scope, parent, kind, start_time, ids, job, thread, channel,
             )
         });
         ::pyo3::PyResult::Ok(TelemetrySpan(::std::sync::Arc::new(out)))
@@ -260,17 +261,18 @@ pub fn configure(
 /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
 /// counted on `job`'s sessions.
 #[pyfunction]
-#[pyo3(signature = (span, *, job = None, thread = None))]
+#[pyo3(signature = (span, *, job = None, thread = None, channel = None))]
 pub fn _core_telemetry_export(
     py: Python<'_>,
     span: Bound<'_, PyAny>,
     job: ::std::option::Option<::std::string::String>,
     thread: ::std::option::Option<::std::string::String>,
+    channel: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
     let span = crate::generated::records::telemetry::ended_span_from_py(span.as_any())?;
     py.detach(|| {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_export(
-            span, job, thread,
+            span, job, thread, channel,
         )
     });
     Ok(())

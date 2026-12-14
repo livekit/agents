@@ -898,7 +898,7 @@ impl VoiceSession {
                         )
                         .await.is_err()
                     {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "end-of-turn detector cleanup timed out");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "end-of-turn detector cleanup timed out");
                     }
                     if let Some(remote) = remote {
                         remote.aclose().await;
@@ -907,7 +907,7 @@ impl VoiceSession {
                     if let Some(hooks) = &hooks
                         && let Err(error) = hooks.toolset_scopes().release(None).await
                     {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(); "the session toolsets could not close: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (telemetry::log_keys::THREAD_ID) = thread.as_deref(), (telemetry::log_keys::CHANNEL) = crate::telemetry::VOICE_CHANNEL; "the session toolsets could not close: {error}");
                     }
                 })
                 .await;

@@ -152,10 +152,10 @@ impl TelemetryModule {
     pub fn _current<'py>(obj: &Bound<'py, impl pyo3::PyTypeInfo>) -> PyResult<Bound<'py, PyAny>> {
         obj.as_any().getattr("_current")
     }
-    pub fn _current_thread_id<'py>(
+    pub fn _current_conversation<'py>(
         obj: &Bound<'py, impl pyo3::PyTypeInfo>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        obj.as_any().getattr("_current_thread_id")
+        obj.as_any().getattr("_current_conversation")
     }
 }
 

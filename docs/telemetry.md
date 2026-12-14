@@ -43,8 +43,14 @@ telemetry.configure(
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
 
 After storage resolves a thread, the SDK adds `lk.thread_id` to structured logs,
-spans, session report logs, and Cloud metrics. It ignores `lk.thread_id` and
-`thread_id` in process metadata and application span attributes.
+spans, session report logs, and Cloud metrics. These signals can also carry
+`lk.channel`, even when there is no thread. Calls use `voice`. A2A requests use
+the [resolved message channel](channels.md). Delegation takes precedence, and
+the default is `a2a`. Nested runs inherit the active channel. Standalone text
+runs omit it.
+
+The SDK ignores `lk.channel`, `lk.thread_id`, and `thread_id` in process metadata
+and application span attributes. Application metrics and Prometheus omit these labels.
 
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier

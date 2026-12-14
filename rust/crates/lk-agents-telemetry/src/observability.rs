@@ -303,6 +303,11 @@ impl<D: SpanDecl> ScopedSpan<D> {
         self.cx = self.cx.clone().with_thread(Some(thread));
     }
 
+    /// A request's channel is known once its message has been decoded.
+    pub fn set_channel(&mut self, channel: &str) {
+        self.cx = self.cx.clone().with_channel(Some(channel));
+    }
+
     /// Ends the span; `None`: dropped without `end`, cancelled.
     fn finish(&self, outcome: Option<&dyn SpanEnd<D>>) {
         let Some(mut open) = self.open.lock().take() else { return };
@@ -325,7 +330,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
-            thread: common::ThreadIdentity::new(self.cx.thread()),
+            conversation: common::ConversationIdentity::new(self.cx.thread(), self.cx.channel()),
             conversation_id: self.cx.conversation().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),

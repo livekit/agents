@@ -80,7 +80,7 @@ impl RunStream {
     pub(crate) fn bind(
         &self,
         resources: Arc<RunResources>,
-        build: impl FnOnce(Option<&str>) -> Result<Box<dyn Input>, Invalid>,
+        build: impl FnOnce(crate::telemetry::Cx) -> Result<Box<dyn Input>, Invalid>,
     ) -> Result<(), Invalid> {
         let spawner = (self.0.env.spawner)().map_err(|e| Invalid(e.to_string()))?;
         self.0.policy.lock().attach().map_err(|e| Invalid(e.to_string()))?;
@@ -89,7 +89,16 @@ impl RunStream {
         let input = resources
             .telemetry_thread()
             .map_err(|error| Invalid(error.to_string()))
-            .and_then(|thread| build(thread.as_deref()));
+            .and_then(|thread| {
+                build(
+                    self.0
+                        .env
+                        .tracer
+                        .root()
+                        .with_thread(thread.as_deref())
+                        .with_channel(resources.channel()),
+                )
+            });
         match input {
             Ok(input) => {
                 let usage = input.usage();
@@ -110,6 +119,10 @@ impl RunStream {
 impl Inner {
     fn telemetry_thread(&self) -> Option<String> {
         self.resources.get()?.telemetry_thread().ok().flatten()
+    }
+
+    fn channel(&self) -> Option<&str> {
+        self.resources.get()?.channel()
     }
 
     fn fail_outputs(&self) {
@@ -143,7 +156,7 @@ impl Inner {
                     inner.env.clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                 let closed = source.close(deadline).await;
                 if !matches!(closed, lk_agents_abi::Closed::Clean) {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = inner.telemetry_thread().as_deref(); "the run's source cleanup missed its deadline: {closed:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = inner.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = inner.channel(); "the run's source cleanup missed its deadline: {closed:?}");
                 }
             }
             let cleanup = match inner.resources.get() {
@@ -245,7 +258,7 @@ impl Inner {
                     }
                 }
                 Ok(Some(Message::Incomplete(pending))) => {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(); "the run's cleanup missed its deadline: {pending:?}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = self.telemetry_thread().as_deref(), (crate::telemetry::log_keys::CHANNEL) = self.channel(); "the run's cleanup missed its deadline: {pending:?}");
                 }
                 other => {
                     drop(input);
@@ -355,10 +368,11 @@ impl stream::RunStream for RunStream {
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
         let thread = self.0.telemetry_thread();
+        let channel = self.0.channel().map(str::to_owned);
         let closing = <Self as stream::RunStream>::aclose(self);
         Box::pin(async move {
             if let Err(error) = closing.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread.as_deref(); "the failed stream could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (crate::telemetry::log_keys::THREAD_ID) = thread.as_deref(), (crate::telemetry::log_keys::CHANNEL) = channel.as_deref(); "the failed stream could not close: {error}");
             }
         })
     }

@@ -130,6 +130,7 @@ class _JobProc:
             self._job_ctx._thread = await _call_thread(
                 self._args.storage, job.info.job, partition_key=self._args.partition_key
             )
+        self.log_fields[semconv.LK_CHANNEL] = "voice"
         thread = self._job_ctx.thread
         if thread is not None:
             self.log_fields[semconv.LK_THREAD_ID] = thread.id

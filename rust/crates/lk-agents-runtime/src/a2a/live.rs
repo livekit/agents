@@ -164,7 +164,10 @@ impl Turn {
             }
             Some(Read::Output(output)) => {
                 let event = match *output {
-                    Ok(output) => self.handler_output(output)?,
+                    Ok(output) => self.handler_output(
+                        output,
+                        call.handlers.get(&id).and_then(|handler| handler.channel.as_deref()),
+                    )?,
                     Err(error) => HandlerEvent::Output(Box::new(
                         lk_agents_core::a2a::live_handler_error(error)?,
                     )),

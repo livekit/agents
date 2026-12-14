@@ -46,6 +46,7 @@ impl HostSpan {
         ids: Option<SpanContext>,
         job: Option<String>,
         thread: Option<String>,
+        channel: Option<String>,
     ) -> Self {
         let parent = parent.and_then(SpanContext::valid);
         let context = match ids.and_then(SpanContext::valid) {
@@ -53,7 +54,8 @@ impl HostSpan {
             None => tracer.root().continuing(parent).child_context(),
         };
         let mut attributes = KeyValues::new();
-        common::ThreadIdentity::new(thread.as_deref()).write(&mut attributes);
+        common::ConversationIdentity::new(thread.as_deref(), channel.as_deref())
+            .write(&mut attributes);
         let open = Open {
             name,
             scope,
@@ -69,7 +71,13 @@ impl HostSpan {
 }
 
 /// Records a span the application's OpenTelemetry SDK ended, as its host span would have.
-pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>, thread: Option<String>) {
+pub fn record_ended(
+    tracer: Tracer,
+    span: EndedSpan,
+    job: Option<String>,
+    thread: Option<String>,
+    channel: Option<String>,
+) {
     let Some(ids) = span.context else { return };
     let host = HostSpan::open(
         tracer,
@@ -81,6 +89,7 @@ pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>, thread
         Some(ids),
         job,
         thread,
+        channel,
     );
     for (key, value) in span.attributes {
         host.set_attribute(key, value);
@@ -105,8 +114,20 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
         ids: Option<SpanContext>,
         job: Option<String>,
         thread: Option<String>,
+        channel: Option<String>,
     ) -> Self {
-        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, job, thread)
+        HostSpan::open(
+            env.tracer.clone(),
+            name,
+            scope,
+            parent,
+            kind,
+            start_time,
+            ids,
+            job,
+            thread,
+            channel,
+        )
     }
 
     fn context(&self) -> SpanContext {
@@ -118,7 +139,7 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     }
 
     fn set_attribute(&self, key: String, value: Value) {
-        if common::ThreadIdentity::is_key(&key) {
+        if common::ConversationIdentity::is_key(&key) {
             return;
         }
         let Some(value) = json(&value) else { return };
