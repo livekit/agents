@@ -59,7 +59,7 @@ from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_llm import FakeLLM
-from .fake_realtime import FakeRealtimeModel
+from .fake_realtime import FakeRealtimeModel, fake_capabilities
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -3041,3 +3041,22 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
     assert session.input.audio is audio_input
+
+
+async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+
+    async with AgentSession(llm=model) as session:
+        await session.start(Agent(instructions="test"))
+        model.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_close",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+    user_lines = [
+        item.text_content
+        for item in session.history.items
+        if item.type == "message" and item.role == "user"
+    ]
+    assert user_lines == ["thank you, take care"]

@@ -69,6 +69,11 @@ _FORWARDED_EVENTS: tuple[EventTypes, ...] = (
     "remote_item_added",
 )
 
+_EVENTS_REPORTED_WHILE_CLOSING: tuple[EventTypes, ...] = (
+    "metrics_collected",
+    "input_audio_transcription_completed",
+)
+
 
 def _merge_capabilities(models: list[RealtimeModel]) -> RealtimeCapabilities:
     first = models[0].capabilities
@@ -228,13 +233,13 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
 
     async def _close_child(self, child: RealtimeSession) -> None:
         self._unbind(child)
-        # a child can report usage (session duration) as it closes, so keep metrics attached
-        metrics_forwarder = self._forwarders["metrics_collected"]
-        child.on("metrics_collected", metrics_forwarder)
+        for event in _EVENTS_REPORTED_WHILE_CLOSING:
+            child.on(event, self._forwarders[event])
         try:
             await child.aclose()
         finally:
-            child.off("metrics_collected", metrics_forwarder)
+            for event in _EVENTS_REPORTED_WHILE_CLOSING:
+                child.off(event, self._forwarders[event])
 
     def on(
         self,

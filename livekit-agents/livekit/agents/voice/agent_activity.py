@@ -1690,10 +1690,6 @@ class AgentActivity(RecognitionHooks):
             rt_session.off("generation_created", self._on_generation_created)
             rt_session.off("input_speech_started", self._on_input_speech_started)
             rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
-            rt_session.off(
-                "input_audio_transcription_completed",
-                self._on_input_audio_transcription_completed,
-            )
             rt_session.off("remote_item_added", self._on_remote_item_added)
             rt_session.off("error", self._on_error)
             rt_session.off("delegation_created", self._on_delegation_created)
@@ -1739,6 +1735,10 @@ class AgentActivity(RecognitionHooks):
                 # after the close, so the final usage reported while closing is still counted
                 rt_session.off("metrics_collected", self._on_metrics_collected)
                 rt_session.off("_delegated_response", self._on_delegated_response)
+                rt_session.off(
+                    "input_audio_transcription_completed",
+                    self._on_input_audio_transcription_completed,
+                )
                 # the session closed under a delegation still in flight
                 for span in self._delegation_spans.values():
                     gen_ai_telemetry.set_error_type(span, "session_closed")
