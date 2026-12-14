@@ -41,6 +41,7 @@ from livekit.agents.llm import (
     FunctionToolCall,
     InputTranscriptionCompleted,
     RawFunctionTool,
+    RealtimeModelFallbackAdapter,
     ToolFlag,
     Toolset,
     ToolsetError,
@@ -3043,6 +3044,14 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
     assert session.input.audio is audio_input
 
 
+def _user_lines(chat_ctx: ChatContext) -> list[str | None]:
+    return [
+        item.text_content
+        for item in chat_ctx.items
+        if item.type == "message" and item.role == "user"
+    ]
+
+
 async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history() -> None:
     model = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
 
@@ -3054,9 +3063,23 @@ async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history(
             is_final=True,
         )
 
-    user_lines = [
-        item.text_content
-        for item in session.history.items
-        if item.type == "message" and item.role == "user"
-    ]
-    assert user_lines == ["thank you, take care"]
+    assert _user_lines(session.history) == ["thank you, take care"]
+
+
+async def test_a_turn_still_open_when_the_model_is_swapped_reaches_the_next_model() -> None:
+    primary = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    backup = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+
+    async with AgentSession(llm=adapter) as session:
+        await session.start(Agent(instructions="test"))
+        primary.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_swap",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+        await adapter.restart_session(switch_model=True)
+
+        assert _user_lines(session.history) == ["thank you, take care"]
+        assert _user_lines(backup.active_session.chat_ctx) == ["thank you, take care"]
