@@ -33,6 +33,7 @@ from livekit.agents.llm import (
     ToolChoice,
     utils as llm_utils,
 )
+from livekit.agents.llm._provider_format.utils import convert_mid_conversation_instructions
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -61,10 +62,12 @@ from .models import (
     SambaNovaChatModels,
     TelnyxChatModels,
     TogetherChatModels,
+    VLMRunChatModels,
     XAIChatModels,
     _supports_reasoning_effort,
 )
 from .utils import AsyncAzureADTokenProvider
+from .version import __version__
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
 
@@ -1031,6 +1034,59 @@ class LLM(llm.LLM):
             top_p=top_p,
         )
 
+    @staticmethod
+    def with_vlmrun(
+        *,
+        model: str | VLMRunChatModels = "qwen/qwen3.8-27b",
+        api_key: str | None = None,
+        base_url: str = "https://gateway.vlm.run/openai",
+        client: openai.AsyncClient | None = None,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of a VLM Run gateway LLM.
+
+        The VLM Run gateway serves vision-language models through an OpenAI-compatible
+        Chat Completions API. Images in the chat context, including ``rtc.VideoFrame`` camera
+        frames, are sent to the model.
+
+        ``api_key`` must be set to your VLM Run API key, either using the argument or by setting
+        the ``VLMRUN_API_KEY`` environment variable.
+
+        Requests time out after 70 s by default, because the gateway allows a model up to 60 s
+        to its first token. Pass ``conn_options`` to ``chat()``, or
+        ``AgentSession(conn_options=...)``, to change it. Tool calling works on
+        ``qwen/qwen3.8-27b`` and the hosted models, not on ``qwen/qwen3.5-0.8b`` or Gemma.
+
+        For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.RealtimeModel``.
+        """
+
+        api_key = api_key or os.environ.get("VLMRUN_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY environment variable"  # noqa: E501
+            )
+
+        return _VLMRunLLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            temperature=temperature,
+            top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            max_completion_tokens=max_completion_tokens,
+            extra_body=extra_body,
+            extra_headers={"X-VLMRun-Client": f"livekit-agents/{__version__}"},
+            _strict_tool_schema=False,
+        )
+
     def chat(
         self,
         *,
@@ -1194,3 +1250,55 @@ class LLMStream(_LLMStream):
                 retryable=False,
             )
         await super()._run()
+
+
+# The gateway allows a model up to 60 s to its first token
+# (https://docs.vlm.run/gateway/error-codes), past the framework's 10 s default.
+_VLMRUN_CONN_OPTIONS = APIConnectOptions(timeout=70.0)
+
+
+class _VLMRunLLM(LLM):
+    """``LLM.with_vlmrun()``: the gateway's chat models reject two shapes the agent sends.
+
+    A system message anywhere but first fails with "System message must be at the beginning",
+    and a request with no user message with "No user query found in messages".
+    ``generate_reply(instructions=...)`` produces both. Later instructions become inline user
+    turns where they fall, and "(empty)" is added as the first user turn when there is none, as
+    the anthropic and aws formats do.
+    """
+
+    def chat(
+        self,
+        *,
+        chat_ctx: ChatContext,
+        tools: list[llm.Tool] | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        response_format: NotGivenOr[
+            completion_create_params.ResponseFormat | type[llm_utils.ResponseFormatT]
+        ] = NOT_GIVEN,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLMStream:
+        shaped = convert_mid_conversation_instructions(chat_ctx)
+        if not any(item.type == "message" and item.role == "user" for item in shaped.items):
+            first = shaped.items[0] if shaped.items else None
+            after_system = first is not None and first.type == "message" and first.role == "system"
+            shaped.items.insert(
+                1 if after_system else 0, llm.ChatMessage(role="user", content=["(empty)"])
+            )
+        return super().chat(
+            chat_ctx=shaped,
+            tools=tools,
+            # identity, not equality: an AgentSession passes the framework's default object,
+            # and an explicit APIConnectOptions() is kept
+            conn_options=(
+                _VLMRUN_CONN_OPTIONS
+                if conn_options is DEFAULT_API_CONNECT_OPTIONS
+                else conn_options
+            ),
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            extra_kwargs=extra_kwargs,
+        )

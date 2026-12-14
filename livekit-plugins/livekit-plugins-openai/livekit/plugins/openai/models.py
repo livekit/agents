@@ -270,6 +270,25 @@ XAIChatModels = Literal[
     "grok-2-1212",
 ]
 
+# Chat models on the VLM Run gateway (GET https://gateway.vlm.run/openai/models, task "chat")
+VLMRunChatModels = Literal[
+    "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b",
+    "qwen/qwen3.5-0.8b",
+    "google/gemma4-26b-a4b-it",
+    "google/diffusiongemma-26b-a4b-it",
+    "thinkingmachines/inkling-2-mini",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3.7-flash",
+    "google/gemini-3.8-flash",
+    "google/gemini-4-argon",
+    "google/gemini-4-carbon",
+    "moonshotai/kimi-k3",
+    "minimax/minimax-m3",
+    "meta/muse-glimmer-30b",
+    "meta/muse-spark-1.2",
+]
+
 SambaNovaChatModels = Literal[
     "DeepSeek-R1-0528",
     "DeepSeek-V3-0324",
