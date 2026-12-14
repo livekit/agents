@@ -3370,7 +3370,9 @@ class AgentActivity(RecognitionHooks):
             guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
         )
         self._user_turn_completed_atask = self._create_speech_task(
-            self._user_turn_completed_task(old_task, info, turn_hooks, eager_evaluations),
+            self._user_turn_completed_task(
+                old_task, info, turn_hooks, eager_evaluations, self._preemptive_generation
+            ),
             name="AgentActivity._user_turn_completed_task",
         )
         if turn_hooks is not None:
@@ -3388,11 +3390,14 @@ class AgentActivity(RecognitionHooks):
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        turn_preemptive: _PreemptiveGeneration | None = None,
     ) -> None:
         if eager_evaluations is None:
             eager_evaluations = {}
         try:
-            await self._user_turn_completed_impl(old_task, info, turn_hooks, eager_evaluations)
+            await self._user_turn_completed_impl(
+                old_task, info, turn_hooks, eager_evaluations, turn_preemptive
+            )
         finally:
             # eager evaluations the checks didn't reuse, or the turn returned before them
             for eager in eager_evaluations.values():
@@ -3416,6 +3421,7 @@ class AgentActivity(RecognitionHooks):
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        turn_preemptive: _PreemptiveGeneration | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3520,7 +3526,11 @@ class AgentActivity(RecognitionHooks):
                 )
             except StopResponse:
                 hook_span.add_event("stop_response")
-                return  # ignore this turn
+                if turn_preemptive is not None and self._preemptive_generation is turn_preemptive:
+                    # A newer turn may already have a retry in _refused_preemptive_info.
+                    self._preemptive_generation = None
+                    turn_preemptive.speech_handle._cancel()
+                return
             except Exception as e:
                 # the message may quote the transcript: honour the session's redaction too
                 trace_utils.record_exception(

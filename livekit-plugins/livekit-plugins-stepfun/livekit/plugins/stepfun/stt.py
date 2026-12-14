@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
-import numpy as np
 
 from livekit import rtc
 from livekit.agents import (
@@ -489,7 +488,12 @@ class SpeechStream(stt.RecognizeStream):
         opts: _STTOptions,
         conn_options: APIConnectOptions,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.sample_rate,
+            num_channels=NUM_CHANNELS,
+        )
 
         self._stt_impl = stt
         self._opts = opts  # already replace()d in STT.stream(); this is a snapshot
@@ -521,20 +525,6 @@ class SpeechStream(stt.RecognizeStream):
 
         self._audio_duration = 0.0
         self._pending_tokens = (0, 0)
-
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        # The wire format is mono. Normalize channels before the base class
-        # resamples, since its resampler also expects mono input.
-        if frame.num_channels != NUM_CHANNELS:
-            samples = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
-            mono = samples.mean(axis=1).astype(np.int16)
-            frame = rtc.AudioFrame(
-                data=mono.tobytes(),
-                sample_rate=frame.sample_rate,
-                num_channels=NUM_CHANNELS,
-                samples_per_channel=frame.samples_per_channel,
-            )
-        super().push_frame(frame)
 
     # -- main loop ---------------------------------------------------------
 
