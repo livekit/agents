@@ -52,6 +52,9 @@ class _TTSStatus:
     needs_resampling: bool
     # user attempts in flight; only their notices are forwarded (a probe's audio is discarded)
     serving: int = 0
+    # the latest user attempt that selected this instance and has not failed (sticky routing);
+    # shared by the synthesize and stream paths
+    selection_id: int = 0
 
 
 @dataclass
@@ -73,6 +76,7 @@ class FallbackAdapter(
         *,
         max_retry_per_tts: int = 2,
         sample_rate: int | None = None,
+        sticky: bool = False,
     ) -> None:
         """
         Initialize a FallbackAdapter that manages multiple TTS instances.
@@ -81,6 +85,9 @@ class FallbackAdapter(
             tts (list[TTS]): A list of TTS instances to use for fallback.
             max_retry_per_tts (int, optional): Maximum number of retries per TTS instance. Defaults to 2.
             sample_rate (int | None, optional): Desired sample rate for the synthesized audio. If None, uses the maximum sample rate among the TTS instances.
+            sticky (bool, optional): Keep using the current TTS until it fails, even if a
+                higher-priority TTS recovers. On failure, try the remaining TTS instances in the
+                given order. Defaults to False.
 
         Raises:
             ValueError: If less than one TTS instance is provided.
@@ -109,6 +116,8 @@ class FallbackAdapter(
 
         self._tts_instances = tts
         self._max_retry_per_tts = max_retry_per_tts
+        self._sticky = sticky
+        self._attempt_id = 0
         self._closed = False
 
         # the instance that most recently served a request; used to label metrics & traces
@@ -142,14 +151,27 @@ class FallbackAdapter(
             self._fallback_forwarders.append(forwarder)
             t.on("fallback_activated", forwarder)
 
+    def _tts_order(self) -> list[int]:
+        """The order a request tries the instances in: the given order, or with ``sticky`` the
+        most recently selected available instance first, then the rest in the given order."""
+        order = list(range(len(self._tts_instances)))
+        if self._sticky:
+            selected = max(
+                order,
+                key=lambda i: self._status[i].selection_id if self._status[i].available else 0,
+            )
+            order.remove(selected)
+            order.insert(0, selected)
+        return order
+
     def _next_instance(self) -> TTS:
-        """The instance the next request goes to first: the first one marked available, or
-        the primary once all are down (they are then all retried, primary first). A failed
-        instance's recovery task flips it back to available, so a recovered primary is
-        reported again before it has served."""
-        for instance, status in zip(self._tts_instances, self._status, strict=True):
-            if status.available:
-                return instance
+        """The first available instance in request order, or the primary if all are down
+        (they are then all retried, primary first). Without ``sticky``, a failed instance's
+        recovery task flips it back to available, so a recovered primary is reported again
+        before it has served."""
+        for i in self._tts_order():
+            if self._status[i].available:
+                return self._tts_instances[i]
         return self._tts_instances[0]
 
     @property
@@ -182,6 +204,17 @@ class FallbackAdapter(
     def prewarm(self) -> None:
         if self._tts_instances:
             self._tts_instances[0].prewarm()
+
+    def _on_attempt_succeeded(self, tts: TTS, status: _TTSStatus, attempt_id: int) -> None:
+        # Restore this selection after concurrent failures without outranking a newer
+        # selection that has not failed.
+        status.selection_id = max(status.selection_id, attempt_id)
+        if self._sticky and not status.available:
+            status.available = True
+            self.emit(
+                "tts_availability_changed",
+                AvailabilityChangedEvent(tts=tts, available=True),
+            )
 
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
         self.emit("metrics_collected", *args, **kwargs)
@@ -338,10 +371,14 @@ class FallbackChunkedStream(ChunkedStream):
             mime_type="audio/pcm",
         )
 
-        for i, tts in enumerate(self._tts._tts_instances):
+        for i in self._tts._tts_order():
+            tts = self._tts._tts_instances[i]
             tts_status = self._tts._status[i]
             if tts_status.available or all_failed:
                 tts_status.serving += 1
+                self._tts._attempt_id += 1
+                attempt_id = self._tts._attempt_id
+                tts_status.selection_id = attempt_id
                 try:
                     resampler = (
                         rtc.AudioResampler(
@@ -366,9 +403,11 @@ class FallbackChunkedStream(ChunkedStream):
                         for rf in resampler.flush():
                             output_emitter.push_frame(rf)
 
+                    self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                     _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
                     return
                 except Exception:  # exceptions already logged inside _try_synthesize
+                    tts_status.selection_id = 0
                     if tts_status.available:
                         tts_status.available = False
                         self._tts.emit(
@@ -529,10 +568,14 @@ class FallbackSynthesizeStream(SynthesizeStream):
         pending_recovery: list[TTS] = []
 
         try:
-            for i, tts in enumerate(self._fallback_adapter._tts_instances):
+            for i in self._fallback_adapter._tts_order():
+                tts = self._fallback_adapter._tts_instances[i]
                 tts_status = self._fallback_adapter._status[i]
                 if tts_status.available or all_failed:
                     tts_status.serving += 1
+                    self._fallback_adapter._attempt_id += 1
+                    attempt_id = self._fallback_adapter._attempt_id
+                    tts_status.selection_id = attempt_id
                     try:
                         new_input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
 
@@ -577,9 +620,11 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             else:
                                 output_emitter.push_frame(synthesized_audio.frame)
 
+                        self._fallback_adapter._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
                         return
                     except Exception:
+                        tts_status.selection_id = 0
                         if tts_status.available:
                             tts_status.available = False
                             self._tts.emit(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -97,9 +98,10 @@ class _NotifyingTTS(FakeTTS):
         return super().synthesize(text, conn_options=conn_options)
 
 
-async def test_forwards_fallback_activated_only_for_served_requests() -> None:
+@pytest.mark.parametrize("sticky", [False, True])
+async def test_forwards_fallback_activated_only_for_served_requests(sticky: bool) -> None:
     source = _NotifyingTTS(fake_audio_duration=1.0)
-    fallback_adapter = FallbackAdapter([source])
+    fallback_adapter = FallbackAdapter([source], sticky=sticky)
     events: list[object] = []
     fallback_adapter.on("fallback_activated", events.append)
 
@@ -992,3 +994,471 @@ async def test_session_speaks_reply_once_after_tts_outage() -> None:
     assert [e.recoverable for e in errors] == [True]  # the adapter's stream was retried once
     played = [ev.playback_position for ev in playback_finished_events]
     assert played == pytest.approx([len(_REPLY) * _SECONDS_PER_CHAR], abs=0.1)
+
+
+# sticky routing: each scripted instance answers request n (user attempts and recovery probes
+# alike, in arrival order) with responses[n]: "ok" (audio tagged with the instance), "partial"
+# (some audio, then a failure) or an exception; once the script runs out it answers "ok"
+
+_Response = str | Exception
+
+
+_TAGS = {"primary": 1000, "fallback": 2000, "middle": 3000, "last": 4000}
+
+
+class _ScriptedTTS(_NamedTTS):
+    def __init__(self, name: str, responses: list[_Response]) -> None:
+        super().__init__(model=name, provider=f"{name}-provider")
+        # the sample value of this instance's audio, so a test can tell who spoke
+        self.tag = _TAGS[name]
+        self.responses = deque(responses)
+        self.requests = 0
+        # set: the next request holds after its first audio until the event is set
+        self.finish: asyncio.Event | None = None
+
+    def _next_response(self) -> tuple[_Response, asyncio.Event | None]:
+        self.requests += 1
+        return (self.responses.popleft() if self.responses else "ok"), self.finish
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeChunkedStream:
+        response, finish = self._next_response()
+        return _ScriptedChunkedStream(
+            tts=self, input_text=text, conn_options=conn_options, response=response, finish=finish
+        )
+
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeSynthesizeStream:
+        response, finish = self._next_response()
+        return _ScriptedSynthesizeStream(
+            tts=self, conn_options=conn_options, response=response, finish=finish
+        )
+
+
+async def _play_script(
+    tts_impl: _ScriptedTTS,
+    output_emitter: AudioEmitter,
+    response: _Response,
+    finish: asyncio.Event | None,
+) -> None:
+    if isinstance(response, Exception):
+        raise response
+    samples = np.full(tts_impl.sample_rate // 100, tts_impl.tag, dtype=np.int16).tobytes()
+    for _ in range(100):  # 1 s, in 10 ms chunks
+        output_emitter.push(samples)
+        await asyncio.sleep(0)
+    if response == "partial":
+        raise APIConnectionError(f"{tts_impl.model} failed after audio")
+    if finish is not None:
+        await finish.wait()
+
+
+class _ScriptedChunkedStream(FakeChunkedStream):
+    def __init__(self, *, response: _Response, finish: asyncio.Event | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._response = response
+        self._finish = finish
+
+    async def _run(self, output_emitter: AudioEmitter) -> None:
+        assert isinstance(self._tts, _ScriptedTTS)
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._tts.sample_rate,
+            num_channels=self._tts.num_channels,
+            mime_type="audio/pcm",
+        )
+        await _play_script(self._tts, output_emitter, self._response, self._finish)
+        output_emitter.flush()
+
+
+class _ScriptedSynthesizeStream(FakeSynthesizeStream):
+    def __init__(self, *, response: _Response, finish: asyncio.Event | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._response = response
+        self._finish = finish
+
+    async def _run(self, output_emitter: AudioEmitter) -> None:
+        assert isinstance(self._tts, _ScriptedTTS)
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._tts.sample_rate,
+            num_channels=self._tts.num_channels,
+            mime_type="audio/pcm",
+            stream=True,
+        )
+        async for _ in self._input_ch:
+            pass
+        self._mark_started()
+        output_emitter.start_segment(segment_id=utils.shortuuid())
+        await _play_script(self._tts, output_emitter, self._response, self._finish)
+        output_emitter.flush()
+
+
+def _request(adapter: FallbackAdapter, streamed: bool) -> ChunkedStream | SynthesizeStream:
+    if not streamed:
+        return adapter.synthesize("hello")
+    stream = adapter.stream()
+    stream.push_text("hello")
+    stream.end_input()
+    return stream
+
+
+def _served_by(frames: list[rtc.AudioFrame], *instances: _ScriptedTTS) -> str:
+    tags = {
+        int(v)
+        for f in frames
+        for v in np.unique(np.frombuffer(bytes(f.data), dtype=np.int16))
+        if v != 0
+    }
+    served = [t.model for t in instances if t.tag in tags]
+    assert len(served) == 1, f"audio from {served or 'no instance'}"
+    return served[0]
+
+
+async def _speak(adapter: FallbackAdapter, streamed: bool, *instances: _ScriptedTTS) -> str:
+    async with _request(adapter, streamed) as stream:
+        frames = [ev.frame async for ev in stream]
+    return _served_by(frames, *instances)
+
+
+async def _first_audio(stream: ChunkedStream | SynthesizeStream, *instances: _ScriptedTTS) -> str:
+    ev = await asyncio.wait_for(anext(stream), timeout=5)
+    return _served_by([ev.frame], *instances)
+
+
+async def _finish_speaking(stream: ChunkedStream | SynthesizeStream) -> None:
+    async for _ in stream:
+        pass
+
+
+async def _wait_for_recovery(adapter: FallbackAdapter) -> None:
+    tasks = [
+        task
+        for status in adapter._status
+        for task in (status.recovering_synthesize_task, status.recovering_stream_task)
+        if task is not None
+    ]
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+
+
+def _record_availability(adapter: FallbackAdapter) -> list[tuple[str, bool]]:
+    events: list[tuple[str, bool]] = []
+    adapter.on(
+        "tts_availability_changed",
+        lambda ev: events.append((ev.tts.model, ev.available)),
+    )
+    return events
+
+
+_streamed = pytest.mark.parametrize("streamed", [False, True], ids=["synthesize", "stream"])
+
+
+@_streamed
+@pytest.mark.parametrize("sticky", [None, False, True], ids=["default", "priority", "sticky"])
+async def test_recovered_primary_routing(sticky: bool | None, streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        max_retry_per_tts=0,
+        **({"sticky": sticky} if sticky is not None else {}),
+    )
+    events = _record_availability(adapter)
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        assert primary.requests == 2
+        assert adapter.metrics_metadata == fallback.metrics_metadata
+
+        expected = fallback if sticky else primary
+        assert adapter.model == expected.model
+        assert adapter.provider == expected.provider
+        for _ in range(2):
+            assert await _speak(adapter, streamed, primary, fallback) == expected.model
+        assert primary.requests == (2 if sticky else 4)
+        assert fallback.requests == (3 if sticky else 1)
+        # sticky routing adds no availability events when nothing serves while unavailable
+        assert events == [("primary", False), ("primary", True)]
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.parametrize("primary_recovers", [False, True])
+async def test_sticky_failure_uses_remaining_priority_order(
+    primary_recovers: bool, streamed: bool
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] + ([] if primary_recovers else [down] * 3))
+    fallback = _ScriptedTTS("fallback", ["ok", down])
+    last = _ScriptedTTS("last", [])
+    instances = (primary, fallback, last)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    try:
+        assert await _speak(adapter, streamed, *instances) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available == primary_recovers
+
+        expected = primary if primary_recovers else last
+        assert await _speak(adapter, streamed, *instances) == expected.model
+        await _wait_for_recovery(adapter)
+        assert fallback.requests == 3  # served, failed, recovered
+        assert last.requests == (0 if primary_recovers else 1)
+        assert adapter.model == expected.model
+        assert adapter.provider == expected.provider
+        assert adapter.metrics_metadata == expected.metrics_metadata
+
+        assert await _speak(adapter, streamed, *instances) == expected.model
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_retries_from_primary_when_all_instances_are_unavailable(
+    streamed: bool,
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 5)
+    fallback = _ScriptedTTS("fallback", ["ok"] + [down] * 5)
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        await _wait_for_recovery(adapter)
+        assert all(not status.available for status in adapter._status)
+
+        primary.responses.clear()
+        fallback.responses.clear()
+        fallback_requests = fallback.requests
+        assert adapter.model == "primary"
+        assert await _speak(adapter, streamed, primary, fallback) == "primary"
+        assert fallback.requests == fallback_requests
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.parametrize("sticky", [False, True])
+async def test_instance_that_succeeds_after_all_failed(sticky: bool, streamed: bool) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 3 + ["ok"])
+    fallback = _ScriptedTTS("fallback", [down] * 2)
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=sticky)
+    events = _record_availability(adapter)
+    try:
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        await _wait_for_recovery(adapter)
+        assert all(not status.available for status in adapter._status)
+
+        # every instance is retried, primary first; the fallback serves
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        # sticky marks the instance that served available again; the default leaves that to
+        # its recovery probe, and the recovered primary takes the next request
+        assert adapter._status[1].available == sticky
+
+        expected = fallback if sticky else primary
+        assert await _speak(adapter, streamed, primary, fallback) == expected.model
+        assert primary.requests == (4 if sticky else 5)
+
+        primary_events = [available for name, available in events if name == "primary"]
+        fallback_events = [available for name, available in events if name == "fallback"]
+        assert primary_events == [False, True]
+        # the one extra event with sticky: the fallback served while marked unavailable
+        assert fallback_events == ([False, True] if sticky else [False])
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize("newer_streamed", [False, True], ids=["newer-synthesize", "newer-stream"])
+@pytest.mark.parametrize("older_streamed", [False, True], ids=["older-synthesize", "older-stream"])
+@pytest.mark.parametrize("primary_recovers_first", [False, True])
+async def test_sticky_success_overrides_concurrent_failed_attempt(
+    primary_recovers_first: bool, older_streamed: bool, newer_streamed: bool
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down, "ok", down, "ok"])
+    fallback = _ScriptedTTS("fallback", ["ok", "ok", down, down])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    fallback_finish = asyncio.Event()
+    primary_recovery_finish = asyncio.Event()
+    try:
+        assert await _speak(adapter, older_streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+
+        fallback.finish = fallback_finish
+        async with _request(adapter, older_streamed) as older:
+            assert await _first_audio(older, primary, fallback) == "fallback"
+            fallback.finish = None
+            primary.finish = primary_recovery_finish
+
+            # a concurrent request fails on both instances while the older one still plays
+            with pytest.raises(APIConnectionError):
+                await _speak(adapter, newer_streamed, primary, fallback)
+
+            if primary_recovers_first:
+                primary_recovery_finish.set()
+                await _wait_for_recovery(adapter)
+
+            fallback_finish.set()
+            await _finish_speaking(older)
+
+        primary_recovery_finish.set()
+        await _wait_for_recovery(adapter)
+        assert adapter._status[1].available
+        assert adapter.model == "fallback"
+        assert adapter.provider == "fallback-provider"
+
+        assert await _speak(adapter, newer_streamed, primary, fallback) == "fallback"
+        assert primary.requests == 4
+        assert fallback.requests == 5
+    finally:
+        fallback_finish.set()
+        primary_recovery_finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.parametrize("older_finishes_first", [False, True])
+async def test_sticky_older_success_preserves_newer_successful_failover(
+    older_finishes_first: bool, streamed: bool
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down, "ok", "ok"])
+    fallback = _ScriptedTTS("fallback", ["ok", "ok", down, "ok"])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    fallback_finish = asyncio.Event()
+    primary_finish = asyncio.Event()
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+
+        fallback.finish = fallback_finish
+        async with _request(adapter, streamed) as older:
+            assert await _first_audio(older, primary, fallback) == "fallback"
+            fallback.finish = None
+            primary.finish = primary_finish
+
+            async with _request(adapter, streamed) as newer:
+                assert await _first_audio(newer, primary, fallback) == "primary"
+                await _wait_for_recovery(adapter)
+
+                if older_finishes_first:
+                    fallback_finish.set()
+                    await _finish_speaking(older)
+
+                primary_finish.set()
+                await _finish_speaking(newer)
+
+            if not older_finishes_first:
+                fallback_finish.set()
+                await _finish_speaking(older)
+
+        await _wait_for_recovery(adapter)
+        assert adapter.model == "primary"
+        assert await _speak(adapter, streamed, primary, fallback) == "primary"
+        assert primary.requests == fallback.requests == 4
+    finally:
+        fallback_finish.set()
+        primary_finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.parametrize("newer_recovers", [False, True])
+async def test_sticky_older_success_replaces_failed_newer_selection(
+    newer_recovers: bool, streamed: bool
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 3 + ["ok"])
+    middle = _ScriptedTTS("middle", ["ok", "ok"] + [down] * 3)
+    last = _ScriptedTTS("last", ["ok", down, "ok" if newer_recovers else down])
+    instances = (primary, middle, last)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    finish = asyncio.Event()
+    try:
+        assert await _speak(adapter, streamed, *instances) == "middle"
+        await _wait_for_recovery(adapter)
+
+        middle.finish = finish
+        async with _request(adapter, streamed) as older:
+            assert await _first_audio(older, *instances) == "middle"
+            middle.finish = None
+
+            assert await _speak(adapter, streamed, *instances) == "last"
+            await _wait_for_recovery(adapter)
+
+            with pytest.raises(APIConnectionError):
+                await _speak(adapter, streamed, *instances)
+            await _wait_for_recovery(adapter)
+            assert [status.available for status in adapter._status] == [
+                True,
+                False,
+                newer_recovers,
+            ]
+
+            finish.set()
+            await _finish_speaking(older)
+
+        assert adapter.model == "middle"
+        assert await _speak(adapter, streamed, *instances) == "middle"
+    finally:
+        finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_instance_survives_stream_close(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down")])
+    fallback = _ScriptedTTS("fallback", [])
+    finish = asyncio.Event()
+    fallback.finish = finish
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    try:
+        # the caller stops listening mid-reply (barge-in) and closes the request
+        async with _request(adapter, streamed) as stream:
+            assert await _first_audio(stream, primary, fallback) == "fallback"
+        fallback.finish = None
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+
+        assert adapter.model == "fallback"
+        assert adapter.provider == "fallback-provider"
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        assert primary.requests == 2
+    finally:
+        finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_partial_audio_failure_clears_selection(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", ["ok", "partial"])
+    last = _ScriptedTTS("last", [])
+    instances = (primary, fallback, last)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    try:
+        assert await _speak(adapter, streamed, *instances) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+
+        # the caller already heard the fallback, so the request ends with its partial audio
+        # rather than switching voices mid-reply; the fallback is no longer the sticky choice
+        assert await _speak(adapter, streamed, *instances) == "fallback"
+        assert not adapter._status[1].available
+        assert adapter._status[1].selection_id == 0
+
+        assert adapter.model == "primary"
+        assert await _speak(adapter, streamed, *instances) == "primary"
+        assert last.requests == 0
+    finally:
+        await adapter.aclose()
