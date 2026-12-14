@@ -272,6 +272,9 @@ pub struct StorageSetup {
     pub checkpoint_answer_ms: Option<(u64, u64)>,
     /// Immutable session-content reads answer this long after the query applied.
     pub session_read_answer_ms: Option<u64>,
+    /// Record every write the call's connections applied, with the partition as it left it:
+    /// what a crash right after that write would keep.
+    pub trace_writes: bool,
 }
 
 /// The pre-connect buffer wait the room's legs run with: shorter than the half second of frames

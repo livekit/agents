@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::tests::driver;
+use lk_agents_abi::{ChatMessage, Role};
 
 /// Recognition queued while a save is running must include the foreign edits that save
 /// discovers. Keeping its earlier full snapshot would write those edits back to old values.

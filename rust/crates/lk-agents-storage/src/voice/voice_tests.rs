@@ -388,11 +388,11 @@ async fn settling_one_overlapping_speech_persists_its_interrupted_item() {
     fixture.cleanup(&[&thread]).await;
 }
 
-/// Live recognition is a checkpointed draft, not an accepted message. Losing the activation
-/// keeps its latest words, and the next owner recovers them once under the original item ID.
+/// An accepted user turn that no speech answers commits on its own, and the next owner reads it
+/// back once.
 #[tokio::test]
-async fn recognition_progress_is_durable_before_a_speech_and_recovered_once() {
-    use lk_agents_abi::storage::voice::{VoiceConversationBoundary, VoiceConversationProgress};
+async fn an_accepted_turn_without_a_reply_commits_on_its_own() {
+    use lk_agents_abi::storage::voice::VoiceConversationProgress;
     let fixture = Backend::Sqlite.fixture(None).await;
     let thread = fixture.thread().await;
     let store = VoiceStore::bound(
@@ -408,49 +408,12 @@ async fn recognition_progress_is_durable_before_a_speech_and_recovered_once() {
     store
         .conversation(VoiceConversationProgress {
             sequence: 1,
-            agent: "desk".into(),
-            history: VoiceHistory::default(),
-            pending_user_turns: vec![input.clone()],
-            boundary: VoiceConversationBoundary::Progress,
+            history: VoiceHistory::new(vec![ChatItem::Message(input.clone())]),
         })
         .await
         .unwrap();
-    assert!(
-        thread.partition("desk").history().await.unwrap().is_empty(),
-        "a pending input is not accepted history"
-    );
-    let loaded = ContextStore::bound(
-        fixture.storage.clone(),
-        fixture.thread_id.clone(),
-        "desk".into(),
-        Cx::NONE,
-    )
-    .await
-    .unwrap();
-    let state = loaded.session_state().unwrap();
-    assert_eq!(
-        crate::session_state::pending_voice_inputs(&state).unwrap().as_slice(),
-        std::slice::from_ref(&input)
-    );
-    store
-        .activation()
-        .stage_session(
-            crate::session_state::voice_value(
-                "desk".into(),
-                vec![],
-                store.activation().session_state().as_ref(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    assert_eq!(
-        crate::session_state::pending_voice_inputs(&store.activation().session_state().unwrap())
-            .unwrap()
-            .as_slice(),
-        std::slice::from_ref(&input),
-        "a host view update did not erase the draft"
-    );
     store.aclose().await.unwrap();
+
     let resumed = std::sync::Arc::new(
         VoiceStore::bound(
             fixture.storage.clone(),
@@ -462,25 +425,15 @@ async fn recognition_progress_is_durable_before_a_speech_and_recovered_once() {
         .await
         .unwrap(),
     );
-    let recovered = resumed.acquire(2, VoiceHistory::default()).await.unwrap();
-    assert_eq!(recovered.items, [ChatItem::Message(input)]);
+    let read = resumed.acquire(2, VoiceHistory::default()).await.unwrap();
+    assert_eq!(read.items, [ChatItem::Message(input)]);
     let (sink, mut events) = Events::new();
     resumed
         .clone()
-        .dispatch(VoiceStorageCommand::Settle { speech: 2, sequence: 2, history: recovered }, sink)
+        .dispatch(VoiceStorageCommand::Settle { speech: 2, sequence: 2, history: read }, sink)
         .unwrap();
     assert!(matches!(events.recv().await, Some(VoiceStorageEvent::Settled { result: Ok(_), .. })));
     resumed.aclose().await.unwrap();
-    let loaded = ContextStore::bound(
-        fixture.storage.clone(),
-        fixture.thread_id.clone(),
-        "desk".into(),
-        Cx::NONE,
-    )
-    .await
-    .unwrap();
-    let state = loaded.session_state().unwrap();
-    assert!(crate::session_state::pending_voice_inputs(&state).unwrap().is_empty());
     assert_eq!(thread.partition("desk").history().await.unwrap().len(), 1);
     fixture.cleanup(&[&thread]).await;
 }

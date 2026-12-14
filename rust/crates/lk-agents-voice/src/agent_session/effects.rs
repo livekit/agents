@@ -283,6 +283,8 @@ pub enum Timer {
     ConsecutiveSpeechDelay,
     /// A speech that ended without reporting its turn: past it, its partition is released.
     PartitionRelease(SpeechId),
+    /// A speech's oldest heard but unsaved words reached the save window: they are checkpointed.
+    HeardSpeechDue(SpeechId),
     /// An answered expert task sent nothing yet: past it, other tasks' questions go ahead.
     ExpertFollowUp,
 }

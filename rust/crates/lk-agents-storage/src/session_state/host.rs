@@ -31,7 +31,7 @@ impl PersistedSessionState for SessionState {
     }
     fn chat_history(&self) -> Vec<ChatItem> {
         match &self.0.lock().state {
-            State::Conversation { state, .. } => {
+            State::Conversation { state } => {
                 state.chat_history.iter().cloned().map(ChatItem::Message).collect()
             }
             _ => Vec::new(),
@@ -39,7 +39,7 @@ impl PersistedSessionState for SessionState {
     }
     fn session_id(&self) -> Option<String> {
         match &self.0.lock().state {
-            State::Conversation { state, .. } => Some(state.session_id.clone()),
+            State::Conversation { state } => Some(state.session_id.clone()),
             _ => None,
         }
     }
@@ -51,7 +51,7 @@ impl PersistedSessionState for SessionState {
     }
     fn _snapshot_data(&self) -> Result<Option<SessionSnapshot>, StorageError> {
         Ok(match &self.0.lock().state {
-            State::Conversation { state, .. } => Some(state.as_ref().clone()),
+            State::Conversation { state } => Some(state.as_ref().clone()),
             _ => None,
         })
     }

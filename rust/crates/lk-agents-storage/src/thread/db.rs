@@ -434,10 +434,12 @@ pub(crate) async fn commit(
 }
 
 /// A fenced intermediate write. It excludes application saves and does not end the run.
+/// It renews the lease for `lease_ms`.
 pub(crate) async fn session_checkpoint(
     conn: &dyn ThreadDbConnection,
     partition_key: &str,
     fence: &Fence,
+    lease_ms: i64,
     id: &str,
     commit: &Commit,
 ) -> Result<(), StorageError> {
@@ -451,6 +453,7 @@ pub(crate) async fn session_checkpoint(
         version: fence.version,
         token: &fence.token,
         state: SqlValue::opt_json(commit.state.as_ref()),
+        lease_ms,
     });
     match conn.batch(batch.0).await {
         Err(StorageError::Invalid(error)) => {

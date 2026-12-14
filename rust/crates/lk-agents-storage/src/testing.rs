@@ -175,13 +175,16 @@ pub async fn conversation(
     use crate::sql::Table;
     use crate::thread::schema::{ItemRow, PartitionRow, SelectItems, SelectPartition};
 
-    let items = conn
+    let rows = conn
         .query(SelectItems { partition_key }.bind())
         .await?
-        .into_iter()
+        .iter()
+        .map(|row| ItemRow::from_row(row))
+        .collect::<Result<Vec<_>, StorageError>>()?;
+    let items = rows
+        .iter()
         .map(|row| {
-            let item = ItemRow::from_row(&row)?;
-            lk_agents_abi::llm::chat_context::protocol::decode_chat_item(item.payload)
+            lk_agents_abi::llm::chat_context::protocol::decode_chat_item(row.payload.clone())
                 .map_err(StorageError::from)
         })
         .collect::<Result<Vec<_>, StorageError>>()?;
@@ -193,8 +196,21 @@ pub async fn conversation(
         .map(|row| PartitionRow::from_row(&row))
         .transpose()?
         .and_then(|partition| partition.state);
-    let state = crate::session_snapshot::hydrate(conn, partition_key, state).await?.0;
+    let state = crate::session_snapshot::hydrate(conn, partition_key, state, &rows).await?.0;
     Ok((items, state))
+}
+
+/// The thread's journal entries of `partition_key`, oldest first, through an observer.
+pub async fn journal(
+    conn: &dyn ThreadDbConnection,
+    partition_key: &str,
+) -> Result<Vec<lk_agents_abi::storage::EventRow>, StorageError> {
+    use crate::sql::Table;
+    use crate::thread::schema::{EventRow, SelectEvents};
+
+    let rows = conn.query(SelectEvents { after_id: 0, limit: i64::MAX }.bind()).await?;
+    let events = rows.iter().map(|row| EventRow::from_row(row)).collect::<Result<Vec<_>, _>>()?;
+    Ok(events.into_iter().filter(|event| event.partition_key == partition_key).collect())
 }
 
 /// How the next write fails: its acknowledgment lost before or after it applied, applied with

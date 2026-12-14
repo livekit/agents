@@ -322,6 +322,13 @@ impl Lease {
         self.inner.renewal.lock().take();
     }
 
+    /// A fenced write that renewed the lease in the database, sent at `started`: the ownership
+    /// budget restarts there, and the next renewal waits a full interval after it.
+    /// `LeaseLost` when the handle was already lost; a late write does not revive it.
+    pub(crate) fn renewed_by_write(&self, started: Ts) -> Result<(), StorageError> {
+        self.inner.ownership.renewed(started, self.inner.db.timing.ttl)
+    }
+
     /// A write already released the lease (a commit that did not keep it).
     pub(crate) fn mark_released(&self) {
         self.inner.released.store(true, Ordering::Release);
@@ -422,10 +429,17 @@ impl LeaseRenewal {
     async fn run(mut self) {
         let LeaseTiming { ttl, renew_interval: interval } = self.db.timing;
         let clock = self.db.background.clock.clone();
-        let mut next = self.ownership.deadline.lock().saturating_sub(ttl).saturating_add(interval);
+        let mut next = Ts::ZERO;
         loop {
+            // A fenced write renews too: the next renewal is a full interval after the latest
+            // request that renewed, whether a renewal or a write.
             let deadline = *self.ownership.deadline.lock();
-            clock.wait_until(next.min(deadline)).await;
+            next = next.max(deadline.saturating_sub(ttl).saturating_add(interval));
+            let wake = next.min(deadline);
+            if clock.now() < wake {
+                clock.wait_until(wake).await;
+                continue;
+            }
             if self.ownership.check().is_err() {
                 return;
             }

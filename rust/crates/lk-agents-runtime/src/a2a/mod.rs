@@ -792,7 +792,6 @@ mod lease_tests {
     use lk_agents_abi::a2a::turn::HandlerPort;
     use lk_agents_abi::errors::ProviderError;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// Counts the handler calls the host was entered for.
     #[derive(Clone)]
@@ -852,7 +851,8 @@ mod lease_tests {
         let holder = Holder::new("worker");
         let run = partition_key.open(RunOptions::new("run", "task"), &holder).await.unwrap();
         run.lease().unwrap().stop();
-        tokio::time::advance(Duration::from_secs(10)).await;
+        let ttl = lk_agents_storage::thread::LeaseTiming::default().ttl;
+        tokio::time::advance(ttl).await;
         let probe = Probe(Arc::default());
         let host: Arc<dyn TurnHost> = Arc::new(probe.clone());
         let spawner = ProcessEnv::current_runtime().spawner;

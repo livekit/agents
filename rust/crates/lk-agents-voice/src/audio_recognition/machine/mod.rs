@@ -202,16 +202,6 @@ impl AudioRecognition {
         &self.audio_transcript
     }
 
-    /// Recognition evidence for the next uncommitted conversational turn. Persisting this
-    /// draft does not expose it to a model or imply that endpointing accepted it.
-    pub(crate) fn pending_input(&self) -> Option<(TurnId, Option<Ts>, String)> {
-        if self.cfg.turn_detection_mode == TurnDetectionMode::RealtimeLlm {
-            return None;
-        }
-        let text = self.current_transcript();
-        (!text.is_empty()).then_some((TurnId(self.turn_seq + 1), self.speech_start_time, text))
-    }
-
     /// A countdown is in flight; `Committed` is not open.
     pub fn turn_open(&self) -> bool {
         self.phase.is_running()

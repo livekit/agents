@@ -693,11 +693,13 @@ A text request using the same partition waits for that ownership. Before a later
 transport history is reconciled with committed changes from other requests. Application fields
 still require explicit load/save.
 
-While the person speaks, a bound voice session also checkpoints the latest recognized words,
-before an assistant reply exists. Unaccepted words remain pending input, separate from accepted
-conversation history. Accepting the turn keeps its item ID and clears that pending input,
-including when no reply is requested. Recovery reconciles pending words under the partition
-lease without inserting the same item twice. Bound TextSession execution uses the same storage
+A turn's durable points are its acquire, each tool's intent and result, the speech the person
+heard and its commit. Words still being recognized are not saved; the accepted user turn is
+saved with its reply's first checkpoint or its commit, and a turn accepted without a reply is
+saved on its own. Heard speech is saved within 5 seconds of being heard; the final words and an
+interruption's cut are saved with the commit. A worker crash therefore loses at most the turn
+not yet saved: the user's words until the first checkpoint, and the last 5 seconds of what the
+person heard. Bound TextSession execution uses the same storage
 run and checkpoint primitives at its own conversation boundaries. Closing voice releases its
 binding and checkpoint channel while leaving an application-supplied ContextStore usable for
 the following text turn or call. Application context still requires explicit saves.

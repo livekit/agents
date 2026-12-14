@@ -733,7 +733,10 @@ async fn a_commit_whose_ack_was_lost_before_it_applied_is_uncertain_not_sent_aga
 #[tokio::test(start_paused = true)]
 async fn a_commit_and_its_resolution_share_the_callers_deadline() {
     use crate::deadline::REQUEST_WAIT;
-    let fx = Backend::Sqlite.fixture(None).await;
+    // Paused time jumps to the next lease timer while SQLite answers on its own thread: a 10 s
+    // lease keeps those jumps inside the deadline this case measures.
+    let lease = (std::time::Duration::from_secs(10), std::time::Duration::from_secs(3));
+    let fx = Backend::Sqlite.fixture(Some(lease)).await;
     let (s, faults) = fx.faulty_thread().await;
     let mut run = s
         .partition(PARTITION_KEY)

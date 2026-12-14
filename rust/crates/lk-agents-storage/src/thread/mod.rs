@@ -62,9 +62,10 @@ impl LeaseTiming {
 }
 
 impl Default for LeaseTiming {
-    /// A 10 s lease, measured on the database's clock, renewed every 3 s.
+    /// A 30 s lease, measured on the database's clock, renewed every 10 s without another
+    /// fenced write: a crashed holder's partition is taken over within 30 s.
     fn default() -> Self {
-        Self { ttl: Duration::from_secs(10), renew_interval: Duration::from_secs(3) }
+        Self { ttl: Duration::from_secs(30), renew_interval: Duration::from_secs(10) }
     }
 }
 

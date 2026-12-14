@@ -281,6 +281,7 @@ impl Partition {
         // A canceled read must end its journal row as well as release its lease.
         let mut run = Run {
             session_items: Default::default(),
+            stored_state: state.clone(),
             partition_key: self.clone(),
             lease,
             access: opts.access,
@@ -304,9 +305,13 @@ impl Partition {
             reason: None,
             finished: false,
         };
-        let (state, session_items) =
-            crate::session_snapshot::hydrate(&*self.thread.conn, &self.name, run.state.take())
-                .await?;
+        let (state, session_items) = crate::session_snapshot::hydrate(
+            &*self.thread.conn,
+            &self.name,
+            run.state.take(),
+            &run.history,
+        )
+        .await?;
         run.loaded_state = state.clone();
         run.state = state;
         run.session_items = session_items;

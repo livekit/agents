@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 
 use super::Registry;
 use crate::drive::StorageSetup;
-use crate::record::{StorageOperation, StorageStep};
+use crate::record::{DurableWrite, StorageOperation, StorageStep};
 use lk_agents_abi::SpawnerExt as _;
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
 use lk_agents_abi::storage::voice::{
@@ -452,6 +452,27 @@ impl FakeDatabase {
         lessee(&self.observer, PARTITION_KEY).await
     }
 
+    /// The partition as an applied write left it, recorded with what the write did.
+    async fn trace_write(&self, took: bool, committed: bool) {
+        let lessee = self.lessee().await;
+        let write = match (took, committed, lessee.is_some()) {
+            (true, _, _) => DurableWrite::Acquire,
+            (false, true, true) => DurableWrite::Checkpoint,
+            (false, true, false) => DurableWrite::Commit,
+            (false, false, true) => DurableWrite::Renewal,
+            (false, false, false) => DurableWrite::Release,
+        };
+        let (items, _) =
+            lk_agents_runtime::storage::testing::conversation(&self.observer, PARTITION_KEY)
+                .await
+                .expect("the partition reads back");
+        let journal = lk_agents_runtime::storage::testing::journal(&self.observer, PARTITION_KEY)
+            .await
+            .expect("the journal reads back");
+        let lease_until_ms = lessee.map(|(_, until)| until);
+        self.registry.record_storage(StorageStep::Wrote { write, items, journal, lease_until_ms });
+    }
+
     /// Another worker's handle on the same database, beside the call's.
     async fn thread(&self) -> Option<Thread> {
         self.storage.open(&self.thread_id).await.ok()
@@ -671,6 +692,9 @@ impl FakeConnection {
             self.inner.batch(statements).await
         };
         db.count_resend(plan.worker_dies, sent, &result);
+        if db.setup.trace_writes && result.is_ok() {
+            db.trace_write(!takes.is_empty(), commits).await;
+        }
         if layer.crash && result.is_ok() {
             return Err(db.crash());
         }
@@ -714,32 +738,13 @@ struct RecordedStore {
 
 impl RecordedStore {
     async fn record_checkpoint(&self, sequence: u64) {
-        let (items, state) = lk_agents_runtime::storage::testing::conversation(
+        let (items, _) = lk_agents_runtime::storage::testing::conversation(
             &self.database.observer,
             PARTITION_KEY,
         )
         .await
         .expect("the checkpoint content reads");
-        let pending_user_turns = state
-            .as_ref()
-            .and_then(|state| state.get("pending_user_turns"))
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                let encoded = serde_json::from_value(item.clone())
-                    .expect("pending input encodes a chat item");
-                match decode_chat_item(encoded).expect("pending input decodes") {
-                    ChatItem::Message(message) => message,
-                    _ => panic!("pending input is a message"),
-                }
-            })
-            .collect();
-        self.registry.record_storage(StorageStep::ConversationCheckpoint {
-            sequence,
-            items,
-            pending_user_turns,
-        });
+        self.registry.record_storage(StorageStep::ConversationCheckpoint { sequence, items });
     }
 }
 

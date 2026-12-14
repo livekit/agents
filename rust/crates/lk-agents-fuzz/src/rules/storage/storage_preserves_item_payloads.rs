@@ -455,10 +455,7 @@ fn queued_snapshot() -> Authored {
         .storage(StorageStep::ConversationRequested {
             progress: lk_agents_abi::storage::voice::VoiceConversationProgress {
                 sequence: 7,
-                agent: "desk".into(),
                 history: lk_agents_abi::storage::voice::VoiceHistory::new(vec![captured]),
-                pending_user_turns: Vec::new(),
-                boundary: lk_agents_abi::storage::voice::VoiceConversationBoundary::UserTurnCompleted,
             },
         })
         .storage(StorageStep::ConversationAnswered { sequence: 7, result: Ok(()) })
@@ -484,10 +481,7 @@ fn delayed_history_callback() -> Authored {
         .storage(StorageStep::ConversationRequested {
             progress: lk_agents_abi::storage::voice::VoiceConversationProgress {
                 sequence: 4,
-                agent: "desk".into(),
                 history: lk_agents_abi::storage::voice::VoiceHistory::new(vec![message("edited", false)]),
-                pending_user_turns: Vec::new(),
-                boundary: lk_agents_abi::storage::voice::VoiceConversationBoundary::UserTurnCompleted,
             },
         })
         .storage(StorageStep::ConversationAnswered { sequence: 4, result: Ok(()) })
@@ -625,7 +619,7 @@ fn overlapping_checkpoints() -> Authored {
         .session(accepted(message("revised", false)));
     checkpoint(5, message("revised", false))(second)
         .storage(StorageStep::ConversationCheckpoint {
-            sequence: 4, items: vec![message("captured", false)], pending_user_turns: Vec::new(),
+            sequence: 4, items: vec![message("captured", false)],
         })
         .storage(StorageStep::Answered {
             speech: 1, operation: StorageOperation::Checkpoint, result: Ok(()), delivered: true,

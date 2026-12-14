@@ -145,14 +145,16 @@ impl Database {
     async fn snapshot(&self) -> Result<(Vec<ContextScope>, Option<Value>), StorageError> {
         with_thread(&*self.storage, &self.thread_id, async |thread| {
             let scopes = thread.context_scopes(&self.partition_key).await?;
-            let routing = thread
-                .partition(&self.partition_key)
-                .info()
-                .await?
-                .and_then(|partition_key| partition_key.state);
-            let (routing, _) =
-                crate::session_snapshot::hydrate(&**thread.conn(), &self.partition_key, routing)
-                    .await?;
+            let partition = thread.partition(&self.partition_key);
+            let routing = partition.info().await?.and_then(|partition_key| partition_key.state);
+            let items = partition.history().await?;
+            let (routing, _) = crate::session_snapshot::hydrate(
+                &**thread.conn(),
+                &self.partition_key,
+                routing,
+                &items,
+            )
+            .await?;
             Ok((scopes, routing))
         })
         .await

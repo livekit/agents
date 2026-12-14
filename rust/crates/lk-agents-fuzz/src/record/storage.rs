@@ -29,7 +29,6 @@ pub enum StorageStep {
     ConversationCheckpoint {
         sequence: u64,
         items: Vec<lk_agents_abi::ChatItem>,
-        pending_user_turns: Vec<lk_agents_abi::ChatMessage>,
     },
     Requested {
         speech: u64,
@@ -72,6 +71,17 @@ pub enum StorageStep {
     },
     /// A successful history commit applied, but its answer was lost before the resend.
     CommitAnswerLost,
+    /// A write the call's connection applied (`StorageSetup::trace_writes`), with the partition
+    /// as it left it: what a crash right after it would keep.
+    Wrote {
+        write: DurableWrite,
+        /// The partition's history rows, in their conversation order.
+        items: Vec<lk_agents_abi::ChatItem>,
+        /// The partition's journal, oldest first.
+        journal: Vec<lk_agents_abi::storage::EventRow>,
+        /// When the lease the write left lapses, in database milliseconds; `None` once released.
+        lease_until_ms: Option<i64>,
+    },
     /// A storage-layer fault was injected.
     Fault {
         fault: StorageFault,
@@ -81,6 +91,21 @@ pub enum StorageStep {
     StaleWrite {
         applied: bool,
     },
+}
+
+/// What one applied write did to the partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurableWrite {
+    /// Took the lease and loaded the partition.
+    Acquire,
+    /// Wrote conversation progress, keeping the lease.
+    Checkpoint,
+    /// Ended the run, releasing the lease.
+    Commit,
+    /// Only renewed the lease.
+    Renewal,
+    /// Only released the lease.
+    Release,
 }
 
 /// A storage-layer fault, as the database or another worker produces it.

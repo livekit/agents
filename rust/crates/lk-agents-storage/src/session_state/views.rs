@@ -10,7 +10,7 @@ fn origin(call: &ParentCall) -> ToolCallRef {
 impl SessionState {
     pub(super) fn agent_view(&self, current: bool) -> Result<Option<AgentState>, StorageError> {
         let snapshot = self.0.lock().clone();
-        let State::Conversation { state, .. } = snapshot.state else { return Ok(None) };
+        let State::Conversation { state } = snapshot.state else { return Ok(None) };
         let id = if current { &state.active_frame_id } else { &state.root_frame_id };
         let frame =
             state.frames.get(id).ok_or_else(|| invalid("session references a missing agent"))?;
@@ -21,7 +21,7 @@ impl SessionState {
         &self,
     ) -> Result<std::collections::BTreeMap<String, AgentState>, StorageError> {
         let snapshot = self.0.lock().clone();
-        let State::Conversation { state, .. } = snapshot.state else {
+        let State::Conversation { state } = snapshot.state else {
             return Ok(Default::default());
         };
         state.frames.into_iter().map(|(id, frame)| Ok((id.value, frame_view(&frame)?))).collect()

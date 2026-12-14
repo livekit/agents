@@ -108,7 +108,9 @@ WHERE partition_key = :partition_key
 
 async fn handle(db: &TempDatabase, cx: &Cx) -> Thread {
     let conn = Arc::new(db.connect().await);
-    let (timing, schema) = (LeaseTiming::default(), SchemaCell::default());
+    // A 10 s lease renewed every 3 s, the timing these cases' lease rows are written for.
+    let timing = LeaseTiming::new(Duration::from_secs(10), Duration::from_secs(3)).unwrap();
+    let schema = SchemaCell::default();
     let thread = Thread::new(conn, "AT_health", timing, schema, crate::testing::background());
     thread.await.unwrap().with_telemetry(cx.clone())
 }
@@ -176,7 +178,9 @@ async fn a_write_left_uncertain_counts_it_by_kind() {
     let (cx, sink) = recording();
     let db = TempDatabase::new();
     let faulty = Arc::new(Faulty::new(Box::new(db.connect().await)));
-    let (timing, schema) = (LeaseTiming::default(), SchemaCell::default());
+    // A 10 s lease renewed every 3 s, the timing these cases' lease rows are written for.
+    let timing = LeaseTiming::new(Duration::from_secs(10), Duration::from_secs(3)).unwrap();
+    let schema = SchemaCell::default();
     let thread =
         Thread::new(faulty.clone(), "AT_health", timing, schema, crate::testing::background());
     let thread = thread.await.unwrap().with_telemetry(cx);

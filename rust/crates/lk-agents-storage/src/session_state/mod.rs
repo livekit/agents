@@ -31,11 +31,7 @@ struct Envelope {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum State {
     Empty,
-    Conversation {
-        state: Box<SessionSnapshot>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pending_user_turns: Vec<livekit_protocol::agent::chat_context::ChatItem>,
-    },
+    Conversation { state: Box<SessionSnapshot> },
 }
 
 #[derive(Clone)]
@@ -70,7 +66,7 @@ impl SessionState {
 
     pub(crate) fn root_history(&self) -> Result<Vec<ChatItem>, StorageError> {
         match &self.0.lock().state {
-            State::Conversation { state, .. } => state
+            State::Conversation { state } => state
                 .frames
                 .get(&state.root_frame_id)
                 .map(|frame| frame.history.clone())
@@ -204,7 +200,8 @@ fn initial_voice(agent: String, history: Vec<ChatItem>) -> SessionSnapshot {
     state
 }
 
-fn dialogue(history: &[ChatItem]) -> Vec<ChatMessage> {
+/// The user and assistant messages of `history`: what the conversation showed.
+pub(crate) fn dialogue(history: &[ChatItem]) -> Vec<ChatMessage> {
     history
         .iter()
         .filter_map(|item| match item {
@@ -227,7 +224,7 @@ fn decode(value: Value) -> Result<Envelope, StorageError> {
 pub fn snapshot_value(state: SessionSnapshot) -> Result<Value, StorageError> {
     serde_json::to_value(Envelope {
         version: 1,
-        state: State::Conversation { state: Box::new(state), pending_user_turns: Vec::new() },
+        state: State::Conversation { state: Box::new(state) },
     })
     .map_err(invalid)
 }
@@ -239,8 +236,8 @@ pub(crate) fn voice_value(
     current: Option<&Value>,
 ) -> Result<Value, StorageError> {
     let previous = current.cloned().map(decode).transpose()?;
-    let mut state = match previous.as_ref().map(|envelope| &envelope.state) {
-        Some(State::Conversation { state, .. }) => state.clone(),
+    let mut state = match previous.map(|envelope| envelope.state) {
+        Some(State::Conversation { state }) => state,
         _ => Box::new(initial_voice(agent.clone(), history.clone())),
     };
     let frame = state
@@ -258,47 +255,8 @@ pub(crate) fn voice_value(
             None => state.chat_history.push(message),
         }
     }
-    let pending_user_turns = match previous.map(|envelope| envelope.state) {
-        Some(State::Conversation { pending_user_turns, .. }) => pending_user_turns,
-        _ => Vec::new(),
-    };
-    serde_json::to_value(Envelope {
-        version: 1,
-        state: State::Conversation { state, pending_user_turns },
-    })
-    .map_err(invalid)
-}
-
-pub(crate) fn voice_progress_value(
-    agent: String,
-    history: Vec<ChatItem>,
-    pending: &[ChatMessage],
-    current: Option<&Value>,
-) -> Result<Value, StorageError> {
-    let mut state = voice_value(agent, history, current)?;
-    let items: Vec<_> = pending
-        .iter()
-        .map(|message| {
-            lk_agents_abi::llm::chat_context::protocol::encode_chat_item(&ChatItem::Message(
-                message.clone(),
-            ))
-        })
-        .collect();
-    state["pending_user_turns"] = serde_json::to_value(items).map_err(invalid)?;
-    Ok(state)
-}
-
-pub(crate) fn pending_voice_inputs(state: &Value) -> Result<Vec<ChatMessage>, StorageError> {
-    let Some(value) = state.get("pending_user_turns") else { return Ok(Vec::new()) };
-    let encoded: Vec<livekit_protocol::agent::chat_context::ChatItem> =
-        serde_json::from_value(value.clone()).map_err(invalid)?;
-    encoded
-        .into_iter()
-        .map(|item| match lk_agents_abi::llm::chat_context::protocol::decode_chat_item(item)? {
-            ChatItem::Message(message) if message.role == Role::User => Ok(message),
-            _ => Err(invalid("pending voice input must be a user message")),
-        })
-        .collect()
+    serde_json::to_value(Envelope { version: 1, state: State::Conversation { state } })
+        .map_err(invalid)
 }
 
 pub(crate) fn agent_name(state: &Value) -> Result<Option<String>, StorageError> {

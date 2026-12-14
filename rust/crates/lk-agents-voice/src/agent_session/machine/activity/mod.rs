@@ -631,7 +631,6 @@ impl VoiceDriver {
         self.perform_commit(commit);
         if let Some((turn, message)) = user_turn {
             self.user_turn_message_added(turn, &message);
-            self.forget_user_input(turn);
         }
     }
 

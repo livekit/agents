@@ -608,9 +608,17 @@ RETURNING version
 }
 
 statement! {
-    /// A conversation checkpoint retains the active run's version and ownership.
-    CheckpointState<'a> { partition_key: &'a str, version: i64, token: &'a str, state: SqlValue } as Commit => r#"
-UPDATE partitions SET state = COALESCE(jsonb(:state), state)
+    /// A conversation checkpoint retains the active run's version and ownership, and renews
+    /// its lease as [`ExtendLease`] does. NULL `state` keeps the stored one.
+    CheckpointState<'a> {
+        partition_key: &'a str,
+        version: i64,
+        token: &'a str,
+        state: SqlValue,
+        lease_ms: i64,
+    } as Commit => r#"
+UPDATE partitions SET state = COALESCE(jsonb(:state), state),
+  lease_expires_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) + :lease_ms
 WHERE partition_key = :partition_key AND version = :version AND lease_token = :token
 RETURNING version
 "#

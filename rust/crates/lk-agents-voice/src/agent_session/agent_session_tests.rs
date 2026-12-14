@@ -30,6 +30,14 @@ fn pending_voice_progress_is_coalesced_until_the_writer_acknowledges() {
         )
     };
     driver.storage_progress(speech, partial("first"));
+    assert!(
+        !driver
+            .take_outbox()
+            .iter()
+            .any(|effect| matches!(effect, VoiceEffect::StorageCheckpoint { .. })),
+        "heard words wait for their save window"
+    );
+    driver.heard_speech_window_passes(speech);
     let checkpoint = driver
         .take_outbox()
         .iter()
@@ -53,6 +61,7 @@ fn pending_voice_progress_is_coalesced_until_the_writer_acknowledges() {
         crate::agent_session::StorageRequest::Checkpoint(checkpoint),
         Ok(()),
     );
+    driver.heard_speech_window_passes(speech);
     let effects = driver.take_outbox();
     let histories: Vec<_> = effects
         .iter()
@@ -97,6 +106,7 @@ fn a_failed_generation_drains_accepted_progress_before_abandoning_its_run() {
             std::time::UNIX_EPOCH,
         ),
     );
+    driver.heard_speech_window_passes(speech);
     let checkpoint = driver
         .take_outbox()
         .iter()
@@ -145,6 +155,7 @@ fn a_final_voice_commit_waits_for_delivered_progress_checkpoint_receipts() {
     let mut partial = ChatMessage::text("reply", Role::Assistant, "heard", std::time::UNIX_EPOCH);
     partial.interrupted = true;
     driver.storage_progress(speech, partial);
+    driver.heard_speech_window_passes(speech);
     let effects = driver.take_outbox();
     let checkpoint = effects
         .iter()

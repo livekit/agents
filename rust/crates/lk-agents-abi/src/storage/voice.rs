@@ -28,21 +28,12 @@ impl VoiceHistory {
     }
 }
 
-/// Live conversation progress before an agent speech necessarily exists. Pending user input
-/// is durable recognition evidence, kept separate from accepted model-visible history.
+/// Accepted conversation that no agent speech will save, such as a user turn committed
+/// without a reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceConversationProgress {
     pub sequence: u64,
-    pub agent: String,
     pub history: VoiceHistory,
-    pub pending_user_turns: Vec<crate::ChatMessage>,
-    pub boundary: VoiceConversationBoundary,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoiceConversationBoundary {
-    Progress,
-    UserTurnCompleted,
 }
 
 pub type StorageWork<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
@@ -73,8 +64,8 @@ pub enum VoiceStorageEvent {
 pub trait VoiceStorage: Send + Sync {
     /// Installed by this call's native executor before it accepts host work.
     fn bind_session_commands(&self, commands: std::sync::Arc<dyn crate::session::SessionCommands>);
-    /// Checkpoints live recognition, or settles an accepted user turn with no reply. Returns
-    /// history reconciled under partition ownership, without exposing pending input as final.
+    /// Commits accepted conversation that no speech saves, such as a user turn with no reply.
+    /// Returns history reconciled under partition ownership.
     fn conversation(&self, progress: VoiceConversationProgress) -> StorageWork<'_, VoiceHistory>;
     fn dispatch(
         self: Arc<Self>,

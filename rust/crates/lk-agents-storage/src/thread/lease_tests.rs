@@ -305,7 +305,13 @@ async fn slow_replies(
 
 async fn slow_thread(connection: std::sync::Arc<SlowReplies>) -> crate::Thread {
     let background = crate::testing::background();
-    crate::Thread::new(connection, "AT_timing", Default::default(), Default::default(), background)
+    // A 10 s lease renewed every 3 s, the cadence these cases count.
+    let timing = crate::thread::LeaseTiming::new(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    crate::Thread::new(connection, "AT_timing", timing, Default::default(), background)
         .await
         .unwrap()
 }

@@ -172,13 +172,7 @@ impl SessionStateSink for SessionBinding {
 
     fn stage_voice(&self, state: SessionSnapshot) -> Result<(), StorageError> {
         self.ensure_open()?;
-        let mut next = crate::session_state::snapshot_value(state)?;
-        if let Some(current) = self.store.session_state()
-            && let Some(pending) = current.get("pending_user_turns")
-        {
-            next["pending_user_turns"] = pending.clone();
-        }
-        self.store.stage_session(next)
+        self.store.stage_session(crate::session_state::snapshot_value(state)?)
     }
 
     fn restore(&self) -> Result<Option<SessionSnapshot>, StorageError> {

@@ -275,6 +275,9 @@ pub struct CommitOptions {
 /// Everything a run reads and writes, committed together.
 pub struct Run {
     pub(super) session_items: crate::session_snapshot::SessionItems,
+    /// The partition's state row as stored (packed), as loaded or last written: a write whose
+    /// packed state equals it leaves the row as it is.
+    pub(super) stored_state: Option<Value>,
     pub(super) partition_key: Partition,
     /// The lease the run holds; `None` under the `concurrent` policy, which takes none.
     pub(super) lease: Option<Lease>,
@@ -387,11 +390,16 @@ impl Run {
         commit.context_scopes = self.context_scopes.clone();
         commit.scope_writes = self.scope_writes.clone();
         commit.app_writes = self.app_writes.clone();
-        if let Some(state) = &commit.state {
-            let (packed, items) =
-                self.session_items.clone().pack(state, &shortuuid("session_item_"))?;
-            commit.state = Some(packed);
-            commit.session_items = items;
+        if let Some(state) = commit.state.take() {
+            let (packed, items) = self.session_items.clone().pack(
+                &state,
+                &shortuuid("session_item_"),
+                &self.history,
+            )?;
+            if self.stored_state.as_ref() != Some(&packed) {
+                commit.state = Some(packed);
+                commit.session_items = items;
+            }
         }
         commit.loaded_state =
             commit.loaded_state.as_ref().map(crate::session_snapshot::routing_budget);
@@ -450,25 +458,29 @@ impl Run {
         commit.context_scopes = self.context_scopes.clone();
         let id = shortuuid("checkpoint_");
         let mut cache = self.session_items.clone();
-        let (packed, items) = cache.pack(&state, &id)?;
-        commit.state = Some(packed);
-        commit.session_items = items;
-        let conn = &*self.partition_key.thread.conn;
+        let (packed, items) = cache.pack(&state, &id, &rows)?;
+        let changed = self.stored_state.as_ref() != Some(&packed);
+        commit.state = changed.then(|| packed.clone());
+        if changed {
+            commit.session_items = items;
+        }
+        let thread = &self.partition_key.thread;
+        let (conn, lease_ms) = (&*thread.conn, thread.timing.millis());
         let partition_key = self.partition_key.name();
         let fence = lease.fence();
         let write = || async {
             lease.check()?;
-            db::session_checkpoint(conn, partition_key, fence, &id, &commit).await
+            db::session_checkpoint(conn, partition_key, fence, lease_ms, &id, &commit).await
         };
         let probe = || async {
             let rows = conn.query(SelectAppliedWrite { id: &id }.bind()).await?;
             Ok((!rows.is_empty()).then_some(()))
         };
-        self.partition_key
-            .thread
-            .resend(crate::telemetry::StorageWrite::Commit)
-            .probed(write, probe)
-            .await?;
+        // The checkpoint renews the lease as it writes, from before its first attempt.
+        let started = thread.clock().now();
+        thread.resend(crate::telemetry::StorageWrite::Commit).probed(write, probe).await?;
+        lease.renewed_by_write(started)?;
+        self.stored_state = Some(packed);
         self.loaded = rows
             .iter()
             .filter(|row| row.stored())

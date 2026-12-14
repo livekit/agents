@@ -67,7 +67,7 @@ async fn compact_checkpoints_reuse_values_and_preserve_private_revisions() {
     assert_eq!(journal.iter().filter(|row| row.r#type == "session_item").count(), 3);
     let raw = partition.info().await.unwrap().unwrap().state;
     assert!(serde_json::to_string(&raw).unwrap().len() < 1000);
-    let (restored, _) = hydrate(&**thread.conn(), "default", raw).await.unwrap();
+    let (restored, _) = hydrate(&**thread.conn(), "default", raw, &[]).await.unwrap();
     assert_eq!(restored, Some(state.clone()));
 
     // One fork edits the shared item; the other must keep the exact old revision.
@@ -171,10 +171,10 @@ async fn a_missing_immutable_revision_is_an_error() {
     let fixture = Backend::Sqlite.fixture(None).await;
     let thread = fixture.thread().await;
     thread.ensure_schema().await.unwrap();
-    let packed = json!({"version": 1, "kind": "conversation", "storage_version": 1,
+    let packed = json!({"version": 1, "kind": "conversation", "storage_version": STORAGE_VERSION,
         "state": {"frames": {"root": {"history": "missing", "visible_dialogue": "missing"}}}});
     assert!(matches!(
-        hydrate(&**thread.conn(), "default", Some(packed)).await,
+        hydrate(&**thread.conn(), "default", Some(packed), &[]).await,
         Err(StorageError::Invalid(_))
     ));
     fixture.cleanup(&[&thread]).await;
@@ -194,7 +194,7 @@ async fn long_histories_do_not_grow_the_routing_snapshot() {
     run.checkpoint_session(state.clone(), vec![]).await.unwrap();
     let raw = partition.info().await.unwrap().unwrap().state;
     assert!(serde_json::to_string(&raw).unwrap().len() < 1000);
-    let (hydrated, _) = hydrate(&**thread.conn(), "default", raw).await.unwrap();
+    let (hydrated, _) = hydrate(&**thread.conn(), "default", raw, &[]).await.unwrap();
     assert_eq!(hydrated, Some(state));
     run.commit(CommitOptions::default()).await.unwrap();
     fixture.cleanup(&[&thread]).await;
@@ -283,7 +283,7 @@ async fn long_history_checkpoint_latency_benchmark() {
         writes.push(checkpoint_started.elapsed());
         let read_started = std::time::Instant::now();
         let raw = partition.info().await.unwrap().unwrap().state;
-        let (restored, _) = hydrate(&**thread.conn(), "default", raw).await.unwrap();
+        let (restored, _) = hydrate(&**thread.conn(), "default", raw, &[]).await.unwrap();
         reads.push(read_started.elapsed());
         assert_eq!(restored.as_ref(), Some(&state));
     }
@@ -304,5 +304,50 @@ async fn long_history_checkpoint_latency_benchmark() {
         serde_json::to_vec(&packed).unwrap().len()
     );
     run.commit(CommitOptions::default()).await.unwrap();
+    fixture.cleanup(&[&thread]).await;
+}
+
+/// A voice conversation's routing state refers to the partition's rows instead of copying them:
+/// it stays the same as the conversation grows, no `session_item` entry is written for it, and a
+/// fresh owner reads the whole history back.
+#[tokio::test]
+async fn the_voice_history_refers_to_the_partition_rows() {
+    use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
+    use lk_agents_abi::{ChatItem, ChatMessage, Role};
+
+    let fixture = Backend::Sqlite.fixture(None).await;
+    let thread = fixture.thread().await;
+    let partition = thread.partition("default");
+    let holder = Holder::new("voice-rows");
+    let mut run = partition.open(RunOptions::new("voice", ""), &holder).await.unwrap();
+    let said = |id: &str, role, text: &str| {
+        ChatItem::Message(ChatMessage::text(id, role, text, std::time::UNIX_EPOCH))
+    };
+    let mut history =
+        vec![said("ask", Role::User, "Book a table."), said("ok", Role::Assistant, "Done.")];
+    let state = crate::session_state::voice_value("desk".into(), history.clone(), None).unwrap();
+    run.checkpoint_session(state.clone(), history.iter().map(encode_chat_item).collect())
+        .await
+        .unwrap();
+    let first = partition.info().await.unwrap().unwrap().state;
+
+    history.push(said("thanks", Role::User, "Thanks."));
+    let grown =
+        crate::session_state::voice_value("desk".into(), history.clone(), Some(&state)).unwrap();
+    run.checkpoint_session(grown.clone(), history.iter().map(encode_chat_item).collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        partition.info().await.unwrap().unwrap().state,
+        first,
+        "the routing row is unchanged"
+    );
+    let journal = thread.journal(0, 100).await.unwrap();
+    assert_eq!(journal.iter().filter(|row| row.r#type == "session_item").count(), 0);
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let mut reopened = partition.open(RunOptions::new("next", ""), &holder).await.unwrap();
+    assert_eq!(reopened.state(), Some(&grown));
+    reopened.commit(CommitOptions::default()).await.unwrap();
     fixture.cleanup(&[&thread]).await;
 }

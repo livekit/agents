@@ -2,11 +2,72 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
 use crate::sql::{Bind, FromCell, SqlValue};
 use crate::thread::schema::SelectSessionItems;
-use crate::{StorageError, ThreadDbConnection};
+use crate::{ItemRow, StorageError, ThreadDbConnection};
+
+/// The stored session format. A snapshot of another version is refused, never migrated.
+const STORAGE_VERSION: u64 = 2;
+
+/// The root frame's history, stored as a reference to the partition's own `items` rows.
+const PARTITION_HISTORY: &str = "partition:items";
+/// A dialogue list equal to the user and assistant messages of the partition's `items` rows.
+const PARTITION_DIALOGUE: &str = "partition:dialogue";
+
+/// The partition's conversation rows as the routing snapshot spells them: the root frame's
+/// history and its dialogue. Written in the same transaction as the snapshot that refers to them.
+struct PartitionViews {
+    history: Value,
+    dialogue: Value,
+}
+
+impl PartitionViews {
+    fn new(items: &[ItemRow]) -> Result<Self, StorageError> {
+        let history = items
+            .iter()
+            .filter(|row| row.stored())
+            .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dialogue = crate::session_state::dialogue(&history);
+        Ok(Self { history: to_value(&history)?, dialogue: to_value(&dialogue)? })
+    }
+
+    /// Replaces the root frame's history and dialogues that equal these rows with references.
+    fn refer(&self, state: &mut Value) {
+        let Some(data) = state.get_mut("state") else { return };
+        let root = data.get("root_frame_id").and_then(Value::as_str).map(str::to_owned);
+        let refer = |list: Option<&mut Value>, rows: &Value, reference: &str| {
+            if let Some(list) = list.filter(|list| **list == *rows) {
+                *list = Value::String(reference.to_owned());
+            }
+        };
+        refer(data.get_mut("chat_history"), &self.dialogue, PARTITION_DIALOGUE);
+        let Some(frame) = root.and_then(|root| data.get_mut("frames")?.get_mut(root)) else {
+            return;
+        };
+        refer(frame.get_mut("history"), &self.history, PARTITION_HISTORY);
+        refer(frame.get_mut("visible_dialogue"), &self.dialogue, PARTITION_DIALOGUE);
+    }
+
+    fn resolve(&self, reference: &str) -> Option<&Value> {
+        match reference {
+            PARTITION_HISTORY => Some(&self.history),
+            PARTITION_DIALOGUE => Some(&self.dialogue),
+            _ => None,
+        }
+    }
+}
+
+fn to_value(value: &impl serde::Serialize) -> Result<Value, StorageError> {
+    serde_json::to_value(value).map_err(|error| invalid(error.to_string()))
+}
+
+fn partition_reference(value: &Value) -> bool {
+    matches!(value.as_str(), Some(PARTITION_HISTORY | PARTITION_DIALOGUE))
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct SessionItems {
@@ -36,10 +97,6 @@ fn content(state: &mut Value) -> Option<Vec<SessionContent<'_>>> {
     let mut content = Vec::new();
     let envelope = state.as_object_mut()?;
     for (field, value) in envelope {
-        if field == "pending_user_turns" {
-            content.push(SessionContent::Sequence(value));
-            continue;
-        }
         if field != "state" {
             continue;
         }
@@ -118,14 +175,21 @@ impl SessionItems {
     }
 
     /// Payload revisions and ordered item-reference lists are immutable. Routing stores one
-    /// list reference per frame, so its size does not grow with the conversation length.
+    /// list reference per frame, so its size does not grow with the conversation length. The
+    /// root frame's history equal to `items`, the partition's rows written with this snapshot,
+    /// refers to those rows instead of copying them.
     pub(crate) fn pack(
         &mut self,
         state: &Value,
         operation: &str,
+        items: &[ItemRow],
     ) -> Result<(Value, Vec<SessionItemWrite>), StorageError> {
         let mut packed = state.clone();
-        let Some(content) = content(&mut packed) else { return Ok((packed, Vec::new())) };
+        if content(&mut packed).is_none() {
+            return Ok((packed, Vec::new()));
+        }
+        PartitionViews::new(items)?.refer(&mut packed);
+        let content = content(&mut packed).ok_or_else(|| invalid("invalid session content"))?;
         let mut writes = Vec::new();
         let mut referenced = BTreeMap::new();
         for value in content {
@@ -135,6 +199,7 @@ impl SessionItems {
                     *value = Value::String(key);
                     continue;
                 }
+                SessionContent::Sequence(value) if partition_reference(value) => continue,
                 SessionContent::Sequence(value) => value,
             };
             let values = history.as_array().ok_or_else(|| invalid("invalid session history"))?;
@@ -155,7 +220,7 @@ impl SessionItems {
         packed
             .as_object_mut()
             .ok_or_else(|| invalid("session state must be an object"))?
-            .insert("storage_version".into(), Value::from(1));
+            .insert("storage_version".into(), Value::from(STORAGE_VERSION));
         Ok((packed, writes))
     }
 }
@@ -190,19 +255,35 @@ fn reference_list(value: &Value) -> Result<Vec<String>, StorageError> {
 
 /// Referenced lists and payloads can be read after routing: their meanings cannot change,
 /// and the checkpoint that published the references inserted them in the same transaction.
+/// `items` are the partition's rows, read with the snapshot.
 pub(crate) async fn hydrate(
     conn: &dyn ThreadDbConnection,
     partition_key: &str,
     state: Option<Value>,
+    items: &[ItemRow],
 ) -> Result<(Option<Value>, SessionItems), StorageError> {
     let Some(mut state) = state else { return Ok((None, SessionItems::default())) };
     if state.get("storage_version").is_none() {
         return Ok((Some(state), SessionItems::default()));
     }
-    if state.get("storage_version") != Some(&Value::from(1)) {
+    if state.get("storage_version") != Some(&Value::from(STORAGE_VERSION)) {
         return Err(invalid("unsupported stored session version"));
     }
-    let content = content(&mut state).ok_or_else(|| invalid("invalid stored session content"))?;
+    let partition = PartitionViews::new(items)?;
+    let mut content =
+        content(&mut state).ok_or_else(|| invalid("invalid stored session content"))?;
+    content.retain_mut(|value| match value {
+        SessionContent::Sequence(value) => {
+            match value.as_str().and_then(|r| partition.resolve(r)) {
+                Some(rows) => {
+                    **value = rows.clone();
+                    false
+                }
+                None => true,
+            }
+        }
+        SessionContent::Value(_) => true,
+    });
     let mut keys = BTreeSet::new();
     for value in &content {
         let (SessionContent::Sequence(history) | SessionContent::Value(history)) = value;

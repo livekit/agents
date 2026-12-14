@@ -69,10 +69,6 @@ struct State {
     observed: u64,
     /// Submission order belongs to this session, not to an individual lease or database run.
     history_sequence: Option<u64>,
-    input_sequence: Option<u64>,
-    /// Only a fresh activation restores recognition left by an earlier owner. Live recognition
-    /// remains with the core even when individual speeches release their database run.
-    recover_pending: bool,
     active: Option<Active>,
 }
 
@@ -91,12 +87,19 @@ struct Active {
     /// Control-only writes keep application operations outside their checkpoint. A speech
     /// taking the run promotes it to a managed execution and releases this guard.
     operation: Option<tokio::sync::OwnedMutexGuard<()>>,
-    /// Recognition progress is durable but not yet accepted model-visible conversation.
-    pending_user_turns: Vec<lk_agents_abi::ChatMessage>,
 }
 
 fn conversational(item: &ChatItem) -> bool {
     !item.as_message().is_some_and(|message| matches!(message.role, Role::System | Role::Developer))
+}
+
+/// The routing snapshot's history: exactly the rows the partition stores, which the snapshot
+/// refers to instead of copying.
+fn stored_history(history: &[ChatItem]) -> Vec<ChatItem> {
+    let stored = |item: &&ChatItem| {
+        encode_chat_item(item).item.map(ItemRow::new).is_some_and(|row| row.stored())
+    };
+    history.iter().filter(stored).cloned().collect()
 }
 
 impl State {
@@ -288,8 +291,6 @@ impl VoiceStore {
                 version: 0,
                 observed: 0,
                 history_sequence: None,
-                input_sequence: None,
-                recover_pending: true,
                 active: None,
             }),
             lease: Mutex::new(None),
@@ -382,27 +383,12 @@ impl VoiceStore {
         let prepared = (|| {
             // The partition as this store last saw it: the turn's own reading, edits included, is
             // the newest.
-            let merged = {
-                let rows = run.history();
-                let mut stored = rows
-                    .iter()
-                    .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                // A previous voice activation ended mid-input. Its latest durable words are
-                // retained as one user item, just as a lost recognition connection retains them.
-                if state.recover_pending
-                    && let Some(routing) = run.state()
-                {
-                    for pending in crate::session_state::pending_voice_inputs(routing)? {
-                        if !stored.iter().any(|item| item.id() == pending.id)
-                            && !local.items.iter().any(|item| item.id() == pending.id)
-                        {
-                            stored.push(ChatItem::Message(pending));
-                        }
-                    }
-                }
-                state.reconcile(stored, local, &self.partition_key)?
-            };
+            let stored = run
+                .history()
+                .iter()
+                .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            let merged = state.reconcile(stored, local, &self.partition_key)?;
             // A new lease reads the latest framework state, including remote work committed
             // by another frontend. Only a partition without saved state needs the locally
             // initialized conversation; the voice ledger carries uncommitted speech history.
@@ -439,7 +425,6 @@ impl VoiceStore {
                 return Err(error);
             }
         };
-        state.recover_pending = false;
         *self.lease.lock() = run.lease().cloned();
         state.active = Some(Active {
             thread,
@@ -447,22 +432,9 @@ impl VoiceStore {
             speeches: speech.into_iter().collect(),
             controls: 0,
             operation: (kind == crate::thread::run::PartitionKind::Context).then_some(fields),
-            pending_user_turns: Vec::new(),
         });
-        if let Some(routing) = self.activation.session_state() {
-            // Acquiring ownership publishes the rows actually read. Local revisions are
-            // written only by a sequenced checkpoint/settle, after rejecting stale submissions.
-            let rows: Vec<StoredItem> = state.known.iter().map(encode_chat_item).collect();
-            state
-                .active
-                .as_mut()
-                .expect("turn was installed")
-                .run
-                .checkpoint_session(routing, rows.clone())
-                .await?;
-            state.wrote(&rows)?;
-            state.version = state.active.as_ref().expect("turn was installed").run.version();
-        }
+        // Acquiring writes nothing beyond the lease: the turn's first checkpoint or its commit
+        // publishes what it read, after rejecting stale submissions.
         Ok(state.snapshot(merged, &self.partition_key))
     }
 
@@ -562,9 +534,6 @@ impl VoiceStore {
             .collect::<Result<Vec<_>, StorageError>>();
         let prepared = history.and_then(|history| {
             *active.run.history_mut() = history;
-            active
-                .pending_user_turns
-                .retain(|message| !rendered.iter().any(|item| item.id() == message.id));
             let current = self.activation.session_state();
             let agent = current
                 .as_ref()
@@ -572,17 +541,14 @@ impl VoiceStore {
                 .transpose()?
                 .flatten()
                 .unwrap_or_default();
-            let routing = crate::session_state::voice_progress_value(
-                agent,
-                active
-                    .run
-                    .history()
-                    .iter()
-                    .map(|item| decode_chat_item(item.payload.clone()).map_err(StorageError::from))
-                    .collect::<Result<_, _>>()?,
-                &active.pending_user_turns,
-                current.as_ref(),
-            )?;
+            let history = active
+                .run
+                .history()
+                .iter()
+                .filter(|row| row.stored())
+                .map(|row| decode_chat_item(row.payload.clone()).map_err(StorageError::from))
+                .collect::<Result<_, _>>()?;
+            let routing = crate::session_state::voice_value(agent, history, current.as_ref())?;
             self.activation.stage_session(routing.clone())?;
             active.run.set_state(routing);
             active.run.stage_scopes(self.activation.writes());
@@ -644,21 +610,10 @@ impl VoiceStore {
         let rendered = state.reconcile(stored, history.clone(), &self.partition_key)?;
         let history: Vec<_> =
             rendered.iter().filter(|item| conversational(item)).cloned().collect();
-        state
-            .active
-            .as_mut()
-            .expect("the caller holds the active run")
-            .pending_user_turns
-            .retain(|pending| !history.iter().any(|item| item.id() == pending.id));
         let expected = self.activation.session_state();
-        let routing = crate::session_state::voice_progress_value(
-            agent,
-            history.clone(),
-            &state.active.as_ref().expect("the caller holds the active run").pending_user_turns,
-            expected.as_ref(),
-        )?;
-        let rows: Vec<StoredItem> =
-            history.iter().filter(|item| conversational(item)).map(encode_chat_item).collect();
+        let routing =
+            crate::session_state::voice_value(agent, stored_history(&history), expected.as_ref())?;
+        let rows: Vec<StoredItem> = history.iter().map(encode_chat_item).collect();
         state
             .active
             .as_mut()
@@ -794,57 +749,7 @@ impl VoiceStorage for VoiceStore {
         &self,
         progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
     ) -> StorageWork<'_, VoiceHistory> {
-        Box::pin(async move {
-            use lk_agents_abi::storage::voice::VoiceConversationBoundary;
-            let mut state = self.state.lock().await;
-            let result = async {
-                let mut history = self
-                    .begin_locked(
-                        &mut state,
-                        None,
-                        progress.history,
-                        crate::thread::run::PartitionKind::Voice,
-                    )
-                    .await?;
-                let newer_history =
-                    state.history_sequence.is_none_or(|held| progress.sequence > held);
-                let newer_inputs = state.input_sequence.is_none_or(|held| progress.sequence > held);
-                let active = state.active.as_mut().ok_or_else(|| {
-                    StorageError::Invalid("the voice conversation has ended".into())
-                })?;
-                if !newer_history {
-                    history.items = active
-                        .run
-                        .history()
-                        .iter()
-                        .map(|row| {
-                            decode_chat_item(row.payload.clone()).map_err(StorageError::from)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                }
-                if newer_inputs {
-                    active.pending_user_turns = progress.pending_user_turns;
-                    state.input_sequence = Some(progress.sequence);
-                }
-                if progress.boundary == VoiceConversationBoundary::Progress {
-                    history = self.checkpoint_history(&mut state, progress.agent, &history).await?;
-                    state.history_sequence = Some(
-                        state
-                            .history_sequence
-                            .map_or(progress.sequence, |held| held.max(progress.sequence)),
-                    );
-                }
-                if progress.boundary == VoiceConversationBoundary::UserTurnCompleted {
-                    return self.finish_locked(&mut state, None, progress.sequence, history).await;
-                }
-                Ok(history)
-            }
-            .await;
-            let diagnostics = std::mem::take(&mut state.diagnostics);
-            drop(state);
-            self.log_history(diagnostics);
-            result
-        })
+        Box::pin(self.finish(None, progress.sequence, progress.history))
     }
     fn checkpoint(
         &self,

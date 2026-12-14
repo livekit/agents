@@ -38,7 +38,6 @@ struct ControlScope {
     owner: Owned<ControlResource>,
     released: signal::Cell<Option<Result<(), StorageError>>>,
     snapshot: SessionSnapshot,
-    value: Value,
     expected: Option<Value>,
     thread_id: String,
 }
@@ -188,14 +187,14 @@ impl BoundSessionControl for ControlBinding {
                             "this bound partition has no saved conversation".into(),
                         )
                     })?;
-                let checked = crate::session_state::SessionState::from_value(value.clone())?;
+                let checked = crate::session_state::SessionState::from_value(value)?;
                 let snapshot = checked._snapshot_data()?.ok_or_else(|| {
                     StorageError::Invalid("this bound partition has no saved conversation".into())
                 })?;
-                Ok::<_, StorageError>((value, checked, snapshot))
+                Ok::<_, StorageError>((checked, snapshot))
             }
             .await;
-            let (value, checked, snapshot) = match loaded {
+            let (checked, snapshot) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     release_control(owner, released, false).await?;
@@ -207,7 +206,6 @@ impl BoundSessionControl for ControlBinding {
                 owner,
                 released,
                 snapshot,
-                value,
                 expected,
                 thread_id: database.thread_id.clone(),
             })))
@@ -225,10 +223,7 @@ impl SessionControlScope for ControlScope {
 
     fn checkpoint(&mut self, state: SessionSnapshot) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async move {
-            let mut value = crate::session_state::snapshot_value(state.clone())?;
-            if let Some(pending) = self.value.get("pending_user_turns") {
-                value["pending_user_turns"] = pending.clone();
-            }
+            let value = crate::session_state::snapshot_value(state.clone())?;
             let run = self.owner.run.as_mut().expect("the control scope retains its run");
             // Preserve the partition's delivered rows. Task control edits neither app data
             // nor voice/text dialogue, and must not synthesize a replacement history.
@@ -239,8 +234,7 @@ impl SessionControlScope for ControlScope {
                 &self.owner.store,
                 &crate::session_state::SessionState::from_value(value.clone())?,
             );
-            self.expected = Some(value.clone());
-            self.value = value;
+            self.expected = Some(value);
             self.snapshot = state;
             Ok(())
         })
