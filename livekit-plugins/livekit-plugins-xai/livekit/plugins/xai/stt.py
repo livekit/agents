@@ -153,7 +153,7 @@ class STT(stt.STT):
         lang = language if is_given(language) else self._opts.language
         form = aiohttp.FormData()
         # xAI may ignore option fields that come after `file`, so add `file` last.
-        form.add_field("language", lang)
+        form.add_field("language", LanguageCode(lang))
         form.add_field("format", "true")
         form.add_field("diarize", str(self._opts.enable_diarization).lower())
         form.add_field(
@@ -428,7 +428,7 @@ class SpeechStream(stt.RecognizeStream):
             ("sample_rate", str(self._opts.sample_rate)),
             ("interim_results", str(self._opts.enable_interim_results).lower()),
             ("diarize", str(self._opts.enable_diarization).lower()),
-            ("language", str(self._opts.language)),
+            ("language", LanguageCode(self._opts.language)),
             ("endpointing", str(self._opts.endpointing)),
         ]
         if is_given(self._opts.vad_threshold):
