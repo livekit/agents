@@ -382,7 +382,8 @@ class STT(stt.STT):
                 a clip is limited by the 100 MB inline request size, about 39 minutes at
                 16 kHz.
             realtime_input_config: Live input settings. Disabling automatic activity
-                detection requires a local ``vad``.
+                detection without a local ``vad`` starts activity on the first nonempty
+                audio frame, including silence. Call ``flush()`` or ``end_input()`` to end it.
             vad: Local voice activity detector for Live models. Supplying one disables
                 Google's automatic detection. Audio streams continuously while the VAD
                 signals speech start and end. A flush also closes active speech.
@@ -420,8 +421,6 @@ class STT(stt.STT):
                 activity_detection = types.AutomaticActivityDetection()
                 realtime_input_config.automatic_activity_detection = activity_detection
             activity_detection.disabled = True
-        elif activity_detection is not None and activity_detection.disabled:
-            raise ValueError("Disabling automatic activity detection requires a vad")
         if (word_timestamps or diarization) and not unary:
             raise ValueError(
                 "word_timestamps and diarization are only supported by gemini-transcribe-1"
@@ -441,6 +440,9 @@ class STT(stt.STT):
                 offline_recognize=unary,
                 # gemini-transcribe-1 can't combine custom_vocabulary with these
                 keyterms=not (word_timestamps or diarization),
+                manual_flush=vad is None
+                and activity_detection is not None
+                and activity_detection.disabled is True,
             )
         )
 
@@ -873,7 +875,9 @@ class RecognizeStream(stt.RecognizeStream):
         async with self._client.aio.live.connect(model=self._opts.model, config=config) as session:
             drain_started = asyncio.Event()
             final_required = asyncio.Event()
-            activity_ended = asyncio.Event() if self._vad is not None else None
+            activity_ended = (
+                asyncio.Event() if self._vad is not None or self.manual_flush else None
+            )
 
             async def send() -> None:
                 await self._send_loop(session, activity_ended=activity_ended)
@@ -951,7 +955,7 @@ class RecognizeStream(stt.RecognizeStream):
 
     async def _send_loop(self, session: Any, *, activity_ended: asyncio.Event | None) -> None:
         if self._vad is None:
-            await self._send_audio(session)
+            await self._send_audio(session, manual_end=activity_ended)
             return
 
         assert activity_ended is not None
@@ -967,17 +971,34 @@ class RecognizeStream(stt.RecognizeStream):
                 await utils.aio.cancel_and_wait(*tasks)
                 await detector.aclose()
 
-    async def _send_audio(self, session: Any, detector: vad.VADStream | None = None) -> None:
+    async def _send_audio(
+        self,
+        session: Any,
+        detector: vad.VADStream | None = None,
+        *,
+        manual_end: asyncio.Event | None = None,
+    ) -> None:
+        active = False
         async for data in self._input_ch:
             if isinstance(data, self._FlushSentinel):
                 if detector is not None:
                     # Drain the detector before starting a fresh segment. A VAD flush
                     # alone can discard active speech without emitting END_OF_SPEECH.
                     break
+                if manual_end is not None and active:
+                    await self._end_activity(
+                        session,
+                        manual_end,
+                        wait=not (self._input_ch.closed and self._input_ch.empty()),
+                    )
+                    active = False
                 continue
             if detector is not None:
                 detector.push_frame(data)
             if data.samples_per_channel:
+                if manual_end is not None and not active:
+                    await session.send_realtime_input(activity_start=types.ActivityStart())
+                    active = True
                 await session.send_realtime_input(
                     audio=types.Blob(
                         data=data.data.tobytes(),
@@ -993,26 +1014,31 @@ class RecognizeStream(stt.RecognizeStream):
     async def _send_activity(
         self, session: Any, detector: vad.VADStream, activity_ended: asyncio.Event
     ) -> None:
-        async def end_activity(*, wait: bool) -> None:
-            activity_ended.clear()
-            await session.send_realtime_input(activity_end=types.ActivityEnd())
-            # Gemini can drop a new activity_start until it acknowledges the previous end.
-            if wait:
-                await asyncio.wait_for(
-                    activity_ended.wait(), timeout=self._conn_options.final_response_timeout
-                )
-
         speaking = False
         async for event in detector:
             if event.type == vad.VADEventType.START_OF_SPEECH and not speaking:
                 await session.send_realtime_input(activity_start=types.ActivityStart())
                 speaking = True
             elif event.type == vad.VADEventType.END_OF_SPEECH and speaking:
-                await end_activity(wait=True)
+                # The detector can still have queued starts after the input channel closes.
+                await self._end_activity(session, activity_ended, wait=True)
                 speaking = False
 
         if speaking:
-            await end_activity(wait=not (self._input_ch.closed and self._input_ch.empty()))
+            await self._end_activity(
+                session, activity_ended, wait=not (self._input_ch.closed and self._input_ch.empty())
+            )
+
+    async def _end_activity(
+        self, session: Any, activity_ended: asyncio.Event, *, wait: bool
+    ) -> None:
+        activity_ended.clear()
+        await session.send_realtime_input(activity_end=types.ActivityEnd())
+        # Gemini can drop a new activity_start until it acknowledges the previous end.
+        if wait:
+            await asyncio.wait_for(
+                activity_ended.wait(), timeout=self._conn_options.final_response_timeout
+            )
 
     def _send(
         self,

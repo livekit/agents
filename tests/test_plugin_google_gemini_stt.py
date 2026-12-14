@@ -437,9 +437,86 @@ def _live_config(disabled: bool):
     )
 
 
-def test_disabled_activity_detection_requires_vad() -> None:
-    with pytest.raises(ValueError, match="requires a vad"):
-        STT(api_key="k", realtime_input_config=_live_config(True))
+async def test_manual_activity_wraps_only_nonempty_segments() -> None:
+    from google.genai import types
+
+    ends = asyncio.Queue[None]()
+
+    async def receive() -> AsyncIterator[_Message]:
+        while True:
+            await ends.get()
+            yield _Message(voice_activity=_VoiceActivity(types.VoiceActivityType.ACTIVITY_END))
+            yield _Message(_ServerContent(turn_complete=True))
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        session = AsyncMock()
+        client_cls.return_value.aio.live.connect.return_value.__aenter__.return_value = session
+        session.receive = receive
+        session.send_realtime_input.side_effect = lambda **kw: (
+            ends.put_nowait(None) if "activity_end" in kw else None
+        )
+        async with STT(api_key="k", realtime_input_config=_live_config(True)).stream() as stream:
+            assert stream.manual_flush
+            stream.flush()
+            stream.push_frame(_frame())
+            stream.push_frame(_speech_frame())
+            stream.flush()
+            stream.flush()
+            stream.push_frame(_speech_frame())
+            stream.end_input()
+            _ = [event async for event in stream]
+
+    assert [tuple(c.kwargs) for c in session.send_realtime_input.await_args_list] == [
+        ("activity_start",),
+        ("audio",),
+        ("audio",),
+        ("activity_end",),
+        ("activity_start",),
+        ("audio",),
+        ("activity_end",),
+    ]
+
+
+@pytest.mark.real_time
+async def test_manual_commit_flushes_gemini_without_vad() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    audio = asyncio.Event()
+    ended = asyncio.Event()
+
+    async def send(**kwargs: Any) -> None:
+        if "audio" in kwargs:
+            audio.set()
+        if "activity_end" in kwargs:
+            ended.set()
+
+    async def receive() -> AsyncIterator[_Message]:
+        await ended.wait()
+        yield _Message(_ServerContent(input_transcription=_Transcription("Hello.")))
+        await asyncio.Future()
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        client_cls.return_value.aio.aclose = AsyncMock()
+        live = client_cls.return_value.aio.live.connect.return_value.__aenter__.return_value
+        live.send_realtime_input = send
+        live.receive = receive
+        engine = STT(api_key="k", realtime_input_config=_live_config(True))
+        session = AgentSession(
+            stt=engine,
+            turn_handling={"turn_detection": "manual"},
+            session_close_transcript_timeout=0.0,
+            aec_warmup_duration=None,
+        )
+        await session.start(Agent(instructions="test"))
+        try:
+            assert session._activity and session._activity._audio_recognition
+            session._activity._audio_recognition._push_audio(_frame())
+            await asyncio.wait_for(audio.wait(), timeout=2)
+            assert not ended.is_set()
+            assert await session.commit_user_turn(skip_reply=True) == "Hello."
+        finally:
+            await session.aclose()
+            await engine.aclose()
 
 
 def test_vad_preserves_caller_input_config() -> None:
@@ -629,7 +706,10 @@ async def test_automatic_detection_streams_audio_continuously(configured: bool) 
 
 
 @pytest.mark.parametrize("max_retry", [0, 1])
-async def test_manual_flush_timeout_preserves_queued_audio_for_retry(max_retry: int) -> None:
+@pytest.mark.parametrize("local_vad", [False, True])
+async def test_manual_flush_timeout_preserves_queued_audio_for_retry(
+    max_retry: int, local_vad: bool
+) -> None:
     from livekit.agents import APIConnectOptions, APITimeoutError
 
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
@@ -638,7 +718,11 @@ async def test_manual_flush_timeout_preserves_queued_audio_for_retry(max_retry: 
         connect.return_value.__aenter__.side_effect = [first, retry]
         first.receive = MagicMock(side_effect=_one_turn())
         retry.receive = MagicMock(side_effect=_one_turn())
-        engine = STT(api_key="k", vad=_TestVAD())
+        engine = STT(
+            api_key="k",
+            vad=_TestVAD() if local_vad else None,
+            realtime_input_config=_live_config(True),
+        )
         async with engine.stream(
             conn_options=APIConnectOptions(max_retry=max_retry, final_response_timeout=0.5)
         ) as stream:
@@ -652,7 +736,11 @@ async def test_manual_flush_timeout_preserves_queued_audio_for_retry(max_retry: 
                 with pytest.raises(APITimeoutError):
                     _ = [event async for event in stream]
 
-        segment = [("audio",), ("activity_start",), ("activity_end",)]
+        segment = (
+            [("audio",), ("activity_start",), ("activity_end",)]
+            if local_vad
+            else [("activity_start",), ("audio",), ("activity_end",)]
+        )
         assert [tuple(c.kwargs) for c in first.send_realtime_input.await_args_list] == segment
         assert [tuple(c.kwargs) for c in retry.send_realtime_input.await_args_list] == (
             segment if max_retry else []
