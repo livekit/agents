@@ -367,14 +367,8 @@ class _FrameChunker:
         self._input_rate = None
 
     def push(self, frame: rtc.AudioFrame) -> list[np.ndarray]:
-        if frame.num_channels != 1:
-            # Krisp sessions take one channel: average them, as the built-in detector does
-            frame = rtc.AudioFrame(
-                data=utils.audio.downmix_to_mono(frame).tobytes(),
-                sample_rate=frame.sample_rate,
-                num_channels=1,
-                samples_per_channel=frame.samples_per_channel,
-            )
+        # Krisp sessions take one channel
+        frame = utils.audio.downmix_to_mono(frame)
 
         if frame.sample_rate != self._input_rate:
             # samples buffered at the previous rate must not be glued to the new audio
