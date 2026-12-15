@@ -2,9 +2,12 @@ tests/host/test_recording.py
   s_541a982c71f3f5::t_54c7eb87bcae69 154-194
   s_541a982c71f3f5::t_fbc74ce9561cdf 27-29,91-94,97-101,103
   s_541a982c71f3f5::t_9857ff4df3983f 1-4,8-10,12-26,31-37,39-52,54-60,69-90,95-96,102,104-118,121-153,195
+  s_541a982c71f3f5::t_1adfcf3cce3194 5-7,11,53,61-68,119-120,214,216,219,222,224,230,236,239-240,242,249,251
+  s_541a982c71f3f5::t_6505a93b3f754b 30,38
 docs/telemetry.md
   s_541a982c71f3f5::t_54c7eb87bcae69 144-157
   s_541a982c71f3f5::t_5a8dbbfb34cfe6 133-143,164-167,169-171
+  s_541a982c71f3f5::t_6505a93b3f754b 158-163,168
 python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
   s_541a982c71f3f5::t_54c7eb87bcae69 972-974
   s_541a982c71f3f5::t_bff25daaae5bbc 59,970,975
@@ -17,6 +20,7 @@ rust/crates/lk-agents-runtime/src/a2a/door/mod.rs
 python/livekit-agents/livekit/agents/_generated/facades_voice_agent_session.py
   s_541a982c71f3f5::t_54c7eb87bcae69 124-126
   s_541a982c71f3f5::t_f77f86efe44741 127
+  s_541a982c71f3f5::t_1adfcf3cce3194 11,32,35,122,134-135,141
 python/livekit-agents/livekit/agents/voice/_session_bindings.py
   s_541a982c71f3f5::t_93e83caa93d4e8 32
   s_541a982c71f3f5::t_fcddbfa5705616 357,364,476-477
@@ -29,6 +33,7 @@ python/livekit-agents/livekit/agents/a2a.py
   s_541a982c71f3f5::t_93e83caa93d4e8 30
 python/livekit-agents/livekit/agents/job.py
   s_541a982c71f3f5::t_fcddbfa5705616 228,233
+  s_541a982c71f3f5::t_1adfcf3cce3194 43-44
 python/livekit-agents/livekit/agents/ipc/__init__.py
   s_541a982c71f3f5::t_93e83caa93d4e8 21
   s_541a982c71f3f5::t_fcddbfa5705616 51,68
@@ -57,16 +62,20 @@ rust/crates/lk-agents-core/src/telemetry/report/mod.rs
   s_541a982c71f3f5::t_17bf90bb15aecb 13,21-23,25-27,29,42-43
   s_541a982c71f3f5::t_98059ee2018ca0 28,30-34,36-41
   s_541a982c71f3f5::t_1934335e078232 24,35,44
+  s_541a982c71f3f5::t_ffc9b7055889bc 75
 rust/crates/lk-agents-runtime/src/a2a/mod.rs
   s_541a982c71f3f5::t_f5cf970a920d91 6,189,225
+  s_541a982c71f3f5::t_ffc9b7055889bc 631-638,645
 rust/crates/lk-agents-runtime/src/a2a/handler.rs
   s_541a982c71f3f5::t_f5cf970a920d91 99,335,346,354,379-381
 rust/crates/lk-agents-net/src/export/otlp/mod.rs
   s_541a982c71f3f5::t_98059ee2018ca0 127-130,133-134,136-137
   s_541a982c71f3f5::t_add8ee7b6ced8f 94-101,131
+  s_541a982c71f3f5::t_1adfcf3cce3194 132
 rust/crates/lk-agents-net/src/export/otlp/destination.rs
   s_541a982c71f3f5::t_98059ee2018ca0 205-209,212-215,218-223,225-233
   s_541a982c71f3f5::t_84431b83ccff50 211
+  s_541a982c71f3f5::t_1adfcf3cce3194 210
 rust/crates/lk-agents-runtime/src/voice/session/owner_tests.rs
   s_541a982c71f3f5::t_98059ee2018ca0 151,302,634
 rust/crates/lk-agents-worker/src/server/host.rs
@@ -75,6 +84,8 @@ rust/crates/lk-agents-worker/src/server/host.rs
 rust/crates/lk-agents-worker/src/ipc/job_run.rs
   s_541a982c71f3f5::t_98059ee2018ca0 129-134,145-149,151-154
   s_541a982c71f3f5::t_17bf90bb15aecb 316-318
+  s_541a982c71f3f5::t_1adfcf3cce3194 135-144
+  s_541a982c71f3f5::t_ffc9b7055889bc 321,323
 python/livekit-agents/livekit/agents/worker.py
   s_541a982c71f3f5::t_93e83caa93d4e8 17,20
   s_541a982c71f3f5::t_fcddbfa5705616 153,160,210,350
@@ -82,9 +93,11 @@ python/livekit-agents/livekit/agents/worker.py
   s_541a982c71f3f5::t_58bdf634285c04 138-142,255,259-261
 python/livekit-agents/livekit/agents/ipc/child.py
   s_541a982c71f3f5::t_fcddbfa5705616 62,202
+  s_541a982c71f3f5::t_1adfcf3cce3194 148-150,155-158
 rust/crates/lk-agents-runtime/src/a2a/recording.rs
   s_541a982c71f3f5::t_6cd5c99a99f618 1-11,13-31,34-36,43,53-72,74,76-77,79-87,91,93,105-109,113-114,116-120,123-133,136-142,146-149,151-157,159-161,164-165,172-189,191-210,212-214
   s_541a982c71f3f5::t_977cdbb3fa6eee 73,75,78,88-90,104,112,115,122,135,143-145,150,166-171,211
+  s_541a982c71f3f5::t_ffc9b7055889bc 12,32-33,37-40,42,44-50,52,92,94-103,110-111,121,134,162-163,190
 rust/crates/lk-agents-runtime/src/voice/session/owner.rs
   s_541a982c71f3f5::t_98059ee2018ca0 119-120,415,419,424-426,428,439,583-584,754,763-767,769-774,881
   s_541a982c71f3f5::t_17bf90bb15aecb 427,429-430,432
@@ -106,8 +119,10 @@ rust/crates/lk-agents-abi/src/voice/session_owner.rs
   s_541a982c71f3f5::t_c4e0b256bb93d7 159-162,178,328-331,341,345,360
 rust/crates/lk-agents-abi/src/worker/ipc_host.rs
   s_541a982c71f3f5::t_fbabfebd36cac0 355-361
+  s_541a982c71f3f5::t_1adfcf3cce3194 418
 rust/crates/lk-agents-core/src/telemetry/report/report_tests.rs
   s_541a982c71f3f5::t_cefa292d189712 299,329
+  s_541a982c71f3f5::t_ffc9b7055889bc 153-155,157,176-178,180,303-305,307
 rust/crates/lk-agents-core/src/telemetry/report/upload.rs
   s_541a982c71f3f5::t_ac05b2266ec110 26-27,38,51-52
 rust/crates/lk-agents-fuzz/src/text/drive.rs
@@ -122,6 +137,7 @@ rust/crates/lk-agents-fuzz/src/text/remote_tests.rs
   s_541a982c71f3f5::t_60cc832d55ef7a 480
 rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
   s_541a982c71f3f5::t_1a26ca84e19a5a 336-345,347,349-358,645
+  s_541a982c71f3f5::t_ffc9b7055889bc 434-435,437-439,441
 rust/crates/lk-agents-runtime/src/a2a/door/door_tests.rs
   s_541a982c71f3f5::t_3b3f899cab1671 99
 rust/crates/lk-agents-runtime/src/agent_run/runner.rs
@@ -132,6 +148,7 @@ rust/crates/lk-agents-runtime/src/text_session/mod.rs
   s_541a982c71f3f5::t_78734a605247e5 25,79,590-592
 rust/crates/lk-agents-runtime/src/text_session/runner.rs
   s_541a982c71f3f5::t_b4a7d39d9e3629 248,255-260,301,418,420,422-423,445,535,543,582
+  s_541a982c71f3f5::t_1adfcf3cce3194 419,421
 python/livekit-agents/livekit/agents/_generated/_core_text_session.pyi
   s_541a982c71f3f5::t_71ce919a70ac27 18,37-38
 python/livekit-agents/livekit/agents/_generated/a2a_door.py
@@ -144,6 +161,16 @@ python/livekit-agents/livekit/agents/_generated/text_session.py
   s_541a982c71f3f5::t_a227f844dfef8c 24,53
 rust/crates/lk-agents-py/src/generated/text_session.rs
   s_541a982c71f3f5::t_32103b09400135 78-87
+rust/crates/lk-agents-net/src/export/session_report/session_report_tests.rs
+  s_541a982c71f3f5::t_ffc9b7055889bc 354-355,428-431,433
+rust/crates/lk-agents-net/src/export/session_report/mod.rs
+  s_541a982c71f3f5::t_ffc9b7055889bc 51,68,71
+python/livekit-agents/livekit/agents/_hosted_logs.py
+  s_541a982c71f3f5::t_6505a93b3f754b 103-104,108-111,180,190-194,196,199-202,306,355-370,376-380
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_541a982c71f3f5::t_1adfcf3cce3194 1259-1265,1285-1291,1293-1299,23495-23584,24352-24358,29525-29544
+python/livekit-agents/livekit/agents/_generated/voice_session.py
+  s_541a982c71f3f5::t_1adfcf3cce3194 50,138-139
 ---
 {
   "schema_version": "authorship/3.0.0",
