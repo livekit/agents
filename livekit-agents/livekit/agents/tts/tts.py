@@ -93,10 +93,6 @@ class TTS(
         ``_provider_format.split_all_markup``).
         """
 
-        supports_streaming: ClassVar[bool] = False
-        """Set to True when the TTS stream converts expressive markup before synthesis,
-        including markers split across input chunks."""
-
         def __init__(self, tts: TTS) -> None:
             self._tts = tts
 

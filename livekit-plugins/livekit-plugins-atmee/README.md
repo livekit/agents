@@ -97,21 +97,21 @@ ignores them. To have the LLM direct the face in time with its words, use text m
 ## Text mode
 
 `atmee.TTS` speaks the agent's replies in the avatar's voice. Text mode needs a v2 avatar: with a
-v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_voice"`. With an
-`AvatarSession` of the same avatar, enable [expressive mode](https://docs.livekit.io/agents/models/tts/expressive/)
-to let the LLM choose facial expressions in sync with the words. LiveKit supplies the
-instructions and keeps expression markers out of captions. Use `avatar.gesture()` for gestures.
+v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_voice"`.
+
+To let the LLM steer the voice and face together, add the voice's markup instructions to your
+agent. LiveKit skips automatic prompt injection for native streaming plugins like Atmee, so
+`expressive=True` alone has no effect here. Atmee converts LiveKit expression markers such as
+`<expr type="expression" label="happy"/>` to `[happy]` for speech. LiveKit strips the markers
+from captions. Use `avatar.gesture()` for gestures.
 
 ```python
-session = AgentSession(
-    stt=...,
-    llm=...,
-    tts=atmee.TTS(avatar_id=avatar_id),
-    expressive=True,
-)
+voice = atmee.TTS(avatar_id=avatar_id)
+agent = Agent(instructions=f"You are a helpful assistant.\n\n{voice.markup.llm_instructions()}")
+session = AgentSession(stt=..., llm=..., tts=voice)
 avatar = atmee.AvatarSession(avatar_id=avatar_id)
 await avatar.start(session, room=ctx.room)
-await session.start(agent=Agent(...), room=ctx.room)
+await session.start(agent=agent, room=ctx.room)
 ```
 
 | Parameter | Default | Description |

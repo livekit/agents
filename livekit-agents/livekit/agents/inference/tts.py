@@ -673,8 +673,6 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         self._streams = weakref.WeakSet[SynthesizeStream]()
 
     class Markup(tts.TTS.Markup):
-        supports_streaming = True
-
         def __init__(self, gateway_tts: TTS) -> None:
             super().__init__(gateway_tts)
             self._gateway_tts = gateway_tts

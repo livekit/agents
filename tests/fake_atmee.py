@@ -313,7 +313,7 @@ class FakeSpeechServer:
         elif kind == "causeur.text.delta":
             self.texts[event["reply_id"]] += event["delta"]
         elif kind == "causeur.text.done" and not self.hold:
-            said = re.sub(r"\s*<[^<>]*>\s*", " ", self.texts[event["reply_id"]]).strip()
+            said = re.sub(r"\s*\[[^\[\]]*\]\s*", " ", self.texts[event["reply_id"]]).strip()
             await self.say(said, reply_id=event["reply_id"])
         elif kind == "causeur.playback.ack":
             self.acks.append(event)

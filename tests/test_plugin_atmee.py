@@ -40,7 +40,7 @@ from livekit.agents import (
     Plugin,
     utils,
 )
-from livekit.agents.tts._provider_format import strip_all_markup
+from livekit.agents.tts._provider_format import TranscriptMarkupStripper
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.io import (
     AgentOutput,
@@ -1483,11 +1483,13 @@ async def test_a_speech_session_error_is_logged_and_the_session_goes_on(
     await voice.aclose()
 
 
-async def test_expressive_agent_converts_split_markers_only_for_speech(fake: FakeAtmee) -> None:
+async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="english")
-    agent = Agent(instructions="test", tts=voice, expressive=True)
+    instructions = voice.markup.llm_instructions()
+    assert instructions and '<expr type="expression"' in instructions
+    agent = Agent(instructions=instructions, tts=voice)
     chunks = ("Hello <", 'expr type="expression" label="am', 'used"/> there.')
 
     async def text() -> AsyncIterator[str]:
@@ -1496,10 +1498,10 @@ async def test_expressive_agent_converts_split_markers_only_for_speech(fake: Fak
 
     async with AgentSession(turn_handling={"turn_detection": None}) as session:
         await session.start(agent)
-        assert '<expr type="expression"' in (voice.markup.llm_instructions() or "")
         frames = [f async for f in Agent.default.tts_node(agent, text(), ModelSettings())]
-        assert frames and list(server.texts.values()) == ["Hello <emotion:amused> there."]
-        assert strip_all_markup("".join(chunks)) == "Hello there."
+        assert frames and list(server.texts.values()) == ["Hello [amused] there."]
+        captions = TranscriptMarkupStripper()
+        assert "".join(captions.push(c) for c in chunks) + captions.flush() == "Hello there."
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
@@ -1507,7 +1509,6 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="fr_fr")
-    voice._set_expressive(True)
     assert voice.capabilities.streaming and voice.capabilities.aligned_transcript
     assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "causeur", 24000)
     voice.prewarm()  # as the agent session starts: the speech session opens before the reply
@@ -1527,7 +1528,7 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     assert sent[0] == {"type": "session.start", "session": {"model": "causeur"}}
     kinds = [m["type"] for m in sent[1:4]]
     assert kinds == ["causeur.text.delta", "causeur.text.delta", "causeur.text.done"]
-    assert server.texts[sent[1]["reply_id"]] == "Hello <emotion:amused> there."
+    assert server.texts[sent[1]["reply_id"]] == "Hello [amused] there."
     # with no renderer to say otherwise, the audio counts as played once handed on
     statuses = [(a["status"], a.get("played_samples")) for a in server.acks]
     assert statuses == [("started", None), ("finished", 2400)]
@@ -1535,12 +1536,10 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     ids = {(a["delivery_id"], a["playback_id"], a["start_sample"]) for a in server.acks}
     assert ids == {(1, 101, 0)}
 
-    # Non-streaming synthesis uses the same session and ignores unknown emotions.
-    async with voice.synthesize(
-        '<expression value="unknown"/>And <expression value="happy"/>again.'
-    ) as stream:
+    # Non-streaming synthesis uses the same session and bracket directions.
+    async with voice.synthesize('And <expr type="expression" label="happy"/>again.') as stream:
         await _heard(stream)
-    assert list(server.texts.values())[-1] == "And <emotion:happy>again."
+    assert list(server.texts.values())[-1] == "And [happy]again."
     assert server.violations == [] and len(fake.calls("POST", SPEECH)) == 1
     await voice.aclose()
     assert fake.calls("POST", _speech_end("spch_t"))
@@ -1560,7 +1559,7 @@ async def test_a_reply_the_agent_stops_is_cancelled(fake: FakeAtmee) -> None:
 
 
 def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
-    text = "Hello <emotion:amused> there, [laughs] my friend. How are you?"
+    text = "Hello [amused] there, [laughs] my friend. How are you?"
     assert _text_after(text, "") == text
     assert _text_after(text, "Hello there, ") == "[laughs] my friend. How are you?"
     assert _text_after(text, "Hello there, my friend. ") == "How are you?"
@@ -1568,19 +1567,29 @@ def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
     assert _text_after("It's <gesture:waves:2>fine", "It's ") == "<gesture:waves:2>fine"
 
 
-async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: FakeAtmee) -> None:
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ('One <expression value="sad"/><expr type="sound" label="sigh"/>two. Three four.',),
+        ("One [sa", "d][sigh]two. Three four."),
+    ],
+    ids=["markup", "split-direction"],
+)
+async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(
+    fake: FakeAtmee, chunks: tuple[str, ...]
+) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True
     fake.reserve("spch_1", mode="text")
     fake.reserve("spch_2", mode="text")
     voice = fake.voice()
-    voice._set_expressive(True)
     stream = voice.stream()
-    voice._set_expressive(False)  # the stream keeps the setting it started with
-    stream.push_text('One <expression value="sad"/>two. Three four.')
+    for chunk in chunks:
+        stream.push_text(chunk)
     stream.end_input()
     await _until(lambda: _text_done(fake))
     first_id = fake.ws_received[1]["reply_id"]
+    assert server.texts[first_id] == "One [sad][sigh]two. Three four."
     # the server voiced its first two words, then the connection dropped
     voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 2400}]
     for message in delivery(1, reply_id=first_id, words=voiced, end=False):
@@ -1662,8 +1671,14 @@ async def test_the_face_follows_the_agents_voice_across_handoffs(
     ]
 
     avatar, agent_session = s.avatar, s.agent_session
+    face = avatar._face
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
     agent_session.hand_off(mine)  # an agent with its own Atmee voice of this avatar
     assert avatar._voice is mine and mine._avatar is avatar
+    assert face.relay is None and avatar._face is None and avatar._playbacks is None
+    await _until(lambda: fake.calls("POST", _speech_end("spch_r")))
+    await _until(lambda: len(fake.ws_received) == 5)
+    assert fake.ws_received[-1] == {"type": AVATAR_EVENT, "emotion": "warm"}
     caplog.clear()
     with caplog.at_level("WARNING"):
         agent_session.hand_off(other)  # one of another avatar: warned, not linked

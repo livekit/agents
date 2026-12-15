@@ -37,7 +37,6 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
-from livekit.agents.tts._provider_format import split_all_markup
 from livekit.agents.voice.io import TimedString
 
 from ._face import (
@@ -68,21 +67,18 @@ _MAX_REPLY_CHARS = 32000
 # 10 ms of silence for replies with only tags, since the framework expects some audio.
 _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 
-# LiveKit markers are converted before sending text to Atmee. Reconnects and word
-# timings work from the native text the server received.
-_MARKER = re.compile(r"</?(?:expr|expression)\b[^<>]*>")
 # Bound buffering if the model forgets the closing '>'.
 _MAX_MARKER_CHARS = 256
 _TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
-_EMOTION_TAG = re.compile(r"<emotion:([a-z]+)>")
+_DIRECTION = re.compile(r"\[([a-z]+)\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 
 class TTS(tts.TTS):
     """Atmee text-to-speech in an avatar's voice. Text mode needs a v2 avatar.
 
-    With an :class:`AvatarSession` for the same avatar, enable ``expressive=True`` on the
-    agent or session to let the LLM direct facial expressions in sync with the words.
+    Add ``voice.markup.llm_instructions()`` to the agent's instructions to let the LLM
+    direct the voice and a matching :class:`AvatarSession` in sync with the words.
     Use :meth:`AvatarSession.gesture` for gestures.
 
     One speech session voices the whole conversation; it is billed for the speech it
@@ -90,7 +86,10 @@ class TTS(tts.TTS):
     """
 
     class Markup(tts.TTS.Markup):
-        supports_streaming = True
+        def _provider_key(self) -> str:
+            # Both Atmee voices accept Inworld's [label] format. A direction that
+            # names an Atmee emotion also drives the face.
+            return "inworld"
 
         def llm_instructions(self, *, speech_steering: SpeechSteeringOptions | None = None) -> str:
             return (
@@ -99,17 +98,6 @@ class TTS(tts.TTS):
                 f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
                 'For example, <expr type="expression" label="warm"/> Welcome back!'
             )
-
-        def convert(self, text: str) -> str:
-            def emotion(match: re.Match[str]) -> str:
-                _, tags = split_all_markup(match.group())
-                if tags and tags[0]["type"] == "expression":
-                    label = tags[0]["value"].strip().lower()
-                    if label in EMOTIONS:
-                        return f"<emotion:{label}>"
-                return ""
-
-            return _MARKER.sub(emotion, text)
 
     def __init__(
         self,
@@ -176,9 +164,13 @@ class TTS(tts.TTS):
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> ChunkedStream:
-        if self._expressive:
-            text = self.markup.convert(text)
+        text = self._convert_markup(text)
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+
+    def _convert_markup(self, text: str) -> str:
+        if "<" not in text:
+            return text
+        return self.markup.convert(self.markup.normalize(text))
 
     def prewarm(self) -> None:
         """Connect the speech session ahead of the first reply.
@@ -376,9 +368,12 @@ class _TextSession:
             text = text[: _MAX_REPLY_CHARS - before]
         reply.text += text
         self._send_text(reply.reply_id, text)
-        # Converted markers arrive whole. Restore the last emotion on reconnect.
-        if (emotions := _EMOTION_TAG.findall(text)) and emotions[-1] in EMOTIONS:
-            self._connection.emotion = emotions[-1]
+        # Remember the last emotion for reconnects. Other directions such as
+        # [laughs] leave it alone. A native cue can span two or more deltas.
+        if "]" in text:
+            for cue in _DIRECTION.finditer(reply.text, max(0, before - 40)):
+                if cue.end() > before and cue[1] in EMOTIONS:
+                    self._connection.emotion = cue[1]
 
     def _send_text(self, reply_id: str, text: str) -> None:
         for delta in _deltas(reply_id, text):
@@ -530,7 +525,7 @@ def _split_pending_marker(text: str) -> tuple[str, str]:
     if start != -1 and ">" not in text[start:]:
         tail = text[start:]
         name = tail[1:].removeprefix("/")
-        if "expr".startswith(name) or name.startswith("expr"):
+        if any(tag.startswith(name) or name.startswith(tag) for tag in ("expr", "sound")):
             return text[:start], tail
     return text, ""
 
@@ -545,7 +540,6 @@ class SynthesizeStream(tts.SynthesizeStream):
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         super().__init__(tts=tts, conn_options=conn_options)
         self._voice: TTS = tts
-        self._expressive = tts._expressive
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         session = self._voice._session()
@@ -569,9 +563,8 @@ class SynthesizeStream(tts.SynthesizeStream):
                         break
                     continue  # an empty segment
                 got_text = True
-                if self._expressive:
-                    item, pending = _split_pending_marker(pending + item)
-                    item = self._voice.markup.convert(item)
+                item, pending = _split_pending_marker(pending + item)
+                item = self._voice._convert_markup(item)
                 if item:
                     texts.put_nowait(item)
             if pending:

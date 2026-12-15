@@ -456,6 +456,7 @@ class AvatarSession(
         self._relay: PromptRelay | None = None
         # render-only speech session for set_emotion() and gesture(), opened on first use
         self._face: FaceConnection | None = None
+        self._closing_faces: set[asyncio.Task[None]] = set()
         self._playbacks: AgentPlaybacks | None = None
         self._emotion: Emotion | None = None
         self._observed_output: _AvatarAudioOutput | None = None
@@ -580,7 +581,7 @@ class AvatarSession(
                     "avatar only lip-syncs it and won't receive its expressions"
                 )
             voice = None
-        if voice is self._voice or (voice is not None and voice is self._mismatched):
+        if voice is (self._voice or self._mismatched):
             return
         if self._voice is not None:
             self._voice._detach(self)
@@ -596,8 +597,20 @@ class AvatarSession(
                 extra={"voice_avatar_id": voice.avatar_id, "avatar_id": self._avatar_id},
             )
             return
+        # The matching voice takes over facial prompts and playback receipts.
+        # Stop relaying the old session immediately, even if closing it takes time.
+        if self._face is not None:
+            face, self._face = self._face, None
+            face.relay = None
+            self._playbacks = None
+            self._face_stop_logged = False
+            task = asyncio.create_task(face.aclose())
+            self._closing_faces.add(task)
+            task.add_done_callback(self._closing_faces.discard)
         self._voice = voice
         voice._attach(self)
+        if self._emotion is not None:
+            voice._send_event(emotion_event(self._emotion))
 
     def _on_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
         if ev.item.type == "agent_handoff" and self._agent_session_for_events:
@@ -820,7 +833,7 @@ class AvatarSession(
         self._route_audio_to_avatar(agent_session, room)
         agent_session.on("conversation_item_added", self._on_conversation_item)
         self._find_voice(agent_session)
-        if self._emotion is not None:
+        if self._emotion is not None and self._voice is None:
             # set before start()
             self._send_face_event(emotion_event(self._emotion))
 
@@ -1263,6 +1276,7 @@ class AvatarSession(
         # in parallel, so the avatar leaves at once even when the end call is slow:
         # at job shutdown the process has only a few seconds
         steps: list[Awaitable[None]] = [super().aclose(), self._finish_end()]
+        steps.extend(self._closing_faces)
         if face is not None:
             steps.append(face.aclose())
         if self._previous_end_task is not None:

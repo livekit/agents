@@ -116,10 +116,10 @@ class AtmeeTextAgent(Agent):
     """
 
     def __init__(self, persona: Persona, avatar_id: str) -> None:
+        voice = atmee.TTS(avatar_id=avatar_id)
         super().__init__(
-            instructions=compose_instructions(persona),
-            tts=atmee.TTS(avatar_id=avatar_id),
-            expressive=True,
+            instructions=f"{compose_instructions(persona)}\n\n{voice.markup.llm_instructions()}",
+            tts=voice,
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 
