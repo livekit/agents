@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
 from typing_extensions import TypedDict
 
@@ -17,6 +17,20 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given
+from .speech_handle import SpeechHandle
+
+
+class CommitUserTurnResult(NamedTuple):
+    """The transcript and reply from an explicit user turn commit."""
+
+    transcript: str
+    """The audio transcript collected by the commit, or an empty string if unavailable."""
+    speech_handle: SpeechHandle | None
+    """The scheduled reply, if the commit produced one."""
+
+
+if TYPE_CHECKING:
+    from ..inference.interruption import InterruptionDetector
 
 
 @dataclass
@@ -74,7 +88,10 @@ class _StreamingTurnDetectorStream(Protocol):
     def cancel_inference(self, *, timed_out: bool = False) -> None: ...
     def flush(self, reason: str | None = None) -> None: ...
     def push_audio(self, frame: rtc.AudioFrame) -> None: ...
-    def on_start_of_turn(self, started_at: float) -> None: ...
+    def on_start_of_agent_speech(self, started_at: float) -> None: ...
+    def on_end_of_agent_speech(self, ended_at: float) -> None: ...
+    def on_end_of_user_speech(self, ended_at: float) -> None: ...
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None: ...
     def end_input(self) -> None: ...
     async def aclose(self) -> None: ...
 
@@ -162,10 +179,11 @@ class InterruptionOptions(TypedDict, total=False):
 
     enabled: bool
     """Whether interruptions are enabled. Defaults to ``True``."""
-    mode: Literal["adaptive", "vad"]
+    mode: Literal["adaptive", "vad"] | InterruptionDetector
     """Interruption handling strategy. ``"adaptive"`` for ML-based
-    detection, ``"vad"`` for simple voice-activity detection.
-    Absent means auto-detect."""
+    detection, ``"vad"`` for simple voice-activity detection, or an
+    :class:`~livekit.agents.inference.InterruptionDetector` instance to use a
+    custom detector. Absent means auto-detect."""
     discard_audio_if_uninterruptible: bool
     """Drop buffered audio while the agent speaks and cannot be
     interrupted. Defaults to ``True``."""

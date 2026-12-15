@@ -35,7 +35,7 @@ from typing import (
     overload,
 )
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, ParamSpec, Required, Self, TypedDict
 
 from ..log import logger
@@ -58,6 +58,17 @@ class ProviderTool(Tool):
     @property
     def id(self) -> str:
         return self._id
+
+
+class ToolsetError(BaseModel):
+    """A toolset failed to set up; it is recoverable and the session keeps running."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    type: Literal["toolset_error"] = "toolset_error"
+    timestamp: float
+    label: str
+    error: Exception = Field(..., exclude=True)
+    recoverable: bool
 
 
 class Toolset:
@@ -536,10 +547,11 @@ def _resolve_wrapped_tool(tool: Any) -> FunctionTool | RawFunctionTool | None:
     if resolved_tool:
         tool_name = resolved_tool.info.name
         logger.warning(
-            f"function tool {tool_name} is wrapped, this may cause unexpected behavior and not be supported in future versions, "
-            "please wrap the original function before converting to a function tool.",
+            "function tool is already wrapped; this may change its behavior",
             extra={
                 "function_tool": tool_name,
+                "function": tool_name,
+                "hint": "wrap the original function before converting it to a tool",
             },
         )
 

@@ -97,6 +97,31 @@ class TestDynamicEndpointing:
         expected = 0.5 * 0.4 + 0.5 * initial_min
         assert ep.min_delay == pytest.approx(expected, rel=1e-5)
 
+    def test_pause_between_utterances_exceeding_max_delay_is_ignored(self) -> None:
+        """A pause longer than max_delay is a separate turn, so min_delay does not learn it."""
+        ep = DynamicEndpointing(min_delay=0.3, max_delay=1.0, alpha=0.5)
+
+        ep.on_end_of_speech(ended_at=100.0)
+        # 15s of silence with no agent speech, e.g. after STT dropped a short utterance
+        ep.on_start_of_speech(started_at=115.0)
+        ep.on_end_of_speech(ended_at=116.0)
+
+        assert ep.min_delay == pytest.approx(0.3, rel=1e-5)
+
+    def test_interruption_with_combined_pause_exceeding_max_delay_is_ignored(self) -> None:
+        """An immediate interruption whose total pause exceeds max_delay is not learned."""
+        ep = DynamicEndpointing(min_delay=0.3, max_delay=1.0, alpha=0.5)
+
+        ep.on_end_of_speech(ended_at=100.0)
+        # agent starts after 0.9s (turn_delay, within max_delay)
+        ep.on_start_of_agent_speech(started_at=100.9)
+        # user interrupts 0.2s later (interruption_delay, within min_delay)
+        ep.on_start_of_speech(started_at=101.1, overlapping=True)
+        ep.on_end_of_speech(ended_at=101.5)
+
+        # each part passes its own check, but the total pause (1.1s) exceeds max_delay
+        assert ep.min_delay == pytest.approx(0.3, rel=1e-5)
+
     def test_interruption_updates_min_delay(self) -> None:
         """Immediate interruptions (case 2) update min_delay."""
         ep = DynamicEndpointing(min_delay=0.3, max_delay=1.0, alpha=0.5)

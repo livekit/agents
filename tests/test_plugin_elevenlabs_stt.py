@@ -78,6 +78,7 @@ def _new_stream(
     stream._event_ch = _EventSink()
     stream._speaking = False
     stream._final_alternatives = []
+    stream._preflight_candidate = None
     stream._vad = None
     stream._reconnect_event = asyncio.Event()
     stream._stt = elevenlabs_stt.STT(api_key="test-key", model="scribe_v2_realtime")
@@ -375,6 +376,32 @@ async def test_commit_strategy_controls_connection_and_manual_flush(
     assert instance.capabilities.manual_flush is (expected == "manual")
 
 
+@pytest.mark.parametrize(
+    ("model", "strategy", "timestamp_options", "expected"),
+    [
+        ("scribe_v3_live", "turn_prediction", {}, True),
+        ("scribe_v3_live", "turn_prediction", {"include_timestamps": False}, False),
+        ("scribe_v3_live", "vad", {}, False),
+        ("scribe_v3_live", "manual", {}, False),
+        ("scribe_v2_realtime", "vad", {}, False),
+        ("scribe_v2_realtime", "vad", {"include_timestamps": True}, True),
+    ],
+)
+async def test_timestamp_setting_controls_connection_and_alignment(
+    model, strategy, timestamp_options, expected
+) -> None:
+    instance = elevenlabs_stt.STT(
+        api_key="test-key", model=model, commit_strategy=strategy, **timestamp_options
+    )
+    stream = _new_stream()
+    stream._opts = instance._opts
+
+    query = URL(await _connect_ws_url(stream)).query
+
+    assert query.get("include_timestamps") == ("true" if expected else None)
+    assert instance.capabilities.aligned_transcript == ("word" if expected else False)
+
+
 async def test_turn_prediction_passes_vad_fallback_options() -> None:
     options = {
         "vad_silence_threshold_secs": 2.0,
@@ -400,6 +427,30 @@ def test_turn_prediction_rejects_unsupported_models(model: str) -> None:
         instance.update_options(commit_strategy="turn_prediction", server_vad={})
     assert instance._opts.commit_strategy is NOT_GIVEN
     assert instance._opts.server_vad is NOT_GIVEN
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1, 0.9, 1.0, float("nan")])
+def test_preflight_threshold_must_be_below_turn_end_threshold(threshold: float) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold must be greater than 0"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy="turn_prediction",
+            preflight_threshold=threshold,
+        )
+
+
+@pytest.mark.parametrize("strategy", ["manual", "vad"])
+def test_preflight_threshold_requires_turn_prediction(
+    strategy: elevenlabs_stt.CommitStrategy,
+) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold requires commit_strategy"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy=strategy,
+            preflight_threshold=0.7,
+        )
 
 
 @pytest.mark.parametrize("include_timestamps", [False, True])
@@ -606,6 +657,82 @@ def test_secondary_languages_ignored_for_batch_model(caplog: pytest.LogCaptureFi
     assert "only supported for realtime models" in caplog.text
 
 
+def test_multilang_mode_defaults_to_false() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+
+    assert instance._opts.multilang_mode is False
+
+
+def test_multilang_mode_can_be_enabled_for_scribe_v3_live() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live", multilang_mode=True)
+
+    assert instance._opts.multilang_mode is True
+
+
+@pytest.mark.parametrize("model", ["scribe_v1", "scribe_v2", "scribe_v2_realtime", "scribe_v3"])
+def test_multilang_mode_rejects_unsupported_models(model: str) -> None:
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=True)
+
+    assert elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=False)
+
+
+async def test_connect_ws_includes_multilang_mode() -> None:
+    stream = _new_stream()
+    stream._opts.multilang_mode = True
+
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+async def test_connect_ws_omits_multilang_mode_by_default() -> None:
+    assert "multilang_mode" not in await _connect_ws_url(_new_stream())
+
+
+async def test_update_options_sets_multilang_mode_and_reconnects_active_stream() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    stream = _new_stream()
+    stream._opts = instance._opts
+    stream._reconnect_event = asyncio.Event()
+    instance._streams.add(stream)
+
+    instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    assert stream._reconnect_event.is_set()
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+    stream._reconnect_event.clear()
+    instance.update_options(multilang_mode=False)
+    assert stream._reconnect_event.is_set()
+    assert "multilang_mode" not in await _connect_ws_url(stream)
+
+
+async def test_stream_update_options_applies_multilang_mode_to_every_stream() -> None:
+    # streams share the STT's options, so a change on one stream must reconnect the others too
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    streams = [_new_stream(), _new_stream()]
+    for stream in streams:
+        stream._opts = instance._opts
+        stream._stt = instance
+        stream._reconnect_event = asyncio.Event()
+        instance._streams.add(stream)
+
+    streams[0].update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    for stream in streams:
+        assert stream._reconnect_event.is_set()
+        assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+def test_update_options_rejects_multilang_mode_on_unsupported_models() -> None:
+    instance = _stt()
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is False
+
+    instance.update_options(multilang_mode=False)
+    assert instance._opts.multilang_mode is False
+
+
 async def test_connect_ws_requests_language_detection_when_no_language_is_pinned() -> None:
     url = await _connect_ws_url(_new_stream(language=None))
 
@@ -776,6 +903,51 @@ def _live_stream(
     return stream
 
 
+@pytest.mark.virtual_time
+async def test_opt_in_preflight_follows_probability_and_transcript_changes() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws, model="scribe_v3_live", commit_strategy="turn_prediction", preflight_threshold=0.7
+    )
+    try:
+        for text, probability in (
+            ("hello", 0.69),
+            ("", 0.95),
+            ("hello", 0.7),
+            ("hello", 0.8),
+            ("hello", 0.6),
+            ("hello", 0.8),
+            ("hello there", 0.83),
+            ("hello there", 0.85),
+        ):
+            ws.received.put_nowait({**_partial_transcript(text), "turn_probability": probability})
+        ws.received.put_nowait(_committed_transcript("hello there"))
+        ws.received.put_nowait(_committed_transcript("hello there", with_timestamps=True))
+        ws.received.put_nowait({**_partial_transcript("hello there"), "turn_probability": 0.8})
+
+        events = [await asyncio.wait_for(anext(stream), timeout=1) for _ in range(10)]
+        event_type = stt.SpeechEventType
+        assert [event.type for event in events] == [
+            event_type.START_OF_SPEECH,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+            event_type.FINAL_TRANSCRIPT,
+            event_type.END_OF_SPEECH,
+            event_type.START_OF_SPEECH,
+            event_type.INTERIM_TRANSCRIPT,
+            event_type.PREFLIGHT_TRANSCRIPT,
+        ]
+        assert [
+            event.alternatives[0].text
+            for event in events
+            if event.type == event_type.PREFLIGHT_TRANSCRIPT
+        ] == ["hello", "hello there", "hello there"]
+    finally:
+        await stream.aclose()
+
+
 # Scribe rejects a commit with less audio than this since the previous one
 _MIN_COMMIT_MS = 300
 
@@ -844,7 +1016,7 @@ def _audio_ms_before_each_commit(sent: list[dict], sample_rate: int = 16000) -> 
     return audio_ms
 
 
-async def test_flush_pads_a_short_turn_with_silence() -> None:
+async def test_flush_pads_a_short_turn_and_skips_an_empty_commit() -> None:
     # Scribe answers a commit with less than 300ms of audio since the previous one with
     # commit_throttled and closes the session, dropping the uncommitted audio. The commit still
     # has to go out on the flush: the caller waits on its final transcript, and no more audio
@@ -863,10 +1035,10 @@ async def test_flush_pads_a_short_turn_with_silence() -> None:
         await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 1)
 
         stream.flush()
-        await _wait_until(lambda: sum(msg["commit"] for msg in ws.sent) == 2)
+        await asyncio.sleep(0.01)
 
-        assert _audio_ms_before_each_commit(ws.sent) == [300, 300]
-        silence_ms = (_MIN_COMMIT_MS - 100) + _MIN_COMMIT_MS
+        assert _audio_ms_before_each_commit(ws.sent) == [300]
+        silence_ms = _MIN_COMMIT_MS - 100
         audio = b"".join(base64.b64decode(msg["audio_base_64"]) for msg in ws.sent)
         assert audio == speech + bytes(16000 * 2 * silence_ms // 1000)
     finally:
@@ -1313,6 +1485,7 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         await _wait_until(lambda: bool(ws.sent))
         if after_commit:
             ws.received.put_nowait(_committed_transcript("Tell me a story."))
+            ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
             await _wait_until(
                 lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
             )
@@ -1332,8 +1505,9 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         ]
         assert events[-1].alternatives == []
 
-        ws.received.put_nowait(_committed_transcript(""))
-        ws.received.put_nowait(_committed_transcript("Next real turn"))
+        for text in ("", "Next real turn"):
+            ws.received.put_nowait(_committed_transcript(text))
+            ws.received.put_nowait(_committed_transcript(text, with_timestamps=True))
         await _wait_until(
             lambda: any(
                 event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -1508,6 +1682,10 @@ async def test_reconnect_balances_old_turn_before_new_partial(
         )
         if old_final_delivered:
             sockets[0].received.put_nowait(_committed_transcript("old turn"))
+            if commit_strategy == "turn_prediction":
+                sockets[0].received.put_nowait(
+                    _committed_transcript("old turn", with_timestamps=True)
+                )
             await _wait_until(
                 lambda: bool(events) and events[-1].type != stt.SpeechEventType.INTERIM_TRANSCRIPT
             )
@@ -1560,6 +1738,34 @@ def _forced_commit_stream(**kwargs) -> elevenlabs_stt.SpeechStream:
     stream._turn_detection._audio_duration_since_commit = 35.3
     stream._process_stream_event({**_partial_transcript("still speaking"), "turn_probability": 0.0})
     return stream
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("probability", [0.69, 0.8])
+async def test_preflight_waits_for_previous_segment_final(probability: float) -> None:
+    stream = _forced_commit_stream(include_timestamps=True)
+    stream.start_time_offset = 7.0
+    stream._opts.preflight_threshold = 0.7
+    try:
+        stream._process_stream_event(_committed_transcript("still speaking"))
+        stream._process_stream_event(
+            {**_partial_transcript("and continuing"), "turn_probability": probability}
+        )
+        assert stream._event_ch.events[-1].type == stt.SpeechEventType.INTERIM_TRANSCRIPT
+
+        stream._process_stream_event(_committed_transcript("still speaking", with_timestamps=True))
+
+        events = stream._event_ch.events
+        if probability < 0.7:
+            assert events[-1].type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        else:
+            assert events[-2].type == stt.SpeechEventType.FINAL_TRANSCRIPT
+            assert events[-1].type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT
+            candidate = events[-1].alternatives[0]
+            assert candidate.text == "and continuing"
+            assert candidate.start_time == candidate.end_time == 0.0
+    finally:
+        await stream._turn_detection.aclose()
 
 
 @pytest.mark.virtual_time
@@ -2012,7 +2218,8 @@ def test_provider_error_content_stays_in_pii_attributes(
     assert exc.value.__suppress_context__
     assert len(caplog.records) == 1
     record = caplog.records[0]
-    assert record.getMessage() == f"ElevenLabs STT error [{message_type}]"
+    assert record.getMessage() == "ElevenLabs STT returned an error"
+    assert record.__dict__["message_type"] == message_type
     assert record.__dict__["lk.pii.data"] == payload
     assert record.exc_info is None
 
@@ -2196,3 +2403,110 @@ async def test_recognize_language_override_applies_to_one_call() -> None:
     assert overridden.alternatives[0].language == "fr"
     assert default.alternatives[0].language == "en"
     assert batch_stt._opts.language_code == "en"
+
+
+@pytest.mark.parametrize("include_timestamps", [False, True])
+async def test_end_input_waits_for_all_commits(include_timestamps: bool) -> None:
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws, include_timestamps=include_timestamps, include_language_detection=False
+    )
+    try:
+        stream.push_frame(_frame(300))
+        stream.flush()
+        stream.push_frame(_frame(300))
+        stream.end_input()
+        await _wait_until(lambda: sum(message["commit"] for message in ws.sent) == 2)
+        for text in ("first", "last"):
+            if include_timestamps:
+                ws.received.put_nowait(_committed_transcript(text))
+                await asyncio.sleep(0.01)
+                assert not stream._task.done(), "the basic copy is not the final acknowledgement"
+            ws.received.put_nowait(_committed_transcript(text, with_timestamps=include_timestamps))
+            await asyncio.sleep(0.01)
+            if text == "first":
+                assert not stream._task.done(), "a later commit is still pending"
+        await asyncio.wait_for(asyncio.shield(stream._task), 1)
+        texts = [
+            event.alternatives[0].text
+            async for event in stream
+            if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        ]
+        assert texts == ["first", "last"]
+        assert ws._closed.is_set()
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("failure", ["write", "close"])
+async def test_final_commit_failure_is_reported(failure: str) -> None:
+    ws = _FakeWS()
+    cause = aiohttp.ClientConnectionError("connection reset")
+    send = ws.send_str
+
+    async def send_commit(data: str) -> None:
+        if json.loads(data).get("commit") and failure == "write":
+            raise cause
+        await send(data)
+
+    ws.send_str = send_commit
+    stream = _live_stream(ws)
+    stream._conn_options = dataclasses.replace(DEFAULT_API_CONNECT_OPTIONS, max_retry=0)
+    if failure == "close":
+
+        async def close_message():
+            await _wait_until(lambda: any(message.get("commit") for message in ws.sent))
+            return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, "")
+
+        ws.receive = close_message
+        ws.close_code = 1000
+    try:
+        stream.push_frame(_frame(300))
+        stream.end_input()
+        with pytest.raises((APIConnectionError, APIStatusError)):
+            await asyncio.wait_for(stream._task, 1)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.usefixtures("job_process")
+async def test_server_vad_final_cannot_confirm_the_last_manual_commit(monkeypatch):
+    from .stt_harness.discovery import provider_by_name
+    from .stt_harness.drivers import make_audio_segments, open_stream, push_audio
+    from .stt_harness.protocol import Transcript
+    from .stt_harness.server import STTServer, json_message
+
+    provider = provider_by_name("elevenlabs_server_vad")
+
+    class DelayedCommits(provider.protocol):
+        async def receive(self, message):
+            if json_message(message).get("commit"):
+                self.connection.server.final_requested.set()
+            else:
+                await super().receive(message)
+
+    provider = dataclasses.replace(provider, protocol=DelayedCommits)
+    server = STTServer(provider, segments=make_audio_segments(provider))
+    server.processing_stalled = True
+    async with open_stream(provider, monkeypatch, server=server) as (
+        stream,
+        collector,
+        _,
+        events,
+        errors,
+    ):
+        for segment in make_audio_segments(provider):
+            push_audio(stream, provider, segment)
+        stream.end_input()
+        await asyncio.wait_for(server.final_requested.wait(), 1)
+        peer = server.connections[0]
+        await peer.protocol.send_transcript(Transcript("first", True, 0, 0.4, 0))
+        await peer.replies.join()
+        await asyncio.sleep(0.01)
+        assert not collector.done(), "an earlier VAD final consumed the manual commit"
+        await peer.protocol.send_transcript(Transcript("tail", True, 0.4, 0.8, 1))
+        await asyncio.wait_for(collector, 1)
+        assert [
+            e.alternatives[0].text for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+        ] == ["first", "tail"]
+        assert not errors

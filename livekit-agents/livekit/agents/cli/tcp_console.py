@@ -36,11 +36,13 @@ class TcpAudioInput(io.AudioInput):
             num_channels=1,
         )
         self._closed = False
+        self._attached = True
 
     def push_frame(self, frame: agent_pb.AgentSessionMessage.ConsoleIO.AudioFrame) -> None:
         # the consumer loop is captured on the first __anext__; frames pushed before
         # that startup window are dropped (same assumption as TcpAudioOutput).
-        if self._closed or self._loop is None:
+        # a detached input drops its frames, as RoomIO does
+        if self._closed or self._loop is None or not self._attached:
             return
         audio_frame = rtc.AudioFrame(
             data=frame.data,
@@ -51,6 +53,14 @@ class TcpAudioInput(io.AudioInput):
         resampled = self._resampler.push(audio_frame)
         for rf in resampled:
             self._loop.call_soon_threadsafe(self._queue.put_nowait, rf)
+
+    def on_attached(self) -> None:
+        self._attached = True
+        super().on_attached()
+
+    def on_detached(self) -> None:
+        self._attached = False
+        super().on_detached()
 
     def close(self) -> None:
         """Unblock any waiting consumer and mark as closed."""

@@ -16,6 +16,8 @@ from livekit.agents import (
     AgentSession,
     ConversationItemAddedEvent,
     LanguageCode,
+    SpeechCreatedEvent,
+    StopResponse,
     TurnHandlingOptions,
     UserTurnExceededEvent,
     llm,
@@ -30,6 +32,7 @@ from livekit.agents.types import (
     APIConnectOptions,
     NotGivenOr,
 )
+from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.transcription.synchronizer import _SyncedAudioOutput
 
 from .fake_io import FakeAudioInput
@@ -107,6 +110,141 @@ def _user_transcripts(agent: Agent) -> list[str | None]:
         for item in agent.chat_ctx.items
         if item.type == "message" and item.role == "user"
     ]
+
+
+async def test_manual_commit_returns_its_reply_before_playout(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    release_reply = asyncio.Event()
+
+    async def llm_node(*args: object, **kwargs: object) -> AsyncIterator[str]:
+        await release_reply.wait()
+        yield ""
+
+    monkeypatch.setattr(agent, "llm_node", llm_node)
+    speeches: list[SpeechCreatedEvent] = []
+    session.on("speech_created", speeches.append)
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    commit = session.commit_user_turn(return_handle=True)
+    try:
+        # An unrelated generate_reply event comes from the same session and source.
+        unrelated = session.generate_reply()
+        result = await asyncio.wait_for(commit, 2.0)
+        transcript, handle = result
+        assert transcript == result.transcript == _TRANSCRIPT
+        assert handle is not None and handle is result.speech_handle
+        assert [event.speech_handle for event in speeches] == [unrelated, handle]
+        assert not handle.done()
+    finally:
+        release_reply.set()
+
+    assert await handle is handle
+
+
+async def test_manual_commit_can_wait_for_history_without_generating_a_reply(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    model_inputs: list[list[str | None]] = []
+
+    async def llm_node(chat_ctx: ChatContext, *args: object) -> AsyncIterator[str]:
+        model_inputs.append(
+            [m.text_content for m in chat_ctx.items if m.type == "message" and m.role == "user"]
+        )
+        yield ""
+
+    monkeypatch.setattr(agent, "llm_node", llm_node)
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    result = await session.commit_user_turn(skip_reply=True, return_handle=True)
+    assert result == (_TRANSCRIPT, None)
+    assert _user_transcripts(agent) == [_TRANSCRIPT]
+    assert not model_inputs
+
+    await session.generate_reply(instructions="Answer the user's question.")
+    assert model_inputs == [[_TRANSCRIPT]]
+
+
+async def test_manual_commit_returns_no_handle_when_response_is_stopped(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+
+    async def stop_response(*args: object, **kwargs: object) -> None:
+        raise StopResponse()
+
+    monkeypatch.setattr(agent, "on_user_turn_completed", stop_response)
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    result = await asyncio.wait_for(session.commit_user_turn(return_handle=True), 2.0)
+    assert result == (_TRANSCRIPT, None)
+    assert not _user_transcripts(agent)
+
+
+async def test_manual_commit_returns_no_handle_when_endpointing_is_abandoned(
+    running_session: tuple[AgentSession, Agent],
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    commit = session.commit_user_turn(return_handle=True)
+    await asyncio.sleep(0)
+    assert recognition._end_of_turn_task is not None
+    assert not recognition._end_of_turn_task.done()
+
+    session.update_options(turn_detection="vad")
+
+    assert await asyncio.wait_for(commit, 2.0) == (_TRANSCRIPT, None)
+    assert not _user_transcripts(agent)
+
+
+async def test_manual_commit_returns_no_handle_when_scheduling_fails(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, _ = running_session
+    activity = session._activity
+    assert activity is not None
+    recognition = activity._audio_recognition
+    assert recognition is not None
+
+    def reject_speech(speech: SpeechHandle, priority: int) -> None:
+        speech.interrupt(force=True)
+        raise RuntimeError("could not schedule speech")
+
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    with monkeypatch.context() as patch:
+        patch.setattr(activity, "_schedule_speech", reject_speech)
+        result = await asyncio.wait_for(session.commit_user_turn(return_handle=True), 2.0)
+    assert result == (_TRANSCRIPT, None)
+
+
+async def test_cancelling_commit_result_does_not_cancel_the_turn(
+    running_session: tuple[AgentSession, Agent],
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    commit = session.commit_user_turn(skip_reply=True, return_handle=True)
+    await asyncio.sleep(0)
+    assert not commit.done()
+    commit.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await commit
+
+    await _await_delivery(session)
+    assert _user_transcripts(agent) == [_TRANSCRIPT]
 
 
 @pytest.mark.parametrize("phase", ["queued", "pending_delivery", "delivered"])
@@ -794,26 +932,30 @@ async def _start_preemptive_session() -> tuple[_OpenLLM, AgentSession[None]]:
     return llm, session
 
 
-async def test_resumed_turn_cancels_the_preemptive_reply() -> None:
-    """An interim with new words after a preflight transcript stops the stale preemptive reply."""
+@pytest.mark.parametrize(
+    ("preflight", "interim"),
+    [
+        pytest.param(
+            "I need to cancel my subscription.",
+            "I need to cancel my subscription please",
+            id="new-words",
+        ),
+        pytest.param("No, cancele la reserva.", "No cancele la reserva.", id="missing-comma"),
+    ],
+)
+async def test_changed_interim_cancels_the_preemptive_reply(preflight: str, interim: str) -> None:
     llm, session = await _start_preemptive_session()
     activity = session._activity
     assert activity is not None and activity._audio_recognition is not None
     recognition = activity._audio_recognition
 
     try:
-        await recognition._on_stt_event(
-            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, "I need to cancel my subscription.")
-        )
+        await recognition._on_stt_event(_stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, preflight))
         assert activity._preemptive_generation is not None
         handle = activity._preemptive_generation.speech_handle
         await asyncio.wait_for(llm.started.wait(), 2.0)
 
-        await recognition._on_stt_event(
-            _stt_event(
-                SpeechEventType.INTERIM_TRANSCRIPT, "I need to cancel my subscription please"
-            )
-        )
+        await recognition._on_stt_event(_stt_event(SpeechEventType.INTERIM_TRANSCRIPT, interim))
 
         # dropped on the event itself, not at the next preflight or final transcript
         assert activity._preemptive_generation is None
@@ -836,13 +978,12 @@ async def test_resumed_turn_cancels_the_preemptive_reply() -> None:
     [
         # Flux keeps sending `Update` after `EagerEndOfTurn`, with the same transcript
         pytest.param("Hello, how are you?", id="same-transcript"),
-        # AssemblyAI interims join the raw words, its preflight is the formatted utterance
-        pytest.param("hello how are you", id="same-words"),
+        pytest.param("hello, how are you", id="casing-and-question-mark"),
         # carries nothing the user said
         pytest.param("", id="empty"),
     ],
 )
-async def test_interim_without_new_words_keeps_the_preemptive_reply(interim: str) -> None:
+async def test_equivalent_interim_keeps_the_preemptive_reply(interim: str) -> None:
     llm, session = await _start_preemptive_session()
     activity = session._activity
     assert activity is not None and activity._audio_recognition is not None
@@ -862,6 +1003,51 @@ async def test_interim_without_new_words_keeps_the_preemptive_reply(interim: str
         assert activity._preemptive_generation is not None
         assert activity._preemptive_generation.speech_handle is handle
         assert not handle.interrupted
+    finally:
+        await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("transcript", "change_context", "reuse"),
+    [
+        ("Hello, is the rate 1.5%?", False, True),
+        (" hello, is the rate 1.5% ", False, True),
+        ("Hello is the rate 1.5%?", False, False),
+        ("Hello, is the fee 1.5%?", False, False),
+        ("Hello, is the rate 15%?", False, False),
+        ("Hello, is the rate 1.5%?", True, False),
+    ],
+)
+async def test_preflight_reuses_a_pending_reply_for_the_same_request(
+    transcript: str, change_context: bool, reuse: bool
+) -> None:
+    llm, session = await _start_preemptive_session()
+    activity = session._activity
+    assert activity is not None and activity._audio_recognition is not None
+    recognition = activity._audio_recognition
+
+    try:
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, "Hello, is the rate 1.5%?")
+        )
+        first = activity._preemptive_generation
+        assert first is not None
+        await asyncio.wait_for(llm.started.wait(), 2.0)
+
+        if change_context:
+            agent = session.current_agent
+            chat_ctx = agent.chat_ctx.copy()
+            chat_ctx.add_message(role="assistant", content="Welcome back.")
+            await agent.update_chat_ctx(chat_ctx)
+
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, transcript)
+        )
+
+        assert activity._preemptive_generation is not None
+        assert (activity._preemptive_generation is first) is reuse
+        assert first.speech_handle.interrupted is (not reuse)
+        assert activity._preemptive_generation_count == (1 if reuse else 2)
     finally:
         await asyncio.gather(session.aclose(), return_exceptions=True)
 
@@ -901,3 +1087,46 @@ async def test_reused_preemptive_reply_keeps_extra_set_in_on_user_turn_completed
         assert item.role == "user" and item.extra.get("source") == "voice"
     finally:
         await asyncio.gather(session.aclose(), return_exceptions=True)
+
+
+@pytest.mark.parametrize("new_turn", [False, True])
+async def test_stop_response_cancels_only_its_own_preemptive_reply(
+    new_turn: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm, session = await _start_preemptive_session()
+    activity = session._activity
+    assert activity is not None and activity._audio_recognition is not None
+    recognition = activity._audio_recognition
+
+    async def stop_response(turn_ctx: ChatContext, new_message: ChatMessage) -> None:
+        if new_turn:
+            await recognition._on_stt_event(
+                _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, "Another question")
+            )
+        raise StopResponse()
+
+    monkeypatch.setattr(session.current_agent, "on_user_turn_completed", stop_response)
+    try:
+        await recognition._on_stt_event(
+            _stt_event(SpeechEventType.PREFLIGHT_TRANSCRIPT, _TRANSCRIPT)
+        )
+        assert activity._preemptive_generation is not None
+        handle = activity._preemptive_generation.speech_handle
+        await asyncio.wait_for(llm.started.wait(), 2.0)
+
+        await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+        await recognition._on_stt_event(SpeechEvent(type=SpeechEventType.END_OF_SPEECH))
+        await _await_delivery(session)
+
+        assert not _user_transcripts(session.current_agent)
+        assert not any(item.type == "message" for item in session.history.items)
+        assert handle.interrupted
+        await asyncio.wait_for(llm.cancelled.wait(), 2.0)
+        await asyncio.wait_for(handle.wait_for_playout(), 2.0)
+        if new_turn:
+            assert activity._preemptive_generation is not None
+            assert not activity._preemptive_generation.speech_handle.interrupted
+        else:
+            assert activity._preemptive_generation is None
+    finally:
+        await session.aclose()

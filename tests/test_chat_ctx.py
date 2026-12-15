@@ -30,6 +30,28 @@ _IMAGE_BYTES = b"fake image bytes"
 
 
 @pytest.mark.parametrize(
+    ("trailing_text", "inject_dummy", "expected_roles", "expected_text"),
+    [
+        ("", True, ["user", "model", "user"], "."),
+        ("", False, ["user", "model"], "What name should I use?"),
+        ("Avery", True, ["user", "model", "user"], "Avery"),
+    ],
+)
+def test_google_trailing_user_turn(
+    trailing_text: str, inject_dummy: bool, expected_roles: list[str], expected_text: str
+) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["I need a taxi."])
+    chat_ctx.add_message(role="assistant", content=["What name should I use?"])
+    chat_ctx.add_message(role="user", content=[trailing_text])
+
+    turns, _ = chat_ctx.to_provider_format(format="google", inject_dummy_user_message=inject_dummy)
+
+    assert [turn["role"] for turn in turns] == expected_roles
+    assert turns[-1]["parts"] == [{"text": expected_text}]
+
+
+@pytest.mark.parametrize(
     ("mime_type", "expected_format"),
     [
         ("image/jpeg", "jpeg"),
@@ -900,3 +922,18 @@ def test_compute_chat_ctx_diff_on_a_long_context_does_not_build_an_n_by_m_table(
     assert diff.to_update == []
     # the O(n*m) table for 2000 x 2001 items takes about 32 MB
     assert peak < 1_000_000
+
+
+@pytest.mark.parametrize("fmt", ["anthropic", "google", "aws"])
+def test_developer_preamble_becomes_the_system_prompt(fmt: str):
+    # "developer" is an instructions role like "system"; the preamble must not turn into user text
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="developer", content=["You are a helpful assistant."])
+    chat_ctx.add_message(role="user", content=["hi"])
+
+    messages, extra_data = chat_ctx.to_provider_format(format=fmt)
+
+    assert extra_data.system_messages == ["You are a helpful assistant."]
+    assert len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert "You are a helpful assistant." not in str(messages[0])
