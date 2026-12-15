@@ -99,19 +99,21 @@ ignores them. To have the LLM direct the face in time with its words, use text m
 `atmee.TTS` speaks the agent's replies in the avatar's voice. Text mode needs a v2 avatar: with a
 v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_voice"`.
 
-To let the LLM steer the voice and face together, add the voice's markup instructions to your
-agent. LiveKit skips automatic prompt injection for native streaming plugins like Atmee, so
-`expressive=True` alone has no effect here. Atmee converts LiveKit expression markers such as
-`<expr type="expression" label="happy"/>` to `[happy]` for speech. LiveKit strips the markers
-from captions. Use `avatar.gesture()` for gestures.
+Enable [expressive mode](https://docs.livekit.io/agents/models/tts/expressive/) on the
+agent or session to let the LLM steer the voice and face together. LiveKit adds the
+expression instructions, converts the markers before synthesis and keeps them out of
+captions. Use `avatar.gesture()` for gestures.
 
 ```python
-voice = atmee.TTS(avatar_id=avatar_id)
-agent = Agent(instructions=f"You are a helpful assistant.\n\n{voice.markup.llm_instructions()}")
-session = AgentSession(stt=..., llm=..., tts=voice)
+session = AgentSession(
+    stt=...,
+    llm=...,
+    tts=atmee.TTS(avatar_id=avatar_id),
+    expressive=True,
+)
 avatar = atmee.AvatarSession(avatar_id=avatar_id)
 await avatar.start(session, room=ctx.room)
-await session.start(agent=agent, room=ctx.room)
+await session.start(agent=Agent(instructions="You are a helpful assistant."), room=ctx.room)
 ```
 
 | Parameter | Default | Description |
@@ -121,8 +123,9 @@ await session.start(agent=agent, room=ctx.room)
 | `api_url` | `ATMEE_API_URL` or `https://api.atmanity.us` | Atmee API base URL. |
 | `language` | not set | BCP 47 language code of the conversation, such as `en` or `fr-FR`. |
 
-One speech session voices the whole conversation. It is billed for the speech it voices, and ends
-with the job.
+LiveKit buffers text up to a sentence boundary before requesting speech. Atmee streams the
+audio back over one speech session for the conversation. It is billed for the speech it voices
+and ends with the job.
 
 ## Parameters
 

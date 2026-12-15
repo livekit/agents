@@ -14,6 +14,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import aiohttp
 import jwt
@@ -78,6 +79,7 @@ from .fake_atmee import (
     make_avatar,
     renderer,
 )
+from .fake_llm import FakeLLM
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
 
@@ -1430,12 +1432,9 @@ async def test_speech_sessions_are_reserved_once(fake: FakeAtmee) -> None:
     assert exc.value.code == "invalid_response"
 
 
-async def _speak(voice: atmee.TTS, *texts: str) -> tuple[bytes, list[Any]]:
-    """Stream ``texts`` as one reply: its audio, and its timed words."""
-    async with voice.stream() as stream:
-        for text in texts:
-            stream.push_text(text)
-        stream.end_input()
+async def _speak(voice: atmee.TTS, text: str) -> tuple[bytes, list[Any]]:
+    """Synthesize one input and collect the audio and timed words."""
+    async with voice.synthesize(text) as stream:
         return await _heard(stream)
 
 
@@ -1483,13 +1482,31 @@ async def test_a_speech_session_error_is_logged_and_the_session_goes_on(
     await voice.aclose()
 
 
+async def test_expressive_mode_supplies_and_removes_the_atmee_prompt(fake: FakeAtmee) -> None:
+    voice, model = fake.voice(), FakeLLM()
+    fake.reserve("spch_t", mode="text")
+    agent = Agent(instructions="test", tts=voice, llm=model, expressive=True)
+    assert not voice.markup.info.nonverbals
+    guide = voice.markup.llm_instructions()
+    assert guide and '<expr type="expression"' in guide
+    async with AgentSession(turn_handling={"turn_detection": None}) as session:
+        await session.start(agent)
+        with patch.object(model, "chat", wraps=model.chat) as chat:
+            for enabled in (True, False):
+                if not enabled:
+                    agent.update_options(expressive=False)
+                await session.generate_reply(user_input="Hello")
+                ctx = chat.call_args.kwargs["chat_ctx"]
+                prompts = [m.text_content or "" for m in ctx.items if m.type == "message"]
+                assert any(guide in prompt for prompt in prompts) is enabled
+            assert chat.call_count == 2
+
+
 async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="english")
-    instructions = voice.markup.llm_instructions()
-    assert instructions and '<expr type="expression"' in instructions
-    agent = Agent(instructions=instructions, tts=voice)
+    agent = Agent(instructions="test", tts=voice, expressive=True)
     chunks = ("Hello <", 'expr type="expression" label="am', 'used"/> there.')
 
     async def text() -> AsyncIterator[str]:
@@ -1505,18 +1522,59 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_one_renderer_segment_can_play_two_expressive_sentences(
+    fake: FakeAtmee, interrupted: bool
+) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    s = await _started_avatar(fake, voice=voice)
+    agent = Agent(instructions="test", tts=voice)
+    first = "This is the first sentence."
+    second = "Here comes the second sentence."
+    playing = asyncio.Event()
+
+    async def text() -> AsyncIterator[str]:
+        yield f'<expr type="expression" label="warm"/> {first} '
+        yield f'<expression value="happy"/> {second[:-1]}'
+        await playing.wait()  # audio must arrive before the LLM finishes
+        yield "."
+
+    async with AgentSession(expressive=True, turn_handling={"turn_detection": None}) as session:
+        await session.start(agent)
+        frames = Agent.default.tts_node(agent, text(), ModelSettings())
+        assert await asyncio.wait_for(anext(frames), 1)
+        assert list(server.texts.values()) == [f"[warm] {first}"]
+        s.avatar._audio_output.emit("playback_started", None)
+        playing.set()
+        async for _ in frames:
+            pass
+        assert list(server.texts.values()) == [f"[warm] {first}", f"[happy] {second}"]
+        assert len(fake.calls("POST", SPEECH)) == 1
+        assert list(server.playing) == [2]
+        _played(s.avatar._audio_output, 0.15 if interrupted else 0.2, interrupted, started=False)
+        await _until(lambda: not server.playing)
+        assert [a["delivery_id"] for a in server.acks if a["status"] == "started"] == [1, 2]
+        finished = [a for a in server.acks if a["status"] == "finished"]
+        assert [(a["delivery_id"], a["played_samples"], a["interrupted"]) for a in finished] == [
+            (1, 2400, False),
+            (2, 1200 if interrupted else 2400, interrupted),
+        ]
+        assert server.violations == []
+
+
 async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="fr_fr")
-    assert voice.capabilities.streaming and voice.capabilities.aligned_transcript
+    assert not voice.capabilities.streaming and voice.capabilities.aligned_transcript
     assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "causeur", 24000)
     voice.prewarm()  # as the agent session starts: the speech session opens before the reply
     voice.prewarm()  # asked again: the same session
     await _until(lambda: _text_connected(voice))
     assert len(fake.calls("POST", SPEECH)) == 1
 
-    audio, words = await _speak(voice, "Hello ", '<expression value="amused"/> there.')
+    audio, words = await _speak(voice, "Hello [amused] there.")
     assert len(audio) == 2 * 2400  # the server's audio, as it came
     assert [str(w) for w in words] == ["Hello there."]  # no tags
     assert (words[0].start_time, words[0].end_time) == (0.0, 0.1)
@@ -1526,8 +1584,7 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     assert reserved["language"] == "fr-FR"
     sent = fake.ws_received
     assert sent[0] == {"type": "session.start", "session": {"model": "causeur"}}
-    kinds = [m["type"] for m in sent[1:4]]
-    assert kinds == ["causeur.text.delta", "causeur.text.delta", "causeur.text.done"]
+    assert [m["type"] for m in sent[1:3]] == ["causeur.text.delta", "causeur.text.done"]
     assert server.texts[sent[1]["reply_id"]] == "Hello [amused] there."
     # with no renderer to say otherwise, the audio counts as played once handed on
     statuses = [(a["status"], a.get("played_samples")) for a in server.acks]
@@ -1536,10 +1593,10 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     ids = {(a["delivery_id"], a["playback_id"], a["start_sample"]) for a in server.acks}
     assert ids == {(1, 101, 0)}
 
-    # Non-streaming synthesis uses the same session and bracket directions.
-    async with voice.synthesize('And <expr type="expression" label="happy"/>again.') as stream:
-        await _heard(stream)
-    assert list(server.texts.values())[-1] == "And [happy]again."
+    # One synthesis can need multiple wire messages. The server sees one reply.
+    long_text = "Hello there. " * 350
+    await _speak(voice, long_text)
+    assert list(server.texts.values())[-1] == long_text
     assert server.violations == [] and len(fake.calls("POST", SPEECH)) == 1
     await voice.aclose()
     assert fake.calls("POST", _speech_end("spch_t"))
@@ -1549,9 +1606,7 @@ async def test_a_reply_the_agent_stops_is_cancelled(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True  # the server has not started voicing it yet
     fake.reserve("spch_t", mode="text")
-    stream = fake.voice().stream()
-    stream.push_text("A long story.")
-    stream.end_input()
+    stream = fake.voice().synthesize("A long story.")
     await _until(lambda: _text_done(fake))
     await stream.aclose()  # the agent was interrupted
     await _until(lambda: server.cancelled)
@@ -1567,29 +1622,16 @@ def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
     assert _text_after("It's <gesture:waves:2>fine", "It's ") == "<gesture:waves:2>fine"
 
 
-@pytest.mark.parametrize(
-    "chunks",
-    [
-        ('One <expression value="sad"/><expr type="sound" label="sigh"/>two. Three four.',),
-        ("One [sa", "d][sigh]two. Three four."),
-    ],
-    ids=["markup", "split-direction"],
-)
-async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(
-    fake: FakeAtmee, chunks: tuple[str, ...]
-) -> None:
+async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True
     fake.reserve("spch_1", mode="text")
     fake.reserve("spch_2", mode="text")
     voice = fake.voice()
-    stream = voice.stream()
-    for chunk in chunks:
-        stream.push_text(chunk)
-    stream.end_input()
+    stream = voice.synthesize("One [ Sad ][sigh]two. Three four.")
     await _until(lambda: _text_done(fake))
     first_id = fake.ws_received[1]["reply_id"]
-    assert server.texts[first_id] == "One [sad][sigh]two. Three four."
+    assert server.texts[first_id] == "One [ Sad ][sigh]two. Three four."
     # the server voiced its first two words, then the connection dropped
     voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 2400}]
     for message in delivery(1, reply_id=first_id, words=voiced, end=False):
@@ -1622,10 +1664,8 @@ async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(fake: FakeA
     await _until(lambda: _text_connected(voice))
 
     s.avatar.set_emotion("warm")  # through the voice's session: no render-only one
-    stream = voice.stream()
     s.avatar.gesture("waves hello", seconds=2)
-    stream.push_text("Hi there.")
-    stream.end_input()
+    stream = voice.synthesize("Hi there.")
     await _until(lambda: server.playing)
     reserved = fake.calls("POST", SPEECH)
     assert len(reserved) == 1 and reserved[0].json["mode"] == "text"
@@ -1786,19 +1826,6 @@ async def test_a_session_refused_for_want_of_a_free_session_says_why(
         )
 
 
-async def test_a_reply_after_the_session_stopped_fails_instead_of_waiting(fake: FakeAtmee) -> None:
-    # the reservation is refused while the stream waits for the LLM's first words
-    fake.script("POST", SPEECH, 403, {"error": "avatar_has_no_voice", "message": "no voice"})
-    voice = fake.voice(conn_options=FAST)
-    stream = voice.stream()
-    await _until(lambda: voice._text is not None and voice._text.stopped)
-    stream.push_text("Hello.")
-    stream.end_input()
-    with pytest.raises(APIError, match="no voice"):
-        await asyncio.wait_for(_heard(stream), 1)
-    await stream.aclose()
-
-
 async def test_failing_sessions_are_tried_again_only_a_few_times(fake: FakeAtmee) -> None:
     # each new session is reserved, and billed if voiced: after a few failures in a row
     # the next replies fail at once
@@ -1823,9 +1850,7 @@ async def test_an_unexpected_failure_of_the_session_is_a_connection_error(
         raise RuntimeError("boom")
 
     monkeypatch.setattr(atmee_face, "reserve_speech_session", broken)
-    stream = fake.voice(conn_options=FAST).stream(conn_options=FAST)
-    stream.push_text("Hello.")
-    stream.end_input()
+    stream = fake.voice(conn_options=FAST).synthesize("Hello.", conn_options=FAST)
     with pytest.raises(APIConnectionError, match="boom"):
         await _heard(stream)
     await stream.aclose()
@@ -1851,7 +1876,7 @@ async def test_a_refused_session_is_not_reserved_again_and_its_error_does_not_gr
     assert text is not None
     for n in range(3):
         with pytest.raises(APIError) as exc:
-            text.open(f"reply_{n}")
+            text.open(f"reply_{n}", caller=None)
         depths.append(len(traceback.extract_tb(exc.value.__traceback__)))
     assert depths[0] == depths[1] == depths[2]
 

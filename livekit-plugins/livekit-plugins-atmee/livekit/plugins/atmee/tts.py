@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -67,34 +68,38 @@ _MAX_REPLY_CHARS = 32000
 # 10 ms of silence for replies with only tags, since the framework expects some audio.
 _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 
-# Bound buffering if the model forgets the closing '>'.
-_MAX_MARKER_CHARS = 256
 _TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
-_DIRECTION = re.compile(r"\[([a-z]+)\]")
+_DIRECTION = re.compile(r"\[([^\[\]]{1,40})\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 
 class TTS(tts.TTS):
     """Atmee text-to-speech in an avatar's voice. Text mode needs a v2 avatar.
 
-    Add ``voice.markup.llm_instructions()`` to the agent's instructions to let the LLM
-    direct the voice and a matching :class:`AvatarSession` in sync with the words.
+    Enable ``expressive=True`` on the agent or session to let the LLM direct the
+    voice and a matching :class:`AvatarSession` in sync with the words.
     Use :meth:`AvatarSession.gesture` for gestures.
 
-    One speech session voices the whole conversation; it is billed for the speech it
-    voices, and ends with the job.
+    LiveKit sends complete sentences. Audio streams back over one speech session
+    for the conversation, billed for the speech it voices. It ends with the job.
     """
 
     class Markup(tts.TTS.Markup):
         def _provider_key(self) -> str:
-            # Both Atmee voices accept Inworld's [label] format. A direction that
+            # Atmee voices share Inworld's [label] format. A direction that
             # names an Atmee emotion also drives the face.
             return "inworld"
 
+        @property
+        def info(self) -> tts.MarkupInfo:
+            # Only emotion cues are shared across voices. Inworld's catalog of
+            # nonverbal sounds would overstate what an arbitrary avatar supports.
+            return tts.MarkupInfo()
+
         def llm_instructions(self, *, speech_steering: SpeechSteeringOptions | None = None) -> str:
             return (
-                'Show a change of mood with <expr type="expression" label="EMOTION"/> '
-                "just before the words it applies to. The expression holds until the next change. "
+                'Place <expr type="expression" label="EMOTION"/> before each sentence '
+                "to set the tone of your voice and your facial expression. "
                 f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
                 'For example, <expr type="expression" label="warm"/> Welcome back!'
             )
@@ -126,7 +131,7 @@ class TTS(tts.TTS):
         if not avatar_id:
             raise ValueError("avatar_id is required")
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=True, aligned_transcript=True),
+            capabilities=tts.TTSCapabilities(streaming=False, aligned_transcript=True),
             sample_rate=PLAYBACK_RATE,
             num_channels=1,
         )
@@ -156,21 +161,10 @@ class TTS(tts.TTS):
     def avatar_id(self) -> str:
         return self._avatar_id
 
-    def stream(
-        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
-    ) -> SynthesizeStream:
-        return SynthesizeStream(tts=self, conn_options=conn_options)
-
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> ChunkedStream:
-        text = self._convert_markup(text)
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
-
-    def _convert_markup(self, text: str) -> str:
-        if "<" not in text:
-            return text
-        return self.markup.convert(self.markup.normalize(text))
 
     def prewarm(self) -> None:
         """Connect the speech session ahead of the first reply.
@@ -270,9 +264,9 @@ class _Reply:
     """One reply: the text sent for it, and the events received."""
 
     reply_id: str
+    text: str
+    segment_offset: int
     queue: asyncio.Queue[tuple[str, Any]] = field(default_factory=asyncio.Queue)
-    text: str = ""
-    text_done: bool = False
     # words voiced so far, without tags
     voiced: str = ""
 
@@ -283,6 +277,7 @@ class _TextSession:
     def __init__(self, voice: TTS) -> None:
         self._voice = voice
         self._replies: dict[str, _Reply] = {}
+        self._last_caller: weakref.ReferenceType[asyncio.Task[Any]] | None = None
         self.deliveries = Deliveries(self._send_now, cancel=self._cancel_delivery)
         avatar = voice._avatar
         self.deliveries.set_receipts(avatar is not None and avatar._plays_voice())
@@ -347,42 +342,32 @@ class _TextSession:
         self._check()
         self._connection.start()
 
-    def open(self, reply_id: str) -> _Reply:
-        # it may have stopped while the reply waited for its first words
-        self._check()
-        reply = self._replies[reply_id] = _Reply(reply_id)
+    def open(self, text: str, *, caller: asyncio.Task[Any] | None) -> _Reply:
+        self.ensure_started()
+        if len(text) > _MAX_REPLY_CHARS:
+            logger.warning("an atmee text reply is longer than a text session takes; cut")
+            text = text[:_MAX_REPLY_CHARS]
+
+        # StreamAdapter requests consecutive sentences from the same task. A
+        # different turn may synthesize ahead while the renderer is still playing.
+        offset = 0
+        if caller is not None and self._last_caller and self._last_caller() is caller:
+            offset = self.deliveries.next_sentence()
+        self._last_caller = weakref.ref(caller) if caller is not None else None
+        reply = _Reply(utils.shortuuid("reply_"), text, offset)
+        self._replies[reply.reply_id] = reply
+        for message in _reply_messages(reply.reply_id, text):
+            self._connection.send(message)
+        # A direction like [laughs] leaves the last emotion intact on reconnect.
+        for cue in _DIRECTION.findall(text):
+            if (emotion := cue.strip().lower()) in EMOTIONS:
+                self._connection.emotion = emotion
         return reply
 
     def _check(self) -> None:
         if self._error is not None:
             # raised on every reply: without its last traceback, which would keep growing
             raise self._error.with_traceback(None)
-
-    def delta(self, reply: _Reply, text: str) -> None:
-        before = len(reply.text)
-        if before >= _MAX_REPLY_CHARS:
-            return  # already truncated
-        if before + len(text) > _MAX_REPLY_CHARS:
-            logger.warning("an atmee text reply is longer than a text session takes; cut")
-            # store only what is sent, so a resumed reply never adds text
-            text = text[: _MAX_REPLY_CHARS - before]
-        reply.text += text
-        self._send_text(reply.reply_id, text)
-        # Remember the last emotion for reconnects. Other directions such as
-        # [laughs] leave it alone. A native cue can span two or more deltas.
-        if "]" in text:
-            for cue in _DIRECTION.finditer(reply.text, max(0, before - 40)):
-                if cue.end() > before and cue[1] in EMOTIONS:
-                    self._connection.emotion = cue[1]
-
-    def _send_text(self, reply_id: str, text: str) -> None:
-        for delta in _deltas(reply_id, text):
-            self._connection.send(delta)
-
-    def finish(self, reply: _Reply) -> None:
-        if not reply.text_done:
-            reply.text_done = True
-            self._connection.send({"type": DONE_EVENT, "reply_id": reply.reply_id})
 
     def cancel(self, reply: _Reply) -> None:
         self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
@@ -420,9 +405,7 @@ class _TextSession:
             reply.reply_id = new_id
             self._replies[new_id] = reply
             reply.queue.put_nowait(("resumed", None))
-            first.extend(_deltas(new_id, rest))
-            if reply.text_done:
-                first.append({"type": DONE_EVENT, "reply_id": new_id})
+            first.extend(_reply_messages(new_id, rest))
         return first
 
     def _on_stopped(self, error: Exception) -> None:
@@ -474,12 +457,12 @@ class _TextSession:
         await self._connection.aclose()
 
 
-def _deltas(reply_id: str, text: str) -> list[dict[str, Any]]:
-    """Split ``text`` into delta events within the per-delta size limit."""
+def _reply_messages(reply_id: str, text: str) -> list[dict[str, Any]]:
+    """Send one complete input within the per-delta size limit."""
     return [
         {"type": DELTA_EVENT, "reply_id": reply_id, "delta": text[at : at + _MAX_DELTA_CHARS]}
         for at in range(0, len(text), _MAX_DELTA_CHARS)
-    ]
+    ] + [{"type": DONE_EVENT, "reply_id": reply_id}]
 
 
 def _spoken_text(text: str) -> str:
@@ -519,104 +502,6 @@ def _text_after(text: str, voiced: str) -> str:
     return ""
 
 
-def _split_pending_marker(text: str) -> tuple[str, str]:
-    """Hold back only a possible partial marker, so ordinary words stream immediately."""
-    start = text.rfind("<", -_MAX_MARKER_CHARS)
-    if start != -1 and ">" not in text[start:]:
-        tail = text[start:]
-        name = tail[1:].removeprefix("/")
-        if any(tag.startswith(name) or name.startswith(tag) for tag in ("expr", "sound")):
-            return text[:start], tail
-    return text, ""
-
-
-# marks the end of a reply's text
-_END = object()
-
-
-class SynthesizeStream(tts.SynthesizeStream):
-    """Streaming synthesis; the text up to the first flush is voiced as one reply."""
-
-    def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
-        super().__init__(tts=tts, conn_options=conn_options)
-        self._voice: TTS = tts
-
-    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        session = self._voice._session()
-        session.ensure_started()
-        output_emitter.initialize(
-            request_id=utils.shortuuid(),
-            sample_rate=PLAYBACK_RATE,
-            num_channels=1,
-            mime_type="audio/pcm",
-            stream=True,
-        )
-        texts: asyncio.Queue[Any] = asyncio.Queue()
-
-        async def read_input() -> None:
-            # the framework sends one segment per stream: it drops text after the flush
-            got_text = False
-            pending = ""
-            async for item in self._input_ch:
-                if isinstance(item, self._FlushSentinel):
-                    if got_text:
-                        break
-                    continue  # an empty segment
-                got_text = True
-                item, pending = _split_pending_marker(pending + item)
-                item = self._voice._convert_markup(item)
-                if item:
-                    texts.put_nowait(item)
-            if pending:
-                texts.put_nowait(pending)
-            texts.put_nowait(_END)
-
-        reader = asyncio.create_task(read_input())
-        try:
-            await _voice_reply(session, output_emitter, texts, stream=self)
-        finally:
-            await utils.aio.cancel_and_wait(reader)
-
-
-async def _voice_reply(
-    session: _TextSession,
-    emitter: tts.AudioEmitter,
-    texts: asyncio.Queue[Any],
-    *,
-    stream: SynthesizeStream | None = None,
-) -> None:
-    """Voice one reply from ``texts``; with ``stream``, as that streaming synthesis' segment."""
-    first = await texts.get()
-    if first is _END:
-        return
-    reply = session.open(utils.shortuuid("reply_"))
-    if stream is not None:
-        emitter.start_segment(segment_id=reply.reply_id)
-    session.delta(reply, first)
-    if stream is not None:
-        stream._mark_started()
-
-    async def send_text() -> None:
-        while (text := await texts.get()) is not _END:
-            session.delta(reply, text)
-        session.finish(reply)
-
-    sender = asyncio.create_task(send_text())
-    finished = False
-    try:
-        await _play(session, emitter, reply)
-        finished = True
-    finally:
-        if finished:
-            await sender  # already finished: done is sent before the transcript ends
-            session.close(reply)
-        else:
-            await utils.aio.cancel_and_wait(sender)
-            session.cancel(reply)
-    if stream is not None:
-        emitter.end_segment()
-
-
 async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply) -> None:
     """Emit the reply's audio and word timings until its transcript ends."""
     # sample offset of the current delivery within the segment
@@ -632,7 +517,9 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
         elif kind == "audio":
             delivery, data = payload
             emitter.push(data)
-            session.deliveries.record_handed_on(delivery, len(data) // 2, at=pushed)
+            session.deliveries.record_handed_on(
+                delivery, len(data) // 2, at=reply.segment_offset + pushed
+            )
             pushed += len(data) // 2
             heard_audio = True
         elif kind == "words":
@@ -678,6 +565,7 @@ class ChunkedStream(tts.ChunkedStream):
     """Non-streaming synthesis; the whole text is voiced as one reply."""
 
     def __init__(self, *, tts: TTS, input_text: str, conn_options: APIConnectOptions) -> None:
+        self._caller = asyncio.current_task()
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._voice: TTS = tts
 
@@ -691,8 +579,11 @@ class ChunkedStream(tts.ChunkedStream):
         if not self._input_text.strip():
             return  # nothing to voice
         session = self._voice._session()
-        session.ensure_started()
-        texts: asyncio.Queue[Any] = asyncio.Queue()
-        texts.put_nowait(self._input_text)
-        texts.put_nowait(_END)
-        await _voice_reply(session, output_emitter, texts)
+        reply = session.open(self._input_text, caller=self._caller)
+        try:
+            await _play(session, output_emitter, reply)
+        except BaseException:
+            session.cancel(reply)
+            raise
+        else:
+            session.close(reply)

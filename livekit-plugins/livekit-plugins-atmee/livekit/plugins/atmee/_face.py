@@ -723,6 +723,7 @@ class Deliveries:
         self._send = send
         self._cancel = cancel
         self.receipts = False
+        self._segment_playing = False
         self._current: Delivery | None = None
 
     def set_receipts(self, receipts: bool) -> None:
@@ -730,6 +731,7 @@ class Deliveries:
         if receipts == self.receipts:
             return
         self.receipts = receipts
+        self._segment_playing = False
         delivery = self._current
         if receipts or delivery is None or not delivery.receipts:
             return
@@ -801,6 +803,9 @@ class Deliveries:
             delivery.receipts, delivery.segment_offset = self.receipts, at
             if delivery.receipts:
                 delivery.on_renderer = True
+                if at and self._segment_playing:
+                    # The renderer sends just one start for all the sentences.
+                    self.segment_started()
             elif not delivery.clearing:
                 delivery.started = True
                 self._ack(delivery, "started")
@@ -863,8 +868,33 @@ class Deliveries:
         if self._current is delivery:
             self._current = None
 
+    def next_sentence(self) -> int:
+        """Settle a completed sentence and return the next one's offset in the segment.
+
+        The server waits for an ack before voicing the next sentence. The renderer
+        reports one finish for the entire segment, so intermediate sentences count
+        as played once handed on. Keep the final one for the renderer's receipt.
+        """
+        delivery = self._current
+        if (
+            delivery is None
+            or not delivery.on_renderer
+            or not delivery.ended
+            or delivery.clearing
+            or delivery.reported
+            or delivery.handed_on < delivery.received
+        ):
+            return 0
+        if not delivery.started:
+            delivery.started = True
+            self._ack(delivery, "started")
+        delivery.on_renderer = False
+        self._finish(delivery, delivery.received, interrupted=False)
+        return delivery.segment_offset + delivery.received
+
     def segment_started(self) -> None:
         """Mark the current delivery as started by the renderer."""
+        self._segment_playing = True
         delivery = self._current
         if delivery is None or not delivery.on_renderer or delivery.reported or delivery.started:
             return
@@ -874,6 +904,7 @@ class Deliveries:
 
     def segment_finished(self, position: float, interrupted: bool) -> None:
         """Handle the renderer stopping its current segment ``position`` seconds in."""
+        self._segment_playing = False
         delivery = self._current
         if delivery is None or not delivery.on_renderer or delivery.reported:
             return

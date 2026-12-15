@@ -33,9 +33,8 @@ Try it in the [LiveKit Playground](https://agents.livekit.io/?example=avatar).
   tool call as the mood of the conversation changes. The **Atmee**
   persona sets a warm face and a wave from app code when it starts.
 - **The avatar's own voice** — the **Atmee (own voice)** persona speaks
-  in the Atmee avatar's voice (`atmee.TTS`, text mode). The agent uses the
-  voice's markup instructions to steer both speech and facial expressions.
-  Text mode needs a v2 avatar.
+  in the Atmee avatar's voice (`atmee.TTS`, text mode). With `expressive=True`,
+  the LLM can steer both speech and facial expressions. Text mode needs a v2 avatar.
 - **LiveKit Inference** for STT + LLM (Deepgram Nova-3 + Gemini 3.5
   Flash), Cartesia for TTS, [LemonSlice](https://lemonslice.com),
   [Tavus](https://tavus.io) or [Atmee](https://www.atmee.ai) for the
