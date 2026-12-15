@@ -15,7 +15,7 @@ import yarl
 from multidict import CIMultiDict, CIMultiDictProxy
 
 from livekit import rtc
-from livekit.agents import APIError, APIStatusError, llm, utils
+from livekit.agents import Agent, AgentSession, APIError, APIStatusError, llm, utils
 from livekit.agents.llm import ChatContext, decisions
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from livekit.plugins import vlmrun
@@ -916,17 +916,33 @@ async def test_realtime_typed_user_message_goes_with_the_next_frame() -> None:
         await sess.aclose()
 
 
-async def test_realtime_history_sent_at_session_start_is_not_typed_input() -> None:
-    # AgentActivity sends the agent's whole chat_ctx to each new session (a preloaded chat_ctx,
-    # or a handoff), so its user messages are not new
+async def test_realtime_first_typed_question_in_a_standalone_session_goes_with_the_reply() -> None:
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
     await sess.update_instructions("Answer about the camera.")
     sess.push_video(_frame())
     try:
-        history = llm.ChatContext.empty()
-        history.add_message(role="user", content="What color was the plate?")
-        history.add_message(role="assistant", content="Blue.")
+        ctx = sess.chat_ctx
+        ctx.add_message(role="user", content="What color is the plate?")
+        await sess.update_chat_ctx(ctx)
+        await sess.generate_reply()
+        assert ws.sent[1] == {
+            "type": "session.update",
+            "prompt": "Answer about the camera.\nUser: What color is the plate?",
+        }, "the question in the session's first update is typed input"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_history_older_than_the_session_is_not_typed_input() -> None:
+    history = llm.ChatContext.empty()
+    history.add_message(role="user", content="What color was the plate?")
+    history.add_message(role="assistant", content="Blue.")
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Answer about the camera.")
+    sess.push_video(_frame())
+    try:
         await sess.update_chat_ctx(history)
         await sess.generate_reply(instructions="Greet the user.")
         assert ws.sent[1] == {
@@ -945,6 +961,47 @@ async def test_realtime_history_sent_at_session_start_is_not_typed_input() -> No
         }, "a message added after the history is typed input"
     finally:
         await sess.aclose()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_realtime_agent_history_is_not_typed_input_at_start_or_after_a_handoff(
+    fallback: bool,
+) -> None:
+    history = llm.ChatContext.empty()
+    history.add_message(role="user", content="What color was the plate?")
+    history.add_message(role="assistant", content="Blue.")
+    ws1, ws2 = _FakeWS(_CREATED), _FakeWS(_CREATED)
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=[ws1, ws2])
+    model = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session)
+    # the fallback adapter seeds its first session through update_chat_ctx, not _update_session
+    session: AgentSession = AgentSession(
+        llm=llm.RealtimeModelFallbackAdapter([model]) if fallback else model
+    )
+
+    def vlmrun_session() -> Any:
+        rt = session._activity.realtime_llm_session if session._activity else None
+        return rt._active if fallback else rt
+
+    try:
+        await session.start(Agent(instructions="Answer about the camera.", chat_ctx=history))
+        first = vlmrun_session()
+        assert isinstance(first, vlmrun.RealtimeSession)
+        assert first.chat_ctx.items[-1].text_content == "Blue.", "the history is recorded"
+        assert first._user_text is None, "the history at start is not typed input"
+
+        session.update_agent(
+            Agent(instructions="Answer briefly.", chat_ctx=session.current_agent.chat_ctx)
+        )
+        assert session._update_activity_atask is not None
+        await asyncio.wait_for(session._update_activity_atask, 1)
+        second = vlmrun_session()
+        assert isinstance(second, vlmrun.RealtimeSession)
+        texts = [item.text_content for item in second.chat_ctx.items if item.type == "message"]
+        assert "What color was the plate?" in texts, "the new session holds the history"
+        assert second._user_text is None, "the history after a handoff is not typed input"
+    finally:
+        await session.aclose()
 
 
 async def test_realtime_typed_message_is_dropped_with_a_failed_reply() -> None:

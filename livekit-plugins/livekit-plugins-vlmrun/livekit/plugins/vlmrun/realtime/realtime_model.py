@@ -316,7 +316,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._slot_free = asyncio.Event()
         self._prompt: str | None = None
         self._user_text: str | None = None
-        self._history_seen = False
+        self._created_at = time.time()
         self._prompt_warned = False
         self._tools_warned = False
         self._fallback: str | None = None
@@ -350,16 +350,19 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         # the model reads frames with the session's transcript, not earlier turns; a user
         # message added here is typed input (room chat, generate_reply(user_input=...)), and the
-        # newest one goes with the next reply's frame. The first update is the agent's whole
-        # history (AgentActivity sends it to every new session, after a handoff too), so it is
-        # only recorded: an old user message is not typed input
-        if self._history_seen:
-            known = {item.id for item in self._chat_ctx.items}
-            for item in chat_ctx.items:
-                if item.type == "message" and item.role == "user" and item.id not in known:
-                    if text := (item.text_content or "").strip():
-                        self._user_text = text
-        self._history_seen = True
+        # newest one goes with the next reply's frame. A message older than the session is
+        # history: AgentActivity sends the agent's whole chat_ctx to each new session (at start,
+        # after a handoff, and through the fallback adapter, which uses update_chat_ctx)
+        known = {item.id for item in self._chat_ctx.items}
+        for item in chat_ctx.items:
+            if (
+                item.type == "message"
+                and item.role == "user"
+                and item.id not in known
+                and item.created_at >= self._created_at
+            ):
+                if text := (item.text_content or "").strip():
+                    self._user_text = text
         self._chat_ctx = chat_ctx.copy()
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
