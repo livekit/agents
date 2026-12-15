@@ -120,6 +120,7 @@ class AtmeeTextAgent(Agent):
             instructions=compose_instructions(persona),
             tts=atmee.TTS(avatar_id=avatar_id),
             expressive=True,
+            use_tts_aligned_transcript=True,
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 

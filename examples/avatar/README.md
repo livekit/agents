@@ -46,7 +46,7 @@ You'll need:
 
 - A LiveKit Cloud project (`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`,
   `LIVEKIT_URL`).
-- For LemonSlice personas, including the default, get an API key from
+- A LemonSlice API key — get one from
   [lemonslice.com](https://lemonslice.com). Export it as
   `LEMONSLICE_API_KEY`.
 - For the Tavus persona, a Tavus API key exported as `TAVUS_API_KEY`.
@@ -57,17 +57,17 @@ You'll need:
   persona). Create one in the [Atmee studio](https://www.atmee.ai) or with
   the [Atmee API](https://www.atmee.ai/docs/api/create-avatar).
 
-Run these commands from the repository root.
+Then:
 
 ```bash
-uv sync --all-extras --dev
-uv run examples/avatar/agent.py dev
+uv sync --all-extras --dev   # from the repository root
+uv run agent.py dev
 ```
 
-Connect from any LiveKit client. Set the starting persona in the job metadata.
-Use `{"set_avatar": "atmee_text"}` for the avatar’s own voice,
-`{"set_avatar": "atmee"}` for Atmee with Cartesia, or
-`{"set_avatar": "tavus"}` for Tavus. The default persona is Leila.
+Connect from any LiveKit client. The agent reads the starting persona
+from the job metadata (`{"set_avatar": "tavus"}` starts with Tavus,
+`{"set_avatar": "atmee"}` or `"atmee_text"` with Atmee);
+if no metadata is sent it defaults to Leila.
 
 ## Adding or editing personas
 

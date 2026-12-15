@@ -110,6 +110,7 @@ session = AgentSession(
     llm=...,
     tts=atmee.TTS(avatar_id=avatar_id),
     expressive=True,
+    use_tts_aligned_transcript=True,
 )
 avatar = atmee.AvatarSession(avatar_id=avatar_id)
 await avatar.start(session, room=ctx.room)
@@ -123,9 +124,13 @@ await session.start(agent=Agent(instructions="You are a helpful assistant."), ro
 | `api_url` | `ATMEE_API_URL` or `https://api.atmanity.us` | Atmee API base URL. |
 | `language` | not set | BCP 47 language code of the conversation, such as `en` or `fr-FR`. |
 
-LiveKit buffers text up to a sentence boundary before requesting speech. Atmee streams the
-audio back over one speech session for the conversation. It is billed for the speech it voices
-and ends with the job.
+LiveKit buffers text up to a sentence boundary before requesting speech. With
+`use_tts_aligned_transcript=True`, the agent uses the sentence start times from LiveKit’s
+`StreamAdapter` for captions. Direct calls to `atmee.TTS.synthesize()` return Atmee’s word
+timings when available.
+
+Atmee streams the audio back over one speech session for the conversation. It is billed for
+the speech it voices and ends with the job.
 
 ## Parameters
 
