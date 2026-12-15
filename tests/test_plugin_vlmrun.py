@@ -467,6 +467,12 @@ async def test_default_session_comes_from_the_http_context(
     http.post.assert_called_once()
 
 
+def test_chat_models_are_the_openai_plugin_list() -> None:
+    from livekit.plugins.openai.models import VLMRunChatModels
+
+    assert vlmrun.ChatModels is VLMRunChatModels
+
+
 def test_deprecated_llm_names_its_replacement(caplog: pytest.LogCaptureFixture) -> None:
     vlmrun.LLM(api_key="vlm-test")
     assert "openai.LLM.with_vlmrun()" in caplog.text
