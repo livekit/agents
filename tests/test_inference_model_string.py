@@ -1,11 +1,14 @@
 """Unit tests for resolving a ``llm=`` model string to an inference model.
 
-Realtime (speech-to-speech) model strings resolve to ``inference.RealtimeModel``,
+Realtime (speech-to-speech) model strings resolve to ``inference.RealtimeModel``, except
+Gemini Live, which resolves to the google plugin's native client when it is installed;
 duplex model strings to ``inference.DuplexModel``, everything else to ``inference.LLM``.
 Translation model strings are refused: a translator holds no conversation.
 """
 
 from __future__ import annotations
+
+import sys
 
 import pytest
 
@@ -20,6 +23,7 @@ pytestmark = pytest.mark.unit
 def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LIVEKIT_API_KEY", "key")
     monkeypatch.setenv("LIVEKIT_API_SECRET", "test-secret-that-is-at-least-32-bytes")
+    monkeypatch.delenv("LIVEKIT_INFERENCE_URL", raising=False)
 
 
 @pytest.mark.parametrize(
@@ -29,10 +33,6 @@ def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         "openai/gpt-realtime-mini",
         "openai/gpt-realtime-2.1",
         "openai/gpt-realtime-2.1-mini",
-        "google/gemini-3.8-live",
-        "google/gemini-3.8-live-extended-thinking",
-        "google/gemini-4-live",
-        "google/gemini-live",
         "xai/grok-voice",
         "xai/grok-voice-latest",
         "xai/grok-voice-3.0",
@@ -50,6 +50,45 @@ def test_realtime_model_strings(model: str) -> None:
     resolved = inference.llm_from_model_string(model)
     assert isinstance(resolved, inference.RealtimeModel)
     assert resolved.model == model
+
+
+GEMINI_LIVE_MODELS = [
+    "google/gemini-3.8-live",
+    "google/gemini-3.8-live-extended-thinking",
+    "google/gemini-4-live",
+    "google/gemini-live",
+]
+
+
+@pytest.mark.parametrize("model", GEMINI_LIVE_MODELS)
+def test_gemini_live_model_strings_use_the_native_endpoint(model: str) -> None:
+    from livekit.plugins.google.realtime import RealtimeModel as GeminiRealtimeModel
+
+    assert inference.is_realtime_model(model)
+
+    resolved = inference.llm_from_model_string(model)
+    assert isinstance(resolved, GeminiRealtimeModel)
+    assert resolved.model == model
+    assert resolved.provider == "livekit"
+
+
+@pytest.mark.parametrize("model", GEMINI_LIVE_MODELS)
+def test_gemini_live_model_strings_without_the_google_plugin(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    # None in sys.modules makes the import raise ImportError
+    monkeypatch.setitem(sys.modules, "livekit.plugins.google.realtime", None)
+
+    resolved = inference.llm_from_model_string(model)
+    assert isinstance(resolved, inference.RealtimeModel)
+    assert resolved.model == model
+
+
+def test_gemini_live_model_string_on_a_plain_http_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_INFERENCE_URL", "http://localhost:8080/v1")
+
+    resolved = inference.llm_from_model_string("google/gemini-4-live")
+    assert isinstance(resolved, inference.RealtimeModel)
 
 
 @pytest.mark.parametrize(

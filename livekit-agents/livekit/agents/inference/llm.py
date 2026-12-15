@@ -893,7 +893,9 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     Duplex model strings resolve to :class:`livekit.agents.inference.DuplexModel`,
     realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
-    :class:`livekit.agents.inference.LLM`.
+    :class:`livekit.agents.inference.LLM`. A ``google/`` realtime model resolves to
+    ``livekit.plugins.google.realtime.RealtimeModel`` on LiveKit Inference's native Gemini
+    Live endpoint when that plugin is installed.
 
     Raises:
         ValueError: If the string names a translation model, which holds no conversation;
@@ -909,9 +911,33 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
         return DuplexModel.from_model_string(model)
 
     if is_realtime_model(model):
+        if model.startswith("google/") and (native := _gemini_live_model(model)) is not None:
+            return native
+
         # imported lazily: the realtime package imports this module
         from .realtime import RealtimeModel
 
         return RealtimeModel.from_model_string(model)
 
     return LLM.from_model_string(model)
+
+
+def _gemini_live_model(model: str) -> llm.RealtimeModel | None:
+    """The google plugin's Gemini Live client on LiveKit Inference's native Gemini endpoint.
+
+    None when the plugin is not installed or predates LiveKit Inference support, or when the
+    inference URL is not https (google-genai only dials wss://); the model then runs on the
+    OpenAI-compatible realtime endpoint.
+    """
+    if not get_default_inference_url().startswith("https://"):
+        return None
+    try:
+        from livekit.plugins.google.realtime import RealtimeModel as GeminiRealtimeModel
+    except ImportError:
+        return None
+
+    with_livekit_inference = getattr(GeminiRealtimeModel, "with_livekit_inference", None)
+    if with_livekit_inference is None:
+        return None
+    realtime_model: llm.RealtimeModel = with_livekit_inference(model)
+    return realtime_model
