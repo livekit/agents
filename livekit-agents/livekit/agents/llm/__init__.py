@@ -51,7 +51,11 @@ from .duplex_adapter import (
     DuplexRealtimeAdapter,
     FixedGate,
 )
-from .fallback_adapter import AvailabilityChangedEvent, FallbackAdapter
+from .fallback_adapter import (
+    AvailabilityChangedEvent,
+    FallbackAdapter,
+    RecoveryBackoff,
+)
 from .llm import (
     LLM,
     ChatChunk,
@@ -124,6 +128,7 @@ __all__ = [
     "ChatChunk",
     "CompletionUsage",
     "FallbackAdapter",
+    "RecoveryBackoff",
     "AvailabilityChangedEvent",
     "RealtimeModelFallbackAdapter",
     "RealtimeAvailabilityChangedEvent",

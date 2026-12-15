@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import random
 import sys
 import time
 from collections.abc import AsyncIterable
@@ -28,11 +29,46 @@ DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
 )
 
 
+@dataclass(frozen=True)
+class RecoveryBackoff:
+    """Exponential backoff configuration for background recovery checks."""
+
+    initial: float = 1.0
+    max: float = 30.0
+    multiplier: float = 2.0
+    jitter: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.initial < 0:
+            raise ValueError("initial must be non-negative")
+        if self.max < 0:
+            raise ValueError("max must be non-negative")
+        if self.multiplier < 1:
+            raise ValueError("multiplier must be >= 1")
+        if not 0 <= self.jitter <= 1:
+            raise ValueError("jitter must be between 0 and 1")
+
+    def delay(self, failures: int) -> float:
+        """Compute backoff delay in seconds for the given consecutive failure count."""
+        if failures <= 0:
+            return 0.0
+        base = min(self.max, self.initial * (self.multiplier ** (failures - 1)))
+        if self.jitter == 0 or base == 0:
+            return float(base)
+        delta = base * self.jitter
+        return max(0.0, random.uniform(base - delta, base + delta))
+
+
+DEFAULT_RECOVERY_BACKOFF = RecoveryBackoff()
+
+
 @dataclass
 class _LLMStatus:
     available: bool
     recovering_task: asyncio.Task[None] | None
     selection_id: int = 0
+    failures: int = 0
+    next_check_at: float = 0.0
 
 
 @dataclass
@@ -59,6 +95,7 @@ class FallbackAdapter(
         retry_interval: float = 0.5,
         retry_on_chunk_sent: bool = False,
         sticky: bool = False,
+        recovery_backoff: RecoveryBackoff | None = DEFAULT_RECOVERY_BACKOFF,
     ) -> None:
         """FallbackAdapter is an LLM that can fallback to a different LLM if the current LLM fails.
 
@@ -77,6 +114,9 @@ class FallbackAdapter(
             sticky (bool, optional): Keep using the current LLM until it fails, even if a
                 higher-priority LLM recovers. On failure, try the remaining LLMs in the given
                 order. Defaults to False.
+            recovery_backoff (RecoveryBackoff | None, optional): Backoff configuration between
+                failed background recovery checks. Pass None to disable backoff and check on
+                every turn. Defaults to DEFAULT_RECOVERY_BACKOFF.
 
         Raises:
             ValueError: If no LLM instances are provided.
@@ -93,6 +133,7 @@ class FallbackAdapter(
         self._retry_interval = retry_interval
         self._retry_on_chunk_sent = retry_on_chunk_sent
         self._sticky = sticky
+        self._recovery_backoff = recovery_backoff
         self._attempt_id = 0
 
         self._status = [
@@ -320,10 +361,25 @@ class FallbackLLMStream(LLMStream):
             logger.exception("LLM failed; switching to the next model", extra={"llm": llm.label})
             raise
 
+    def _record_recovery_failure(self, llm_status: _LLMStatus, error: BaseException) -> None:
+        backoff = self._fallback_adapter._recovery_backoff
+        if backoff is None:
+            return
+        llm_status.failures += 1
+        now = asyncio.get_running_loop().time()
+        delay = backoff.delay(llm_status.failures)
+        retry_after = getattr(error, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > delay:
+            delay = float(retry_after)
+        llm_status.next_check_at = now + delay
+
     def _try_recovery(self, llm: LLM) -> None:
         llm_status = self._fallback_adapter._status[
             self._fallback_adapter._llm_instances.index(llm)
         ]
+        backoff = self._fallback_adapter._recovery_backoff
+        if backoff is not None and asyncio.get_running_loop().time() < llm_status.next_check_at:
+            return
         if llm_status.recovering_task is None or llm_status.recovering_task.done():
 
             async def _recover_llm_task(llm: LLM) -> None:
@@ -335,12 +391,15 @@ class FallbackLLMStream(LLMStream):
                         pass
 
                     llm_status.available = True
+                    llm_status.failures = 0
+                    llm_status.next_check_at = 0.0
                     logger.info("LLM recovered", extra={"llm": llm.label})
                     self._fallback_adapter.emit(
                         "llm_availability_changed",
                         AvailabilityChangedEvent(llm=llm, available=True),
                     )
-                except Exception:
+                except Exception as e:
+                    self._record_recovery_failure(llm_status, e)
                     return
 
             llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
@@ -374,6 +433,8 @@ class FallbackLLMStream(LLMStream):
                     # Restore this selection after concurrent failures without outranking
                     # a newer selection that has not failed.
                     llm_status.selection_id = max(llm_status.selection_id, attempt_id)
+                    llm_status.failures = 0
+                    llm_status.next_check_at = 0.0
                     if self._fallback_adapter._sticky and not llm_status.available:
                         llm_status.available = True
                         self._fallback_adapter.emit(
@@ -398,7 +459,7 @@ class FallbackLLMStream(LLMStream):
                         )
                     self._caller_span.set_attributes(response_attrs)
                     return
-                except Exception:  # exceptions already logged inside _try_generate
+                except Exception as err:  # exceptions already logged inside _try_generate
                     llm_status.selection_id = 0
                     if llm_status.available:
                         llm_status.available = False
@@ -406,6 +467,13 @@ class FallbackLLMStream(LLMStream):
                             "llm_availability_changed",
                             AvailabilityChangedEvent(llm=llm, available=False),
                         )
+                    if self._fallback_adapter._recovery_backoff is not None:
+                        retry_after = getattr(err, "retry_after", None)
+                        if isinstance(retry_after, (int, float)) and retry_after > 0:
+                            now = asyncio.get_running_loop().time()
+                            llm_status.next_check_at = max(
+                                llm_status.next_check_at, now + float(retry_after)
+                            )
 
                     if text_sent or tool_calls_sent:
                         extra = {"text_sent": text_sent, "tool_calls_sent": tool_calls_sent}
