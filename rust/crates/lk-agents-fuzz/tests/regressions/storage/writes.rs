@@ -394,6 +394,23 @@ fn a_late_playback_finish_keeps_the_heard_reply() {
     );
 }
 
+/// The reply fails before a word of it is heard: the person's words were heard by the agent and
+/// are committed all the same. The failed turn was abandoned, the user's words with it.
+#[test]
+fn a_failed_reply_still_commits_what_the_person_said() {
+    let mut inputs = user_says(0, "Book me a table for two.");
+    // The model fails, and each retry fails too.
+    for chat in 0..6 {
+        inputs.push(Input::LlmFail { chat: Ref::new(chat) });
+        inputs.push(Input::Advance { ms: Millis(5_000) });
+    }
+    let writes = writes(&inputs);
+
+    let last = writes.last().expect("writes");
+    assert_eq!(last.write, Commit, "{writes:?}");
+    assert_eq!(last.kept(), ["user: Book me a table for two."]);
+}
+
 /// The voice conversation is stored once, as the partition's rows: no write copies it into
 /// immutable `value` journal entries.
 #[test]

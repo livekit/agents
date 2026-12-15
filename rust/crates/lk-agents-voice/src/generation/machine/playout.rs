@@ -352,9 +352,18 @@ impl From<crate::agent_session::DriverError> for SourceFailed {
     }
 }
 
+/// What waiting for a segment's finish report came to.
+pub enum PlaybackReceipt {
+    Finished(PlaybackFinished),
+    /// The speech was interrupted first.
+    Interrupted,
+    /// No report for this segment within the allowance after the accepted audio's end.
+    Lost(PlaybackSegment),
+}
+
 /// What the requested drain, receipt application or clear actually completed with.
 pub(in crate::generation) enum AudioPlaybackFinishEvent {
-    Receipt(Result<Option<PlaybackFinished>, crate::agent_session::DriverError>),
+    Receipt(PlaybackReceipt),
     Accepted(PlaybackFinished),
     Cut(crate::transcription::Heard),
     Confirmed,
@@ -411,41 +420,41 @@ impl SegmentFinish {
         match (state, event) {
             (
                 Self::Waiting { text, source_error },
-                AudioPlaybackFinishEvent::Receipt(Ok(Some(receipt))),
+                AudioPlaybackFinishEvent::Receipt(PlaybackReceipt::Finished(receipt)),
             ) => {
                 *self = Self::Accepting { text, source_error };
                 AudioPlaybackFinishEffect::Accept(receipt)
             }
             (
                 Self::Waiting { text, source_error: Some(error) },
-                AudioPlaybackFinishEvent::Receipt(Ok(None) | Err(_)),
+                AudioPlaybackFinishEvent::Receipt(
+                    PlaybackReceipt::Interrupted | PlaybackReceipt::Lost(_),
+                ),
             ) => {
                 *self = Self::Cutting { source_error: Some(error) };
                 AudioPlaybackFinishEffect::Cut(text)
             }
             (
                 Self::Waiting { text, source_error: None },
-                AudioPlaybackFinishEvent::Receipt(Ok(None)),
+                AudioPlaybackFinishEvent::Receipt(PlaybackReceipt::Interrupted),
             ) => {
                 *self = Self::Cutting { source_error: None };
                 AudioPlaybackFinishEffect::Cut(text)
             }
-            // A finish lost past its allowance after the output confirmed progress ends the speech
-            // as a cut the output never reported: heard to that progress. Never a failure that
-            // drops what was heard; with nothing confirmed, the loss is the speech's error.
+            // A lost finish ends the speech as a cut the output never reported, heard to the
+            // progress it confirmed. With none confirmed, nothing was played: the speech fails.
             (
                 Self::Waiting { text, source_error: None },
-                AudioPlaybackFinishEvent::Receipt(Err(_)),
-            ) if playout.played > playout.completed => {
-                let position = playout.played - playout.completed;
-                AudioPlaybackFinishEffect::Complete(Ok(
+                AudioPlaybackFinishEvent::Receipt(PlaybackReceipt::Lost(segment)),
+            ) => match playout.played.checked_sub(playout.completed).filter(|p| !p.is_zero()) {
+                Some(position) => AudioPlaybackFinishEffect::Complete(Ok(
                     playout.heard(text, Completion::CutUnreported { position })
-                ))
-            }
-            (
-                Self::Waiting { source_error: None, .. },
-                AudioPlaybackFinishEvent::Receipt(Err(error)),
-            ) => self.confirm(error, None),
+                )),
+                None => self.confirm(
+                    crate::agent_session::DriverError::PlaybackReportTimeout(segment),
+                    None,
+                ),
+            },
             (
                 Self::Accepting { text, source_error },
                 AudioPlaybackFinishEvent::Accepted(receipt),
