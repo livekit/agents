@@ -84,10 +84,10 @@ _AVATAR_QUIET_TIMEOUT = 2.0
 # so a click or a breath in the idle stream does not interrupt the agent
 _AVATAR_SPEECH_ONSET = 0.1
 
-# How long after its audio would have played out the speech of a blocking tool call ends, for
-# audio the server sends a little behind real time. The server ends that turn only after the
-# results, which the agent sends once the speech has played
-_BLOCKING_CALL_PLAYOUT_MARGIN = 0.3
+# How long after its audio would have played out the speech of a tool call ends without a
+# marker, for audio the server sends a little behind real time. The server ends a blocking
+# call's turn only after the results, which the agent sends once the speech has played
+_TOOL_CALL_PLAYOUT_MARGIN = 0.3
 
 # On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
 # google-genai uses when no version is given, where the handshake fails with a bare 404.
@@ -2270,10 +2270,11 @@ class RealtimeSession(llm.RealtimeSession):
                 llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
             )
 
-        if not self._avatar_decoder and self._opts.tool_behavior != types.Behavior.NON_BLOCKING:
-            # the server sends no marker to end a blocking call's speech, so it ends once its
-            # audio has played, and no sooner than the margin after the call (the avatar ends
-            # it on its quiet stream instead)
+        if not self._avatar_decoder:
+            # the server sends no marker to end a blocking call's speech, and the connection may
+            # still run a behavior the options no longer hold, so any call's speech ends once its
+            # audio has played, unless a marker ends it first (the avatar ends it on its quiet
+            # stream instead)
             gen._playout_end = max(gen._playout_end, asyncio.get_running_loop().time())
             self._end_generation_when_played(gen)
 
@@ -2282,7 +2283,7 @@ class RealtimeSession(llm.RealtimeSession):
         if gen._done or gen is not self._current_generation:
             return
         loop = asyncio.get_running_loop()
-        due = gen._playout_end + _BLOCKING_CALL_PLAYOUT_MARGIN
+        due = gen._playout_end + _TOOL_CALL_PLAYOUT_MARGIN
         if due > loop.time():
             loop.call_at(due, self._end_generation_when_played, gen)
         else:

@@ -885,12 +885,13 @@ async def test_speech_after_a_tool_call_stays_in_its_generation(
         assert call.type == "function_call" and call.call_id == "call-1"
 
 
-async def test_a_blocking_call_ends_its_generation_once_its_speech_has_played(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("behavior", [types.Behavior.BLOCKING, types.Behavior.NON_BLOCKING])
+async def test_a_tool_call_without_a_marker_ends_its_generation_once_its_speech_has_played(
+    monkeypatch: pytest.MonkeyPatch, behavior: types.Behavior
 ) -> None:
     """The server ends a blocking call's turn only after the results, which the agent sends
     once the speech has played. Audio that arrives later plays after the audio before it."""
-    async with _receiving(monkeypatch, types.Behavior.BLOCKING) as (session, send):
+    async with _receiving(monkeypatch, behavior) as (session, send):
         await send(_speech(1.0), types.LiveServerMessage(tool_call=_lookup_call()))
         gen = session._current_generation
         assert gen is not None
