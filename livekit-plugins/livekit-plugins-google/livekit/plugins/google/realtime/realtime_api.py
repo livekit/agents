@@ -84,6 +84,10 @@ _AVATAR_QUIET_TIMEOUT = 2.0
 # so a click or a breath in the idle stream does not interrupt the agent
 _AVATAR_SPEECH_ONSET = 0.1
 
+# How long after the estimated playout end of a blocking call's speech its output stays open,
+# for audio the server sends a little behind real time
+_TOOL_PLAYOUT_MARGIN = 0.3
+
 # On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
 # google-genai uses when no version is given, where the handshake fails with a bare 404.
 # Only a fallback: api_version, http_options or GOOGLE_GENAI_API_VERSION still wins.
@@ -297,6 +301,8 @@ class _ResponseGeneration:
     """The timestamp when the generation is created"""
     _completed_timestamp: float | None = None
     """The timestamp when the generation is completed"""
+    _playout_end: float = 0.0
+    """The loop time its audio received so far ends playing, if it plays as soon as it arrives"""
     _done: bool = False
     """Whether the generation is done (set when the turn is complete)"""
     _extra_content_warned: bool = False
@@ -696,9 +702,15 @@ class RealtimeSession(llm.RealtimeSession):
         # ended while frames received before that end are still decoding
         self._avatar_turn_gen: _ResponseGeneration | None = None
         self._avatar_closing_gen: _ResponseGeneration | None = None
-        # the generation that called a tool, whose sentence is still being delivered: the
-        # server ends its turn after that sentence, and answers the results in a new turn
-        self._avatar_tool_gen: _ResponseGeneration | None = None
+        # the generation that called a tool, whose sentence is still being delivered: the call
+        # can arrive mid-sentence, and the rest of the sentence belongs to that generation
+        self._tool_gen: _ResponseGeneration | None = None
+        # closes the output of a blocking call's generation once its speech has played, as the
+        # server sends no end marker until it gets the results
+        self._tool_close_timer: asyncio.TimerHandle | None = None
+        # the server turn of a tool call has not ended: a generation opened in it is the model
+        # going on (after the results of a blocking call), not a new turn
+        self._tool_turn_open = False
         # quiet decoded since the open turn's last speech, in seconds
         self._avatar_quiet = 0.0
         # speech decoded outside a turn that has not yet lasted long enough to open a reply
@@ -1222,6 +1234,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         if self._current_generation:
             self._mark_current_generation_done()
+        self._close_tool_output()
 
         # release the genai http clients owned by this session. Without this
         # they stay open until the garbage collector runs `AsyncClient.__del__`,
@@ -1275,10 +1288,6 @@ class RealtimeSession(llm.RealtimeSession):
                         self._avatar_quiet = 0.0
                         self._avatar_onset = []
                         self._avatar_ended_tool_gen = None
-                        if self._avatar_tool_gen:
-                            # the rest of its sentence went with the old stream
-                            self._close_output_streams(self._avatar_tool_gen)
-                            self._avatar_tool_gen = None
                         if self._gemini_model._avatar_session:
                             self._gemini_model._avatar_session._on_stream_started()
                     async with self._session_lock:
@@ -1625,8 +1634,13 @@ class RealtimeSession(llm.RealtimeSession):
                         self._reject_tool_calls(response.tool_call.function_calls or [])
                         continue
 
+                    if (sc := response.server_content) and sc.interrupted:
+                        # a barge-in cuts the speech a tool call left open, and ends its turn
+                        self._close_tool_output()
+                        self._tool_turn_open = False
+
                     if not self._current_generation or self._current_generation._done:
-                        if (sc := response.server_content) and sc.interrupted:
+                        if sc and sc.interrupted:
                             # two cases an interrupted event is sent without an active generation
                             # 1) the generation is done but playout is not finished (turn_complete -> interrupted)
                             # 2) the generation is not started (interrupted -> turn_complete)
@@ -1664,10 +1678,21 @@ class RealtimeSession(llm.RealtimeSession):
                                 ]
                             )
 
-                    if response.server_content:
-                        self._handle_server_content(response.server_content)
+                    # a message can carry a tool call with the markers that end its turn: the
+                    # calls need the generation open, so the markers are applied after them
+                    sc, markers = response.server_content, None
+                    if sc and response.tool_call and (sc.generation_complete or sc.turn_complete):
+                        markers = types.LiveServerContent(
+                            generation_complete=sc.generation_complete,
+                            turn_complete=sc.turn_complete,
+                        )
+                        sc.generation_complete = sc.turn_complete = None
+                    if sc:
+                        self._handle_server_content(sc)
                     if response.tool_call:
                         self._handle_tool_calls(response.tool_call)
+                    if markers:
+                        self._handle_server_content(markers)
                     if response.tool_call_cancellation:
                         self._handle_tool_call_cancellation(response.tool_call_cancellation)
                     if response.usage_metadata:
@@ -1683,6 +1708,9 @@ class RealtimeSession(llm.RealtimeSession):
                 self._mark_restart_needed(on_error=True)
         finally:
             self._mark_current_generation_done()
+            # the rest of the sentence and the turn went with the old session
+            self._close_tool_output()
+            self._tool_turn_open = False
 
     def _tools_config(self) -> list[types.Tool]:
         tools_config, _ = create_tools_config(
@@ -1758,6 +1786,8 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _start_new_generation(self) -> None:
         self._rejected_tool_calls = 0
+        # what the server sends next is not part of the sentence of an earlier tool call
+        self._close_tool_output()
         if self._current_generation and not self._current_generation._done:
             logger.warning("starting new generation while another is active. Finalizing previous")
             self._mark_current_generation_done()
@@ -1799,9 +1829,10 @@ class RealtimeSession(llm.RealtimeSession):
             generation_event.user_initiated = True
             self._pending_generation_fut.set_result(generation_event)
             self._pending_generation_fut = None
-        else:
+        elif not self._tool_turn_open:
             # emit input_speech_started event before starting an agent initiated generation
-            # to interrupt the previous audio playout if any
+            # to interrupt the previous audio playout if any; inside an open tool call turn the
+            # model is going on, and a real barge-in arrives as `interrupted`
             self._opening_generation = True
             try:
                 self._handle_input_speech_started()
@@ -1925,8 +1956,7 @@ class RealtimeSession(llm.RealtimeSession):
         # its results, which are sent once its audio ends. A non-blocking call's sentence can
         # still follow after a pause
         tool_waits = (
-            self._avatar_tool_gen is not None
-            and self._opts.tool_behavior != types.Behavior.NON_BLOCKING
+            self._tool_gen is not None and self._opts.tool_behavior != types.Behavior.NON_BLOCKING
         )
         if speech or not (self._avatar_turn_open or tool_waits):
             self._avatar_quiet = 0.0
@@ -1965,12 +1995,10 @@ class RealtimeSession(llm.RealtimeSession):
             and self._avatar_turn_gen is not None
             and self._avatar_turn_gen is self._avatar_ended_tool_gen
         )
-        if not media_gen and self._avatar_tool_gen is None and not stale_turn:
+        if not media_gen and self._tool_gen is None and not stale_turn:
             return
         logger.debug("ending a quiet Gemini avatar turn that the server did not end")
-        if self._avatar_tool_gen is not None:
-            self._close_output_streams(self._avatar_tool_gen)
-            self._avatar_tool_gen = None
+        self._close_tool_output()
         if media_gen:
             # called from the decoder, so every frame before this one was dispatched
             self._mark_current_generation_done(drained=True)
@@ -1998,14 +2026,13 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> None:
         """`drained` means every avatar frame received before this content was dispatched."""
         current_gen = self._current_generation
-        if (
-            self._avatar_decoder
-            and self._avatar_tool_gen
-            and not drained
-            and (server_content.generation_complete or server_content.turn_complete)
-        ):
+        ends_turn = server_content.generation_complete or server_content.turn_complete
+        if ends_turn and not drained:
+            # after generation_complete the server generates nothing more in that turn
+            self._tool_turn_open = False
+        if self._avatar_decoder and self._tool_gen and not drained and ends_turn:
             # the end of the turn that called a tool, after the sentence that announced it
-            tool_gen, self._avatar_tool_gen = self._avatar_tool_gen, None
+            tool_gen, self._tool_gen = self._tool_gen, None
             if not server_content.turn_complete:
                 self._avatar_ended_tool_gen = tool_gen
             self._avatar_decoder.call_when_drained(
@@ -2015,7 +2042,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._avatar_decoder
             and (not current_gen or current_gen._done)
             and not self._rejected_tool_calls
-            and (server_content.generation_complete or server_content.turn_complete)
+            and ends_turn
         ):
             # a reply made only of avatar media opens its generation once its speech decodes
             self._avatar_decoder.call_when_drained(
@@ -2070,6 +2097,10 @@ class RealtimeSession(llm.RealtimeSession):
                             samples_per_channel=len(frame_data) // (2 * OUTPUT_AUDIO_CHANNELS),
                         )
                         current_gen.audio_ch.send_nowait(frame)
+                        now = asyncio.get_running_loop().time()
+                        current_gen._playout_end = (
+                            max(current_gen._playout_end, now) + frame.duration
+                        )
                     except ValueError as e:
                         logger.error(
                             "failed to create audio frame from Gemini response", exc_info=e
@@ -2098,12 +2129,14 @@ class RealtimeSession(llm.RealtimeSession):
             if text:
                 current_gen.push_text(text)
 
-        if server_content.generation_complete or server_content.turn_complete:
+        if ends_turn:
             current_gen._completed_timestamp = time.time()
 
+        if ends_turn and current_gen is self._tool_gen:
+            self._close_tool_output()
         # gemini delays turn_complete until it thinks client-side playback finished, so end
         # the output streams on generation_complete instead
-        if server_content.generation_complete:
+        elif server_content.generation_complete:
             if self._avatar_decoder and not drained:
                 # the reply's last fragments may still be decoding
                 self._avatar_decoder.call_when_drained(
@@ -2165,7 +2198,9 @@ class RealtimeSession(llm.RealtimeSession):
                 id=gen.input_id,
             )
 
-        if gen.output_text:
+        if gen.output_text or not close_output:
+            # with the output open, the speech goes on, and its message is completed when
+            # the output closes; recorded now, so it stays before the calls that follow
             self._chat_ctx.add_message(
                 role="assistant",
                 content=gen.output_text,
@@ -2189,13 +2224,20 @@ class RealtimeSession(llm.RealtimeSession):
             logger.debug("generation done", extra={"lk.pii.generation": str(gen)})
 
     def _close_output_streams(self, gen: _ResponseGeneration) -> None:
-        # ends the audio segment and finalizes the output transcript. called on
-        # generation_complete (audio/text are done by then) and again at final teardown.
+        # ends the audio segment and finalizes the output transcript. called when the speech
+        # ends (generation_complete, or the end of a tool call's sentence) and at final teardown.
         if not gen.text_ch.closed:
             if self._opts.output_audio_transcription is None:
                 # close the text data of transcription synchronizer
                 gen.text_ch.send_nowait("")
             gen.text_ch.close()
+            # the rest of a tool call's sentence completes the message recorded at the call
+            msg = self._chat_ctx.get_by_id(gen.response_id) if gen._done else None
+            if isinstance(msg, llm.ChatMessage):
+                if gen.output_text:
+                    msg.content = [gen.output_text]
+                else:
+                    self._chat_ctx.remove(msg)
         if not gen.audio_ch.closed:
             gen.audio_ch.close()
 
@@ -2263,22 +2305,46 @@ class RealtimeSession(llm.RealtimeSession):
                     arguments=arguments,
                 )
             )
-        if self._avatar_decoder:
-            # The call arrives while the sentence announcing it is still being delivered (on
-            # Vertex about 2 s of it), and the server ends the turn after that sentence. The
-            # generation keeps its audio and its turn until then, so that speech is part of
-            # it and opens no other reply; the reply to the results comes in a new turn
-            if self._avatar_tool_gen and self._avatar_tool_gen is not gen:
-                self._close_output_streams(self._avatar_tool_gen)
-            self._avatar_tool_gen = gen
-            self._mark_current_generation_done(close_output=False)
-        else:
+        self._tool_turn_open = True
+        if gen.audio_ch.closed:
+            # text output, or speech that already ended: nothing of it follows the call
             self._mark_current_generation_done()
+        else:
+            # the call can arrive mid-sentence (gemini-4-live, avatars on Vertex), with the rest
+            # of the sentence after it. The generation ends here so the tools run, and keeps its
+            # output until the turn ends, so that speech is part of it and opens no other reply
+            self._mark_current_generation_done(close_output=False)
+            self._tool_gen = gen
+            if not self._avatar_decoder and self._opts.tool_behavior != types.Behavior.NON_BLOCKING:
+                # the server ends a blocking call's turn only after the results, which are
+                # sent once the speech has played
+                self._tool_close_timer = asyncio.get_running_loop().call_later(
+                    _TOOL_PLAYOUT_MARGIN, self._on_tool_playout_end
+                )
 
         # mirror the server history, after the turn's messages added above, so the
         # tool results the framework appends to `chat_ctx` keep their calls
         for call_id, name, arguments in calls:
             self._chat_ctx.insert(llm.FunctionCall(call_id=call_id, name=name, arguments=arguments))
+
+    def _on_tool_playout_end(self) -> None:
+        assert self._tool_gen is not None
+        loop = asyncio.get_running_loop()
+        # audio received since the timer was set plays later
+        due = self._tool_gen._playout_end + _TOOL_PLAYOUT_MARGIN
+        if loop.time() < due:
+            self._tool_close_timer = loop.call_at(due, self._on_tool_playout_end)
+        else:
+            self._close_tool_output()
+
+    def _close_tool_output(self) -> None:
+        """Close the output a tool call left open for the rest of its sentence."""
+        if self._tool_close_timer is not None:
+            self._tool_close_timer.cancel()
+            self._tool_close_timer = None
+        if self._tool_gen is not None:
+            self._close_output_streams(self._tool_gen)
+            self._tool_gen = None
 
     def _handle_tool_call_cancellation(
         self, tool_call_cancellation: types.LiveServerToolCallCancellation
@@ -2402,19 +2468,12 @@ class RealtimeSession(llm.RealtimeSession):
     def _is_new_generation(self, resp: types.LiveServerMessage) -> bool:
         if resp.tool_call:
             return True
-
-        if (sc := resp.server_content) and (
-            sc.model_turn
-            or (
-                sc.output_transcription and sc.output_transcription and sc.output_transcription.text
-            )
-            or (sc.input_transcription and sc.input_transcription and sc.input_transcription.text)
-            # or (sc.generation_complete is not None)
-            # or (sc.turn_complete is not None)
-        ):
-            # Some Gemini models send a `generation_complete` event after tool calls, but others do not.
-            # We mark the generation as done after a tool call and need to ignore any empty transcriptions or generation_complete events.
-            # This prevents new empty generations from starting and interrupting tool execution.
+        if not (sc := resp.server_content):
+            return False
+        if sc.input_transcription and sc.input_transcription.text:
             return True
-
-        return False
+        # empty transcriptions and lone markers open nothing, and the rest of a tool call's
+        # sentence goes on in the generation that made the call
+        return self._tool_gen is None and bool(
+            sc.model_turn or (sc.output_transcription and sc.output_transcription.text)
+        )
