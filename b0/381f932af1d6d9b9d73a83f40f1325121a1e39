@@ -8,6 +8,7 @@ livekit-plugins/livekit-plugins-google/livekit/plugins/google/beta/gemini_stt.py
   s_f265da2436c5c7::t_bb053ebc48de46 253,341,382-383,387,402-410,430,445,847,939,946-947,959-960
   s_f265da2436c5c7::t_5009302bfafa23 386
   s_f265da2436c5c7::t_d2f3d6f2e68021 384-385,937,945,957-958,961-966,987-991,1129-1130
+  s_f265da2436c5c7::t_e0258cd1f5fa56 861,864,871-873
 ---
 {
   "schema_version": "authorship/3.0.0",
