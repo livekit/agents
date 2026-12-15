@@ -61,9 +61,10 @@ await session.start(
   session, and the plugin opens the next one only when there is audio to send or a reply to
   make. A dropped connection is retried up to `conn_options.max_retry` times. See
   [Realtime Live](https://docs.vlm.run/gateway/realtime-live).
-- The idle close saves money only when no audio is sent. With audio off (the default), a
-  gateway session opens for a reply and closes 30 s after the last one. With `audio_input=True`, a published microphone
-  sends audio (silence included) all the time, so the session stays open. Audio pushed while
+- The idle close saves money only when no audio is sent. With audio off (the default), the
+  first gateway session opens when the agent starts, later sessions open for a reply, and each
+  closes after 30 s with nothing sent. With `audio_input=True`, a published microphone sends
+  audio (silence included) all the time, so the session stays open. Audio pushed while
   the next session opens (about 1 s) is held, up to 5 s of it, and sent once the session is
   open. Audio pushed while the plugin waits to retry a failed session is dropped.
 - A reply still out when a session ends gets a recoverable `error` event and an empty text
