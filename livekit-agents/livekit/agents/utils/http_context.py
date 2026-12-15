@@ -75,6 +75,26 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
+def _should_bypass_proxy(url: URL) -> bool:
+    """Whether ``url`` matches a ``NO_PROXY`` / ``no_proxy`` environment entry.
+
+    Includes the port so port-qualified entries (e.g. ``127.0.0.1:7880`` or
+    ``.internal:8443``) match alongside host-only entries, and checks both bare
+    and RFC 3986 bracketed forms for IPv6 literals (``::1``, ``[::1]``, ``[::1]:7880``).
+    """
+    host = url.host
+    if not host:
+        return False
+
+    port = url.port
+    if ":" in host:
+        bracketed = f"[{host}]:{port}" if port is not None else f"[{host}]"
+        return bool(proxy_bypass_environment(host) or proxy_bypass_environment(bracketed))
+
+    target = f"{host}:{port}" if port is not None else host
+    return bool(proxy_bypass_environment(target))
+
+
 def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
     env_proxy = URL(proxy)
 
@@ -82,8 +102,7 @@ def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
         """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
 
         def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
-            host = self.url.host
-            if proxy is None and not (host and proxy_bypass_environment(host)):
+            if proxy is None and not _should_bypass_proxy(self.url):
                 proxy = env_proxy
             super().update_proxy(proxy, *args, **kwargs)
 
