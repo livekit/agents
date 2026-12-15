@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from livekit.agents.beta.workflows import choose_from_records
+from livekit.agents import RunContext
+from livekit.agents.beta.workflows import choose_from_lookup, choose_from_records
 from livekit.agents.beta.workflows.lookups import records_from_history
-from livekit.agents.llm import ChatContext, FunctionCall, FunctionCallOutput
+from livekit.agents.llm import ChatContext, FunctionCall, FunctionCallOutput, ToolContext
+from livekit.agents.llm.utils import make_function_call_output, prepare_function_arguments
 
 pytestmark = pytest.mark.unit
 
@@ -462,3 +465,201 @@ def test_records_come_from_the_tool_calls_in_the_history_without_errors() -> Non
         ("get_product_details", {"product_id": "P1"}),
     ]
     assert records[1][2] == SHOES
+
+
+# -- the tool
+
+
+def test_the_tool_schema_closes_every_object_so_strict_providers_accept_it() -> None:
+    schema = ToolContext([choose_from_lookup]).parse_function_tools("openai", strict=True)[0]
+    objects: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" or "properties" in node:
+                objects.append(node)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(schema)
+    assert len(objects) >= 2
+    assert all(o.get("additionalProperties") is False for o in objects)
+
+
+async def test_the_tool_takes_keep_same_as_name_value_pairs() -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.items.extend(
+        [
+            FunctionCall(
+                call_id="c1", name="get_product_details", arguments='{"product_id": "P1"}'
+            ),
+            FunctionCallOutput(call_id="c1", output=SHOES, is_error=False),
+        ]
+    )
+    # a RunContext whose session holds only the history the tool reads
+    ctx = RunContext.__new__(RunContext)
+    ctx._session = SimpleNamespace(history=chat_ctx)  # type: ignore[assignment]
+    args, kwargs = prepare_function_arguments(
+        fnc=choose_from_lookup,
+        json_arguments={
+            "lookup": "get_product_details",
+            "lookup_value": "P1",
+            "keep_same": [{"name": "size", "value": "9"}],
+            "pick": "lowest",
+            "by": "price",
+            "same_as": "",
+        },
+        call_ctx=ctx,
+    )
+    out = await choose_from_lookup(*args, **kwargs)
+    assert out.startswith("Chosen: V5, price 147.05, the lowest of 3")
+
+
+def test_a_lookup_that_returned_a_python_list_can_be_chosen_from() -> None:
+    plans = [
+        {"code": "BASIC", "monthly_fee": 20, "available": True},
+        {"code": "PLUS", "monthly_fee": 35, "available": True},
+    ]
+    call = FunctionCall(call_id="c1", name="list_plans", arguments='{"region": "north"}')
+    output = make_function_call_output(fnc_call=call, output=plans, exception=None)
+    chat_ctx = ChatContext.empty()
+    chat_ctx.items.extend([call, output.fnc_call_out])
+    out = choose(
+        records_from_history(chat_ctx),
+        lookup="list_plans",
+        lookup_value="north",
+        pick="lowest",
+        by="monthly_fee",
+    )
+    assert out.startswith("Chosen: 0, monthly_fee 20")
+
+
+# -- the shape of a record
+
+TRIP_ARGS = {"origin": "north", "destination": "south", "date": "2025-03-02"}
+
+
+def _legs(*fares: tuple[str, int, bool]) -> list[dict[str, Any]]:
+    return [{"id": t, "fare": f, "available": a} for t, f, a in fares]
+
+
+def test_one_connection_is_chosen_whole_and_not_by_its_legs() -> None:
+    data = json.dumps([_legs(("A", 10, True), ("B", 11, True))])
+    out = choose(
+        [("search_trips", TRIP_ARGS, data)],
+        lookup="search_trips",
+        lookup_value="north",
+        pick="lowest",
+        by="fare",
+    )
+    assert out.startswith("Chosen: A+B, fare 21, the lowest of 1")
+
+
+def test_a_closed_leg_leaves_out_its_whole_connection_even_with_more_legs_than_connections() -> (
+    None
+):
+    data = json.dumps(
+        [_legs(("A", 1, False), ("B", 2, True), ("C", 3, True)), _legs(("D", 50, True))]
+    )
+    out = choose(
+        [("search_trips", TRIP_ARGS, data)],
+        lookup="search_trips",
+        lookup_value="north",
+        pick="lowest",
+        by="fare",
+    )
+    assert out.startswith("Chosen: D, fare 50, the lowest of 1")
+
+
+def test_a_list_inside_each_option_is_not_taken_for_the_options() -> None:
+    reviews = [{"stars": 5}, {"stars": 1}, {"stars": 3}]
+    data = json.dumps(
+        [{"id": "X", "stars": 4, "reviews": reviews}, {"id": "Y", "stars": 2, "reviews": reviews}]
+    )
+    out = choose([("list_hotels", {"city": "north"}, data)], lookup="list_hotels", by="stars")
+    assert out.startswith("Chosen: X, stars 4, the highest of 2")
+
+
+def test_a_keyed_collection_with_one_option_is_chosen_from() -> None:
+    variant = {"V1": {"price": 99, "available": True}}
+    for data in (variant, {"variants": variant}):
+        out = choose(
+            [("get_product_details", {"product_id": "P3"}, json.dumps(data))],
+            lookup="get_product_details",
+            pick="lowest",
+            by="price",
+        )
+        assert out.startswith("Chosen: V1, price 99, the lowest of 1"), data
+
+
+def test_a_wrapper_around_a_keyed_collection_is_not_taken_for_an_option() -> None:
+    data = {"meta": {"count": 2}, "variants": json.loads(PUZZLE)["variants"]}
+    out = choose(
+        [("get_product_details", {"product_id": "P2"}, json.dumps(data))],
+        lookup="get_product_details",
+        pick="lowest",
+        by="price",
+    )
+    assert out.startswith("Chosen: A, price 10, the lowest of 2")
+
+
+# -- which call
+
+OUTBOUND = json.dumps([{"id": "OUT", "fare": 40}])
+RETURN = json.dumps([{"id": "RET", "fare": 30}])
+RETURN_ARGS = {"origin": "south", "destination": "north", "date": "2025-03-02"}
+
+
+def test_when_calls_with_different_arguments_match_the_value_the_tool_asks_which() -> None:
+    records = [("search_trips", TRIP_ARGS, OUTBOUND), ("search_trips", RETURN_ARGS, RETURN)]
+    out = choose(records, lookup="search_trips", lookup_value="north", pick="lowest", by="fare")
+    assert not out.startswith("Chosen")
+    assert "origin north" in out and "origin south" in out and "=" in out
+
+
+def test_a_named_lookup_value_picks_one_of_several_calls() -> None:
+    records = [("search_trips", TRIP_ARGS, OUTBOUND), ("search_trips", RETURN_ARGS, RETURN)]
+    out = choose(
+        records, lookup="search_trips", lookup_value="origin=north", pick="lowest", by="fare"
+    )
+    assert out.startswith("Chosen: OUT")
+
+
+# -- numbers
+
+
+def test_an_explicit_day_mark_keeps_its_whole_days_in_a_duration() -> None:
+    duration = "arrives_at - departs_at"
+    data = json.dumps(
+        [
+            {"id": "LONG", "departs_at": "06:00", "arrives_at": "08:00+1"},
+            {"id": "SHORT", "departs_at": "06:00", "arrives_at": "09:00"},
+        ]
+    )
+    out = choose(
+        [("search_trips", TRIP_ARGS, data)],
+        lookup="search_trips",
+        lookup_value="north",
+        pick="lowest",
+        by=duration,
+    )
+    assert out.startswith(f"Chosen: SHORT, {duration} 180 minutes")
+    assert "LONG (1560)" in out
+
+
+def test_a_price_with_thousands_separators_is_read_whole() -> None:
+    data = json.dumps(
+        [
+            {"id": "BIG", "price": "$1,200"},
+            {"id": "SMALL", "price": "$900"},
+            {"id": "BAD", "price": "1,20"},
+        ]
+    )
+    out = choose(
+        [("list_items", {"shop": "north"}, data)], lookup="list_items", pick="lowest", by="price"
+    )
+    assert out.startswith("Chosen: SMALL, price 900, the lowest of 2")
+    assert "BIG (1200)" in out
