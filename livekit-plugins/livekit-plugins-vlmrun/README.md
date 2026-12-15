@@ -1,9 +1,10 @@
 # VLM Run plugin for LiveKit Agents
 
 VLM Run's realtime vision models on the [VLM Run gateway](https://docs.vlm.run/gateway/introduction)
-WebSocket API, as a `RealtimeModel` for LiveKit agents. `vlm-run/live-preview` hears the room's
-audio and sees its camera in one session: it transcribes the user, and each reply answers the
-agent's instructions about the latest camera frame, read with the recent transcript.
+WebSocket API, as a `RealtimeModel` for LiveKit agents. `google/gemma4-e2b-it:realtime` sees the
+room's camera, and each reply answers the agent's instructions about the latest camera frame.
+With `audio_input=True` it also hears the room: it transcribes the user, and reads each frame
+with the recent transcript.
 
 `vlmrun.DecisionModel` answers typed questions (probability, choice, score) through the gateway's
 [System One](https://docs.vlm.run/gateway/system-one) API.
@@ -31,8 +32,9 @@ from livekit.agents import Agent, AgentSession, room_io
 from livekit.plugins import silero, vlmrun
 
 session = AgentSession(
-    llm=vlmrun.RealtimeModel(),  # vlm-run/live-preview
+    llm=vlmrun.RealtimeModel(),  # google/gemma4-e2b-it:realtime, audio off
     vad=silero.VAD.load(),
+    stt=...,
     tts=...,
 )
 await session.start(
@@ -43,26 +45,31 @@ await session.start(
 ```
 
 - Replies are text, so the session needs a TTS to speak them.
-- Turns are detected by the session (VAD or a turn detector). The model transcribes the user's
-  speech, so no STT is needed.
-- Each reply sends the latest camera frame, so video input must be on. `transcript_context`
-  (default 15 s) sets how much of the transcript a frame is read with.
-- The model does not take tools or earlier conversation turns.
+- Turns are detected by the session (VAD or a turn detector).
+- Audio is off by default, so the session needs an STT to transcribe the user. The framework
+  does not pass that transcript to a realtime model: a reply answers the agent's instructions
+  and the user's latest typed message, not their speech.
+- `vlmrun.RealtimeModel(audio_input=True)` sends the room's audio to the model, which
+  transcribes the user (no STT needed). `transcript_context` (default 15 s) sets how much of
+  the transcript a frame is read with.
+- Each reply sends the latest camera frame, so video input must be on. A frame older than 5 s
+  is not sent.
+- The model does not take tools or earlier conversation turns. Per-reply instructions are
+  added to the agent's instructions.
 - A gateway session lasts up to 10 minutes and is billed by the second it is open; the plugin
   opens a new session when one ends. After 30 s with nothing sent the gateway closes the
   session, and the plugin opens the next one only when there is audio to send or a reply to
   make. A dropped connection is retried up to `conn_options.max_retry` times. See
   [Realtime Live](https://docs.vlm.run/gateway/realtime-live).
-- The idle close saves money only when no audio is pushed. A session with no audio track
-  does not hold a gateway session open between replies, but a published microphone sends audio
-  (silence included) all the time, so the session stays open. Audio pushed while the next
-  session opens (about 1 s) is held, up to 5 s of it, and sent once the session is open.
-  Audio pushed while the plugin waits to retry a failed session is dropped.
+- The idle close saves money only when no audio is sent. With audio off (the default), a
+  gateway session opens for a reply and closes 30 s after the last one. With `audio_input=True`, a published microphone
+  sends audio (silence included) all the time, so the session stays open. Audio pushed while
+  the next session opens (about 1 s) is held, up to 5 s of it, and sent once the session is
+  open. Audio pushed while the plugin waits to retry a failed session is dropped.
 - A reply still out when a session ends gets a recoverable `error` event and an empty text
   stream, and the transcript context starts over in the new session.
-- `google/gemma4-e2b-it` hears audio too (`vlm-run/live-preview` is its alias). A model that
-  reads frames only, such as `geopavlakos/hamer`, is opened without audio, so give the session
-  an STT for it.
+- A model that reads frames only, such as `geopavlakos/hamer`, is opened without audio, so give
+  the session an STT for it.
 
 ## Chat completions
 
@@ -70,7 +77,7 @@ await session.start(
 from livekit.agents import AgentSession
 from livekit.plugins import openai
 
-session = AgentSession(llm=openai.LLM.with_vlmrun(model="qwen/qwen3.8-27b"), stt=..., tts=...)
+session = AgentSession(llm=openai.LLM.with_vlmrun(), stt=..., tts=...)  # qwen/qwen4-35b-a3b
 ```
 
 See the [LiveKit docs](https://docs.livekit.io/agents/models/llm/vlmrun/) for more.
