@@ -1,0 +1,27 @@
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_714d6830f65517::t_3cd5d4291d3823 164
+tests/host/test_logging_regressions.py
+  s_714d6830f65517::t_87f456b11874b2 318,320,348,354-361,375-380
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  s_714d6830f65517::t_3cd5d4291d3823 39,50
+tests/host/stalled_log_job.py
+  s_714d6830f65517::t_87f456b11874b2 53,65-70
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_714d6830f65517::t_3cd5d4291d3823 429
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5314caed51735a536265590e1caff13260cbbcfd",
+  "prompts": {},
+  "sessions": {
+    "s_714d6830f65517": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27531-a5e7-7230-98a6-d52d6648f949",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
