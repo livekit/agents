@@ -146,6 +146,23 @@ _GPT6_SAMPLING = {
             {"temperature": 0.2, "reasoning": Reasoning(effort="none")},
             {"temperature": 0.2, "reasoning": Reasoning(effort="none")},
         ),
+        # gpt-6.1-terra, unlike gpt-6.1-sol, has a "none" rung and keeps its sampling params there
+        (
+            "openai/gpt-6.1-terra",
+            {**_GPT6_SAMPLING, "reasoning_effort": "none"},
+            {**_GPT6_SAMPLING, "reasoning_effort": "none"},
+        ),
+        (
+            "gpt-6.1-terra",
+            {"temperature": 0.2, "reasoning": Reasoning(effort="none")},
+            {"temperature": 0.2, "reasoning": Reasoning(effort="none")},
+        ),
+        (
+            "openai/gpt-6.1-terra",
+            {"temperature": 0.2, "top_p": 0.9, "reasoning_effort": "low"},
+            {"reasoning_effort": "low"},
+        ),
+        ("openai/gpt-6.1-terra", {"temperature": 0.2}, {}),
     ],
 )
 def test_drop_unsupported_params(model: str, params: dict[str, Any], expected: dict) -> None:
