@@ -48,6 +48,24 @@ TTSLanguages = Literal[
     "tha",  # Thai
     "vie",  # Vietnamese
     "ind",  # Indonesian
+    "ell",  # Greek
+    "tam",  # Tamil
+    "tgl",  # Tagalog
+    "fin",  # Finnish
+    "slk",  # Slovak
+    "hrv",  # Croatian
+    "ukr",  # Ukrainian
+    "dan",  # Danish
+    "msa",  # Malay
+    "ces",  # Czech
+    "bul",  # Bulgarian
+    "ron",  # Romanian
+    "ben",  # Bengali
+    "hun",  # Hungarian
+    "nan",  # Min Nan
+    "nor",  # Norwegian
+    "pan",  # Punjabi
+    "yue",  # Cantonese
 ]
 
 

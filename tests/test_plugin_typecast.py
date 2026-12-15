@@ -255,6 +255,12 @@ async def test_synthesize_includes_configured_request_options_and_normalizes_bas
         ("ko-KR", "kor"),
         ("zh-Hans-CN", "zho"),
         ("jpn", "jpn"),
+        ("uk-UA", "ukr"),
+        ("ukr", "ukr"),
+        ("yue-HK", "yue"),
+        ("yue", "yue"),
+        ("nan-TW", "nan"),
+        ("tgl-PH", "tgl"),
         ("xyz", "xyz"),
     ],
 )
