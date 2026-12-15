@@ -160,7 +160,12 @@ class _JobProc:
         ...
 
     async def aclose(self) -> None:
-        await self._tasks.aclose()
+        try:
+            await self._tasks.aclose()
+        finally:
+            # Storage setup can fail before the job task takes over cleanup.
+            if ctx := getattr(self, "_job_ctx", None):
+                ctx._close_hosted_output()
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
         attribution = telemetry._TelemetryContext(

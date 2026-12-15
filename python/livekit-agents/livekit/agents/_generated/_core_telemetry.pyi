@@ -83,6 +83,9 @@ class TelemetrySpan:
 
 def _core_conversation_keys() -> list[str]: ...
 
+def _core_genai_content(key: str) -> bool:
+    """Whether a GenAI attribute carries content in a hosted log."""
+
 def _core_process_fields(sdk_version: str) -> ProcessFields: ...
 
 def _core_telemetry_install(

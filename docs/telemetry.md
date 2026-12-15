@@ -386,8 +386,11 @@ and skips the Cloud OTLP copy. A failed handoff keeps OTLP active. The session
 report uses the Cloud `chat_history` and `evaluations` scopes independently of
 the process log switch. These records never go to the application endpoint.
 
-Worker and prewarm output stays on stdout. In thread mode only records with the
-job's context can be attributed to it. Raw stdout and stderr, including `print`,
+If a job ends before a session decides whether to record logs, hosted collection
+uses the server defaults only if the dispatch permits recording. Worker and
+prewarm output stays on stdout.
+Thread jobs route Python records by context and native records by the job ID
+captured by Rust. Raw stdout and stderr, including `print`,
 do not pass through the OTLP filter.
 
 ## Prometheus

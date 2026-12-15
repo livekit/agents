@@ -183,6 +183,7 @@ from ._generated._core_telemetry import (
     TelemetrySpan as TelemetrySpan,
     _core_Attribution as _core_Attribution,
     _core_conversation_keys as _core_conversation_keys,
+    _core_genai_content as _core_genai_content,
     _core_LoopWatch as _core_LoopWatch,
     _core_process_fields as _core_process_fields,
     _core_telemetry_export as _core_telemetry_export,

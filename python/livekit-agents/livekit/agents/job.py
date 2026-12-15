@@ -153,7 +153,17 @@ class _JobLogHandler(logging.Handler):
     def __init__(self, ctx: JobContext) -> None:
         super().__init__()
         self.ctx = ctx
+        # Check ownership before the defaults filter can supply this job's fields.
+        self.addFilter(self._owns_record)
         self.setFormatter(logging.Formatter())
+
+    def _owns_record(self, record: logging.LogRecord) -> bool:
+        if self.ctx.proc.executor_type == JobExecutorType.PROCESS:
+            return True
+        ctx = _JobContextVar.get(None)
+        if ctx is not None:
+            return ctx is self.ctx
+        return _hosted_logs.native_job_id(record) == self.ctx.job.id
 
     def emit(self, record: logging.LogRecord) -> None:
         from . import cli, telemetry
@@ -162,11 +172,6 @@ class _JobLogHandler(logging.Handler):
         if getattr(record, "telemetry_export", False):
             return
 
-        if (
-            self.ctx.proc.executor_type != JobExecutorType.PROCESS
-            and _JobContextVar.get(None) is not self.ctx
-        ):
-            return
         try:
             normalized = cli._log_record(record, self.formatter or logging.Formatter())
             if record.exc_info and (error := record.exc_info[1]) is not None:
@@ -298,13 +303,17 @@ class JobContext:
             or (self._record is not None and self._record.redaction is True),
         )
 
-    async def _on_cleanup(self) -> None:
-        logging.getLogger().removeHandler(self._log_handler)
-        self._log_handler.close()
+    def _close_hosted_output(self) -> None:
         if self._hosted_output is not None:
             logs, redaction = self._early_log_options()
             self._hosted_output.decide(logs=logs, redaction=redaction)
             self._hosted_output.close()
+            self._hosted_output = None
+
+    async def _on_cleanup(self) -> None:
+        logging.getLogger().removeHandler(self._log_handler)
+        self._log_handler.close()
+        self._close_hosted_output()
         await asyncio.to_thread(self._tempdir.cleanup)
 
         for handler in self._handlers_with_filter:

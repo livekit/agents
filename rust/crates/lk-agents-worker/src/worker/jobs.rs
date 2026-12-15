@@ -426,7 +426,7 @@ impl Worker {
             return;
         }
         let request = JobRequest { job: p.job.clone(), resuming: p.resuming };
-        log::info!(target: lk_agents_abi::LOG_TARGET, job_id = request.job.id.as_str(), dispatch_id = request.job.dispatch_id.as_str(), room = request.room_name(), resuming = request.resuming, agent_name = self.cfg.agent_name.as_str(); "received job request");
+        log::info!(target: lk_agents_abi::LOG_TARGET, job_id = request.job.id.as_str(), dispatch_id = request.job.dispatch_id.as_str(), (lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME) = request.room_name(), resuming = request.resuming, agent_name = self.cfg.agent_name.as_str(); "received job request");
         p.state = PendingState::AwaitingUser(Decision::spawn(
             self.host.clone(),
             &*self.spawner,

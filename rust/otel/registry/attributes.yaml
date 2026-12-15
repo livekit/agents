@@ -67,6 +67,13 @@ groups:
             - {id: avatar_receiver, value: avatar_receiver, brief: avatar_receiver, stability: development}
         stability: development
         brief: The consumer the channel feeds.
+      - id: gen_ai.token.type
+        type:
+          members:
+            - {id: input, value: input, brief: input, stability: development}
+            - {id: output, value: output, brief: output, stability: development}
+        stability: development
+        brief: Direction of the token count in the legacy usage histogram.
       - {id: model_name, type: string, stability: development, brief: The model's name.}
       - {id: model_provider, type: string, stability: development, brief: The model's provider.}
       - id: policy
@@ -492,7 +499,6 @@ groups:
       - {ref: gen_ai.response.time_to_first_chunk, requirement_level: recommended}
       - {ref: gen_ai.system_instructions, requirement_level: recommended}
       - {ref: gen_ai.token.modality, requirement_level: recommended}
-      - {ref: gen_ai.token.type, requirement_level: recommended}
       - {ref: gen_ai.tool.call.arguments, requirement_level: recommended}
       - {ref: gen_ai.tool.call.id, requirement_level: recommended}
       - {ref: gen_ai.tool.call.result, requirement_level: recommended}

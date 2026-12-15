@@ -544,7 +544,8 @@ impl Reader<'_> {
         at: &str,
     ) -> Result<Attr, String> {
         let (key, registry) = self.key(module, &attr.key, at)?;
-        if registry == "agents" && key.starts_with("gen_ai.") {
+        // OTel excludes this deprecated histogram label from dependency resolution.
+        if registry == "agents" && key.starts_with("gen_ai.") && key != "gen_ai.token.type" {
             return Err(format!(
                 "{at}: `{key}` is in the GenAI registry's namespace; declare it in `semconv::otel`"
             ));

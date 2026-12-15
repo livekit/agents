@@ -135,22 +135,32 @@ def _dup_onto_std(path: str) -> bool:
 
 def _redact(record: logging.LogRecord) -> logging.LogRecord:
     """A copy without PII fields or exception details, marked as redacted."""
+    from . import _core
+    from ._generated import semconv
+
     redacted_message = "exception details redacted"
 
     def clean(value: Any) -> Any:
         if isinstance(value, dict):
-            return {k: clean(v) for k, v in value.items() if "pii" not in str(k).split(".")}
+            fields = {}
+            for key, item in value.items():
+                name = str(key)
+                if "pii" in name.split(".") or name == semconv.EXCEPTION_STACKTRACE:
+                    continue
+                if name.startswith("gen_ai.") and _core._core_genai_content(name):
+                    continue
+                fields[key] = redacted_message if name == semconv.EXCEPTION_MESSAGE else clean(item)
+            return fields
         if isinstance(value, (list, tuple)):
             return [clean(v) for v in value]
         return value
 
-    copy = logging.makeLogRecord(
-        {
-            k: clean(v) if k not in ("args", "exc_info") else v
-            for k, v in record.__dict__.items()
-            if "pii" not in k.split(".")
-        }
-    )
+    fields = record.__dict__.copy()
+    # Positional formatting arguments are not structured log fields.
+    fields.pop("args", None)
+    fields.pop("exc_info", None)
+    copy = logging.makeLogRecord(clean(fields))
+    copy.args = record.args
     if record.exc_info and record.exc_info[0] is not None:
         copy.exc_info = None
         copy.exc_text = f"{record.exc_info[0].__name__}: {redacted_message}"
@@ -369,6 +379,9 @@ class _ThreadJobOutput:
         self._warn_output_dropped("switch")
 
     def close(self) -> None:
+        with _outputs_lock:
+            if _thread_outputs.get(self._job_id) is self:
+                del _thread_outputs[self._job_id]
         with self._lock:
             if self._closed:
                 return
@@ -410,6 +423,29 @@ class _ThreadJobOutput:
             current_job_output.reset(token)
 
 
+_thread_outputs: dict[str, _ThreadJobOutput] = {}
+_outputs_lock = threading.Lock()
+
+
+def native_job_id(record: logging.LogRecord) -> str | None:
+    # The Rust drain thread has no Python job context. Only native records carry
+    # the emitting task's identity. Ordinary logging extras are caller-controlled.
+    if not getattr(record, "_lk_native", False):
+        return None
+    job_id = getattr(record, "job_id", None)
+    return job_id if isinstance(job_id, str) else None
+
+
+def _thread_output(record: logging.LogRecord) -> _ThreadJobOutput | None:
+    output = current_job_output.get()
+    if isinstance(output, _ThreadJobOutput):
+        return output
+    if job_id := native_job_id(record):
+        with _outputs_lock:
+            return _thread_outputs.get(job_id)
+    return None
+
+
 def thread_job_output(job_id: str, fields: dict[str, Any], *, redaction: bool) -> JobOutput | None:
     """Open the log file of a thread job."""
     jobs_dir = _jobs_dir()
@@ -420,7 +456,10 @@ def thread_job_output(job_id: str, fields: dict[str, Any], *, redaction: bool) -
         stream = open(path, "a", encoding="utf-8")
     except OSError:
         return None
-    return _ThreadJobOutput(path, stream, job_id, fields, redaction=redaction)
+    output = _ThreadJobOutput(path, stream, job_id, fields, redaction=redaction)
+    with _outputs_lock:
+        _thread_outputs[job_id] = output
+    return output
 
 
 def _add_job_fields(record: logging.LogRecord, output: JobOutput) -> None:
@@ -434,8 +473,8 @@ class _ThreadJobRouter(logging.Handler):
     """Sends each record to the current thread job's file."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        output = current_job_output.get()
-        if not isinstance(output, _ThreadJobOutput):
+        output = _thread_output(record)
+        if output is None:
             return
         try:
             _add_job_fields(record, output)
@@ -450,7 +489,7 @@ class _ThreadJobRouter(logging.Handler):
 
 def _not_routed(record: logging.LogRecord) -> bool:
     """Filter for other handlers: skip records that the thread router writes."""
-    return not isinstance(current_job_output.get(), _ThreadJobOutput)
+    return _thread_output(record) is None
 
 
 def install_thread_router() -> None:

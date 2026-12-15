@@ -320,7 +320,8 @@ pub enum AudioConsumer {
 pub struct GenAiTokenUsage {
     #[attrs]
     pub operation: GenAiLabels,
-    #[attr(otel::GEN_AI_TOKEN_TYPE)]
+    /// Direction of the token count in the legacy usage histogram.
+    #[attr("gen_ai.token.type")]
     pub direction: TokenDirection,
 }
 
