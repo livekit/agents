@@ -39,13 +39,12 @@ from . import _core, _hosted_logs, telemetry
 from ._generated import semconv
 from ._generated.job_records import JobExecutorType as JobExecutorType
 from ._generated.public_job import *  # noqa: F403
-from ._generated.telemetry import ReportJob, SessionReport as SessionReport, TelemetryContext
+from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
 from .log import _CONVERSATION_KEYS, _add_context, _GlobalLogFieldsFilter, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
-from .version import __version__
 
 _JobContextVar = contextvars.ContextVar["JobContext"]("agents_job_context")
 
@@ -216,7 +215,7 @@ class JobContext:
         *,
         proc: JobProcess,
         info: RunningJobInfo,
-        attribution: TelemetryContext,
+        attribution: telemetry._TelemetryContext,
         room: rtc.Room,
         run: _core.JobRun,
         server_env: dict[str, str],
@@ -356,17 +355,9 @@ class JobContext:
 
     @functools.cached_property
     def _report_job(self) -> ReportJob:
-        job = self._telemetry.job
+        job = self._telemetry.native.report_job
         assert job is not None
-        return ReportJob(
-            job_id=job.job_id,
-            room_id=job.room_id or "",
-            room=job.room_name or "",
-            agent_name=job.agent_name or "",
-            sdk_version=self._telemetry.process.sdk_version
-            if self._telemetry.process
-            else __version__,
-        )
+        return job
 
     @functools.cached_property
     def api(self) -> api.LiveKitAPI:

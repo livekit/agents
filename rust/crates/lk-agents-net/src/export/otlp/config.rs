@@ -25,10 +25,23 @@ impl SdkName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub sdk_name: SdkName,
-    pub fields: lk_agents_abi::telemetry::host::ProcessAttributes,
+    /// `lk.sdk.version`: the framework's version.
+    pub sdk_version: String,
+    /// `LIVEKIT_AGENT_ID`, set by LiveKit Cloud.
+    pub cloud_agent_id: Option<String>,
+    /// `LIVEKIT_AGENT_DEPLOYMENT`, set by LiveKit Cloud.
+    pub deployment_id: Option<String>,
 }
 
-pub use lk_agents_abi::telemetry::host::TelemetryContext;
+/// The session's identity, known when its job is received; `None` is unknown and never stamped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionIdentity {
+    pub room_id: Option<String>,
+    pub job_id: Option<String>,
+    pub room_name: Option<String>,
+    pub thread: Option<String>,
+    pub agent_name: Option<String>,
+}
 
 /// Where Cloud telemetry goes and the credentials it is signed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
