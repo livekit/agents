@@ -176,7 +176,7 @@ class TTS(tts.TTS):
         session = self._ensure_session()
         ws_url = self._opts.base_url.replace("https://", "wss://").replace("http://", "ws://")
         if not ws_url.startswith("wss://"):
-            logger.error("Insecure WebSocket connection detected, wss:// required")
+            logger.error("insecure WebSocket connection detected, wss:// required")
             raise APIConnectionError("Secure WebSocket connection (wss://) required")
 
         full_ws_url = f"{ws_url}{self._opts.model}/tts/websocket"
@@ -395,16 +395,20 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("Unexpected Respeecher message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Respeecher message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
 
                 if data.get("context_id") != context_id:
-                    logger.warning(
-                        "Received a message with context_id=%s instead of expected %s",
-                        data.get("context_id"),
-                        context_id,
+                    logger.debug(
+                        "ignored a Respeecher message for a different context",
+                        extra={
+                            "actual_context_id": data.get("context_id"),
+                            "expected_context_id": context_id,
+                        },
                     )
                     continue
 

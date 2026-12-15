@@ -540,9 +540,8 @@ class _ParticipantLegacyTranscriptionOutput:
         if needed != self._legacy_status_logged:
             self._legacy_status_logged = needed
             logger.debug(
-                "legacy transcription publishing %s",
-                "enabled" if needed else "disabled",
-                extra={"participant": self._participant_identity},
+                "updated legacy transcription publishing",
+                extra={"participant": self._participant_identity, "enabled": needed},
             )
 
         return needed
@@ -595,7 +594,7 @@ class _ParticipantLegacyTranscriptionOutput:
                 await self._room.local_participant.publish_transcription(transcription)
         except Exception as e:
             if self._room.isconnected():
-                logger.warning("failed to publish agent transcription to room: %s", e)
+                logger.warning("failed to publish agent transcription to room", exc_info=e)
 
     def _on_track_published(
         self, track: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant
@@ -847,7 +846,7 @@ class _ParticipantStreamTranscriptionOutput:
                     await tmp_writer.write(payload)
                     await tmp_writer.aclose()
         except Exception as e:
-            logger.warning("failed to publish agent transcription to room: %s", e)
+            logger.warning("failed to publish agent transcription to room", exc_info=e)
 
     async def _flush_task(
         self,
@@ -885,7 +884,7 @@ class _ParticipantStreamTranscriptionOutput:
                     await tmp_writer.write(self._latest_text)
                     await tmp_writer.aclose()
         except Exception as e:
-            logger.warning("failed to publish agent transcription to room: %s", e)
+            logger.warning("failed to publish agent transcription to room", exc_info=e)
 
     def flush(self) -> None:
         # only emit on a segment that captured text (keeps lk.transcription cadence intact).
@@ -998,10 +997,18 @@ class _ParticipantTranscriptionOutput(io.TextOutput):
             ),
         ]
         self.__closed = False
+        # text captured before the first participant is set waits for one rather than being
+        # dropped, as audio waits for its track to be subscribed
+        self.__participant_set = asyncio.Event()
+        if participant is not None:
+            self.__participant_set.set()
 
     def set_participant(self, participant: rtc.Participant | str | None) -> None:
         for source in self.__outputs:
             source.set_participant(participant)
+
+        if participant is not None:
+            self.__participant_set.set()
 
     def set_track(self, track_sid: str | None) -> None:
         for source in self.__outputs:
@@ -1017,6 +1024,7 @@ class _ParticipantTranscriptionOutput(io.TextOutput):
             source.set_attributes(attributes)
 
     async def capture_text(self, text: str) -> None:
+        await self.__participant_set.wait()
         await asyncio.gather(*[sink.capture_text(text) for sink in self.__outputs])
 
         if self.next_in_chain:

@@ -9,8 +9,8 @@ Two halves, and they answer different questions:
   names and arguments still resolve, and each one says so in the log. Deleted after
   2026-10-05, along with the `speechmatics-voice` dependency they are served from.
 
-Nothing here opens a socket. Live coverage is the k8s-saas e2e suite, which drives the
-real plugin against `/v2/agent`; duplicating it here would only be slower and flakier.
+The reconnect test uses the shared local WebSocket server. Live coverage is the
+k8s-saas e2e suite, which drives the real plugin against `/v2/agent`.
 
 Run standalone:
 
@@ -19,9 +19,11 @@ Run standalone:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -34,8 +36,9 @@ from speechmatics.agent_stt import (
     TurnDetectionMode as AgentTurnDetectionMode,
 )
 
-from livekit.agents import APIError, stt
+from livekit.agents import APIConnectionError, APIError, stt
 from livekit.agents.utils.aio.channel import ChanEmpty
+from livekit.agents.utils.audio import silence_frame
 from livekit.plugins.speechmatics import stt as speechmatics_stt
 from livekit.plugins.speechmatics.stt import (
     DEFAULT_BASE_URL,
@@ -44,7 +47,79 @@ from livekit.plugins.speechmatics.stt import (
     TurnDetectionMode,
 )
 
+from .fake_vad import FakeVAD
+
 pytestmark = pytest.mark.plugin("speechmatics")
+
+
+async def test_stream_remains_registered_across_a_connection_retry(monkeypatch):
+    from .stt_harness.discovery import provider_by_name
+    from .stt_harness.drivers import make_audio_segments, open_stream, push_audio
+
+    instances = []
+
+    def create_stt(server, monkeypatch):
+        instance = speechmatics_stt.STT(
+            api_key="test-key",
+            base_url=server.ws_url + "/v2/agent",
+            vad=None,
+            turn_detection_mode=TurnDetectionMode.EXTERNAL,
+            enable_diarization=True,
+        )
+        instances.append(instance)
+        return instance
+
+    provider = replace(provider_by_name("speechmatics"), create_stt=create_stt)
+    async with open_stream(provider, monkeypatch, max_retry=1) as (
+        stream,
+        collector,
+        server,
+        events,
+        errors,
+    ):
+        first, tail = make_audio_segments(provider)
+        push_audio(stream, provider, first)
+        await asyncio.wait_for(server.wait_for_audio(len(first.audio)), 1)
+        first_connection = await server.connections_opened.get()
+        first_connection.abort()
+        second_connection = await asyncio.wait_for(server.connections_opened.get(), 1)
+        push_audio(stream, provider, tail)
+        stream.flush()
+        await asyncio.wait_for(server.wait_for_audio(len(first.audio) + len(tail.audio)), 1)
+        instances[0].finalize()
+        await asyncio.wait_for(server.final_requested.wait(), 1)
+        assert await instances[0].get_speaker_ids() == [{"speaker_id": "S1"}]
+        assert second_connection is not first_connection
+        stream.end_input()
+        await asyncio.wait_for(collector, 1)
+        assert any(e.type == stt.SpeechEventType.FINAL_TRANSCRIPT for e in events)
+        assert errors and all(e.recoverable for e in errors)
+        assert not instances[0]._streams
+
+
+async def test_failed_connect_closes_client_and_unregisters_stream(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from livekit.agents import APIConnectOptions
+
+    close = AsyncMock()
+    monkeypatch.setattr(speechmatics_stt.AgentSttAsyncClient, "close", close)
+    monkeypatch.setattr(
+        speechmatics_stt.AgentSttAsyncClient,
+        "connect",
+        AsyncMock(side_effect=APIConnectionError("test connect failed")),
+    )
+    instance = speechmatics_stt.STT(api_key="test-key", vad=None)
+    stream = instance.stream(conn_options=APIConnectOptions(max_retry=0))
+    try:
+        with pytest.raises(APIConnectionError, match="test connect failed"):
+            async for _ in stream:
+                pass
+        close.assert_awaited_once()
+        assert not instance._streams
+    finally:
+        await stream.aclose()
+
 
 # `transcription_config` is `additionalProperties: false` in the agent input spec. Anything
 # outside this list is rejected by the service, which is what made every pre-migration
@@ -157,14 +232,28 @@ async def test_untimed_final_clears_previous_speechmatics_endpoint_timing() -> N
 
 
 class _StubClient:
-    """Stands in for `AgentSttAsyncClient` where only `finalize()` is under test."""
+    """Records audio and turn control calls without a connection."""
 
     def __init__(self) -> None:
         self.is_connected = True
+        self.is_ready_for_audio = True
         self.finalize_calls = 0
+        self.audio_calls: list[bytes | str] = []
 
     def finalize(self) -> None:
         self.finalize_calls += 1
+
+    async def send_audio(self, payload: bytes) -> None:
+        self.audio_calls.append(payload)
+
+    async def force_end_of_utterance(self) -> None:
+        self.audio_calls.append("ForceEndOfUtterance")
+
+    async def disconnect(self) -> None:
+        self.is_connected = False
+
+    async def close(self) -> None:
+        self.is_connected = False
 
 
 @pytest.fixture(autouse=True)
@@ -335,14 +424,12 @@ def test_turn_config_is_a_top_level_sibling() -> None:
 
 
 def test_bare_external_loads_a_vad() -> None:
-    """`EXTERNAL` is the default and the service does not endpoint in it.
-
-    The pre-Agent-STT plugin auto-loaded Silero here. Without it a bare `STT()` finalizes
-    nothing and transcribes nothing, which is the zero-config path.
-    """
+    """The plugin loads Silero so standalone `STT()` streams close turns automatically."""
     pytest.importorskip("livekit.plugins.silero")
 
-    assert _stt()._vad is not None
+    instance = _stt()
+    assert instance._vad is not None
+    assert not instance.capabilities.manual_flush
 
 
 def test_a_missing_silero_still_constructs(monkeypatch, caplog) -> None:
@@ -350,20 +437,26 @@ def test_a_missing_silero_still_constructs(monkeypatch, caplog) -> None:
     wherever the optional package was absent."""
     monkeypatch.setitem(sys.modules, "livekit.plugins.silero", None)
 
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("DEBUG", logger=speechmatics_stt.logger.name):
         instance = _stt()
 
     assert instance._vad is None
-    assert "EXTERNAL turn-detection mode with no `vad`" in caplog.text
+    assert instance.capabilities.manual_flush
+    assert [
+        record.levelname
+        for record in caplog.records
+        if "could not load the optional Silero VAD" in record.getMessage()
+    ] == ["DEBUG"]
 
 
 def test_explicit_none_vad_opts_out(caplog) -> None:
-    """`vad=None` is the advanced path: that caller drives `finalize()` by hand."""
-    with caplog.at_level("WARNING"):
+    """`vad=None` allows the session or caller to close turns."""
+    with caplog.at_level("DEBUG", logger=speechmatics_stt.logger.name):
         instance = _stt(vad=None)
 
     assert instance._vad is None
-    assert "EXTERNAL turn-detection mode with no `vad`" in caplog.text
+    assert instance.capabilities.manual_flush
+    assert not any(record.name == speechmatics_stt.logger.name for record in caplog.records)
 
 
 async def test_finalize_and_vad_only_act_in_external() -> None:
@@ -384,6 +477,65 @@ async def test_finalize_and_vad_only_act_in_external() -> None:
     assert service_side._stt._vad is None  # nothing is auto-loaded outside EXTERNAL
     service_side._stt.finalize()
     assert service_side._client.finalize_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("mode", "local_vad", "manual_flush"),
+    [
+        (TurnDetectionMode.EXTERNAL, None, True),
+        (TurnDetectionMode.EXTERNAL, FakeVAD(), False),
+        (TurnDetectionMode.VAD, None, False),
+    ],
+)
+async def test_stream_flush_sends_buffered_audio_before_finalizing(
+    mode: TurnDetectionMode, local_vad: FakeVAD | None, manual_flush: bool, monkeypatch
+) -> None:
+    stream = _stream(turn_detection_mode=mode, vad=local_vad)
+    client = _StubClient()
+    monkeypatch.setattr(stream, "_client", client)
+    first = silence_frame(0.01, 16000)
+    second = silence_frame(0.02, 16000)
+    try:
+        stream.flush()
+        stream.push_frame(first)
+        stream.flush()
+        stream.flush()
+        stream.push_frame(second)
+        stream.end_input()
+        await stream._process_audio()
+
+        expected: list[bytes | str] = [first.data.tobytes(), second.data.tobytes()]
+        if manual_flush:
+            expected.insert(1, "ForceEndOfUtterance")
+            expected.append("ForceEndOfUtterance")
+        assert client.audio_calls == expected
+        assert stream._stt.capabilities.manual_flush is manual_flush
+    finally:
+        await stream.aclose()
+
+
+async def test_explicit_stream_flush_with_framework_flushing_disabled(monkeypatch) -> None:
+    stream = _stream(vad=None)
+    stream._stt.capabilities.manual_flush = False
+    client = _StubClient()
+    monkeypatch.setattr(stream, "_client", client)
+    frame = silence_frame(0.01, 16000)
+    try:
+        stream.push_frame(frame)
+        stream.flush()
+        stream.push_frame(frame)
+        stream.end_input()
+        await stream._process_audio()
+
+        payload = frame.data.tobytes()
+        assert client.audio_calls == [
+            payload,
+            "ForceEndOfUtterance",
+            payload,
+            "ForceEndOfUtterance",
+        ]
+    finally:
+        await stream.aclose()
 
 
 # --- Config down-translation ---------------------------------------------------------

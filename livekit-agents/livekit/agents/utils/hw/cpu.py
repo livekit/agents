@@ -26,7 +26,7 @@ def _cpu_count_from_env() -> float | None:
         if "NUM_CPUS" in os.environ:
             return float(os.environ["NUM_CPUS"])
     except ValueError as e:
-        logger.warning("failed to parse NUM_CPUS from environment: %s", e)
+        logger.warning("failed to parse NUM_CPUS from environment", exc_info=e)
     return None
 
 
@@ -69,9 +69,8 @@ class CGroupV2CPUMonitor(CPUMonitor):
         max_cpu_usage_seconds = elapsed * (psutil.cpu_count() or 1)
         if not 0 <= cpu_usage_seconds <= max_cpu_usage_seconds:
             logger.warning(
-                "discarding impossible cgroup cpu usage delta of %.3fs (ceiling %.3fs)",
-                cpu_usage_seconds,
-                max_cpu_usage_seconds,
+                "discarded a cgroup CPU usage delta above its ceiling",
+                extra={"cpu_usage_s": cpu_usage_seconds, "max_cpu_usage_s": max_cpu_usage_seconds},
             )
             return self._last_cpu_percent
 

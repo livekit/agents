@@ -11,6 +11,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 
@@ -106,9 +107,12 @@ class KeyframeAPI:
                         ) from e
 
                     if isinstance(e, APIConnectionError):
-                        logger.warning("Failed to call Keyframe API", extra={"error": str(e)})
+                        logger.warning(
+                            "failed to call Keyframe API",
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+                        )
                     else:
-                        logger.exception("Failed to call Keyframe API")
+                        logger.exception("failed to call Keyframe API")
 
                     if i < self._conn_options.max_retry:
                         await asyncio.sleep(self._conn_options._interval_for_retry(i))

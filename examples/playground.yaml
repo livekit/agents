@@ -191,12 +191,13 @@ examples:
         rows: 8
       - rpc: set_stt_model
         label: STT
-        default: assemblyai/universal-3-6-pro
+        default: assemblyai/assemblyai-stt-3-7-realtime-agent
         options:
           - { value: deepgram/nova-3, label: Deepgram Nova-3 }
           - { value: deepgram/nova-3-medical, label: Deepgram Nova-3 Medical }
           - { value: deepgram/flux-general-en, label: Deepgram Flux (English) }
           - { value: deepgram/flux-general-multi, label: Deepgram Flux (Multilingual) }
+          - { value: assemblyai/assemblyai-stt-3-7-realtime-agent, label: AssemblyAI-STT-3.7-Realtime-Agent }
           - { value: assemblyai/universal-3-6-pro, label: AssemblyAI Universal-3.6 Pro }
           - { value: assemblyai/universal-streaming, label: AssemblyAI Universal-Streaming }
           - { value: assemblyai/universal-streaming-multilingual, label: AssemblyAI Universal-Streaming Multilingual }
@@ -251,11 +252,10 @@ examples:
         label: TTS
         default: inworld/inworld-tts-2
         options:
-          - { value: cartesia/sonic, label: Cartesia Sonic }
-          - { value: cartesia/sonic-2, label: Cartesia Sonic-2 }
+          - { value: cartesia/sonic-3.6, label: Cartesia Sonic-3.6 }
+          - { value: cartesia/sonic-3.5, label: Cartesia Sonic-3.5 }
           - { value: cartesia/sonic-3, label: Cartesia Sonic-3 }
           - { value: cartesia/sonic-3-latest, label: Cartesia Sonic-3 Latest }
-          - { value: cartesia/sonic-turbo, label: Cartesia Sonic Turbo }
           - { value: deepgram/aura, label: Deepgram Aura }
           - { value: deepgram/aura-2, label: Deepgram Aura-2 }
           - { value: inworld/inworld-tts-1, label: Inworld TTS 1 }
