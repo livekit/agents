@@ -666,3 +666,60 @@ def test_pending_say_ids_are_consumed_fifo() -> None:
 
     assert tagged == ["say_first", "say_second"]
     assert list(session._pending_say_event_ids) == []
+
+
+async def test_discarded_late_response_created_preserves_running_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _paused_main(self: RealtimeSession) -> None:
+        await self._msg_ch._close_ev.wait()
+
+    monkeypatch.setattr(RealtimeSession, "_main_task", _paused_main)
+
+    model = RealtimeModel(api_key="fake")
+    session = model.session()
+    try:
+        while not session._msg_ch.empty():
+            session._msg_ch.recv_nowait()
+
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created",
+                event_id="evt_active",
+                response={"id": "resp_active", "object": "realtime.response", "output": []},
+            )
+        )
+        running = session._current_generation
+        assert running is not None
+        session._response_spoke = True
+
+        # Late response for a cancelled/discarded say() arrives without client_event_id
+        session._pending_say_event_ids.append("discarded_say")
+        session._discarded_event_ids.add("discarded_say")
+
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created",
+                event_id="evt_late",
+                response={
+                    "id": "resp_late",
+                    "object": "realtime.response",
+                    "output": [],
+                    "metadata": None,
+                },
+            )
+        )
+
+        assert session._current_generation is running
+        assert not running._done_fut.done()
+        assert not running.message_ch.closed
+        assert not running.function_ch.closed
+        assert session._response_spoke is True
+        assert list(session._pending_say_event_ids) == []
+        assert "discarded_say" not in session._discarded_event_ids
+
+        queued = session._msg_ch.recv_nowait()
+        assert queued.type == "response.cancel"
+        assert queued.response_id == "resp_late"
+    finally:
+        await session.aclose()
