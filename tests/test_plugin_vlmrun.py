@@ -414,6 +414,18 @@ def _frame() -> rtc.VideoFrame:
     return rtc.VideoFrame(4, 4, rtc.VideoBufferType.RGBA, b"\x80" * 64)
 
 
+def _camera_on(sess: vlmrun.RealtimeSession) -> None:
+    """Push a frame every second, as the AgentSession samples a live camera."""
+
+    async def push() -> None:
+        while not sess._closed:
+            sess.push_video(_frame())
+            await asyncio.sleep(1)
+
+    # aclose() cancels the session's reply tasks
+    sess._reply_tasks.add(asyncio.create_task(push()))
+
+
 def _reply_delta(frame_id: int, text: str) -> dict[str, Any]:
     return {
         "type": "realtime.delta.v1alpha",
@@ -620,12 +632,24 @@ async def test_realtime_typed_user_message_goes_with_the_next_frame() -> None:
         await sess.aclose()
 
 
-async def test_realtime_reply_without_video_fails() -> None:
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("frame_age", [None, 4.0, 6.0], ids=["no-frame", "4s", "6s"])
+async def test_realtime_reply_needs_a_frame_from_the_last_5_s(frame_age: float | None) -> None:
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
     try:
-        with pytest.raises(llm.RealtimeError, match="video"):
-            await sess.generate_reply()
+        await _until(lambda: sess._connected.is_set())
+        if frame_age is not None:
+            sess.push_video(_frame())
+            await asyncio.sleep(frame_age)
+        if frame_age == 4.0:
+            await asyncio.wait_for(sess.generate_reply(), 1)
+            assert _frames(ws)
+            return
+        with pytest.raises(llm.RealtimeError, match="video frame"):
+            await asyncio.wait_for(sess.generate_reply(), 1)
+        assert not _frames(ws), "a stale camera frame is not uploaded"
+        assert sess._latest_frame is None, "and is not kept"
     finally:
         await sess.aclose()
 
@@ -635,7 +659,7 @@ async def test_realtime_second_reply_waits_for_the_first_read() -> None:
     # the gateway drops a frame sent while its one read slot is taken (reason `busy`)
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
-    sess.push_video(_frame())
+    _camera_on(sess)
     try:
         first = sess.generate_reply()
         second = sess.generate_reply(instructions="Say hi.")
@@ -967,7 +991,7 @@ async def test_realtime_idle_close_reopens_only_on_the_next_audio() -> None:
 async def test_realtime_idle_close_reopens_for_a_reply() -> None:
     first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
     sess, http = _realtime(first, second)
-    sess.push_video(_frame())
+    _camera_on(sess)
     try:
         await _until(lambda: sess._connected.is_set())
         first.push_close(1000, "idle")
@@ -1056,7 +1080,7 @@ async def test_realtime_reply_cut_off_by_the_session_end_reports_an_error(end: s
     sess, _ = _realtime(first, second)
     errors: list[llm.RealtimeModelError] = []
     sess.on("error", errors.append)
-    sess.push_video(_frame())
+    _camera_on(sess)
     try:
         await _until(lambda: sess._connected.is_set())
         await asyncio.sleep(10)
@@ -1360,7 +1384,7 @@ async def test_realtime_failed_upgrade_keeps_the_key_out_of_logs_and_errors(
 async def test_realtime_reply_waiting_for_the_read_slot_survives_a_dropped_socket() -> None:
     first, second = _FakeWS(_CREATED), _FakeWS(_CREATED)
     sess, _ = _realtime(first, second)
-    sess.push_video(_frame())
+    _camera_on(sess)
     try:
         await _until(lambda: sess._connected.is_set())
         await asyncio.sleep(10)
@@ -1530,7 +1554,7 @@ async def test_realtime_cancelled_reply_sends_no_frame_and_frees_the_next_turn()
     # AgentActivity cancels the generate_reply future when the user interrupts
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
-    sess.push_video(_frame())
+    _camera_on(sess)
     try:
         await sess.generate_reply()
         interrupted = sess.generate_reply()

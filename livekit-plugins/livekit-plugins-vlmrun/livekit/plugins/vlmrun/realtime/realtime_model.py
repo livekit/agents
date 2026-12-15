@@ -76,6 +76,9 @@ _AUDIO_BACKLOG_CHUNKS = 50
 _FRAMES_ONLY_REFUSAL = "reads frames only"
 # an `error` at open is followed by the close that says whether to retry
 _CLOSE_AFTER_ERROR_TIMEOUT = 5.0
+# the session samples video at 1 fps while the user speaks and 0.3 fps otherwise, so a frame
+# older than this is from a camera that stopped (video input off, or the participant left)
+_MAX_FRAME_AGE = 5.0
 
 
 @dataclass
@@ -298,6 +301,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._tools = llm.ToolContext.empty()
 
         self._latest_frame: rtc.VideoFrame | None = None
+        self._latest_frame_at = 0.0
         self._resampler: rtc.AudioResampler | None = None
         self._bstream = utils.audio.AudioByteStream(
             _SAMPLE_RATE, _NUM_CHANNELS, samples_per_channel=_AUDIO_CHUNK_SAMPLES
@@ -375,6 +379,20 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         # a reply sends the latest frame, so frames are kept, not streamed; a new frame does
         # not reopen an idle session, since the AgentSession pushes them all the time
         self._latest_frame = frame
+        self._latest_frame_at = time.perf_counter()
+
+    def _fresh_frame(self) -> rtc.VideoFrame:
+        if (
+            self._latest_frame is not None
+            and time.perf_counter() - self._latest_frame_at > _MAX_FRAME_AGE
+        ):
+            self._latest_frame = None
+        if self._latest_frame is None:
+            raise llm.RealtimeError(
+                "a VLM Run reply needs a video frame from the last "
+                f"{_MAX_FRAME_AGE:g} s; enable video input on the AgentSession"
+            )
+        return self._latest_frame
 
     def generate_reply(
         self,
@@ -503,10 +521,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
     async def _send_frame(self, instructions: str | None) -> _Reply:
         """Send the latest frame; generate_reply's timeout cancels it at any await."""
-        if self._latest_frame is None:
-            raise llm.RealtimeError(
-                "a VLM Run reply needs a video frame; enable video input on the AgentSession"
-            )
+        self._fresh_frame()
         loop = asyncio.get_running_loop()
         async with self._reply_lock:
             # the plugin keeps the default max_inflight of 1: the gateway drops a frame with
@@ -526,7 +541,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 if gap > 0:
                     await asyncio.sleep(gap)
 
-                jpeg = images.encode(self._latest_frame, self._opts.image_encode_options)
+                jpeg = images.encode(self._fresh_frame(), self._opts.image_encode_options)
                 if len(jpeg) > self._max_frame_bytes:
                     raise llm.RealtimeError(
                         "the encoded video frame is larger than VLM Run accepts"
