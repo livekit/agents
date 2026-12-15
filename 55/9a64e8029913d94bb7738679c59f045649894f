@@ -1,6 +1,7 @@
 livekit-plugins/livekit-plugins-google/livekit/plugins/google/beta/gemini_stt.py
   s_f265da2436c5c7::t_b317d77e3ef3c5 385-386,443-445,958,974-978,980-981,988-990,993-994,999-1001,1028,1030-1032,1034-1037,1039-1041
   s_f265da2436c5c7::t_055369d20c2fd0 979,991-992,1023-1024,1029,1033,1038
+  s_f265da2436c5c7::t_467bedcda2a96c 878-880
 tests/test_plugin_google_gemini_stt.py
   s_f265da2436c5c7::t_2c865418baf4ab 440-519,709-712,721-725,739-743
 ---
