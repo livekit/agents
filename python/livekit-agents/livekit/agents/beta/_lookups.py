@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..llm import ChatContext, FunctionCall, FunctionCallOutput
 from ..llm.tool_context import function_tool
@@ -33,9 +36,20 @@ _LIST_LIMIT = 20
 _TOOL_NAME = "choose_from_lookup"
 
 _CLOCK = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:\+(\d+))?\s*$")
-_LEADING = re.compile(r"^\s*\$?(-?\d+(?:\.\d+)?)")
+# A number at the start of a text, with its digits grouped by commas or not. A text whose number
+# is grouped some other way ("1,20") has none.
+_LEADING = re.compile(r"^\s*\$?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\d,])")
 _DATE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}")
 _MINUTES_PER_DAY = 1440
+
+
+class KeptAttribute(BaseModel):
+    """One attribute every option must have."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(description="The attribute, for example size.")
+    value: str = Field(description="Its value, written as text, for example 9.")
 
 
 # Reads the earlier lookups from the call's history, so it runs on a VoiceSession only: a text
@@ -47,7 +61,7 @@ async def choose_from_lookup(
     ctx: RunContext,
     lookup: str,
     lookup_value: str,
-    keep_same: dict[str, str],
+    keep_same: list[KeptAttribute],
     pick: Literal["highest", "lowest", "all"],
     by: str,
     same_as: str = "",
@@ -64,8 +78,10 @@ async def choose_from_lookup(
     Args:
         lookup: The name of the tool whose result holds the options.
         lookup_value: One argument value of that lookup, to say which of its calls you mean.
-        keep_same: Attributes every option must have, as name to value with the value written as
-            text, for example {"size": "9"}. Empty when nothing must stay the same.
+            When calls with different arguments share that value, name the argument instead,
+            for example "date=2025-03-02", with several pairs separated by ";".
+        keep_same: Attributes every option must have, each a name and a value written as text,
+            for example [{"name": "size", "value": "9"}]. Empty when nothing must stay the same.
         pick: "highest" or "lowest" for one option by the field in by, or "all" for every
             available option that keeps the attributes.
         by: The field to compare, for example price. Use a dotted path such as prices.member
@@ -87,7 +103,7 @@ async def choose_from_lookup(
         {
             "lookup": lookup,
             "lookup_value": lookup_value,
-            "keep_same": keep_same,
+            "keep_same": {a.name: a.value for a in keep_same},
             "pick": pick,
             "by": by,
             "same_as": same_as,
@@ -134,9 +150,10 @@ def choose_from_records(
 
     ``records`` holds the tool calls that ran, oldest first, as (tool name, arguments, output
     text). ``arguments`` holds the arguments of :func:`choose_from_lookup`: ``lookup``,
-    ``lookup_value``, ``keep_same``, ``pick``, ``by`` and ``same_as``. ``id_fields`` names the
-    fields that identify an option, in the order they are tried; after them, any field whose name
-    ends in ``_id`` does. An option without one is named by its key or position.
+    ``lookup_value``, ``keep_same`` (a mapping of attribute name to value), ``pick``, ``by`` and
+    ``same_as``. ``id_fields`` names the fields that identify an option, in the order they are
+    tried; after them, any field whose name ends in ``_id`` does. An option without one is named
+    by its key or position.
 
     Example:
         ```python
@@ -172,21 +189,27 @@ def choose_from_records(
         )
         keep = {**defaults, **keep}
 
-    matching = [
-        r
-        for r in records
-        if r[0].lower() == lookup.lower()
-        and (not wanted or any(str(v).strip().lower() == wanted for v in r[1].values()))
-    ]
+    matching = _matching_calls(records, lookup, wanted)
     if not matching:
         done = sorted({f"{name} {_values_text(args)}".strip() for name, args, _ in records})
         return (
             f"No {lookup} lookup with {arguments.get('lookup_value')!r} ran in this call. "
             "Look it up first. Lookups that ran: " + ("; ".join(done) or "none")
         )
-    try:
-        data = json.loads(matching[-1][2])
-    except ValueError:
+    # A repeated call with the same arguments only refreshes the result, so the latest one
+    # counts; calls with different arguments are different results, and the value has to say
+    # which one is meant.
+    distinct = {json.dumps(args, sort_keys=True, default=str): args for _, args, _ in matching}
+    if len(distinct) > 1:
+        calls = "; ".join(_values_text(args) for args in distinct.values())
+        name, value = _telling_apart(list(distinct.values()))
+        return (
+            f"More than one {lookup} lookup matches {arguments.get('lookup_value')!r}: {calls}. "
+            "Call again with lookup_value as name=value pairs, separated by ';', that match only "
+            f"the one you mean, for example '{name}={value}'."
+        )
+    data = _parse(matching[-1][2])
+    if data is None:
         return f"The {lookup} result is not a list of options, so nothing can be chosen from it."
     options = _options(data, id_fields)
     if not options:
@@ -239,6 +262,56 @@ def choose_from_records(
         + (f"\nNext: {rest}." if rest else "")
         + origin
     )
+
+
+def _matching_calls(records: list[LookupRecord], lookup: str, wanted: str) -> list[LookupRecord]:
+    """The records of a lookup whose arguments match ``wanted``: any argument value equal to it,
+    or, written as ``name=value`` pairs separated by ``;``, each named argument equal to its
+    value. Matched without regard to case."""
+    calls = [r for r in records if r[0].lower() == lookup.lower()]
+    if not wanted:
+        return calls
+    if "=" in wanted:
+        pairs = [p.split("=", 1) for p in wanted.split(";") if p.strip()]
+        if all(len(p) == 2 for p in pairs):
+            named = [
+                r
+                for r in calls
+                if all(
+                    any(
+                        str(k).strip().lower() == n.strip() and _same(v, value)
+                        for k, v in r[1].items()
+                    )
+                    for n, value in pairs
+                )
+            ]
+            if named:
+                return named
+    return [r for r in calls if any(_same(v, wanted) for v in r[1].values())]
+
+
+def _telling_apart(calls: list[dict[str, Any]]) -> tuple[str, Any]:
+    """An argument of the latest call, with its value, that another call does not share."""
+    latest = calls[-1]
+    for name, value in latest.items():
+        if any(not _same(other.get(name), value) for other in calls[:-1]):
+            return name, value
+    name = next(iter(latest), "name")
+    return name, latest.get(name, "value")
+
+
+def _parse(output: str) -> Any:
+    """A tool's output as data: JSON, or the text Python writes for a list or dict, which is what
+    the history holds when a tool returns one. None when it is neither."""
+    try:
+        return json.loads(output)
+    except ValueError:
+        pass
+    try:
+        data = ast.literal_eval(output)
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return None
+    return data if isinstance(data, (list, dict)) else None
 
 
 def _list_all(kept: list[tuple[str, Option]], by: str, names: list[str], keeping: str) -> str:
@@ -310,9 +383,8 @@ def _find_option(
         return None
 
     for _, _, output in reversed(records):
-        try:
-            data = json.loads(output)
-        except ValueError:
+        data = _parse(output)
+        if data is None:
             continue
         found = visit(data, "")
         if found is not None:
@@ -351,7 +423,12 @@ def _values_text(arguments: dict[str, Any]) -> str:
 
 def _options(data: Any, id_fields: Sequence[str]) -> list[tuple[str, Option]]:
     """The largest set of options in a record: a list of objects, an object whose values are
-    objects, or a list of connections (each a list of objects, taken as one option)."""
+    objects, or a list of connections (each a list of objects, taken as one option).
+
+    An option is an object with at least one plain value of its own, so a wrapper around a set
+    (``{"variants": {...}}``) is not taken for an option. A set, once found, is not searched
+    further: the lists inside its options (the legs of a connection, the reviews of a hotel) are
+    parts of those options, not options to compare."""
     best: list[tuple[str, Option]] = []
 
     def label(key: str, value: Option) -> str:
@@ -362,24 +439,25 @@ def _options(data: Any, id_fields: Sequence[str]) -> list[tuple[str, Option]]:
                 return str(value[name])
         return key
 
-    def objects(node: Any) -> bool:
+    def option(node: Any) -> bool:
+        return isinstance(node, dict) and any(_scalar(v) for v in node.values())
+
+    def connection(node: Any) -> bool:
         return isinstance(node, list) and bool(node) and all(isinstance(x, dict) for x in node)
 
     def visit(node: Any) -> None:
         nonlocal best
         found: list[tuple[str, Option]] = []
-        if objects(node):
+        if isinstance(node, list) and node and all(option(x) for x in node):
             found = [(label(str(i), x), x) for i, x in enumerate(node)]
-        elif isinstance(node, list) and node and all(objects(x) for x in node):
+        elif isinstance(node, list) and node and all(connection(x) for x in node):
             found = [(label(str(i), x), x) for i, x in enumerate(node)]
-        elif (
-            isinstance(node, dict)
-            and len(node) > 1
-            and all(isinstance(x, dict) for x in node.values())
-        ):
+        elif isinstance(node, dict) and node and all(option(x) for x in node.values()):
             found = [(label(str(k), x), x) for k, x in node.items()]
-        if len(found) > len(best):
-            best = found
+        if found:
+            if len(found) > len(best):
+                best = found
+            return
         children = (
             node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
         )
@@ -432,7 +510,7 @@ def _number(value: Any) -> float | None:
             return None
         lead = _LEADING.match(value)
         if lead:
-            return float(lead.group(1))
+            return float(lead.group(1).replace(",", ""))
     return None
 
 
@@ -456,14 +534,14 @@ def _value(option: Option, by: str) -> float | None:
         start_values = [n for _, n in starts]
         if not all(_is_clock(v) for v, _ in ends + starts):
             return end_values[-1] - start_values[0]
-        # Clock times: add each part and each wait between parts, each running forward past
-        # midnight, so a trip that lands the next morning has a positive length even without
-        # a day mark.
+        # Clock times: add each part and each wait between parts. A step that runs backwards
+        # crossed midnight without a day mark, so it runs forward to the next day instead; a
+        # step that a day mark makes a day or longer keeps its whole days.
         total = 0.0
         for i in range(len(parts)):
-            total += (end_values[i] - start_values[i]) % _MINUTES_PER_DAY
+            total += _forward(end_values[i] - start_values[i])
             if i + 1 < len(parts):
-                total += (start_values[i + 1] - end_values[i]) % _MINUTES_PER_DAY
+                total += _forward(start_values[i + 1] - end_values[i])
         return total
     numbers: list[float] = []
     clock = False
@@ -476,6 +554,10 @@ def _value(option: Option, by: str) -> float | None:
     if not numbers:
         return None
     return numbers[-1] if clock else sum(numbers)
+
+
+def _forward(minutes: float) -> float:
+    return minutes % _MINUTES_PER_DAY if minutes < 0 else minutes
 
 
 def _first_number(part: dict[str, Any], name: str) -> tuple[Any, float] | None:

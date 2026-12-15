@@ -493,10 +493,23 @@ def test_records_come_from_the_tool_calls_in_the_history_without_errors() -> Non
     assert records[1][2] == SHOES
 
 
-def test_the_tool_schema_keeps_keep_same_open_to_any_attribute_name() -> None:
-    schema = ToolContext([choose_from_lookup]).parse_function_tools("openai")[0]
-    keep_same = json.dumps(schema).split('"keep_same"', 1)[1]
-    assert '"additionalProperties": {"type": "string"}' in keep_same.split('"pick"', 1)[0]
+def test_the_tool_schema_closes_every_object_so_strict_providers_accept_it() -> None:
+    schema = ToolContext([choose_from_lookup]).parse_function_tools("openai", strict=True)[0]
+    objects: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" or "properties" in node:
+                objects.append(node)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(schema)
+    assert len(objects) >= 2
+    assert all(o.get("additionalProperties") is False for o in objects)
 
 
 def _choose_v5_in_size_9() -> list[llm.FunctionToolCall]:
@@ -506,7 +519,7 @@ def _choose_v5_in_size_9() -> list[llm.FunctionToolCall]:
             "choose_from_lookup",
             lookup="get_product",
             lookup_value="P1",
-            keep_same={"size": "9"},
+            keep_same=[{"name": "size", "value": "9"}],
             pick="lowest",
             by="price",
         ),
@@ -546,3 +559,159 @@ async def test_outside_a_call_the_tool_fails_instead_of_asking_for_the_lookup_ag
         ("choose_from_lookup", True),
     ]
     assert "Look it up first" not in outputs[1].output
+
+
+async def test_on_a_call_a_lookup_that_returned_a_python_list_can_be_chosen_from() -> None:
+    model = FakeLLM(
+        [
+            tool_call("list_plans", region="north"),
+            tool_call(
+                "choose_from_lookup",
+                lookup="list_plans",
+                lookup_value="north",
+                keep_same=[],
+                pick="lowest",
+                by="monthly_fee",
+            ),
+            "BASIC is the cheapest.",
+        ]
+    )
+    agent = Agent(instructions="Help.", llm=model, tools=[choose_from_lookup])
+
+    @agent.tool
+    def list_plans(ctx: RunContext, region: str) -> list[dict[str, Any]]:
+        """List the plans."""
+        return [{**plan, "available": True} for plan in json.loads(PLANS)]
+
+    async with VoiceSession(llm=model, vad=None) as session:
+        await session.start(agent)
+        await session.generate_reply(user_input="the cheapest plan")
+
+        outputs = [i for i in session.history.items if isinstance(i, llm.FunctionCallOutput)]
+    assert outputs[1].output.startswith("Chosen: 0, monthly_fee 20")
+
+
+# -- the shape of a record
+
+
+def _legs(*fares: tuple[str, int, bool]) -> list[dict[str, Any]]:
+    return [{"train_id": t, "fare": f, "available": a} for t, f, a in fares]
+
+
+def test_one_connection_is_chosen_whole_and_not_by_its_legs() -> None:
+    data = json.dumps([_legs(("A", 10, True), ("B", 11, True))])
+    out = choose(
+        [("search_trains", TRAIN_ARGS, data)],
+        lookup="search_trains",
+        lookup_value="Lyon",
+        pick="lowest",
+        by="fare",
+    )
+    assert out.startswith("Chosen: A+B, fare 21, the lowest of 1")
+
+
+def test_a_closed_leg_leaves_out_its_whole_connection_even_with_more_legs_than_connections() -> (
+    None
+):
+    data = json.dumps(
+        [_legs(("A", 1, False), ("B", 2, True), ("C", 3, True)), _legs(("D", 50, True))]
+    )
+    out = choose(
+        [("search_trains", TRAIN_ARGS, data)],
+        lookup="search_trains",
+        lookup_value="Lyon",
+        pick="lowest",
+        by="fare",
+    )
+    assert out.startswith("Chosen: D, fare 50, the lowest of 1")
+
+
+def test_a_list_inside_each_option_is_not_taken_for_the_options() -> None:
+    reviews = [{"stars": 5}, {"stars": 1}, {"stars": 3}]
+    data = json.dumps(
+        [{"id": "X", "stars": 4, "reviews": reviews}, {"id": "Y", "stars": 2, "reviews": reviews}]
+    )
+    out = choose([("list_hotels", {"city": "Lisbon"}, data)], lookup="list_hotels", by="stars")
+    assert out.startswith("Chosen: X, stars 4, the highest of 2")
+
+
+def test_a_keyed_collection_with_one_option_is_chosen_from() -> None:
+    variant = {"V1": {"price": 99, "available": True}}
+    for data in (variant, {"variants": variant}):
+        out = choose(
+            [("get_product", {"product_id": "P3"}, json.dumps(data))],
+            lookup="get_product",
+            pick="lowest",
+            by="price",
+        )
+        assert out.startswith("Chosen: V1, price 99, the lowest of 1"), data
+
+
+def test_a_wrapper_around_a_keyed_collection_is_not_taken_for_an_option() -> None:
+    data = {"meta": {"count": 2}, "variants": json.loads(PUZZLE)["variants"]}
+    out = choose(
+        [("get_product", {"product_id": "P2"}, json.dumps(data))],
+        lookup="get_product",
+        pick="lowest",
+        by="price",
+    )
+    assert out.startswith("Chosen: A, price 10, the lowest of 2")
+
+
+# -- which call
+
+
+OUTBOUND = json.dumps([{"train_id": "OUT", "fare": 40}])
+RETURN = json.dumps([{"train_id": "RET", "fare": 30}])
+RETURN_ARGS = {"origin": "Milan", "destination": "Lyon", "date": "2025-03-02"}
+
+
+def test_when_calls_with_different_arguments_match_the_value_the_tool_asks_which() -> None:
+    records = [("search_trains", TRAIN_ARGS, OUTBOUND), ("search_trains", RETURN_ARGS, RETURN)]
+    out = choose(records, lookup="search_trains", lookup_value="Lyon", pick="lowest", by="fare")
+    assert not out.startswith("Chosen")
+    assert "origin Lyon" in out and "origin Milan" in out and "=" in out
+
+
+def test_a_named_lookup_value_picks_one_of_several_calls() -> None:
+    records = [("search_trains", TRAIN_ARGS, OUTBOUND), ("search_trains", RETURN_ARGS, RETURN)]
+    out = choose(
+        records, lookup="search_trains", lookup_value="origin=Lyon", pick="lowest", by="fare"
+    )
+    assert out.startswith("Chosen: OUT")
+
+
+# -- numbers
+
+
+def test_an_explicit_day_mark_keeps_its_whole_days_in_a_duration() -> None:
+    data = json.dumps(
+        [
+            {"train_id": "LONG", "departs_at": "06:00", "arrives_at": "08:00+1"},
+            {"train_id": "SHORT", "departs_at": "06:00", "arrives_at": "09:00"},
+        ]
+    )
+    out = choose(
+        [("search_trains", TRAIN_ARGS, data)],
+        lookup="search_trains",
+        lookup_value="Lyon",
+        pick="lowest",
+        by=DURATION,
+    )
+    assert out.startswith(f"Chosen: SHORT, {DURATION} 180 minutes")
+    assert "LONG (1560)" in out
+
+
+def test_a_price_with_thousands_separators_is_read_whole() -> None:
+    data = json.dumps(
+        [
+            {"id": "BIG", "price": "$1,200"},
+            {"id": "SMALL", "price": "$900"},
+            {"id": "BAD", "price": "1,20"},
+        ]
+    )
+    out = choose(
+        [("list_items", {"shop": "north"}, data)], lookup="list_items", pick="lowest", by="price"
+    )
+    assert out.startswith("Chosen: SMALL, price 900, the lowest of 2")
+    assert "BIG (1200)" in out
