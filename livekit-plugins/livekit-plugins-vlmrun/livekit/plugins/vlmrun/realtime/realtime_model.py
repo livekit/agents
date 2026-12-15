@@ -536,9 +536,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                         frame=self._frames_sent,
                         sent_at=time.time(),
                     )
-                    # registered before the send: a send cancelled while it waits on a slow
-                    # socket has already queued the frame, which then holds the read slot until
-                    # answered
+                    # registered before the send: the socket is uncompressed, so a send
+                    # cancelled while it waits on a slow socket has already written the frame,
+                    # which then holds the read slot until answered
                     self._replies[reply.frame] = reply
                     try:
                         await ws.send_bytes(jpeg)
@@ -660,7 +660,15 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             try:
                 ws = await asyncio.wait_for(
                     http_session.ws_connect(
-                        url, headers=client_headers(bearer), max_msg_size=0, heartbeat=_HEARTBEAT
+                        url,
+                        headers=client_headers(bearer),
+                        max_msg_size=0,
+                        heartbeat=_HEARTBEAT,
+                        # with permessage-deflate, aiohttp compresses a large frame in an
+                        # executor before writing it, so a cancel there loses a frame the reply
+                        # was already counted for. Uncompressed, send_bytes writes before its
+                        # first await; JPEG does not compress anyway
+                        compress=0,
                     ),
                     self._model._conn_options.timeout,
                 )

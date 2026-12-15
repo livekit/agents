@@ -464,6 +464,9 @@ async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
         assert url == "wss://gateway.vlm.run/v1/ws"
         headers = http_session.ws_connect.call_args.kwargs["headers"]
         assert headers["Authorization"] == "Bearer vlm-test"
+        assert http_session.ws_connect.call_args.kwargs["compress"] == 0, (
+            "a frame is written before send_bytes can be cancelled, so frame ids stay in step"
+        )
         create = ws.sent[0]
         assert (create["type"], create["version"]) == ("session.create", "v1alpha")
         assert create["model"] == "google/gemma4-e2b-it:realtime", "default model"
