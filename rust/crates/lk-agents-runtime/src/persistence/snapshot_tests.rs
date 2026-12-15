@@ -337,3 +337,17 @@ async fn the_voice_history_refers_to_the_partition_rows() {
     reopened.commit(CommitOptions::default()).await.unwrap();
     fixture.cleanup(&[&thread]).await;
 }
+
+/// Equal content is one value whatever order its keys were built in: the key is the hash of its
+/// canonical JSON, not of the order `serde_json` preserves.
+#[test]
+fn a_value_key_does_not_depend_on_key_order() {
+    let state = |remote: Value| {
+        json!({"version": 1, "kind": "conversation", "state": {"frames": {}, "remote_agents": {
+            "booking": {"messages": {"m": remote}}
+        }}})
+    };
+    let (first, _) = pack(&state(json!({"role": "ROLE_USER", "parts": []})), &[]).unwrap();
+    let (second, _) = pack(&state(json!({"parts": [], "role": "ROLE_USER"})), &[]).unwrap();
+    assert_eq!(first, second);
+}

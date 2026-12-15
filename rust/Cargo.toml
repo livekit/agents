@@ -48,6 +48,7 @@ serde_json   = { version = "1", features = ["float_roundtrip"] }
 # The A2A v1 types, from a2aproject/a2a-rs: they serialize as v1 protobuf JSON.
 a2a          = { package = "a2a-lf", version = "=0.4.2" }
 thiserror    = "2"
+sha2         = "0.10"
 indexmap     = "2"
 # --- below the purity line ---
 tokio        = { version = "1", features = ["rt", "sync", "macros", "time"] }

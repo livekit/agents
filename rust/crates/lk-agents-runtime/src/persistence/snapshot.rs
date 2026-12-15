@@ -145,10 +145,25 @@ fn content(state: &mut Value) -> Option<Vec<SessionContent<'_>>> {
     Some(content)
 }
 
+/// `value` with every object's keys sorted: equal content is one JSON text, whatever order its
+/// keys were built in.
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), canonical(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
 /// `value` as its key, staged once per write. Equal content has one key, and the database keeps
 /// one value per key, so a value is written once however often a snapshot names it.
 fn reference(value: &Value, staged: &mut BTreeMap<String, Value>) -> Result<String, StorageError> {
-    let encoded = serde_json::to_string(value).map_err(|error| invalid(error.to_string()))?;
+    let encoded =
+        serde_json::to_string(&canonical(value)).map_err(|error| invalid(error.to_string()))?;
     let key = value_key(&encoded);
     staged.entry(key.clone()).or_insert_with(|| value.clone());
     Ok(key)
