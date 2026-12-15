@@ -7,6 +7,7 @@ pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerProcessReadyDuration,
 };
 pub(crate) use lk_agents_abi::telemetry::record::JobKey;
+use lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL;
 use lk_agents_abi::telemetry::spans::job::{
     EntrypointStarted, JobAccepted, JobAssigned, JobReceived, JobStartedOnServer, ProcessAssigned,
 };
@@ -109,6 +110,7 @@ pub(crate) fn start_job(
         exporter.open_job(
             key.clone(),
             SessionIdentity {
+                channel: Some(VOICE_CHANNEL.into()),
                 thread: thread.filter(|id| !id.is_empty()).map(str::to_owned),
                 room_id: known(&room.sid),
                 job_id: known(&job.id),
@@ -133,7 +135,7 @@ pub(crate) fn start_job(
         .continuing(parent)
         .with_job(Some(key.clone()))
         .with_thread(thread)
-        .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
+        .with_channel(Some(VOICE_CHANNEL));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {

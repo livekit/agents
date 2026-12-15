@@ -145,6 +145,7 @@ pub(crate) fn key(job: &str) -> JobKey {
 
 pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
+        channel: Some("voice".into()),
         thread: (job == "AJ_1").then(|| "AT_1".into()),
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
@@ -542,6 +543,27 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
             assert_eq!(labels.len(), 1, "only declared labels");
             assert_eq!(attr(&labels, "model_name").cloned(), string("gpt"));
         }
+    }
+}
+
+// Catches: the exporter assuming every recording belongs to a voice call.
+#[tokio::test]
+async fn cloud_metrics_use_only_the_recording_channel() {
+    for channel in [Some("sms"), None] {
+        let (url, mut rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        let mut session = identity("AJ_1");
+        session.channel = channel.map(str::to_owned);
+        exporter.open_job(key("AJ_1"), session);
+        exporter.register_job(&key("AJ_1"), recording());
+        exporter.record(counter(Some("AJ_1"), 1));
+        assert!(exporter.flush(None, LIMIT).await);
+
+        let (_, points) = sums(&received(&mut rx)[0]);
+        let labels = &points[0].1;
+        assert_eq!(attr(labels, "lk.channel").cloned(), channel.and_then(string));
+        assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
     }
 }
 

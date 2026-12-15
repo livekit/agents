@@ -49,7 +49,8 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
 pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    common::ConversationAttributes::voice(job.thread.as_deref()).write(&mut out);
+    common::ConversationAttributes::new(job.thread.as_deref(), job.channel.as_deref())
+        .write(&mut out);
     out
 }
 
