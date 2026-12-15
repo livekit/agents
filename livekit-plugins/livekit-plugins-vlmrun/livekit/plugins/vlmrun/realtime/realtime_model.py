@@ -443,6 +443,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
     ) -> None:
         try:
             reply = await self._send_frame(instructions)
+            if reply.done:
+                # interrupted, or the session ended, while the frame was being sent
+                raise llm.RealtimeError("the VLM Run reply ended before it started")
             modalities: asyncio.Future[list[Literal["text", "audio"]]] = asyncio.Future()
             modalities.set_result(["text"])
             reply.message_ch.send_nowait(

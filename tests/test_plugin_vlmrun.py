@@ -1500,15 +1500,40 @@ class _StalledWS(_FakeWS):
 
     stalled = False
 
+    def __init__(self, *events: dict[str, Any]) -> None:
+        super().__init__(*events)
+        self.release = asyncio.Event()
+
     async def send_str(self, data: str) -> None:
         if self.stalled:
-            await asyncio.Event().wait()
+            await self.release.wait()
         await super().send_str(data)
 
     async def send_bytes(self, data: bytes) -> None:
         if self.stalled:
-            await asyncio.Event().wait()
+            await self.release.wait()
         await super().send_bytes(data)
+
+
+async def test_realtime_reply_closed_during_its_send_is_not_logged_as_a_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = _StalledWS(_CREATED)
+    sess, _ = _realtime(ws)
+    sess.push_video(_frame())
+    try:
+        await _until(lambda: sess._connected.is_set())
+        ws.stalled = True
+        fut = sess.generate_reply()
+        await _until(lambda: sess._replies)
+        sess.interrupt()
+        ws.stalled = False
+        ws.release.set()
+        with pytest.raises(llm.RealtimeError, match="ended before it started"):
+            await asyncio.wait_for(fut, 1)
+        assert "VLM Run reply failed" not in caplog.text
+    finally:
+        await sess.aclose()
 
 
 @pytest.mark.virtual_time
