@@ -8,6 +8,7 @@ import contextlib
 from typing import TYPE_CHECKING, Any, cast
 
 from .. import _bindings, _core
+from .._recording import recording_request
 from ..types import NOT_GIVEN
 from ..utils import is_given
 from ..voice._session_bindings import _stt_model, _tts_model
@@ -28,8 +29,10 @@ if TYPE_CHECKING:
     from ..voice import Agent
     from .chat_items import ChatItem
     from .expressive import ExpressiveOptions as HostExpressiveOptions
+    from .recording_options import RecordingOptions
     from .rtc_frames import AudioFrame
     from .session_options import ResolvedSessionOptions
+    from .telemetry import RecordingRequest
     from .turn import TurnHandlingOptions
     from .usage import Usage
     from .vad import VAD
@@ -116,21 +119,26 @@ class VoiceSession:
         min_consecutive_speech_delay: NotGivenOr[float] = NOT_GIVEN,
         expressive: NotGivenOr[bool | HostExpressiveOptions] = NOT_GIVEN,
         keyterms: NotGivenOr[Sequence[str]] = NOT_GIVEN,
+        record: NotGivenOr[bool | RecordingOptions] = NOT_GIVEN,
     ) -> None:
-        """`update_options(..)`: change only the supplied settings. A replaced `stt`, `tts` or `vad`
+        """``record`` changes Cloud uploads. Audio and transcript uploads cover the entire
+        session, including intervals when upload was disabled. Local audio capture
+        continues regardless of this setting. Trace admission changes immediately.
+        Change only the supplied settings. A replaced `stt`, `tts` or `vad`
         is installed in place on a running session, without restarting the call or interrupting
         speech; a setting an `override_options` layer holds takes the new value once the layer is
         released. `turn_handling` merges by key over the session's, nested groups included; its
         `interruption` takes no `mode`, which is set with `VoiceSession(turn_handling=)`.
         """
         self._native.update_options(
-            stt=_stt_model(stt) if is_given(stt) else stt,
-            tts=_tts_model(tts) if is_given(tts) else tts,
+            stt=_stt_model(stt) if is_given(stt) else NOT_GIVEN,
+            tts=_tts_model(tts) if is_given(tts) else NOT_GIVEN,
             vad=vad,
             turn_handling=turn_handling,
             min_consecutive_speech_delay=min_consecutive_speech_delay,
             expressive=expressive,
             keyterms=keyterms,
+            record=recording_request(record) if is_given(record) else NOT_GIVEN,
         )
 
     def generate_reply(

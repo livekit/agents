@@ -150,7 +150,11 @@ fn shape(records: &[LogRecord]) -> Vec<(String, String)> {
 #[test]
 fn report_logs_use_the_primary_sessions_resolved_thread() {
     for thread in [None, Some("AT_session")] {
-        let logs = records(&report(), &RecordingOptions::default(), thread);
+        let logs = records(
+            &report(),
+            &RecordingOptions::default(),
+            lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(thread),
+        );
         assert!(!logs.is_empty());
         for log in logs {
             let fields = report_fields(&log);
@@ -169,7 +173,11 @@ fn records_match_the_1_8_10_shapes() {
         fields
     }
 
-    let records = records(&report(), &RecordingOptions::default(), None);
+    let records = records(
+        &report(),
+        &RecordingOptions::default(),
+        lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
+    );
     let expected: Vec<(String, String)> = [
         ("chat_history", "session report"),
         ("chat_history", "chat item"),
@@ -288,11 +296,15 @@ fn recording_options_decide_the_outputs() {
         (RecordingOptions { transcript: false, ..Default::default() }, true, false, false, true),
         (RecordingOptions { traces: true, ..off }, true, false, false, false),
         (off, false, false, false, false),
-        (RecordingOptions { redaction: true, ..off }, false, false, true, false),
+        (RecordingOptions { redaction: true, ..off }, false, false, false, false),
         (RecordingOptions { redaction: true, ..Default::default() }, true, true, true, true),
     ];
     for (options, summary, items, transcript, audio) in cases {
-        let records = records(&report, &options, None);
+        let records = records(
+            &report,
+            &options,
+            lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
+        );
         let bodies: Vec<String> = shape(&records).into_iter().map(|(_, b)| b).collect();
         assert_eq!(bodies.contains(&"session report".to_owned()), summary, "{options:?}");
         assert_eq!(bodies.contains(&"chat item".to_owned()), items, "{options:?}");
@@ -314,7 +326,7 @@ fn recording_options_decide_the_outputs() {
 // Catches: a redacted session that records no transcript leaving Cloud nothing to rebuild the
 // transcript (and mute the audio) from.
 #[test]
-fn a_redacted_session_always_uploads_chat_history() {
+fn redacted_audio_requires_chat_history() {
     let options = RecordingOptions { transcript: false, redaction: true, ..Default::default() };
     let upload = upload(&report(), &options, true, &CloudAgent::default()).unwrap();
     let history: Value = serde_json::from_str(upload.chat_history.as_ref().unwrap()).unwrap();

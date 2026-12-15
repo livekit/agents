@@ -349,6 +349,7 @@ impl Env {
         )
         .expect("a valid session");
         let request = TextSessionRequest {
+            record: None,
             output: None,
             session_sink: None,
             session_id: format!("session_{id}"),

@@ -29,6 +29,7 @@ from .._generated.session_options import SessionKwargs
 from .._generated.session_owner import ProviderBindings
 from .._generated.session_wire import DEFAULT_HOOK_BOUND
 from .._generated.storage_constants import DEFAULT_PARTITION_KEY
+from .._generated.telemetry import RecordingRequest
 from .._generated.vad import VAD
 from .._generated.video_sampler import VoiceActivityVideoSampler
 from .._generated.voice_session import UpdateAgentArgs, VoiceSessionArgs
@@ -353,12 +354,14 @@ class SessionHost:
         room_options: NotGivenOr[RoomOptions],
         chat_ctx: ChatContext | None,
         io: RoomBinding | None = None,
+        record: RecordingRequest | None = None,
     ) -> None:
         self.session = session
         self.agent = agent
         self.room = room
         self.room_options = room_options
         self.chat_ctx = chat_ctx
+        self.record = record
         self.io = io
         self._owns_io = False
         self.telemetry = telemetry._call_context(telemetry._job_context())
@@ -470,6 +473,8 @@ class SessionHost:
             remote_session=RemoteSessionAccess(session),
             console=console,
             job=job,
+            server_record=job._record if job is not None else None,
+            record=self.record,
             # the job ends once its primary session closes
             job_run=job._run if job is not None else None,
         )

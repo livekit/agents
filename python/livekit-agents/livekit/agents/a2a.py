@@ -27,6 +27,7 @@ from ._generated.api_errors import APIStatusError
 from ._generated.public_a2a import *  # noqa: F403
 from ._generated.session_input import InputRequestRef
 from ._generated.storage_options import TurnOptions, TurnOptionsKwargs
+from ._generated.telemetry import RecordingRequest
 from ._generated.tool_report import ToolOutcomeInputRequired, ToolOutcomeUpdate, ToolReport
 from .job import _server_credentials
 from .llm.tool_context import (
@@ -368,11 +369,15 @@ class A2AEndpoint:
         self._native: _core._core_A2ADoor | None = None
         self._url: str | None = None
         self._config: ServerConfig | None = None
+        self._record: RecordingRequest | None = None
 
-    def bind(self, *, storage: Storage, config: ServerConfig) -> None:
+    def bind(
+        self, *, storage: Storage, config: ServerConfig, record: RecordingRequest | None = None
+    ) -> None:
         """Attach the endpoint to a server's storage and configuration."""
         self._storage = self._storage or storage
         self._config = config
+        self._record = record
 
     def _card_version(self) -> str:
         return self.version or (self._config.card_version if self._config is not None else "")
@@ -385,6 +390,7 @@ class A2AEndpoint:
             self._native = _core._core_A2ADoor(
                 self._storage._core,
                 DoorConfig(
+                    record=self._record,
                     partition_key=partition_key,
                     holder=self._storage.holder,
                     endpoint=EndpointDescriptor(

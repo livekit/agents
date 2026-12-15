@@ -22,6 +22,7 @@ use lk_agents_net::signal;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::a2a::recording::Recording;
 use crate::agent_run::RunSetup;
 use crate::agent_run::execution::{Execution, Report, Reporter};
 use crate::session::{CommandPort, SessionCommand};
@@ -75,6 +76,7 @@ pub(super) struct Driver {
     clock: Arc<dyn Clock>,
     /// Where the invocations' `agent_run` spans open.
     cx: telemetry::Cx,
+    recording: Option<Arc<Recording>>,
     spawner: Arc<dyn Spawner>,
     events_tx: mpsc::Sender<(String, Report)>,
     progress: crate::agent_run::Progress,
@@ -585,6 +587,9 @@ impl Driver {
         self.routing.take();
         self.pending.clear();
         self.releases.clear();
+        if let (Some(recording), Ok(turn)) = (self.recording.take(), &result) {
+            recording.finish_run(&turn.result);
+        }
         let update = match result {
             Ok(turn) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
                 turn,

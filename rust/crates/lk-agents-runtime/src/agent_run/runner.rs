@@ -15,6 +15,7 @@ use lk_agents_net::signal;
 use tokio::sync::mpsc;
 
 use super::{ActiveRun, Progress, RunSetup};
+use crate::a2a::recording::Recording;
 use crate::telemetry;
 use lk_agents_net::env::ProcessEnv;
 
@@ -153,8 +154,13 @@ impl Runner {
             cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
+        let recording = Recording::start(request.output.as_deref(), None);
+        let mut cx = cx.continuing(parent);
+        if let Some(recording) = &recording {
+            cx = recording.context(cx);
+        }
         let span = telemetry::start(
-            &cx.continuing(parent),
+            &cx,
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: self.definition.name.clone(),
@@ -199,12 +205,13 @@ impl Runner {
         let mut running = self.running.lock();
         running.retain(|(_, progress, _)| !progress.ended());
         running.push((invocation_id, handle.progress(), handle.usage()));
-        Ok(Updates { run: handle, updates, clock: self.clock.clone() })
+        Ok(Updates { run: handle, updates, clock: self.clock.clone(), recording })
     }
 }
 
 /// One invocation's updates. Dropping it cancels the run; its work still settles.
 pub struct Updates {
+    recording: Option<Arc<Recording>>,
     run: ActiveRun,
     updates: mpsc::Receiver<RunUpdate>,
     clock: Arc<dyn Clock>,
@@ -213,7 +220,15 @@ pub struct Updates {
 impl StreamOutput<RunUpdate> for Updates {
     /// A model failure stays with its terminal metadata until the public result is hydrated.
     fn next(&mut self) -> lk_agents_abi::BoxFuture<'_, Result<Option<RunUpdate>, ProviderError>> {
-        Box::pin(async move { Ok(self.updates.recv().await) })
+        Box::pin(async move {
+            let update = self.updates.recv().await;
+            if let Some(RunUpdate::Finished(settled)) = &update
+                && let Some(recording) = self.recording.take()
+            {
+                recording.finish_run(&settled.result);
+            }
+            Ok(update)
+        })
     }
 
     fn cancel_safe(&self) -> bool {

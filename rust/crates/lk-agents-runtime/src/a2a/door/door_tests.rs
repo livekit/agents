@@ -96,6 +96,7 @@ fn door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
 
 fn config() -> DoorConfig {
     DoorConfig {
+        record: None,
         partition_key: "desk".into(),
         holder: "door-worker".into(),
         endpoint: EndpointDescriptor {

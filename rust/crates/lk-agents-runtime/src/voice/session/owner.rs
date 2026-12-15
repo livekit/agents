@@ -116,7 +116,8 @@ struct Inner {
     recorder: OnceLock<Arc<dyn AudioRecorder>>,
     /// What a job's report reads of the session, set as its startup prepares it.
     started_at: OnceLock<f64>,
-    recording_options: OnceLock<RecordingOptions>,
+    recording_options: Mutex<RecordingOptions>,
+    recording_job: OnceLock<Weak<dyn lk_agents_abi::worker::ipc_host::JobExecution>>,
     audio: OnceLock<(String, Arc<SessionRecorder>)>,
     /// The console's call recorded with `--record`: its recording is kept past the job.
     console_recording: OnceLock<bool>,
@@ -411,17 +412,31 @@ impl Inner {
         record_audio: bool,
     ) -> Result<(), HostError> {
         let job = args.job.clone();
+        let mut capture_audio = record_audio;
         let plan = match &job {
             Some(job) => {
                 let primary = job.claim_primary(host.session()?)?;
-                let plan = SessionStartPlans::plan_session_start(job.enable_recording()?, !primary);
+                let enabled = job.enable_recording()?;
+                // Keep the entire call available if the session opts into upload later.
+                if enabled && primary {
+                    capture_audio = true;
+                    if let Some(run) = &args.job_run {
+                        let _ = self.recording_job.set(Arc::downgrade(run));
+                    }
+                }
+                let plan = SessionStartPlans::plan_session_start(
+                    enabled,
+                    !primary,
+                    args.server_record,
+                    args.record,
+                );
                 job.init_recording(recording_map(&plan.recording))?;
                 Some(plan)
             }
             None => None,
         };
         let recording = plan.as_ref().map_or(RECORDING_ALL_OFF, |plan| plan.recording);
-        let _ = self.recording_options.set(recording);
+        *self.recording_options.lock() = recording;
         if args.console.is_none() && !plan.as_ref().is_some_and(|plan| plan.hosting) {
             args.remote_session = None;
         }
@@ -435,7 +450,7 @@ impl Inner {
         let _ = self.started_at.set(lk_agents_abi::unix_secs(self.env.clock.wall()));
         let _ = self.console_recording.set(args.console.is_some() && record_audio);
         let Some(job) = job else { return Ok(()) };
-        if recording.audio || record_audio {
+        if capture_audio {
             let dir = std::path::PathBuf::from(job.recording_dir()?);
             let path = dir.join("audio.ogg").to_string_lossy().into_owned();
             let recorder = SessionRecorder::new(&self.env, path.clone(), 48_000, None, 64_000)
@@ -565,7 +580,8 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
             session: OnceLock::new(),
             recorder: OnceLock::new(),
             started_at: OnceLock::new(),
-            recording_options: OnceLock::new(),
+            recording_options: Mutex::new(RECORDING_ALL_OFF),
+            recording_job: OnceLock::new(),
             audio: OnceLock::new(),
             console_recording: OnceLock::new(),
             retention: Mutex::new(Retention::process()),
@@ -735,6 +751,7 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
         min_consecutive_speech_delay: Maybe<f64>,
         expressive: Maybe<Expressive>,
         keyterms: Maybe<Vec<String>>,
+        record: Maybe<lk_agents_abi::telemetry::report::RecordingRequest>,
     ) -> Result<(), OptionsRefused> {
         let update = UpdateKwargs {
             turn_handling: turn_handling.given(),
@@ -743,6 +760,18 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
             min_consecutive_speech_delay: min_consecutive_speech_delay.given(),
         };
         validate_session_update(&update)?;
+        if let Some(request) = record.given()
+            && let Some(job) = self.0.recording_job.get().and_then(Weak::upgrade)
+        {
+            use lk_agents_abi::voice::session::CommandRefused;
+            let mut current = self.0.recording_options.lock();
+            let options = lk_agents_core::telemetry::report::update_recording(*current, request);
+            if options.redaction != current.redaction {
+                return Err(CommandRefused::Invalid("redaction is fixed at startup".into()).into());
+            }
+            job.update_recording(options).map_err(CommandRefused::Invalid)?;
+            *current = options;
+        }
         if let Some(session) = self.0.session.get() {
             session.update_turn_options(update)?;
         } else {
@@ -849,7 +878,7 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
     }
 
     fn recording_options(&self) -> RecordingOptions {
-        self.0.recording_options.get().copied().unwrap_or(RECORDING_ALL_OFF)
+        *self.0.recording_options.lock()
     }
 
     fn recording_path(&self) -> Option<String> {

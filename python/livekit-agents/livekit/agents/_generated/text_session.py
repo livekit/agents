@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .chat_items import ChatItem
     from .connect import APIConnectOptions
     from .session_snapshot import FrameId, _SessionSnapshot
+    from .telemetry import RecordingRequest
 
 ChatHistory: TypeAlias = Literal["fresh", "fork"]
 
@@ -49,6 +50,7 @@ class TextSessionAgent:
 
 @dataclass(kw_only=True, slots=True)
 class TextSessionRequest:
+    record: RecordingRequest | None = None
     output: _core_HandlerTurn | None = None
     session_sink: _core_SessionBinding | None = None
     session_id: str
