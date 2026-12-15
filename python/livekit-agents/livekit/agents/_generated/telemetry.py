@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class TelemetryProcess:
+class ProcessAttributes:
     sdk_version: str
     agent_version: str | None = None
     agent_deployment: str | None = None
@@ -33,7 +33,7 @@ class TelemetryProcess:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class TelemetryJob:
+class JobAttributes:
     job_id: str
     room_id: str | None = None
     room_name: str | None = None
@@ -44,8 +44,8 @@ class TelemetryJob:
 class TelemetryContext:
     """Inherited fields for one operation. A run can override its thread or channel independently."""
 
-    process: TelemetryProcess | None = None
-    job: TelemetryJob | None = None
+    process: ProcessAttributes | None = None
+    job: JobAttributes | None = None
     thread: str | None = None
     """The thread returned by storage, never a requested ID."""
     channel: str | None = None

@@ -218,7 +218,7 @@ pub fn _core_telemetry_install(
     fields: Bound<'_, PyAny>,
     python_version: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
-    let fields = crate::generated::records::telemetry::telemetry_process_from_py(fields.as_any())?;
+    let fields = crate::generated::records::telemetry::process_attributes_from_py(fields.as_any())?;
     py.detach(|| {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_install(
             fields,

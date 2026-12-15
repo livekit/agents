@@ -103,7 +103,7 @@ pub(crate) fn start_job(
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
     let context = host::TelemetryContext::voice(
-        Some(host::TelemetryJob {
+        Some(host::JobAttributes {
             job_id: key.clone(),
             room_id: known(&room.sid),
             room_name: known(&room.name),

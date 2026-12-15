@@ -306,7 +306,7 @@ fn job_exporter(url: &str) -> Exporter {
         clock(),
         ProcessIdentity {
             sdk_name: SdkName::Python,
-            fields: lk_agents_abi::telemetry::host::TelemetryProcess {
+            fields: lk_agents_abi::telemetry::host::ProcessAttributes {
                 sdk_version: "2.0.0".into(),
                 ..Default::default()
             },
@@ -316,7 +316,7 @@ fn job_exporter(url: &str) -> Exporter {
     exporter.configure_cloud(cloud(url));
     let key = JobKey("AJ_1".into());
     let identity = TelemetryContext::voice(
-        Some(lk_agents_abi::telemetry::host::TelemetryJob {
+        Some(lk_agents_abi::telemetry::host::JobAttributes {
             job_id: key.clone(),
             room_id: Some("RM_1".into()),
             room_name: Some("room".into()),

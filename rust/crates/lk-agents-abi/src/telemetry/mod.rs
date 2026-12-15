@@ -158,7 +158,7 @@ struct Current {
 pub type Attribution = Arc<host::TelemetryContext>;
 
 impl host::TelemetryContext {
-    pub fn voice(job: Option<host::TelemetryJob>, thread: Option<&str>) -> Self {
+    pub fn voice(job: Option<host::JobAttributes>, thread: Option<&str>) -> Self {
         Self {
             process: None,
             job,
@@ -170,7 +170,7 @@ impl host::TelemetryContext {
     /// Keep room metadata only when it belongs to the active native job.
     pub fn set_job(&mut self, key: Option<JobKey>) {
         if self.job.as_ref().map(|job| &job.job_id) != key.as_ref() {
-            self.job = key.map(|job_id| host::TelemetryJob {
+            self.job = key.map(|job_id| host::JobAttributes {
                 job_id,
                 room_id: None,
                 room_name: None,

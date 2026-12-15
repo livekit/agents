@@ -174,7 +174,7 @@ fn env_app() -> Option<AppConfig> {
 pub struct Telemetry;
 
 impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
-    fn _core_telemetry_install(fields: host::TelemetryProcess, python_version: Option<String>) {
+    fn _core_telemetry_install(fields: host::ProcessAttributes, python_version: Option<String>) {
         let process = &*PROCESS;
         if process.slot.get().is_some() {
             return;

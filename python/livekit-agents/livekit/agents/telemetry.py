@@ -20,8 +20,8 @@ from . import _core
 from ._generated import facades_telemetry as _facades, public_telemetry as _public, semconv
 from ._generated.public_telemetry import *  # noqa: F403
 from ._generated.telemetry import (
+    ProcessAttributes as _ProcessAttributes,
     TelemetryContext as _TelemetryContext,
-    TelemetryProcess as _TelemetryProcess,
 )
 
 __all__: list[str] = []
@@ -35,13 +35,13 @@ async def _shutdown() -> None:
 _provider_adopted = False
 
 
-def _process_fields() -> _TelemetryProcess:
+def _process_fields() -> _ProcessAttributes:
     from .version import __version__
 
     global _process
     if _process.process is not None:
         return _process.process
-    fields = _TelemetryProcess(
+    fields = _ProcessAttributes(
         sdk_version=__version__,
         region=os.getenv("LIVEKIT_REGION_NAME") or None,
         agent_version=os.getenv("LIVEKIT_AGENT_VERSION") or None,

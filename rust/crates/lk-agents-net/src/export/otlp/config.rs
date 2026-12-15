@@ -25,7 +25,7 @@ impl SdkName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub sdk_name: SdkName,
-    pub fields: lk_agents_abi::telemetry::host::TelemetryProcess,
+    pub fields: lk_agents_abi::telemetry::host::ProcessAttributes,
 }
 
 pub use lk_agents_abi::telemetry::host::TelemetryContext;
