@@ -315,10 +315,17 @@ Service.
 
 ## Logs
 
-Each process writes its logs to standard output. The SDK includes `sdk_version` on
-every log record. When set, `LIVEKIT_AGENT_VERSION` and `LIVEKIT_AGENT_DEPLOYMENT`
-supply `agent_version` and `agent_deployment`. Fields in `ctx.log_context_fields`
+Each process writes its logs to standard output. The SDK includes `lk.sdk.version`
+on every log record. It reads `lk.agent_version` from `LIVEKIT_DEPLOYED_AGENT_VERSION`,
+then falls back to `LIVEKIT_AGENT_VERSION`. It reads `lk.deployment_id` from
+`LIVEKIT_AGENT_DEPLOYMENT`. It omits missing values. Fields in `ctx.log_context_fields`
 override these defaults. Fields in `extra` take precedence over both.
+
+Only the SDK sets `lk.thread_id` on structured logs. Cloud metrics use the job's
+resolved thread because the exporter aggregates measurements per job.
+
+The SDK uses `lk.pii.room_name` for the room name unless the application supplies
+its own `room` field. The OS thread ID on shutdown warnings uses `thread_id`.
 
 Every record a job writes
 carries its `room_id`, `job_id` and agent identity. On LiveKit Cloud hosting,

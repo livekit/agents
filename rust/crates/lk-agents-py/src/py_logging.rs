@@ -420,6 +420,8 @@ fn emit(py: Python<'_>, line: &Line) -> PyResult<()> {
         return Ok(());
     }
     let extra = PyDict::new(py);
+    // The drain thread has no caller context. Keep the fields captured on the emitting task.
+    extra.set_item("_lk_native", true)?;
     let mut exc_text = None;
     for (key, value) in &line.key_values {
         match value {

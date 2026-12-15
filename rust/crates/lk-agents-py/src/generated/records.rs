@@ -23154,10 +23154,10 @@ pub mod telemetry {
                     }
                 },
             )?,
-            agent_deployment: crate::py_values::attr_with(
+            deployment_id: crate::py_values::attr_with(
                 obj,
                 "ProcessAttributes",
-                "agent_deployment",
+                "deployment_id",
                 |v| {
                     if v.is_none() {
                         Ok(None)

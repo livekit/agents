@@ -86,7 +86,7 @@ impl Exporter {
         let state = self.shared.state.lock();
         CloudAgent {
             id: state.process.fields.cloud_agent_id.clone(),
-            deployment_id: state.process.fields.agent_deployment.clone(),
+            deployment_id: state.process.fields.deployment_id.clone(),
         }
     }
 

@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 class ProcessAttributes:
     sdk_version: str
     agent_version: str | None = None
-    agent_deployment: str | None = None
+    deployment_id: str | None = None
     region: str | None = None
     cloud_agent_id: str | None = None
 

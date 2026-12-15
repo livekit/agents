@@ -94,7 +94,7 @@ def job_main(args: JobArgs) -> None:
 
         logger.warning(
             f"non-daemon thread `{t.name}` may prevent the process from exiting",
-            extra={"native_thread_id": t.native_id, "thread_name": t.name},
+            extra={"thread_id": t.native_id, "thread_name": t.name},
         )
 
         if frame is not None:
