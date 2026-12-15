@@ -5,15 +5,19 @@ inference STT error surface when called outside a job context.
 from __future__ import annotations
 
 import asyncio
+import multiprocessing as mp
 import os
 import ssl
+import time
+import uuid
 
 import aiohttp
 import certifi
 import pytest
 
-from livekit.agents import inference
+from livekit.agents import JobContext, JobExecutorType, JobProcess, inference, ipc, job
 from livekit.agents.utils import http_context
+from livekit.protocol import agent
 
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
 
@@ -239,3 +243,148 @@ async def test_inference_stt_surfaces_real_error_outside_ctx(
         await stream._task
 
     await stream.aclose()
+
+
+async def _record_requests() -> tuple[asyncio.Server, int, list[str]]:
+    seen: list[str] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        seen.append((await reader.readline()).decode().split()[1])
+        while (await reader.readline()) not in (b"\r\n", b""):
+            pass
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1], seen
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    session = http_context._create_session(
+        f"http://127.0.0.1:{proxy_port}", True, aiohttp.TCPConnector()
+    )
+    try:
+        # the proxy never dials, so the proxied host only has to be a name outside NO_PROXY
+        for host in ("127.0.0.1", "localhost"):
+            url = f"http://{host}:{origin_port}"
+            async with session.get(url + "/get"):
+                pass
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await session.ws_connect(url.replace("http", "ws") + "/ws")
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert at_origin == ["/get", "/ws"]
+    assert [target.partition(f"//localhost:{origin_port}")[2] for target in at_proxy] == [
+        "/get",
+        "/ws",
+    ]
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+async def test_no_proxy_leaves_an_explicit_session_proxy_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    session = http_context._create_session(
+        f"http://127.0.0.1:{proxy_port}", False, aiohttp.TCPConnector()
+    )
+    try:
+        async with session.get(f"http://127.0.0.1:{origin_port}/get"):
+            pass
+    finally:
+        await session.close()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert at_origin == []
+    assert [target.partition(f"//127.0.0.1:{origin_port}")[2] for target in at_proxy] == ["/get"]
+
+
+def _no_initialize(proc: JobProcess) -> None:
+    pass
+
+
+async def _request_three_routes(ctx: JobContext) -> None:
+    origin_port, proxy = ctx.proc.user_arguments
+    session = http_context.http_session()
+    # the proxy never dials, so the proxied host only has to be a name outside NO_PROXY
+    async with session.get(f"http://localhost:{origin_port}/env"):
+        pass
+    origin = f"http://127.0.0.1:{origin_port}"
+    async with session.get(f"{origin}/default"):
+        pass
+    async with session.get(f"{origin}/explicit", proxy=proxy):
+        pass
+    ctx.shutdown("requests sent")
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+@pytest.mark.parametrize("executor_type", [JobExecutorType.PROCESS, JobExecutorType.THREAD])
+async def test_job_session_applies_no_proxy_only_to_the_env_proxy(
+    monkeypatch: pytest.MonkeyPatch, executor_type: JobExecutorType
+) -> None:
+    origin, origin_port, at_origin = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    pool = ipc.proc_pool.ProcPool(
+        initialize_process_fnc=_no_initialize,
+        job_entrypoint_fnc=_request_three_routes,
+        session_end_fnc=None,
+        simulation_end_fnc=None,
+        num_idle_processes=1,
+        job_executor_type=executor_type,
+        initialize_timeout=20.0,
+        close_timeout=20.0,
+        session_end_timeout=300.0,
+        inference_executor=None,
+        memory_warn_mb=0,
+        memory_limit_mb=0,
+        http_proxy=proxy_url,
+        http_proxy_from_env=True,
+        mp_ctx=mp.get_context("spawn"),
+        loop=asyncio.get_running_loop(),
+    )
+
+    @pool.on("process_created")
+    def _on_created(proc: ipc.job_executor.JobExecutor) -> None:
+        proc.user_arguments = (origin_port, proxy_url)
+
+    info = job.RunningJobInfo(
+        job=agent.Job(id=f"fake_job_{uuid.uuid4().hex}", type=agent.JobType.JT_ROOM),
+        url="fake_url",
+        token="fake_token",
+        accept_arguments=job.JobAcceptArguments(name="", identity="", metadata=""),
+        worker_id="fake_id",
+        fake_job=True,
+    )
+    try:
+        await pool.start()
+        await pool.launch_job(info).wait_for_launch()
+        deadline = time.monotonic() + 20
+        while (len(at_origin), len(at_proxy)) != (1, 2) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+    finally:
+        await pool.aclose()
+        for server in (origin, proxy):
+            server.close()
+            await server.wait_closed()
+
+    # the env proxy reaches the job and is skipped for a NO_PROXY host; a request's own proxy is kept
+    assert at_origin == ["/default"]
+    assert [target.split(f":{origin_port}")[1] for target in at_proxy] == ["/env", "/explicit"]
