@@ -58,7 +58,8 @@ class _Turn:
     speaker: str
     start: float  # seconds on the Live-1 session's clock (0 = first audio of the connection)
     end: float
-    continued: bool = False  # continues a long turn already committed in pieces
+    continued: bool = False  # starts where a long turn was split (it continues earlier speech)
+    split: bool = False  # ends where a long turn was split (the same speech goes on)
 
 
 @dataclass
@@ -108,9 +109,11 @@ class DiarizationAdapter(STT):
                 ended, the turn continues, so a sentence with a short pause is transcribed in
                 one piece. Adds up to this much latency per turn.
             min_turn: Turns shorter than this (seconds) are not transcribed.
-            max_turn: Long turns are committed in pieces of about this length (seconds).
-            pad: Seconds of audio added before and after each turn, so words at the edges
-                aren't clipped.
+            max_turn: Long turns are committed in pieces of about this length (seconds),
+                cut without padding so no words are transcribed twice.
+            pad: Seconds of audio added where a speaker starts and stops, so words at the
+                edges aren't clipped. Other speakers' audio in it is silenced; a turn waits
+                at least this long after it ends, for Live-1 to report who spoke there.
             max_concurrent: How many turns are transcribed at once. Keeps streaming STTs
                 under a provider's limit on concurrent connections.
             heartbeat_interval: How often (milliseconds) Live-1 confirms its progress, from 200
@@ -399,13 +402,18 @@ class DiarizationStream(RecognizeStream):
                 confirmed = data.get("last_predicted_timestamp")  # no earlier events will come
                 if confirmed is None:
                     continue
+                # commit an ended turn once the speaker didn't resume and Live-1 has reported
+                # everyone who spoke in its padding, so their audio can be left out of it
+                hold = max(self._adapter._merge_gap, self._adapter._pad)
                 for speaker, turn in list(self._ended.items()):
-                    if confirmed - turn.end > self._adapter._merge_gap:  # the speaker didn't resume
+                    if confirmed - turn.end > hold:
                         self._turns.put_nowait(self._ended.pop(speaker))
                 for speaker, start in list(self._open.items()):
                     if confirmed - start >= self._adapter._max_turn:  # commit long turns in pieces
                         continued = speaker in self._continued
-                        self._turns.put_nowait(_Turn(speaker, start, confirmed, continued))
+                        self._turns.put_nowait(
+                            _Turn(speaker, start, confirmed, continued, split=True)
+                        )
                         self._open[speaker] = confirmed
                         self._continued.add(speaker)
                 # forget speech older than the audio kept, but keep the segments a held or open
@@ -454,10 +462,12 @@ class DiarizationStream(RecognizeStream):
         # the last piece of a long turn is kept however short: it ends speech already under way
         if turn.end - turn.start < self._adapter._min_turn and not turn.continued:
             return None
+        # pad only where the speaker starts or stops: at a split the speech goes on, so padding
+        # there would transcribe words twice, and reach past what Live-1 has confirmed
         pad = self._adapter._pad
         origin = self._session_start - self._audio_start  # buffer index of the session's 0 s
-        first = max(int((turn.start - pad) * SAMPLE_RATE) + origin, 0)
-        last = int((turn.end + pad) * SAMPLE_RATE) + origin
+        first = max(int((turn.start - (0.0 if turn.continued else pad)) * SAMPLE_RATE) + origin, 0)
+        last = int((turn.end + (0.0 if turn.split else pad)) * SAMPLE_RATE) + origin
         if last <= first:
             return None
         samples = self._audio[first:last].copy()  # copied now: the buffer keeps moving

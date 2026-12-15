@@ -388,6 +388,22 @@ async def test_the_short_end_of_a_long_turn_is_transcribed(http: aiohttp.ClientS
     assert finals[1].end_time - finals[1].start_time < 0.3
 
 
+async def test_the_pieces_of_a_long_turn_do_not_overlap(http: aiohttp.ClientSession) -> None:
+    # Padded only where the speaker starts and stops: 0-1.75 s once, split in two pieces.
+    live1 = FakeLive1([("SPEAKER_00", 0.2, 1.5)])
+    finals = await transcribe(live1, http, wrapped=SpokenSTT(), seconds=2.5, max_turn=1.0, pad=0.25)
+    assert len(finals) == 2
+    assert sum(float(f.text) for f in finals) == pytest.approx(1.75, abs=0.02)
+
+
+async def test_a_speaker_starting_after_a_split_is_left_out(http: aiohttp.ClientSession) -> None:
+    # Ana's turn is split at 1.3 s, before Live-1 has reported Ben, who starts at 1.35 s.
+    live1 = FakeLive1([("ANA", 0.2, 1.32), ("BEN", 1.35, 2.5)])
+    finals = await transcribe(live1, http, wrapped=SpokenSTT(), seconds=3.5, max_turn=1.0, pad=0.25)
+    ana = sum(float(f.text) for f in finals if f.speaker_id == "ANA")
+    assert ana == pytest.approx(1.35, abs=0.02)  # 0-1.35 s: her speech and the gap before Ben
+
+
 async def test_keepalive_silence_is_left_out_of_transcript_times(
     http: aiohttp.ClientSession,
 ) -> None:
