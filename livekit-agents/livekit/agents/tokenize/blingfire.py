@@ -58,8 +58,8 @@ def _joins_next_sentence(text: str, end: int, retain_format: bool) -> bool:
         return True
     # only whitespace follows. With retain_format it would come out as a token of its
     # own, and a stream commits the sentence before it as soon as a second token exists,
-    # so keep the whitespace in the sentence. Without retain_format it is dropped, and
-    # keeping the boundary sends the sentence through the newline normalization below
+    # so keep the whitespace in the sentence. Without retain_format it is dropped either
+    # way, so the boundary is kept
     return retain_format
 
 

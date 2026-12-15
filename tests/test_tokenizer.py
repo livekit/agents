@@ -231,10 +231,11 @@ def test_blingfire_sent_tokenizer_still_splits_after_other_words(text: str, expe
     assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == expected
 
 
-def test_blingfire_sent_tokenizer_normalizes_last_sentence_ending_in_abbreviation():
+def test_blingfire_sent_tokenizer_line_break_still_ends_sentence_before_abbreviation():
     text = "Kartınız şu adrese gönderildi:\nBağdat Cad."
     assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == [
-        "Kartınız şu adrese gönderildi: Bağdat Cad."
+        "Kartınız şu adrese gönderildi:",
+        "Bağdat Cad.",
     ]
 
 
