@@ -423,6 +423,7 @@ impl Inner {
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
+            call.span.cx().attribution(),
             continuing,
             streaming.then_some(sender.clone()),
         ));

@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use crate::signal;
 use cloud::PostError;
 pub use config::{
-    AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, SdkName, Target, TelemetryContext,
+    AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, SdkName, SessionIdentity, Target,
     Temporality, framework_resource,
 };
 pub use destination::Limits;
@@ -85,8 +85,8 @@ impl Exporter {
     pub fn cloud_agent(&self) -> CloudAgent {
         let state = self.shared.state.lock();
         CloudAgent {
-            id: state.process.fields.cloud_agent_id.clone(),
-            deployment_id: state.process.fields.deployment_id.clone(),
+            id: state.process.cloud_agent_id.clone(),
+            deployment_id: state.process.deployment_id.clone(),
         }
     }
 
@@ -104,12 +104,9 @@ impl Exporter {
 
     /// A job started: its identity stamps its records, and Cloud holds its spans until
     /// [`Exporter::register_job`].
-    pub fn open_job(&self, key: JobKey, identity: TelemetryContext) -> Arc<TelemetryContext> {
+    pub fn open_job(&self, key: JobKey, identity: SessionIdentity) {
         let now = self.shared.wall_nanos();
-        let mut state = self.shared.state.lock();
-        let identity = Arc::new(identity);
-        state.open_job(key, identity.clone(), now);
-        identity
+        self.shared.state.lock().open_job(key, identity, now);
     }
 
     /// The job's Cloud recording decision: held spans are released or dropped with it.
@@ -277,7 +274,7 @@ impl Shared {
 /// the job's identity stamp, and the signal it is posted as.
 fn cloud_request(
     process: &ProcessIdentity,
-    identity: &TelemetryContext,
+    identity: &SessionIdentity,
     recording: &CloudRecording,
     metadata: &KeyValues,
     payload: Cloud,

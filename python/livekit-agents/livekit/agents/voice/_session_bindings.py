@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import dataclasses
 import functools
 import weakref
 from collections import deque
@@ -412,7 +411,7 @@ class SessionHost:
             session._store = ContextStore(activation=storage.activation, scope_id=storage.scope_id)
 
         if resolved := session._store._activation.resolved_thread_id:
-            self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
+            self.telemetry = self.telemetry.with_thread(resolved)
         hooks = session._hooks = _AgentHooks(session)
         frame = session._frame(agent)
         model = _VoiceBinding(session, agent).llm

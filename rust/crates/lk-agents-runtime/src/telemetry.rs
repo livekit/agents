@@ -82,10 +82,8 @@ struct Process {
     sessions: Mutex<BTreeMap<u64, Stalled>>,
 }
 
-/// A running session as a stall reaches it: its job, its `agent_session` and its loop.
 struct Stalled {
-    job: Option<JobKey>,
-    session: SpanContext,
+    session: Cx,
     notify: Arc<dyn Fn(Duration) + Send + Sync>,
 }
 
@@ -98,16 +96,11 @@ impl Drop for StallWatch {
     }
 }
 
-/// `session` (its `agent_session`) hears of every stall of `job`'s loop through `notify`, until
-/// the returned watch drops.
-pub(crate) fn watch_stalls(
-    job: Option<JobKey>,
-    session: SpanContext,
-    notify: Arc<dyn Fn(Duration) + Send + Sync>,
-) -> StallWatch {
+/// Notify this session of stalls on its job's loop until the watch drops.
+pub(crate) fn watch_stalls(session: Cx, notify: Arc<dyn Fn(Duration) + Send + Sync>) -> StallWatch {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    PROCESS.sessions.lock().insert(id, Stalled { job, session, notify });
+    PROCESS.sessions.lock().insert(id, Stalled { session, notify });
     StallWatch(id)
 }
 
@@ -174,7 +167,47 @@ fn env_app() -> Option<AppConfig> {
 pub struct Telemetry;
 
 impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
-    fn _core_telemetry_install(fields: host::ProcessAttributes, python_version: Option<String>) {
+    type Attribution = lk_agents_net::export::host::HostAttribution;
+
+    fn _core_conversation_keys() -> Vec<String> {
+        lk_agents_abi::telemetry::spans::common::ConversationAttributes::KEYS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect()
+    }
+
+    fn _core_process_fields(sdk_version: String) -> host::ProcessFields {
+        use lk_agents_abi::telemetry::semconv::protocol;
+        let env = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let deployment_id = env("LIVEKIT_AGENT_DEPLOYMENT");
+        let mut log_fields =
+            BTreeMap::from([(protocol::LK_SDK_VERSION.into(), sdk_version.clone())]);
+        for (key, value) in [
+            (log_keys::REGION, env("LIVEKIT_REGION_NAME")),
+            (
+                log_keys::AGENT_VERSION,
+                env("LIVEKIT_DEPLOYED_AGENT_VERSION").or_else(|| env("LIVEKIT_AGENT_VERSION")),
+            ),
+            (log_keys::DEPLOYMENT_ID, deployment_id.clone()),
+        ] {
+            if let Some(value) = value {
+                log_fields.insert(key.into(), value);
+            }
+        }
+        host::ProcessFields {
+            sdk_version,
+            cloud_agent_id: env("LIVEKIT_AGENT_ID"),
+            deployment_id,
+            log_fields,
+        }
+    }
+
+    fn _core_telemetry_install(
+        sdk_version: String,
+        cloud_agent_id: Option<String>,
+        deployment_id: Option<String>,
+        python_version: Option<String>,
+    ) {
         let process = &*PROCESS;
         if process.slot.get().is_some() {
             return;
@@ -186,11 +219,16 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
             }
         };
         productstats::install(|| {
-            let resource = productstats::resource(&fields.sdk_version, python_version.as_deref());
+            let resource = productstats::resource(&sdk_version, python_version.as_deref());
             ProductStats::start(&*spawner, crate::process::host_clock(), resource)
         });
         let exporter = process.slot.install(|| {
-            let identity = ProcessIdentity { sdk_name: SdkName::Python, fields };
+            let identity = ProcessIdentity {
+                sdk_name: SdkName::Python,
+                sdk_version,
+                cloud_agent_id,
+                deployment_id,
+            };
             Exporter::start(&*spawner, crate::process::host_clock(), identity, Limits::default())
         });
         exporter.configure_app(process.app.lock().clone().or_else(env_app));
@@ -235,8 +273,8 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
         Ok(())
     }
 
-    fn _core_telemetry_export(span: EndedSpan, telemetry: Option<host::TelemetryContext>) {
-        lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, telemetry);
+    fn _core_telemetry_export(span: EndedSpan, attribution: Option<Arc<Self::Attribution>>) {
+        lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, attribution);
     }
 
     fn _core_set_capture_content(enabled: bool) {
@@ -253,7 +291,7 @@ pub struct LoopStall {
     pub duration: Duration,
     /// The span current when the loop's watch opened.
     pub parent: Option<SpanContext>,
-    pub job: Option<String>,
+    pub attribution: Attribution,
     /// The loop thread's deepest frames, where they could be read.
     pub stack: Option<Vec<lk_agents_abi::telemetry::record::StackFrame>>,
     /// The file being imported during the stall.
@@ -265,27 +303,33 @@ pub struct LoopStall {
 /// Records `stall`: the job's sessions count it, and its span goes under the first one's
 /// `agent_session`, else under the watch's parent.
 pub fn loop_stalled(stall: LoopStall) {
-    let job = stall.job.map(JobKey);
+    let job = stall.attribution.job.as_deref();
     let sessions: Vec<_> = (PROCESS.sessions.lock().values())
-        .filter(|s| s.job == job)
-        .map(|s| (s.session, s.notify.clone()))
+        .filter(|s| s.session.job() == job)
+        .map(|s| (s.session.clone(), s.notify.clone()))
         .collect();
-    let cx = PROCESS.tracer.root().continuing(stall.parent).with_job(job);
     let cx = match sessions.first() {
-        Some((session, _)) => cx.under::<AgentSession>(*session),
-        None => cx,
+        Some((session, _)) => session.clone(),
+        None => PROCESS
+            .tracer
+            .root()
+            .continuing(stall.parent)
+            .with_job(job.cloned())
+            .with_attribution(stall.attribution),
     };
     for (_, notify) in &sessions {
         notify(stall.duration);
     }
-    event_loop_blocked(
-        &cx,
-        &PROCESS.blocked,
-        stall.duration,
-        stall.stack,
-        stall.import,
-        stall.state,
-    );
+    logs::with(cx.attribution(), || {
+        event_loop_blocked(
+            &cx,
+            &PROCESS.blocked,
+            stall.duration,
+            stall.stack,
+            stall.import,
+            stall.state,
+        );
+    });
 }
 
 /// One tool call's span, opened under `cx` (its `agent_turn` or `agent_run`).

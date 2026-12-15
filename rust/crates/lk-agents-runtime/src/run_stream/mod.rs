@@ -89,7 +89,8 @@ impl RunStream {
         let input = resources.attribution().map_err(|error| Invalid(error.to_string())).and_then(
             |identity| {
                 // A text run inherits attribution without enrolling the run in job recording.
-                let cx = self.0.env.tracer.root().with_attribution(identity.clone()).with_job(None);
+                let cx = self.0.env.tracer.root().with_attribution(identity.clone());
+                self.0.tasks.bind_owner(identity.clone());
                 crate::telemetry::logs::with(identity, || build(cx))
             },
         );
@@ -111,10 +112,6 @@ impl RunStream {
 }
 
 impl Inner {
-    fn attribution(&self) -> crate::telemetry::Attribution {
-        self.resources.get().and_then(|r| r.attribution().ok()).unwrap_or_default()
-    }
-
     fn fail_outputs(&self) {
         let pending = std::mem::take(&mut *self.exact_outputs.lock());
         for (_, done) in pending {
@@ -176,12 +173,7 @@ impl Inner {
             drop(retired);
             inner.policy.lock().settled();
         };
-        self.tasks.spawn_settling(
-            &**spawner,
-            "run stream settlement",
-            settle,
-            crate::telemetry::logs::scope(self.attribution(), settlement),
-        );
+        self.tasks.spawn_settling(&**spawner, "run stream settlement", settle, settlement);
     }
     async fn settled(&self) -> Outcome {
         // Ended unset: the settlement was dropped before it recorded an outcome.
@@ -195,6 +187,15 @@ impl Inner {
         }
     }
     async fn pull(
+        self: &Arc<Self>,
+        consumer: u64,
+        cursor_closed: Option<&CancellationToken>,
+    ) -> Result<Option<Item>, StreamError> {
+        crate::telemetry::logs::scope(self.tasks.attribution(), self.read(consumer, cursor_closed))
+            .await
+    }
+
+    async fn read(
         self: &Arc<Self>,
         consumer: u64,
         cursor_closed: Option<&CancellationToken>,
@@ -257,10 +258,7 @@ impl Inner {
                     }
                 }
                 Ok(Some(Message::Incomplete(pending))) => {
-                    crate::telemetry::logs::with(
-                        self.attribution(),
-                        || log::error!(target: lk_agents_abi::LOG_TARGET, "the run's cleanup missed its deadline: {pending:?}"),
-                    );
+                    log::error!(target: lk_agents_abi::LOG_TARGET, "the run's cleanup missed its deadline: {pending:?}");
                 }
                 other => {
                     drop(input);
@@ -370,7 +368,7 @@ impl stream::RunStream for RunStream {
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
         let closing = <Self as stream::RunStream>::aclose(self);
-        Box::pin(crate::telemetry::logs::scope(self.0.attribution(), async move {
+        Box::pin(crate::telemetry::logs::scope(self.0.tasks.attribution(), async move {
             if let Err(error) = closing.await {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed stream could not close: {error}");
             }

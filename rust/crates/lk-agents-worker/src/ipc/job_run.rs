@@ -302,6 +302,13 @@ impl Inner {
             telemetry::start(&self.tracer.root(), telemetry::JobEntrypoint::default())
         });
         let _ = self.entry.set(span.cx().clone());
+        lk_agents_net::task::logs::scope(span.cx().attribution(), self.run_job(span)).await
+    }
+
+    async fn run_job(
+        self: Arc<Self>,
+        span: telemetry::ScopedSpan<telemetry::JobEntrypoint>,
+    ) -> Result<(), WorkerError> {
         let tokens = self.keep_tokens_current().await;
         let result = self.clone().run_traced(&span).await;
         let failure = match &result {

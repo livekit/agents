@@ -23,31 +23,14 @@ if TYPE_CHECKING:
     from .usage import Usage
 
 
-@dataclass(frozen=True, kw_only=True, slots=True)
-class ProcessAttributes:
+@dataclass(kw_only=True, slots=True)
+class ProcessFields:
+    """Process fields captured before either logging or the exporter starts."""
+
     sdk_version: str
-    agent_version: str | None = None
-    deployment_id: str | None = None
-    region: str | None = None
-    cloud_agent_id: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class JobAttributes:
-    job_id: str
-    room_id: str | None = None
-    room_name: str | None = None
-    agent_name: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class TelemetryContext:
-    """Inherited fields for one operation. A run can override its thread or channel independently."""
-
-    process: ProcessAttributes | None = None
-    job: JobAttributes | None = None
-    thread: str | None = None
-    """The thread returned by storage, never a requested ID."""
+    cloud_agent_id: str | None
+    deployment_id: str | None
+    log_fields: dict[str, str]
 
 
 EndedSpan: TypeAlias = "_HostEndedSpan"

@@ -3,6 +3,11 @@ use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_net::outbox::outbox;
 
+fn publisher(sender: Sender) -> Publisher {
+    let cx = telemetry::Cx::NONE.with_thread(Some("AT_resolved"));
+    Publisher::new(JsonRpcId::Number(1), "trip".into(), cx.attribution(), None, Some(sender))
+}
+
 fn task() -> TaskRow {
     TaskRow {
         task_id: "task".into(),
@@ -29,7 +34,7 @@ fn exact() -> ChatMessage {
 #[tokio::test]
 async fn exact_handoff_keeps_the_source_identity_and_working_state() {
     let (sender, mut receiver) = outbox(8);
-    let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
+    let publisher = publisher(sender);
     publisher.accepted(&task()).await;
     receiver.recv().await.unwrap().unwrap();
     publisher.exact("task", &exact()).await.unwrap();
@@ -40,6 +45,7 @@ async fn exact_handoff_keeps_the_source_identity_and_working_state() {
     else {
         panic!("exact output must remain an SDK Working status update")
     };
+    assert_eq!(envelope["result"]["statusUpdate"]["contextId"], "trip");
     assert_eq!(update.status.state, a2a::TaskState::Working);
     let message = update.status.message.unwrap();
     assert_eq!(message.message_id, exact().id);
@@ -54,7 +60,7 @@ async fn exact_handoff_keeps_the_source_identity_and_working_state() {
 async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
     for slow in [false, true] {
         let (sender, mut receiver) = outbox(2);
-        let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
+        let publisher = publisher(sender);
         publisher.accepted(&task()).await;
         if !slow {
             receiver.close();

@@ -18,11 +18,13 @@ struct RoutedHost {
 impl TurnHost for RoutedHost {
     fn handle<'a>(
         &'a self,
-        _cx: &lk_agents_abi::telemetry::Cx,
+        cx: &lk_agents_abi::telemetry::Cx,
         ctx: &'a TurnContext,
         _turn: Arc<dyn HandlerPort>,
         _cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<HandlerOutput, ProviderError>> {
+        assert_eq!(cx.thread(), Some(ctx.thread_id.as_str()));
+        assert!(cx.job().is_none());
         Box::pin(async move {
             assert_eq!(ctx.caller_history.is_some(), self.label == "beta");
             self.calls.lock().push(self.label.into());

@@ -11,12 +11,12 @@ pub struct SessionIdentity {
     #[attr(protocol::LK_ROOM_ID)]
     pub lk_room_id: Option<String>,
     /// The room session id: Cloud's ingest, session view and Agent Insights find a job by it.
-    #[attr("room_id")]
+    #[attr(log_keys::ROOM_ID)]
     pub room_id: Option<String>,
     #[attr(protocol::LK_JOB_ID)]
     pub lk_job_id: Option<String>,
     /// The job id: Cloud's consumers find a job's records by it.
-    #[attr("job_id")]
+    #[attr(log_keys::JOB_ID)]
     pub job_id: Option<String>,
     #[attr(protocol::LK_PII_ROOM_NAME)]
     pub room_name: Option<Content<String>>,
@@ -26,7 +26,7 @@ pub struct SessionIdentity {
     #[attr("lk.cloud_agent_id")]
     pub cloud_agent_id: Option<String>,
     /// LiveKit Cloud deployment id.
-    #[attr("lk.deployment_id")]
+    #[attr(log_keys::DEPLOYMENT_ID)]
     pub deployment_id: Option<String>,
 }
 
@@ -34,14 +34,17 @@ pub struct SessionIdentity {
 #[derive(Attrs)]
 pub struct ConversationAttributes {
     /// The conversation thread ID, when the call or text run has a thread.
-    #[attr("lk.thread_id")]
+    #[attr(log_keys::THREAD_ID)]
     pub lk_thread_id: Option<String>,
 }
 
 impl ConversationAttributes {
+    /// SDK-owned fields shared by structured logs and OTLP.
+    pub const KEYS: &'static [&'static str] = &[log_keys::THREAD_ID];
+
     pub fn is_key(key: &str) -> bool {
-        // Block the unqualified spelling too so metadata cannot add a second ID.
-        matches!(key, log_keys::THREAD_ID | "thread_id")
+        // Only OTLP reserves the bare spelling. Stdout uses it for the OS thread.
+        key == "thread_id" || Self::KEYS.contains(&key)
     }
 
     pub fn voice(thread: Option<&str>) -> Self {
@@ -195,6 +198,11 @@ pub const GENAI_CONTENT: &[&str] = &[
 /// Keys of process log lines and session diagnostics. Logs never reach OTLP; the hosted log
 /// sidecar redacts content keys by their `lk.pii.` prefix.
 pub mod log_keys {
+    pub const DEPLOYMENT_ID: &str = "lk.deployment_id";
+    pub const AGENT_VERSION: &str = "lk.agent_version";
+    pub const REGION: &str = "region";
+    pub const ROOM_ID: &str = "room_id";
+    pub const JOB_ID: &str = "job_id";
     pub const THREAD_ID: &str = "lk.thread_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";

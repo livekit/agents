@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import dataclasses
-import os
 import platform
 import threading
 import traceback
@@ -19,10 +17,7 @@ from opentelemetry.util._decorator import _agnosticcontextmanager
 from . import _core
 from ._generated import facades_telemetry as _facades, public_telemetry as _public, semconv
 from ._generated.public_telemetry import *  # noqa: F403
-from ._generated.telemetry import (
-    ProcessAttributes as _ProcessAttributes,
-    TelemetryContext as _TelemetryContext,
-)
+from ._generated.telemetry import ProcessFields as _ProcessFields
 
 __all__: list[str] = []
 __all__ += _public.__all__
@@ -33,31 +28,29 @@ async def _shutdown() -> None:
 
 
 _provider_adopted = False
+_fields: _ProcessFields | None = None
+_fields_lock = threading.Lock()
 
 
-def _process_fields() -> _ProcessAttributes:
+def _process_fields() -> _ProcessFields:
     from .version import __version__
 
-    global _process
-    if _process.process is not None:
-        return _process.process
-    fields = _ProcessAttributes(
-        sdk_version=__version__,
-        region=os.getenv("LIVEKIT_REGION_NAME") or None,
-        agent_version=os.getenv("LIVEKIT_DEPLOYED_AGENT_VERSION")
-        or os.getenv("LIVEKIT_AGENT_VERSION")
-        or None,
-        deployment_id=os.getenv("LIVEKIT_AGENT_DEPLOYMENT") or None,
-        cloud_agent_id=os.getenv("LIVEKIT_AGENT_ID") or None,
-    )
-    _process = _TelemetryContext(process=fields)
-    return fields
+    global _fields
+    with _fields_lock:
+        if _fields is None:
+            _fields = _core._core_process_fields(__version__)
+        return _fields
 
 
 def _install() -> None:
     global _provider_adopted
     fields = _process_fields()
-    _core._core_telemetry_install(fields, python_version=platform.python_version())
+    _core._core_telemetry_install(
+        fields.sdk_version,
+        cloud_agent_id=fields.cloud_agent_id,
+        deployment_id=fields.deployment_id,
+        python_version=platform.python_version(),
+    )
     if _provider_adopted:
         return
     _provider_adopted = True
@@ -75,7 +68,7 @@ class _LoopMonitor:
         self._handle: asyncio.TimerHandle | None = None
         self._watch: _core._core_LoopWatch | None = None
 
-    def start(self, job: str | None, *, whole_process: bool) -> None:
+    def start(self, job: _core._core_Attribution, *, whole_process: bool) -> None:
         # whole_process: this job owns the process, so its profile includes the other threads.
         self._watch = _core._core_LoopWatch(
             threading.get_native_id(), parent=_current(), job=job, whole_process=whole_process
@@ -109,10 +102,32 @@ def _current() -> SpanContext:
     return trace.get_current_span().get_span_context()
 
 
-# Logging and the exporter share the environment from the first setup.
-_process = _TelemetryContext()
+class _TelemetryContext:
+    """Materialize the native fields once per binding, outside the logging filters."""
+
+    __slots__ = ("_last_job", "log_fields", "native")
+
+    def __init__(self, native: _core._core_Attribution) -> None:
+        self.native = native
+        self.log_fields = native.log_fields
+        self._last_job: tuple[_core._core_Attribution, _TelemetryContext | None] | None = None
+
+    def for_active_job(self, job: _TelemetryContext) -> _TelemetryContext:
+        # A binding can outlive its job. Cache one lookup across filters and handlers.
+        cached = self._last_job
+        if cached is not None and cached[0] is job.native:
+            return cached[1] or self
+        rebound = None
+        if not self.native.same_job(job.native):
+            rebound = _TelemetryContext(self.native.with_job_from(job.native))
+        self._last_job = (job.native, rebound)
+        return rebound or self
+
+    def with_thread(self, thread: str) -> _TelemetryContext:
+        return _TelemetryContext(self.native.with_thread(thread))
 
 
+_process: _TelemetryContext = _TelemetryContext(_core._core_Attribution())
 _starting = contextvars.ContextVar[_TelemetryContext | None]("starting_job", default=None)
 
 
@@ -136,7 +151,11 @@ def _job_context() -> _TelemetryContext:
     return job._telemetry if job is not None else _starting.get() or _process
 
 
-def _current_context() -> _TelemetryContext:
+def _current_context() -> _core._core_Attribution:
+    return _active_context().native
+
+
+def _active_context() -> _TelemetryContext:
     """The snapshot owned by the active run, voice session, request or job."""
     from .voice import _BindingContextVar, _VoiceBinding
     from .voice.agent_run import _run_hooks
@@ -155,10 +174,7 @@ def _current_context() -> _TelemetryContext:
         hooks = _run_hooks.get()
         context = hooks.telemetry if hooks is not None else job
 
-    # A callback can keep its binding after leaving the job that created it.
-    if context.job is not job.job:
-        return dataclasses.replace(context, process=job.process, job=job.job)
-    return context
+    return context if context is job else context.for_active_job(job)
 
 
 class _Span(_facades._Span):
@@ -199,13 +215,14 @@ class _Tracer(trace.Tracer):
         record_exception: bool = True,
         set_status_on_exception: bool = True,
     ) -> trace.Span:
+        identity = _current_context()
         core = _core.TelemetrySpan(
             name,
             self._scope,
             parent=trace.get_current_span(context).get_span_context(),
             kind=kind,
             start_time=start_time,
-            telemetry=_current_context(),
+            attribution=identity,
         )
         span = _Span(core)
         if attributes:
@@ -252,14 +269,14 @@ def _bridge() -> Any:
         def __init__(self) -> None:
             # A span can end in another task, after its job or turn has exited.
             self._owners: dict[
-                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], _TelemetryContext]
+                tuple[int, int], tuple[weakref.ReferenceType[trace.Span], _core._core_Attribution]
             ] = {}
 
         def on_start(
             self, span: trace.Span, parent_context: otel_context.Context | None = None
         ) -> None:
             identity = _current_context()
-            if identity != _process:
+            if identity is not _process.native:
                 context = span.get_span_context()
                 key = (context.trace_id, context.span_id)
 
@@ -275,7 +292,8 @@ def _bridge() -> Any:
             if context is None:
                 return
             owner = self._owners.pop((context.trace_id, context.span_id), None)
-            _core._core_telemetry_export(span, telemetry=owner[1] if owner is not None else None)
+            identity = owner[1] if owner is not None else _process.native
+            _core._core_telemetry_export(span, attribution=identity)
 
         def shutdown(self) -> None:
             self._owners.clear()

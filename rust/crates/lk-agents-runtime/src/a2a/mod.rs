@@ -255,6 +255,7 @@ impl Turn {
         self.publisher = Some(Arc::new(door::stream::Publisher::new(
             request_id,
             self.thread.id().to_owned(),
+            self.attribution(),
             None,
             Some(sender),
         )));
@@ -318,8 +319,7 @@ impl Turn {
             submitted: None,
             spawner,
         };
-        let identity = telemetry::Cx::NONE.with_thread(Some(self.thread.id())).attribution();
-        telemetry::logs::scope(identity, async {
+        telemetry::logs::scope(self.attribution(), async {
             let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
             loop {
                 match effects.pop() {
@@ -616,7 +616,7 @@ impl Turn {
         if let Some(lease) = &lease {
             lease.check()?;
         }
-        let cx = telemetry::Cx::NONE.continuing(self.span);
+        let cx = telemetry::Cx::NONE.continuing(self.span).with_attribution(self.attribution());
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
         call.handlers.insert(
@@ -725,6 +725,10 @@ impl Turn {
                 }
             }
         }
+    }
+
+    fn attribution(&self) -> telemetry::Attribution {
+        telemetry::Cx::NONE.with_thread(Some(self.thread.id())).attribution()
     }
 
     fn handler_output(

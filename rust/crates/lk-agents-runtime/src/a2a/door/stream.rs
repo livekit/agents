@@ -6,6 +6,7 @@ use lk_agents_core::a2a::wire::{self, Delivery, Publication};
 use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
 
+use crate::telemetry;
 use lk_agents_net::clock::unix_now_ms;
 use lk_agents_storage::shortuuid;
 
@@ -15,6 +16,7 @@ pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
 pub struct Publisher {
     request_id: JsonRpcId,
     context: String,
+    attribution: telemetry::Attribution,
     /// The task a continuation names, announced in place of its receipt.
     continuing: Option<String>,
     state: Mutex<(Publication, Option<Sender>)>,
@@ -24,17 +26,22 @@ impl Publisher {
     pub fn new(
         request_id: JsonRpcId,
         context: String,
+        attribution: telemetry::Attribution,
         continuing: Option<String>,
         sender: Option<Sender>,
     ) -> Self {
         let publication = Publication::new(shortuuid("art_"));
-        Self { request_id, context, continuing, state: Mutex::new((publication, sender)) }
+        Self {
+            request_id,
+            context,
+            attribution,
+            continuing,
+            state: Mutex::new((publication, sender)),
+        }
     }
 
     async fn emit(&self, events: Vec<StreamResponse>, task_id: &str) {
-        let identity =
-            crate::telemetry::Cx::NONE.with_thread(Some(self.context.as_str())).attribution();
-        crate::telemetry::logs::scope(identity, self.deliver(events, task_id)).await;
+        telemetry::logs::scope(self.attribution.clone(), self.deliver(events, task_id)).await;
     }
 
     async fn deliver(&self, events: Vec<StreamResponse>, task_id: &str) {

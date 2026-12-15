@@ -70,6 +70,41 @@ async def test_job_logs_carry_only_the_resolved_thread(
     assert "AT_stale" not in output.getvalue()
 
 
+def test_reused_job_id_does_not_reuse_dispatch_fields() -> None:
+    root = _core._core_Attribution()
+    first = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="first")), "v")
+    second = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="second")), "v")
+    run = first.with_thread("AT_run")
+    assert run.with_thread(None).thread == "AT_run"
+    assert run.with_thread("").thread == "AT_run"
+    assert run.same_job(first)
+    assert not run.same_job(second)
+    rebound = run.with_job_from(second)
+    assert rebound.log_fields["lk.pii.room_name"] == "second"
+    assert rebound.thread == "AT_run"
+    assert run.log_fields["lk.pii.room_name"] == "first"
+    assert "lk.thread_id" not in second.log_fields
+
+
+async def test_report_uses_dispatch_fields_after_the_job_changes(run_job: RunJob) -> None:
+    async def entrypoint(ctx: JobContext) -> None:
+        ctx.job.room.sid = "RM_changed"
+        ctx.job.room.name = "changed"
+        ctx.job.agent_name = "changed"
+        report = ctx._report_job
+        assert (report.room_id, report.room, report.agent_name) == ("RM_original", "room", "desk")
+        ctx.shutdown("done")
+
+    await run_job(
+        entrypoint,
+        agent.Job(
+            id="AJ_report",
+            room=models.Room(sid="RM_original", name="room"),
+            agent_name="desk",
+        ),
+    )
+
+
 async def test_job_version_fields_override_defaults_but_preserve_extra(
     run_job: RunJob, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -79,7 +114,7 @@ async def test_job_version_fields_override_defaults_but_preserve_extra(
     monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
     from livekit.agents import telemetry
 
-    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.setattr(telemetry, "_fields", None)
     monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
     monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
     logger = logging.getLogger("test.versions")
@@ -299,8 +334,9 @@ async def test_inference_headers_name_the_room_and_job_but_no_unconnected_partic
     assert "X-LiveKit-Agent-ID" not in headers
 
 
+@pytest.mark.parametrize("resolved", [True, False])
 async def test_an_entrypoint_failure_is_logged_with_its_exception(
-    run_job: RunJob, caplog: pytest.LogCaptureFixture
+    run_job: RunJob, caplog: pytest.LogCaptureFixture, thread_storage: Storage, resolved: bool
 ) -> None:
     """An exception escaping the entrypoint is logged with its message.
     https://github.com/livekit/agents/pull/244"""
@@ -308,9 +344,19 @@ async def test_an_entrypoint_failure_is_logged_with_its_exception(
     async def entrypoint(ctx: JobContext) -> None:
         raise RuntimeError("unhandled-entrypoint-regression")
 
-    await run_job(entrypoint, agent.Job(id="AJ_unhandled"), fake_job=False)
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+    job = agent.Job(id="AJ_unhandled", thread_id=thread_id)
+    await run_job(entrypoint, job, storage=thread_storage, fake_job=False)
 
-    assert "unhandled exception while running the job task" in caplog.text
+    record = next(
+        r
+        for r in caplog.records
+        if "unhandled exception while running the job task" in r.getMessage()
+    )
+    assert getattr(record, "job_id", None) == job.id
+    assert getattr(record, "lk.thread_id", None) == (thread_id if resolved else None)
     assert "unhandled-entrypoint-regression" in caplog.text
 
 
