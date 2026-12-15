@@ -1,0 +1,47 @@
+docs/telemetry.md
+  s_506d67733454db::t_2a62c848012530 318-321,324-329
+python/livekit-agents/livekit/agents/_generated/telemetry.py
+  s_506d67733454db::t_78ce20c4f9ace4 30
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_506d67733454db::t_0220b2edc627ad 97
+python/livekit-agents/livekit/agents/job.py
+  s_506d67733454db::t_20a94dd78acc0e 45,168
+python/livekit-agents/livekit/agents/log.py
+  s_506d67733454db::t_97d4f41a23679f 74-76,83-85,91-92,117-123
+python/livekit-agents/livekit/agents/telemetry.py
+  s_506d67733454db::t_6ba7aa4fc5073d 47-50,119-131,146-149
+python/livekit-agents/livekit/agents/voice/agent_run.py
+  s_506d67733454db::t_5aace8a26a371e 167-169,173-175,244-251
+rust/crates/lk-agents-abi/src/telemetry/host.rs
+  s_506d67733454db::t_31b9ee63d6c731 14
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_506d67733454db::t_aa67f540e61196 48
+rust/crates/lk-agents-net/src/export/otlp/mod.rs
+  s_506d67733454db::t_7f2459122c1432 89
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_506d67733454db::t_6692545056660b 23157,23160
+rust/crates/lk-agents-py/src/py_logging.rs
+  s_506d67733454db::t_03a2a1bee84967 423-424
+tests/host/test_callback_contexts.py
+  s_506d67733454db::t_1d3857d9acaef3 1133-1144,1146-1151,1171-1174,1176,1308-1309
+tests/host/test_job_regressions.py
+  s_506d67733454db::t_c762a20505c819 49-50,59,70,83,88,91,101,107-109
+tests/host/test_logging_regressions.py
+  s_506d67733454db::t_378b0323f7fe8d 74,88-92,99-100,103-104,106-107,111-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f401110c246dd4ff4a53c296663ba8ac5ab8f964",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
