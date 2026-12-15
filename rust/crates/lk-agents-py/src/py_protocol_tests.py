@@ -138,6 +138,14 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
                 lambda: presentation_id(app.session) is not None,
                 "the heard question has no receipt",
             )
+            # The session state records the presentation as the core commits the item; the
+            # history is what the session's events delivered, which can arrive a little later.
+            await until(
+                lambda: any(
+                    item.id == presentation_id(app.session) for item in voice.history.items
+                ),
+                "the presented question never reached the history",
+            )
             heard = next(
                 item for item in voice.history.items if item.id == presentation_id(app.session)
             )
