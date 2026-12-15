@@ -21,8 +21,19 @@ STT see it. It runs on CPU inside the agent process. It is an optional extra, so
 use `murf.TTS` never install or load it:
 
 ```bash
+pip install "livekit-agents[murf-bvc]"
+```
+
+or, if you install plugins directly:
+
+```bash
 pip install "livekit-plugins-murf[bvc]"
 ```
+
+Either one also installs Murf TTS, so you don't need `murf` listed separately. In a
+`pyproject.toml` or `requirements.txt`, use the same name, for example
+`livekit-agents[openai,murf-bvc]`. Installing only `livekit-agents[murf]` or `livekit-plugins-murf`
+does not include BVC.
 
 It supports Linux (glibc 2.28+, x86_64 or aarch64) and macOS, and uses the same `MURF_API_KEY`.
 
