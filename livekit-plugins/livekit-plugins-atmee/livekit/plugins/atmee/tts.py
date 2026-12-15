@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-import weakref
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +71,11 @@ _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 _TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
 _DIRECTION = re.compile(r"\[([^\[\]]{1,40})\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+
+
+# Sentence requests in one adapter stream inherit the same playback segment.
+# Standalone synthesize() calls each wait for their own renderer receipt.
+_segment: ContextVar[object | None] = ContextVar("atmee_playback_segment", default=None)
 
 
 class TTS(tts.TTS):
@@ -160,6 +165,12 @@ class TTS(tts.TTS):
     @property
     def avatar_id(self) -> str:
         return self._avatar_id
+
+    def _set_expressive(self, enabled: bool) -> None:
+        # The agent calls this once before opening each adapter stream, including
+        # when expressive mode is off. Keep concurrent generations independent.
+        super()._set_expressive(enabled)
+        _segment.set(object())
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -277,7 +288,6 @@ class _TextSession:
     def __init__(self, voice: TTS) -> None:
         self._voice = voice
         self._replies: dict[str, _Reply] = {}
-        self._last_caller: weakref.ReferenceType[asyncio.Task[Any]] | None = None
         self.deliveries = Deliveries(self._send_now, cancel=self._cancel_delivery)
         avatar = voice._avatar
         self.deliveries.set_receipts(avatar is not None and avatar._plays_voice())
@@ -339,21 +349,18 @@ class _TextSession:
         return self._error is not None and is_final(self._error)
 
     def ensure_started(self) -> None:
-        self._check()
+        if self._error is not None:
+            # The same failure can be raised on many replies.
+            raise self._error.with_traceback(None)
         self._connection.start()
 
-    def open(self, text: str, *, caller: asyncio.Task[Any] | None) -> _Reply:
+    def open(self, text: str) -> _Reply:
         self.ensure_started()
         if len(text) > _MAX_REPLY_CHARS:
             logger.warning("an atmee text reply is longer than a text session takes; cut")
             text = text[:_MAX_REPLY_CHARS]
 
-        # StreamAdapter requests consecutive sentences from the same task. A
-        # different turn may synthesize ahead while the renderer is still playing.
-        offset = 0
-        if caller is not None and self._last_caller and self._last_caller() is caller:
-            offset = self.deliveries.next_sentence()
-        self._last_caller = weakref.ref(caller) if caller is not None else None
+        offset = self.deliveries.next_sentence(_segment.get())
         reply = _Reply(utils.shortuuid("reply_"), text, offset)
         self._replies[reply.reply_id] = reply
         for message in _reply_messages(reply.reply_id, text):
@@ -363,11 +370,6 @@ class _TextSession:
             if (emotion := cue.strip().lower()) in EMOTIONS:
                 self._connection.emotion = emotion
         return reply
-
-    def _check(self) -> None:
-        if self._error is not None:
-            # raised on every reply: without its last traceback, which would keep growing
-            raise self._error.with_traceback(None)
 
     def cancel(self, reply: _Reply) -> None:
         self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
@@ -513,6 +515,7 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
         kind, payload = await reply.queue.get()
         if kind == "start":
             delivery: Delivery = payload
+            delivery.segment = _segment.get()
             base = pushed - delivery.start_sample
         elif kind == "audio":
             delivery, data = payload
@@ -565,7 +568,6 @@ class ChunkedStream(tts.ChunkedStream):
     """Non-streaming synthesis; the whole text is voiced as one reply."""
 
     def __init__(self, *, tts: TTS, input_text: str, conn_options: APIConnectOptions) -> None:
-        self._caller = asyncio.current_task()
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._voice: TTS = tts
 
@@ -579,7 +581,7 @@ class ChunkedStream(tts.ChunkedStream):
         if not self._input_text.strip():
             return  # nothing to voice
         session = self._voice._session()
-        reply = session.open(self._input_text, caller=self._caller)
+        reply = session.open(self._input_text)
         try:
             await _play(session, output_emitter, reply)
         except BaseException:

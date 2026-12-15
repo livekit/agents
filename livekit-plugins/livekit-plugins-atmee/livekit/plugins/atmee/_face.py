@@ -690,6 +690,7 @@ class Delivery:
     receipts: bool = False
     # where it starts in the agent's audio segment, in samples: the renderer's
     # positions count from the segment's start
+    segment: object | None = None
     segment_offset: int = 0
     # with receipts: handed on, and the renderer has not yet said where it stopped
     on_renderer: bool = False
@@ -735,7 +736,10 @@ class Deliveries:
         delivery = self._current
         if receipts or delivery is None or not delivery.receipts:
             return
-        # the renderer went away: what waited for its word is settled
+        self._settle_handed_on(delivery)
+
+    def _settle_handed_on(self, delivery: Delivery) -> None:
+        """Settle a delivery that will have no individual renderer receipt."""
         delivery.receipts = delivery.on_renderer = False
         if delivery.reported:
             return
@@ -868,7 +872,7 @@ class Deliveries:
         if self._current is delivery:
             self._current = None
 
-    def next_sentence(self) -> int:
+    def next_sentence(self, segment: object | None) -> int:
         """Settle a completed sentence and return the next one's offset in the segment.
 
         The server waits for an ack before voicing the next sentence. The renderer
@@ -877,7 +881,9 @@ class Deliveries:
         """
         delivery = self._current
         if (
-            delivery is None
+            segment is None
+            or delivery is None
+            or delivery.segment is not segment
             or not delivery.on_renderer
             or not delivery.ended
             or delivery.clearing
@@ -885,11 +891,7 @@ class Deliveries:
             or delivery.handed_on < delivery.received
         ):
             return 0
-        if not delivery.started:
-            delivery.started = True
-            self._ack(delivery, "started")
-        delivery.on_renderer = False
-        self._finish(delivery, delivery.received, interrupted=False)
+        self._settle_handed_on(delivery)
         return delivery.segment_offset + delivery.received
 
     def segment_started(self) -> None:

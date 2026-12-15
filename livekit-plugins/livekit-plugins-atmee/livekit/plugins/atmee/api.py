@@ -471,13 +471,10 @@ class AtmeeAPI:
                 status = await self.get_avatar_session(info.session_id)
             except AtmeeException as e:
                 # A transient outage can outlast the retries of an individual GET.
-                if isinstance(e, AtmeeConnectionError) or (
-                    isinstance(e, AtmeeStatusError) and e.retryable and 500 <= e.status_code < 600
-                ):
-                    status = {}
-                else:
+                if not (e.retryable and (e.status_code == 0 or 500 <= e.status_code < 600)):
                     error = e
                     break
+                status = {}
             if status.get("avatarJoinedAt"):
                 info.status = "avatar_joined"
                 return

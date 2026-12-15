@@ -460,9 +460,7 @@ class AvatarSession(
         self._playbacks: AgentPlaybacks | None = None
         self._emotion: Emotion | None = None
         self._observed_output: _AvatarAudioOutput | None = None
-        # the agent's atmee TTS of this avatar, and one of another avatar already warned about
         self._voice: TTS | None = None
-        self._mismatched: TTS | None = None
         self._face_stop_logged = False
         # lost with no replacement
         self._avatar_lost = False
@@ -581,36 +579,37 @@ class AvatarSession(
                     "avatar only lip-syncs it and won't receive its expressions"
                 )
             voice = None
-        if voice is (self._voice or self._mismatched):
+        if voice is self._voice:
             return
         if self._voice is not None:
             self._voice._detach(self)
             self._voice = None
-        self._mismatched = None
         if voice is None:
             return
         if voice.avatar_id != self._avatar_id:
-            self._mismatched = voice
             logger.warning(
                 "the agent speaks with the atmee voice of another avatar; this avatar only "
                 "lip-syncs it and won't receive its expressions",
                 extra={"voice_avatar_id": voice.avatar_id, "avatar_id": self._avatar_id},
             )
             return
-        # The matching voice takes over facial prompts and playback receipts.
-        # Stop relaying the old session immediately, even if closing it takes time.
-        if self._face is not None:
-            face, self._face = self._face, None
-            face.relay = None
-            self._playbacks = None
-            self._face_stop_logged = False
-            task = asyncio.create_task(face.aclose())
-            self._closing_faces.add(task)
-            task.add_done_callback(self._closing_faces.discard)
+        self._retire_face()
         self._voice = voice
         voice._attach(self)
         if self._emotion is not None:
             voice._send_event(emotion_event(self._emotion))
+
+    def _retire_face(self) -> None:
+        """Stop render-only prompts and receipts before the matching voice takes over."""
+        if self._face is None:
+            return
+        face, self._face = self._face, None
+        face.relay = None
+        self._playbacks = None
+        self._face_stop_logged = False
+        task = asyncio.create_task(face.aclose())
+        self._closing_faces.add(task)
+        task.add_done_callback(self._closing_faces.discard)
 
     def _on_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
         if ev.item.type == "agent_handoff" and self._agent_session_for_events:

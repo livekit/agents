@@ -1522,9 +1522,10 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
+@pytest.mark.parametrize("expressive", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
-async def test_one_renderer_segment_can_play_two_expressive_sentences(
-    fake: FakeAtmee, interrupted: bool
+async def test_one_renderer_segment_can_play_two_sentences(
+    fake: FakeAtmee, interrupted: bool, expressive: bool
 ) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
@@ -1533,23 +1534,26 @@ async def test_one_renderer_segment_can_play_two_expressive_sentences(
     first = "This is the first sentence."
     second = "Here comes the second sentence."
     playing = asyncio.Event()
+    expected = [f"[warm] {first}", f"[happy] {second}"] if expressive else [first, second]
 
     async def text() -> AsyncIterator[str]:
-        yield f'<expr type="expression" label="warm"/> {first} '
-        yield f'<expression value="happy"/> {second[:-1]}'
+        yield f'<expr type="expression" label="warm"/> {first} ' if expressive else first + " "
+        yield f'<expression value="happy"/> {second[:-1]}' if expressive else second[:-1]
         await playing.wait()  # audio must arrive before the LLM finishes
         yield "."
 
-    async with AgentSession(expressive=True, turn_handling={"turn_detection": None}) as session:
+    async with AgentSession(
+        expressive=expressive, turn_handling={"turn_detection": None}
+    ) as session:
         await session.start(agent)
         frames = Agent.default.tts_node(agent, text(), ModelSettings())
         assert await asyncio.wait_for(anext(frames), 1)
-        assert list(server.texts.values()) == [f"[warm] {first}"]
+        assert list(server.texts.values()) == expected[:1]
         s.avatar._audio_output.emit("playback_started", None)
         playing.set()
         async for _ in frames:
             pass
-        assert list(server.texts.values()) == [f"[warm] {first}", f"[happy] {second}"]
+        assert list(server.texts.values()) == expected
         assert len(fake.calls("POST", SPEECH)) == 1
         assert list(server.playing) == [2]
         _played(s.avatar._audio_output, 0.15 if interrupted else 0.2, interrupted, started=False)
@@ -1652,6 +1656,26 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     await stream.aclose()
 
 
+async def test_direct_syntheses_wait_for_separate_renderer_receipts(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    s = await _started_avatar(fake, voice=voice)
+    await _speak(voice, "First reply.")
+    # The server queues the second request until the first playback finishes.
+    server.hold = True
+    async with voice.synthesize("Second reply.") as second:
+        await _until(lambda: len(server.texts) == 2)
+        assert server.acks == []
+        _played(s.avatar._audio_output, 0.1)
+        await _until(lambda: not server.playing)
+        await server.say("Second reply.", reply_id=list(server.texts)[1])
+        await _heard(second)
+        _played(s.avatar._audio_output, 0.05, interrupted=True)
+        await _until(lambda: not server.playing)
+        assert server.acks[-1]["played_samples"] == 1200
+        assert server.violations == []
+
+
 async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(fake: FakeAtmee) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
@@ -1725,11 +1749,11 @@ async def test_the_face_follows_the_agents_voice_across_handoffs(
     assert avatar._voice is None and mine._avatar is None and "another avatar" in caplog.text
     agent_session.tts = mine
     agent_session.hand_off(NOT_GIVEN)  # back to the session's own voice
-    assert avatar._voice is mine and avatar._mismatched is None
+    assert avatar._voice is mine and mine._avatar is avatar
     agent_session.hand_off(None)  # an agent that speaks with no TTS
     agent_session.tts = None
     agent_session.hand_off(NOT_GIVEN)
-    assert avatar._voice is None and avatar._mismatched is None
+    assert avatar._voice is None and mine._avatar is None
 
 
 async def test_losing_the_face_reserves_no_new_text_session(fake: FakeAtmee) -> None:
@@ -1876,7 +1900,7 @@ async def test_a_refused_session_is_not_reserved_again_and_its_error_does_not_gr
     assert text is not None
     for n in range(3):
         with pytest.raises(APIError) as exc:
-            text.open(f"reply_{n}", caller=None)
+            text.open(f"reply_{n}")
         depths.append(len(traceback.extract_tb(exc.value.__traceback__)))
     assert depths[0] == depths[1] == depths[2]
 
