@@ -315,8 +315,9 @@ async def test_hosted_cleanup_uses_dispatch_only_without_a_session_decision(
     assert (tmp_path / f"job-AJ_test.{expected}.done.log").exists()
 
 
+@pytest.mark.parametrize("redact", [True, False])
 async def test_native_logs_follow_the_emitting_thread_job(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, redact: bool
 ) -> None:
     from unittest.mock import Mock
 
@@ -344,13 +345,20 @@ async def test_native_logs_follow_the_emitting_thread_job(
                 run=run,
                 server_env={},
             )
-            ctx._hosted_output = hosted.thread_job_output(job_id, {}, redaction=False)
+            ctx._hosted_output = hosted.thread_job_output(job_id, {}, redaction=redact)
             ctx._on_setup()
             jobs.append(ctx)
 
         for native, job in [(True, "AJ_b"), (False, "AJ_b"), (True, None)]:
             record = logging.makeLogRecord(
-                {"name": "livekit.agents", "msg": "event", "_lk_native": native, "job_id": job}
+                {
+                    "name": "livekit.agents",
+                    "msg": "job thread exiting",
+                    "_lk_native": native,
+                    "job_id": job,
+                    "lk.pii.room_name": "private-room",
+                    "room_id": "RM_b",
+                }
             )
             assert hosted._not_routed(record) == (not native or job is None)
             router.handle(record)
@@ -364,7 +372,12 @@ async def test_native_logs_follow_the_emitting_thread_job(
             await ctx._on_cleanup()
         router.close()
     assert not (tmp_path / "job-AJ_a.export.done.log").read_bytes()
-    assert json.loads((tmp_path / "job-AJ_b.export.done.log").read_text())["job_id"] == "AJ_b"
+    line = (tmp_path / "job-AJ_b.export.done.log").read_text()
+    fields = json.loads(line)
+    assert fields["job_id"] == "AJ_b"
+    assert fields["room_id"] == "RM_b"
+    assert "room" not in fields
+    assert ("private-room" in line) != redact
     assert hosted._not_routed(logging.makeLogRecord({"_lk_native": True, "job_id": "AJ_b"}))
 
 
