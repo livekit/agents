@@ -1,6 +1,6 @@
 # Telemetry compatibility for Agents 2.0
 
-This snapshot compares `main` at `33a111b14f`, the `v2.0` base from [#9196](https://github.com/livekit/agents/pull/9196) at
+The inventory compares `main` at `33a111b14f`, the `v2.0` base from [#9196](https://github.com/livekit/agents/pull/9196) at
 `3036e2afac`, and the local logging port on that base. It covers the Python SDK,
 its plugins and the shared Rust implementation. It excludes the separate Node.js repository.
 
@@ -15,7 +15,7 @@ its plugins and the shared Rust implementation. It excludes the separate Node.js
 | Token and usage dashboards | Both schemas include the dotted GenAI usage keys. The port restores six flat spellings alongside the dotted keys. `session_close` carries flat `lk.session_usage` JSON rows, including usage received during teardown. | Prefer `gen_ai.usage.{audio,text}.{input,output}_tokens`, `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.reasoning.output_tokens`. Read one spelling per metric. Compare session totals with report usage. |
 | Decision and delegation traces | Only `main` names `decision_model.evaluate`, `decision_fallback_adapter`, `decision_fallback_adapter.recovery` and `delegation`. | Verify feature coverage before treating missing spans as zero calls. A 2.0 `agent_run` is not a proven substitute for `delegation`. |
 | Stall alerts | Duration, severity and stack remain. The 2.0 declaration omits `lk.blocking.cpu_time`, `lk.blocking.gc_time` and `lk.blocking.task`. | Keep the duration threshold independent of optional attribution fields. |
-| Log searches | Exact message matches against `main` increased from 140 to 294 of 1,673 templates. The two versions have different plugin sets and execution paths. | Use [log changes](log_changes.csv) for the local port. Search by logger, severity, job, status and request ID. Retried requests use `lk.retry.subject`, `lk.retry.attempt` and `lk.retry.delay` in seconds. Error text and conversation fields may disappear under redaction. |
+| Log searches | The two versions have different plugin sets and execution paths. | Generate `log_changes.csv` to check the local port. Search by logger, severity, job, status and request ID. Retried requests use `lk.retry.subject`, `lk.retry.attempt` and `lk.retry.delay` in seconds. Error text and conversation fields may disappear under redaction. |
 | Collection and privacy | Hosted collection replaces the Cloud OTLP job log path after a successful handoff. The application's OTLP destination applies its own policy. Session report records stay Cloud-only. | Count one Cloud copy with and without hosted collection. Check `logs=False` with transcript recording on. Check redaction and application `allow_pii` independently. Never put sensitive data in a message body or raw stdout. |
 
 The [consumer reference](../telemetry-reference.md#consumers) documents how Cloud uses the
@@ -55,16 +55,17 @@ See [the migration table](../../telemetry.md#migrating-telemetry-queries) for th
 
 ## Source inventory
 
+From the repository root, run `uv run python docs/internals/telemetry-audit/inventory.py`.
+The script compares the two pinned commits with your working tree and writes four
+local CSV files in this directory. Git ignores these files. Update `REFS` to compare
+newer commits.
+
 | File | How to use it |
 | --- | --- |
-| [comparison.csv](comparison.csv) | Filter by signal and exact name. The three source columns contain file and line references. A blank column means the scanner did not find the name there. |
-| [sites.csv](sites.csv) | Look up individual calls, declarations and references, including log severity and structured fields. |
-| [schema.csv](schema.csv) | Check the 2.0 owner, start or end phase, type, required flag and allowed parents. The final column checks whether the key occurs anywhere on main. |
-| [log_changes.csv](log_changes.csv) | Review messages, levels and fields changed by this port. Nearby replacements are paired by source order within a file. Confirm ambiguous pairs at their source. |
-
-Run `uv run python docs/internals/telemetry-audit/inventory.py` from the repository root.
-The script reads the two pinned commits and the current working tree. It prints the
-two source commits and the working tree base. Update `REFS` to compare newer commits.
+| `comparison.csv` | Filter by signal and exact name. The three source columns contain file and line references. A blank column means the scanner did not find the name there. |
+| `sites.csv` | Look up individual calls, declarations and references, including log severity and structured fields. |
+| `schema.csv` | Check the 2.0 owner, start or end phase, type, required flag and allowed parents. The final column checks whether the key occurs anywhere on main. |
+| `log_changes.csv` | Review messages, levels and fields changed by this port. Nearby replacements are paired by source order within a file. Confirm ambiguous pairs at their source. |
 
 Python calls use the AST. Rust calls use macro and declaration patterns. The typed schema
 comes from [the generated registry](../../../rust/otel/schema.json). The scan includes runtime
