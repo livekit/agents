@@ -1698,6 +1698,27 @@ async def test_update_between_turns_reconnects_at_once() -> None:
     assert stream._reconnect_event.is_set()
 
 
+async def test_unchanged_merged_vocabulary_keeps_the_connection() -> None:
+    engine = _live_stt(custom_vocabulary=["LiveKit"])
+    async with engine.stream() as stream:
+        engine._update_session_keyterms(["LiveKit"])
+        assert not stream._reconnect_event.is_set()
+        engine.update_options(custom_vocabulary=None)
+        assert not stream._reconnect_event.is_set()
+        engine._update_session_keyterms([])
+        assert stream._reconnect_event.is_set()
+
+
+async def test_reverting_a_deferred_vocabulary_update_cancels_the_reconnect() -> None:
+    stream = _bare_stream(custom_vocabulary=["LiveKit"])
+    stream._start_speaking(explicit=True)
+    stream.update_options(custom_vocabulary=["Siren"])
+    stream.update_options(custom_vocabulary=["LiveKit"])
+    stream._stop_speaking()
+    stream._apply_pending_vocabulary()
+    assert not stream._reconnect_event.is_set()
+
+
 async def test_smart_mode_keeps_its_document_rather_than_reconnect() -> None:
     stream = _bare_stream(mode="smart")
     stream.update_options(custom_vocabulary=["Rehan"])
@@ -1738,18 +1759,28 @@ async def test_open_stream_reconnects_with_the_new_vocabulary(monkeypatch) -> No
 
     async def run_session(self, config):  # type: ignore[no-untyped-def]
         sent.append(config.input_audio_transcription.custom_vocabulary)
+        await self._input_ch.recv()
+        self._start_speaking(audio_offset=0.1)
+        self._stop_speaking(audio_offset=0.5)
         if len(sent) == 1:
+            await asyncio.sleep(1)
             google_stt._update_session_keyterms(["Siren"])
             assert self._reconnect_event.is_set()
+            self.push_frame(_frame())
+            self.end_input()
             return True
         return False
 
     monkeypatch.setattr(RecognizeStream, "_run_session", run_session)
     stream = google_stt.stream()
-    stream.end_input()
-    _ = [event async for event in stream]
+    stream.push_frame(_frame())
+    first_start, first_end, second_start, second_end = [event async for event in stream]
 
     assert sent == [["LiveKit"], ["LiveKit", "Siren"]]
+    start_delta = second_start.speech_start_time - first_start.speech_start_time
+    end_delta = second_end.alternatives[0].end_time - first_end.alternatives[0].end_time
+    assert start_delta == pytest.approx(1.0, abs=0.001)
+    assert end_delta == pytest.approx(1.0, abs=0.001)
 
 
 async def test_keyterm_update_mid_speech_keeps_the_whole_sentence() -> None:

@@ -720,6 +720,10 @@ class RecognizeStream(stt.RecognizeStream):
 
         Smart mode doesn't reconnect for it: the next Live session picks it up.
         """
+        if (custom_vocabulary or None) == (self._opts.custom_vocabulary or None):
+            # The latest update can also undo a change held during speech.
+            self._pending_vocabulary = NOT_GIVEN
+            return
         self._pending_vocabulary = custom_vocabulary
         self._apply_pending_vocabulary()
 
@@ -871,6 +875,7 @@ class RecognizeStream(stt.RecognizeStream):
                     self._pending_vocabulary = NOT_GIVEN
                 if not await self._run_session(self._live_config()):
                     break
+                self._input_ch.restart_provider_clock()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the
