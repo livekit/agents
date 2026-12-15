@@ -117,23 +117,25 @@ def test_request_body_sends_only_what_differs_from_the_server_defaults():
     assert "roman_hindi" not in body
 
 
-def test_an_expressive_voice_never_gets_style():
+def test_an_expressive_voice_never_gets_style(caplog: pytest.LogCaptureFixture):
     from livekit.plugins.vartaloop import TTS
     from livekit.plugins.vartaloop.tts import _request_body
 
     for voice in ("hx_bela", "x_becca"):
+        caplog.clear()
         tts = TTS(api_key=SECRET_API_KEY, voice=voice, expression="whisper")
         assert "style" not in _request_body(tts._opts, text="Ek raaz.", request_id="r")
+        assert "it will play neutral" in caplog.text  # the user is told, not left guessing
     tts = TTS(api_key=SECRET_API_KEY, voice="saanvi", expression="whisper")
     assert _request_body(tts._opts, text="Ek raaz.", request_id="r")["style"] == "whisper"
 
 
-def test_markup_alone_is_not_speech():
+def test_punctuation_alone_is_not_speech():
     from livekit.plugins.vartaloop.tts import _has_speech
 
-    assert not _has_speech("</warm>")
-    assert not _has_speech("<warm> </warm> .")
-    assert _has_speech("<warm> Welcome to our hotel. </warm>")
+    assert not _has_speech("...")
+    assert not _has_speech(" - !")
+    assert _has_speech("Welcome to our hotel.")
     assert _has_speech("नमस्ते।")
     assert _has_speech("4321")
 
@@ -328,34 +330,16 @@ async def test_stream_sends_one_utterance_per_sentence_and_plays_them_in_order()
 
 
 @pytest.mark.asyncio
-async def test_stream_never_sends_a_closing_tag_on_its_own():
+async def test_a_stream_of_punctuation_alone_plays_silence_instead_of_failing():
     from livekit.plugins.vartaloop import TTS
 
-    tts = TTS(api_key=SECRET_API_KEY, voice="hx_bela")
-    ws = _FakeWS()
-    tts._pool = _FakePool(ws)  # type: ignore[assignment]
-
-    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
-    stream.push_text("<warm> Welcome to our hotel. </warm>")
-    stream.end_input()
-    async for _ in stream:
-        pass
-
-    # the default tokenizer cuts `</warm>` off after the full stop: it is not sent alone
-    assert [m["text"] for m in ws.sent] == ["<warm> Welcome to our hotel."]
-
-
-@pytest.mark.asyncio
-async def test_a_stream_of_markup_alone_plays_silence_instead_of_failing():
-    from livekit.plugins.vartaloop import TTS
-
-    tts = TTS(api_key=SECRET_API_KEY, voice="hx_bela")
+    tts = TTS(api_key=SECRET_API_KEY)
     ws = _FakeWS()
     tts._pool = _FakePool(ws)  # type: ignore[assignment]
 
     # nothing is sent, and the stream ends with a little silence instead of a no-audio error
     stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
-    stream.push_text("</warm>")
+    stream.push_text("...")
     stream.end_input()
     frames = [ev.frame async for ev in stream]
     assert ws.sent == []

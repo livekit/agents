@@ -14,7 +14,7 @@
 
 """Text-to-speech over the Vartaloop API.
 
-Two paths, both 16-bit PCM mono at 24 kHz:
+Two paths, both 16-bit PCM mono at 24 kHz (16 or 8 kHz on request):
 
 * :class:`ChunkedStream` (``synthesize()``): one ``POST /v1/tts`` per text, the chunked body is
   forwarded as it arrives.
@@ -32,11 +32,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, get_args
 
 import aiohttp
 
@@ -64,17 +63,15 @@ API_KEY_ENV = "VARTALOOP_API_KEY"
 SAMPLE_RATE = 24000
 # Output rates the API delivers; anything but 24000 is resampled on the server.
 SAMPLE_RATES = (8000, 16000, 24000)
-EXPRESSIONS = ("neutral", "excited", "sad", "whisper")
+EXPRESSIONS: tuple[str, ...] = get_args(TTSExpressions)
 # Voice ids of the expressive models: they take direction as tags in the text and refuse `style`.
 _EXPRESSIVE_PREFIXES = ("hx_", "x_")
-_MARKUP = re.compile(r"<[^<>]*>")
 
 
 def _has_speech(text: str) -> bool:
-    """Whether ``text`` has something to say once markup (``<warm>``, ``</warm>``) is set aside.
-    The API answers 400 to an utterance of markup alone, which the sentence tokenizer can cut off
-    on its own (``… hotel. </warm>``)."""
-    return any(c.isalnum() for c in _MARKUP.sub("", text))
+    """Whether ``text`` has something to say: the API answers 400 `nothing to say after
+    normalisation` to an utterance of punctuation alone."""
+    return any(c.isalnum() for c in text)
 
 
 NUM_CHANNELS = 1
@@ -125,6 +122,10 @@ def _check_options(o: _TTSOptions) -> None:
     if o.expression not in EXPRESSIONS:
         # the API answers 400 `unknown style` for every request: refuse it up front
         raise ValueError(f"expression must be one of {', '.join(EXPRESSIONS)}")
+    if o.expression != "neutral" and o.voice.startswith(_EXPRESSIVE_PREFIXES):
+        logger.warning(
+            "expression is not supported on expressive voices (hx_, x_), it will play neutral"
+        )
 
 
 def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str, Any]:
@@ -506,8 +507,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                 async for ev in sent_tokenizer_stream:
                     text = ev.token.strip()
                     if not _has_speech(text):
-                        # markup alone (`</warm>` cut off after a full stop) is refused by the
-                        # API: it is not sent, and plays as silence so the segment still has audio
+                        # nothing to say is refused by the API: it is not sent, and plays as
+                        # silence so the segment still has audio
+                        self._mark_started()
                         pending.append((None, ev.segment_id or request_id))
                         sent_or_done.set()
                         utterance_sent.set()
