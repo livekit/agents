@@ -616,8 +616,13 @@ def test_with_vlmrun_lists_the_gateway_chat_models() -> None:
 
     from livekit.plugins.openai.models import VLMRunChatModels
 
-    # task "chat" on GET https://gateway.vlm.run/openai/models, 2026-12-14
-    assert "google/gemini-robotics-er-2-preview" in get_args(VLMRunChatModels)
+    # task "chat" on GET https://gateway.vlm.run/openai/models, 2026-12-14; the hosted
+    # Gemini, Kimi, MiniMax and Muse models are left out for now, at VLM Run's request
+    models = get_args(VLMRunChatModels)
+    assert "qwen/qwen4-35b-a3b" in models
+    assert not [
+        m for m in models if m.startswith(("google/gemini", "moonshotai/", "minimax/", "meta/"))
+    ]
 
 
 def test_with_vlmrun_requires_a_key(monkeypatch: pytest.MonkeyPatch) -> None:

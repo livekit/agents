@@ -279,16 +279,6 @@ VLMRunChatModels = Literal[
     "google/gemma4-26b-a4b-it",
     "google/diffusiongemma-26b-a4b-it",
     "thinkingmachines/inkling-2-mini",
-    "google/gemini-3.5-flash-lite",
-    "google/gemini-3.7-flash",
-    "google/gemini-3.8-flash",
-    "google/gemini-4-argon",
-    "google/gemini-4-carbon",
-    "google/gemini-robotics-er-2-preview",
-    "moonshotai/kimi-k3",
-    "minimax/minimax-m3",
-    "meta/muse-glimmer-30b",
-    "meta/muse-spark-1.2",
 ]
 
 SambaNovaChatModels = Literal[
