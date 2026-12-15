@@ -45,7 +45,7 @@ fn identity(process: &ProcessIdentity, job: &TelemetryContext) -> common::Sessio
         room_name: job.and_then(|j| j.room_name.clone()).map(Content),
         agent_name: job.and_then(|j| j.agent_name.clone()),
         cloud_agent_id: process.cloud_agent_id.clone(),
-        deployment_id: process.agent_deployment.clone(),
+        deployment_id: process.deployment_id.clone(),
     }
 }
 

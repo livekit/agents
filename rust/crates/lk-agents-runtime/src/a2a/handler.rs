@@ -365,8 +365,7 @@ impl Handler {
         let cancel = Arc::new(Cancellation::default());
         let signal = cancel.clone();
         let admitted = turn.clone();
-        let channel = ctx.batch.last().and_then(|message| message.channel.as_deref());
-        let cx = cx.with_channel(channel);
+        let cx = cx.with_channel(ctx.channel.as_deref());
         let attribution = cx.attribution();
         let call = Box::pin(async move {
             let result = host.handle(&cx, &ctx, turn, signal).await;

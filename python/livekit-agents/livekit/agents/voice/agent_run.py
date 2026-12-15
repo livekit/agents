@@ -169,15 +169,15 @@ class _TextRun(Generic[Context_T]):
         self.telemetry = telemetry._current_context()
         if self.telemetry.channel is None and _run_hooks.get() is None:
             self.telemetry = dataclasses.replace(self.telemetry, channel="text")
+        if hooks is not None and hooks.store is not None:
+            if resolved := hooks.store._activation.resolved_thread_id:
+                self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
-        token = _BindingContextVar.set(self)
-        try:
+        with telemetry._preparing_tools(self.telemetry):
             self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
             self.tools = ToolContext(self.agent_tools)
-        finally:
-            _BindingContextVar.reset(token)
         self.runner: (
             _core.AgentRunner | _core.TextSessionRunner | _core._core_LocalInteraction | None
         ) = None
@@ -246,9 +246,7 @@ def run_resources(
 ) -> _core._core_RunResources:
     thread = hooks.thread if hooks is not None else None
     store = hooks.store if hooks is not None else None
-    # The native constructor captures the caller before any of the runs start.
-    token = _BindingContextVar.set(runs[0])
-    try:
+    with telemetry._preparing_tools(runs[0].telemetry):
         return _core._core_RunResources(
             thread._storage.threads if thread is not None else None,
             thread.id if thread is not None else None,
@@ -256,8 +254,6 @@ def run_resources(
             thread._partition_key if thread is not None else DEFAULT_PARTITION_KEY,
             [tool for run in runs for tool in run.agent_tools if isinstance(tool, Toolset)],
         )
-    finally:
-        _BindingContextVar.reset(token)
 
 
 async def start_run(

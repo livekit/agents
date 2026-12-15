@@ -21395,6 +21395,7 @@ pub mod storage_turn {
             partition_key,
             message,
             batch,
+            channel,
             delegated,
             history,
             state,
@@ -21426,6 +21427,13 @@ pub mod storage_turn {
                     .collect::<PyResult<Vec<_>>>()?,
             )?
             .into_any(),
+        )?;
+        kwargs.set_item(
+            "channel",
+            match channel {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
         )?;
         kwargs.set_item("delegated", ::pyo3::IntoPyObjectExt::into_bound_py_any(delegated, py)?)?;
         kwargs.set_item(
@@ -23154,10 +23162,10 @@ pub mod telemetry {
                     }
                 },
             )?,
-            agent_deployment: crate::py_values::attr_with(
+            deployment_id: crate::py_values::attr_with(
                 obj,
                 "ProcessAttributes",
-                "agent_deployment",
+                "deployment_id",
                 |v| {
                     if v.is_none() {
                         Ok(None)

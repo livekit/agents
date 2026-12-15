@@ -101,8 +101,7 @@ class _TurnHost:
             on_token=reports.token,
             thread=thread,
             task_id=ctx.task_id,
-            # The inbox opens a batched run on its last message's channel.
-            channel=ctx.batch[-1].channel if ctx.batch else None,
+            channel=ctx.channel,
             store=context.store,
             delegated=ctx.delegated,
             delegation_chain=tuple(

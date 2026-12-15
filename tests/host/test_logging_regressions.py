@@ -71,6 +71,7 @@ def test_log_version_fields_before_job_start(
     from livekit.agents import telemetry
 
     monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
     for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -84,22 +85,36 @@ def test_log_version_fields_before_job_start(
         telemetry._install()
         assert telemetry._process_fields().agent_version == (f"{value}-v2" if value else None)
         logger.info("starting")
-        custom = {"agent_version": "custom", "agent_deployment": "test", "sdk_version": "override"}
+        custom = {
+            "lk.agent_version": "custom",
+            "lk.deployment_id": "test",
+            "lk.sdk.version": "override",
+        }
         logger.info("ready", extra=custom)
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
 
     default, explicit = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert default["sdk_version"] == __version__
+    assert {"sdk_version", "agent_version", "agent_deployment"}.isdisjoint(default)
+    assert default["lk.sdk.version"] == __version__
     assert "lk.thread_id" not in default and "thread_id" not in default
     if value:
-        assert default["agent_version"] == "hosted-v2"
-        assert default["agent_deployment"] == "hosted-blue"
+        assert default["lk.agent_version"] == "hosted-v2"
+        assert default["lk.deployment_id"] == "hosted-blue"
     else:
-        assert "agent_version" not in default
-        assert "agent_deployment" not in default
+        assert "lk.agent_version" not in default
+        assert "lk.deployment_id" not in default
     assert custom.items() <= explicit.items()
+
+
+def test_deployed_version_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.setenv("LIVEKIT_DEPLOYED_AGENT_VERSION", "deployed")
+    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "local")
+    assert telemetry._process_fields().agent_version == "deployed"
 
 
 class _Customer:

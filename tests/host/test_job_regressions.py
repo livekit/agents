@@ -46,7 +46,10 @@ async def test_job_logs_carry_only_the_resolved_thread(
     )
 
     async def entrypoint(ctx: JobContext) -> None:
-        logging.getLogger("app").warning("inside job")
+        ctx.log_context_fields["lk.thread_id"] = "AT_stale"
+        logging.getLogger("app").warning(
+            "inside job", extra={"lk.thread_id": "AT_requested", "lk.channel": "stale"}
+        )
         ctx.shutdown("done")
 
     job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
@@ -55,7 +58,7 @@ async def test_job_logs_carry_only_the_resolved_thread(
     handler = cli.setup_logging("info", "json")
     try:
         await run_job(entrypoint, job, storage=thread_storage)
-        logging.getLogger("app").warning("outside job")
+        logging.getLogger("app").warning("outside job", extra={"lk.thread_id": "AT_stale"})
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
@@ -67,6 +70,7 @@ async def test_job_logs_carry_only_the_resolved_thread(
     inside, outside = [r for r in caplog.records if r.name == "app"]
     assert getattr(inside, "lk.thread_id", None) == (thread_id if resolved else None)
     assert not hasattr(outside, "lk.thread_id")
+    assert "AT_stale" not in output.getvalue()
 
 
 async def test_job_version_fields_override_defaults_but_preserve_extra(
@@ -79,14 +83,15 @@ async def test_job_version_fields_override_defaults_but_preserve_extra(
     from livekit.agents import telemetry
 
     monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
     monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
     logger = logging.getLogger("test.versions")
 
     async def entrypoint(ctx: JobContext) -> None:
-        ctx.log_context_fields["agent_version"] = "job"
+        ctx.log_context_fields["lk.agent_version"] = "job"
         ctx.log_context_fields["room"] = "masked"
         logger.warning("job")
-        logger.warning("explicit", extra={"agent_version": "explicit", "room": "custom"})
+        logger.warning("explicit", extra={"lk.agent_version": "explicit", "room": "custom"})
         ctx.shutdown("done")
 
     fields_filter = _GlobalLogFieldsFilter()
@@ -96,12 +101,15 @@ async def test_job_version_fields_override_defaults_but_preserve_extra(
         logger.warning("outside")
     finally:
         caplog.handler.removeFilter(fields_filter)
+    assert all("lk.pii.room_name" not in vars(r) for r in caplog.records if r.name == logger.name)
     assert [getattr(r, "room", None) for r in caplog.records if r.name == logger.name] == [
         "masked",
         "custom",
         None,
     ]
-    assert [getattr(r, "agent_version", None) for r in caplog.records if r.name == logger.name] == [
+    assert [
+        getattr(r, "lk.agent_version", None) for r in caplog.records if r.name == logger.name
+    ] == [
         "job",
         "explicit",
         "host",

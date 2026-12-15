@@ -42,7 +42,7 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport, TelemetryContext
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import _add_context, _GlobalLogFieldsFilter, logger
+from .log import _CONVERSATION_KEYS, _add_context, _GlobalLogFieldsFilter, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -165,7 +165,7 @@ class _ContextLogFieldsFilter(logging.Filter):
                     return True
 
         for key, value in self.job_ctx._log_fields.items():
-            if not hasattr(record, key):
+            if key not in _CONVERSATION_KEYS and not hasattr(record, key):
                 setattr(record, key, value)
 
         # A process job also owns records drained outside the caller's Python context.

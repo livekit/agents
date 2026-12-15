@@ -851,6 +851,7 @@ mod lease_tests {
                 std::time::SystemTime::UNIX_EPOCH,
             )),
             batch: Vec::new(),
+            channel: None,
             delegated: false,
             history: Vec::new(),
             state: None,

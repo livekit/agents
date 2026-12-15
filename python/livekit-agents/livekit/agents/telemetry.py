@@ -44,8 +44,10 @@ def _process_fields() -> _ProcessAttributes:
     fields = _ProcessAttributes(
         sdk_version=__version__,
         region=os.getenv("LIVEKIT_REGION_NAME") or None,
-        agent_version=os.getenv("LIVEKIT_AGENT_VERSION") or None,
-        agent_deployment=os.getenv("LIVEKIT_AGENT_DEPLOYMENT") or None,
+        agent_version=os.getenv("LIVEKIT_DEPLOYED_AGENT_VERSION")
+        or os.getenv("LIVEKIT_AGENT_VERSION")
+        or None,
+        deployment_id=os.getenv("LIVEKIT_AGENT_DEPLOYMENT") or None,
         cloud_agent_id=os.getenv("LIVEKIT_AGENT_ID") or None,
     )
     _process = _TelemetryContext(process=fields)
@@ -118,6 +120,19 @@ def _call_context(parent: _TelemetryContext | None = None) -> _TelemetryContext:
 _starting = contextvars.ContextVar[_TelemetryContext | None]("starting_job", default=None)
 
 
+_tool_context = contextvars.ContextVar[_TelemetryContext | None]("tool_context", default=None)
+
+
+@contextmanager
+def _preparing_tools(context: _TelemetryContext) -> Iterator[None]:
+    # Native toolsets can keep a copy of this context until their idle connection closes.
+    token = _tool_context.set(context)
+    try:
+        yield
+    finally:
+        _tool_context.reset(token)
+
+
 def _job_context() -> _TelemetryContext:
     from .job import get_job_context
 
@@ -132,7 +147,10 @@ def _current_context() -> _TelemetryContext:
 
     job = _job_context()
     binding = _BindingContextVar.get(None)
-    if isinstance(binding, _VoiceBinding):
+    preparing = _tool_context.get()
+    if preparing is not None:
+        context = preparing
+    elif isinstance(binding, _VoiceBinding):
         host = binding.session._host
         context = host.telemetry if host is not None else job
     elif binding is not None:

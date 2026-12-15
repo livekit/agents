@@ -11,7 +11,7 @@ pub struct ProcessAttributes {
     #[host(default = None)]
     pub agent_version: Option<String>,
     #[host(default = None)]
-    pub agent_deployment: Option<String>,
+    pub deployment_id: Option<String>,
     #[host(default = None)]
     pub region: Option<String>,
     #[host(default = None)]

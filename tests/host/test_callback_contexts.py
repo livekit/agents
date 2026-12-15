@@ -1245,8 +1245,25 @@ async def test_job_uses_the_bound_runs_thread_for_logs_and_spans(
         await asyncio.to_thread(done.wait, 5)
         ctx.shutdown("done")
 
+    class Probe(llm.Toolset):
+        def for_run(self, ctx: RunContext[object]) -> llm.Toolset:
+            with pytest.raises(RuntimeError, match="no agent runs"):
+                _ = ctx.agent.chat_ctx
+            with collector.tracer.start_as_current_span("app.select"):
+                logging.getLogger("test.bound").warning("select")
+            return self
+
+        async def setup(self) -> Probe:
+            logging.getLogger("test.bound").warning("setup")
+            return await super().setup()
+
     async def use(ctx: JobContext) -> None:
-        agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([tool_call("note"), "ok"]))
+        agent = Agent(
+            name="desk",
+            instructions="Help.",
+            llm=FakeLLM([tool_call("note"), "ok"]),
+            tools=[Probe(id="probe")],
+        )
 
         @agent.tool
         async def note() -> str:
@@ -1266,11 +1283,12 @@ async def test_job_uses_the_bound_runs_thread_for_logs_and_spans(
         run_job(lend, agent_proto.Job(id="AJ_store", thread_id=store_id), storage=thread_storage),
         run_job(use, agent_proto.Job(id="AJ_job", thread_id=job_id), storage=thread_storage),
     )
-    [record] = [r for r in caplog.records if r.name == "test.bound"]
-    assert getattr(record, "lk.thread_id", None) == store_id
-    await collector.exported("agent_run", "app.bound")
+    records = [r for r in caplog.records if r.name == "test.bound"]
+    assert [r.getMessage() for r in records] == ["select", "setup", "bound"]
+    assert all(getattr(r, "lk.thread_id", None) == store_id for r in records)
+    await collector.exported("agent_run", "app.bound", "app.select")
     for span in collector.spans.values():
-        if span["name"] in ("app.bound", "agent_run"):
+        if span["name"] in ("app.bound", "agent_run", "app.select"):
             attrs = {a["key"]: a["value"] for a in span.get("attributes", [])}
             assert "thread_id" not in attrs
             assert attrs["lk.thread_id"] == {"stringValue": store_id}
@@ -1316,6 +1334,8 @@ async def test_standalone_text_has_a_channel_without_a_resolved_thread(
 
     class Probe(llm.Toolset):
         def for_run(self, ctx: RunContext) -> llm.Toolset:
+            with pytest.raises(RuntimeError, match="no agent runs"):
+                _ = ctx.agent.chat_ctx
             with collector.tracer.start_as_current_span("app.tools"):
                 return self
 
@@ -1427,7 +1447,8 @@ async def test_job_reports_only_the_thread_returned_by_storage(
     before, during = [r for r in caplog.records if r.name == logger.name]
     assert during.__dict__["job_id"] == "AJ_resolved"
     assert during.__dict__["room_id"] == "RM_context"
-    assert during.__dict__["room"] == "test-room"
+    assert during.__dict__["lk.pii.room_name"] == "test-room"
+    assert "room" not in vars(during)
     assert not hasattr(before, "lk.thread_id")
     assert getattr(before, "lk.channel", None) == "voice"
     assert getattr(during, "lk.channel", None) == "voice"
