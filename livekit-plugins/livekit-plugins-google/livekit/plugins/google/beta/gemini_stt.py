@@ -480,7 +480,8 @@ class STT(stt.STT):
         """Update the custom vocabulary for new requests and streams, and the open streams.
 
         An open stream reconnects to apply it, after the current utterance if the user is
-        speaking. Session keyterms set by the framework are kept and merged in.
+        speaking. In smart mode it waits for the next Live session instead, so the document
+        is kept. Session keyterms set by the framework are kept and merged in.
         """
         if not is_given(custom_vocabulary):
             return
@@ -489,7 +490,9 @@ class STT(stt.STT):
                 "custom_vocabulary can't be combined with word_timestamps or diarization"
             )
         self._user_vocabulary = list(custom_vocabulary or [])
-        self._apply_vocabulary()
+        self._opts.custom_vocabulary = self._merged_vocabulary()
+        for stream in self._streams:
+            stream.update_options(custom_vocabulary=self._opts.custom_vocabulary)
 
     def _update_session_keyterms(self, keyterms: list[str]) -> None:
         if not self._capabilities.keyterms:
@@ -498,7 +501,9 @@ class STT(stt.STT):
         if keyterms == self._session_keyterms:
             return
         self._session_keyterms = list(keyterms)
-        self._apply_vocabulary()
+        self._opts.custom_vocabulary = self._merged_vocabulary()
+        for stream in self._streams:
+            stream.update_options(custom_vocabulary=self._opts.custom_vocabulary)
 
     def _merged_vocabulary(self) -> list[str] | None:
         merged = list(dict.fromkeys([*self._user_vocabulary, *self._session_keyterms]))
@@ -511,12 +516,6 @@ class STT(stt.STT):
             )
             merged = merged[:MAX_CUSTOM_VOCABULARY]
         return merged or None
-
-    def _apply_vocabulary(self) -> None:
-        merged = self._merged_vocabulary()
-        self._opts.custom_vocabulary = merged
-        for stream in self._streams:
-            stream.update_options(custom_vocabulary=merged)
 
     async def _recognize_impl(
         self,
@@ -688,7 +687,7 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 
 
 class RecognizeStream(stt.RecognizeStream):
-    # a vocabulary update held until the user's speech has finalized
+    # a vocabulary update the current Live session doesn't have yet
     _pending_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
     _speaking: bool = False
     _explicit_activity: bool = False
@@ -710,21 +709,19 @@ class RecognizeStream(stt.RecognizeStream):
         # smart mode: the last document final, to work out what the next turn changed.
         # Kept here rather than in _receive_loop, which runs once per turn.
         self._document = ""
+        self._speaking = False
+        self._explicit_activity = False
+        self._speech_has_final = False
+        self._awaiting_late_final = False
         self._reconnect_event = asyncio.Event()
 
     def update_options(self, *, custom_vocabulary: list[str] | None) -> None:
-        """Reconnect with a new custom vocabulary, once the current utterance is done."""
-        if self._opts.mode == "smart":
-            # a new Live session starts a new document, which would drop the text the
-            # user has dictated so far, so the vocabulary applies from the next stream
-            logger.debug("Gemini STT smart mode: custom vocabulary applies to new streams")
-            return
-        if self._speech_open:
-            # reconnecting now would cut off the words the user is saying
-            self._pending_vocabulary = custom_vocabulary
-            return
-        self._opts.custom_vocabulary = custom_vocabulary
-        self._reconnect_event.set()
+        """Reconnect with a new custom vocabulary, once the current utterance is done.
+
+        Smart mode doesn't reconnect for it: the next Live session picks it up.
+        """
+        self._pending_vocabulary = custom_vocabulary
+        self._apply_pending_vocabulary()
 
     @property
     def _speech_open(self) -> bool:
@@ -733,16 +730,14 @@ class RecognizeStream(stt.RecognizeStream):
         return self._speaking or self._awaiting_late_final
 
     def _apply_pending_vocabulary(self) -> None:
-        if self._speech_open:
+        if not is_given(self._pending_vocabulary) or self._speech_open:
+            # reconnecting mid-speech would cut off the words the user is saying
             return
-        if is_given(self._pending_vocabulary):
-            self._opts.custom_vocabulary = self._pending_vocabulary
-            self._pending_vocabulary = NOT_GIVEN
-            self._reconnect_event.set()
-        self._speaking = False
-        self._explicit_activity = False
-        self._speech_has_final = False
-        self._awaiting_late_final = False
+        if self._opts.mode == "smart":
+            # a new Live session starts a new document, which would drop the text the
+            # user has dictated so far
+            return
+        self._reconnect_event.set()
 
     def _start_speaking(
         self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN, explicit: bool = False
@@ -869,9 +864,13 @@ class RecognizeStream(stt.RecognizeStream):
     async def _run(self) -> None:
         try:
             while True:
+                # every new session takes the held update, whatever the reason for it
+                self._reconnect_event.clear()
+                if is_given(self._pending_vocabulary):
+                    self._opts.custom_vocabulary = self._pending_vocabulary
+                    self._pending_vocabulary = NOT_GIVEN
                 if not await self._run_session(self._live_config()):
                     break
-                self._reconnect_event.clear()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the

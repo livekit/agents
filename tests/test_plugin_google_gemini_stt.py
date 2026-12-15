@@ -1663,12 +1663,11 @@ async def test_update_waits_for_speech_to_end_and_finalize() -> None:
     for _ in range(50):
         await asyncio.sleep(0)
     assert not stream._reconnect_event.is_set()
-    assert stream._opts.custom_vocabulary is None
 
     session.go.set()
     await loop
     assert stream._reconnect_event.is_set()
-    assert stream._opts.custom_vocabulary == ["Rehan"]
+    assert stream._pending_vocabulary == ["Rehan"]
 
 
 async def test_update_waits_for_a_final_that_comes_after_speech_ends() -> None:
@@ -1697,13 +1696,38 @@ async def test_update_between_turns_reconnects_at_once() -> None:
     stream = _bare_stream()
     stream.update_options(custom_vocabulary=["Rehan"])
     assert stream._reconnect_event.is_set()
-    assert stream._opts.custom_vocabulary == ["Rehan"]
 
 
 async def test_smart_mode_keeps_its_document_rather_than_reconnect() -> None:
     stream = _bare_stream(mode="smart")
     stream.update_options(custom_vocabulary=["Rehan"])
     assert not stream._reconnect_event.is_set()
+
+
+async def test_smart_mode_takes_the_update_on_its_next_session(monkeypatch) -> None:
+    """A session that drops on its own starts a new document anyway, so the retry uses
+    the vocabulary that was held."""
+    from livekit.agents import APIConnectionError, APIConnectOptions
+    from livekit.plugins.google.beta.gemini_stt import RecognizeStream
+
+    google_stt = _live_stt(custom_vocabulary=["LiveKit"], mode="smart")
+    sent: list[list[str] | None] = []
+
+    async def run_session(self, config):  # type: ignore[no-untyped-def]
+        sent.append(config.input_audio_transcription.custom_vocabulary)
+        if len(sent) == 1:
+            google_stt._update_session_keyterms(["Siren"])
+            assert not self._reconnect_event.is_set()
+            raise APIConnectionError("dropped")
+        return False
+
+    monkeypatch.setattr(RecognizeStream, "_run_session", run_session)
+    stream = google_stt.stream(conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0))
+    stream.push_frame(_frame())
+    stream.end_input()
+    _ = [event async for event in stream]
+
+    assert sent == [["LiveKit"], ["LiveKit", "Siren"]]
 
 
 async def test_open_stream_reconnects_with_the_new_vocabulary(monkeypatch) -> None:
