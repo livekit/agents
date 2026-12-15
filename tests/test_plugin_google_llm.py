@@ -189,8 +189,12 @@ def _user_ctx() -> ChatContext:
 
 
 @pytest.mark.asyncio
-async def test_text_reply_keeps_thought_signature(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = _sse_llm(monkeypatch, ['{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}'])
+@pytest.mark.parametrize("signature_first", [False, True])
+async def test_text_reply_keeps_thought_signature(
+    monkeypatch: pytest.MonkeyPatch, signature_first: bool
+) -> None:
+    parts = ['{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}']
+    model = _sse_llm(monkeypatch, parts[::-1] if signature_first else parts)
 
     async with model.chat(chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)) as s:
         response = await s.collect()

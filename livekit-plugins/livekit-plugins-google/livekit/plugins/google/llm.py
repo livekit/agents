@@ -713,6 +713,8 @@ class LLMStream(llm.LLMStream):
                 config.automatic_continuation = False
 
             response_generated = False
+            # a signature that comes before any output waits for it, so a retry drops it
+            pending_signature: llm.ChatChunk | None = None
             finish_reason: types.FinishReason | None = None
             # Long decode: a turn too large for one request comes back in pieces, each carrying
             # the token that resumes it. The SDK follows those tokens itself, but without a stop
@@ -824,8 +826,11 @@ class LLMStream(llm.LLMStream):
                                 if chat_chunk.has_response():
                                     response_generated = True
                                     retryable = False
+                                    if pending_signature is not None:
+                                        self._event_ch.send_nowait(pending_signature)
+                                        pending_signature = None
                                 elif not response_generated:
-                                    # a signature sent now would outlive a retry
+                                    pending_signature = chat_chunk
                                     continue
                                 self._event_ch.send_nowait(chat_chunk)
                 except (APIStatusError, APIConnectionError):
