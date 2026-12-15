@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -73,9 +72,18 @@ _DIRECTION = re.compile(r"\[([^\[\]]{1,40})\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 
-# Sentence requests in one adapter stream inherit the same playback segment.
-# Standalone synthesize() calls each wait for their own renderer receipt.
-_segment: ContextVar[object | None] = ContextVar("atmee_playback_segment", default=None)
+def _adapter_segment() -> object | None:
+    """Identify sentences from one LiveKit StreamAdapter stream.
+
+    The adapter runs its sentence loop in a dedicated task but passes no segment
+    id to synthesize(). Only group calls from that loop. An application task
+    can make several independent synthesize() calls, each with its own receipt.
+    """
+    task = asyncio.current_task()
+    if task is None:
+        return None
+    name = getattr(task.get_coro(), "__qualname__", "")
+    return task if name.startswith(f"{tts.StreamAdapterWrapper.__qualname__}.") else None
 
 
 class TTS(tts.TTS):
@@ -165,12 +173,6 @@ class TTS(tts.TTS):
     @property
     def avatar_id(self) -> str:
         return self._avatar_id
-
-    def _set_expressive(self, enabled: bool) -> None:
-        # The agent calls this once before opening each adapter stream, including
-        # when expressive mode is off. Keep concurrent generations independent.
-        super()._set_expressive(enabled)
-        _segment.set(object())
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -276,6 +278,7 @@ class _Reply:
 
     reply_id: str
     text: str
+    segment: object | None
     segment_offset: int
     queue: asyncio.Queue[tuple[str, Any]] = field(default_factory=asyncio.Queue)
     # words voiced so far, without tags
@@ -354,14 +357,14 @@ class _TextSession:
             raise self._error.with_traceback(None)
         self._connection.start()
 
-    def open(self, text: str) -> _Reply:
+    def open(self, text: str, *, segment: object | None = None) -> _Reply:
         self.ensure_started()
         if len(text) > _MAX_REPLY_CHARS:
             logger.warning("an atmee text reply is longer than a text session takes; cut")
             text = text[:_MAX_REPLY_CHARS]
 
-        offset = self.deliveries.next_sentence(_segment.get())
-        reply = _Reply(utils.shortuuid("reply_"), text, offset)
+        offset = self.deliveries.next_sentence(segment)
+        reply = _Reply(utils.shortuuid("reply_"), text, segment, offset)
         self._replies[reply.reply_id] = reply
         for message in _reply_messages(reply.reply_id, text):
             self._connection.send(message)
@@ -515,7 +518,7 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
         kind, payload = await reply.queue.get()
         if kind == "start":
             delivery: Delivery = payload
-            delivery.segment = _segment.get()
+            delivery.segment = reply.segment
             base = pushed - delivery.start_sample
         elif kind == "audio":
             delivery, data = payload
@@ -568,6 +571,7 @@ class ChunkedStream(tts.ChunkedStream):
     """Non-streaming synthesis; the whole text is voiced as one reply."""
 
     def __init__(self, *, tts: TTS, input_text: str, conn_options: APIConnectOptions) -> None:
+        self._segment = _adapter_segment()
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._voice: TTS = tts
 
@@ -581,7 +585,7 @@ class ChunkedStream(tts.ChunkedStream):
         if not self._input_text.strip():
             return  # nothing to voice
         session = self._voice._session()
-        reply = session.open(self._input_text)
+        reply = session.open(self._input_text, segment=self._segment)
         try:
             await _play(session, output_emitter, reply)
         except BaseException:

@@ -41,6 +41,7 @@ from livekit.agents import (
     Plugin,
     utils,
 )
+from livekit.agents.tts import StreamAdapter
 from livekit.agents.tts._provider_format import TranscriptMarkupStripper
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.io import (
@@ -1654,6 +1655,26 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     assert [str(w) for w in words] == ["One two. ", "Three four."]
     assert words[1].start_time == pytest.approx(0.1)
     await stream.aclose()
+
+
+async def test_standalone_adapter_uses_one_renderer_segment(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    s = await _started_avatar(fake, voice=voice)
+    adapter = StreamAdapter(tts=voice)
+    try:
+        async with adapter.stream() as stream:
+            stream.push_text("This is the first sentence. Here comes the second sentence.")
+            stream.end_input()
+            await _heard(stream)
+        assert len(server.texts) == 2
+        assert list(server.playing) == [2]
+        _played(s.avatar._audio_output, 0.15, interrupted=True)
+        await _until(lambda: not server.playing)
+        assert server.acks[-1]["played_samples"] == 1200
+        assert server.violations == []
+    finally:
+        await adapter.aclose()
 
 
 async def test_direct_syntheses_wait_for_separate_renderer_receipts(fake: FakeAtmee) -> None:
