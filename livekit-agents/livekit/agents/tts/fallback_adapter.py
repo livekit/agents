@@ -384,70 +384,79 @@ class FallbackChunkedStream(ChunkedStream):
         )
 
         order = self._tts._tts_order()
-        for pos, i in enumerate(order):
-            tts = self._tts._tts_instances[i]
-            tts_status = self._tts._status[i]
-            if tts_status.available or all_failed:
-                tts_status.serving += 1
-                self._tts._attempt_id += 1
-                attempt_id = self._tts._attempt_id
-                tts_status.selection_id = attempt_id
-                try:
-                    resampler = (
-                        rtc.AudioResampler(
-                            input_rate=tts.sample_rate,
-                            output_rate=self._tts.sample_rate,
-                            num_channels=self._tts.num_channels,
+        pos = -1  # the last position this request reached
+        try:
+            for pos in range(len(order)):
+                i = order[pos]
+                tts = self._tts._tts_instances[i]
+                tts_status = self._tts._status[i]
+                if tts_status.available or all_failed:
+                    tts_status.serving += 1
+                    self._tts._attempt_id += 1
+                    attempt_id = self._tts._attempt_id
+                    tts_status.selection_id = attempt_id
+                    try:
+                        resampler = (
+                            rtc.AudioResampler(
+                                input_rate=tts.sample_rate,
+                                output_rate=self._tts.sample_rate,
+                                num_channels=self._tts.num_channels,
+                            )
+                            if tts_status.needs_resampling
+                            else None
                         )
-                        if tts_status.needs_resampling
-                        else None
-                    )
-                    async for synthesized_audio in self._try_synthesize(tts=tts, recovering=False):
-                        if texts := synthesized_audio.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT):
-                            output_emitter.push_timed_transcript(texts)
+                        async for synthesized_audio in self._try_synthesize(
+                            tts=tts, recovering=False
+                        ):
+                            if texts := synthesized_audio.frame.userdata.get(
+                                USERDATA_TIMED_TRANSCRIPT
+                            ):
+                                output_emitter.push_timed_transcript(texts)
+
+                            if resampler is not None:
+                                for rf in resampler.push(synthesized_audio.frame):
+                                    output_emitter.push_frame(rf)
+                            else:
+                                output_emitter.push_frame(synthesized_audio.frame)
 
                         if resampler is not None:
-                            for rf in resampler.push(synthesized_audio.frame):
+                            for rf in resampler.flush():
                                 output_emitter.push_frame(rf)
-                        else:
-                            output_emitter.push_frame(synthesized_audio.frame)
 
-                    if resampler is not None:
-                        for rf in resampler.flush():
-                            output_emitter.push_frame(rf)
-
-                    self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
-                    _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
-                    for untried in self._tts._untried_unavailable(order, pos):
-                        self._try_recovery(untried)
-                    return
-                except Exception:  # exceptions already logged inside _try_synthesize
-                    tts_status.selection_id = 0
-                    if tts_status.available:
-                        tts_status.available = False
-                        self._tts.emit(
-                            "tts_availability_changed",
-                            AvailabilityChangedEvent(tts=tts, available=False),
-                        )
-
-                    if output_emitter.pushed_duration() > 0.0:
-                        logger.warning(
-                            "TTS produced audio before failing; skipping fallback",
-                            extra={"tts": tts.label},
-                        )
-                        # the caller heard this instance's audio: it served, partially
+                        self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
-                        for untried in self._tts._untried_unavailable(order, pos):
-                            self._try_recovery(untried)
                         return
-                finally:
-                    tts_status.serving -= 1
+                    except Exception:  # exceptions already logged inside _try_synthesize
+                        tts_status.selection_id = 0
+                        if tts_status.available:
+                            tts_status.available = False
+                            self._tts.emit(
+                                "tts_availability_changed",
+                                AvailabilityChangedEvent(tts=tts, available=False),
+                            )
 
-            self._try_recovery(tts)
+                        if output_emitter.pushed_duration() > 0.0:
+                            logger.warning(
+                                "TTS produced audio before failing; skipping fallback",
+                                extra={"tts": tts.label},
+                            )
+                            # the caller heard this instance's audio: it served, partially
+                            _record_fallback_served(
+                                tts, i, self._tts_request_span, self._caller_span
+                            )
+                            return
+                    finally:
+                        tts_status.serving -= 1
 
-        raise APIConnectionError(
-            f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
-        )
+                self._try_recovery(tts)
+
+            raise APIConnectionError(
+                f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
+            )
+        finally:
+            # a request that is served, or closed early, never reaches the instances after it
+            for untried in self._tts._untried_unavailable(order, pos):
+                self._try_recovery(untried)
 
 
 class FallbackSynthesizeStream(SynthesizeStream):
@@ -584,9 +593,11 @@ class FallbackSynthesizeStream(SynthesizeStream):
         # probes are started below, after the input has been consumed
         pending_recovery: list[TTS] = []
 
+        order = self._fallback_adapter._tts_order()
+        pos = -1  # the last position this request reached
         try:
-            order = self._fallback_adapter._tts_order()
-            for pos, i in enumerate(order):
+            for pos in range(len(order)):
+                i = order[pos]
                 tts = self._fallback_adapter._tts_instances[i]
                 tts_status = self._fallback_adapter._status[i]
                 if tts_status.available or all_failed:
@@ -640,7 +651,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
                         self._fallback_adapter._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
-                        pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
                         return
                     except Exception:
                         tts_status.selection_id = 0
@@ -660,9 +670,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             _record_fallback_served(
                                 tts, i, self._tts_request_span, self._caller_span
                             )
-                            pending_recovery += self._fallback_adapter._untried_unavailable(
-                                order, pos
-                            )
                             return
                     finally:
                         tts_status.serving -= 1
@@ -675,6 +682,8 @@ class FallbackSynthesizeStream(SynthesizeStream):
         finally:
             await utils.aio.cancel_and_wait(input_task)
 
+            # a request that is served, or closed early, never reaches the instances after it
+            pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
             for tts in pending_recovery:
                 self._try_recovery(tts)
 

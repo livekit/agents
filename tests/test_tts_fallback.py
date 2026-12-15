@@ -1591,3 +1591,33 @@ async def test_sticky_failure_tries_primary_recovered_while_not_tried(streamed: 
         assert last.requests == 0
     finally:
         await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_probes_unavailable_primary_after_interrupted_reply(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    # the primary's first request and its first recovery probe fail; then it is back
+    primary = _ScriptedTTS("primary", [down, down])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    finish = asyncio.Event()
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert not adapter._status[0].available
+
+        # the sticky fallback starts the next reply and the caller closes it (barge-in)
+        fallback.finish = finish
+        async with _request(adapter, streamed) as stream:
+            assert await _first_audio(stream, primary, fallback) == "fallback"
+        fallback.finish = None
+        await _wait_for_recovery(adapter)
+
+        assert primary.requests == 3
+        assert adapter._status[0].available
+        assert [available for name, available in events if name == "primary"] == [False, True]
+        assert adapter.model == "fallback"
+    finally:
+        finish.set()
+        await adapter.aclose()
