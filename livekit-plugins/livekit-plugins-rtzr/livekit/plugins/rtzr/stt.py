@@ -340,12 +340,6 @@ class SpeechStream(stt.RecognizeStream):
         )
         self._pending_usage_audio_duration = 0.0
 
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        """Validate channels before the base stream resamples input audio."""
-        if frame.num_channels != 1:
-            raise ValueError("RTZR streaming requires mono audio")
-        super().push_frame(frame)
-
     def _parse_words(self, words: list[dict]) -> list[TimedString]:
         """Parse word timing data from RTZR response; word times count from the stream start."""
         return [
