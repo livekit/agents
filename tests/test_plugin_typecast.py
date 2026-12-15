@@ -246,6 +246,30 @@ async def test_synthesize_includes_configured_request_options_and_normalizes_bas
     assert request["json"]["language"] == "eng"
 
 
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("en", "eng"),
+        ("en-US", "eng"),
+        ("eng", "eng"),
+        ("ko-KR", "kor"),
+        ("zh-Hans-CN", "zho"),
+        ("jpn", "jpn"),
+        ("xyz", "xyz"),
+    ],
+)
+async def test_language_tags_are_normalized_for_typecast(language: str, expected: str) -> None:
+    record = _record(_wav_bytes(), words=[])
+    session = _FakeSession([record])
+    provider = _make_tts(session, language=language)
+    await _synthesize(provider)
+    assert session.calls[-1]["json"]["language"] == expected
+
+    provider.update_options(language=language)
+    await _synthesize(provider)
+    assert session.calls[-1]["json"]["language"] == expected
+
+
 async def test_malformed_ndjson_raises_api_error() -> None:
     session = _FakeSession([b'{"audio": nope}\n'])
 

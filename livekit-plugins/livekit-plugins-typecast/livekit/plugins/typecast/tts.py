@@ -31,6 +31,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    LanguageCode,
     tokenize,
     tts,
     utils,
@@ -61,6 +62,27 @@ AUTHORIZATION_HEADER = "X-API-KEY"
 NUM_CHANNELS = 1
 _MAX_TEXT_LENGTH = 2000
 _USER_AGENT = f"livekit-plugins-typecast/{__version__}"
+_LANGUAGE_CODES = {
+    "en": "eng",
+    "ko": "kor",
+    "ja": "jpn",
+    "zh": "zho",
+    "es": "spa",
+    "de": "deu",
+    "fr": "fra",
+    "it": "ita",
+    "ru": "rus",
+    "ar": "ara",
+    "pt": "por",
+    "nl": "nld",
+    "pl": "pol",
+    "sv": "swe",
+    "tr": "tur",
+    "hi": "hin",
+    "th": "tha",
+    "vi": "vie",
+    "id": "ind",
+}
 
 
 def _request_headers(session: aiohttp.ClientSession, api_key: str) -> dict[str, str]:
@@ -149,7 +171,7 @@ class TTS(tts.TTS):
             model: TTS model to use (default: "ssfm-v31")
             voice: Voice ID for synthesis (default: DEFAULT_VOICE_ID)
             api_key: Typecast API key. If not provided, will use TYPECAST_API_KEY environment variable
-            language: Language code in ISO 639-3 format (e.g., "eng", "kor", "jpn")
+            language: ISO 639-3 code or language tag (e.g., "eng", "en", "en-US")
             prompt_options: Options for emotional expression (emotion_preset, emotion_intensity)
             output_options: Options for audio output (volume, audio_pitch, audio_tempo, audio_format)
             timestamp_granularity: Emit word or character alignment.
@@ -283,7 +305,7 @@ class TTS(tts.TTS):
         Args:
             model: TTS model
             voice: Voice ID
-            language: Language code (ISO 639-3)
+            language: ISO 639-3 code or language tag (e.g., "eng", "en", "en-US")
             prompt_options: Emotion settings
             output_options: Audio output settings
         """
@@ -504,7 +526,8 @@ class ChunkedStream(tts.ChunkedStream):
 
         # Add optional parameters
         if self._opts.language is not None:
-            payload["language"] = self._opts.language
+            base_language = LanguageCode(self._opts.language).language
+            payload["language"] = _LANGUAGE_CODES.get(base_language, self._opts.language)
 
         logger.debug(
             "Typecast TTS request",
