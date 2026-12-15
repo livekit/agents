@@ -40,7 +40,6 @@ SAMPLE_RATE = 24000
 DEFAULT_API_URL = "https://akapulu.com"
 _AVATAR_IDENTITY = "Avatar"
 _AVATAR_NAME = "Avatar"
-_CALL_READY_TIMEOUT_SECS = 180.0
 
 
 def _required_text(value: object, label: str) -> str:
@@ -90,8 +89,6 @@ class AvatarSession(BaseAvatarSession):
         self.session_id: str | None = None
         if utils.is_given(session_id):
             self.session_id = _required_uuid(session_id, "session_id")
-        self._closed = False
-        self._audio_output: DataStreamAudioOutput | None = None
 
     @property
     def avatar_identity(self) -> str:
@@ -146,14 +143,15 @@ class AvatarSession(BaseAvatarSession):
             self._api_url,
             self._avatar_id,
         )
-        self._audio_output = DataStreamAudioOutput(
-            room=room,
-            destination_identity=self._avatar_participant_identity,
-            sample_rate=SAMPLE_RATE,
-            wait_remote_track=rtc.TrackKind.KIND_VIDEO,
-            wait_playback_start=True,
+        agent_session.output.replace_audio_tail(
+            DataStreamAudioOutput(
+                room=room,
+                destination_identity=self._avatar_participant_identity,
+                sample_rate=SAMPLE_RATE,
+                wait_remote_track=rtc.TrackKind.KIND_VIDEO,
+                wait_playback_start=True,
+            ),
         )
-        agent_session.output.replace_audio_tail(self._audio_output)
 
     async def _mint_avatar_token(
         self,
@@ -254,43 +252,3 @@ class AvatarSession(BaseAvatarSession):
             raise APIConnectionError(
                 "Akapulu API session_id must be a UUID", retryable=False
             ) from exc
-
-    async def wait_until_call_ready(self, *, timeout: float = _CALL_READY_TIMEOUT_SECS) -> None:
-        """Wait until the Avatar participant has published a video track."""
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
-            raise ValueError(f"akapulu avatar call_is_ready timeout is {timeout!r}")
-        if self._room is None:
-            raise RuntimeError("akapulu avatar start() was not called")
-        if self._closed:
-            raise RuntimeError("akapulu avatar closed before call_is_ready")
-        try:
-            await asyncio.wait_for(self._wait_avatar_video_ready(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(
-                f"akapulu avatar call_is_ready was not set within {timeout}s"
-            ) from exc
-
-    async def _wait_avatar_video_ready(self) -> None:
-        assert self._room is not None
-        await utils.wait_for_participant(
-            room=self._room,
-            identity=self._avatar_participant_identity,
-            include_local=True,
-        )
-        if self._closed:
-            raise RuntimeError("akapulu avatar closed before call_is_ready")
-        await utils.wait_for_track_publication(
-            room=self._room,
-            identity=self._avatar_participant_identity,
-            kind=rtc.TrackKind.KIND_VIDEO,
-            include_local=True,
-        )
-        if self._closed:
-            raise RuntimeError("akapulu avatar closed before call_is_ready")
-
-    async def aclose(self) -> None:
-        self._closed = True
-        if self._audio_output is not None:
-            await self._audio_output.aclose()
-            self._audio_output = None
-        await super().aclose()
