@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/decision_model.py
+  s_7353bbfa50382f::t_47f72ae8beb07c 53-55,70-71,80,83
+tests/test_plugin_google_decisions.py
+  s_7353bbfa50382f::t_67c9f383496205 9,253-272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e33da4cc08f415b775bc5bbdc56be2b96092b361",
+  "prompts": {},
+  "sessions": {
+    "s_7353bbfa50382f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "df77dc25-89ce-4388-b4c8-e1419136a801",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
