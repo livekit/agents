@@ -311,6 +311,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._reply_lock = asyncio.Lock()
         self._slot_free = asyncio.Event()
         self._prompt: str | None = None
+        self._user_text: str | None = None
         self._prompt_warned = False
         self._tools_warned = False
         self._fallback: str | None = None
@@ -341,7 +342,14 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._instructions = instructions
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
-        # the model reads frames with the session's transcript, not earlier turns
+        # the model reads frames with the session's transcript, not earlier turns; a user
+        # message added here is typed input (room chat, generate_reply(user_input=...)), and the
+        # newest one goes with the next frame's prompt
+        known = {item.id for item in self._chat_ctx.items}
+        for item in chat_ctx.items:
+            if item.type == "message" and item.role == "user" and item.id not in known:
+                if text := (item.text_content or "").strip():
+                    self._user_text = text
         self._chat_ctx = chat_ctx.copy()
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
@@ -515,8 +523,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
                 # added to the session's instructions, as the openai realtime model does
                 prompt = self._instructions
-                if instructions:
-                    prompt = f"{prompt}\n{instructions}" if prompt else instructions
+                user_text = self._user_text
+                for extra in (instructions, f"User: {user_text}" if user_text else None):
+                    if extra:
+                        prompt = f"{prompt}\n{extra}" if prompt else extra
                 async with self._send_lock:
                     ws = self._ws
                     if ws is None:
@@ -532,8 +542,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                             self._prompt_warned = True
                             logger.warning(
                                 "the VLM Run model takes its prompt only when a session opens; "
-                                "instructions changed since then do not reach it until the next "
-                                "session",
+                                "instructions changed since then, per-reply instructions and "
+                                "typed messages do not reach it",
                                 extra={"model": self._opts.model},
                             )
                     self._frames_sent += 1
@@ -551,6 +561,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                     except BaseException:
                         reply.close()
                         raise
+                    if self._user_text is user_text:
+                        self._user_text = None
                     self._last_frame_at = loop.time()
                     return reply
 

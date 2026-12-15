@@ -594,6 +594,32 @@ async def test_realtime_reply_sends_the_latest_frame_and_streams_its_text() -> N
         await sess.aclose()
 
 
+async def test_realtime_typed_user_message_goes_with_the_next_frame() -> None:
+    # room chat and generate_reply(user_input=...) add the text with update_chat_ctx, then reply
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Answer about the camera.")
+    sess.push_video(_frame())
+    try:
+        ctx = sess.chat_ctx
+        ctx.add_message(role="user", content="What color is the plate?")
+        await sess.update_chat_ctx(ctx)
+        await sess.generate_reply(instructions="Be brief.")
+        assert ws.sent[1] == {
+            "type": "session.update",
+            "prompt": "Answer about the camera.\nBe brief.\nUser: What color is the plate?",
+        }
+        ws.push(_reply_delta(0, "Blue."))
+        await _until(lambda: not sess._replies)
+        await sess.update_chat_ctx(sess.chat_ctx)
+        await sess.generate_reply()
+        assert ws.sent[3] == {"type": "session.update", "prompt": "Answer about the camera."}, (
+            "the typed message goes with one frame, and is not sent again"
+        )
+    finally:
+        await sess.aclose()
+
+
 async def test_realtime_reply_without_video_fails() -> None:
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
