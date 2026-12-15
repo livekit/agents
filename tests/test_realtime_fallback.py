@@ -6,7 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from livekit import rtc
-from livekit.agents.llm import ChatContext, RealtimeModelFallbackAdapter
+from livekit.agents.llm import (
+    ChatContext,
+    InputTranscriptionCompleted,
+    RealtimeModelFallbackAdapter,
+)
 from livekit.agents.metrics import RealtimeModelMetrics
 
 from .fake_realtime import FakeRealtimeModel, fake_capabilities
@@ -627,6 +631,21 @@ async def test_forwards_metrics_the_child_reports_on_close() -> None:
     await session.aclose()
 
     assert [m.request_id for m in seen] == ["session_close"]
+
+
+async def test_forwards_a_transcript_the_child_reports_on_close() -> None:
+    primary = FakeRealtimeModel()
+    adapter = RealtimeModelFallbackAdapter([primary])
+    session = adapter.session()
+    primary.active_session.closing_transcript = InputTranscriptionCompleted(
+        item_id="item_open_at_close", transcript="thank you, take care", is_final=True
+    )
+    seen: list[InputTranscriptionCompleted] = []
+    session.on("input_audio_transcription_completed", seen.append)
+
+    await session.aclose()
+
+    assert [ev.transcript for ev in seen] == ["thank you, take care"]
 
 
 async def test_forwards_metrics_the_old_child_reports_on_swap() -> None:

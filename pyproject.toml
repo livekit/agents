@@ -4,6 +4,9 @@ constraint-dependencies = ['onnxruntime<1.24; python_version < "3.11"']
 # meteorjson[orjson], a dependency of livekit-plugins-langchain, serves `import orjson` instead.
 exclude-dependencies = ["orjson"]
 default-groups = ["dev", "typing"]
+# Dev and typing dependencies (scipy-stubs, pandas-stubs) need Python 3.12, so
+# the lock only resolves for 3.12 and newer.
+environments = ["python_version >= '3.12'"]
 # Universal resolution only checks that a wheel exists for the Python version.
 # A release that publishes wheels for one platform and no sdist (bithuman 2.12.2
 # is win_amd64-only) would otherwise lock and then fail `uv sync` on the others.
@@ -85,7 +88,6 @@ livekit-plugins-smallestai = { workspace = true }
 livekit-plugins-simplismart = { workspace = true }
 livekit-plugins-soniox = { workspace = true }
 livekit-plugins-speechify = { workspace = true }
-livekit-plugins-browser = { workspace = true }
 livekit-plugins-speechmatics = { workspace = true }
 livekit-plugins-spatialreal-ai = { workspace = true }
 livekit-plugins-stepfun = { workspace = true }
