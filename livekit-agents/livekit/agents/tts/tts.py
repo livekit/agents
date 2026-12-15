@@ -267,6 +267,12 @@ class TTS(
         await self.aclose()
 
 
+def _has_speakable_text(text: str) -> bool:
+    # a reply of only punctuation or symbols ("...", "{}") has nothing to pronounce, so a
+    # provider returning no audio for it is not a failure
+    return any(c.isalnum() for c in text)
+
+
 @contextlib.contextmanager
 def _attempt_span(name: str | None, tts: TTS) -> Iterator[trace.Span]:
     """One retry attempt's span, or the request span itself when ``name`` is None."""
@@ -418,7 +424,10 @@ class ChunkedStream(ABC):
                 # wait for all audio frames to be pushed & propagate errors
                 await output_emitter.join()
 
-                if self._input_text.strip() and output_emitter.pushed_duration() <= 0.0:
+                if (
+                    _has_speakable_text(self._input_text)
+                    and output_emitter.pushed_duration() <= 0.0
+                ):
                     raise APIError(f"no audio frames were pushed for text: {self._input_text}")
 
                 current_span.set_attribute(trace_types.ATTR_TTS_INPUT_TEXT, self._input_text)
@@ -626,7 +635,7 @@ class SynthesizeStream(ABC):
                 # wait for all audio frames to be pushed & propagate errors
                 await output_emitter.join()
 
-                if self._pushed_text.strip():
+                if _has_speakable_text(self._pushed_text):
                     if output_emitter.pushed_duration(idx=-1) <= 0.0:
                         raise APIError(f"no audio frames were pushed for text: {self._pushed_text}")
 

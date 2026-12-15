@@ -412,6 +412,29 @@ async def test_tts_fallback() -> None:
     await fallback_adapter.aclose()
 
 
+async def test_symbol_only_text_is_not_a_failure() -> None:
+    fake1 = FakeTTS(fake_audio_duration=0.0)
+    fake2 = FakeTTS(fake_audio_duration=0.0)
+
+    fallback_adapter = FallbackAdapterTester([fake1, fake2])
+
+    for text in ("...", "{}", "\u2014"):
+        async with fallback_adapter.synthesize(text) as stream:
+            async for _ in stream:
+                pass
+
+        async with fallback_adapter.stream() as stream:
+            stream.push_text(text)
+            stream.end_input()
+            async for _ in stream:
+                pass
+
+    with pytest.raises(ChanEmpty):
+        fallback_adapter.availability_changed_ch(fake1).recv_nowait()
+
+    await fallback_adapter.aclose()
+
+
 async def test_no_audio() -> None:
     fake1 = FakeTTS(fake_audio_duration=0.0)
 
