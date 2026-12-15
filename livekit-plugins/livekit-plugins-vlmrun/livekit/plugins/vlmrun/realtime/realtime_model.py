@@ -513,7 +513,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                         "the encoded video frame is larger than VLM Run accepts"
                     )
 
-                prompt = instructions if instructions is not None else self._instructions
+                # added to the session's instructions, as the openai realtime model does
+                prompt = self._instructions
+                if instructions:
+                    prompt = f"{prompt}\n{instructions}" if prompt else instructions
                 async with self._send_lock:
                     ws = self._ws
                     if ws is None:

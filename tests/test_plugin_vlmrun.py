@@ -569,7 +569,10 @@ async def test_realtime_reply_sends_the_latest_frame_and_streams_its_text() -> N
     sess.push_video(_frame())
     try:
         event = await sess.generate_reply(instructions="Name the animal.")
-        assert ws.sent[1] == {"type": "session.update", "prompt": "Name the animal."}
+        assert ws.sent[1] == {
+            "type": "session.update",
+            "prompt": "Describe the camera.\nName the animal.",
+        }, "a reply's instructions are added to the agent's"
         assert isinstance(ws.sent[2], bytes) and ws.sent[2][:2] == b"\xff\xd8", "one JPEG"
         ws.push(
             {
