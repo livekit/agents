@@ -1,4 +1,5 @@
 //! Each A2A text run owns a Cloud export. A direct reply uses the handler's turn instead.
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,6 +26,7 @@ pub(super) struct Target {
 
 pub(crate) struct HandlerRecording {
     target: Arc<Target>,
+    prior_ids: Arc<HashSet<String>>,
     endpoint: String,
     parent: Option<SpanContext>,
     started_at: f64,
@@ -47,6 +49,9 @@ impl HandlerRecording {
             parent,
             started_at,
             ran_session: AtomicBool::new(false),
+            prior_ids: Arc::new(
+                ctx.history.iter().map(|row| row.payload.id().to_owned()).collect(),
+            ),
             thread: ctx.thread_id.clone(),
             channel: ctx.channel.clone(),
         }
@@ -116,6 +121,7 @@ impl HandlerRecording {
         );
         Some(Recording {
             target: target.clone(),
+            prior_ids: self.prior_ids.clone(),
             exporter,
             key,
             identity,
@@ -129,6 +135,7 @@ impl HandlerRecording {
 
 pub(crate) struct Recording {
     target: Arc<Target>,
+    prior_ids: Arc<HashSet<String>>,
     exporter: Arc<Exporter>,
     key: JobKey,
     identity: Arc<TelemetryContext>,
@@ -167,10 +174,12 @@ impl Recording {
         self.finish(result.new_messages.clone(), result.usage.clone());
     }
 
-    fn finish(self: Arc<Self>, items: Vec<ChatItem>, usage: lk_agents_abi::usage::Usage) {
+    fn finish(self: Arc<Self>, mut items: Vec<ChatItem>, usage: lk_agents_abi::usage::Usage) {
         let Some(options) = self.options.lock().take().filter(|o| o.recording_enabled()) else {
             return;
         };
+        // A handler can pass a saved message back as input. It then appears in new_messages.
+        items.retain(|item| !self.prior_ids.contains(item.id()));
         let timestamp = unix_secs(self.target.clock.wall());
         let report = SessionReport {
             job_id: self.key.0.clone(),

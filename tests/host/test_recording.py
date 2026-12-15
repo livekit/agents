@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import httpx
 import pytest
 from aiohttp import web
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 
 from livekit.agents import Agent, AgentServer, JobContext, TextSession, VoiceSession
 from livekit.agents.a2a import A2ASessionContext
@@ -19,6 +21,37 @@ from tests.fakes import FakeLLM
 
 from .a2a_door import message_send, serving
 from .conftest import RunJob
+
+
+@pytest.fixture
+async def uploads(
+    no_project_env: None, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[dict[str, list[bytes]]]:
+    received: dict[str, list[bytes]] = {}
+
+    async def collect(request: web.Request) -> web.Response:
+        body = await request.read()
+        signal = request.match_info["signal"]
+        received.setdefault(signal, []).append(body)
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_post("/observability/{signal}/{path:.*}", collect)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
+    try:
+        yield received
+    finally:
+        await runner.cleanup()
+
+
+def report_logs(uploads: dict[str, list[bytes]]) -> Iterator[LogRecord]:
+    for body in uploads.get("logs", []):
+        for resource in ExportLogsServiceRequest.FromString(body).resource_logs:
+            for scope in resource.scope_logs:
+                yield from scope.log_records
 
 
 @pytest.mark.parametrize(
@@ -41,39 +74,12 @@ from .conftest import RunJob
 )
 async def test_a2a_recording(
     thread_storage: Storage,
-    no_project_env: None,
-    monkeypatch: pytest.MonkeyPatch,
+    uploads: dict[str, list[bytes]],
     server_record: bool | RecordingOptions | None,
     session_record: bool | RecordingOptions | None,
     signals: set[str],
     mode: str,
 ) -> None:
-    received: list[str] = []
-    recordings: list[bytes] = []
-    report_records: list[str] = []
-
-    async def collect(request: web.Request) -> web.Response:
-        body = await request.read()
-        signal = request.match_info["signal"]
-        received.append(signal)
-        if signal == "recordings":
-            recordings.append(body)
-        elif signal == "logs":
-            batch = ExportLogsServiceRequest.FromString(body)
-            report_records.extend(
-                record.body.string_value
-                for resource in batch.resource_logs
-                for scope in resource.scope_logs
-                for record in scope.log_records
-            )
-        return web.Response()
-
-    app = web.Application()
-    app.router.add_post("/observability/{signal}/{path:.*}", collect)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", 0).start()
-    monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", f"http://127.0.0.1:{runner.addresses[0][1]}")
     server = AgentServer(
         storage=thread_storage,
         agent_name="front-desk",
@@ -106,22 +112,72 @@ async def test_a2a_recording(
         session = TextSession(agent=agent, record=session_record)
         return await session.run(ctx.message, context=ctx.store.bind())
 
-    try:
-        async with serving(server) as base_url, httpx.AsyncClient() as client:
-            response = await client.post(f"{base_url}/desk/v1", json=message_send("A question."))
-            assert "A recorded answer." in response.text
-    finally:
-        await runner.cleanup()
+    async with serving(server) as base_url, httpx.AsyncClient() as client:
+        response = await client.post(f"{base_url}/desk/v1", json=message_send("A question."))
+        assert "A recorded answer." in response.text
 
-    assert set(received) - {"metrics"} == signals
+    report_records = [record.body.string_value for record in report_logs(uploads)]
+    assert set(uploads) - {"metrics"} == signals
     if not signals:
-        assert not received
+        assert not uploads
     assert ("session report" in report_records) == ("logs" in signals)
     assert ("chat item" in report_records) == ("recordings" in signals)
     if "recordings" in signals:
-        (body,) = recordings
+        (body,) = uploads["recordings"]
         assert b"A question." in body and b"A recorded answer." in body
         assert b"audio/ogg" not in body
+
+
+@pytest.mark.parametrize("mode", ["bound", "explicit", "live", "direct", "replay"])
+async def test_a2a_reports_only_new_items_on_a_shared_thread(
+    thread_storage: Storage, uploads: dict[str, list[bytes]], mode: str
+) -> None:
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="front-desk",
+        api_key="APItest",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+    model = FakeLLM(["first reply", "second reply"])
+    inputs: list[str] = []
+
+    @server.a2a_session(
+        endpoint="desk", description="Help.", inbox="live" if mode == "live" else "queue"
+    )
+    async def desk(ctx: A2ASessionContext) -> object:
+        inputs.append(ctx.message.id)
+        if mode == "direct":
+            return "first reply" if len(inputs) == 1 else "second reply"
+        agent = Agent(name="desk", instructions="Help.", llm=model)
+        if mode == "replay" and len(inputs) == 2:
+            previous = ctx.message_history.items[0]
+            assert previous.type == "message" and previous.id == inputs[0]
+            return await agent.run(previous)
+        if mode == "explicit":
+            return await agent.run(ctx.message, message_history=ctx.message_history)
+        return await TextSession(agent=agent).run(ctx.message, context=ctx.store.bind())
+
+    async with serving(server) as base_url, httpx.AsyncClient() as client:
+        thread = None
+        for turn in ("first", "second"):
+            # Identical text with a new message ID is a new item.
+            body = message_send("repeat", message_id=turn, context_id=thread)
+            response = await client.post(f"{base_url}/desk/v1", json=body)
+            assert f"{turn} reply" in response.text
+            thread = response.json()["result"]["task"]["contextId"]
+
+    if mode != "direct":
+        assert inputs[0] in [item.id for item in model.requests[1].items]
+    records = [
+        r.SerializeToString() for r in report_logs(uploads) if r.body.string_value == "chat item"
+    ]
+    expected_inputs = inputs[:1] if mode == "replay" else inputs
+    assert len(records) == len(expected_inputs) + 2
+    transcripts = uploads["recordings"]
+    assert len(transcripts) == 2
+    for payloads in (records, transcripts):
+        for marker in (*expected_inputs, "first reply", "second reply"):
+            assert sum(marker.encode() in payload for payload in payloads) == 1
 
 
 @pytest.mark.parametrize("enabled", [True, False])

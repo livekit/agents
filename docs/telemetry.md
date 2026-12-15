@@ -132,8 +132,10 @@ another's data.
 
 Cloud recording defaults to on for RTC and A2A. A2A requires a Cloud
 observability endpoint and project API key and secret. Each completed A2A
-run reports its new messages and usage. A direct handler reply uses the
-server defaults. Standalone text runs have no Cloud recording target.
+run reports its new messages and usage. The report and transcript exclude
+item IDs already in the thread's saved partition history. A new message with
+the same text and a different ID still counts. A direct handler reply uses
+the server defaults. Standalone text runs have no Cloud recording target.
 
 Set `AgentServer(record=...)` for all sessions. Override it with
 `VoiceSession.start(record=...)` or `TextSession(record=...)`. A boolean
