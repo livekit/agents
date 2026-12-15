@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -19,6 +20,7 @@ from livekit import rtc
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, APIStatusError, stt
 from livekit.agents.utils import AudioBuffer
 from livekit.plugins import pyannoteai
+from livekit.plugins.pyannoteai.diarization import DiarizationStream
 
 pytestmark = [pytest.mark.unit, pytest.mark.plugin("pyannoteai")]
 
@@ -37,11 +39,14 @@ class FakeLive1:
         idle_timeout: float | None = None,
         drop_first_after: int | None = None,
         error_first: str | None = None,
+        close_at_end: bool = True,
     ) -> None:
         self.turns = turns
         self.idle_timeout = idle_timeout
         self.drop_first_after = drop_first_after  # first socket: close after this many chunks
         self.error_first = error_first  # every socket: send this error event first
+        self.close_at_end = close_at_end  # close the socket after end_of_stream, like Live-1
+        self.chunks = 0  # audio chunks received, keepalive silence included
         self.sockets = 0
         self.bad_chunks = 0
         self.closed_idle = False
@@ -94,6 +99,7 @@ class FakeLive1:
                 break
             if msg.type == WSMsgType.BINARY:
                 self.bad_chunks += len(msg.data) != CHUNK_BYTES
+                self.chunks += 1
                 audio_t += 0.1
                 while events and events[0][0] <= audio_t - 0.2:  # reported 0.2 s late
                     await send(*events.pop(0))
@@ -104,7 +110,10 @@ class FakeLive1:
             elif msg.type == WSMsgType.TEXT and json.loads(msg.data)["type"] == "end_of_stream":
                 for event in events:
                     await send(*event)
-                await ws.close()
+                if self.close_at_end:
+                    await ws.close()
+                else:
+                    await ws.receive()  # stays open until the client closes it
                 break
             else:
                 break
@@ -147,6 +156,24 @@ class LoudnessSTT(stt.STT):
         return stt.SpeechEvent(
             type=stt.SpeechEventType.FINAL_TRANSCRIPT,
             alternatives=[stt.SpeechData(language="en", text="speech" if loud else "silence")],
+        )
+
+
+class SpokenSTT(stt.STT):
+    """A batch STT that transcribes a turn as the seconds of non-silent audio it got, to check
+    that other speakers' audio is left out of it."""
+
+    def __init__(self) -> None:
+        super().__init__(capabilities=stt.STTCapabilities(streaming=False, interim_results=False))
+
+    async def _recognize_impl(
+        self, buffer: AudioBuffer, *, language: Any, conn_options: APIConnectOptions
+    ) -> stt.SpeechEvent:
+        frame = rtc.combine_audio_frames(buffer)
+        spoken = np.count_nonzero(np.frombuffer(frame.data, dtype=np.int16)) / frame.sample_rate
+        return stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[stt.SpeechData(language="en", text=f"{spoken:.3f}")],
         )
 
 
@@ -333,6 +360,89 @@ async def test_turns_are_cut_from_the_right_audio_after_a_reconnect(
     )
     assert live1.sockets == 2
     assert [(f.speaker_id, f.text) for f in finals] == [("SPEAKER_00", "speech")]
+
+
+async def test_padding_leaves_out_the_neighbouring_speaker(http: aiohttp.ClientSession) -> None:
+    # Ben starts 0.1 s after Ana stops, inside the 0.25 s padding of both turns.
+    live1 = FakeLive1([("ANA", 0.2, 1.5), ("BEN", 1.6, 3.0)])
+    finals = await transcribe(live1, http, wrapped=SpokenSTT(), seconds=4.0, pad=0.25)
+    spoken = {f.speaker_id: float(f.text) for f in finals}
+    assert spoken["ANA"] == pytest.approx(1.6, abs=0.01)  # 0-1.75 s, less Ben's 1.6-1.75 s
+    assert spoken["BEN"] == pytest.approx(1.75, abs=0.01)  # 1.35-3.25 s, less Ana's 1.35-1.5 s
+
+
+async def test_a_merged_turn_leaves_out_an_interjection(http: aiohttp.ClientSession) -> None:
+    # Ana pauses for 0.5 s, Ben says something short, and Ana carries on: one turn for Ana.
+    live1 = FakeLive1([("ANA", 0.2, 1.0), ("BEN", 1.1, 1.45), ("ANA", 1.5, 2.5)])
+    finals = await transcribe(live1, http, wrapped=SpokenSTT(), seconds=3.5, merge_gap=0.6)
+    spoken = {f.speaker_id: float(f.text) for f in finals}
+    assert spoken["ANA"] == pytest.approx(2.3 - 0.35, abs=0.01)
+    assert spoken["BEN"] == pytest.approx(0.35, abs=0.01)
+
+
+async def test_the_short_end_of_a_long_turn_is_transcribed(http: aiohttp.ClientSession) -> None:
+    # Split at max_turn, the last piece is shorter than min_turn but is not dropped.
+    live1 = FakeLive1([("SPEAKER_00", 0.2, 1.5)])
+    finals = await transcribe(live1, http, seconds=2.5, max_turn=1.0, min_turn=0.3)
+    assert len(finals) == 2
+    assert finals[1].end_time - finals[1].start_time < 0.3
+
+
+async def test_keepalive_silence_is_left_out_of_transcript_times(
+    http: aiohttp.ClientSession,
+) -> None:
+    # The input pauses at 2.0 s; Live-1 gets silence meanwhile, so its clock runs ahead of the
+    # input audio, which is what MultiSpeakerAdapter measures loudness on.
+    live1 = FakeLive1([("SPEAKER_00", 0.2, 1.6), ("SPEAKER_01", 2.8, 3.8)])
+    finals = await transcribe(
+        live1, http, seconds=4.0, gap_at=2.0, gap=0.1, keepalive_interval=0.02
+    )
+    # silence Live-1 got: during the pause, plus under 0.1 s padding the last chunk (after both
+    # turns, so not taken out of their times)
+    silence = live1.chunks * 0.1 - 4.0
+    first, second = finals
+    assert (first.start_time, first.end_time) == pytest.approx((0.2, 1.6), abs=1e-3)
+    assert 2.8 - silence <= second.start_time < 2.8 - silence + 0.1
+    assert second.end_time - second.start_time == pytest.approx(1.0, abs=1e-3)
+
+
+async def test_the_stream_ends_when_live1_does_not_close(http: aiohttp.ClientSession) -> None:
+    live1 = FakeLive1([("SPEAKER_00", 0.2, 1.6)], close_at_end=False)
+    quick = APIConnectOptions(
+        max_retry=0, retry_interval=0.0, timeout=5.0, final_response_timeout=0.1
+    )
+    finals = await asyncio.wait_for(transcribe(live1, http, seconds=2.0, conn_options=quick), 3.0)
+    assert [f.speaker_id for f in finals] == ["SPEAKER_00"]
+
+
+async def test_a_chunk_that_failed_to_send_is_not_kept() -> None:
+    # After a failed write, the retry's Live-1 clock starts at the next chunk sent: the stored
+    # audio must not keep the failed one, or every cut after the retry is 100 ms off.
+    class FlakySocket:
+        def __init__(self) -> None:
+            self.writes = 0
+
+        async def send_bytes(self, data: bytes) -> None:
+            self.writes += 1
+            if self.writes == 2:
+                raise ConnectionResetError
+
+    stream: Any = SimpleNamespace(
+        _audio=np.zeros(0, dtype=np.int16),
+        _audio_start=0,
+        _sent=0,
+        _synthetic=[],
+        _synthetic_at=[],
+    )
+    ws = FlakySocket()
+    send = DiarizationStream._send_chunk
+    a, b, c = (np.full(1600, n, dtype=np.int16) for n in (1, 2, 3))
+    await send(stream, ws, a)  # type: ignore[arg-type]
+    with pytest.raises(ConnectionResetError):
+        await send(stream, ws, b)  # type: ignore[arg-type]
+    await send(stream, ws, c)  # type: ignore[arg-type]
+    assert stream._sent == 3200
+    assert np.array_equal(stream._audio, np.concatenate([a, c]))
 
 
 async def test_stream_creation_errors_are_api_status_errors(http: aiohttp.ClientSession) -> None:

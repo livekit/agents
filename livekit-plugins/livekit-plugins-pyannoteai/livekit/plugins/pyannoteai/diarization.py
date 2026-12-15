@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
+import math
 import os
 from dataclasses import dataclass
 
@@ -56,6 +58,16 @@ class _Turn:
     speaker: str
     start: float  # seconds on the Live-1 session's clock (0 = first audio of the connection)
     end: float
+    continued: bool = False  # continues a long turn already committed in pieces
+
+
+@dataclass
+class _Segment:
+    """One stretch of speech as Live-1 reported it, on the session's clock."""
+
+    speaker: str
+    start: float
+    end: float | None = None  # None while the speaker is still talking
 
 
 class DiarizationAdapter(STT):
@@ -192,8 +204,14 @@ class DiarizationStream(RecognizeStream):
         self._sent = 0  # samples sent to Live-1, across connections
         self._session_start = 0  # value of self._sent when the current Live-1 connection began
         self._open: dict[str, float] = {}  # speaker -> start of their current turn
+        self._continued: set[str] = set()  # speakers whose open turn was committed in pieces
         self._ended: dict[str, _Turn] = {}  # ended turns, held merge_gap for the speaker to resume
+        self._segments: list[_Segment] = []  # who spoke when, to keep other voices out of a cut
         self._turns: asyncio.Queue[_Turn | None] = asyncio.Queue()
+        # keepalive silence sent to Live-1, which isn't in the input audio: where it starts (in
+        # samples sent, across connections), how long it is, and the total up to and including it
+        self._synthetic_at: list[int] = []
+        self._synthetic: list[tuple[int, int]] = []  # (length, running total)
 
     async def _run(self) -> None:
         session = self._adapter._ensure_session()
@@ -224,11 +242,18 @@ class DiarizationStream(RecognizeStream):
                 # a new connection (first attempt or a retry): Live-1 counts from 0 again
                 self._session_start = self._sent
                 self._open.clear()
+                self._continued.clear()
                 self._ended.clear()
+                self._segments.clear()
                 self._turns = asyncio.Queue()
+                receive = asyncio.create_task(
+                    self._receive_events(ws), name="pyannoteai.receive_events"
+                )
                 tasks = [
-                    asyncio.create_task(self._send_audio(ws), name="pyannoteai.send_audio"),
-                    asyncio.create_task(self._receive_events(ws), name="pyannoteai.receive_events"),
+                    asyncio.create_task(
+                        self._send_audio_then_drain(ws, receive), name="pyannoteai.send_audio"
+                    ),
+                    receive,
                     asyncio.create_task(
                         self._transcribe_turns(), name="pyannoteai.transcribe_turns"
                     ),
@@ -240,6 +265,21 @@ class DiarizationStream(RecognizeStream):
         except aiohttp.ClientError as e:
             raise APIConnectionError("pyannoteAI Live-1 connection failed") from e
 
+    async def _send_audio_then_drain(
+        self, ws: aiohttp.ClientWebSocketResponse, receive: asyncio.Task[None]
+    ) -> None:
+        await self._send_audio(ws)
+        # Live-1 sends its last events and closes the socket after end_of_stream. Don't wait
+        # for that longer than final_response_timeout: close it ourselves, which ends
+        # _receive_events, and the turns it still holds are committed.
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(receive), timeout=self._conn_options.final_response_timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning("pyannoteAI Live-1 didn't close the stream after its end, closing it")
+            await ws.close()
+
     async def _send_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         pending: npt.NDArray[np.int16] = np.zeros(0, dtype=np.int16)
         while True:
@@ -248,36 +288,68 @@ class DiarizationStream(RecognizeStream):
                     self._input_ch.recv(), timeout=self._adapter._keepalive_interval
                 )
             except asyncio.TimeoutError:
-                # no audio (e.g. a muted track): send silence so Live-1 keeps the session open
-                pending = np.concatenate([pending, np.zeros(CHUNK_SAMPLES, dtype=np.int16)])
+                # no audio (e.g. a muted track): send silence so Live-1 keeps the session open,
+                # topping up any partial chunk so it isn't held back
+                silence = CHUNK_SAMPLES - len(pending)
+                await self._send_chunk(ws, np.pad(pending, (0, silence)), synthetic=silence)
+                pending = pending[:0]
+                continue
             except aio.ChanClosed:
                 break
-            else:
-                if isinstance(item, self._FlushSentinel):
-                    continue  # Live-1 decides where turns end
-                samples = np.frombuffer(item.data, dtype=np.int16)
-                if item.num_channels > 1:
-                    samples = samples.reshape(-1, item.num_channels).mean(axis=1).astype(np.int16)
-                pending = np.concatenate([pending, samples])
+            if isinstance(item, self._FlushSentinel):
+                continue  # Live-1 decides where turns end
+            samples = np.frombuffer(item.data, dtype=np.int16)
+            if item.num_channels > 1:
+                samples = samples.reshape(-1, item.num_channels).mean(axis=1).astype(np.int16)
+            pending = np.concatenate([pending, samples])
 
             while len(pending) >= CHUNK_SAMPLES:
                 await self._send_chunk(ws, pending[:CHUNK_SAMPLES])
                 pending = pending[CHUNK_SAMPLES:]
 
         if len(pending):  # pad the last partial chunk to 100 ms
-            await self._send_chunk(ws, np.pad(pending, (0, CHUNK_SAMPLES - len(pending))))
+            silence = CHUNK_SAMPLES - len(pending)
+            await self._send_chunk(ws, np.pad(pending, (0, silence)), synthetic=silence)
         await ws.send_str(json.dumps({"type": "end_of_stream"}))
 
     async def _send_chunk(
-        self, ws: aiohttp.ClientWebSocketResponse, chunk: npt.NDArray[np.int16]
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        chunk: npt.NDArray[np.int16],
+        *,
+        synthetic: int = 0,
     ) -> None:
+        """Send one chunk to Live-1 and keep it to cut turns from. `synthetic` is how many of its
+        last samples are silence the plugin added, which isn't in the input audio."""
+        # stored before the write so a turn Live-1 reports right away can be cut from it
         self._audio = np.concatenate([self._audio, chunk])
+        try:
+            await ws.send_bytes((chunk.astype(np.float32) / 32768.0).astype("<f4").tobytes())
+        except BaseException:
+            # not sent: a retry's Live-1 clock starts at the next chunk, so drop this one too,
+            # or every cut after the retry would be shifted by it
+            self._audio = self._audio[: len(self._audio) - len(chunk)]
+            raise
+        if synthetic:
+            total = (self._synthetic[-1][1] if self._synthetic else 0) + synthetic
+            self._synthetic_at.append(self._sent + len(chunk) - synthetic)
+            self._synthetic.append((synthetic, total))
+        self._sent += len(chunk)
         overflow = len(self._audio) - int(KEEP_AUDIO_SECONDS * SAMPLE_RATE)
         if overflow > 0:
             self._audio = self._audio[overflow:]
             self._audio_start += overflow
-        await ws.send_bytes((chunk.astype(np.float32) / 32768.0).astype("<f4").tobytes())
-        self._sent += len(chunk)
+
+    def _input_time(self, t: float) -> float:
+        """Convert a time on the Live-1 session's clock to seconds of input audio since the
+        stream began, leaving out the keepalive silence, as MultiSpeakerAdapter counts it."""
+        sent = self._session_start + round(t * SAMPLE_RATE)
+        i = bisect.bisect_right(self._synthetic_at, sent) - 1
+        synthetic = 0
+        if i >= 0:
+            length, total = self._synthetic[i]
+            synthetic = total - length + min(length, sent - self._synthetic_at[i])
+        return (sent - synthetic) / SAMPLE_RATE
 
     async def _receive_events(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for msg in ws:
@@ -293,6 +365,7 @@ class DiarizationStream(RecognizeStream):
                 if not self._open:
                     self._event_ch.send_nowait(SpeechEvent(type=SpeechEventType.START_OF_SPEECH))
                 speaker, t = data["speaker"], data["timestamp"]
+                self._segments.append(_Segment(speaker, t))
                 ended = self._ended.pop(speaker, None)
                 if (
                     ended
@@ -300,16 +373,25 @@ class DiarizationStream(RecognizeStream):
                     and t - ended.start < self._adapter._max_turn
                 ):
                     self._open[speaker] = ended.start  # a short pause: the same turn continues
+                    if ended.continued:
+                        self._continued.add(speaker)
                 else:
                     if ended:
                         self._turns.put_nowait(ended)
                     self._open[speaker] = t
+                    self._continued.discard(speaker)
 
             elif kind == "diarization_speaker_end":
                 self._mark_provider_progress()
-                start = self._open.pop(data["speaker"], None)
+                speaker, t = data["speaker"], data["timestamp"]
+                for segment in reversed(self._segments):
+                    if segment.speaker == speaker and segment.end is None:
+                        segment.end = t
+                        break
+                start = self._open.pop(speaker, None)
                 if start is not None:
-                    self._ended[data["speaker"]] = _Turn(data["speaker"], start, data["timestamp"])
+                    self._ended[speaker] = _Turn(speaker, start, t, speaker in self._continued)
+                    self._continued.discard(speaker)
                 if not self._open:
                     self._event_ch.send_nowait(SpeechEvent(type=SpeechEventType.END_OF_SPEECH))
 
@@ -322,8 +404,14 @@ class DiarizationStream(RecognizeStream):
                         self._turns.put_nowait(self._ended.pop(speaker))
                 for speaker, start in list(self._open.items()):
                     if confirmed - start >= self._adapter._max_turn:  # commit long turns in pieces
-                        self._turns.put_nowait(_Turn(speaker, start, confirmed))
+                        continued = speaker in self._continued
+                        self._turns.put_nowait(_Turn(speaker, start, confirmed, continued))
                         self._open[speaker] = confirmed
+                        self._continued.add(speaker)
+                # forget speech older than the audio kept, but keep the segments a held or open
+                # turn still needs
+                horizon = confirmed - KEEP_AUDIO_SECONDS
+                self._segments = [s for s in self._segments if s.end is None or s.end > horizon]
 
             elif kind == "error":
                 # "message" is reserved by logging.LogRecord: passing it in `extra` raises
@@ -335,8 +423,9 @@ class DiarizationStream(RecognizeStream):
         self._ended.clear()
         end = (self._sent - self._session_start) / SAMPLE_RATE
         for speaker, start in self._open.items():
-            self._turns.put_nowait(_Turn(speaker, start, end))
+            self._turns.put_nowait(_Turn(speaker, start, end, speaker in self._continued))
         self._open.clear()
+        self._continued.clear()
         self._turns.put_nowait(None)
 
     async def _transcribe_turns(self) -> None:
@@ -362,7 +451,8 @@ class DiarizationStream(RecognizeStream):
             await utils.aio.cancel_and_wait(emitter, *pending)
 
     async def _transcribe(self, turn: _Turn) -> SpeechEvent | None:
-        if turn.end - turn.start < self._adapter._min_turn:
+        # the last piece of a long turn is kept however short: it ends speech already under way
+        if turn.end - turn.start < self._adapter._min_turn and not turn.continued:
             return None
         pad = self._adapter._pad
         origin = self._session_start - self._audio_start  # buffer index of the session's 0 s
@@ -371,6 +461,8 @@ class DiarizationStream(RecognizeStream):
         if last <= first:
             return None
         samples = self._audio[first:last].copy()  # copied now: the buffer keeps moving
+        # the microphone is shared: keep the padding and a merged turn's pauses free of others
+        _silence_other_speakers(samples, (first - origin) / SAMPLE_RATE, turn, self._segments)
         try:
             async with self._adapter._limit:
                 alt = await self._recognize(samples)
@@ -391,8 +483,8 @@ class DiarizationStream(RecognizeStream):
                 SpeechData(
                     language=alt.language,
                     text=alt.text.strip(),
-                    start_time=turn.start + offset,
-                    end_time=turn.end + offset,
+                    start_time=self._input_time(turn.start) + offset,
+                    end_time=self._input_time(turn.end) + offset,
                     confidence=alt.confidence,
                     speaker_id=turn.speaker,
                 )
@@ -429,6 +521,47 @@ class DiarizationStream(RecognizeStream):
             text=" ".join(f.text.strip() for f in finals),
             confidence=min(f.confidence for f in finals),
         )
+
+
+def _silence_other_speakers(
+    samples: npt.NDArray[np.int16], start: float, turn: _Turn, segments: list[_Segment]
+) -> None:
+    """Zero the samples (starting at `start` on the session's clock) where other speakers talk
+    and the turn's speaker doesn't. Where they overlap, the audio is kept."""
+    end = start + len(samples) / SAMPLE_RATE
+    own = [
+        (s.start, math.inf if s.end is None else s.end)
+        for s in segments
+        if s.speaker == turn.speaker
+    ]
+    for segment in segments:
+        if segment.speaker == turn.speaker:
+            continue
+        other = (
+            max(segment.start, start),
+            min(math.inf if segment.end is None else segment.end, end),
+        )
+        for lo, hi in _subtract(other, own):
+            samples[round((lo - start) * SAMPLE_RATE) : round((hi - start) * SAMPLE_RATE)] = 0
+
+
+def _subtract(
+    span: tuple[float, float], cuts: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """The parts of `span` outside every span in `cuts`."""
+    pieces = [span] if span[0] < span[1] else []
+    for a, b in cuts:
+        rest = []
+        for lo, hi in pieces:
+            if b <= lo or a >= hi:
+                rest.append((lo, hi))
+                continue
+            if lo < a:
+                rest.append((lo, a))
+            if b < hi:
+                rest.append((b, hi))
+        pieces = rest
+    return pieces
 
 
 def _has_headers(e: aiohttp.ClientError) -> bool:
