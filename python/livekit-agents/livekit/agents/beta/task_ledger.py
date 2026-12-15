@@ -372,7 +372,7 @@ _FIRST_PERSON = re.compile(
     r"\b(i|i'm|i've|i'll|i'd|we|we're|we've|we'll|we'd|let me|myself|ourselves)\b", re.IGNORECASE
 )
 # a number or an id: any token with a digit in it, with its leading currency or hash sign
-_SPECIFIC = re.compile(r"[#$€£]?[A-Za-z]*\d[\w.\-/:]*")
+_SPECIFIC = re.compile(r"[#$€£]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])|[#$€£]?[A-Za-z]*\d[\w.\-/:]*")
 
 
 def _specifics(sentence: str) -> list[str]:
@@ -393,7 +393,7 @@ def backed_by(sentence: str, evidence: str) -> bool:
     values = _specifics(sentence)
     if not values:
         return False
-    seen = set(_specifics(evidence.replace(",", "")))
+    seen = set(_specifics(evidence))
     found = sum(1 for value in values if value in seen)
     return found * 3 >= len(values) * 2
 
@@ -474,6 +474,10 @@ _UPDATE_IF = (
 _APPLIED_TOKENS = 32
 _WRITE_ATTEMPTS = 8
 _DELETE = f"DELETE FROM {LEDGER_TABLE} WHERE task_id = ?"
+_DELETE_IF_LANDED = (
+    f"DELETE FROM {LEDGER_TABLE} WHERE task_id = ? AND EXISTS (SELECT 1 FROM {LEDGER_TABLE} "
+    "WHERE task_id = ? AND instr(applied, ?) > 0)"
+)
 
 
 def _row(entry: TaskEntry) -> list[SqlValue]:
@@ -622,12 +626,26 @@ class TaskLedger:
                 raise KeyError(task_id)
             entry = transition(entry, event, now=now)
             await self._write_if(entry, version, tokens, token)
+        # the last write may have landed
+        async with self._store.independent_transaction() as tx:
+            rows = await tx.fetch(f"{_SELECT_VERSIONED} WHERE task_id = ?", [task_id])
+        if rows and token in _versioned(rows[0])[2]:
+            return _versioned(rows[0])[0]
         raise TaskLedgerError(f"task {task_id} kept changing; {type(event).__name__} not recorded")
 
     async def _write_if(
-        self, entry: TaskEntry, version: int | None, tokens: list[str], token: str
+        self,
+        entry: TaskEntry,
+        version: int | None,
+        tokens: list[str],
+        token: str,
+        *,
+        replaces: str | None = None,
     ) -> None:
-        """Write ``entry`` with ``token`` if its row is still at ``version`` (``None``: absent)."""
+        """Write ``entry`` with ``token`` if its row is still at ``version`` (``None``: absent).
+
+        With ``replaces``, the same batch deletes that row, but only once this write landed, so
+        the move commits whole or not at all."""
         applied = json.dumps([*tokens, token][-_APPLIED_TOKENS:])
         async with self._store.independent_transaction() as tx:
             if version is None:
@@ -636,6 +654,8 @@ class TaskLedger:
                 await tx.execute(
                     _UPDATE_IF, [*_row(entry)[1:], version + 1, applied, entry.task_id, version]
                 )
+            if replaces is not None:
+                await tx.execute(_DELETE_IF_LANDED, [replaces, entry.task_id, token])
 
     async def adopt(self, pending_id: str, task_id: str) -> TaskEntry | None:
         """Give the frontend's pending entry the task id its peer assigned.
@@ -682,12 +702,11 @@ class TaskLedger:
                     or max(first.created_at, kept.created_at),
                     effects=list(kept.effects),
                 )
-            await self._write_if(merged, version, tokens, token)
-            async with self._store.independent_transaction() as tx:
-                rows = await tx.fetch(f"{_SELECT_VERSIONED} WHERE task_id = ?", [task_id])
-                if rows and token in _versioned(rows[0])[2]:
-                    await tx.execute(_DELETE, [pending_id])
-                    return _versioned(rows[0])[0]
+            await self._write_if(merged, version, tokens, token, replaces=pending_id)
+        async with self._store.independent_transaction() as tx:
+            rows = await tx.fetch(f"{_SELECT_VERSIONED} WHERE task_id = ?", [task_id])
+        if rows and token in _versioned(rows[0])[2]:
+            return _versioned(rows[0])[0]
         raise TaskLedgerError(f"task {task_id} kept changing; the pending entry was not adopted")
 
     async def flush(self) -> None:
@@ -1099,6 +1118,9 @@ class _LedgerTool(_ExpertTool):
             return await self._call(ctx, raw_arguments)
 
         match = _continuation(entries, agent=self._remote.id, request=request, explicit=explicit)
+        if match is not None and match.pending_id:
+            # without the peer's task id the call cannot name the task, so it starts new work
+            match = None
         if match is None:
             call_id = _call_id(ctx)
             entry = TaskEntry(

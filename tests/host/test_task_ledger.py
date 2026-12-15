@@ -779,3 +779,94 @@ async def test_held_sentences_and_refused_events_stay_out_of_the_logs(
 
     logged = " ".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
     assert "99881234" not in logged and "55501234" not in logged
+
+
+def test_a_grouped_amount_is_backed() -> None:
+    assert backed_by("Your balance is $1,234.56.", "Balance: $1,234.56")
+    assert not backed_by("Your balance is $1,234.56.", "Balance: $234.56")
+
+
+async def test_an_apply_that_lands_on_its_last_attempt_succeeds(
+    open_store: OpenStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.agents.beta import task_ledger
+
+    monkeypatch.setattr(task_ledger, "_WRITE_ATTEMPTS", 1)
+    ledger = TaskLedger(await open_store("default"))
+    started = await ledger.apply("task-1", TaskStarted(), default=entry(created_at=0))
+    assert started.state == "working"
+
+
+async def test_adoption_moves_the_row_in_one_write(open_store: OpenStore) -> None:
+    store = await open_store("default")
+    ledger = TaskLedger(store)
+    await ledger.write(entry("working", task_id="pending:call-1"))
+    batches: list[int] = []
+
+    class Counting:
+        def independent_transaction(self) -> Any:
+            inner = store.independent_transaction()
+
+            class Ctx:
+                async def __aenter__(self) -> Any:
+                    tx = await inner.__aenter__()
+                    writes = 0
+
+                    class Tx:
+                        async def fetch(self, sql: str, params: Any = None) -> Any:
+                            return await tx.fetch(sql, params)
+
+                        async def execute(self, sql: str, params: Any = None) -> None:
+                            nonlocal writes
+                            writes += 1
+                            await tx.execute(sql, params)
+
+                    self._count = lambda: writes
+                    return Tx()
+
+                async def __aexit__(self, *exc: Any) -> Any:
+                    if self._count():
+                        batches.append(self._count())
+                    return await inner.__aexit__(*exc)
+
+            return Ctx()
+
+    adopter = TaskLedger(Counting())  # type: ignore[arg-type]
+    await adopter.read()  # the table exists before the counted writes
+    batches.clear()
+    adopted = await adopter.adopt("pending:call-1", "task-1")
+    assert adopted is not None and adopted.task_id == "task-1"
+    assert [row.task_id for row in await ledger.read()] == ["task-1"]
+    # the new row and the removal of the pending one commit together
+    assert batches == [2]
+
+
+async def test_a_repeat_of_a_pending_request_that_starts_new_work_is_recorded(
+    open_store: OpenStore,
+) -> None:
+    ledger = TaskLedger(await open_store("default"))
+    release = asyncio.Event()
+    calls = 0
+
+    async def respond(ctx: Any, raw_arguments: dict[str, object]) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await release.wait()
+            return ToolReport(outcome=ToolOutcomeValue(text="Order 4412 ships Monday."))
+        # no task id was sent, so the remote started new work and answered it
+        return ToolReport(outcome=ToolOutcomeValue(text="Order 4412 ships Tuesday."))
+
+    toolset = await ledger.wrap(FakeRemote(respond)).setup()
+    try:
+        (tool,) = toolset.tools
+        first = asyncio.create_task(tool(FakeRunContext("call-1"), {"request": "Where is 4412"}))
+        while not await ledger.read():
+            await asyncio.sleep(0.01)
+        await tool(FakeRunContext("call-2"), {"request": "Where is 4412"})
+        release.set()
+        await first
+    finally:
+        await toolset.aclose()
+    results = sorted(row.result or "" for row in await ledger.read())
+    assert results == ["Order 4412 ships Monday.", "Order 4412 ships Tuesday."]
