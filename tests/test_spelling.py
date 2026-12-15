@@ -91,3 +91,74 @@ def test_grouped_digits_join_like_single_digits(heard: str, expected: str) -> No
 )
 def test_numbers_alone_are_not_spellings(said: str) -> None:
     assert join_spelled_identifiers(said) == said
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("My code is A B C as in Cat. I need help.", "My code is abc. I need help."),
+        ("My code is A B C as Charlie. I need help.", "My code is abc. I need help."),
+    ],
+)
+def test_a_sentence_end_after_an_example_word_ends_the_spelling(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("My code is A B double S. I need help.", "My code is abss. I need help."),
+        ("My code is A B triple S. I need help.", "My code is absss. I need help."),
+    ],
+)
+def test_a_sentence_end_after_a_repeated_letter_ends_the_spelling(
+    heard: str, expected: str
+) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("My code is J. O. S. E. I need help.", "My code is jose. I need help."),
+        ("J. O. S. E. One more thing.", "jose. One more thing."),
+        ("J. O. S. E", "jose"),
+        ("J. O. S. E please", "jose please"),
+        ("J. O. S. E, thanks", "jose thanks"),
+    ],
+)
+def test_a_dotted_spelling_stops_before_the_next_sentence(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("I have a Zulu Foxtrot Alpha code", "I have a zfa code"),
+        ("I have a Zulu Alpha Foxtrot Alpha code", "I have a zafa code"),
+        ("a as in alpha b as in bravo", "ab"),
+        ("the code is a b c", "the code is abc"),
+    ],
+)
+def test_an_article_before_a_spelling_stays_a_word(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+@pytest.mark.parametrize(
+    ("heard", "expected"),
+    [
+        ("Alpha  Bravo Charlie", "abc"),
+        ("Alpha\nBravo\nCharlie", "abc"),
+        ("j\ta\tn\te", "jane"),
+        ("my code is  a b c\nthanks", "my code is  abc\nthanks"),
+        ("hello  there\nfriend", "hello  there\nfriend"),
+    ],
+)
+def test_any_whitespace_separates_spelled_words(heard: str, expected: str) -> None:
+    assert join_spelled_identifiers(heard) == expected
+
+
+def test_a_dotted_spelling_can_repeat_a_letter() -> None:
+    assert join_spelled_identifiers("My code is J. O. double S. I need help.") == (
+        "My code is joss. I need help."
+    )
