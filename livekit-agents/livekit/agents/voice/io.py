@@ -377,7 +377,11 @@ class _AudioSinkProxy(AudioOutput):
         # how far the current sink said it played, None while it has reported nothing
         self._sink_played: float | None = None
         self._sink_started_at: float | None = None
-        self._detached_playback_position: float = 0.0
+        self._segment_playback_position: float = 0.0
+        # whether the current sink received frames for the open capture, and how many
+        # pending proxy segments it owns (flushed or open)
+        self._sink_capturing = False
+        self._sink_pending_segments = 0
 
         self.set_next_in_chain(next_in_chain)
 
@@ -402,45 +406,68 @@ class _AudioSinkProxy(AudioOutput):
             return
 
         old = self._next_in_chain
+        old_capturing = self._sink_capturing
+        old_pending = self._sink_pending_segments
         played = 0.0
         prev_offset_base = self._offset_base
+        flushed_to_finish = 0
+        flushed_finish_pos = 0.0
+
         if old is not None:
             # a clear can finish a segment that is not over, and that call is the proxy's
             old.off("playback_finished", self._dispatch_playback_finished)
             old.off("playback_started", self._forward_next_playback_started)
-            if self._pending_playback_count > 0:
+            if old_capturing:
                 # a sink ends a segment when it is flushed, and nothing flushes this one
                 # once it is detached, so a clear alone leaves it open and holding audio
-                if self._capturing:
-                    old.flush()
+                old.flush()
+            if old_pending > 0:
                 old.clear_buffer()
             # progress only observes, so the clear is still the sink's last word
             old.off("playback_progressed", self._forward_next_playback_progressed)
 
-            # where the old sink got to: what it reported, else what it was given capped by how
-            # long it has been playing; a sink that never said playback started played nothing
-            if self._sink_played is not None:
-                played = self._sink_played
-            elif self._sink_started_at is not None:
-                played = max(
-                    0.0,
-                    min(
-                        self._pushed_duration - self._offset_base,
-                        time.time() - self._sink_started_at,
-                    ),
-                )
-                # it cannot be asked once detached, so the assumed run is placed for it, unless
-                # the recorder has the whole segment to place
-                if self._pending_playback_count > 0 and (self._capturing or self._offset_base):
-                    self._report_run(played)
+            if old_pending > 0:
+                # where the old sink got to: what it reported, else what it was given capped by how
+                # long it has been playing; a sink that never said playback started played nothing
+                if self._sink_played is not None:
+                    played = self._sink_played
+                elif self._sink_started_at is not None:
+                    played = max(
+                        0.0,
+                        min(
+                            self._pushed_duration - self._offset_base,
+                            time.time() - self._sink_started_at,
+                        ),
+                    )
+                    # it cannot be asked once detached, so the assumed run is placed for it, unless
+                    # the recorder has the whole segment to place
+                    if self._pending_playback_count > 0 and (self._capturing or self._offset_base):
+                        self._report_run(played)
 
+                if played > 0:
+                    self._segment_playback_position = prev_offset_base + played
+
+                # already-flushed segments owned by the old sink will never be reported by the
+                # new one; finish them as interrupted so wait_for_playout() doesn't hang.
+                # An open segment is left to finish on flush() (or continue on the new sink).
+                open_owned = 1 if (self._capturing and old_capturing) else 0
+                max_flushed = (
+                    max(0, self._pending_playback_count - 1)
+                    if self._capturing
+                    else self._pending_playback_count
+                )
+                flushed_to_finish = min(old_pending - open_owned, max_flushed)
+                if open_owned == 0 and flushed_to_finish > 0:
+                    flushed_finish_pos = self._segment_playback_position
+                    self._segment_playback_position = 0.0
+
+            self._sink_capturing = False
+            self._sink_pending_segments = 0
+            self._sink_played = None
+            self._sink_started_at = None
             if self._capturing:
                 # the new sink counts from its own zero, this far into the segment
                 self._offset_base = self._pushed_duration
-                self._sink_played = None
-                self._sink_started_at = None
-                if new is None:
-                    self._detached_playback_position = prev_offset_base + played
 
             if self._attached:
                 old.on_detached()
@@ -452,17 +479,16 @@ class _AudioSinkProxy(AudioOutput):
                 self._offset_base = self._pushed_duration
                 self._sink_played = None
                 self._sink_started_at = None
-            self._detached_playback_position = 0.0
             new.on("playback_finished", self._dispatch_playback_finished)
             new.on("playback_started", self._forward_next_playback_started)
             new.on("playback_progressed", self._forward_next_playback_progressed)
             if self._attached:
                 new.on_attached()
 
-        # a segment already flushed to the old sink will never be reported by the
-        # new one; finish it as interrupted so wait_for_playout() doesn't hang
-        if old is not None and self._pending_playback_count > 0 and not self._capturing:
-            self.on_playback_finished(playback_position=prev_offset_base + played, interrupted=True)
+        if flushed_to_finish > 0:
+            for idx in range(flushed_to_finish):
+                pos = flushed_finish_pos if idx == flushed_to_finish - 1 else 0.0
+                self.on_playback_finished(playback_position=pos, interrupted=True)
 
     def _report_run(self, duration: float) -> None:
         """Report a run the current sink played but never reported itself.
@@ -475,6 +501,11 @@ class _AudioSinkProxy(AudioOutput):
         self.on_playback_progressed(
             started_at=self._sink_started_at, offset=self._offset_base, duration=duration
         )
+
+    def _dispatch_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
+        if self._pending_playback_count > 0 and self._sink_pending_segments > 0:
+            self._sink_pending_segments -= 1
+        super()._dispatch_playback_finished(ev)
 
     def _forward_next_playback_started(self, ev: PlaybackStartedEvent) -> None:
         self._sink_started_at = ev.created_at
@@ -506,33 +537,49 @@ class _AudioSinkProxy(AudioOutput):
             self._offset_base = 0.0
             self._sink_played = None
             self._sink_started_at = None
-            self._detached_playback_position = 0.0
+            self._segment_playback_position = 0.0
 
         await super().capture_frame(frame)
         # counted before the handover, so a swap during it keeps the frame on the old sink
         self._pushed_duration += frame.duration
-        if self._next_in_chain is None:
+        sink = self._next_in_chain
+        if sink is None:
             return
-        await self._next_in_chain.capture_frame(frame)
+        if not self._sink_capturing:
+            self._sink_capturing = True
+            if self._pending_playback_count > self._sink_pending_segments:
+                self._sink_pending_segments += 1
+        await sink.capture_frame(frame)
 
     def flush(self) -> None:
+        was_capturing = self._capturing
+        sink_was_capturing = self._sink_capturing
         super().flush()
         self._capturing = False
-        if self._next_in_chain is not None:
+        self._sink_capturing = False
+
+        if sink_was_capturing and self._next_in_chain is not None:
             self._next_in_chain.flush()
-        elif self._pending_playback_count > 0:
-            pos = self._detached_playback_position
-            self._detached_playback_position = 0.0
+        elif self._pending_playback_count > self._sink_pending_segments:
+            pos = self._segment_playback_position
+            self._segment_playback_position = 0.0
             self.on_playback_finished(playback_position=pos, interrupted=True)
+        elif (
+            not was_capturing
+            and self._next_in_chain is not None
+            and self._sink_pending_segments == 0
+        ):
+            self._next_in_chain.flush()
 
     def clear_buffer(self) -> None:
-        if self._next_in_chain is not None:
+        if self._next_in_chain is not None and self._sink_pending_segments > 0:
             self._next_in_chain.clear_buffer()
-        elif self._pending_playback_count > 0:
-            self._capturing = False
-            pos = self._detached_playback_position
-            self._detached_playback_position = 0.0
+        elif self._pending_playback_count > self._sink_pending_segments:
+            pos = self._segment_playback_position
+            self._segment_playback_position = 0.0
             self.on_playback_finished(playback_position=pos, interrupted=True)
+        elif self._next_in_chain is not None:
+            self._next_in_chain.clear_buffer()
 
 
 class TextOutput(ABC):

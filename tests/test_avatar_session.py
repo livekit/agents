@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -15,6 +17,10 @@ from livekit.agents.voice.io import (
     PlaybackStartedEvent,
     _AudioSinkProxy,
 )
+from livekit.agents.voice.recorder_io.recorder_io import RecorderAudioOutput
+from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
+
+from .fake_io import FakeTextOutput
 
 pytestmark = pytest.mark.unit
 
@@ -975,3 +981,188 @@ async def test_failed_restart_calling_aclose_internally_restores_original_prior(
     assert session.output.audio is prior
     await avatar.aclose()
     assert session.output.audio is prior
+
+
+async def test_persona_switch_reattach_before_old_flush_does_not_stall_datastream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces a persona switch (avatar1.aclose() -> avatar2.start()) that
+    reattaches the wrapper chain around a new DataStreamAudioOutput before the
+    interrupted speech's forwarding task calls flush() / clear_buffer().
+    """
+    room = MagicMock()
+    room.isconnected.return_value = True
+    room.remote_participants = {"tavus": MagicMock(), "lemonslice": MagicMock()}
+    room.local_participant._rpc_handlers = {}
+    room.local_participant.perform_rpc = AsyncMock(return_value="")
+    writer = MagicMock(spec=rtc.ByteStreamWriter)
+    writer.write = AsyncMock()
+    writer.aclose = AsyncMock()
+    room.local_participant.stream_bytes = AsyncMock(return_value=writer)
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._datastream_io.utils.wait_for_participant", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.utils.wait_for_participant", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.utils.wait_for_track_publication", AsyncMock()
+    )
+
+    ds1 = DataStreamAudioOutput(room, destination_identity="tavus", clear_buffer_timeout=None)
+    ds2 = DataStreamAudioOutput(room, destination_identity="lemonslice", clear_buffer_timeout=None)
+    await ds1._start_task()
+    await ds2._start_task()
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    avatar1 = _FakeAvatarSession(sink=ds1, identity="tavus")
+    avatar2 = _FakeAvatarSession(sink=ds2, identity="lemonslice")
+
+    try:
+        await avatar1.start(session, room=room)
+        wrapper = _PassthroughWrapper(next_in_chain=ds1, label="TranscriptSynchronizer")
+        session.output.audio = wrapper
+        proxy = wrapper.next_in_chain
+        assert isinstance(proxy, _AudioSinkProxy)
+
+        # Old speech starts streaming on avatar1 (Tavus).
+        with patch("livekit.agents.voice.avatar._datastream_io.time.time", return_value=100.0):
+            await wrapper.capture_frame(_silence(duration_s=1.0))
+
+        # Persona switch closes avatar1 and starts avatar2 before the old forwarding
+        # task finishes closing its TTS stream and flushes.
+        with patch("livekit.agents.voice.io.time.time", return_value=100.4):
+            await avatar1.aclose()
+        assert session.output.audio is None
+        assert proxy.next_in_chain is None
+
+        await avatar2.start(session, room=room)
+        assert session.output.audio is wrapper
+        assert proxy.next_in_chain is ds2
+
+        # Old forwarding task cleanup flushes + clears without sending any frames to ds2.
+        wrapper.flush()
+        wrapper.clear_buffer()
+
+        ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+        assert ev.interrupted is True
+        assert ev.playback_position == pytest.approx(0.4)
+
+        # Next persona's greeting plays out cleanly on ds2.
+        await wrapper.capture_frame(_silence(duration_s=0.2))
+        wrapper.flush()
+        rpc = MagicMock(spec=rtc.RpcInvocationData)
+        rpc.caller_identity = "lemonslice"
+        rpc.payload = json.dumps({"playback_position": 0.2, "interrupted": False})
+        assert ds2._handle_playback_finished(rpc) == "ok"
+
+        ev2 = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+        assert ev2.interrupted is False
+        assert ev2.playback_position == pytest.approx(0.2)
+    finally:
+        await avatar1.aclose()
+        await avatar2.aclose()
+        await asyncio.gather(*ds1._tasks, *ds2._tasks, return_exceptions=True)
+        DataStreamAudioOutput._playback_finished_handlers.pop("tavus", None)
+        DataStreamAudioOutput._playback_finished_handlers.pop("lemonslice", None)
+
+
+async def test_persona_switch_with_recorder_and_synchronizer_unblocks_next_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full wrapper stack (RecorderAudioOutput -> TranscriptSynchronizer -> _AudioSinkProxy
+    -> DataStreamAudioOutput) across a persona switch where replacement attaches before
+    the interrupted speech flushes.
+    """
+    room = MagicMock()
+    room.isconnected.return_value = True
+    room.remote_participants = {"tavus": MagicMock(), "lemonslice": MagicMock()}
+    room.local_participant._rpc_handlers = {}
+    room.local_participant.perform_rpc = AsyncMock(return_value="")
+    writer = MagicMock(spec=rtc.ByteStreamWriter)
+    writer.write = AsyncMock()
+    writer.aclose = AsyncMock()
+    room.local_participant.stream_bytes = AsyncMock(return_value=writer)
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._datastream_io.utils.wait_for_participant", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.utils.wait_for_participant", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "livekit.agents.voice.avatar._types.utils.wait_for_track_publication", AsyncMock()
+    )
+
+    ds1 = DataStreamAudioOutput(room, destination_identity="tavus", clear_buffer_timeout=None)
+    ds2 = DataStreamAudioOutput(room, destination_identity="lemonslice", clear_buffer_timeout=None)
+    await ds1._start_task()
+    await ds2._start_task()
+
+    session: AgentSession[Any] = AgentSession(vad=None)
+    avatar1 = _FakeAvatarSession(sink=ds1, identity="tavus")
+    avatar2 = _FakeAvatarSession(sink=ds2, identity="lemonslice")
+    text_out = FakeTextOutput()
+    placed: list[tuple[float, rtc.AudioFrame]] = []
+    sync: TranscriptSynchronizer | None = None
+
+    try:
+        await avatar1.start(session, room=room)
+        sync = TranscriptSynchronizer(next_in_chain_audio=ds1, next_in_chain_text=text_out)
+        recorder = RecorderAudioOutput(
+            recording_io=MagicMock(recording=True, _encoding=True),
+            audio_output=sync.audio_output,
+            on_played=lambda started_at, frame: placed.append((started_at, frame)),
+        )
+        session.output.transcription = sync.text_output
+        session.output.audio = recorder
+
+        # Old reply starts streaming text + audio on tavus.
+        await sync.text_output.capture_text("old persona reply")
+        with patch("livekit.agents.voice.avatar._datastream_io.time.time", return_value=100.0):
+            await recorder.capture_frame(_silence(duration_s=1.0))
+
+        # Switch personas before old forwarding task flushes.
+        with patch("livekit.agents.voice.io.time.time", return_value=100.4):
+            await avatar1.aclose()
+        assert session.output.audio is None
+
+        await avatar2.start(session, room=room)
+        assert session.output.audio is recorder
+
+        # Old forwarding task finishes cleanup without sending frames to ds2.
+        sync.text_output.flush()
+        recorder.flush()
+        recorder.clear_buffer()
+
+        ev = await asyncio.wait_for(recorder.wait_for_playout(), timeout=0.5)
+        assert ev.interrupted is True
+        assert ev.playback_position == pytest.approx(0.4)
+        assert recorder.pending_since is None
+        assert len(placed) == 1
+        assert placed[0][1].duration == pytest.approx(0.4)
+
+        # Next persona's greeting flows through synchronizer + recorder to ds2 cleanly.
+        await sync.barrier()
+        await sync.text_output.capture_text("hello from lemonslice")
+        sync.text_output.flush()
+        await recorder.capture_frame(_silence(duration_s=0.2))
+        recorder.flush()
+
+        rpc = MagicMock(spec=rtc.RpcInvocationData)
+        rpc.caller_identity = "lemonslice"
+        rpc.payload = json.dumps({"playback_position": 0.2, "interrupted": False})
+        assert ds2._handle_playback_finished(rpc) == "ok"
+
+        ev2 = await asyncio.wait_for(recorder.wait_for_playout(), timeout=0.5)
+        assert ev2.interrupted is False
+        assert ev2.playback_position == pytest.approx(0.2)
+        await sync.barrier()
+        assert "hello from lemonslice" in "".join(text_out._messages)
+    finally:
+        await avatar1.aclose()
+        await avatar2.aclose()
+        if sync is not None:
+            await sync.aclose()
+        await asyncio.gather(*ds1._tasks, *ds2._tasks, return_exceptions=True)
+        DataStreamAudioOutput._playback_finished_handlers.pop("tavus", None)
+        DataStreamAudioOutput._playback_finished_handlers.pop("lemonslice", None)
