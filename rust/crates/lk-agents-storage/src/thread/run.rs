@@ -513,12 +513,10 @@ impl Run {
             self.partition_key.thread.ensure_schema().await?;
         }
         let lease = opts.lease;
-        // A releasing commit ends ownership. A renewal still in flight would then find the lease
-        // gone and take the run's own release for a lost lease.
         if lease == LeaseAfterCommit::Release
             && let Some(held) = &self.lease
         {
-            held.stop();
+            held.releasing();
         }
         let out = match self.writes(opts) {
             Ok(commit) => match self.send_resolving(&commit, lease).await {

@@ -357,6 +357,39 @@ async fn a_renewal_racing_the_releasing_commit_does_not_lose_the_lease() {
     assert!(!lease.is_lost(), "the run's own release was taken for a lost lease");
 }
 
+/// The same race through a drained release, as an A2A turn's lease ends: the renewal finds the
+/// partition released by the lease's own write.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_racing_a_drained_release_does_not_lose_the_lease() {
+    use std::time::Duration;
+    let file = crate::testing::TempDatabase::new();
+    let connection = std::sync::Arc::new(SlowReplies {
+        database: file.connect().await,
+        _file: file,
+        acquire_delay: Duration::ZERO,
+        renewal_delay: Duration::ZERO,
+        renewal_lag: Duration::from_millis(1_500),
+        write_delay: Duration::from_secs(1),
+        stall_after_first: false,
+        attempts: parking_lot::Mutex::new(Vec::new()),
+    });
+    let thread = slow_thread(connection.clone()).await;
+    let started = tokio::time::Instant::now();
+    let run = thread
+        .partition("desk")
+        .open(RunOptions::new("run", "task"), &crate::Holder::new("test"))
+        .await
+        .unwrap();
+    let lease = run.lease().unwrap().clone();
+    // The renewal leaves at 3 s and lands at 4.5 s; the release applies at 3.9 s, answered at 4.9 s.
+    tokio::time::sleep_until(started + Duration::from_millis(3_900)).await;
+    assert_eq!(connection.attempts.lock().len(), 1, "the renewal is in flight");
+    assert!(lease.release_if_drained().await.unwrap());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!lease.is_lost(), "the lease's own release was taken for a lost lease");
+    drop(run);
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_acknowledgments_do_not_shift_the_renewal_cadence() {
     use std::time::Duration;
