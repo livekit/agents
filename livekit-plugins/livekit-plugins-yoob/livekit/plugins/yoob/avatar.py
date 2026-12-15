@@ -205,10 +205,11 @@ class AvatarSession:
         """
         session = self._ensure_http_session()
         payload: dict[str, object] = {"characters": [self._character]}
-        deadline = time.monotonic() + _SESSION_BUDGET
+        loop = asyncio.get_running_loop()  # the clock aiohttp's timeouts run on
+        deadline = loop.time() + _SESSION_BUDGET
         attempts = self._conn_options.max_retry + 1
         for attempt in range(attempts):
-            remaining = deadline - time.monotonic()
+            remaining = deadline - loop.time()
             # retry only if the wait and a useful next attempt still fit in the budget
             last = attempt + 1 >= attempts or remaining < self._conn_options.retry_interval + 1.0
             try:
@@ -233,7 +234,7 @@ class AvatarSession:
                                 ) from e
                         return response.status, body
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                if last or deadline - time.monotonic() < self._conn_options.retry_interval + 1.0:
+                if last or deadline - loop.time() < self._conn_options.retry_interval + 1.0:
                     logger.warning("failed to reach the yoob avatar api", exc_info=e)
                     raise rtc.RpcError(
                         rtc.RpcError.ErrorCode.APPLICATION_ERROR, "Yoob could not be reached"
