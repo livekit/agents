@@ -80,7 +80,12 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
 
 
 def _normalize_ipv6_no_proxy(no_proxy: str) -> str:
-    """Canonicalize IPv6 literals inside a ``NO_PROXY`` list (bare or ``[addr]:port``)."""
+    """Canonicalize IPv6 literals inside a ``NO_PROXY`` list to bracketed form.
+
+    Wrapping bare IPv6 entries in ``[...]`` lets ``proxy_bypass_environment`` match
+    them against bracketed ``[addr]:port`` targets without ``_splitport`` mistaking a
+    trailing numeric IPv6 group (e.g. ``:2`` in ``fd00::1:2``) for a port.
+    """
     entries: list[str] = []
     for raw in no_proxy.split(","):
         entry = raw.strip()
@@ -97,7 +102,7 @@ def _normalize_ipv6_no_proxy(no_proxy: str) -> str:
                     pass
         else:
             try:
-                entries.append(str(ipaddress.IPv6Address(entry)))
+                entries.append(f"[{ipaddress.IPv6Address(entry)}]")
                 continue
             except ValueError:
                 pass
@@ -130,10 +135,7 @@ def _should_bypass_proxy(url: URL) -> bool:
             pass
         normalized = {"no": _normalize_ipv6_no_proxy(no_proxy)}
         bracketed = f"[{host}]:{port}" if port is not None else f"[{host}]"
-        return bool(
-            proxy_bypass_environment(host, proxies=normalized)
-            or proxy_bypass_environment(bracketed, proxies=normalized)
-        )
+        return bool(proxy_bypass_environment(bracketed, proxies=normalized))
 
     candidates = [host]
     if url.raw_host and url.raw_host != host:
