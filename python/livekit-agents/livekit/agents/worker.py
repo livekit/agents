@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import multiprocessing as mp
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
@@ -256,13 +257,18 @@ class AgentServer(AgentHandler):
                 asyncio_debug=asyncio.get_running_loop().get_debug(),
             )
         finally:
-            # A reply can reach the caller before its Cloud report finishes.
-            if text_doors:
-                await asyncio.gather(*(door.aclose() for door in text_doors))
-            if self._thread_server is not None:
-                await self._thread_server.aclose()
-                self._thread_server = None
-            await telemetry._shutdown()
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(telemetry._shutdown)
+                if self._thread_server is not None:
+                    cleanup.push_async_callback(self._thread_server.aclose)
+                    self._thread_server = None
+                # A reply can reach the caller before its Cloud report finishes.
+                results = await asyncio.gather(
+                    *(door.aclose() for door in text_doors), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
 
     def _ensure_runtime(self) -> _core.ServerRuntime:
         if self._runtime is None:

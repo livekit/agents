@@ -15,8 +15,8 @@ use lk_agents_net::signal;
 use tokio::sync::mpsc;
 
 use super::{ActiveRun, Progress, RunSetup};
-use crate::a2a::recording::Recording;
 use crate::telemetry;
+use lk_agents_abi::a2a::turn::RunRecording;
 use lk_agents_net::env::ProcessEnv;
 
 /// Updates the consumer may lag behind by before the run waits for it.
@@ -154,7 +154,7 @@ impl Runner {
             cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
-        let recording = Recording::start(request.output.as_deref(), None);
+        let recording = request.output.as_ref().and_then(|port| port.start_recording(None));
         let mut cx = cx.continuing(parent);
         if let Some(recording) = &recording {
             cx = recording.context(cx);
@@ -211,7 +211,7 @@ impl Runner {
 
 /// One invocation's updates. Dropping it cancels the run; its work still settles.
 pub struct Updates {
-    recording: Option<Arc<Recording>>,
+    recording: Option<Arc<dyn RunRecording>>,
     run: ActiveRun,
     updates: mpsc::Receiver<RunUpdate>,
     clock: Arc<dyn Clock>,

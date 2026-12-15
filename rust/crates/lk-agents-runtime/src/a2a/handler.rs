@@ -96,7 +96,7 @@ pub struct SessionWrite {
 
 /// What the handler reports through.
 pub struct HandlerTurn {
-    pub(crate) recording: Option<super::recording::HandlerRecording>,
+    recording: Option<super::recording::HandlerRecording>,
     task_id: String,
     /// A turn that ended reads no more reports: a checkpoint then counts as a go-ahead and a
     /// session write as refused, through their dropped reply.
@@ -123,6 +123,13 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
+    fn start_recording(
+        &self,
+        request: Option<lk_agents_abi::telemetry::report::RecordingRequest>,
+    ) -> Option<Arc<dyn lk_agents_abi::a2a::turn::RunRecording>> {
+        self.recording.as_ref()?.start(request)
+    }
+
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
     }

@@ -245,7 +245,7 @@ pub struct Runner {
     /// runner, so they live only as long as that request.
     agents: Mutex<Option<BTreeMap<String, TextSessionAgent>>>,
     control: Mutex<Option<Control>>,
-    recording: std::sync::OnceLock<std::sync::Weak<Recording>>,
+    recording: std::sync::OnceLock<std::sync::Weak<dyn RunRecording>>,
     spawner: fn() -> Result<Arc<dyn Spawner>, lk_agents_net::env::ProcessError>,
     clock: Arc<dyn Clock>,
     tracer: telemetry::Tracer,
@@ -415,7 +415,8 @@ impl Runner {
             .transpose()
             .map_err(|error| Invalid(error.to_string()))?
             .flatten();
-        let recording = Recording::start(request.output.as_deref(), request.record);
+        let recording =
+            request.output.as_ref().and_then(|port| port.start_recording(request.record));
         let mut cx = cx;
         if let Some(handle) = &recording {
             cx = handle.context(cx);
@@ -442,7 +443,7 @@ fn start(
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
     cx: telemetry::Cx,
-    mut recording: Option<Arc<Recording>>,
+    mut recording: Option<Arc<dyn RunRecording>>,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {

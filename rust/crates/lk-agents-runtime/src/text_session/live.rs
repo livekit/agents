@@ -58,7 +58,7 @@ pub(crate) struct LiveControl {
 }
 
 pub(crate) struct LiveInput {
-    recording: Option<Arc<Recording>>,
+    recording: Option<Arc<dyn RunRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
@@ -67,7 +67,7 @@ pub(crate) struct LiveInput {
 }
 
 pub(super) struct LiveRequest {
-    pub recording: Option<Arc<Recording>>,
+    pub recording: Option<Arc<dyn RunRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
@@ -216,6 +216,9 @@ impl Driver {
         {
             return self.session.handle(SessionEvent::PersistenceFailed(error), self.clock.now());
         }
+        if working && let (Some(recording), Ok(turn)) = (&request.recording, result.as_ref()) {
+            recording.progress(&turn.result);
+        }
         let update = if !working {
             Some(match result.as_ref() {
                 Ok(turn) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
@@ -275,7 +278,7 @@ pub(super) fn attach(
     clock: Arc<dyn Clock>,
     output: Option<crate::agent_run::output::Target>,
     cx: telemetry::Cx,
-    recording: Option<Arc<Recording>>,
+    recording: Option<Arc<dyn RunRecording>>,
 ) -> Result<(runner::Updates, runner::Control), Invalid> {
     let live = port.live.as_ref().ok_or_else(|| {
         Invalid("this active conversation does not accept live endpoint turns".into())

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::telemetry::{Cx, JobKey, SessionReport, SpanContext};
-use lk_agents_abi::a2a::turn::HandlerPort;
+use lk_agents_abi::a2a::turn::RunRecording;
 use lk_agents_abi::a2a::turn::{HandlerOutput, TurnContext};
 use lk_agents_abi::telemetry::policy::{SHUTDOWN_TIMEOUT_SECONDS, UPLOAD_TIMEOUT_SECONDS};
 use lk_agents_abi::telemetry::report::{RecordingOptions, RecordingRequest};
@@ -58,6 +58,11 @@ impl HandlerRecording {
         }
     }
 
+    pub(super) fn start(&self, request: Option<RecordingRequest>) -> Option<Arc<dyn RunRecording>> {
+        self.ran_session.store(true, Ordering::Release);
+        Some(Arc::new(self.open(request, unix_secs(self.target.clock.wall()))?))
+    }
+
     pub(super) fn finish_handler(&self, ctx: &TurnContext, output: &HandlerOutput) {
         // A disabled session must never be recaptured through the handler's aggregate result.
         if self.ran_session.load(Ordering::Acquire) {
@@ -69,7 +74,12 @@ impl HandlerRecording {
             items.insert(0, ctx.message.clone());
         }
         if output.new_items.is_empty()
-            && let Some(text) = output.output.as_ref().and_then(|v| v.as_str())
+            && let Some(text) = lk_agents_core::a2a::outcome::direct_reply(
+                output.output.as_ref(),
+                output.error.is_some(),
+                output.status.is_some(),
+                output.interrupted,
+            )
         {
             items.push(
                 ChatMessage::text(
@@ -122,6 +132,7 @@ impl HandlerRecording {
             key,
             conversation: ConversationAttributes::new(Some(&self.thread), self.channel.as_deref()),
             options: parking_lot::Mutex::new(Some(options)),
+            pending: Default::default(),
             started_at,
             endpoint: self.endpoint.clone(),
             parent: self.parent,
@@ -129,7 +140,14 @@ impl HandlerRecording {
     }
 }
 
-pub(crate) struct Recording {
+#[derive(Default)]
+struct Pending {
+    items: Vec<ChatItem>,
+    usage: lk_agents_core::usage::Ledger,
+}
+
+struct Recording {
+    pending: parking_lot::Mutex<Option<Pending>>,
     target: Arc<Target>,
     prior_ids: Arc<HashSet<String>>,
     exporter: Arc<Exporter>,
@@ -141,19 +159,8 @@ pub(crate) struct Recording {
     parent: Option<SpanContext>,
 }
 
-impl Recording {
-    pub(crate) fn start(
-        output: Option<&dyn HandlerPort>,
-        record: Option<RecordingRequest>,
-    ) -> Option<Arc<Self>> {
-        let port = output?;
-        let handler = (port as &dyn std::any::Any).downcast_ref::<super::handler::HandlerTurn>()?;
-        let source = handler.recording.as_ref()?;
-        source.ran_session.store(true, Ordering::Release);
-        source.open(record, unix_secs(source.target.clock.wall())).map(Arc::new)
-    }
-
-    pub(crate) fn update(&self, request: RecordingRequest) {
+impl RunRecording for Recording {
+    fn update(&self, request: RecordingRequest) {
         let mut state = self.options.lock();
         let Some(options) = state.as_mut() else { return };
         let request = RecordingRequest { audio: None, redaction: None, ..request };
@@ -161,7 +168,7 @@ impl Recording {
         self.exporter.update_job(&self.key, options, false);
     }
 
-    pub(crate) fn context(&self, root: Cx) -> Cx {
+    fn context(&self, root: Cx) -> Cx {
         let parent = root.span().or(self.parent);
         root.continuing(parent)
             .with_job(Some(self.key.clone()))
@@ -169,10 +176,26 @@ impl Recording {
             .with_channel(self.conversation.channel.as_deref())
     }
 
-    pub(crate) fn finish_run(self: Arc<Self>, result: &lk_agents_abi::agent::run::RunResult) {
-        self.finish(result.new_messages.clone(), result.usage.clone());
+    fn progress(&self, result: &lk_agents_abi::agent::run::RunResult) {
+        let mut pending = self.pending.lock();
+        let pending = pending.get_or_insert_default();
+        pending.items.extend_from_slice(&result.new_messages);
+        pending.usage.add(&result.usage);
     }
 
+    fn finish_run(self: Arc<Self>, result: &lk_agents_abi::agent::run::RunResult) {
+        let pending = self.pending.lock().take();
+        if let Some(mut pending) = pending {
+            pending.items.extend_from_slice(&result.new_messages);
+            pending.usage.add(&result.usage);
+            self.finish(pending.items, pending.usage.snapshot());
+        } else {
+            self.finish(result.new_messages.clone(), result.usage.clone());
+        }
+    }
+}
+
+impl Recording {
     fn finish(self: Arc<Self>, mut items: Vec<ChatItem>, usage: lk_agents_abi::usage::Usage) {
         let Some(options) = self.options.lock().take().filter(|o| o.recording_enabled()) else {
             return;

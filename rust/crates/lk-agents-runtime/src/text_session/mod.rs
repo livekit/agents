@@ -22,11 +22,11 @@ use lk_agents_net::signal;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::a2a::recording::Recording;
 use crate::agent_run::RunSetup;
 use crate::agent_run::execution::{Execution, Report, Reporter};
 use crate::session::{CommandPort, SessionCommand};
 use crate::telemetry;
+use lk_agents_abi::a2a::turn::RunRecording;
 
 const UPDATE_QUEUE: usize = 16;
 
@@ -76,7 +76,7 @@ pub(super) struct Driver {
     clock: Arc<dyn Clock>,
     /// Where the invocations' `agent_run` spans open.
     cx: telemetry::Cx,
-    recording: Option<Arc<Recording>>,
+    recording: Option<Arc<dyn RunRecording>>,
     spawner: Arc<dyn Spawner>,
     events_tx: mpsc::Sender<(String, Report)>,
     progress: crate::agent_run::Progress,

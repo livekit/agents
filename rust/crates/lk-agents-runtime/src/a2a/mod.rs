@@ -3,7 +3,7 @@ mod conversation;
 pub mod door;
 pub mod handler;
 mod live;
-pub(crate) mod recording;
+mod recording;
 
 use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;

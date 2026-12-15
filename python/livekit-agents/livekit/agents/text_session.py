@@ -43,7 +43,7 @@ class TextSession(Generic[Context_T, Output_T]):
     def update_options(self, *, record: bool | RecordingOptions) -> None:
         """Change Cloud recording for active and future A2A runs.
 
-        The final settings apply to the whole turn's transcript and report logs.
+        The final transcript setting covers the whole turn and its report chat items.
         Trace changes apply as spans end. Redaction is fixed at startup.
         """
         patch = recording_request(record)

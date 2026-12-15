@@ -12,12 +12,21 @@ from aiohttp import web
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 
-from livekit.agents import Agent, AgentServer, JobContext, TextSession, VoiceSession
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    JobContext,
+    Rejected,
+    TextSession,
+    VoiceSession,
+    Working,
+    inference,
+)
 from livekit.agents.a2a import A2ASessionContext
 from livekit.agents.storage import Storage
 from livekit.agents.voice.agent_session import RecordingOptions
 from livekit.protocol import agent as proto
-from tests.fakes import FakeLLM
+from tests.fakes import FakeLLM, until
 
 from .a2a_door import message_send, serving
 from .conftest import RunJob
@@ -316,3 +325,175 @@ async def test_hosted_job_logs_follow_session_updates(
         assert "before opt-in" not in logs and "private interval" not in logs
     else:
         assert not exported.exists()
+
+
+@pytest.mark.parametrize("status", [Working("private status"), Rejected("private status")])
+async def test_direct_status_is_not_an_assistant_message(
+    thread_storage: Storage, uploads: dict[str, list[bytes]], status: Working | Rejected
+) -> None:
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="desk",
+        api_key="test",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+
+    @server.a2a_session(endpoint="desk", description="Help.")
+    async def desk(ctx: A2ASessionContext) -> object:
+        return status
+
+    async with serving(server) as url, httpx.AsyncClient() as client:
+        response = await client.post(f"{url}/desk/v1", json=message_send("Question"))
+        assert "private status" in response.text
+    (body,) = uploads["recordings"]
+    assert b"Question" in body and b"private status" not in body
+    (item,) = [r for r in report_logs(uploads) if r.body.string_value == "chat item"]
+    assert b"Question" in item.SerializeToString()
+
+
+async def test_live_recording_keeps_progress_with_its_own_request(
+    thread_storage: Storage, uploads: dict[str, list[bytes]]
+) -> None:
+    from .test_live_inbox import BookingService, front_desk, handler_for, send, streaming
+
+    service = BookingService()
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="desk",
+        api_key="test",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+    server.a2a_session(endpoint="desk", description="Help.", inbox="live")(
+        handler_for(front_desk(service))
+    )
+    async with (
+        serving(server) as url,
+        httpx.AsyncClient(base_url=url + "/desk") as client,
+        streaming(client, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "booking never reported progress")
+        await client.post(
+            "/v1", json=send("When is check-in?", "m-side", context_id=booking.task["contextId"])
+        )
+        service.gate.set()
+        await until(lambda: booking.reader.done(), "booking did not settle")
+
+    booking_body, side_body = sorted(
+        uploads["recordings"], key=lambda b: b"Reserve a room." not in b
+    )
+    for marker in (b"Reserve a room.", b"Booked reservation R1."):
+        assert booking_body.count(marker) == 1 and marker not in side_body
+    for marker in (b"When is check-in?", b"Check-in is at 3pm."):
+        assert side_body.count(marker) == 1 and marker not in booking_body
+    requests = [
+        field.value.int_value
+        for record in report_logs(uploads)
+        if record.body.string_value == "session report"
+        for attr in record.attributes
+        if attr.key == "usage"
+        for model in attr.value.array_value.values
+        for field in model.kvlist_value.values
+        if field.key == "requests"
+    ]
+    assert sorted(requests) == [1, 3]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_voice_recording_before_start(run_job: RunJob, enabled: bool) -> None:
+    reports: list[dict[str, bool]] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with VoiceSession(vad=None) as session:
+            session.update_options(record=False)
+            session.update_options(record={"traces": True, "audio": True})
+            await session.start(Agent(instructions="Help."), record={"audio": False})
+            options = ctx.make_session_report().options
+            assert isinstance(options, dict)
+            reports.append(options["recording_options"])
+        ctx.shutdown("done")
+
+    await run_job(entrypoint, proto.Job(id="AJ_early", enable_recording=enabled))
+    assert reports == [
+        {"audio": False, "traces": enabled, "logs": False, "transcript": False, "redaction": False}
+    ]
+
+
+async def test_invalid_running_update_keeps_recording_off(run_job: RunJob) -> None:
+    reports: list[dict[str, bool]] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with VoiceSession(vad=None) as session:
+            await session.start(Agent(instructions="Help."), record=False)
+            detector = inference.TurnDetector(
+                api_key="test", api_secret="test", base_url="http://localhost:9999"
+            )
+            with pytest.raises(ValueError, match="takes a mode on a running session"):
+                session.update_options(record=True, turn_handling={"turn_detection": detector})
+            options = ctx.make_session_report().options
+            assert isinstance(options, dict)
+            reports.append(options["recording_options"])
+        ctx.shutdown("done")
+
+    await run_job(entrypoint, proto.Job(id="AJ_invalid", enable_recording=True))
+    assert len(reports) == 1 and not any(reports[0].values())
+
+
+async def test_hosted_log_switch_can_read_report(
+    run_job: RunJob, hosted_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed: list[bool] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with VoiceSession(vad=None) as session:
+            await session.start(Agent(instructions="Help."), record=False)
+            output = ctx._hosted_output
+            assert output is not None
+            switch = output.update_logs
+
+            def read_report(enabled: bool) -> None:
+                options = ctx.make_session_report().options
+                assert isinstance(options, dict)
+                observed.append(options["recording_options"]["logs"])
+                with pytest.raises(ValueError, match="recording change is in progress"):
+                    session.update_options(record={"audio": True})
+                switch(enabled)
+
+            monkeypatch.setattr(output, "update_logs", read_report)
+            session.update_options(record={"logs": True})
+            session.update_options(record={"logs": False})
+        ctx.shutdown("done")
+
+    await run_job(entrypoint, proto.Job(id="AJ_callback", enable_recording=True))
+    assert observed == [False, True]
+
+
+async def test_failed_door_close_still_closes_thread_server(
+    thread_storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from livekit.agents import telemetry
+
+    server = AgentServer(storage=thread_storage, agent_name="desk")
+    runtime = Mock(run=AsyncMock())
+    thread_server = Mock(aclose=AsyncMock())
+    door = Mock(aclose=AsyncMock(side_effect=RuntimeError("door close failed")))
+    other = Mock(aclose=AsyncMock())
+    shutdown = AsyncMock()
+    monkeypatch.setattr(telemetry, "_install", Mock())
+    monkeypatch.setattr(telemetry, "_shutdown", shutdown)
+    monkeypatch.setattr(server, "_ensure_runtime", lambda: runtime)
+    monkeypatch.setattr(server, "_thread_server", thread_server)
+    monkeypatch.setattr(
+        server,
+        "_a2a_endpoints",
+        {"desk": Mock(_door=lambda: door), "other": Mock(_door=lambda: other)},
+    )
+
+    with pytest.raises(RuntimeError, match="door close failed"):
+        await server._run(unregistered=True)
+
+    other.aclose.assert_awaited_once()
+    thread_server.aclose.assert_awaited_once()
+    shutdown.assert_awaited_once()
+    assert server._thread_server is None

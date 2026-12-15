@@ -153,6 +153,10 @@ session.update_options(record={"audio": False})  # Skip the upload if this stays
 Both session types accept `update_options(record=...)`. For text, updates
 apply to active and future runs of that session.
 
+For RTC, updates before startup override the server defaults. Explicit settings
+in `start(record=...)` take precedence. If recording is being initialized or
+another recording update is in progress, a new recording update raises an error.
+
 - **RTC captures audio locally even with `record=False`.** Capture starts
   with the primary session when the job permits recording. Changing `audio`
   only controls upload. If enabled at session end, the upload includes the
