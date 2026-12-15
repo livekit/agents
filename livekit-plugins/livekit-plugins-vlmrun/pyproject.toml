@@ -21,9 +21,8 @@ classifiers = [
 ]
 dependencies = [
     "livekit-agents[images,openai]>=1.9.3",
-    # llm.py builds requests with the openai SDK directly; SDK 3.x uses httpx2.
+    # llm.py imports openai for the client type it takes
     "openai>=3.28,<4",
-    "httpx2>=2.12,<3",
 ]
 
 [project.urls]
