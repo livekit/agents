@@ -316,6 +316,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._slot_free = asyncio.Event()
         self._prompt: str | None = None
         self._user_text: str | None = None
+        self._history_seen = False
         self._prompt_warned = False
         self._tools_warned = False
         self._fallback: str | None = None
@@ -349,12 +350,16 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         # the model reads frames with the session's transcript, not earlier turns; a user
         # message added here is typed input (room chat, generate_reply(user_input=...)), and the
-        # newest one goes with the next frame's prompt
-        known = {item.id for item in self._chat_ctx.items}
-        for item in chat_ctx.items:
-            if item.type == "message" and item.role == "user" and item.id not in known:
-                if text := (item.text_content or "").strip():
-                    self._user_text = text
+        # newest one goes with the next reply's frame. The first update is the agent's whole
+        # history (AgentActivity sends it to every new session, after a handoff too), so it is
+        # only recorded: an old user message is not typed input
+        if self._history_seen:
+            known = {item.id for item in self._chat_ctx.items}
+            for item in chat_ctx.items:
+                if item.type == "message" and item.role == "user" and item.id not in known:
+                    if text := (item.text_content or "").strip():
+                        self._user_text = text
+        self._history_seen = True
         self._chat_ctx = chat_ctx.copy()
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
@@ -402,8 +407,11 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> asyncio.Future[llm.GenerationCreatedEvent]:
         fut: asyncio.Future[llm.GenerationCreatedEvent] = asyncio.Future()
+        # the typed message goes with this reply only, whether its frame is sent or not, so it
+        # never rides on a later, unrelated reply
+        user_text, self._user_text = self._user_text, None
         task = asyncio.create_task(
-            self._reply(fut, instructions if is_given(instructions) else None)
+            self._reply(fut, instructions if is_given(instructions) else None, user_text)
         )
         self._reply_tasks.add(task)
         task.add_done_callback(self._reply_tasks.discard)
@@ -476,10 +484,13 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 speech.finalize_handle.cancel()
 
     async def _reply(
-        self, fut: asyncio.Future[llm.GenerationCreatedEvent], instructions: str | None
+        self,
+        fut: asyncio.Future[llm.GenerationCreatedEvent],
+        instructions: str | None,
+        user_text: str | None,
     ) -> None:
         try:
-            reply = await self._send_frame(instructions)
+            reply = await self._send_frame(instructions, user_text)
             if reply.done:
                 # interrupted, or the session ended, while the frame was being sent
                 raise llm.RealtimeError("the VLM Run reply ended before it started")
@@ -519,7 +530,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             if not fut.done():
                 fut.set_exception(llm.RealtimeError("the VLM Run realtime session closed"))
 
-    async def _send_frame(self, instructions: str | None) -> _Reply:
+    async def _send_frame(self, instructions: str | None, user_text: str | None) -> _Reply:
         """Send the latest frame; generate_reply's timeout cancels it at any await."""
         self._fresh_frame()
         loop = asyncio.get_running_loop()
@@ -549,7 +560,6 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
                 # added to the session's instructions, as the openai realtime model does
                 prompt = self._instructions
-                user_text = self._user_text
                 for extra in (instructions, f"User: {user_text}" if user_text else None):
                     if extra:
                         prompt = f"{prompt}\n{extra}" if prompt else extra
@@ -587,8 +597,6 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                     except BaseException:
                         reply.close()
                         raise
-                    if self._user_text is user_text:
-                        self._user_text = None
                     self._last_frame_at = loop.time()
                     return reply
 

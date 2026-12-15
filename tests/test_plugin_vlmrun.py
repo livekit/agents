@@ -875,6 +875,7 @@ async def test_realtime_typed_user_message_goes_with_the_next_frame() -> None:
     await sess.update_instructions("Answer about the camera.")
     sess.push_video(_frame())
     try:
+        await sess.update_chat_ctx(llm.ChatContext.empty())
         ctx = sess.chat_ctx
         ctx.add_message(role="user", content="What color is the plate?")
         await sess.update_chat_ctx(ctx)
@@ -889,6 +890,58 @@ async def test_realtime_typed_user_message_goes_with_the_next_frame() -> None:
         await sess.generate_reply()
         assert ws.sent[3] == {"type": "session.update", "prompt": "Answer about the camera."}, (
             "the typed message goes with one frame, and is not sent again"
+        )
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_history_sent_at_session_start_is_not_typed_input() -> None:
+    # AgentActivity sends the agent's whole chat_ctx to each new session (a preloaded chat_ctx,
+    # or a handoff), so its user messages are not new
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Answer about the camera.")
+    sess.push_video(_frame())
+    try:
+        history = llm.ChatContext.empty()
+        history.add_message(role="user", content="What color was the plate?")
+        history.add_message(role="assistant", content="Blue.")
+        await sess.update_chat_ctx(history)
+        await sess.generate_reply(instructions="Greet the user.")
+        assert ws.sent[1] == {
+            "type": "session.update",
+            "prompt": "Answer about the camera.\nGreet the user.",
+        }, "the old user message is not sent as typed input"
+        ws.push(_reply_delta(0, "Hi."))
+        await _until(lambda: not sess._replies)
+        ctx = sess.chat_ctx
+        ctx.add_message(role="user", content="And the cup?")
+        await sess.update_chat_ctx(ctx)
+        await sess.generate_reply()
+        assert ws.sent[3] == {
+            "type": "session.update",
+            "prompt": "Answer about the camera.\nUser: And the cup?",
+        }, "a message added after the history is typed input"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_typed_message_is_dropped_with_a_failed_reply() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    await sess.update_instructions("Answer about the camera.")
+    try:
+        await sess.update_chat_ctx(llm.ChatContext.empty())
+        ctx = sess.chat_ctx
+        ctx.add_message(role="user", content="What color is the plate?")
+        await sess.update_chat_ctx(ctx)
+        with pytest.raises(llm.RealtimeError, match="video frame"):
+            await asyncio.wait_for(sess.generate_reply(), 1)
+        sess.push_video(_frame())
+        await sess.generate_reply()
+        prompts = [m["prompt"] for m in ws.sent if isinstance(m, dict) and "prompt" in m]
+        assert all("User:" not in p for p in prompts), (
+            "the typed message went with the reply that failed, not a later one"
         )
     finally:
         await sess.aclose()
