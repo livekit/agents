@@ -115,6 +115,7 @@ checkpoints shared conversation state; save application fields explicitly.
 | `task_id`           | optional: the tracked work this turn answers; absent for taskless conversation                                                                                       |
 | `tasks`             | the partition's recent tasks                                                                                              |
 | `caller_history`    | a delegating caller's conversation, when it sent one; see [multi-agent composition](agents.md#working-with-other-agents)                           |
+| `caller_turns`      | the person's own recent turns, verbatim and oldest first, that a delegating frontend attached to this request; see [remote agents](tools.md#remote-agents-as-tools) |
 | `update(text)`      | a progress message to the client while the turn runs                                                                 |
 | `stream(source)`    | forward text chunks from an async iterable as they arrive; returns the joined text                                   |
 

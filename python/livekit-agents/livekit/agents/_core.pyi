@@ -9,6 +9,7 @@ from ._generated._core_a2a import (
     Reply as Reply,
     Turn as Turn,
     _core_a2a_agent_card as _core_a2a_agent_card,
+    _core_a2a_caller_turns as _core_a2a_caller_turns,
     _core_a2a_message_data as _core_a2a_message_data,
     _core_a2a_message_text as _core_a2a_message_text,
     _core_A2ADoor as _core_A2ADoor,
