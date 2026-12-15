@@ -3904,8 +3904,33 @@ dependencies = [
     { name = "livekit-agents" },
 ]
 
+[package.optional-dependencies]
+bvc = [
+    { name = "livekit-plugins-murf-bvc", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-murf-bvc", marker = "(sys_platform == 'darwin' or sys_platform == 'linux') and extra == 'bvc'", specifier = ">=0.3.5" },
+]
+provides-extras = ["bvc"]
+
+[[package]]
+name = "livekit-plugins-murf-bvc"
+version = "0.3.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "livekit" },
+    { name = "livekit-agents" },
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/77/fd/1eb21ffa58b2ae02117b986405deee026a536118623ff01e7e72704bef10/livekit_plugins_murf_bvc-0.3.5-py3-none-macosx_10_15_x86_64.whl", hash = "sha256:576a1d92444041210b545231f6116ae14986a326148ba72fbc77984869f2d346", size = 39270148, upload-time = "2026-12-13T11:31:01.222Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/2b/d3767a72a7c563cda6b87cb79652931688c4f281d3d8a6943206528c083e/livekit_plugins_murf_bvc-0.3.5-py3-none-macosx_11_0_arm64.whl", hash = "sha256:941274664ecceddc9d54d8072849bcfb1ae8a4832b407c36503116984c919070", size = 39507271, upload-time = "2026-12-13T11:31:05.668Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/e6/68da1c85b42a8a253481a896782b6d66ae160541c2013eb2d4ad4c174ab8/livekit_plugins_murf_bvc-0.3.5-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:8ab9a57f349d9e08fcaa4bad753f642a46c9ed5db2700b112c6e0da85ea2c137", size = 39217253, upload-time = "2026-12-13T11:31:10.094Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/a6/9cc97ef92f99fb49c2966527ca9b62e1edba1d4f7b69bb621b6ba0419b37/livekit_plugins_murf_bvc-0.3.5-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:adfce389fea429e9cc63c8382b31d1de172076f0f018506acdf55def598aaee6", size = 39257383, upload-time = "2026-12-13T11:31:14.173Z" },
+]
 
 [[package]]
 name = "livekit-plugins-nabrah"

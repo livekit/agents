@@ -13,3 +13,51 @@ pip install livekit-plugins-murf
 ## Pre-requisites
 
 You'll need an API key from Murf AI. It can be set as an environment variable: `MURF_API_KEY` 
+
+## Background voice cancellation (optional)
+
+Murf BVC removes background voices and noise from the user's audio before VAD, turn detection and
+STT see it. It runs on CPU inside the agent process. It is an optional extra, so agents that only
+use `murf.TTS` never install or load it:
+
+```bash
+pip install "livekit-plugins-murf[bvc]"
+```
+
+It supports Linux (glibc 2.28+, x86_64 or aarch64) and macOS, and uses the same `MURF_API_KEY`.
+
+```python
+from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, cli, room_io
+from livekit.plugins import murf
+
+server = AgentServer()
+
+
+def prewarm(proc: JobProcess):
+    murf.prewarm_bvc()  # optional: fetch the license and load models before the first call
+
+
+server.setup_fnc = prewarm
+
+
+@server.rtc_session()
+async def entrypoint(ctx: JobContext):
+    session = AgentSession(
+        tts=murf.TTS(voice="Natalie", style="Conversational", model="FALCON"),
+        # ... your STT, LLM, VAD, turn detection
+    )
+    await session.start(
+        room=ctx.room,
+        agent=Agent(instructions="You are a helpful assistant."),
+        room_options=room_io.RoomOptions(
+            audio_input=room_io.AudioInputOptions(noise_cancellation=murf.BVC()),
+        ),
+    )
+
+
+if __name__ == "__main__":
+    cli.run_app(server)
+```
+
+`murf.BVC` and `murf.prewarm_bvc` are imported only when first accessed. Without the extra installed,
+accessing them raises an `ImportError` that says how to install it.
