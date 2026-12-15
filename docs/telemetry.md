@@ -381,8 +381,7 @@ The `session_close` span includes `lk.session_usage` as a JSON array of flat
 per-model usage rows. The session report keeps the 2.0 usage structure.
 For LLM token totals, choose either the `gen_ai.client.token.usage` histogram
 sum by `gen_ai.token.type` or the per-modality counters. Adding both counts
-the same tokens twice. See the [compatibility audit](internals/telemetry-audit/README.md)
-for restored signals and remaining gaps.
+the same tokens twice.
 
 When a SIP participant links, the session span copies every `sip.*` attribute
 to `lk.sip.*`. Only `sip.phoneNumber` receives the PII marker and appears as
