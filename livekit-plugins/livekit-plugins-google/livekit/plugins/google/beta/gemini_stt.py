@@ -21,6 +21,7 @@ import json
 import os
 import re
 import unicodedata
+import weakref
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -88,6 +89,8 @@ GEMINI_API_VERSION = "v1beta"
 # long stretch without a final (silence before the session ends) isn't held back until
 # teardown, when the session may no longer be listening for metrics.
 MAX_UNREPORTED_AUDIO = 5.0
+# the Live API and gemini-transcribe-1 take up to 1000 custom vocabulary terms
+MAX_CUSTOM_VOCABULARY = 1000
 
 
 def _is_unary_model(model: str) -> bool:
@@ -405,6 +408,8 @@ class STT(stt.STT):
                 interim_results=not unary,
                 diarization=diarization,
                 offline_recognize=unary,
+                # gemini-transcribe-1 can't combine custom_vocabulary with these
+                keyterms=not (word_timestamps or diarization),
             )
         )
 
@@ -434,6 +439,12 @@ class STT(stt.STT):
             default_location=_default_vertex_location(model),
         )
 
+        # the user's own terms (constructor / update_options) and the framework's session
+        # keyterms are kept apart and merged when a request or session is configured
+        self._user_vocabulary = list(custom_vocabulary or [])
+        self._session_keyterms: list[str] = []
+        self._streams = weakref.WeakSet[RecognizeStream]()
+
     @property
     def model(self) -> str:
         return self._opts.model
@@ -454,11 +465,57 @@ class STT(stt.STT):
                 "STT in stt.StreamAdapter, or use a Live model"
             )
 
-        opts = self._opts
+        # each stream gets its own copy, so a vocabulary update reaches it explicitly
+        opts = replace(self._opts)
         if is_given(language):
-            opts = replace(self._opts, language=LanguageCode(language))
+            opts.language = LanguageCode(language)
 
-        return RecognizeStream(stt=self, opts=opts, conn_options=conn_options)
+        stream = RecognizeStream(stt=self, opts=opts, conn_options=conn_options)
+        self._streams.add(stream)
+        return stream
+
+    def update_options(
+        self, *, custom_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
+    ) -> None:
+        """Update the custom vocabulary for new requests and streams, and the open streams.
+
+        An open stream reconnects to apply it, after the current utterance if the user is
+        speaking. In smart mode it waits for the next Live session instead, so the document
+        is kept. Session keyterms set by the framework are kept and merged in.
+        """
+        if not is_given(custom_vocabulary):
+            return
+        if custom_vocabulary and (self._opts.word_timestamps or self._opts.diarization):
+            raise ValueError(
+                "custom_vocabulary can't be combined with word_timestamps or diarization"
+            )
+        self._user_vocabulary = list(custom_vocabulary or [])
+        self._opts.custom_vocabulary = self._merged_vocabulary()
+        for stream in self._streams:
+            stream.update_options(custom_vocabulary=self._opts.custom_vocabulary)
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        if not self._capabilities.keyterms:
+            super()._update_session_keyterms(keyterms)
+            return
+        if keyterms == self._session_keyterms:
+            return
+        self._session_keyterms = list(keyterms)
+        self._opts.custom_vocabulary = self._merged_vocabulary()
+        for stream in self._streams:
+            stream.update_options(custom_vocabulary=self._opts.custom_vocabulary)
+
+    def _merged_vocabulary(self) -> list[str] | None:
+        merged = list(dict.fromkeys([*self._user_vocabulary, *self._session_keyterms]))
+        if len(merged) > MAX_CUSTOM_VOCABULARY:
+            # the user's own terms come first, so it is session keyterms that are dropped
+            logger.warning(
+                "Gemini STT accepts up to %d custom vocabulary terms, dropping %d",
+                MAX_CUSTOM_VOCABULARY,
+                len(merged) - MAX_CUSTOM_VOCABULARY,
+            )
+            merged = merged[:MAX_CUSTOM_VOCABULARY]
+        return merged or None
 
     async def _recognize_impl(
         self,
@@ -630,6 +687,8 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 
 
 class RecognizeStream(stt.RecognizeStream):
+    # a vocabulary update the current Live session doesn't have yet
+    _pending_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
     _speaking: bool = False
     _explicit_activity: bool = False
     _speech_has_final: bool = False
@@ -654,6 +713,35 @@ class RecognizeStream(stt.RecognizeStream):
         self._explicit_activity = False
         self._speech_has_final = False
         self._awaiting_late_final = False
+        self._reconnect_event = asyncio.Event()
+
+    def update_options(self, *, custom_vocabulary: list[str] | None) -> None:
+        """Reconnect with a new custom vocabulary, once the current utterance is done.
+
+        Smart mode doesn't reconnect for it: the next Live session picks it up.
+        """
+        if (custom_vocabulary or None) == (self._opts.custom_vocabulary or None):
+            # The latest update can also undo a change held during speech.
+            self._pending_vocabulary = NOT_GIVEN
+            return
+        self._pending_vocabulary = custom_vocabulary
+        self._apply_pending_vocabulary()
+
+    @property
+    def _speech_open(self) -> bool:
+        # the user is speaking (ACTIVITY_START, or a transcript without one), or speech
+        # ended and its final transcript hasn't arrived yet
+        return self._speaking or self._awaiting_late_final
+
+    def _apply_pending_vocabulary(self) -> None:
+        if not is_given(self._pending_vocabulary) or self._speech_open:
+            # reconnecting mid-speech would cut off the words the user is saying
+            return
+        if self._opts.mode == "smart":
+            # a new Live session starts a new document, which would drop the text the
+            # user has dictated so far
+            return
+        self._reconnect_event.set()
 
     def _start_speaking(
         self, *, audio_offset: NotGivenOr[float] = NOT_GIVEN, explicit: bool = False
@@ -718,8 +806,8 @@ class RecognizeStream(stt.RecognizeStream):
         )
         self._unreported_audio = 0.0
 
-    async def _run(self) -> None:
-
+    def _live_config(self) -> types.LiveConnectConfig:
+        # rebuilt for every session, so a vocabulary update applies on reconnect
         # An empty list means "detect the language", per
         # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
         # Both backends accept these -- verified against gemini-3.5-transcribe-live on the
@@ -734,48 +822,60 @@ class RecognizeStream(stt.RecognizeStream):
             ),
         )
 
-        config = types.LiveConnectConfig(
+        return types.LiveConnectConfig(
             response_modalities=["TEXT"],
             input_audio_transcription=input_audio_transcription,
         )
 
+    async def _run_session(self, config: types.LiveConnectConfig) -> bool:
+        """Run one Live session; return True when a reconnect was requested."""
         # a new Live session starts a new smart-mode document
         self._document = ""
         self._speaking = False
         self._explicit_activity = False
         self._speech_has_final = False
         self._awaiting_late_final = False
+        async with self._client.aio.live.connect(model=self._opts.model, config=config) as session:
+            drain_started = asyncio.Event()
+            final_required = asyncio.Event()
+
+            async def send() -> None:
+                await self._send_loop(session)
+                drain_started.set()
+                await session.send_realtime_input(audio_stream_end=True)
+
+            async def receive() -> None:
+                while True:
+                    completed = await self._receive_loop(session, final_required=final_required)
+                    if not completed:
+                        raise APIConnectionError("Gemini STT connection closed unexpectedly")
+
+            try:
+                return await self._run_connection_tasks(
+                    asyncio.create_task(send()),
+                    asyncio.create_task(receive()),
+                    reconnect=self._reconnect_event,
+                    drain_started=drain_started,
+                    require_completion=final_required,
+                    drain_quiet_timeout=2.0,
+                )
+            finally:
+                # close any open speech segment before reporting trailing usage or reconnecting
+                self._stop_speaking()
+                # audio after the last final, e.g. trailing silence or a dropped session
+                self._report_usage()
+
+    async def _run(self) -> None:
         try:
-            async with self._client.aio.live.connect(
-                model=self._opts.model, config=config
-            ) as session:
-                drain_started = asyncio.Event()
-                final_required = asyncio.Event()
-
-                async def send() -> None:
-                    await self._send_loop(session)
-                    drain_started.set()
-                    await session.send_realtime_input(audio_stream_end=True)
-
-                async def receive() -> None:
-                    while True:
-                        completed = await self._receive_loop(session, final_required=final_required)
-                        if not completed:
-                            raise APIConnectionError("Gemini STT connection closed unexpectedly")
-
-                try:
-                    await self._run_connection_tasks(
-                        asyncio.create_task(send()),
-                        asyncio.create_task(receive()),
-                        drain_started=drain_started,
-                        require_completion=final_required,
-                        drain_quiet_timeout=2.0,
-                    )
-                finally:
-                    # close any open speech segment before reporting trailing usage or reconnecting
-                    self._stop_speaking()
-                    # audio after the last final, e.g. trailing silence or a dropped session
-                    self._report_usage()
+            while True:
+                # every new session takes the held update, whatever the reason for it
+                self._reconnect_event.clear()
+                if is_given(self._pending_vocabulary):
+                    self._opts.custom_vocabulary = self._pending_vocabulary
+                    self._pending_vocabulary = NOT_GIVEN
+                if not await self._run_session(self._live_config()):
+                    break
+                self._input_ch.restart_provider_clock()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the
@@ -995,6 +1095,9 @@ class RecognizeStream(stt.RecognizeStream):
 
                 if turn_completed and not self._explicit_activity:
                     self._stop_speaking()
+
+                # a vocabulary update held during speech applies once it has finalized
+                self._apply_pending_vocabulary()
 
             return completed
 
