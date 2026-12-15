@@ -628,7 +628,7 @@ impl Turn {
         let cx = telemetry::Cx::NONE.continuing(self.span).with_attribution(self.attribution(None));
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
-        let recording = self.recording.as_ref().map(|target| {
+        let recording = self.recording.as_ref().and_then(|target| {
             recording::HandlerRecording::new(
                 target.clone(),
                 handle.endpoint.unwrap_or_default(),

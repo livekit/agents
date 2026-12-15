@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import multiprocessing as mp
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
@@ -226,8 +227,11 @@ class AgentServer(AgentHandler):
         storage = self._ensure_storage()
         runtime = self._ensure_runtime()
         from .storage import SQLiteStorage
+        from .storage.session import _TurnLogHandler
 
         thread_api_port = self._config.thread_api_port
+        turn_logs = _TurnLogHandler()
+        token = turn_logs.active.set(turn_logs)
         text_doors: list[_core._core_A2ADoor] = []
         try:
             if isinstance(storage, SQLiteStorage) and (
@@ -245,6 +249,8 @@ class AgentServer(AgentHandler):
                     },
                 )
             text_doors = [door._door() for door in self._a2a_endpoints.values()]
+            if text_doors:
+                logging.getLogger().addHandler(turn_logs)
             await runtime.run(
                 devmode=devmode,
                 unregistered=unregistered,
@@ -259,6 +265,8 @@ class AgentServer(AgentHandler):
         finally:
             async with AsyncExitStack() as cleanup:
                 cleanup.push_async_callback(telemetry._shutdown)
+                cleanup.callback(turn_logs.active.reset, token)
+                cleanup.callback(logging.getLogger().removeHandler, turn_logs)
                 if self._thread_server is not None:
                     cleanup.push_async_callback(self._thread_server.aclose)
                     self._thread_server = None

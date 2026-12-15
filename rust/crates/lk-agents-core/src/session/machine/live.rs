@@ -13,6 +13,11 @@ impl Session {
         self
     }
 
+    /// The turn whose input is being routed or whose invocation is running.
+    pub fn live_origin(&self) -> Option<&LiveTurnOrigin> {
+        self.live.as_ref()?.origin()
+    }
+
     pub fn live_idle(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.idle())
     }

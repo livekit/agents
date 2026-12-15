@@ -15,6 +15,7 @@ from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 from livekit.agents import (
     Agent,
     AgentServer,
+    DelegationOptions,
     JobContext,
     Rejected,
     TextSession,
@@ -23,10 +24,11 @@ from livekit.agents import (
     inference,
 )
 from livekit.agents.a2a import A2ASessionContext
+from livekit.agents.llm import FunctionToolCall
 from livekit.agents.storage import Storage
 from livekit.agents.voice.agent_session import RecordingOptions
 from livekit.protocol import agent as proto
-from tests.fakes import FakeLLM, until
+from tests.fakes import FakeLLM, tool_call, until
 
 from .a2a_door import message_send, serving
 from .conftest import RunJob
@@ -64,21 +66,27 @@ def report_logs(uploads: dict[str, list[bytes]]) -> Iterator[LogRecord]:
 
 
 @pytest.mark.parametrize(
-    ("server_record", "session_record", "signals", "mode"),
+    ("server_record", "session_record", "signals", "mode", "markers"),
     [
-        (None, None, {"recordings", "logs", "traces"}, "session"),
-        (False, None, {"recordings", "logs"}, "enable"),
-        (True, None, set(), "disable"),
-        (False, None, {"traces", "logs"}, "enable_traces"),
-        ({"redaction": True}, {"transcript": False}, {"logs", "traces"}, "session"),
-        (True, None, {"recordings", "logs"}, "direct"),
-        (True, None, {"recordings", "logs", "traces"}, "agent"),
-        (True, None, {"recordings", "logs", "traces"}, "live"),
-        (False, None, set(), "direct"),
-        (True, False, set(), "session"),
-        (False, True, {"recordings", "logs", "traces"}, "session"),
-        ({"traces": False}, {"logs": False}, {"recordings", "logs"}, "session"),
-        (True, {"transcript": False}, {"logs", "traces"}, "session"),
+        (None, None, {"recordings", "logs", "traces"}, "session", {"handler", "model"}),
+        (False, None, {"recordings", "logs"}, "enable", {"model"}),
+        (True, None, set(), "disable", set()),
+        (False, None, {"traces", "logs"}, "enable_traces", set()),
+        (
+            {"redaction": True},
+            {"transcript": False},
+            {"logs", "traces"},
+            "session",
+            {"handler", "model"},
+        ),
+        (True, None, {"recordings", "logs"}, "direct", {"handler"}),
+        (True, None, {"recordings", "logs", "traces"}, "agent", {"handler", "model"}),
+        (True, None, {"recordings", "logs", "traces"}, "live", {"handler", "model"}),
+        (False, None, set(), "direct", set()),
+        (True, False, set(), "session", set()),
+        (False, True, {"recordings", "logs", "traces"}, "session", {"handler", "model"}),
+        ({"traces": False}, {"logs": False}, {"recordings", "logs"}, "session", set()),
+        (True, {"transcript": False}, {"logs", "traces"}, "session", {"handler", "model"}),
     ],
 )
 async def test_a2a_recording(
@@ -88,6 +96,7 @@ async def test_a2a_recording(
     session_record: bool | RecordingOptions | None,
     signals: set[str],
     mode: str,
+    markers: set[str],
 ) -> None:
     server = AgentServer(
         storage=thread_storage,
@@ -103,6 +112,9 @@ async def test_a2a_recording(
         inbox="live" if mode == "live" else "queue",
     )
     async def desk(ctx: A2ASessionContext) -> object:
+        logger = logging.getLogger("test.a2a")
+        logger.warning("handler marker")
+
         def reply(_: object) -> str:
             if mode == "enable":
                 session.update_options(record={"transcript": True})
@@ -111,6 +123,7 @@ async def test_a2a_recording(
                 session.update_options(record={"traces": True})
             if mode == "disable":
                 session.update_options(record=False)
+            logger.warning("model marker")
             return "A recorded answer."
 
         agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
@@ -122,10 +135,13 @@ async def test_a2a_recording(
         return await session.run(ctx.message, context=ctx.store.bind())
 
     async with serving(server) as base_url, httpx.AsyncClient() as client:
+        logging.getLogger("test.a2a").warning("worker marker")
         response = await client.post(f"{base_url}/desk/v1", json=message_send("A question."))
         assert "A recorded answer." in response.text
 
     report_records = [record.body.string_value for record in report_logs(uploads)]
+    for source in ("worker", "handler", "model"):
+        assert report_records.count(f"{source} marker") == int(source in markers)
     assert set(uploads) - {"metrics"} == signals
     if not signals:
         assert not uploads
@@ -354,7 +370,7 @@ async def test_direct_status_is_not_an_assistant_message(
 async def test_live_recording_keeps_progress_with_its_own_request(
     thread_storage: Storage, uploads: dict[str, list[bytes]]
 ) -> None:
-    from .test_live_inbox import BookingService, front_desk, handler_for, send, streaming
+    from .test_live_inbox import BookingService, front_desk, send, streaming
 
     service = BookingService()
     server = AgentServer(
@@ -363,9 +379,12 @@ async def test_live_recording_keeps_progress_with_its_own_request(
         api_key="test",
         api_secret="secret-secret-secret-secret-secret",
     )
-    server.a2a_session(endpoint="desk", description="Help.", inbox="live")(
-        handler_for(front_desk(service))
-    )
+    agent = front_desk(service)
+
+    @server.a2a_session(endpoint="desk", description="Help.", inbox="live")
+    async def desk(ctx: A2ASessionContext) -> object:
+        return await agent.run(ctx.message, context=ctx.store.bind())
+
     async with (
         serving(server) as url,
         httpx.AsyncClient(base_url=url + "/desk") as client,
@@ -373,7 +392,8 @@ async def test_live_recording_keeps_progress_with_its_own_request(
     ):
         await until(lambda: booking.progress(), "booking never reported progress")
         await client.post(
-            "/v1", json=send("When is check-in?", "m-side", context_id=booking.task["contextId"])
+            "/v1",
+            json=send("When is check-in?", "m-side", context_id=str(booking.task["contextId"])),
         )
         service.gate.set()
         await until(lambda: booking.reader.done(), "booking did not settle")
@@ -497,3 +517,95 @@ async def test_failed_door_close_still_closes_thread_server(
     thread_server.aclose.assert_awaited_once()
     shutdown.assert_awaited_once()
     assert server._thread_server is None
+
+
+@pytest.mark.parametrize("record_side", [True, False])
+async def test_live_routing_uses_the_side_requests_recording(
+    thread_storage: Storage, uploads: dict[str, list[bytes]], record_side: bool
+) -> None:
+    from .test_live_inbox import BookingService, front_desk, send, streaming
+
+    service = BookingService()
+    agent = front_desk(service)
+
+    def classify(_: object) -> FunctionToolCall:
+        logging.getLogger("test.a2a").warning("routing marker")
+        return tool_call("route_input_response", candidates=[], unclear=False)
+
+    router = FakeLLM(classify, model="side-router")
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="desk",
+        api_key="test",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+
+    @server.a2a_session(endpoint="desk", description="Help.", inbox="live")
+    async def desk(ctx: A2ASessionContext) -> object:
+        side = ctx.message.text_content == "When is check-in?"
+        session = TextSession(
+            agent=agent,
+            delegation=DelegationOptions(routing_model=router),
+            record=record_side if side else not record_side,
+        )
+        return await session.run(ctx.message, context=ctx.store.bind())
+
+    async with (
+        serving(server) as url,
+        httpx.AsyncClient(base_url=url + "/desk") as client,
+        streaming(client, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        try:
+            await until(lambda: booking.progress(), "booking never reported progress")
+            thread = booking.task["contextId"]
+            assert isinstance(thread, str)
+            asked = await client.post("/v1", json=send("Which room?", "m-ask", context_id=thread))
+            assert "TASK_STATE_INPUT_REQUIRED" in asked.text
+            side = await client.post(
+                "/v1", json=send("When is check-in?", "m-side", context_id=thread)
+            )
+            assert "Check-in is at 3pm." in side.text
+        finally:
+            service.gate.set()
+        await until(lambda: booking.reader.done(), "booking did not settle")
+
+    assert len(router.requests) == 1
+    assert any(r.body.string_value == "routing marker" for r in report_logs(uploads)) is record_side
+    assert any(b"side-router" in body for body in uploads.get("traces", [])) is record_side
+
+
+async def test_a2a_logs_follow_each_run_in_one_handler(
+    thread_storage: Storage, uploads: dict[str, list[bytes]]
+) -> None:
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="desk",
+        api_key="test",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+    logger = logging.getLogger("test.a2a")
+
+    @server.a2a_session(endpoint="desk", description="Help.")
+    async def desk(ctx: A2ASessionContext) -> object:
+        def private(_: object) -> str:
+            logger.warning("private run")
+            return "first"
+
+        def public(_: object) -> str:
+            logger.warning("second run")
+            return "second"
+
+        first = TextSession(
+            agent=Agent(name="one", instructions="Help.", llm=FakeLLM(private)), record=False
+        )
+        second = TextSession(agent=Agent(name="two", instructions="Help.", llm=FakeLLM(public)))
+        await first.run(ctx.message)
+        return await second.run(ctx.message)
+
+    async with serving(server) as url, httpx.AsyncClient() as client:
+        response = await client.post(f"{url}/desk/v1", json=message_send("hello"))
+        assert "second" in response.text
+
+    messages = [record.body.string_value for record in report_logs(uploads)]
+    assert "private run" not in messages
+    assert messages.count("second run") == 1

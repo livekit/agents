@@ -378,6 +378,10 @@ impl Handler {
         let admitted = turn.clone();
         let cx = cx.with_channel(ctx.channel.as_deref());
         let attribution = cx.attribution();
+        let cx = match &turn.recording {
+            Some(recording) => recording.handler_context(cx),
+            None => cx,
+        };
         let call = Box::pin(async move {
             let result = host.handle(&cx, &ctx, turn, signal).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before

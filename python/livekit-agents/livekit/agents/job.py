@@ -173,10 +173,7 @@ class _JobLogHandler(logging.Handler):
             return
 
         try:
-            normalized = cli._log_record(record, self.formatter or logging.Formatter())
-            if record.exc_info and (error := record.exc_info[1]) is not None:
-                normalized.fields["exception.message"] = str(error)
-            normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+            normalized = cli._job_log_record(record, self.formatter or logging.Formatter())
             self.ctx._run.record_log(normalized, telemetry._current())
         except Exception:
             self.handleError(record)

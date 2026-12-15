@@ -1,7 +1,7 @@
 //! Each A2A text run owns a Cloud export. A direct reply uses the handler's turn instead.
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::telemetry::{Cx, JobKey, SessionReport, SpanContext};
@@ -25,13 +25,25 @@ pub(super) struct Target {
     pub spawner: Arc<dyn Spawner>,
 }
 
+impl Target {
+    pub(super) async fn drain(&self) {
+        // A report can enqueue its exporter close as it finishes.
+        let budget = Duration::from_secs(UPLOAD_TIMEOUT_SECONDS)
+            + Duration::from_secs_f64(SHUTDOWN_TIMEOUT_SECONDS);
+        let deadline = self.clock.now().saturating_add(budget);
+        if !self.tasks.wait_empty(&*self.clock, Some(deadline)).await {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "A2A recording shutdown timed out");
+        }
+    }
+}
+
 pub(crate) struct HandlerRecording {
     target: Arc<Target>,
     prior_ids: Arc<HashSet<String>>,
     endpoint: String,
     parent: Option<SpanContext>,
-    started_at: f64,
-    ran_session: AtomicBool,
+    first: Mutex<Option<Arc<Recording>>>,
+    exporter: Arc<Exporter>,
     thread: String,
     channel: Option<String>,
 }
@@ -42,33 +54,43 @@ impl HandlerRecording {
         endpoint: String,
         parent: Option<SpanContext>,
         ctx: &TurnContext,
-    ) -> Self {
-        let started_at = unix_secs(target.clock.wall());
-        Self {
+    ) -> Option<Self> {
+        let exporter = lk_agents_net::export::exporter()?;
+        if !exporter.configure_cloud(target.cloud.clone()) {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "A2A recording skipped because the process uses another Cloud endpoint");
+            return None;
+        }
+        let mut handler = Self {
             target,
             endpoint,
             parent,
-            started_at,
-            ran_session: AtomicBool::new(false),
+            exporter,
+            first: Mutex::new(None),
             prior_ids: Arc::new(
                 ctx.history.iter().map(|row| row.payload.id().to_owned()).collect(),
             ),
             thread: ctx.thread_id.clone(),
             channel: ctx.channel.clone(),
-        }
+        };
+        *handler.first.get_mut() = Some(handler.open());
+        Some(handler)
+    }
+
+    // The exporter holds early handler logs until the first run chooses its settings.
+    pub(super) fn handler_context(&self, cx: Cx) -> Cx {
+        cx.with_job(self.first.lock().as_ref().map(|r| r.key.clone()))
     }
 
     pub(super) fn start(&self, request: Option<RecordingRequest>) -> Option<Arc<dyn RunRecording>> {
-        self.ran_session.store(true, Ordering::Release);
-        Some(Arc::new(self.open(request, unix_secs(self.target.clock.wall()))?))
+        let recording = self.first.lock().take().unwrap_or_else(|| self.open());
+        recording.register(request);
+        Some(recording)
     }
 
     pub(super) fn finish_handler(&self, ctx: &TurnContext, output: &HandlerOutput) {
         // A disabled session must never be recaptured through the handler's aggregate result.
-        if self.ran_session.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(recording) = self.open(None, self.started_at) else { return };
+        let Some(recording) = self.first.lock().take() else { return };
+        recording.register(None);
         let mut items = output.new_items.clone();
         if !items.iter().any(|item| item.id() == ctx.message.id()) {
             items.insert(0, ctx.message.clone());
@@ -91,21 +113,13 @@ impl HandlerRecording {
                 .into(),
             );
         }
-        Arc::new(recording).finish(items, lk_agents_core::usage::combined(&output.usage));
+        recording.finish(items, lk_agents_core::usage::combined(&output.usage));
     }
 
-    fn open(&self, request: Option<RecordingRequest>, started_at: f64) -> Option<Recording> {
+    fn open(&self) -> Arc<Recording> {
         let target = &self.target;
-        let mut options =
-            lk_agents_core::telemetry::report::recording_options(target.defaults, request);
-        options.audio = false;
-        let exporter = lk_agents_net::export::exporter()?;
         let key = JobKey(shortuuid("AJ_"));
-        if !exporter.configure_cloud(target.cloud.clone()) {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "A2A recording skipped because the process uses another Cloud endpoint");
-            return None;
-        }
-        exporter.open_job(
+        self.exporter.open_job(
             key.clone(),
             SessionIdentity {
                 job_id: Some(key.0.clone()),
@@ -114,26 +128,15 @@ impl HandlerRecording {
                 ..Default::default()
             },
         );
-        exporter.register_job(
-            &key,
-            CloudRecording {
-                traces: options.traces,
-                logs: options.recording_enabled(),
-                process_logs: options.logs,
-                metrics: options.recording_enabled(),
-                redaction: options.redaction,
-                simulation: None,
-            },
-        );
-        Some(Recording {
+        Arc::new(Recording {
             target: target.clone(),
             prior_ids: self.prior_ids.clone(),
-            exporter,
+            exporter: self.exporter.clone(),
             key,
             conversation: ConversationAttributes::new(Some(&self.thread), self.channel.as_deref()),
-            options: parking_lot::Mutex::new(Some(options)),
+            options: Mutex::new(None),
             pending: Default::default(),
-            started_at,
+            started_at: unix_secs(target.clock.wall()),
             endpoint: self.endpoint.clone(),
             parent: self.parent,
         })
@@ -147,13 +150,13 @@ struct Pending {
 }
 
 struct Recording {
-    pending: parking_lot::Mutex<Option<Pending>>,
+    pending: Mutex<Option<Pending>>,
     target: Arc<Target>,
     prior_ids: Arc<HashSet<String>>,
     exporter: Arc<Exporter>,
     key: JobKey,
     conversation: ConversationAttributes,
-    options: parking_lot::Mutex<Option<RecordingOptions>>,
+    options: Mutex<Option<RecordingOptions>>,
     started_at: f64,
     endpoint: String,
     parent: Option<SpanContext>,
@@ -196,6 +199,24 @@ impl RunRecording for Recording {
 }
 
 impl Recording {
+    fn register(&self, request: Option<RecordingRequest>) {
+        let mut options =
+            lk_agents_core::telemetry::report::recording_options(self.target.defaults, request);
+        options.audio = false;
+        self.exporter.register_job(
+            &self.key,
+            CloudRecording {
+                traces: options.traces,
+                logs: options.recording_enabled(),
+                process_logs: options.logs,
+                metrics: options.recording_enabled(),
+                redaction: options.redaction,
+                simulation: None,
+            },
+        );
+        *self.options.lock() = Some(options);
+    }
+
     fn finish(self: Arc<Self>, mut items: Vec<ChatItem>, usage: lk_agents_abi::usage::Usage) {
         let Some(options) = self.options.lock().take().filter(|o| o.recording_enabled()) else {
             return;

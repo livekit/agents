@@ -23,7 +23,7 @@ pub fn call<E: HostEntry>(
     call: E::Call,
 ) -> BoxFuture<'static, Result<E::Value, E::Error>> {
     match admit(scope, requires) {
-        Ok(context) => entry.enter(context, cx.span(), call),
+        Ok(context) => entry.enter(context, cx, call),
         Err(refusal) => {
             let error = entry.refused(label, refusal);
             Box::pin(async move { Err(error) })
@@ -42,7 +42,7 @@ pub fn call_cancellable<E: HostEntry>(
     call: E::Call,
 ) -> BoxFuture<'static, Result<E::Value, E::Error>> {
     match admit(scope, requires) {
-        Ok(context) => entry.enter_cancellable(context, cx.span(), call, cancel),
+        Ok(context) => entry.enter_cancellable(context, cx, call, cancel),
         Err(refusal) => {
             let error = entry.refused(label, refusal);
             Box::pin(async move { Err(error) })

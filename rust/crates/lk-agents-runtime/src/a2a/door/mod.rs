@@ -104,7 +104,7 @@ impl A2ADoor for Door {
                     cloud,
                     version,
                     defaults: config.record,
-                    tasks: tasks.clone(),
+                    tasks: Arc::new(TaskSet::default()),
                     clock: env.clock.clone(),
                     spawner: spawner.clone(),
                 })
@@ -140,6 +140,9 @@ impl A2ADoor for Door {
         let deadline = clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
         if !self.tasks.wait_empty(clock, Some(deadline)).await {
             log::error!(target: lk_agents_abi::LOG_TARGET, "A2A door cleanup missed its deadline; runtime retains accepted operations");
+        }
+        if let Some(target) = &self.inner.recording {
+            target.drain().await;
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::BoxFuture;
-use crate::telemetry::record::SpanContext;
+use crate::telemetry::Cx;
 use crate::utils::host_ref::HostRef;
 use std::sync::Arc;
 
@@ -82,13 +82,13 @@ pub trait HostEntry: Send + Sync + 'static {
     type Value: Send + 'static;
     type Error: Send + 'static;
 
-    /// Runs `call` in a copy of `context` with `span` as its current span: resolves to its value,
+    /// Runs `call` in a copy of `context` with `cx` as its recording context: resolves to its value,
     /// or to what the awaitable it returned resolved to. Dropping the future cancels the host
     /// side, which still settles.
     fn enter(
         &self,
         context: &HostRef,
-        span: Option<SpanContext>,
+        cx: &Cx,
         call: Self::Call,
     ) -> BoxFuture<'static, Result<Self::Value, Self::Error>>;
 
@@ -96,7 +96,7 @@ pub trait HostEntry: Send + Sync + 'static {
     fn enter_cancellable(
         &self,
         context: &HostRef,
-        span: Option<SpanContext>,
+        cx: &Cx,
         call: Self::Call,
         cancel: Arc<dyn Cancellation>,
     ) -> BoxFuture<'static, Result<Self::Value, Self::Error>>;

@@ -20,6 +20,10 @@ pub trait HostAttribution: Send + Sync + Sized + 'static {
     #[host(new)]
     fn new() -> Self;
 
+    /// Forward a log emitted inside a native callback to its active recording.
+    #[host(call)]
+    fn record_log(&self, record: crate::cli::LogRecord, span: Option<SpanContext>);
+
     #[host(call)]
     fn for_job(&self, job: crate::worker::job::Job, sdk_version: String) -> Self;
 
