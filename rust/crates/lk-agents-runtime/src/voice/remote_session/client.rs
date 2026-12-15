@@ -226,7 +226,7 @@ async fn client_recv_loop(
             Ok(Some(msg)) => msg,
             Ok(None) => return,
             Err(e) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "error processing session message");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "error processing session message");
                 return;
             }
         };

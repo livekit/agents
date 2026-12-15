@@ -197,7 +197,7 @@ where
             log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = CONNECTION_TIMEOUT.as_millis() as u64; "worker HTTP exchange timed out")
         }
         Ok(Err(error)) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "worker HTTP exchange failed")
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker HTTP exchange failed")
         }
         Ok(Ok(())) => {}
     }

@@ -167,7 +167,9 @@ def _load_exports(module: ModuleType) -> None:
         try:
             value = getattr(module, name)
         except (ImportError, AttributeError) as error:
-            logger.debug("plugin export not preloaded", extra={"export": name, "error": error})
+            logger.debug(
+                "plugin export not preloaded", extra={"export": name, "lk.pii.error": error}
+            )
             continue
         if isinstance(value, ModuleType) and value.__name__.startswith(module.__name__ + "."):
             _load_exports(value)

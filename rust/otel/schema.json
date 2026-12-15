@@ -155,6 +155,26 @@
           "unit": "s"
         },
         {
+          "key": "lk.sip.callID",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "lk.sip.callIDFull",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "lk.sip.trunkID",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "lk.sip.ruleID",
+          "type": "string",
+          "required": false
+        },
+        {
           "key": "lk.pii.sip.phoneNumber",
           "type": "string",
           "required": false,
@@ -412,7 +432,18 @@
         "eou_wait"
       ],
       "outlives_parent": null,
-      "start": [],
+      "start": [
+        {
+          "key": "lk.eou.model",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "lk.eou.provider",
+          "type": "string",
+          "required": false
+        }
+      ],
       "end": [
         {
           "key": "lk.pii.chat_ctx",
@@ -823,6 +854,11 @@
             "entrypoint_crashed",
             "process_shutdown"
           ]
+        },
+        {
+          "key": "lk.shutdown.user_initiated",
+          "type": "boolean",
+          "required": true
         }
       ],
       "end": [],
@@ -1538,6 +1574,11 @@
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.input_cached_tokens",
+          "type": "int",
+          "required": false
+        },
+        {
           "key": "gen_ai.usage.cache_write.input_tokens",
           "type": "int",
           "required": false,
@@ -1548,6 +1589,11 @@
           "type": "int",
           "required": false,
           "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.reasoning_tokens",
+          "type": "int",
+          "required": false
         },
         {
           "key": "gen_ai.response.id",
@@ -1860,6 +1906,11 @@
           "type": "string",
           "required": true,
           "registry": "protocol"
+        },
+        {
+          "key": "lk.track_sid",
+          "type": "string",
+          "required": true
         }
       ],
       "events": []
@@ -2121,10 +2172,20 @@
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.input_text_tokens",
+          "type": "int",
+          "required": false
+        },
+        {
           "key": "gen_ai.usage.audio.input_tokens",
           "type": "int",
           "required": false,
           "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.input_audio_tokens",
+          "type": "int",
+          "required": false
         },
         {
           "key": "gen_ai.usage.image.input_tokens",
@@ -2139,16 +2200,31 @@
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.output_text_tokens",
+          "type": "int",
+          "required": false
+        },
+        {
           "key": "gen_ai.usage.audio.output_tokens",
           "type": "int",
           "required": false,
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.output_audio_tokens",
+          "type": "int",
+          "required": false
+        },
+        {
           "key": "gen_ai.usage.cache_read.input_tokens",
           "type": "int",
           "required": false,
           "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.input_cached_tokens",
+          "type": "int",
+          "required": false
         },
         {
           "key": "gen_ai.usage.text.cache_read.input_tokens",
@@ -2434,10 +2510,20 @@
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.input_text_tokens",
+          "type": "int",
+          "required": true
+        },
+        {
           "key": "gen_ai.usage.audio.input_tokens",
           "type": "int",
           "required": true,
           "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.input_audio_tokens",
+          "type": "int",
+          "required": true
         },
         {
           "key": "gen_ai.usage.image.input_tokens",
@@ -2452,16 +2538,31 @@
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.output_text_tokens",
+          "type": "int",
+          "required": true
+        },
+        {
           "key": "gen_ai.usage.audio.output_tokens",
           "type": "int",
           "required": true,
           "registry": "otel"
         },
         {
+          "key": "gen_ai.usage.output_audio_tokens",
+          "type": "int",
+          "required": true
+        },
+        {
           "key": "gen_ai.usage.cache_read.input_tokens",
           "type": "int",
           "required": true,
           "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.input_cached_tokens",
+          "type": "int",
+          "required": true
         },
         {
           "key": "gen_ai.usage.text.cache_read.input_tokens",
@@ -2753,7 +2854,14 @@
           "registry": "otel"
         }
       ],
-      "end": [],
+      "end": [
+        {
+          "key": "lk.session_usage",
+          "type": "string",
+          "required": true,
+          "encoding": "json"
+        }
+      ],
       "events": []
     },
     {
@@ -3759,6 +3867,11 @@
       ],
       "end": [
         {
+          "key": "lk.user_turn.start_estimated",
+          "type": "boolean",
+          "required": false
+        },
+        {
           "key": "lk.user_turn.outcome",
           "type": "string",
           "required": true,
@@ -4208,6 +4321,11 @@
           "registry": "protocol"
         },
         {
+          "key": "lk.track_sid",
+          "type": "string",
+          "required": true
+        },
+        {
           "key": "lk.track_source",
           "type": "string",
           "required": true,
@@ -4490,6 +4608,78 @@
         20.48,
         40.96,
         81.92
+      ]
+    },
+    {
+      "name": "gen_ai.client.token.usage",
+      "brief": "Legacy histogram of per-response totals, alongside the per-modality counters.",
+      "kind": "histogram",
+      "unit": "{token}",
+      "registry": "agents",
+      "labels": [
+        {
+          "key": "gen_ai.operation.name",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "members": [
+            "chat",
+            "generate_content",
+            "execute_tool",
+            "invoke_agent",
+            "invoke_workflow",
+            "create_agent"
+          ],
+          "label": true
+        },
+        {
+          "key": "gen_ai.provider.name",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "gen_ai.request.model",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "gen_ai.response.model",
+          "type": "string",
+          "required": false,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "gen_ai.token.type",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "members": [
+            "input",
+            "output"
+          ],
+          "label": true
+        }
+      ],
+      "bounds": [
+        1.0,
+        4.0,
+        16.0,
+        64.0,
+        256.0,
+        1024.0,
+        4096.0,
+        16384.0,
+        65536.0,
+        262144.0,
+        1048576.0,
+        4194304.0,
+        16777216.0,
+        67108864.0
       ]
     },
     {
@@ -6338,6 +6528,11 @@
           "type": "string",
           "required": false,
           "registry": "protocol"
+        },
+        {
+          "key": "lk.room_sid",
+          "type": "string",
+          "required": false
         },
         {
           "key": "room_id",

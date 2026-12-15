@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import sys
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -168,3 +170,67 @@ def test_cp1252_console_keeps_unicode_messages_and_exception_text(
         logging.getLogger().removeHandler(handler)
         handler.close()
         output.detach()
+
+
+@pytest.mark.parametrize("redact", [True, False])
+def test_hosted_job_holds_early_records_and_filters_its_own_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, redact: bool
+) -> None:
+    from livekit.agents import _hosted_logs as hosted
+
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS", "true")
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS_JOBS_DIR", str(tmp_path))
+    monkeypatch.setattr(hosted, "_handed_off", True)
+    output = hosted.thread_job_output("AJ_test", {"job_id": "AJ_test"}, redaction=False)
+    assert output is not None
+    router = hosted._ThreadJobRouter()
+    router.setFormatter(cli._LogFormatter("json", ensure_ascii=False))
+    token = hosted.current_job_output.set(output)
+    try:
+        try:
+            raise ValueError("private message")
+        except ValueError:
+            record = logging.makeLogRecord(
+                {
+                    "msg": "request failed",
+                    "name": "customer",
+                    "levelname": "ERROR",
+                    "exc_info": sys.exc_info(),
+                    "status_code": 429,
+                    "nested": {"lk.pii.input": "private text"},
+                }
+            )
+        router.handle(record)
+        assert not (tmp_path / "job-AJ_test.log").read_bytes()
+        output.decide(logs=True, redaction=redact)
+        output.decide(logs=False, redaction=not redact)
+    finally:
+        hosted.current_job_output.reset(token)
+        output.close()
+        router.close()
+    line = (tmp_path / "job-AJ_test.export.done.log").read_text()
+    assert ("private message" in line) != redact
+    assert ("private text" in line) != redact
+    assert json.loads(line)["status_code"] == 429
+    assert record.exc_info is not None
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_only_successful_hosted_handoff_disables_cloud_log_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    from livekit.agents import _hosted_logs as hosted
+
+    monkeypatch.setattr(hosted, "_handed_off", False)
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS", "true")
+    monkeypatch.delenv("LIVEKIT_HOSTED_LOGS_HANDED_OFF", raising=False)
+    jobs = tmp_path / "jobs"
+    if not available:
+        jobs.touch()
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS_JOBS_DIR", str(jobs))
+    handoff = tmp_path / "handoff"
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS_HANDOFF_FILE", str(handoff))
+    hosted.hand_off()
+    assert hosted.logs_handed_off() == available
+    assert handoff.exists() == available
+    assert (os.environ.pop("LIVEKIT_HOSTED_LOGS_HANDED_OFF", None) == "1") == available

@@ -35,7 +35,7 @@ import livekit.rtc as rtc
 from livekit.protocol import agent
 from livekit.protocol.sip import TransferSIPParticipantResponse
 
-from . import _core, telemetry
+from . import _core, _hosted_logs, telemetry
 from ._generated import semconv
 from ._generated.job_records import JobExecutorType as JobExecutorType
 from ._generated.public_job import *  # noqa: F403
@@ -148,6 +148,36 @@ def current_simulation() -> SimulationContext | None:
     return ctx.simulation_context
 
 
+class _JobLogHandler(logging.Handler):
+    """Forward only this job's records, including native logs from its process."""
+
+    def __init__(self, ctx: JobContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+        self.setFormatter(logging.Formatter())
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from . import cli, telemetry
+
+        # A failed export must not enqueue another export.
+        if getattr(record, "telemetry_export", False):
+            return
+
+        if (
+            self.ctx.proc.executor_type != JobExecutorType.PROCESS
+            and _JobContextVar.get(None) is not self.ctx
+        ):
+            return
+        try:
+            normalized = cli._log_record(record, self.formatter or logging.Formatter())
+            if record.exc_info and (error := record.exc_info[1]) is not None:
+                normalized.fields["exception.message"] = str(error)
+            normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+            self.ctx._run.record_log(normalized, telemetry._current())
+        except Exception:
+            self.handleError(record)
+
+
 class _ContextLogFieldsFilter(logging.Filter):
     def __init__(self, job_ctx: JobContext) -> None:
         super().__init__()
@@ -203,6 +233,8 @@ class JobContext:
 
         self._log_fields: dict[str, JsonValue] = {}
         self._log_filter = _ContextLogFieldsFilter(self)
+        self._log_handler = _JobLogHandler(self)
+        self._hosted_output: _hosted_logs.JobOutput | None = None
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._thread: Thread | None = None
@@ -219,6 +251,10 @@ class JobContext:
 
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
+        defaults = _GlobalLogFieldsFilter()
+        defaults.context = self._telemetry
+        self._log_handler.addFilter(defaults)
+        root_logger.addHandler(self._log_handler)
         for handler in root_logger.handlers:
             # Job fields take precedence over process defaults, after the caller's extra.
             for index, existing in enumerate(handler.filters):
@@ -254,6 +290,11 @@ class JobContext:
                 logger.info(f"session recording saved to {Path(kept).resolve()}")
 
     async def _on_cleanup(self) -> None:
+        logging.getLogger().removeHandler(self._log_handler)
+        self._log_handler.close()
+        if self._hosted_output is not None:
+            self._hosted_output.decide(logs=True, redaction=self.job.enable_redaction)
+            self._hosted_output.close()
         await asyncio.to_thread(self._tempdir.cleanup)
 
         for handler in self._handlers_with_filter:
@@ -634,7 +675,7 @@ class JobContext:
                 logger.warning("server disconnected while deleting room")
             except api.TwirpError as e:
                 if e.code != api.TwirpErrorCode.NOT_FOUND:
-                    logger.warning(f"error while deleting room: {e}")
+                    logger.warning("error while deleting room", exc_info=e)
             except Exception:
                 logger.exception("unknown error while deleting room")
 
@@ -728,6 +769,10 @@ class JobContext:
         self._run.shutdown(reason or "user requested")
 
     def init_recording(self, options: RecordingOptions) -> None:
+        if self._hosted_output is not None:
+            self._hosted_output.decide(
+                logs=options.get("logs", True), redaction=options.get("redaction", False)
+            )
         self._run.init_recording(dict(options))  # type: ignore[arg-type]
 
     def token_claims(self) -> Claims:

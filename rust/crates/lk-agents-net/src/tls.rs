@@ -23,7 +23,7 @@ pub fn client_config() -> Result<Arc<ClientConfig>, TlsError> {
         .get_or_init(|| {
             let native = rustls_native_certs::load_native_certs();
             for error in native.errors {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "failed to load TLS root certificate: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "failed to load TLS root certificate");
             }
             let mut roots = RootCertStore::empty();
             let (accepted, rejected) = roots.add_parsable_certificates(native.certs);

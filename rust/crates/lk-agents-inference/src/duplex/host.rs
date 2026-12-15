@@ -99,7 +99,7 @@ impl SessionGate {
 
     pub(super) fn deactivate(&self) {
         if let Err(error) = self.0.deactivate() {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "duplex gate deactivate failed: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "duplex gate deactivate failed");
         }
     }
 }
@@ -178,7 +178,7 @@ impl HostSession {
                 Ok(Some(abi::DuplexEvent::Session(event))) => DuplexEvent::Session(event),
                 // a malformed event is the view's bug; the session goes on
                 Err(e) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "duplex event refused");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "duplex event refused");
                     continue;
                 }
             };
@@ -235,7 +235,7 @@ impl HostSession {
             };
             let Err(e) = applied else { continue };
             if !configure {
-                log::error!(target: lk_agents_abi::LOG_TARGET, error = e.message.as_str(); "failed to update the duplex session");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.message.as_str(); "failed to update the duplex session");
                 continue;
             }
             let _ = tx.send(Some(DuplexEvent::Session(Event::HostError(HostRealtimeError {
@@ -247,7 +247,7 @@ impl HostSession {
                 code: None,
             }))));
             if let Err(e) = view.close_plugin(&telemetry::Cx::NONE).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.message.as_str(); "the duplex plugin did not close");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.message.as_str(); "the duplex plugin did not close");
             }
         }
     }
@@ -325,7 +325,7 @@ impl HostSession {
         drop(std::mem::take(&mut *self.tasks.lock()));
         let cx = self.job_cx();
         if let Err(e) = self.view.aclose(&cx).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.message.as_str(); "the duplex session did not close");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.message.as_str(); "the duplex session did not close");
         }
     }
 }

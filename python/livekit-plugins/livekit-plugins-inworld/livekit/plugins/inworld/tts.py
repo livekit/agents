@@ -242,7 +242,9 @@ class _Mux(tts.WebSocketMultiplexer[_Message, _Command]):
                 "Received error from Inworld",
                 extra={
                     "error_code": message.get("error", {}).get("code", 0),
-                    "error_message": message.get("error", {}).get("message", "Unknown error"),
+                    "lk.pii.error_message": message.get("error", {}).get(
+                        "message", "Unknown error"
+                    ),
                 },
             )
             return None

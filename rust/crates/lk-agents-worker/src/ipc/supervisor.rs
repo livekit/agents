@@ -363,7 +363,7 @@ async fn refuse(
     mut commands: mpsc::Receiver<Command>,
     status: signal::Producer<Status>,
 ) {
-    runner_log!(host.runner(), log::Level::Error; "launch failed before starting a runner: {cause}");
+    runner_log!(host.runner(), log::Level::Error, exc_text:% = cause; "launch failed before starting a runner");
     status.modify(|status| status.launched = Some(Err(cause.clone())));
     commands.close();
     while let Some(command) = commands.recv().await {

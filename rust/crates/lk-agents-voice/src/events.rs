@@ -90,6 +90,8 @@ pub struct EotPredictionEvent {
 /// [`SessionEvent`]: [`SpeechEvent`] is large.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserTranscriptEvent {
+    /// Whether the realtime provider supplied a turn start timestamp.
+    pub has_onset: bool,
     pub ev: SpeechEvent,
     /// `is_final` on the wire. Preflight transcripts are not final; a manual commit re-emits a held
     /// interim as final.

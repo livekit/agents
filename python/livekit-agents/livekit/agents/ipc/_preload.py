@@ -26,7 +26,10 @@ def _step(name: str, fnc: Callable[[], Any]) -> None:
             return
     except Exception as error:
         raise RuntimeError(f"preload {name!r} failed: {error}") from error
-    logger.debug("preloaded %s", name, extra={"elapsed": round(time.perf_counter() - started, 3)})
+    logger.debug(
+        "preloaded module",
+        extra={"module_name": name, "duration_s": round(time.perf_counter() - started, 3)},
+    )
 
 
 def _shared() -> bool | None:

@@ -399,7 +399,8 @@ class SynthesizeStream(tts.WebSocketStream[_Message, _Command]):
             self.report(tts.SegmentDone(segment_id))
         elif message["type"] == "Warning":
             logger.warning(
-                "Deepgram warning: %s", message.get("description") or message.get("warn_msg")
+                "Deepgram warning",
+                extra={"lk.pii.message": message.get("description") or message.get("warn_msg")},
             )
         else:  # Error
             raise APIError(

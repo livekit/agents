@@ -84,7 +84,7 @@ class BackgroundAudioPlayer:
         with contextlib.suppress(RuntimeError):
             if get_job_context().is_fake_job():
                 logger.warning(
-                    "Background audio is not supported in console mode. Audio will not be played."
+                    "background audio is not supported in console mode. Audio will not be played"
                 )
         options = track_publish_options or rtc.TrackPublishOptions()
         sid = await self._player.start(

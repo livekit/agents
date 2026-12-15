@@ -89,7 +89,7 @@ impl WorkerSink for WsSink {
     async fn close(&self) {
         self.pinger.cancel();
         if let Err(error) = self.write.lock().await.close().await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "worker WebSocket close failed");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker WebSocket close failed");
         }
     }
 }

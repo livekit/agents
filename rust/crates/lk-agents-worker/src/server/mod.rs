@@ -487,7 +487,7 @@ impl ServerRuntime {
                 Some((resource, result)) = closing.next() => {
                     remaining.remove(&resource);
                     if let Err(error) = result {
-                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource; "server resource cleanup failed: {error}");
+                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "server resource cleanup failed");
                         let error = ServerError(format!("{resource:?}: {error}"));
                         cleanup_failure.get_or_insert(error.clone());
                         failure.get_or_insert(error);

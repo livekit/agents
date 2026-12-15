@@ -220,7 +220,8 @@ class _RemoteTool(Toolset):
             logger.error(
                 f"{agent._card.name} refused this call because it has no thread: dispatch the "
                 "call with thread_id, or give RemoteAgent a token=",
-                extra={"endpoint": url, "error": str(e)},
+                extra={"lk.pii.endpoint": url},
+                exc_info=e,
             )
             raise ToolError(f"{agent._card.name} is not available") from e
         except asyncio.CancelledError:

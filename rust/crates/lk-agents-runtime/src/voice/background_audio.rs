@@ -141,7 +141,7 @@ impl PublishedOutput {
         self.stop.cancel();
         self.pump.until(Option::is_some).await;
         if let Err(error) = self.source.close(&telemetry::Cx::NONE).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "background audio source close failed");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "background audio source close failed");
         }
         // The SDK can replace the publication on reconnect; resolve the current SID.
         let publications = self.participant.track_publications()?;
@@ -361,7 +361,7 @@ impl BackgroundAudioPlayer {
             if let Some(output) = output.take()
                 && let Err(error) = output.retire().await
             {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "background audio publication cleanup failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "background audio publication cleanup failed");
             }
             drop(output);
             this.stop_sounds().await;
@@ -548,7 +548,7 @@ impl Source {
             Fetched::Ended => FetchedState::Ended,
             Fetched::TimedOut => FetchedState::TimedOut,
             Fetched::Failed(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "background audio failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "background audio failed");
                 FetchedState::Ended
             }
         };
@@ -617,12 +617,12 @@ impl Source {
             if let Some(pending) = pending
                 && let Err(error) = pending.await
             {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, error:% = error; "background audio read ended on teardown");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "background audio read ended on teardown");
             }
             match input {
                 Input::File(mut file) => {
                     if let Err(error) = file.close().await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "background audio cleanup incomplete: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "background audio cleanup incomplete");
                     }
                 }
                 Input::Stream(_) | Input::Closed => {}
@@ -794,7 +794,7 @@ impl lk_agents_abi::voice::background_audio::BackgroundAudioPlayer for Backgroun
             let sink = source.clone();
             let pump = spawn_owned((&this.tasks, this.spawner.as_ref()), async move {
                 if let Err(err) = engine.pump(sink, stop_rx).await {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "background audio capture failed: {err}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "background audio capture failed");
                 }
             });
             *output = Some(PublishedOutput {

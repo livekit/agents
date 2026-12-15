@@ -753,7 +753,7 @@ pub fn host_report(
     what: &str,
 ) -> ToolReport {
     ran.unwrap_or_else(|error| {
-        log::error!(target: lk_agents_abi::LOG_TARGET, "{what}: {error}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "{what}");
         ToolOutcome::Internal.into()
     })
 }

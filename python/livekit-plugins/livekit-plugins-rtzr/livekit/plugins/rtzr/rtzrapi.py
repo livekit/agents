@@ -152,7 +152,7 @@ class RTZROpenAPIClient:
             raise APIError(
                 "RTZR sent an invalid token response", kind="protocol", detail=str(body)
             ) from e
-        logger.debug("Successfully refreshed RTZR access token")
+        logger.debug("successfully refreshed RTZR access token")
         return token
 
     def _ensure_http_session(self) -> http.HttpSession:

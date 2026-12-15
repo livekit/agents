@@ -265,14 +265,14 @@ impl<T: Send + 'static> StreamOutput<T> for HostStream<T> {
                     pull.cancel();
                     // what the cancelled pull ends with is no reader's: the stream is closing
                     if let Err(error) = pull.settled().await {
-                        log::debug!(target: lk_agents_abi::LOG_TARGET, "a pending pull ended while closing: {error}");
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "a pending pull ended while closing");
                     }
                 }
                 match has_aclose {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "looking up host stream cleanup failed: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "looking up host stream cleanup failed");
                         failed = true;
                         return;
                     }
@@ -282,7 +282,7 @@ impl<T: Send + 'static> StreamOutput<T> for HostStream<T> {
                     Err(e) => Err(e),
                 };
                 if let Err(e) = closed {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "closing a host stream failed: {e}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "closing a host stream failed");
                     failed = true;
                 }
             };
@@ -324,7 +324,7 @@ fn close_later(located: impl FnOnce(Python<'_>) -> PyResult<Located> + Send + 's
             schedule_aclose(py, iterator, event_loop, ctx)
         });
         if let Some(Err(error)) = scheduled {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "closing an abandoned host stream failed: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "closing an abandoned host stream failed");
         }
     });
 }
@@ -381,7 +381,7 @@ impl Drop for UnclaimedStream {
         let background = match lk_agents_runtime::process::env().background() {
             Ok(background) => background,
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "an unclaimed host stream could not be closed: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "an unclaimed host stream could not be closed");
                 return;
             }
         };

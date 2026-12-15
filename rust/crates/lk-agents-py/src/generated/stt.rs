@@ -1246,7 +1246,7 @@ impl ::lk_agents_abi::Stt for SttProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "Stt._core_failed failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "Stt._core_failed failed");
                 return;
             }
         };

@@ -148,7 +148,7 @@ fn detector() -> Arc<Detector> {
         Ok(handle) => handle.thread().clone(),
         Err(error) => {
             // Watches still beat; nothing checks them in this process.
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "event-loop stall detection unavailable: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "event-loop stall detection unavailable");
             thread::current()
         }
     };

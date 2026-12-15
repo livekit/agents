@@ -52,7 +52,15 @@ pub fn attrs(input: &syn::DeriveInput) -> syn::Result<TokenStream> {
                     Unmeasured::Zero => quote!(self.#member.value_or(#d::Unmeasured::Zero)),
                     Unmeasured::MinusOne => quote!(self.#member.value_or(#d::Unmeasured::MinusOne)),
                 };
-                write.push(quote!(#d::put(out, #key, #value);));
+                if let Some(legacy) = &attr.legacy {
+                    write.push(quote! {{
+                        let value = #value;
+                        #d::put(out, #key, value.clone());
+                        #d::put(out, #legacy, value);
+                    }});
+                } else {
+                    write.push(quote!(#d::put(out, #key, #value);));
+                }
                 if attr.label {
                     let label = match &attr.label_key {
                         Some(label) => quote!(#label),

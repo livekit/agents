@@ -378,8 +378,8 @@ class LLM(llm.LLM):
                 # Gemini 3 and Gemma 4 configure thinking with a level, not a token budget
                 if _budget is not None and _level is None:
                     logger.warning(
-                        f"Model {self._opts.model} does not support thinking_budget. "
-                        "Please use thinking_level instead. Ignoring thinking_budget."
+                        "ignoring thinking_budget for this model; use thinking_level",
+                        extra={"model": self._opts.model},
                     )
                 if _level is None and _is_gemini_3_model(self._opts.model):
                     # only default the level where the accepted levels are known
@@ -536,7 +536,7 @@ class LLMStream(llm.LLMStream):
 
                 if len(response.candidates) > 1:
                     logger.warning(
-                        "gemini llm: there are multiple candidates in the response, returning response from the first one."  # noqa: E501
+                        "gemini llm: there are multiple candidates in the response, returning response from the first one"
                     )
 
                 candidate = response.candidates[0]

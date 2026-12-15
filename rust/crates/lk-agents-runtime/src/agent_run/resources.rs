@@ -144,12 +144,12 @@ impl Inner {
         };
         for binding in bindings {
             if let Err(error) = binding.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session binding could not release");
             }
         }
         for view in views {
             if let Err(error) = view.release() {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the run's context hydration could not release");
             }
         }
     }
@@ -348,7 +348,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
             if let Some(view) = retired
                 && let Err(error) = view.release()
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the run's context hydration could not release");
             }
         });
     }
@@ -367,7 +367,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
             if let Some(view) = retired
                 && let Err(error) = view.release()
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session binding could not release");
             }
         });
     }
@@ -381,7 +381,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         let closed = self.aclose();
         Box::pin(crate::telemetry::logs::scope(self.0.attribution(), async move {
             if let Err(error) = closed.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed run's resources could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the failed run's resources could not close");
             }
         }))
     }
