@@ -69,6 +69,11 @@ _FORWARDED_EVENTS: tuple[EventTypes, ...] = (
     "remote_item_added",
 )
 
+_EVENTS_REPORTED_WHILE_CLOSING: tuple[EventTypes, ...] = (
+    "metrics_collected",
+    "input_audio_transcription_completed",
+)
+
 
 def _merge_capabilities(models: list[RealtimeModel]) -> RealtimeCapabilities:
     first = models[0].capabilities
@@ -228,13 +233,13 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
 
     async def _close_child(self, child: RealtimeSession) -> None:
         self._unbind(child)
-        # a child can report usage (session duration) as it closes, so keep metrics attached
-        metrics_forwarder = self._forwarders["metrics_collected"]
-        child.on("metrics_collected", metrics_forwarder)
+        for event in _EVENTS_REPORTED_WHILE_CLOSING:
+            child.on(event, self._forwarders[event])
         try:
             await child.aclose()
         finally:
-            child.off("metrics_collected", metrics_forwarder)
+            for event in _EVENTS_REPORTED_WHILE_CLOSING:
+                child.off(event, self._forwarders[event])
 
     def on(
         self,
@@ -335,12 +340,6 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                 except Exception:
                     logger.debug("failed to interrupt the agent before swap", exc_info=True)
 
-            # replay the agent chat context (what the user heard); fall back to the child's when unbound
-            if self._agent_session is not None:
-                chat_ctx = self._agent_session.current_agent.chat_ctx
-            else:
-                chat_ctx = self._active.chat_ctx
-
             # bring up a fresh child on ``index``; on failure clean it up, cool it down, and
             # return the error so the caller can try the next model
             async def _bring_up(index: int) -> Exception | None:
@@ -369,6 +368,12 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                 # close the old child; best-effort since the provider may already be dead
                 with contextlib.suppress(Exception):
                     await self._close_child(self._active)
+
+                # replay the agent chat context (what the user heard); fall back to the child's when unbound
+                if self._agent_session is not None:
+                    chat_ctx = self._agent_session.current_agent.chat_ctx
+                else:
+                    chat_ctx = self._active.chat_ctx
 
                 # cascade to further models if one fails to start
                 error = await _bring_up(target_index)

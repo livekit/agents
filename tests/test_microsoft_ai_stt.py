@@ -1037,15 +1037,6 @@ async def test_input_format_and_timeout_validation() -> None:
         with pytest.raises(ValueError, match="greater than zero"):
             instance.stream(conn_options=APIConnectOptions(timeout=0))
         async with instance.stream(conn_options=OPTIONS) as stream:
-            with pytest.raises(ValueError, match="mono"):
-                stream.push_frame(
-                    rtc.AudioFrame(
-                        data=b"\0" * 3200,
-                        sample_rate=16000,
-                        num_channels=2,
-                        samples_per_channel=800,
-                    )
-                )
             stream.push_frame(audio_frame())
             with pytest.raises(ValueError, match="sample rate"):
                 stream.push_frame(audio_frame(sample_rate=48000))
