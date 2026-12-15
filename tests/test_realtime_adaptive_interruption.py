@@ -9,7 +9,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from livekit.agents import Agent, AgentSession, TurnHandlingOptions
-from livekit.agents.inference import OverlappingSpeechEvent
+from livekit.agents.inference import (
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
+    OverlappingSpeechEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
+)
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.audio_recognition import (
@@ -444,7 +450,7 @@ def test_interruption_clears_backchannel() -> None:
 
 
 class _RecordingChan:
-    """Stands in for the interruption channel, capturing the sentinels sent to it."""
+    """Records the input sent to the interruption stream."""
 
     def __init__(self) -> None:
         self.sent: list[object] = []
@@ -459,6 +465,7 @@ def _recognition_with_interruption_ch() -> tuple[AudioRecognition, _RecordingCha
     ch = _RecordingChan()
     ar._interruption_enabled = True
     ar._interruption_ch = ch  # type: ignore[assignment]
+    ar._interruption_detection = None
     ar._agent_speaking = False
     ar._transcript_gate_active = False
     ar._active_vad_speech_started_at = None
@@ -478,10 +485,6 @@ def _recognition_with_interruption_ch() -> tuple[AudioRecognition, _RecordingCha
     ar._hooks.interruption_by_audio_activity_enabled = False
     ar._session = MagicMock()
     return ar, ch
-
-
-def _sentinel_names(ch: _RecordingChan) -> list[str]:
-    return [type(item).__name__ for item in ch.sent]
 
 
 def test_positive_verdict_does_not_reopen_overlap_during_transcript_replay() -> None:
@@ -507,7 +510,7 @@ def test_positive_verdict_does_not_reopen_overlap_during_transcript_replay() -> 
 
     assert ar._overlap_open is False
     assert ar._transcript_gate_active is False
-    assert _sentinel_names(ch) == []
+    assert not ch.sent
 
 
 @pytest.mark.parametrize("interruption", [NOT_GIVEN, True, False])
@@ -563,17 +566,17 @@ def test_agent_speech_end_releases_stale_transcripts_when_already_not_speaking(
 
 async def test_agent_speech_end_closes_overlap_before_reset() -> None:
     ar, ch = _recognition_with_interruption_ch()
-    ar._on_start_of_agent_speech(started_at=time.time())
-    ar._on_start_of_speech(started_at=time.time())
-    ch.sent.clear()
+    ar._on_start_of_agent_speech(started_at=1.0)
+    ar._on_start_of_speech(started_at=2.0, speech_duration=0.25)
 
-    ar._on_end_of_agent_speech(ended_at=time.time())
+    ar._on_end_of_agent_speech(ended_at=3.0)
 
-    assert _sentinel_names(ch) == [
-        "_OverlapSpeechEndedSentinel",
-        "_AgentSpeechEndedSentinel",
+    assert ch.sent == [
+        AgentSpeechStartedEvent(),
+        OverlapSpeechStartedEvent(started_at=2.0, speech_duration=0.25),
+        OverlapSpeechEndedEvent(ended_at=3.0, agent_ended=True),
+        AgentSpeechEndedEvent(),
     ]
-    assert ch.sent[0]._agent_ended is True  # type: ignore[attr-defined]
     assert ar._overlap_open is False
 
 
@@ -586,7 +589,7 @@ async def test_user_speech_ending_after_agent_end_does_not_close_overlap_again()
 
     ar._on_end_of_speech(ended_at=time.time())
 
-    assert _sentinel_names(ch) == []
+    assert not ch.sent
 
 
 async def test_resume_with_active_user_speech_stays_with_audio_activity() -> None:
@@ -602,7 +605,7 @@ async def test_resume_with_active_user_speech_stays_with_audio_activity() -> Non
     resumed_at = time.time()
     ar._on_start_of_agent_speech(started_at=resumed_at)
 
-    assert _sentinel_names(ch) == ["_AgentSpeechStartedSentinel"]
+    assert ch.sent == [AgentSpeechStartedEvent()]
     assert ar._hooks.interruption_by_audio_activity_enabled
     assert not ar._transcript_gate_active
     ar._endpointing.on_start_of_speech.assert_called_once_with(
@@ -620,7 +623,7 @@ async def test_a_resolved_overlap_is_not_closed_again() -> None:
 
     ar._on_end_of_speech(ended_at=time.time())
 
-    assert _sentinel_names(ch) == []
+    assert not ch.sent
 
 
 @pytest.mark.parametrize("realtime", [False, True])
