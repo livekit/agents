@@ -10,6 +10,7 @@ from ...llm.tool_context import function_tool
 from ...types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from ...utils import is_given
 from ...voice.agent import Agent, AgentTask, ModelSettings
+from ...voice.turn import _migrate_turn_handling
 from .utils import WorkflowInstructions
 
 if TYPE_CHECKING:
@@ -54,7 +55,8 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
             ``confirmed=False``.
 
     The task needs a speech-to-text, LLM and text-to-speech pipeline. With a realtime model,
-    awaiting it raises ``RuntimeError``.
+    awaiting it raises ``RuntimeError``. Preemptive generation is off for this task, so each
+    answer is judged on the user's finished turn.
     """
 
     def __init__(
@@ -88,13 +90,18 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
         super().__init__(
             instructions=instructions,
             chat_ctx=start_ctx,
-            turn_detection=turn_detection,
+            # a reply started on a provisional transcript runs llm_node before the user's turn
+            # is final, so the reply limit below could end the task on half an answer
+            turn_handling=_migrate_turn_handling(
+                turn_detection=turn_detection,
+                allow_interruptions=allow_interruptions,
+                preemptive_generation=False,
+            ),
             tools=[*(tools or []), self._build_record_answer_tool()],
             stt=stt,
             vad=vad,
             llm=llm,
             tts=tts,
-            allow_interruptions=allow_interruptions,
         )
 
     @property
@@ -128,14 +135,21 @@ class ConfirmActionTask(AgentTask[ConfirmActionResult]):
             self._finish(ConfirmActionResult(confirmed=False, reply=""))
             return
         last = replies == self._max_replies
-        if last:
+        # with tool_choice "none" (past the tool-step limit) the pipeline drops any tool call
+        can_answer = model_settings.tool_choice != "none"
+        if last and can_answer:
             # the last allowed reply must end with an answer, or no later turn would end the task
             model_settings = ModelSettings(
                 tool_choice={"type": "function", "function": {"name": "record_answer"}}
             )
         answered = False
         async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
-            if isinstance(chunk, llm.ChatChunk) and chunk.delta and chunk.delta.tool_calls:
+            if (
+                can_answer
+                and isinstance(chunk, llm.ChatChunk)
+                and chunk.delta
+                and chunk.delta.tool_calls
+            ):
                 answered |= any(c.name == "record_answer" for c in chunk.delta.tool_calls)
             yield chunk
         if last and not answered:

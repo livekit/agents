@@ -12,10 +12,12 @@ from livekit.agents.llm import ChatContext, FunctionCall, FunctionCallOutput, Fu
 
 from .fake_llm import FakeLLM, FakeLLMResponse
 from .fake_realtime import FakeRealtimeModel
+from .fake_session import FakeActions, create_session, run_session
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
 
 READ_BACK = "I will cancel order W1. Shall I go ahead?"
+BAD_ARGUMENTS_OUTPUT = "Error parsing arguments for `record_answer`"
 
 
 def _tool_call(name: str, call_id: str, **arguments: object) -> FunctionToolCall:
@@ -26,6 +28,19 @@ def _reply(input: str, content: str = "", *tool_calls: FunctionToolCall) -> Fake
     return FakeLLMResponse(
         input=input, content=content, ttft=0, duration=0, tool_calls=list(tool_calls)
     )
+
+
+class _StartsWith(dict[str, FakeLLMResponse]):
+    """Matches an input by its start, for tool errors whose full text the test does not own."""
+
+    def _key(self, text: object) -> object:
+        return next((k for k in self.keys() if isinstance(text, str) and text.startswith(k)), text)
+
+    def __contains__(self, text: object) -> bool:
+        return super().__contains__(self._key(text))
+
+    def __getitem__(self, text: str) -> FakeLLMResponse:
+        return super().__getitem__(str(self._key(text)))
 
 
 class Store(Agent):
@@ -184,3 +199,56 @@ def test_the_task_starts_from_the_spoken_conversation_only() -> None:
     ]
     assert all(i.type == "message" for i in task.chat_ctx.items)
     assert "The action: cancel order W1" in str(task.instructions)
+
+
+async def test_the_last_reply_is_judged_on_the_finished_transcript() -> None:
+    # the caller pauses mid-answer; a provisional transcript must not end the task
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "cancel W1", stt_delay=0.1)
+    actions.add_llm("", [_tool_call("cancel_order", "c1", order_id="W1")])
+    actions.add_llm(READ_BACK, input=ON_ENTER_INSTRUCTIONS)
+    actions.add_tts(1.0)
+    actions.add_user_speech(5.0, 5.8, "About that order", stt_delay=0.1)
+    actions.add_llm("Sorry, could you say that again?")
+    actions.add_user_speech(6.0, 6.8, "yes, go ahead", stt_delay=0.1)
+    actions.add_llm(
+        "",
+        [_tool_call("record_answer", "c2", confirmed=True, reply="yes, go ahead")],
+        input="About that order yes, go ahead",
+    )
+    actions.add_llm("Done.", input="cancelled W1")
+    actions.add_tts(0.5)
+
+    store = Store(max_replies=1)
+    # a pause shorter than the endpointing delay keeps both parts in one turn
+    session = create_session(actions, turn_handling={"endpointing": {"min_delay": 1.0}})
+    await asyncio.wait_for(run_session(session, store), timeout=30.0)
+
+    assert store.answers == [ConfirmActionResult(confirmed=True, reply="yes, go ahead")]
+    assert store.cancelled == ["W1"]
+
+
+async def test_a_tool_disabled_last_reply_ends_the_task_unconfirmed() -> None:
+    # past the tool-step limit the pipeline asks for text only and drops any tool call
+    llm = FakeLLM(
+        fake_responses=[
+            _reply("cancel W1", "", _tool_call("cancel_order", "c1", order_id="W1")),
+            _reply(ON_ENTER_INSTRUCTIONS, READ_BACK),
+            _reply("yes", "", _tool_call("record_answer", "c2", confirmed="maybe", reply="yes")),
+            _reply(
+                BAD_ARGUMENTS_OUTPUT,
+                "",
+                _tool_call("record_answer", "c3", confirmed=True, reply="yes"),
+            ),
+            _reply("not done: no clear answer", "I left the order as it is."),
+        ]
+    )
+    llm._fake_response_map = _StartsWith(llm.fake_response_map)
+    store = Store(max_replies=1)
+    async with AgentSession(llm=llm, max_tool_steps=0) as sess:
+        await sess.start(store)
+        await asyncio.wait_for(sess.run(user_input="cancel W1"), timeout=5.0)
+        await asyncio.wait_for(sess.run(user_input="yes"), timeout=5.0)
+        assert store.answers == [ConfirmActionResult(confirmed=False, reply="")]
+
+    assert store.cancelled == []
