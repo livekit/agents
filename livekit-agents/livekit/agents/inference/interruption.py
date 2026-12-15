@@ -87,8 +87,8 @@ class InterruptionOptions:
     inference_timeout: float
     """The timeout for the interruption detection, defaults to 1 second"""
     base_url: str
-    api_key: str
-    api_secret: str
+    api_key: str = field(repr=False)
+    api_secret: str = field(repr=False)
 
 
 @dataclass(slots=True, kw_only=True)
