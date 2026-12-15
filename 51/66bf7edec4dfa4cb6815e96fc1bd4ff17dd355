@@ -1,0 +1,21 @@
+docs/internals/telemetry-audit/README.md
+  s_714d6830f65517::t_287147c498fe5c 3,18,58-62,65-68
+docs/internals/telemetry-audit/.gitignore
+  s_714d6830f65517::t_287147c498fe5c 1-4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5166bf7edec4dfa4cb6815e96fc1bd4ff17dd355",
+  "prompts": {},
+  "sessions": {
+    "s_714d6830f65517": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27531-a5e7-7230-98a6-d52d6648f949",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
