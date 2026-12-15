@@ -54,7 +54,6 @@ fn effect_observation(effect: &VoiceEffect) -> Option<Step> {
         | VoiceEffect::Host(_)
         | VoiceEffect::ChatContext(_)
         | VoiceEffect::ConversationHistory { .. }
-        | VoiceEffect::InputPresented { .. }
         | VoiceEffect::RetainLocalInput { .. }
         | VoiceEffect::CloseLocalInputs { .. }
         | VoiceEffect::CheckpointLocalInputs
@@ -426,6 +425,7 @@ impl VoiceDriver {
             | SessionEvent::RunRefused { .. }
             | SessionEvent::RunSettled { .. }
             | SessionEvent::ContextCarried { .. }
+            | SessionEvent::InputPresented { .. }
             | SessionEvent::Close { .. } => {}
             SessionEvent::ConversationItemAdded { item, .. } => {
                 self.forward_chat_context(item);

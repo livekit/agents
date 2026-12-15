@@ -382,6 +382,15 @@ pub enum SessionEvent {
         source: crate::agent::Source,
         /// Which of the host's two projections take it; the host decides nothing by item kind.
         visibility: crate::agent::Visibility,
+        /// The input requests this message presented to the person: recorded once the host
+        /// holds the item, so nothing reads them presented before the message is in history.
+        presents: Vec<lk_agents_abi::session::InputRequestRef>,
+    },
+    /// `requests` were presented by `message_id`, an item the host was already told of: recorded
+    /// once the host holds every event before this one.
+    InputPresented {
+        requests: Vec<lk_agents_abi::session::InputRequestRef>,
+        message_id: String,
     },
     /// The arriving agent took over the leaving agent's conversation. `items` were already
     /// announced under `from`; no new `ItemAdded`.

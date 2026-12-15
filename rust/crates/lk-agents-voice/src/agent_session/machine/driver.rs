@@ -289,7 +289,9 @@ impl VoiceDriver {
         &self,
         state: &lk_agents_abi::session::snapshot::SessionSnapshot,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
-        self.admit_conversation()?;
+        if let Some(error) = self.conversation_failure() {
+            return Err(error.clone());
+        }
         lk_agents_core::session::validate_voice(state, &self.session.root_agent)
             .map_err(|error| lk_agents_abi::storage::StorageError::Invalid(error.0))
     }

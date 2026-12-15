@@ -1104,6 +1104,7 @@ impl VoiceDriver {
                 agent: entry.agent,
                 source: entry.source,
                 visibility: entry.visibility,
+                presents: Vec::new(),
             });
         }
     }

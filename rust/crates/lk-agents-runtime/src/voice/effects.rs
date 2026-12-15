@@ -198,9 +198,6 @@ impl VoiceRuntime {
                 None => {}
             },
             E::Host(event) => self.deliver_host_event(event),
-            E::InputPresented { requests, message_id } => {
-                self.input_presented(requests, message_id)
-            }
             E::StorageCheckpoint { checkpoint, speech, agent, history } => {
                 let storage = self.storage.clone();
                 let queue = self.reports.clone();
@@ -454,7 +451,7 @@ impl VoiceRuntime {
                 self.speech_signals.retire(*speech);
                 None
             }
-            _ => None,
+            event => self.presenting(event),
         };
         self.peer.deliver(event, reported)
     }
