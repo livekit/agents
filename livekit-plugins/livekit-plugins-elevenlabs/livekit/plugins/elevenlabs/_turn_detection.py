@@ -36,11 +36,19 @@ class TurnDetection:
     """Guard forced segment commits and uncommitted partials using local VAD."""
 
     def __init__(
-        self, *, opts: STTOptions, vad: vad_module.VAD | None, on_end_of_speech: Callable[[], None]
+        self,
+        *,
+        opts: STTOptions,
+        vad: vad_module.VAD | None,
+        on_end_of_speech: Callable[[], None],
+        on_release_held_partial: Callable[[], None] | None = None,
+        on_discard_held_partial: Callable[[], None] | None = None,
     ) -> None:
         self._opts = opts
         self._vad = vad
         self._emit_end_of_speech = on_end_of_speech
+        self._on_release_held_partial = on_release_held_partial
+        self._on_discard_held_partial = on_discard_held_partial
         self._vad_stream: vad_module.VADStream | None = None
         self._vad_close_task: asyncio.Task[None] | None = None
         self._eos_timeout_handle: asyncio.TimerHandle | None = None
@@ -57,8 +65,14 @@ class TurnDetection:
         self._eos_pending = False
         self._partial_pending = False
         self._partial_started_turn = False
+        self._awaiting_vad_speech_after_commit = False
+        self._partial_held = False
         self._num_text_updates = 0
         self._pending_commit_results: deque[tuple[bool, int]] = deque()
+
+    @property
+    def partial_held(self) -> bool:
+        return self._partial_held
 
     async def start(self) -> None:
         """Reset turn state and start local VAD for a WebSocket connection."""
@@ -104,7 +118,12 @@ class TurnDetection:
                     break
                 if event.type == vad_module.VADEventType.START_OF_SPEECH:
                     self._vad_speaking = True
+                    self._awaiting_vad_speech_after_commit = False
                     self._cancel_partial_timeout()
+                    if self._partial_held:
+                        self._partial_held = False
+                        if self._on_release_held_partial is not None:
+                            self._on_release_held_partial()
                 elif event.type == vad_module.VADEventType.END_OF_SPEECH:
                     self._vad_speaking = False
                     self._start_partial_timeout()
@@ -121,12 +140,22 @@ class TurnDetection:
         logger.warning(
             "local VAD failed; disabling forced-commit guard for this connection", exc_info=True
         )
+        self._awaiting_vad_speech_after_commit = False
+        if self._partial_held:
+            self._partial_held = False
+            if self._on_release_held_partial is not None:
+                self._on_release_held_partial()
         await self._close_vad()
 
     async def _close_vad(self) -> None:
         self._cancel_partial_timeout()
         self._partial_pending = False
         self._partial_started_turn = False
+        self._awaiting_vad_speech_after_commit = False
+        if self._partial_held:
+            self._partial_held = False
+            if self._on_discard_held_partial is not None:
+                self._on_discard_held_partial()
         stream, self._vad_stream = self._vad_stream, None
         self._vad_speaking = False
         if stream is not None:
@@ -154,6 +183,10 @@ class TurnDetection:
         self._eos_pending = False
         self._partial_pending = False
         self._partial_started_turn = False
+        if self._partial_held:
+            self._partial_held = False
+            if self._on_discard_held_partial is not None:
+                self._on_discard_held_partial()
         self._preflight_sent = False
         self.cancel_eos_timeout()
         self._cancel_partial_timeout()
@@ -173,6 +206,12 @@ class TurnDetection:
             self._partial_pending = True
             if starts_turn:
                 self._partial_started_turn = True
+                if (
+                    self._vad_stream is not None
+                    and self._awaiting_vad_speech_after_commit
+                    and not self._vad_speaking
+                ):
+                    self._partial_held = True
             self._start_partial_timeout()
         return text_changed
 
@@ -216,6 +255,10 @@ class TurnDetection:
         if result is not None and result[1] == self._num_text_updates:
             self._partial_pending = False
             self._partial_started_turn = False
+            if self._partial_held:
+                self._partial_held = False
+                if self._on_discard_held_partial is not None:
+                    self._on_discard_held_partial()
             self._cancel_partial_timeout()
 
         if result is None:
@@ -249,6 +292,8 @@ class TurnDetection:
                     "vad_speaking": self._vad_speaking,
                 },
             )
+        if not is_forced_commit and has_text and self._vad_stream is not None:
+            self._awaiting_vad_speech_after_commit = not self._vad_speaking
         self._audio_duration_since_commit = 0.0
         self._num_pending_client_commits = max(0, self._num_pending_client_commits - 1)
         self._last_turn_probability = None
@@ -304,6 +349,19 @@ class TurnDetection:
 
     def _on_partial_timeout(self, timeout: float) -> None:
         self._partial_timeout_handle = None
+        if self._partial_held:
+            self._partial_held = False
+            self._partial_pending = False
+            self._partial_started_turn = False
+            self._last_partial_text = ""
+            self._preflight_sent = False
+            logger.debug(
+                "discarding uncommitted phantom partial while local VAD remained silent",
+                extra={"eos_timeout": timeout},
+            )
+            if self._on_discard_held_partial is not None:
+                self._on_discard_held_partial()
+            return
         logger.warning(
             "emitting end of speech for an uncommitted partial while local VAD remains silent",
             extra={"eos_timeout": timeout},
@@ -318,7 +376,10 @@ class TurnDetection:
     async def aclose(self) -> None:
         # End any deferred turn before discarding its connection state.
         if self._eos_pending or (
-            self._partial_started_turn and self._partial_pending and self._vad_stream is not None
+            self._partial_started_turn
+            and self._partial_pending
+            and not self._partial_held
+            and self._vad_stream is not None
         ):
             self.end_speech()
         self.cancel_eos_timeout()

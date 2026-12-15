@@ -215,7 +215,10 @@ class STT(stt.STT):
                 segment commits from turn ends on scribe_v3_live. Only used with automatic
                 commit strategies. It does not replace server-side turn prediction.
                 It also ends a fresh turn opened by a partial transcript when local VAD stays
-                silent and no provider commit arrives within the silence timeout.
+                silent and no provider commit arrives within the silence timeout, and holds
+                back post-commit partial transcripts while local VAD has not heard speech so
+                phantom partials do not reopen the previous user turn (releasing them if local
+                VAD detects speech or if the provider commits a final transcript).
                 Without it, turn_prediction can end the user's turn at a forced segment
                 commit after approximately 36 seconds of audio, even during ongoing speech.
             include_timestamps (NotGivenOr[bool]): Request word timings for realtime transcripts.
@@ -579,8 +582,14 @@ class SpeechStream(stt.SpeechStream):
         self._speaking = False  # Track if we're currently in a speech segment
         self._final_alternatives: list[SpeechData] = []
         self._preflight_candidate: SpeechData | None = None
+        self._held_partial: SpeechData | None = None
+        self._vad_turn_pending: asyncio.Event | None = None
         self._turn_detection = TurnDetection(
-            opts=opts, vad=self._vad, on_end_of_speech=self._emit_end_of_speech
+            opts=opts,
+            vad=self._vad,
+            on_end_of_speech=self._emit_end_of_speech,
+            on_release_held_partial=self._release_held_partial,
+            on_discard_held_partial=self._discard_held_partial,
         )
         self._audio_duration_collector = PeriodicCollector(
             callback=self._on_audio_duration_report,
@@ -669,6 +678,7 @@ class SpeechStream(stt.SpeechStream):
 
     def _emit_end_of_speech(self) -> None:
         self._preflight_candidate = None
+        self._held_partial = None
         if self._speaking:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -678,6 +688,28 @@ class SpeechStream(stt.SpeechStream):
             )
             self._final_alternatives = []
             self._speaking = False
+
+    def _discard_held_partial(self) -> None:
+        self._held_partial = None
+        self._preflight_candidate = None
+
+    def _release_held_partial(self) -> None:
+        speech_data = self._held_partial
+        if speech_data is None:
+            return
+        self._held_partial = None
+        if not self._speaking:
+            self._event_ch.send_nowait(stt.SpeechEvent(type=SpeechEventType.START_OF_SPEECH))
+            self._speaking = True
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=SpeechEventType.INTERIM_TRANSCRIPT,
+                alternatives=[speech_data],
+            )
+        )
+        if self._vad_turn_pending is not None:
+            self._vad_turn_pending.set()
+        self._maybe_emit_preflight()
 
     def _maybe_emit_preflight(self) -> None:
         candidate = self._preflight_candidate
@@ -702,6 +734,7 @@ class SpeechStream(stt.SpeechStream):
         commits_completed = asyncio.Event()
         commits_completed.set()
         vad_turn_pending = asyncio.Event()
+        self._vad_turn_pending = vad_turn_pending
         manual_commits = self._opts.resolved_commit_strategy == "manual"
 
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -1019,24 +1052,30 @@ class SpeechStream(stt.SpeechStream):
             logger.debug("received message type partial_transcript", extra={"lk.pii.data": data})
 
             if text_changed:
-                # Send START_OF_SPEECH if we're not already speaking
-                if not self._speaking:
-                    self._event_ch.send_nowait(
-                        stt.SpeechEvent(type=SpeechEventType.START_OF_SPEECH)
-                    )
-                    self._speaking = True
+                if self._turn_detection.partial_held:
+                    self._held_partial = speech_data
+                else:
+                    # Send START_OF_SPEECH if we're not already speaking
+                    if not self._speaking:
+                        self._event_ch.send_nowait(
+                            stt.SpeechEvent(type=SpeechEventType.START_OF_SPEECH)
+                        )
+                        self._speaking = True
 
-                # Send INTERIM_TRANSCRIPT
-                interim_event = stt.SpeechEvent(
-                    type=SpeechEventType.INTERIM_TRANSCRIPT,
-                    alternatives=[speech_data],
-                )
-                self._event_ch.send_nowait(interim_event)
+                    # Send INTERIM_TRANSCRIPT
+                    interim_event = stt.SpeechEvent(
+                        type=SpeechEventType.INTERIM_TRANSCRIPT,
+                        alternatives=[speech_data],
+                    )
+                    self._event_ch.send_nowait(interim_event)
 
             # Scribe can raise the score while repeating the same partial.
             if self._opts.preflight_threshold is not None:
                 self._preflight_candidate = speech_data if text.strip() else None
                 self._maybe_emit_preflight()
+
+            if self._turn_detection.partial_held:
+                return False
 
         # 11labs sends every commit twice; _final_message_type picks the copy this session reads
         elif message_type == self._final_message_type:
