@@ -152,7 +152,6 @@ class RealtimeModel(llm.RealtimeModel):
         session = AgentSession(
             llm=vlmrun.RealtimeModel(),
             vad=silero.VAD.load(),
-            stt=...,
             tts=...,
         )
         await session.start(
@@ -161,9 +160,10 @@ class RealtimeModel(llm.RealtimeModel):
             room_options=room_io.RoomOptions(video_input=True),
         )
 
-    Audio is off by default: the model does not hear the room, so the session needs an STT to
-    transcribe the user. The framework does not pass that transcript to a realtime model, so a
-    reply answers the instructions and the user's latest typed message, not their speech. With
+    Audio is off by default: the model does not hear the room, so a reply answers the
+    instructions and the user's latest typed message, not their speech. The session's VAD ends
+    the user's turn, so replies need no STT. With an STT, a reply waits until it hears words,
+    but the framework does not pass its transcript to a realtime model. With
     ``audio_input=True``, ``google/gemma4-e2b-it:realtime`` (the default) also hears the room's
     audio: it transcribes the user, no STT is needed, and each frame is read with the last
     ``transcript_context`` seconds of the transcript. A model that reads frames only (such as
@@ -192,8 +192,8 @@ class RealtimeModel(llm.RealtimeModel):
             model: Gateway model id with realtime support. Defaults to
                 ``google/gemma4-e2b-it:realtime``.
             audio_input: Send the room's audio to the model, which transcribes the user and
-                reads each frame with the transcript. Defaults to ``False``: the session then
-                needs an STT. A model that reads frames only is opened without audio.
+                reads each frame with the transcript. Defaults to ``False``: the model then does
+                not hear the user. A model that reads frames only is opened without audio.
             api_key: VLM Run API key from a signed-in organization. Defaults to
                 ``VLMRUN_API_KEY``.
             base_url: Gateway root URL. Defaults to ``VLMRUN_GATEWAY_BASE_URL``, then
@@ -267,8 +267,8 @@ class RealtimeModel(llm.RealtimeModel):
         )
         if self._audio_input:
             logger.warning(
-                "the VLM Run model reads frames only: it does not hear audio, so give the "
-                "AgentSession an STT",
+                "the VLM Run model reads frames only: it does not hear audio, so a spoken "
+                "question does not reach it",
                 extra={"model": self._opts.model},
             )
 

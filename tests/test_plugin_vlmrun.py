@@ -808,7 +808,7 @@ async def test_realtime_frames_only_model_is_opened_without_audio(
         if audio_input:
             assert "audio" in sockets[0].sent[0], "asked for audio, refused, reopened without"
         assert "audio" not in opened.sent[0]
-        assert ("give the AgentSession an STT" in caplog.text) is audio_input
+        assert ("a spoken question does not reach it" in caplog.text) is audio_input
         assert not errors, "falling back to frames is not an error"
         assert not sess.realtime_model.capabilities.user_transcription
         assert not sess.realtime_model.capabilities.mutable_instructions, (

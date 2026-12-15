@@ -34,7 +34,6 @@ from livekit.plugins import silero, vlmrun
 session = AgentSession(
     llm=vlmrun.RealtimeModel(),  # google/gemma4-e2b-it:realtime, audio off
     vad=silero.VAD.load(),
-    stt=...,
     tts=...,
 )
 await session.start(
@@ -46,9 +45,11 @@ await session.start(
 
 - Replies are text, so the session needs a TTS to speak them.
 - Turns are detected by the session (VAD or a turn detector).
-- Audio is off by default, so the session needs an STT to transcribe the user. The framework
-  does not pass that transcript to a realtime model: a reply answers the agent's instructions
-  and the user's latest typed message, not their speech.
+- Audio is off by default, so the model does not hear the user: a reply answers the agent's
+  instructions and the user's latest typed message, not their speech. The session's VAD ends
+  the user's turn, so replies need no STT. An STT is optional: a reply then waits until it
+  hears words, and it emits the user's transcript, but the framework does not pass that
+  transcript to a realtime model.
 - `vlmrun.RealtimeModel(audio_input=True)` sends the room's audio to the model, which
   transcribes the user (no STT needed). `transcript_context` (default 15 s) sets how much of
   the transcript a frame is read with.
@@ -69,8 +70,8 @@ await session.start(
   open. Audio pushed while the plugin waits to retry a failed session is dropped.
 - A reply still out when a session ends gets a recoverable `error` event and an empty text
   stream, and the transcript context starts over in the new session.
-- A model that reads frames only, such as `geopavlakos/hamer`, is opened without audio, so give
-  the session an STT for it.
+- A model that reads frames only, such as `geopavlakos/hamer`, is opened without audio, even
+  with `audio_input=True`.
 
 ## Chat completions
 
