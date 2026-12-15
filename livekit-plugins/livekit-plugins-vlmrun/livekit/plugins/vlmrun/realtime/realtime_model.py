@@ -881,24 +881,24 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._emit_error(APIError(f"VLM Run did not reply to the frame: {reason}"))
 
     def _on_speech(self, event: dict[str, Any], content: dict[str, Any]) -> None:
-        pieces = content.get("items") or []
-        if not pieces:
-            return
-        piece = pieces[0]
+        # the docs send one piece per delta today, but `items` is a list
         key = int(event.get("item_id", 0))
-        speech = self._speech.get(key)
-        if speech is None:
-            speech = self._speech[key] = _Speech(item_id=utils.shortuuid("vlmrun-speech-"))
-        speech.text += str(piece.get("text") or "")
-        if piece.get("end_ts") is not None:
-            self._finalize_speech(speech)
-            return
-        self.emit(
-            "input_audio_transcription_completed",
-            llm.InputTranscriptionCompleted(
-                item_id=speech.item_id, transcript=speech.text.strip(), is_final=False
-            ),
-        )
+        speech: _Speech | None = None
+        for piece in content.get("items") or []:
+            speech = self._speech.get(key)
+            if speech is None:
+                speech = self._speech[key] = _Speech(item_id=utils.shortuuid("vlmrun-speech-"))
+            speech.text += str(piece.get("text") or "")
+            if piece.get("end_ts") is not None:
+                self._finalize_speech(speech)
+                speech = None
+        if speech is not None:
+            self.emit(
+                "input_audio_transcription_completed",
+                llm.InputTranscriptionCompleted(
+                    item_id=speech.item_id, transcript=speech.text.strip(), is_final=False
+                ),
+            )
 
     def _finalize_speech(self, speech: _Speech) -> None:
         if speech.finalize_handle is not None:

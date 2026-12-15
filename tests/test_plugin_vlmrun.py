@@ -718,24 +718,23 @@ async def test_realtime_speech_pieces_become_interim_then_final_transcripts() ->
     transcripts: list[llm.InputTranscriptionCompleted] = []
     sess.on("input_audio_transcription_completed", transcripts.append)
 
-    def piece(text: str, **extra: Any) -> dict[str, Any]:
+    def delta(*texts: str, **extra: Any) -> dict[str, Any]:
+        items = [{"segment_id": 1, "start_ts": 0.5, "text": text} for text in texts]
+        items[-1].update(extra)
         return {
             "type": "realtime.delta.v1alpha",
             "item_id": 3,
-            "content": {
-                "object": "aud.transcribe.segments",
-                "items": [{"segment_id": 1, "start_ts": 0.5, "text": text, **extra}],
-            },
+            "content": {"object": "aud.transcribe.segments", "items": items},
         }
 
-    ws.push(piece(" What is"))
-    ws.push(piece(" the weather", end_ts=1.9))
+    ws.push(delta(" What is"))
+    ws.push(delta(" the weather", " today", end_ts=1.9))
     try:
         await _until(lambda: len(transcripts) == 2)
         assert [(t.transcript, t.is_final) for t in transcripts] == [
             ("What is", False),
-            ("What is the weather", True),
-        ]
+            ("What is the weather today", True),
+        ], "every piece of a delta is kept"
         assert transcripts[0].item_id == transcripts[1].item_id
     finally:
         await sess.aclose()
