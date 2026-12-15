@@ -742,8 +742,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                 raise
             if created.get("type") == "session.redirect":
                 await ws.close()
+                if not on_edge:
+                    # the API key is sent to the fallback, so only the gateway may name it
+                    self._fallback = created.get("fallback") or None
                 url, bearer, on_edge = created["url"], created["client_secret"], True
-                self._fallback = created.get("fallback") or None
                 continue
             break
         else:

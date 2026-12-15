@@ -1143,6 +1143,28 @@ async def test_realtime_failed_edge_is_retried_on_the_fallback_with_the_api_key(
         await sess.aclose()
 
 
+@pytest.mark.virtual_time
+async def test_realtime_fallback_named_by_an_edge_is_not_given_the_api_key() -> None:
+    edge = _FakeWS(
+        {
+            "type": "session.redirect",
+            "url": "wss://edge2.example/v1/ws",
+            "client_secret": "edge-secret-2",
+            "fallback": "wss://elsewhere.example/v1/ws",
+        }
+    )
+    edge2, retry = _FakeWS(), _FakeWS(_CREATED)
+    edge2.push_close(1013)
+    sess, http = _realtime(_redirect(), edge, edge2, retry)
+    try:
+        await asyncio.sleep(2)
+        assert _opened(http)[3] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test"), (
+            "the retry uses the gateway's own fallback, not the one the edge named"
+        )
+    finally:
+        await sess.aclose()
+
+
 async def test_realtime_stereo_audio_is_mixed_down_to_mono() -> None:
     ws = _FakeWS(_CREATED)
     sess, _ = _realtime(ws)
