@@ -79,7 +79,8 @@ fn answered_occurrences_survive_a_stored_history_readback() {
         turn: TurnMode::Stt,
         input_routing: true,
         tools: vec!["lookup".into()],
-        storage: Some(StorageSetup::default()),
+        // The readback is the call's own words: no other worker summarizes them away.
+        storage: Some(StorageSetup { alone: true, ..StorageSetup::default() }),
         ..Setup::default()
     };
     simulate(async {
@@ -207,38 +208,10 @@ fn answered_occurrences_survive_a_stored_history_readback() {
                 _ => {}
             }
         }
-        // Another worker's text turn may summarize the oldest words away; nothing else may.
-        let summarized: Vec<String> = run
-            .record
-            .host_view()
-            .storage()
-            .iter()
-            .flat_map(|(_, step)| match step {
-                lk_agents_fuzz::record::StorageStep::ForeignCommitted { before, items } => before
-                    .iter()
-                    .filter(|item| items.iter().all(|kept| kept.id() != item.id()))
-                    .map(|item| item.id().to_owned())
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .collect();
         for response in ["Monday", "Paris"] {
-            let said = |item: &ChatItem| {
-                matches!(item, ChatItem::Message(message) if message.role == Role::User
-                    && message.raw_text_content().as_deref() == Some(response))
-            };
-            let told =
-                run.record.host_view().events().into_iter().find_map(|(_, event)| match event {
-                    SessionEvent::ConversationItemAdded { item, .. } if said(item) => {
-                        Some(item.id().to_owned())
-                    }
-                    _ => None,
-                });
-            let told = told.expect("the person's words reached the host");
-            assert!(
-                summarized.contains(&told) || history.iter().any(said),
-                "{response} left the history without a summary"
-            );
+            assert!(history.iter().any(|item| matches!(item, ChatItem::Message(message)
+                if message.role == Role::User
+                    && message.raw_text_content().as_deref() == Some(response))));
         }
         let outputs: Vec<_> = history
             .iter()

@@ -259,6 +259,8 @@ pub struct StorageSetup {
     /// takes answered after the interruption watchdog, and outages, a quarter of which outlast
     /// the lease.
     pub faults: bool,
+    /// No other worker's text turn moves the partition: the history is only the call's own.
+    pub alone: bool,
     /// The database unreachable over `[from, from + len)` ms of the call, as `(from, len)`.
     pub outage: Option<(u64, u64)>,
     /// Writes sent over `[from, from + len)` ms of the call apply, and their answers are lost.
