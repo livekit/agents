@@ -21,7 +21,7 @@ from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 
 pytestmark = pytest.mark.plugin("assemblyai")
 
-AUDREY = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # the default voice
+MONTGOMERY = "aai-montgomery"  # the default voice
 
 SAMPLE_RATE = 24000
 # 80 ms per Audio frame at 24 kHz pcm_s16le, as the service sends
@@ -420,16 +420,16 @@ def test_voice_and_language() -> None:
     from livekit.plugins.assemblyai import TTS
     from livekit.plugins.assemblyai.tts import _voice_id
 
-    # nothing given: Audrey, the server's default language (English) and its default model
+    # nothing given: Montgomery, the server's default language (English) and its default model
     tts = TTS(api_key="k")
     assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (None, None, None)
-    assert _voice_id(tts._opts) == AUDREY
+    assert _voice_id(tts._opts) == MONTGOMERY
     # the server's default model, until a session's Begin names the model it runs
     assert tts.model == "assemblyai-tts-1-1"
 
-    # Audrey for English, set or not; another language gets the server's default voice
+    # Montgomery for English, set or not; another language gets the server's default voice
     for language in ("en", "en-US", "english"):
-        assert _voice_id(TTS(api_key="k", language=language)._opts) == AUDREY
+        assert _voice_id(TTS(api_key="k", language=language)._opts) == MONTGOMERY
     assert _voice_id(TTS(api_key="k", language="es")._opts) is None
     assert _voice_id(TTS(api_key="k", language="ja")._opts) is None
 
@@ -572,8 +572,8 @@ def test_update_options_sets_each_field_on_its_own() -> None:
     tts = TTS(api_key="k", voice="aai-anna")
     tts.update_options(language="fr")  # the voice is kept: the server judges the pair
     assert (tts._opts.voice, tts._opts.language) == ("aai-anna", "french")
-    tts.update_options(voice="aai-linda-3")
-    assert (tts._opts.voice, tts._opts.language) == ("aai-linda-3", "french")
+    tts.update_options(voice="aai-montgomery")
+    assert (tts._opts.voice, tts._opts.language) == ("aai-montgomery", "french")
 
 
 def test_split_request_text() -> None:
@@ -888,7 +888,7 @@ async def test_update_options_opens_a_new_session() -> None:
         await tts.aclose()
 
     assert [(s.params.get("voice_id"), s.params.get("language")) for s in srv.sessions] == [
-        (AUDREY, None),
+        (MONTGOMERY, None),
         ("aai-paul", "italian"),
     ]
 
@@ -976,7 +976,7 @@ async def test_model_not_taken_from_a_session_opened_before_update_options() -> 
 
 async def test_language_without_voice_gets_the_languages_default_voice() -> None:
     async with _FakeServer() as srv:
-        tts = _make_tts(srv)  # neither set: Audrey
+        tts = _make_tts(srv)  # neither set: Montgomery
         await _speak(tts, ["Hello."])
         tts.update_options(language="ja")  # the server picks the language's voice
         await _speak(tts, ["こんにちは。"])
@@ -987,10 +987,10 @@ async def test_language_without_voice_gets_the_languages_default_voice() -> None
         await tts.aclose()
 
     assert [(s.params.get("voice_id"), s.params.get("language")) for s in srv.sessions] == [
-        (AUDREY, None),
+        (MONTGOMERY, None),
         (None, "japanese"),
         ("aai-anna", "japanese"),
-        (AUDREY, None),
+        (MONTGOMERY, None),
     ]
 
 
