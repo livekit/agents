@@ -41,7 +41,7 @@ from livekit.agents import (
     Plugin,
     utils,
 )
-from livekit.agents.tts import StreamAdapter
+from livekit.agents.metrics import TTSMetrics
 from livekit.agents.tts._provider_format import TranscriptMarkupStripper
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.io import (
@@ -1523,48 +1523,53 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
+async def test_discarded_markup_alone_finishes_without_a_speech_request(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    fake.reserve("spch_t", mode="text")
+    voice._set_expressive(True)
+    async with voice.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
+        stream.push_text('<expr type="unknown" label="warm"/>')
+        stream.end_input()
+        audio, words = await _heard(stream)
+    assert audio and not any(audio)
+    assert not words and not server.texts
+
+
 @pytest.mark.parametrize("expressive", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
-async def test_one_renderer_segment_can_play_two_sentences(
+async def test_two_sentences_wait_for_one_renderer_receipt(
     fake: FakeAtmee, interrupted: bool, expressive: bool
 ) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
     s = await _started_avatar(fake, voice=voice)
-    agent = Agent(instructions="test", tts=voice)
+    agent = Agent(instructions="test", tts=voice, use_tts_aligned_transcript=True)
     first = "This is the first sentence."
     second = "Here comes the second sentence."
-    playing = asyncio.Event()
-    expected = [f"[warm] {first}", f"[happy] {second}"] if expressive else [first, second]
 
     async def text() -> AsyncIterator[str]:
         yield f'<expr type="expression" label="warm"/> {first} ' if expressive else first + " "
-        yield f'<expression value="happy"/> {second[:-1]}' if expressive else second[:-1]
-        await playing.wait()  # audio must arrive before the LLM finishes
-        yield "."
+        yield f'<expression value="happy"/> {second}' if expressive else second
 
     async with AgentSession(
         expressive=expressive, turn_handling={"turn_detection": None}
     ) as session:
         await session.start(agent)
-        frames = Agent.default.tts_node(agent, text(), ModelSettings())
-        assert await asyncio.wait_for(anext(frames), 1)
-        assert list(server.texts.values()) == expected[:1]
-        s.avatar._audio_output.emit("playback_started", None)
-        playing.set()
-        async for _ in frames:
-            pass
-        assert list(server.texts.values()) == expected
-        assert len(fake.calls("POST", SPEECH)) == 1
-        assert list(server.playing) == [2]
-        _played(s.avatar._audio_output, 0.15 if interrupted else 0.2, interrupted, started=False)
-        await _until(lambda: not server.playing)
-        assert [a["delivery_id"] for a in server.acks if a["status"] == "started"] == [1, 2]
-        finished = [a for a in server.acks if a["status"] == "finished"]
-        assert [(a["delivery_id"], a["played_samples"], a["interrupted"]) for a in finished] == [
-            (1, 2400, False),
-            (2, 1200 if interrupted else 2400, interrupted),
+        frames = [f async for f in Agent.default.tts_node(agent, text(), ModelSettings())]
+        assert list(server.texts.values()) == [
+            f"[warm] {first} [happy] {second}" if expressive else f"{first} {second}"
         ]
+        words = [w for f in frames for w in f.userdata.get("lk.timed_transcripts", [])]
+        assert [(str(w), w.start_time, w.end_time) for w in words] == [
+            (f"{first} {second}", 0, 0.1)
+        ]
+        assert len(fake.calls("POST", SPEECH)) == 1
+        assert server.acks == []
+        _played(s.avatar._audio_output, 0.05 if interrupted else 0.1, interrupted)
+        await _until(lambda: not server.playing)
+        assert [a["status"] for a in server.acks] == ["started", "finished"]
+        assert server.acks[-1]["played_samples"] == (1200 if interrupted else 2400)
+        assert server.acks[-1]["interrupted"] is interrupted
         assert server.violations == []
 
 
@@ -1572,7 +1577,7 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="fr_fr")
-    assert not voice.capabilities.streaming and voice.capabilities.aligned_transcript
+    assert voice.capabilities.streaming and voice.capabilities.aligned_transcript
     assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "causeur", 24000)
     voice.prewarm()  # as the agent session starts: the speech session opens before the reply
     voice.prewarm()  # asked again: the same session
@@ -1607,13 +1612,20 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     assert fake.calls("POST", _speech_end("spch_t"))
 
 
-async def test_a_reply_the_agent_stops_is_cancelled(fake: FakeAtmee) -> None:
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_a_reply_the_agent_stops_is_cancelled(fake: FakeAtmee, streaming: bool) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True  # the server has not started voicing it yet
     fake.reserve("spch_t", mode="text")
-    stream = fake.voice().synthesize("A long story.")
-    await _until(lambda: _text_done(fake))
-    await stream.aclose()  # the agent was interrupted
+    voice = fake.voice()
+    if streaming:
+        async with voice.stream() as stream:
+            stream.push_text("A long story.")
+            await _until(lambda: server.texts)
+            assert not _text_done(fake)  # interrupted while the LLM is still writing
+    else:
+        async with voice.synthesize("A long story."):
+            await _until(lambda: _text_done(fake))
     await _until(lambda: server.cancelled)
     assert server.cancelled == [fake.ws_received[1]["reply_id"]]
 
@@ -1657,24 +1669,23 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     await stream.aclose()
 
 
-async def test_standalone_adapter_uses_one_renderer_segment(fake: FakeAtmee) -> None:
+async def test_stream_sends_text_before_the_reply_is_complete(fake: FakeAtmee) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
-    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
-    s = await _started_avatar(fake, voice=voice)
-    adapter = StreamAdapter(tts=voice)
-    try:
-        async with adapter.stream() as stream:
-            stream.push_text("This is the first sentence. Here comes the second sentence.")
-            stream.end_input()
-            await _heard(stream)
-        assert len(server.texts) == 2
-        assert list(server.playing) == [2]
-        _played(s.avatar._audio_output, 0.15, interrupted=True)
-        await _until(lambda: not server.playing)
-        assert server.acks[-1]["played_samples"] == 1200
-        assert server.violations == []
-    finally:
-        await adapter.aclose()
+    fake.reserve("spch_t", mode="text")
+    metrics: list[TTSMetrics] = []
+    voice.on("metrics_collected", metrics.append)
+    async with voice.stream() as stream:
+        stream.flush()  # an empty segment before the reply
+        stream.push_text("This is the first sentence. ")
+        await _until(lambda: server.texts)
+        assert not _text_done(fake)
+        stream.push_text("Here comes the second sentence.")
+        stream.end_input()
+        await _heard(stream)
+    assert list(server.texts.values()) == [
+        "This is the first sentence. Here comes the second sentence."
+    ]
+    assert len(metrics) == 1 and metrics[0].streamed
 
 
 async def test_direct_syntheses_wait_for_separate_renderer_receipts(fake: FakeAtmee) -> None:
