@@ -151,13 +151,13 @@ pub(crate) struct CommandPort {
     pub(crate) live: Option<Arc<crate::text_session::live::LiveControl>>,
     sender: mpsc::Sender<SessionCommand>,
     drivers: Arc<drivers::Drivers>,
-    routing_model: Option<Arc<dyn lk_agents_abi::Llm>>,
+    routing_model: Option<(Arc<dyn lk_agents_abi::Llm>, lk_agents_abi::ApiConnectOptions)>,
 }
 
 impl CommandPort {
     pub(crate) fn channel(
         capacity: usize,
-        routing_model: Option<Arc<dyn lk_agents_abi::Llm>>,
+        routing_model: Option<(Arc<dyn lk_agents_abi::Llm>, lk_agents_abi::ApiConnectOptions)>,
     ) -> (Self, mpsc::Receiver<SessionCommand>) {
         let (sender, receiver) = mpsc::channel(capacity);
         (
@@ -250,7 +250,9 @@ impl lk_agents_abi::session::SessionCommands for CommandPort {
         })
     }
 
-    fn routing_model(&self) -> Option<Arc<dyn lk_agents_abi::Llm>> {
+    fn routing_model(
+        &self,
+    ) -> Option<(Arc<dyn lk_agents_abi::Llm>, lk_agents_abi::ApiConnectOptions)> {
         self.routing_model.clone()
     }
 
