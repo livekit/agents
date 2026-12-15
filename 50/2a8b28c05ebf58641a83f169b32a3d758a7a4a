@@ -1,0 +1,61 @@
+docs/telemetry.md
+  s_506d67733454db::t_e0946531193e85 324-327,330-335
+python/livekit-agents/livekit/agents/_generated/storage_turn.py
+  s_506d67733454db::t_dc11befa3933f5 30-31
+python/livekit-agents/livekit/agents/_generated/telemetry.py
+  s_506d67733454db::t_c2549e23f8ab64 30
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_506d67733454db::t_0a372a3ce89852 97
+python/livekit-agents/livekit/agents/job.py
+  s_506d67733454db::t_99ad9659bd24f0 45,168
+python/livekit-agents/livekit/agents/log.py
+  s_506d67733454db::t_094d9c27733e3b 74-76,83-85,93-94,119-125
+python/livekit-agents/livekit/agents/storage/session.py
+  s_506d67733454db::t_3154736a8819f3 104
+python/livekit-agents/livekit/agents/telemetry.py
+  s_506d67733454db::t_63344ee19650d2 47-50,123-135,150-153
+python/livekit-agents/livekit/agents/voice/agent_run.py
+  s_506d67733454db::t_ee8b03dc31ef81 172-174,178,249
+rust/crates/lk-agents-abi/src/a2a/turn.rs
+  s_506d67733454db::t_9aa071485e33a6 20-21
+rust/crates/lk-agents-abi/src/telemetry/host.rs
+  s_506d67733454db::t_34feb16d295eed 14
+rust/crates/lk-agents-core/src/a2a/host.rs
+  s_506d67733454db::t_b9d4828031f007 40
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_506d67733454db::t_9c1d0f789c729b 48
+rust/crates/lk-agents-net/src/export/otlp/mod.rs
+  s_506d67733454db::t_b271d46f97fb2c 89
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_506d67733454db::t_5179b055f44af0 21398,21431-21437,23165,23168
+rust/crates/lk-agents-py/src/py_logging.rs
+  s_506d67733454db::t_63c0800b6b3d20 431-432
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  s_506d67733454db::t_1285ba1a3de9f5 368
+rust/crates/lk-agents-runtime/src/a2a/handler_tests.rs
+  s_506d67733454db::t_0c0b13d37aaf07 47
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_506d67733454db::t_867d1639250d2d 854
+tests/host/test_callback_contexts.py
+  s_506d67733454db::t_455adce0374ca6 1248-1259,1261-1266,1286-1289,1291,1337-1338,1450-1451
+tests/host/test_job_regressions.py
+  s_506d67733454db::t_11126b3d4350cb 49-52,61,73,86,91,94,104,110-112
+tests/host/test_logging_regressions.py
+  s_506d67733454db::t_74880512915120 74,88-92,99-100,103-104,106-107,111-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "502a8b28c05ebf58641a83f169b32a3d758a7a4a",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
