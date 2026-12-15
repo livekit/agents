@@ -142,16 +142,14 @@ class _Retry(Exception):
 class RealtimeModel(llm.RealtimeModel):
     """A VLM Run realtime model on the gateway's WebSocket API (``wss://gateway.vlm.run/v1/ws``).
 
-    ``vlm-run/live-preview`` (an alias of ``google/gemma4-e2b-it``) hears the room's audio and
-    sees its video in one session. It transcribes the user's speech, and each reply answers the
-    agent's instructions about the latest camera frame, read with the last
-    ``transcript_context`` seconds of the transcript.
-    Replies are text, so the ``AgentSession`` needs a TTS to speak them, and turn detection
-    comes from the session (VAD or a turn detector), not the model::
+    Each reply answers the agent's instructions about the latest camera frame, so a reply needs
+    video input. Replies are text, so the ``AgentSession`` needs a TTS to speak them, and turn
+    detection comes from the session (VAD or a turn detector), not the model::
 
         session = AgentSession(
             llm=vlmrun.RealtimeModel(),
             vad=silero.VAD.load(),
+            stt=...,
             tts=...,
         )
         await session.start(
@@ -160,16 +158,23 @@ class RealtimeModel(llm.RealtimeModel):
             room_options=room_io.RoomOptions(video_input=True),
         )
 
-    Each reply sends the latest video frame, so a reply needs video input. The model does not
-    take tools or earlier conversation turns. A model that reads frames only (such as
-    ``geopavlakos/hamer``) is opened without audio and needs an STT. Sessions, billing, and
-    the idle close are described in the plugin's README.
+    Audio is off by default: the model does not hear the room, so the session needs an STT to
+    transcribe the user. The framework does not pass that transcript to a realtime model, so a
+    reply answers the instructions and the user's latest typed message, not their speech. With
+    ``audio_input=True``, ``google/gemma4-e2b-it:realtime`` (the default) also hears the room's
+    audio: it transcribes the user, no STT is needed, and each frame is read with the last
+    ``transcript_context`` seconds of the transcript. A model that reads frames only (such as
+    ``geopavlakos/hamer``) is opened without audio either way.
+
+    The model does not take tools or earlier conversation turns. Sessions, billing, and the idle
+    close are described in the plugin's README.
     """
 
     def __init__(
         self,
         *,
-        model: RealtimeModels | str = "vlm-run/live-preview",
+        model: RealtimeModels | str = "google/gemma4-e2b-it:realtime",
+        audio_input: bool = False,
         api_key: str | None = None,
         base_url: str | None = None,
         transcript_context: float | None = 15.0,
@@ -182,15 +187,16 @@ class RealtimeModel(llm.RealtimeModel):
 
         Args:
             model: Gateway model id with realtime support. Defaults to
-                ``vlm-run/live-preview``. It and ``google/gemma4-e2b-it`` hear audio; models
-                that read frames only fall back to frames and need an STT for the user's
-                speech.
+                ``google/gemma4-e2b-it:realtime``.
+            audio_input: Send the room's audio to the model, which transcribes the user and
+                reads each frame with the transcript. Defaults to ``False``: the session then
+                needs an STT. A model that reads frames only is opened without audio.
             api_key: VLM Run API key from a signed-in organization. Defaults to
                 ``VLMRUN_API_KEY``.
             base_url: Gateway root URL. Defaults to ``VLMRUN_GATEWAY_BASE_URL``, then
                 ``VLMRUN_GATEWAY_URL``, then ``https://gateway.vlm.run``.
             transcript_context: Seconds of the session's transcript each frame is read with,
-                0 to 60, on a model that hears audio. ``None`` reads frames without it.
+                0 to 60, when ``audio_input`` is on. ``None`` reads frames without it.
                 Raises ``ValueError`` outside 0 to 60.
             max_tokens: The most tokens in each reply.
             image_encode_options: How a video frame is encoded before it is sent. Defaults to
@@ -204,7 +210,7 @@ class RealtimeModel(llm.RealtimeModel):
             capabilities=llm.RealtimeCapabilities(
                 message_truncation=False,
                 turn_detection=False,
-                user_transcription=True,
+                user_transcription=audio_input,
                 auto_tool_reply_generation=False,
                 audio_output=False,
                 manual_function_calls=False,
@@ -241,20 +247,27 @@ class RealtimeModel(llm.RealtimeModel):
         )
         self._http_session = http_session
         self._conn_options = conn_options
-        self._audio = True
+        self._audio_input = audio_input
+        # learned at the first open: the model refuses `audio`, and takes no session.update
+        self._frames_only = False
 
-    def _frames_only(self) -> None:
-        if not self._audio:
+    @property
+    def _hears_audio(self) -> bool:
+        return self._audio_input and not self._frames_only
+
+    def _mark_frames_only(self) -> None:
+        if self._frames_only:
             return
-        self._audio = False
+        self._frames_only = True
         self._capabilities = dataclasses.replace(
             self._capabilities, user_transcription=False, mutable_instructions=False
         )
-        logger.warning(
-            "the VLM Run model reads frames only: it does not hear audio, so give the "
-            "AgentSession an STT",
-            extra={"model": self._opts.model},
-        )
+        if self._audio_input:
+            logger.warning(
+                "the VLM Run model reads frames only: it does not hear audio, so give the "
+                "AgentSession an STT",
+                extra={"model": self._opts.model},
+            )
 
     @property
     def model(self) -> str:
@@ -279,7 +292,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         super().__init__(realtime_model)
         self._model = realtime_model
         self._opts = realtime_model._opts
-        self._audio = realtime_model._audio
+        self._audio = realtime_model._hears_audio
         self._instructions = self._opts.instructions
         self._chat_ctx = llm.ChatContext.empty()
         self._tools = llm.ToolContext.empty()
@@ -504,7 +517,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                         # the socket dropped after the wait: wait for the next session
                         continue
                     if prompt != self._prompt:
-                        if self._audio:
+                        if not self._model._frames_only:
                             await ws.send_str(
                                 json.dumps({"type": "session.update", "prompt": prompt})
                             )
@@ -637,7 +650,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         url, bearer = (self._fallback or api_url), api_key
         self._fallback = None
         on_edge = False
-        audio = self._model._audio
+        # None leaves `audio` out of session.create, for a model that reads frames only
+        audio: bool | None = None if self._model._frames_only else self._model._audio_input
         # the prompt the session opens with, so instructions changed while it opens are sent
         # as session.update with the next reply
         prompt = self._instructions
@@ -675,12 +689,12 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             except (_Refused, _Retry) as e:
                 await ws.close()
                 if (
-                    audio
+                    audio is not None
                     and isinstance(e, _Refused)
                     and e.error_type == "invalid_request_error"
                     and _FRAMES_ONLY_REFUSAL in e.message
                 ):
-                    audio = False
+                    audio = None
                     url, bearer, on_edge = api_url, api_key, False
                     continue
                 if on_edge:
@@ -700,9 +714,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
         self._fallback = None
         self._report_connection_acquired(time.perf_counter() - t0)
-        if created.get("audio") is None:
-            self._model._frames_only()
-        self._audio = self._model._audio
+        if audio is None or (audio and created.get("audio") is None):
+            self._model._mark_frames_only()
+        self._audio = self._model._hears_audio
         self._max_frame_bytes = int(created.get("max_frame_bytes") or self._max_frame_bytes)
         max_fps = created.get("max_fps")
         self._min_frame_gap = 1.0 / float(max_fps) if max_fps else 0.0
@@ -732,7 +746,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             await utils.aio.cancel_and_wait(writer)
             await ws.close()
 
-    def _session_create(self, *, audio: bool, prompt: str) -> dict[str, Any]:
+    def _session_create(self, *, audio: bool | None, prompt: str) -> dict[str, Any]:
         create: dict[str, Any] = {
             "type": "session.create",
             "version": API_VERSION,
@@ -747,6 +761,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             if self._opts.transcript_context is not None:
                 settings["context_s"] = self._opts.transcript_context
             create["audio"] = settings
+        elif audio is False:
+            # left out, the gateway reads the audio with its defaults
+            create["audio"] = False
         return create
 
     async def _await_created(self, ws: aiohttp.ClientWebSocketResponse) -> dict[str, Any]:

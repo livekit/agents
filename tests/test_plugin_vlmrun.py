@@ -396,6 +396,8 @@ def _realtime(*sockets: _FakeWS, **kwargs: Any) -> tuple[vlmrun.RealtimeSession,
     else:
         http_session.ws_connect = AsyncMock(side_effect=list(sockets))
     kwargs.setdefault("api_key", "vlm-test")
+    # most tests exercise the audio path; the default (off) has its own tests
+    kwargs.setdefault("audio_input", True)
     model = vlmrun.RealtimeModel(http_session=http_session, **kwargs)
     return model.session(), http_session
 
@@ -443,26 +445,49 @@ def _appended(ws: _FakeWS) -> list[bytes]:
     ]
 
 
-async def test_realtime_opens_live_preview_with_audio_and_a_bearer_key() -> None:
-    ws = _FakeWS(_CREATED)
-    sess, http = _realtime(ws)
+@pytest.mark.parametrize("audio_input", [False, True])
+async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
+    audio_input: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _FakeWS(_CREATED if audio_input else {**_CREATED, "audio": None})
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(return_value=ws)
+    kwargs = {"audio_input": True} if audio_input else {}
+    model = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session, **kwargs)
+    sess = model.session()
+    reconnected: list[Any] = []
+    sess.on("session_reconnected", reconnected.append)
     await sess.update_instructions("Describe the camera.")
     try:
-        await _until(lambda: ws.sent)
-        url = http.ws_connect.call_args.args[0]
+        await _until(lambda: sess._connected.is_set())
+        url = http_session.ws_connect.call_args.args[0]
         assert url == "wss://gateway.vlm.run/v1/ws"
-        assert http.ws_connect.call_args.kwargs["headers"]["Authorization"] == "Bearer vlm-test"
+        headers = http_session.ws_connect.call_args.kwargs["headers"]
+        assert headers["Authorization"] == "Bearer vlm-test"
         create = ws.sent[0]
         assert (create["type"], create["version"]) == ("session.create", "v1alpha")
-        assert create["model"] == "vlm-run/live-preview", "default model"
-        assert create["audio"] == {"sample_rate": 16000, "context_s": 15.0}
-        assert sess.realtime_model.capabilities.user_transcription
-        assert not sess.realtime_model.capabilities.audio_output, "replies are text, for a TTS"
+        assert create["model"] == "google/gemma4-e2b-it:realtime", "default model"
+        if audio_input:
+            assert create["audio"] == {"sample_rate": 16000, "context_s": 15.0}
+        else:
+            assert create["audio"] is False, "left out, the gateway would read audio"
+        assert model.capabilities.user_transcription is audio_input
+        assert model.capabilities.mutable_instructions, "session.update works without audio"
+        assert not model.capabilities.audio_output, "replies are text, for a TTS"
+        assert not reconnected, "the first open is not a reconnect"
+        assert "reads frames only" not in caplog.text
+        sess.push_audio(_speech_100ms())
+        await asyncio.sleep(0)
+        assert bool(_appended(ws)) is audio_input, "audio is sent only when it is on"
     finally:
         await sess.aclose()
 
 
-async def test_realtime_frames_only_model_reopens_without_audio() -> None:
+@pytest.mark.parametrize("audio_input", [False, True])
+async def test_realtime_frames_only_model_reopens_without_audio(
+    audio_input: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # the gateway refuses `audio: false` from such a model as it does audio settings
     refused = _FakeWS()
     refused.push_error(
         1008,
@@ -470,12 +495,13 @@ async def test_realtime_frames_only_model_reopens_without_audio() -> None:
         message="geopavlakos/hamer reads frames only: it takes no input or audio",
     )
     opened = _FakeWS({**_CREATED, "audio": None})
-    sess, http = _realtime(refused, opened, model="geopavlakos/hamer")
+    sess, http = _realtime(refused, opened, model="geopavlakos/hamer", audio_input=audio_input)
     errors: list[llm.RealtimeModelError] = []
     sess.on("error", errors.append)
     try:
         await _until(lambda: sess._connected.is_set())
         assert "audio" in refused.sent[0] and "audio" not in opened.sent[0]
+        assert ("give the AgentSession an STT" in caplog.text) is audio_input
         assert not errors, "falling back to frames is not an error"
         assert not sess.realtime_model.capabilities.user_transcription
         assert not sess.realtime_model.capabilities.mutable_instructions

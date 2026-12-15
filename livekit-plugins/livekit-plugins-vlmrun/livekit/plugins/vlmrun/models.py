@@ -31,9 +31,10 @@ DecisionModels = Literal[
 ]
 
 # Models on the gateway's realtime WebSocket (https://docs.vlm.run/gateway/realtime) that answer
-# a prompt with text and hear audio. vlm-run/live-preview is an alias of google/gemma4-e2b-it
-# (GET https://gateway.vlm.run/openai/models).
+# a prompt with text and can hear audio. vlm-run/live-preview and google/gemma4-e2b-it are
+# aliases of google/gemma4-e2b-it:realtime (GET https://gateway.vlm.run/openai/models).
 RealtimeModels = Literal[
+    "google/gemma4-e2b-it:realtime",
     "vlm-run/live-preview",
     "google/gemma4-e2b-it",
 ]
