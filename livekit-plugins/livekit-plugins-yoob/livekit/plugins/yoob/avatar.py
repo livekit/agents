@@ -88,28 +88,47 @@ class AvatarSession:
         self._http_session: aiohttp.ClientSession | None = None
         self._recent: defaultdict[str, deque[float]] = defaultdict(deque)
         self._loaded = asyncio.Event()
+        self._announce_task: asyncio.Task[None] | None = None
+        self._announced = False
 
     @property
     def provider(self) -> str:
         return "yoob"
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
-        """Announce the character and answer the user's device. Call it after the room is connected.
+        """Announce the character and answer the user's device.
 
-        ``agent_session`` is not changed: the agent keeps publishing its own audio track, which the user's device
-        plays through the character.
+        Like the base ``AvatarSession``, it can be called before the room is connected: the character is then
+        announced as soon as the room connects. ``agent_session`` is not changed: the agent keeps publishing its
+        own audio track, which the user's device plays through the character.
         """
-        if not room.isconnected():
-            raise YoobAvatarException("connect the room first: await ctx.connect()")
         self._room = room
+        job_ctx = get_job_context(required=False)
+        if job_ctx is not None:
+            job_ctx.add_shutdown_callback(self.aclose)
+        if room.isconnected():
+            await self._announce()
+        else:
+            room.on("connection_state_changed", self._on_connection_state_changed)
+
+    def _on_connection_state_changed(self, state: rtc.ConnectionState.ValueType) -> None:
+        if (
+            state == rtc.ConnectionState.CONN_CONNECTED
+            and self._room is not None
+            and not self._announce_task
+        ):
+            self._announce_task = asyncio.create_task(self._announce())
+
+    async def _announce(self) -> None:
+        room = self._room
+        if room is None or self._announced:
+            return
         attributes = {ATTRIBUTE_CHARACTER: self._character}
         if utils.is_given(self._version):
             attributes[ATTRIBUTE_VERSION] = self._version
         room.local_participant.register_rpc_method(RPC_SESSION, self._on_session_request)
+        self._announced = True
         await room.local_participant.set_attributes(attributes)
-        job_ctx = get_job_context(required=False)
-        if job_ctx is not None:
-            job_ctx.add_shutdown_callback(self.aclose)
         logger.debug("yoob avatar ready", extra={"character": self._character})
 
     async def wait_for_join(self, *, timeout: float | None = 30.0) -> None:
@@ -123,6 +142,13 @@ class AvatarSession:
         room, self._room = self._room, None
         if room is None:
             return
+        room.off("connection_state_changed", self._on_connection_state_changed)
+        if self._announce_task is not None:
+            await utils.aio.cancel_and_wait(self._announce_task)
+            self._announce_task = None
+        if not self._announced:
+            return
+        self._announced = False
         room.local_participant.unregister_rpc_method(RPC_SESSION)
         if room.isconnected():
             try:

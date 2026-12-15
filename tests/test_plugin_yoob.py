@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -425,8 +426,10 @@ async def test_recognize_honours_the_connect_options_timeout():
     # FallbackAdapter passes its attempt timeout as conn_options.timeout and relies on it.
     from livekit.plugins.yoob import STT
 
+    release = asyncio.Event()
+
     async def slow(request: web.Request) -> web.Response:
-        await asyncio.sleep(5)
+        await release.wait()
         return web.json_response({"text": "late"})
 
     runner, base = await _serve({"/v1/audio/transcriptions": slow})
@@ -440,6 +443,7 @@ async def test_recognize_honours_the_connect_options_timeout():
                 )
             assert time.monotonic() - started < 2
     finally:
+        release.set()
         await runner.cleanup()
 
 
@@ -1000,11 +1004,12 @@ async def test_slow_api_gives_up_before_the_devices_rpc_does(
     # must not outlast it, so the attempts share one budget (shortened here).
     monkeypatch.setattr("livekit.plugins.yoob.avatar._SESSION_BUDGET", 1.0)
     requests = 0
+    release = asyncio.Event()
 
     async def slow(request: web.Request) -> web.Response:
         nonlocal requests
         requests += 1
-        await asyncio.sleep(5)
+        await release.wait()
         return web.json_response(_SESSION)
 
     app = web.Application()
@@ -1025,6 +1030,7 @@ async def test_slow_api_gives_up_before_the_devices_rpc_does(
         assert requests == 1
         await avatar._http_session.close()
     finally:
+        release.set()
         await runner.cleanup()
 
 
@@ -1063,10 +1069,16 @@ async def test_invalid_session_is_not_retried() -> None:
 
 
 async def test_unreachable_api_is_an_rpc_error() -> None:
-    avatar = await _avatar("http://127.0.0.1:9")
+    with socket.socket() as probe:  # a port that was just freed refuses connections at once
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    avatar = await _avatar(f"http://127.0.0.1:{port}")
+    avatar._conn_options = APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=0.5)
     await avatar.start(MagicMock(), _room())
+    started = time.monotonic()
     with pytest.raises(rtc.RpcError):
         await avatar._on_session_request(_call("user-1"))
+    assert time.monotonic() - started < 2.0
     await avatar._http_session.close()
 
 
@@ -1078,7 +1090,42 @@ async def test_setup_errors_fail_early(monkeypatch: pytest.MonkeyPatch) -> None:
         AvatarSession()
     with pytest.raises(YoobAvatarException):
         AvatarSession(api_key="k", character="../astrid")
+
+
+async def test_start_before_the_room_connects_announces_on_connect() -> None:
+    # like the base AvatarSession: avatar.start() may come before ctx.connect()
+    from livekit.plugins.yoob import AvatarSession
+
     room = _room()
     room.isconnected.return_value = False
-    with pytest.raises(YoobAvatarException):
-        await AvatarSession(api_key="k").start(MagicMock(), room)
+    avatar = AvatarSession(api_key="k")
+    await avatar.start(MagicMock(), room)
+    room.local_participant.register_rpc_method.assert_not_called()
+    room.local_participant.set_attributes.assert_not_awaited()
+    event, on_change = room.on.call_args.args
+    assert event == "connection_state_changed"
+
+    room.isconnected.return_value = True
+    on_change(rtc.ConnectionState.CONN_CONNECTED)
+    await avatar._announce_task
+    room.local_participant.register_rpc_method.assert_called_once_with(
+        "yoob.avatar.session", avatar._on_session_request
+    )
+    room.local_participant.set_attributes.assert_awaited_once()
+
+    await avatar.aclose()
+    room.off.assert_called_once_with("connection_state_changed", on_change)
+    room.local_participant.unregister_rpc_method.assert_called_once_with("yoob.avatar.session")
+
+
+async def test_closing_before_the_room_connects_leaves_the_room_alone() -> None:
+    from livekit.plugins.yoob import AvatarSession
+
+    room = _room()
+    room.isconnected.return_value = False
+    avatar = AvatarSession(api_key="k")
+    await avatar.start(MagicMock(), room)
+    await avatar.aclose()
+    room.off.assert_called_once()
+    room.local_participant.unregister_rpc_method.assert_not_called()
+    room.local_participant.set_attributes.assert_not_awaited()

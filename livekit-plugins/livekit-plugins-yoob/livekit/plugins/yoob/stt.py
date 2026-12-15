@@ -11,7 +11,6 @@ from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
-import numpy as np
 
 from livekit import rtc
 from livekit.agents import (
@@ -221,19 +220,6 @@ class SpeechStream(stt.SpeechStream):
         self._stt: STT = stt
         self._opts = opts
         self._request_id = ""
-
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        # The socket takes mono. Mix multichannel frames down before the base class resamples and queues
-        # them; sent as is, interleaved stereo would arrive as one channel at twice its length.
-        if frame.num_channels > 1:
-            pcm = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
-            frame = rtc.AudioFrame(
-                data=pcm.mean(axis=1).astype(np.int16).tobytes(),
-                sample_rate=frame.sample_rate,
-                num_channels=1,
-                samples_per_channel=frame.samples_per_channel,
-            )
-        super().push_frame(frame)
 
     async def _run(self) -> None:
         session = self._stt._ensure_session()
