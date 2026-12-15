@@ -1037,7 +1037,7 @@ class LLM(llm.LLM):
     @staticmethod
     def with_vlmrun(
         *,
-        model: str | VLMRunChatModels = "qwen/qwen3.8-27b",
+        model: str | VLMRunChatModels = "qwen/qwen4-35b-a3b",
         api_key: str | None = None,
         base_url: str = "https://gateway.vlm.run/openai",
         client: openai.AsyncClient | None = None,

@@ -607,7 +607,7 @@ async def test_with_vlmrun_route_key_and_client_header(vlmrun_transport: _VLMRun
     assert req.headers["authorization"] == "Bearer vlm-env"
     assert req.headers["x-vlmrun-client"].startswith("livekit-agents/")
     body = json.loads(req.content)
-    assert body["model"] == "qwen/qwen3.8-27b", "default model"
+    assert body["model"] == "qwen/qwen4-35b-a3b", "default model"
     assert "temperature" not in body, "unset sampling fields are not sent"
 
 
