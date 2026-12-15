@@ -8,7 +8,7 @@ import logging
 import struct
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from fractions import Fraction
 from typing import Any
@@ -807,6 +807,121 @@ def test_scheduling_warns_only_on_vertex(
 
     warned = any("tool_response_scheduling is not supported" in r.message for r in caplog.records)
     assert warned is vertexai
+
+
+class _ScriptedSocket:
+    """Feeds server messages to the receive loop."""
+
+    def __init__(self) -> None:
+        self.incoming: asyncio.Queue[types.LiveServerMessage] = asyncio.Queue()
+
+    async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+        while True:
+            yield await self.incoming.get()
+            # the loop asks for the next message once it has handled this one
+            self.incoming.task_done()
+
+
+@asynccontextmanager
+async def _receiving(
+    monkeypatch: pytest.MonkeyPatch, behavior: types.Behavior
+) -> AsyncIterator[tuple[RealtimeSession, Callable[..., Awaitable[None]]]]:
+    """A session reading from a socket; `send(*messages)` returns once they are handled."""
+    async with _make_session(monkeypatch, tool_behavior=behavior) as session:
+        socket = _ScriptedSocket()
+        session._active_session = socket  # type: ignore[assignment]
+        task = asyncio.create_task(session._recv_task(socket))  # type: ignore[arg-type]
+
+        async def send(*messages: types.LiveServerMessage) -> None:
+            for message in messages:
+                socket.incoming.put_nowait(message)
+            await asyncio.wait_for(socket.incoming.join(), 1)
+
+        try:
+            yield session, send
+        finally:
+            await utils.aio.cancel_and_wait(task)
+            session._active_session = None
+
+
+def _speech(seconds: float = 0.1, text: str | None = None) -> types.LiveServerMessage:
+    pcm = b"\x00\x01" * round(24000 * seconds)
+    return types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                parts=[types.Part(inline_data=types.Blob(data=pcm, mime_type="audio/pcm"))]
+            ),
+            output_transcription=types.Transcription(text=text) if text else None,
+        )
+    )
+
+
+async def test_speech_after_a_tool_call_stays_in_its_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gemini-4-live sends the call mid-sentence and the rest of the sentence after it. As a
+    generation of its own, that rest would read as a barge-in on the sentence."""
+    async with _receiving(monkeypatch, types.Behavior.NON_BLOCKING) as (session, send):
+        generations: list[llm.GenerationCreatedEvent] = []
+        session.on("generation_created", generations.append)
+        await send(_speech(text="You're welcome,"))
+        events = _record(session, "input_speech_started", "generation_created")
+        await send(
+            types.LiveServerMessage(tool_call=_lookup_call()),
+            _speech(text=" goodbye!"),
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(generation_complete=True, turn_complete=True)
+            ),
+        )
+
+        assert events == []
+        assert await _drain_generation(generations[0]) == (
+            "You're welcome, goodbye!",
+            2,
+            ["lookup"],
+        )
+        message, call = session.chat_ctx.items
+        assert message.type == "message" and message.text_content == "You're welcome, goodbye!"
+        assert call.type == "function_call" and call.call_id == "call-1"
+
+
+async def test_a_blocking_call_ends_its_generation_once_its_speech_has_played(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server ends a blocking call's turn only after the results, which the agent sends
+    once the speech has played. Audio that arrives later plays after the audio before it."""
+    async with _receiving(monkeypatch, types.Behavior.BLOCKING) as (session, send):
+        await send(_speech(1.0), types.LiveServerMessage(tool_call=_lookup_call()))
+        gen = session._current_generation
+        assert gen is not None
+        await asyncio.sleep(1.25)
+        await send(_speech(1.0))
+
+        await asyncio.sleep(1.2)
+        assert not gen._done
+        await asyncio.sleep(0.2)
+        assert gen._done and gen.audio_ch.closed
+
+        # the reply to the results opens a generation of its own
+        await send(_speech())
+        assert session._current_generation is not gen
+
+
+async def test_a_tool_call_sent_with_the_turn_complete_that_ends_it_is_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _receiving(monkeypatch, types.Behavior.NON_BLOCKING) as (session, send):
+        generations: list[llm.GenerationCreatedEvent] = []
+        session.on("generation_created", generations.append)
+        await send(_speech(text="Bye."))
+        await send(
+            types.LiveServerMessage(
+                tool_call=_lookup_call(),
+                server_content=types.LiveServerContent(turn_complete=True),
+            )
+        )
+
+        assert await _drain_generation(generations[0]) == ("Bye.", 1, ["lookup"])
 
 
 class _FakeLiveSession:
@@ -2801,7 +2916,6 @@ async def test_the_sentence_announcing_a_tool_call_stays_with_its_reply(
         for _ in range(9):
             session._on_avatar_audio(_audio(8000))
         session._handle_tool_calls(_lookup_call())
-        assert gen._done
         # the rest of the sentence decodes after every frame received before the call
         await _drained(session)
         for _ in range(45):
@@ -2880,7 +2994,7 @@ async def test_a_tool_called_without_a_sentence_ends_once_the_stream_is_quiet(
         assert not gen.audio_ch.closed
         for _ in range(15):
             session._on_avatar_audio(_audio(0))
-        assert gen.audio_ch.closed and session._avatar_tool_gen is None
+        assert gen.audio_ch.closed and gen._done
 
 
 async def test_a_non_blocking_tool_call_keeps_its_audio_for_a_late_sentence(
@@ -2957,7 +3071,7 @@ async def test_a_tool_turn_ended_by_generation_complete_alone_closes_once_quiet(
         decoder = session._avatar_decoder
         assert decoder is not None
         await decoder.aclose()  # runs any waiter on what was received before it
-        assert gen.audio_ch.closed and session._avatar_tool_gen is None
+        assert gen.audio_ch.closed and gen._done
         assert session._avatar_turn_open
         for _ in range(205):
             session._on_avatar_audio(_audio(0))
