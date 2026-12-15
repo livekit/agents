@@ -30,12 +30,9 @@ DecisionModels = Literal[
     "google/diffusiongemma-26b-a4b-it",
 ]
 
-# Models on the gateway's realtime WebSocket (https://docs.vlm.run/gateway/realtime) that answer
-# a prompt with text and can hear audio. google/gemma4-e2b-it is the model's id, and
-# google/gemma4-e2b-it:realtime and vlm-run/live-preview are aliases of it
-# (GET https://gateway.vlm.run/openai/models).
+# A hint for editors, not the full list: `model` takes any realtime model id. See
+# https://docs.vlm.run/gateway/realtime#supported-models for every model.
 RealtimeModels = Literal[
     "google/gemma4-e2b-it:realtime",
     "vlm-run/live-preview",
-    "google/gemma4-e2b-it",
 ]
