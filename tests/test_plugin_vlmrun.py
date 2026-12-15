@@ -514,8 +514,9 @@ def _refused_upgrade(status: int) -> Any:
             error_type="rate_limit_error", message="daily sessions spent", retry_after=36000
         ),
         _refused_upgrade(401),
+        _refused_upgrade(403),
     ],
-    ids=["auth-error", "daily-cap-1008", "upgrade-401"],
+    ids=["auth-error", "daily-cap-1008", "upgrade-401", "upgrade-403"],
 )
 async def test_realtime_refusal_at_open_ends_the_session(open_: Any) -> None:
     http_session = MagicMock(spec=aiohttp.ClientSession)
@@ -565,6 +566,26 @@ async def test_realtime_try_later_at_open_is_retried(
         assert http.ws_connect.call_count == 2 and sess._connected.is_set()
         assert [e.recoverable for e in errors] == [True]
         assert reconnected, "session_reconnected after a try-later retry"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_realtime_connection_errors_stop_after_max_retry() -> None:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=aiohttp.ClientConnectionError("refused"))
+    sess = vlmrun.RealtimeModel(
+        api_key="vlm-test",
+        http_session=http_session,
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=1.0),
+    ).session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await asyncio.sleep(10)
+        assert http_session.ws_connect.call_count == 3, "one try and two retries"
+        assert [e.recoverable for e in errors] == [True, True, False]
+        assert "after 2 retries" in str(errors[-1].error)
     finally:
         await sess.aclose()
 
