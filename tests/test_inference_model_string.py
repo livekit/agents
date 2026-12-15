@@ -8,6 +8,7 @@ Translation model strings are refused: a translator holds no conversation.
 
 from __future__ import annotations
 
+import builtins
 import sys
 
 import pytest
@@ -82,6 +83,23 @@ def test_gemini_live_model_strings_without_the_google_plugin(
     resolved = inference.llm_from_model_string(model)
     assert isinstance(resolved, inference.RealtimeModel)
     assert resolved.model == model
+
+
+def test_gemini_live_model_string_when_the_plugin_import_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first import of a plugin off the main thread raises RuntimeError."""
+    real_import = builtins.__import__
+
+    def _import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "livekit.plugins.google.realtime":
+            raise RuntimeError("Plugins must be registered on the main thread")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _import)
+
+    resolved = inference.llm_from_model_string("google/gemini-4-live")
+    assert isinstance(resolved, inference.RealtimeModel)
 
 
 def test_gemini_live_model_string_on_a_plain_http_url(monkeypatch: pytest.MonkeyPatch) -> None:

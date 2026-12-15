@@ -3638,3 +3638,37 @@ async def test_the_interruption_a_new_reply_starts_does_not_mute_that_reply(
         assert not avatar.muted
         assert not gen.audio_ch.empty()
         session._gemini_model._avatar_session = None
+
+
+async def test_go_away_while_idle_reconnects_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _make_session(monkeypatch) as session:
+        session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+        assert session._session_should_close.is_set()
+
+
+async def test_go_away_lets_the_reply_in_flight_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _make_session(monkeypatch) as session:
+        session._start_new_generation()
+        session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+        assert not session._session_should_close.is_set()
+
+        session._mark_current_generation_done()
+        assert session._session_should_close.is_set()
+
+
+async def test_go_away_reconnects_before_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reply that outlasts the goAway is cut by the client, before the server cuts the socket."""
+    async with _make_session(monkeypatch) as session:
+        session._start_new_generation()
+        session._handle_go_away(types.LiveServerGoAway(time_left="5s"))
+        await asyncio.sleep(3.9)
+        assert not session._session_should_close.is_set()
+        await asyncio.sleep(0.2)
+        assert session._session_should_close.is_set()
+
+
+async def test_go_away_without_a_deadline_reconnects_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _make_session(monkeypatch) as session:
+        session._start_new_generation()
+        session._handle_go_away(types.LiveServerGoAway())
+        assert session._session_should_close.is_set()

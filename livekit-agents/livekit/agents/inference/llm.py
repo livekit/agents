@@ -933,7 +933,9 @@ def _gemini_live_model(model: str) -> llm.RealtimeModel | None:
         return None
     try:
         from livekit.plugins.google.realtime import RealtimeModel as GeminiRealtimeModel
-    except ImportError:
+    except Exception:
+        # ImportError when not installed; a first import off the main thread raises
+        # RuntimeError from Plugin.register_plugin
         return None
 
     with_livekit_inference = getattr(GeminiRealtimeModel, "with_livekit_inference", None)

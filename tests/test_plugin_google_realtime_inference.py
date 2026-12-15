@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,7 +11,10 @@ from contextlib import asynccontextmanager
 import pytest
 from google.genai import types
 from google.genai.live import AsyncLive
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
+from livekit.agents import APIConnectOptions, llm
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -127,3 +131,70 @@ async def test_each_connect_carries_a_fresh_token(monkeypatch: pytest.MonkeyPatc
         await session.aclose()
 
     assert seen[:2] == ["Bearer token-1", "Bearer token-2"]
+
+
+async def test_the_version_stays_one_inference_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiveKit Inference serves v1beta and v1alpha only, whatever GOOGLE_GENAI_API_VERSION says."""
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
+    for options, expected in (({}, "v1beta"), ({"enable_affective_dialog": True}, "v1alpha")):
+        session = RealtimeModel.with_livekit_inference("google/gemini-4-live", **options).session()
+        try:
+            assert session._client._api_client._http_options.api_version == expected
+        finally:
+            await session.aclose()
+
+
+def _closed(code: int, reason: str) -> ConnectionClosedError:
+    return ConnectionClosedError(Close(code, reason), None)
+
+
+async def _run_connects(
+    monkeypatch: pytest.MonkeyPatch, failures: list[BaseException]
+) -> tuple[int, list[llm.RealtimeModelError]]:
+    """Connects that fail in turn with `failures`, then succeed; the attempts and errors."""
+    attempts = 0
+    connected = asyncio.Event()
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[object]:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= len(failures):
+            raise failures[attempts - 1]
+        connected.set()
+        raise asyncio.CancelledError
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    model = RealtimeModel.with_livekit_inference(
+        "google/gemini-4-live",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0.1, timeout=5),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        done = asyncio.ensure_future(connected.wait())
+        await asyncio.wait({done, session._main_atask}, timeout=30, return_when="FIRST_COMPLETED")
+        done.cancel()
+    finally:
+        with contextlib.suppress(Exception):
+            await session.aclose()
+    return attempts, errors
+
+
+async def test_a_transient_failure_before_setup_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiveKit Inference closes with 1011 when no provider can serve; the next try may succeed."""
+    attempts, errors = await _run_connects(
+        monkeypatch, [_closed(1011, "model unavailable"), _closed(1011, "model unavailable")]
+    )
+    assert attempts == 3
+    assert [e.recoverable for e in errors] == [True, True]
+
+
+async def test_a_refusal_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts, errors = await _run_connects(monkeypatch, [_closed(1008, "quota exceeded")])
+    assert attempts == 1
+    assert [e.recoverable for e in errors] == [False]
+    # the Vertex/Gemini API model-name hint does not apply to LiveKit Inference
+    assert "Hint" not in str(errors[0].error)

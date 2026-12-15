@@ -225,6 +225,36 @@ def _warn_scheduling_rejected_by_thinking(model: str) -> None:
     )
 
 
+def _inference_refused(error: BaseException) -> bool:
+    """Whether LiveKit Inference refused the session, so a retry would be refused again.
+
+    The gateway refuses with close 1008 (quota, model access, an invalid setup) or a 4xx on
+    the upgrade (credentials, an endpoint the project cannot use).
+    """
+    if getattr(error, "code", None) == 1008 or "1008" in str(error):
+        return True
+    for exc in (error, error.__cause__, error.__context__):
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and 400 <= status < 500:
+            return True
+    return False
+
+
+# reconnect this long before a goAway's deadline, so the new session opens before the cut
+_GO_AWAY_MARGIN = 1.0
+
+
+def _parse_duration(value: str | None) -> float | None:
+    """Seconds in a protobuf JSON duration such as "50s" or "0.5s"; None if it is not one."""
+    if not value or not value.endswith("s"):
+        return None
+    try:
+        return float(value[:-1])
+    except ValueError:
+        return None
+
+
 def _get_1008_error_hint(error_message: str) -> str | None:
     """
     Generate a hint for WebSocket 1008 policy violation errors.
@@ -638,6 +668,10 @@ class RealtimeModel(llm.RealtimeModel):
         http_options = kwargs.pop("http_options", NOT_GIVEN)
         http_options = http_options.model_copy() if is_given(http_options) else types.HttpOptions()
         http_options.base_url = inference_url + INFERENCE_GEMINI_PATH
+        if not http_options.api_version and not kwargs.get("api_version"):
+            # LiveKit Inference serves v1beta and v1alpha only: GOOGLE_GENAI_API_VERSION, read
+            # when no version is set, must not move it. Affective dialog still takes v1alpha
+            http_options.api_version = DEFAULT_GEMINI_API_VERSION
         if http_options.timeout is None:
             conn_options = kwargs.get("conn_options", DEFAULT_API_CONNECT_OPTIONS)
             http_options.timeout = int(conn_options.timeout * 1000)
@@ -751,6 +785,8 @@ class RealtimeSession(llm.RealtimeSession):
 
         self._client = self._new_client()
         self._connect_attempted = False
+        self._reconnect_when_quiet = False
+        self._go_away_timer: asyncio.TimerHandle | None = None
 
         self._main_atask = asyncio.create_task(self._main_task(), name="gemini-realtime-session")
 
@@ -1355,6 +1391,10 @@ class RealtimeSession(llm.RealtimeSession):
             await self._close_active_session()
 
             self._session_should_close.clear()
+            self._reconnect_when_quiet = False
+            if self._go_away_timer is not None:
+                self._go_away_timer.cancel()
+                self._go_away_timer = None
             if self._fresh_session_needed:
                 # cleared only now, after the old receive task can no longer store a handle
                 self._fresh_session_needed = False
@@ -1579,8 +1619,10 @@ class RealtimeSession(llm.RealtimeSession):
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                # Provide a hint for 1008 errors (often model/API mismatch for unknown models)
-                hint = _get_1008_error_hint(str(e))
+                # Provide a hint for 1008 errors (often model/API mismatch for unknown models);
+                # through LiveKit Inference a 1008 is the gateway's refusal, which names its reason
+                inference = self._opts.inference_headers is not None
+                hint = None if inference else _get_1008_error_hint(str(e))
                 logger.error("Gemini Realtime API error", exc_info=e, extra={"hint": hint})
 
                 if not self._msg_ch.closed:
@@ -1601,8 +1643,12 @@ class RealtimeSession(llm.RealtimeSession):
                         ) from e
 
                     # we shouldn't retry when it's not connected, usually this means incorrect
-                    # parameters or setup
-                    if not session or max_retries == 0:
+                    # parameters or setup. LiveKit Inference also fails a connect for transient
+                    # reasons (no provider available, a draining server), so through it only
+                    # its refusals are final
+                    if (
+                        not session and (not inference or _inference_refused(e))
+                    ) or max_retries == 0:
                         self._emit_error(e, recoverable=False)
                         error_msg = "Failed to connect to Gemini Live"
                         if hint:
@@ -2309,6 +2355,8 @@ class RealtimeSession(llm.RealtimeSession):
         gen._done = True
         if lk_google_debug:
             logger.debug("generation done", extra={"lk.pii.generation": str(gen)})
+        if self._reconnect_when_quiet:
+            self._session_should_close.set()
 
     def _close_output_streams(self, gen: _ResponseGeneration) -> None:
         # ends the audio segment and finalizes the output transcript. called on
@@ -2480,7 +2528,17 @@ class RealtimeSession(llm.RealtimeSession):
     def _handle_go_away(self, go_away: types.LiveServerGoAway) -> None:
         logger.warning("Gemini server will disconnect soon", extra={"time_left": go_away.time_left})
         # TODO(dz): this isn't a seamless reconnection just yet
-        self._session_should_close.set()
+        gen = self._current_generation
+        time_left = _parse_duration(go_away.time_left)
+        if gen is None or gen._done or time_left is None:
+            self._session_should_close.set()
+            return
+        # let the reply in flight finish, then reconnect, but before the server cuts the socket
+        self._reconnect_when_quiet = True
+        if self._go_away_timer is None:
+            self._go_away_timer = asyncio.get_running_loop().call_later(
+                max(time_left - _GO_AWAY_MARGIN, 0.0), self._session_should_close.set
+            )
 
     def commit_audio(self) -> None:
         logger.warning("commit_audio is not supported by Gemini Realtime API")
