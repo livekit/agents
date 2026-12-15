@@ -202,7 +202,6 @@ pub struct RemoteSessionConfig {
 /// What only a host-built session carries.
 #[derive(Default)]
 struct HostParts {
-    attribution: std::sync::OnceLock<telemetry::Attribution>,
     events: Option<Arc<dyn SessionEvents>>,
     /// Without it the hook calls are the embedder's to answer (`Command::HookDone`).
     hooks: Option<Arc<dyn SessionHooks>>,
@@ -234,10 +233,6 @@ struct ModelRefs {
 type Leg<T> = Maybe<Option<Arc<T>>>;
 
 impl VoiceSession {
-    fn attribution(&self) -> telemetry::Attribution {
-        self.host.attribution.get().cloned().unwrap_or_default()
-    }
-
     pub fn time(&self) -> &Timebase {
         &self.time
     }
@@ -339,8 +334,7 @@ impl VoiceSession {
             // The room's own IO first, under `session_start`; its events join the driver's queue,
             // one stream, one order.
             room_io.clone().start(builder.startup());
-            let (job, session_span) =
-                (builder.trace.job().cloned(), builder.opening().session.context);
+            let session = cx.under::<telemetry::AgentSession>(builder.opening().session.context);
             builder.room_io_events = Some(room_io.clone());
 
             let tts_adapter = executor.tts_adapter();
@@ -391,8 +385,7 @@ impl VoiceSession {
             // The job's loop stalls are counted on this session.
             let stalled = peer.clone();
             let stalls = crate::telemetry::watch_stalls(
-                job,
-                session_span,
+                session,
                 Arc::new(move |duration| {
                     let _ = stalled.queue.send(
                         lk_agents_voice::agent_session::VoiceEvent::EventLoopBlocked(duration),
@@ -461,7 +454,7 @@ impl VoiceSession {
         let opening =
             self.open(executor, remote.clone(), move |runner| Box::pin(drain.run(runner)))?;
         let room_io = self.room_io.clone();
-        Ok(Box::pin(telemetry::logs::scope(self.attribution(), async move {
+        Ok(Box::pin(telemetry::logs::scope(self.tasks.attribution(), async move {
             let connect = async {
                 match &job {
                     Some(job) => job.connect(&startup).await,
@@ -889,11 +882,7 @@ impl VoiceSession {
             }
         };
         self.tasks
-            .try_spawn(
-                self.spawner.as_ref(),
-                "handoff",
-                telemetry::logs::scope(self.attribution(), handoff),
-            )
+            .try_spawn(self.spawner.as_ref(), "handoff", handoff)
             .then_some(())
             .ok_or(SessionRefused::LoopEnded)
     }
@@ -982,11 +971,7 @@ impl VoiceSession {
         source: Box<dyn lk_agents_abi::StreamOutput<T>>,
     ) {
         let clock = self.time.clock();
-        self.tasks.spawn(
-            self.spawner.as_ref(),
-            "say feed",
-            telemetry::logs::scope(self.attribution(), pusher.feed(source, clock)),
-        );
+        self.tasks.spawn(self.spawner.as_ref(), "say feed", pusher.feed(source, clock));
     }
 }
 

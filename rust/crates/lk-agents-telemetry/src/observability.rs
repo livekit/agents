@@ -330,7 +330,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
-            conversation: self.cx.attribution().attributes(),
+            conversation: self.cx.conversation_attributes(),
             conversation_id: self.cx.conversation().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),

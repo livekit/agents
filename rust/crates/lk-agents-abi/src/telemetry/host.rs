@@ -2,48 +2,57 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::record::{JobKey, SpanContext, SpanKind};
+use super::record::{SpanContext, SpanKind};
 
-#[crate::host(record(module = "telemetry", extract))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct ProcessAttributes {
+/// Process fields captured before either logging or the exporter starts.
+#[crate::host(record(module = "telemetry", emit))]
+#[derive(Debug, Clone)]
+pub struct ProcessFields {
     pub sdk_version: String,
-    #[host(default = None)]
-    pub agent_version: Option<String>,
-    #[host(default = None)]
-    pub deployment_id: Option<String>,
-    #[host(default = None)]
-    pub region: Option<String>,
-    #[host(default = None)]
     pub cloud_agent_id: Option<String>,
+    pub deployment_id: Option<String>,
+    pub log_fields: BTreeMap<String, String>,
 }
 
-#[crate::host(record(module = "telemetry", extract))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct JobAttributes {
-    pub job_id: JobKey,
-    #[host(default = None)]
-    pub room_id: Option<String>,
-    #[host(default = None)]
-    pub room_name: Option<String>,
-    #[host(default = None)]
-    pub agent_name: Option<String>,
-}
+/// Immutable attribution for host callbacks. The active native job controls routing.
+#[crate::host(class(name = "_core_Attribution", pid = false))]
+pub trait HostAttribution: Send + Sync + Sized + 'static {
+    #[host(new)]
+    fn new() -> Self;
 
-/// Inherited fields for one operation. A run can override its thread or channel independently.
-#[crate::host(record(module = "telemetry", extract))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct TelemetryContext {
-    #[host(default = None)]
-    pub process: Option<ProcessAttributes>,
-    #[host(default = None)]
-    pub job: Option<JobAttributes>,
-    /// The thread returned by storage, never a requested ID.
-    #[host(default = None)]
-    pub thread: Option<String>,
-    /// The resolved message channel, voice for calls, or text for standalone runs.
-    #[host(default = None)]
-    pub channel: Option<String>,
+    #[host(call)]
+    fn for_job(&self, job: crate::worker::job::Job, sdk_version: String) -> Self;
+
+    #[host(call)]
+    fn with_thread(&self, thread: Option<String>) -> Self;
+
+    #[host(call)]
+    fn with_job_from(&self, parent: &Self) -> Self;
+
+    /// Compare dispatches by ownership, even when a job ID is reused.
+    #[host(call)]
+    fn same_job(&self, parent: &Self) -> bool;
+
+    #[host(getter)]
+    fn report_job(&self) -> Option<super::report::ReportJob>;
+
+    #[host(getter)]
+    fn thread(&self) -> Option<String>;
+
+    #[host(getter)]
+    fn log_fields(&self) -> BTreeMap<String, String>;
+
+    #[host(call)]
+    fn for_call(&self) -> Self;
+
+    #[host(call)]
+    fn for_text_run(&self) -> Self;
+
+    #[host(call)]
+    fn for_request(&self, channel: Option<String>) -> Self;
+
+    #[host(getter)]
+    fn channel(&self) -> Option<String>;
 }
 
 /// A span started through the host's OpenTelemetry API (an application span, or a framework span
@@ -53,6 +62,8 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
     /// What the hosting process lends the class: its tracer.
     #[host(env)]
     type Env;
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
 
     /// A missing parent starts a trace. The SDK bridge supplies IDs for an existing span.
     #[host(new)]
@@ -65,7 +76,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] kind: Option<SpanKind>,
         #[host(kw, default = None)] start_time: Option<u64>,
         #[host(kw, default = None)] ids: Option<SpanContext>,
-        #[host(kw, default = None)] telemetry: Option<TelemetryContext>,
+        #[host(kw, default = None)] attribution: Option<std::sync::Arc<Self::Attribution>>,
     ) -> Self;
 
     #[host(getter)]
@@ -132,12 +143,23 @@ pub trait SpanFacade {
 /// The process's telemetry: the application endpoint, message capture and the export counters.
 #[crate::host(functions(pid = false))]
 pub trait Telemetry {
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
+
+    #[host(function)]
+    fn _core_conversation_keys() -> Vec<String>;
+
+    #[host(function)]
+    fn _core_process_fields(sdk_version: String) -> ProcessFields;
+
     /// Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
     /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
     /// are opted out of. Later calls do nothing.
     #[host(function)]
     fn _core_telemetry_install(
-        fields: ProcessAttributes,
+        sdk_version: String,
+        #[host(kw, default = None)] cloud_agent_id: Option<String>,
+        #[host(kw, default = None)] deployment_id: Option<String>,
         #[host(kw, default = None)] python_version: Option<String>,
     );
 
@@ -156,7 +178,7 @@ pub trait Telemetry {
     #[host(function)]
     fn _core_telemetry_export(
         span: EndedSpan,
-        #[host(kw, default = None)] telemetry: Option<TelemetryContext>,
+        #[host(kw, default = None)] attribution: Option<std::sync::Arc<Self::Attribution>>,
     );
 
     /// Whether model request and response messages and judge explanations are recorded.
@@ -173,6 +195,9 @@ pub trait Telemetry {
 /// with the loop thread's stack where it can be read. Beats take no lock.
 #[crate::host(class(name = "_core_LoopWatch"))]
 pub trait LoopWatch: Send + Sync + Sized + 'static {
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
+
     /// Watches the loop running on OS thread `os_thread` (`threading.get_native_id()`); its
     /// stalls go under `parent` and count on `job`'s sessions. `whole_process`: the process runs
     /// this job alone (the process executor), so its other running Python threads join the job's
@@ -181,7 +206,7 @@ pub trait LoopWatch: Send + Sync + Sized + 'static {
     fn new(
         os_thread: u64,
         #[host(kw, default = None)] parent: Option<SpanContext>,
-        #[host(kw, default = None)] job: Option<String>,
+        #[host(kw, default = None)] job: Option<std::sync::Arc<Self::Attribution>>,
         #[host(kw, default = false)] whole_process: bool,
     ) -> Self;
 

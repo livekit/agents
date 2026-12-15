@@ -164,7 +164,7 @@ groups:
     attributes:
       - {id: job_id, type: string, stability: development, brief: "The job id: Cloud's consumers find a job's records by it."}
       - {id: lk.cancelled, type: boolean, stability: development, brief: The span was dropped without `end`.}
-      - {id: lk.channel, type: string, stability: development, brief: The resolved A2A message channel or `voice` for a call.}
+      - {id: lk.channel, type: string, stability: development, brief: "The resolved A2A message channel, `voice` for a call, or `text` for a standalone text run."}
       - {id: lk.cloud_agent_id, type: string, stability: development, brief: LiveKit Cloud agent id.}
       - {id: lk.deployment_id, type: string, stability: development, brief: LiveKit Cloud deployment id.}
       - id: lk.participant_kind

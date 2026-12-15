@@ -691,14 +691,14 @@ pub fn entry_cx() -> PyResult<telemetry::Cx> {
     static CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     Python::attach(|py| {
         let current = telemetry_hook(py, &CONTEXT, access::TelemetryModule::_current_context)?;
-        let mut context =
-            crate::generated::records::telemetry::telemetry_context_from_py(&current.call0()?)?;
+        let current = current.call0()?;
+        let attribution = current.cast::<crate::generated::telemetry::CoreAttribution>()?.get();
         // Only a started native job may route inference or enable job recording.
-        context.set_job(current_job(py)?);
         Ok(lk_agents_runtime::telemetry::tracer()
             .root()
             .continuing(current_span(py))
-            .with_attribution(Arc::new(context)))
+            .with_attribution(attribution.0.context.clone())
+            .with_job(current_job(py)?))
     })
 }
 

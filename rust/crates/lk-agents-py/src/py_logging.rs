@@ -239,11 +239,17 @@ impl Forwarder {
             let identity = lk_agents_runtime::telemetry::logs::current();
             // Dispatch and supervisor records can precede the job task.
             let identity = identity.or_else(|| {
-                key_values.iter().any(|(key, _)| key == "job_id").then(|| {
-                    std::sync::Arc::new(lk_agents_abi::telemetry::host::TelemetryContext::voice(
-                        None, None,
-                    ))
-                })
+                key_values
+                    .iter()
+                    .any(|(key, _)| {
+                        key == lk_agents_abi::telemetry::spans::common::log_keys::JOB_ID
+                    })
+                    .then(|| lk_agents_abi::telemetry::Attribution {
+                        channel: Some(
+                            lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL.into(),
+                        ),
+                        ..Default::default()
+                    })
             });
             if let Some(context) = identity {
                 context.log_fields(|key, value| {

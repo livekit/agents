@@ -239,7 +239,6 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
             last_filler: AtomicU64::new(0),
             agents,
             host: HostParts {
-                attribution: Default::default(),
                 events: args.on_event,
                 hooks: args.hooks,
                 closed: Arc::default(),
@@ -864,7 +863,7 @@ impl VoiceSession {
         opening: telemetry::Opening,
     ) {
         if let Stage::Ready(ready) = &mut *self.stage.lock() {
-            let _ = self.host.attribution.set(trace.attribution());
+            self.tasks.bind_owner(trace.attribution());
             ready.builder.trace = lk_agents_telemetry::with_clock(&trace, self.time.clock());
             ready.builder.job_ids = job_ids;
             ready.builder.opening = Some(opening);
@@ -883,7 +882,7 @@ impl VoiceSession {
         let eot = self.host.eot.clone().filter(|_| was_running);
         let hooks = self.host.hooks.clone().filter(|_| was_running);
         let closed = Arc::clone(&self.host.closed);
-        Box::pin(telemetry::logs::scope(self.attribution(), async move {
+        Box::pin(telemetry::logs::scope(self.tasks.attribution(), async move {
             closed
                 .get_or_init(|| async move {
                     closing.await;

@@ -120,11 +120,9 @@ pub(crate) fn received(rx: &mut mpsc::UnboundedReceiver<Received>) -> Vec<Receiv
 pub(crate) fn process() -> ProcessIdentity {
     ProcessIdentity {
         sdk_name: SdkName::Python,
-        fields: lk_agents_abi::telemetry::host::ProcessAttributes {
-            sdk_version: "2.0.0".into(),
-            cloud_agent_id: Some("CA_agent".into()),
-            ..Default::default()
-        },
+        sdk_version: "2.0.0".into(),
+        cloud_agent_id: Some("CA_agent".into()),
+        deployment_id: None,
     }
 }
 
@@ -145,16 +143,14 @@ pub(crate) fn key(job: &str) -> JobKey {
     JobKey(job.to_owned())
 }
 
-pub(crate) fn identity(job: &str) -> TelemetryContext {
-    TelemetryContext::voice(
-        Some(lk_agents_abi::telemetry::host::JobAttributes {
-            job_id: key(job),
-            room_id: Some(format!("RM_{job}")),
-            room_name: Some("private-room".into()),
-            agent_name: Some("front-desk".into()),
-        }),
-        (job == "AJ_1").then_some("AT_1"),
-    )
+pub(crate) fn identity(job: &str) -> SessionIdentity {
+    SessionIdentity {
+        thread: (job == "AJ_1").then(|| "AT_1".into()),
+        room_id: Some(format!("RM_{job}")),
+        job_id: Some(job.to_owned()),
+        room_name: Some("private-room".into()),
+        agent_name: Some("front-desk".into()),
+    }
 }
 
 pub(crate) fn recording() -> CloudRecording {

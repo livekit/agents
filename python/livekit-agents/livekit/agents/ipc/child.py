@@ -12,7 +12,6 @@ if current_process().name == "job_proc":
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
 import logging
 import os
 import socket
@@ -26,7 +25,6 @@ from livekit import rtc
 
 from .. import _core, telemetry
 from .._generated.cli import LogLevel, LogStyle
-from .._generated.telemetry import JobAttributes
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
 from ..job import (
@@ -126,7 +124,9 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        token = telemetry._starting.set(telemetry._call_context())
+        token = telemetry._starting.set(
+            telemetry._TelemetryContext(telemetry._process.native.for_call())
+        )
         try:
             run = self._start_job(job.info)
             if self._args.storage is not None:
@@ -135,11 +135,9 @@ class _JobProc:
                 )
             thread = self._job_ctx.thread
             if thread is not None:
-                self._job_ctx._telemetry = dataclasses.replace(
-                    self._job_ctx._telemetry, thread=thread.id
-                )
+                self._job_ctx._telemetry = self._job_ctx._telemetry.with_thread(thread.id)
                 self.log_filter.context = self._job_ctx._telemetry
-                telemetry._starting.set(dataclasses.replace(self._job_ctx._telemetry, job=None))
+                telemetry._starting.set(telemetry._job_context().with_thread(thread.id))
             await self._job_ctx._prepare_store(self._args.partition_key)
         finally:
             telemetry._starting.reset(token)
@@ -157,14 +155,10 @@ class _JobProc:
         await self._tasks.aclose()
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
-        attribution = dataclasses.replace(
-            telemetry._job_context(),
-            job=JobAttributes(
-                job_id=info.job.id,
-                room_id=info.job.room.sid or None,
-                room_name=info.job.room.name or None,
-                agent_name=info.job.agent_name or None,
-            ),
+        attribution = telemetry._TelemetryContext(
+            telemetry._job_context().native.for_job(
+                info.job, telemetry._process_fields().sdk_version
+            )
         )
         self.log_filter.context = attribution
         if info.fake_job:
@@ -228,7 +222,8 @@ class _JobProc:
     async def _core_start_entrypoint(self) -> asyncio.Task[None]:
         # Here so stalls are parented under the entrypoint's span, current at this point.
         self._loop_monitor.start(
-            self._job_ctx.job.id, whole_process=self._executor_type == JobExecutorType.PROCESS
+            self._job_ctx._telemetry.native,
+            whole_process=self._executor_type == JobExecutorType.PROCESS,
         )
         return self._in_job(self._args.job_entrypoint_fnc(self._job_ctx), "job_user_entrypoint")
 

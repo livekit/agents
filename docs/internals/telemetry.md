@@ -297,21 +297,25 @@ the recording decision separately from the application endpoint's admission.
 | Temporality | delta | cumulative unless configured |
 | Transport | OTLP/HTTP protobuf, gzip, with the job's Cloud token | OTLP/HTTP protobuf with configured headers |
 
-`TelemetryContext` inherits SDK version, deployment, agent version and region
-from process setup. Dispatch adds the job ID, room ID, room name and agent
-name. The job fields are absent outside a job. Storage
-supplies the conversation thread only after it resolves. The request supplies
+Rust captures the process fields at the first logging or exporter setup.
+The host retains that snapshot for both. At dispatch, Rust copies the job ID,
+room ID, room name and agent name for logs and session reports.
+
+Storage supplies the conversation thread only after it resolves. The request supplies
 the channel independently, even during call startup. Standalone text runs use
 `text`. A message without channel metadata still resolves to `a2a`.
 
-The Rust ABI defines `TelemetryContext` and generates its immutable Python
-counterpart. Each binding captures the active context. A nested run can replace
-its own fields without changing the caller's context. Application spans keep
-the context from span start, even if a different task ends them.
+The binding passes an immutable Rust `Attribution` handle on each call.
+A nested run can change its conversation fields without changing the caller's context.
+Native text runs inherit the caller's job ID for logs. Their spans and measurements
+start from a fresh trace context with no active job for routing or Cloud recording.
+Application spans keep the host's job and conversation at span start, even if
+another task ends them.
 
-Rust shares the context between `Cx` and `task::logs`. Spawned tasks inherit
-it without retaining the span or recorder. The native log bridge reads it
-before queuing the record. The active job still controls recording eligibility.
+Rust carries these fields in `Cx` for spans and in task-local storage for logs.
+A session or stream binds its own tasks once. Other tasks inherit the caller's
+context. The log bridge captures the fields before it queues the record.
+Only an active job can enable job recording.
 
 On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.

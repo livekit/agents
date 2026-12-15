@@ -2,7 +2,6 @@
 
 use lk_agents_abi::ATTRIBUTE_SIMULATOR_DISPATCH;
 use lk_agents_abi::telemetry::decl::Seconds;
-use lk_agents_abi::telemetry::host;
 pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerIdleProcesses, WorkerIdleProcessesTarget, WorkerJobs, WorkerLoad,
     WorkerProcessReadyDuration,
@@ -14,6 +13,7 @@ use lk_agents_abi::telemetry::spans::job::{
 use lk_agents_abi::worker::job::{Simulation, StartJob};
 pub(crate) use lk_agents_net::export::exporter;
 pub(crate) use lk_agents_net::export::otlp::CloudEndpoint;
+use lk_agents_net::export::otlp::SessionIdentity;
 pub(crate) use lk_agents_telemetry::Tracer;
 pub(crate) use lk_agents_telemetry::process;
 
@@ -102,23 +102,21 @@ pub(crate) fn start_job(
     let job = &start.info.job;
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
-    let context = host::TelemetryContext::voice(
-        Some(host::JobAttributes {
-            job_id: key.clone(),
-            room_id: known(&room.sid),
-            room_name: known(&room.name),
-            agent_name: known(&job.agent_name),
-        }),
-        thread,
-    );
-    let context = if let Some(exporter) = exporter() {
+    if let Some(exporter) = exporter() {
         if let Some(cloud) = cloud {
             exporter.configure_cloud(cloud.clone());
         }
-        exporter.open_job(key.clone(), context)
-    } else {
-        std::sync::Arc::new(context)
-    };
+        exporter.open_job(
+            key.clone(),
+            SessionIdentity {
+                thread: thread.filter(|id| !id.is_empty()).map(str::to_owned),
+                room_id: known(&room.sid),
+                job_id: known(&job.id),
+                room_name: known(&room.name),
+                agent_name: known(&job.agent_name),
+            },
+        );
+    }
     lk_agents_net::job_identity::open(
         key.clone(),
         lk_agents_net::job_identity::JobIdentity {
@@ -130,7 +128,12 @@ pub(crate) fn start_job(
         },
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
-    let cx = tracer.root().continuing(parent).with_attribution(context);
+    let cx = tracer
+        .root()
+        .continuing(parent)
+        .with_job(Some(key.clone()))
+        .with_thread(thread)
+        .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {
