@@ -46,3 +46,36 @@ References:
 - [Gemini API Models](https://ai.google.dev/gemini-api/docs/models)
 - [Gemini Live API thinking](https://ai.google.dev/gemini-api/docs/live-api/thinking)
 - [Vertex Live API](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api)
+
+## Live Avatar
+
+On Vertex AI, `gemini-3.8-live` can render a lip-synced talking-head video with its speech. Set `avatar_config` on the `RealtimeModel` and publish the video with `AvatarSession`:
+
+```python
+from google.genai import types
+from livekit.plugins import google
+
+model = google.realtime.RealtimeModel(
+    model="gemini-3.8-live",
+    vertexai=True,
+    avatar_config=types.AvatarConfig(avatar_name="Kira"),
+)
+session = AgentSession(llm=model)
+avatar = google.realtime.AvatarSession(model)
+await avatar.start(session, room=ctx.room)
+await session.start(agent=MyAgent(), room=ctx.room)
+```
+
+The agent participant publishes the avatar as a camera track and a microphone track. One avatar is supported per `RealtimeModel` session.
+
+Known limits, which follow from publishing Gemini's stream as it arrives:
+
+- Start the avatar before the session, as above. Started after it, the session has already published its own room audio track, which stays published and silent next to the avatar's, so the agent has two microphone tracks. If you need this order, start the session with `room_options=room_io.RoomOptions(audio_output=False)`.
+- What the room hears is the stream Gemini renders, and the session's audio output only keeps time with it. The avatar goes quiet when a reply is interrupted or the session's audio output is turned off, but a reply the session holds back or drops in other ways can still be heard: one interrupted before it started playing, or a server-initiated reply that arrives while a `say()` that cannot be interrupted is playing. `playback_started` marks when the session receives the reply's first frame.
+- Speech that is not in the stream, such as `session.say()` with a TTS model or with supplied audio, is mixed into the avatar's audio track. The avatar does not lip-sync it, and it is only audible while the stream flows: not before the first video frame, and not during a reconnect.
+- Every agent of the session must use the avatar's `RealtimeModel`. After a handoff to an agent with another LLM nothing renders the stream, so the video stops and that agent's speech is not heard; the avatar logs a warning and does not queue it.
+- The avatar appears about a second after the model connects, and again after each reconnect, while the decoder takes in the start of the stream.
+
+If the avatar closes while the session keeps running, the agent's speech goes back to the audio output the session had before the avatar started. A reply playing at that moment is cut off, and speech queued behind it plays on that output. A session started after the avatar published no room audio of its own, so it has none to go back to.
+
+- [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)
