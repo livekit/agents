@@ -33,12 +33,12 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 
 from ._utils import parse_error
 from .log import logger
 from .models import (
-    FLASH_LANGUAGE_ALIASES,
     KLONE_V3_FLASH_LANGUAGES,
     TTSFlashLanguages,
     TTSModels,
@@ -110,7 +110,7 @@ def _split_text(text: str, max_chars: int = _MAX_TEXT_CHARS) -> list[str]:
 @dataclass
 class _TTSOptions:
     model: str
-    language: str
+    language: LanguageCode
     share_id: str
     instruct: str | None
     num_step: int | None
@@ -439,7 +439,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise _StaleConnectionError(f"FonadaLabs TTS send failed: {e}") from e
         got_reply = False
 
-        logger.debug(f"TTS utterance sent ({len(text)} chars)")
+        logger.debug("TTS utterance sent", extra={"text_chars": len(text)})
 
         while True:
             try:
@@ -460,8 +460,12 @@ class SynthesizeStream(tts.SynthesizeStream):
                     continue
                 if msg_type == "end":
                     logger.debug(
-                        f"TTS utterance done — first_audio={data.get('first_audio_ms')}ms "
-                        f"total={data.get('total_ms')}ms bytes={data.get('audio_bytes')}"
+                        "TTS utterance done",
+                        extra={
+                            "first_audio_ms": data.get("first_audio_ms"),
+                            "total_ms": data.get("total_ms"),
+                            "audio_bytes": data.get("audio_bytes"),
+                        },
                     )
                     return
                 if msg_type == "error":
@@ -493,9 +497,9 @@ class SynthesizeStream(tts.SynthesizeStream):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_tts_language(language: str) -> str:
+def _resolve_tts_language(language: str) -> LanguageCode:
     supported = KLONE_V3_FLASH_LANGUAGES
-    code = resolve_language(language, supported, FLASH_LANGUAGE_ALIASES)
+    code = resolve_language(language, supported)
     if code is None:
         raise ValueError(
             f"Language {language!r} is not supported by klone_v3_flash. "

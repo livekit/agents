@@ -181,7 +181,12 @@ class STT(stt.STT):
             form.add_field("fallback_language", self._fallback_language)
 
         logger.debug(
-            f"STT sending {len(wav_bytes)} WAV bytes ({duration:.2f}s, {combined.sample_rate}Hz)"
+            "STT request sent",
+            extra={
+                "wav_bytes": len(wav_bytes),
+                "duration_s": duration,
+                "sample_rate": combined.sample_rate,
+            },
         )
 
         try:
@@ -207,13 +212,16 @@ class STT(stt.STT):
 
         text = (data.get("text") or "").strip()
         detected = data.get("language") or ("" if lang == "auto" else lang)
-        processing_ms = data.get("processing_time_ms")
         # Never log the transcript itself: it is user speech.
         logger.debug(
-            f"STT done: {len(text)} chars "
-            f"(lang={detected}, source={data.get('language_source')}, "
-            f"duration={data.get('audio_duration_s')}s"
-            f"{f', processing={processing_ms:.1f}ms' if processing_ms else ''})"
+            "STT transcript received",
+            extra={
+                "text_chars": len(text),
+                "language": detected,
+                "language_source": data.get("language_source"),
+                "audio_duration_s": data.get("audio_duration_s"),
+                "processing_ms": data.get("processing_time_ms"),
+            },
         )
 
         return stt.SpeechEvent(
@@ -228,9 +236,9 @@ class STT(stt.STT):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_stt_language(language: str) -> str:
+def _resolve_stt_language(language: str) -> LanguageCode:
     if language.strip().lower() == "auto":
-        return "auto"
+        return LanguageCode("auto")
     code = resolve_language(language, KAPTURE_LANGUAGES)
     if code is None:
         raise ValueError(
@@ -240,7 +248,7 @@ def _resolve_stt_language(language: str) -> str:
     return code
 
 
-def _resolve_fallback_language(language: str | None) -> str | None:
+def _resolve_fallback_language(language: str | None) -> LanguageCode | None:
     if not language:
         return None
     code = _resolve_stt_language(language)

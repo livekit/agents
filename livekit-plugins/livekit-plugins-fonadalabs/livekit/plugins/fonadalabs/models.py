@@ -10,7 +10,10 @@ Klone voices are selected only by their 8-character Voice Arena ``share_id``.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Literal
+
+from livekit.agents.language import LanguageCode
 
 # ---------------------------------------------------------------------------
 # Text-to-Speech
@@ -72,26 +75,13 @@ English words in Latin script (Hindi, Tamil, Telugu and ``auto`` only)."""
 CODEMIX_LANGUAGES = frozenset({"auto", "hi", "ta", "te"})
 
 
-def resolve_language(
-    language: str, supported: dict[str, str], aliases: dict[str, str] | None = None
-) -> str | None:
+# LanguageCode doesn't know Odia by its name or as "ory"; FonadaLabs uses "or".
+_LANGUAGE_ALIASES: dict[str, str] = {"odia": "or", "ory": "or"}
+
+
+def resolve_language(language: str, supported: Collection[str]) -> LanguageCode | None:
     """Return the API language code for *language* (code, display name or tag such as
-    ``"hi-IN"``), or ``None``."""
-    value = language.strip()
-    if value in supported:
-        return value
-    lowered = value.lower()
-    if aliases and lowered in aliases and aliases[lowered] in supported:
-        return aliases[lowered]
-    for code, name in supported.items():
-        if lowered == code.lower() or lowered == name.lower():
-            return code
-    # Tags like "hi-IN" / "hi_IN": match on the language part.
-    base = lowered.replace("_", "-").split("-", 1)[0]
-    if base != lowered:
-        return resolve_language(base, supported, aliases)
-    return None
-
-
-# Odia is "or" on Flash; also accept "ory", the code FonadaLabs uses elsewhere.
-FLASH_LANGUAGE_ALIASES: dict[str, str] = {"ory": "or"}
+    ``"hi-IN"``), or ``None`` if *supported* doesn't include it."""
+    code = LanguageCode(language).language
+    code = _LANGUAGE_ALIASES.get(code, code)
+    return LanguageCode(code) if code in supported else None
