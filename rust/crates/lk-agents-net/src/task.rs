@@ -232,6 +232,7 @@ impl Spawner for DedicatedThreads {
 /// `cancel_all` and `drain` do. A task is never addressed by id: work the set joins is spawned
 /// with `spawn`, work an owner may cancel early with `scoped`, whose handle cancels on drop.
 pub struct TaskSet {
+    owner: std::sync::OnceLock<lk_agents_abi::telemetry::Attribution>,
     inner: Mutex<TaskEntries>,
     /// Bumped as a task leaves, so a wait for the set to empty re-checks it.
     left: signal::Producer<u64>,
@@ -239,7 +240,7 @@ pub struct TaskSet {
 
 impl Default for TaskSet {
     fn default() -> Self {
-        TaskSet { inner: Mutex::default(), left: signal::signal(0).0 }
+        TaskSet { owner: Default::default(), inner: Mutex::default(), left: signal::signal(0).0 }
     }
 }
 
@@ -367,6 +368,16 @@ impl Drop for ScopedTasks {
 }
 
 impl TaskSet {
+    /// Bind a session or stream once. Its tasks can start on behalf of an unrelated caller.
+    /// Unbound sets inherit the spawning task's context.
+    pub fn bind_owner(&self, owner: lk_agents_abi::telemetry::Attribution) {
+        let _ = self.owner.set(owner);
+    }
+
+    pub fn attribution(&self) -> lk_agents_abi::telemetry::Attribution {
+        self.owner.get().cloned().or_else(logs::current).unwrap_or_default()
+    }
+
     /// Counts work run elsewhere (another set's task) until the guard drops, so this set's
     /// waits include it; it cannot be cancelled from here.
     pub fn track(self: &Arc<Self>, name: &str) -> Leave {
@@ -493,9 +504,13 @@ impl TaskSet {
             g.admit(name, cleanup)
         };
         let leave = Leave { table: Arc::clone(self), id };
+        let owner = self.owner.get().cloned();
         let work = async move {
             let _leave = leave;
-            fut.await;
+            match owner {
+                Some(identity) => logs::scope(identity, fut).await,
+                None => fut.await,
+            }
         };
         let task = match settled {
             Some(settled) => spawner.spawn_settled(work, settled),
@@ -628,6 +643,34 @@ mod tests {
         assert!(logs::current().is_none());
         tokio::join!(a, b);
         assert!(logs::current().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_bound_tasks_override_the_callers_context() {
+        let spawner = TokioSpawner::current();
+        let identity = |id| lk_agents_abi::telemetry::Cx::NONE.with_thread(Some(id)).attribution();
+        for bound in [false, true] {
+            let tasks = Arc::new(TaskSet::default());
+            if bound {
+                tasks.bind_owner(identity("session"));
+            }
+            let (tx, rx) = oneshot::channel();
+            logs::with(identity("caller"), || {
+                assert_eq!(
+                    tasks.attribution().thread.as_deref(),
+                    Some(if bound { "session" } else { "caller" })
+                );
+                tasks.spawn(&spawner, "owner", async move {
+                    tokio::task::yield_now().await;
+                    let _ = tx.send(logs::current().unwrap().thread);
+                });
+            });
+            assert_eq!(
+                rx.await.unwrap().as_deref(),
+                Some(if bound { "session" } else { "caller" })
+            );
+            assert!(logs::current().is_none());
+        }
     }
 
     #[tokio::test]

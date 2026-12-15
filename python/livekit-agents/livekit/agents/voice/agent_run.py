@@ -44,7 +44,6 @@ from .._generated.agent_run import (
 from .._generated.run_result import Output_T
 from .._generated.session_snapshot import FrameId
 from .._generated.storage_constants import DEFAULT_PARTITION_KEY
-from .._generated.telemetry import TelemetryContext
 from .._generated.tool_report import (
     ToolCompletion,
     ToolOutcomeCancelled,
@@ -111,7 +110,9 @@ class RunHooks:
     does not phrase its questions, the agent facing the person does.
     """
 
-    telemetry: TelemetryContext = dataclasses.field(kw_only=True, default_factory=TelemetryContext)
+    telemetry: telemetry._TelemetryContext = dataclasses.field(
+        kw_only=True, default=telemetry._process
+    )
     checkpoint: Callable[[], Awaitable[bool]] | None = None
     on_result: Callable[[RunResult[Any]], None] | None = None
     output: _core._core_HandlerTurn | None = None
@@ -140,8 +141,8 @@ def set_run_hooks(hooks: RunHooks | None) -> _HooksToken:
     if hooks is not None:
         parent = telemetry._job_context()
         thread = hooks.store._activation.resolved_thread_id if hooks.store is not None else None
-        hooks.telemetry = dataclasses.replace(
-            parent, thread=thread or parent.thread, channel=hooks.channel
+        hooks.telemetry = telemetry._TelemetryContext(
+            parent.native.with_thread(thread).for_request(hooks.channel)
         )
     # the turn is a root: a door reached in process from another run's tool is not nested in it
     return _run_hooks.set(hooks), _BindingContextVar.set(None)
@@ -166,12 +167,12 @@ class _TextRun(Generic[Context_T]):
         self.agent = agent
         self.context = context
         self.hooks = hooks
-        self.telemetry = telemetry._current_context()
-        if self.telemetry.channel is None and _run_hooks.get() is None:
-            self.telemetry = dataclasses.replace(self.telemetry, channel="text")
+        attribution = telemetry._current_context()
+        if _run_hooks.get() is None:
+            attribution = attribution.for_text_run()
         if hooks is not None and hooks.store is not None:
-            if resolved := hooks.store._activation.resolved_thread_id:
-                self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
+            attribution = attribution.with_thread(hooks.store._activation.resolved_thread_id)
+        self.telemetry = telemetry._TelemetryContext(attribution)
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
@@ -238,7 +239,7 @@ class _TextRun(Generic[Context_T]):
                 self._store = ContextStore(activation=resources.activation)
                 resources.retain_hydration(self._store)
         if resolved := self.store._activation.resolved_thread_id:
-            self.telemetry = dataclasses.replace(self.telemetry, thread=resolved)
+            self.telemetry = self.telemetry.with_thread(resolved)
 
 
 def run_resources(

@@ -258,7 +258,7 @@ impl Turn {
         self.publisher = Some(Arc::new(door::stream::Publisher::new(
             request_id,
             self.thread.id().to_owned(),
-            None,
+            self.attribution(None),
             None,
             Some(sender),
         )));
@@ -625,7 +625,7 @@ impl Turn {
         if let Some(lease) = &lease {
             lease.check()?;
         }
-        let cx = telemetry::Cx::NONE.continuing(self.span).with_thread(Some(self.thread.id()));
+        let cx = telemetry::Cx::NONE.continuing(self.span).with_attribution(self.attribution(None));
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
         let recording = self.recording.as_ref().map(|target| {

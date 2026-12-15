@@ -65,6 +65,26 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
         handler.close()
 
 
+def test_stdout_reserves_conversation_fields_but_keeps_os_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    reserved = {"lk.thread_id", "lk.channel"}
+    try:
+        logging.getLogger("customer.startup").info(
+            "starting", extra={"thread_id": 42, **dict.fromkeys(reserved, "stale")}
+        )
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    record = json.loads(output.getvalue())
+    assert record["thread_id"] == 42
+    assert reserved.isdisjoint(record)
+
+
 @pytest.mark.parametrize("value", ["hosted", "", None])
 def test_log_version_fields_before_job_start(
     monkeypatch: pytest.MonkeyPatch, value: str | None
@@ -73,7 +93,7 @@ def test_log_version_fields_before_job_start(
     monkeypatch.setattr(sys, "stdout", output)
     from livekit.agents import telemetry
 
-    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.setattr(telemetry, "_fields", None)
     monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
     for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
         if value is None:
@@ -86,7 +106,9 @@ def test_log_version_fields_before_job_start(
         logger = logging.getLogger("customer.startup")
         monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "changed")
         telemetry._install()
-        assert telemetry._process_fields().agent_version == (f"{value}-v2" if value else None)
+        assert telemetry._process_fields().log_fields.get("lk.agent_version") == (
+            f"{value}-v2" if value else None
+        )
         logger.info("starting")
         custom = {
             "lk.agent_version": "custom",
@@ -114,10 +136,10 @@ def test_log_version_fields_before_job_start(
 def test_deployed_version_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     from livekit.agents import telemetry
 
-    monkeypatch.setattr(telemetry, "_process", telemetry._TelemetryContext())
+    monkeypatch.setattr(telemetry, "_fields", None)
     monkeypatch.setenv("LIVEKIT_DEPLOYED_AGENT_VERSION", "deployed")
     monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "local")
-    assert telemetry._process_fields().agent_version == "deployed"
+    assert telemetry._process_fields().log_fields.get("lk.agent_version") == "deployed"
 
 
 class _Customer:

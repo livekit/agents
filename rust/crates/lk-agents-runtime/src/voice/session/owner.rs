@@ -160,7 +160,7 @@ impl Inner {
     fn attribution(&self) -> telemetry::Attribution {
         let mut identity =
             self.startup.get().map(|startup| startup.trace.attribution()).unwrap_or_default();
-        Arc::make_mut(&mut identity).thread = self.resolved_thread().map(str::to_owned);
+        identity.thread = self.resolved_thread().map(Arc::from);
         identity
     }
 
@@ -208,12 +208,9 @@ impl SessionEvents for Events {
         }
         if let HostWire::Close(close) = &wire
             && let Some(owner) = self.owner.upgrade()
-            && let Err(error) = SessionOwner(owner.clone()).shutdown(Some(close.reason), false)
+            && let Err(error) = SessionOwner(owner).shutdown(Some(close.reason), false)
         {
-            telemetry::logs::with(
-                owner.attribution(),
-                || log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session owner could not begin cleanup"),
-            );
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session owner could not begin cleanup");
         }
         if let Some(host) = &self.host {
             host.event(wire, state);

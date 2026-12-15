@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use super::recording::{Multipart, encode_header, retry_delay};
 use super::*;
-use crate::export::otlp::{CloudRecording, Limits, ProcessIdentity, SdkName, TelemetryContext};
+use crate::export::otlp::{CloudRecording, Limits, ProcessIdentity, SdkName, SessionIdentity};
 
 struct Request {
     path: String,
@@ -306,24 +306,21 @@ fn job_exporter(url: &str) -> Exporter {
         clock(),
         ProcessIdentity {
             sdk_name: SdkName::Python,
-            fields: lk_agents_abi::telemetry::host::ProcessAttributes {
-                sdk_version: "2.0.0".into(),
-                ..Default::default()
-            },
+            sdk_version: "2.0.0".into(),
+            cloud_agent_id: None,
+            deployment_id: None,
         },
         Limits::default(),
     );
     exporter.configure_cloud(cloud(url));
     let key = JobKey("AJ_1".into());
-    let identity = TelemetryContext::voice(
-        Some(lk_agents_abi::telemetry::host::JobAttributes {
-            job_id: key.clone(),
-            room_id: Some("RM_1".into()),
-            room_name: Some("room".into()),
-            agent_name: None,
-        }),
-        None,
-    );
+    let identity = SessionIdentity {
+        thread: None,
+        room_id: Some("RM_1".into()),
+        job_id: Some("AJ_1".into()),
+        room_name: Some("room".into()),
+        agent_name: None,
+    };
     exporter.open_job(key.clone(), identity);
     let recording =
         CloudRecording { traces: true, logs: true, metrics: true, ..Default::default() };

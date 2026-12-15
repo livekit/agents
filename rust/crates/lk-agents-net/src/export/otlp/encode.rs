@@ -17,7 +17,7 @@ use lk_agents_abi::telemetry::record::{
 use lk_agents_abi::telemetry::semconv::otel::SERVICE_NAME;
 use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 
-use super::config::{CloudRecording, ProcessIdentity, TelemetryContext};
+use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
 /// A record's conversation fields take precedence over the job fallback. Other job fields
 /// are authoritative. Application metadata and host attributes cannot set conversation keys.
@@ -32,28 +32,24 @@ pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
 }
 
 /// A job's identity: the room name is content, which the caller keeps off resources.
-fn identity(process: &ProcessIdentity, job: &TelemetryContext) -> common::SessionIdentity {
-    let process = &process.fields;
-    let job = job.job.as_ref();
-    let job_id = job.map(|j| j.job_id.0.clone()).filter(|id| !id.is_empty());
-    let room_id = job.and_then(|j| j.room_id.clone());
+fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::SessionIdentity {
     common::SessionIdentity {
-        lk_room_id: room_id.clone(),
-        room_id,
-        lk_job_id: job_id.clone(),
-        job_id,
-        room_name: job.and_then(|j| j.room_name.clone()).map(Content),
-        agent_name: job.and_then(|j| j.agent_name.clone()),
+        lk_room_id: job.room_id.clone(),
+        room_id: job.room_id.clone(),
+        lk_job_id: job.job_id.clone(),
+        job_id: job.job_id.clone(),
+        room_name: job.room_name.clone().map(Content),
+        agent_name: job.agent_name.clone(),
         cloud_agent_id: process.cloud_agent_id.clone(),
         deployment_id: process.deployment_id.clone(),
     }
 }
 
 /// Job attributes for application spans and all Cloud signals.
-pub(crate) fn job_stamp(process: &ProcessIdentity, job: &TelemetryContext) -> KeyValues {
+pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    job.attributes().write(&mut out);
+    common::ConversationAttributes::voice(job.thread.as_deref()).write(&mut out);
     out
 }
 
@@ -61,7 +57,7 @@ pub(crate) fn job_stamp(process: &ProcessIdentity, job: &TelemetryContext) -> Ke
 /// identity and the session flags Cloud's ingest reads.
 pub(crate) fn cloud_stamp(
     process: &ProcessIdentity,
-    job: &TelemetryContext,
+    job: &SessionIdentity,
     recording: &CloudRecording,
 ) -> KeyValues {
     let mut out = job_stamp(process, job);
@@ -79,12 +75,12 @@ pub(crate) fn cloud_stamp(
 fn sdk(process: &ProcessIdentity, out: &mut KeyValues) {
     SdkResource {
         name: process.sdk_name.as_str().to_owned(),
-        version: process.fields.sdk_version.clone(),
+        version: process.sdk_version.clone(),
     }
     .write(out);
 }
 
-pub(crate) fn cloud_resource(process: &ProcessIdentity, job: &TelemetryContext) -> Resource {
+pub(crate) fn cloud_resource(process: &ProcessIdentity, job: &SessionIdentity) -> Resource {
     let mut attributes: KeyValues = vec![(Cow::Borrowed(SERVICE_NAME), FRAMEWORK.into())];
     sdk(process, &mut attributes);
     common::SessionIdentity { room_name: None, ..identity(process, job) }.write(&mut attributes);

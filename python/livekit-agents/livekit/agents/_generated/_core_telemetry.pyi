@@ -12,17 +12,38 @@ from opentelemetry.trace import SpanKind as HostSpanKind, StatusCode as HostStat
 from opentelemetry.util.types import AttributeValue
 
 from livekit.agents._core import SpanKind, StatusCode
+from livekit.protocol.agent import Job
 
 from .telemetry import (
     EndedSpan,
     EvaluationRecord,
     Outcome,
-    ProcessAttributes,
+    ProcessFields,
+    ReportJob,
     ReportTag,
     SessionReport,
     SpanContext,
-    TelemetryContext,
 )
+
+class _core_Attribution:
+    """Immutable attribution for host callbacks. The active native job controls routing."""
+    def __new__(cls) -> Self: ...
+    def for_job(self, job: Job, sdk_version: str) -> _core_Attribution: ...
+    def with_thread(self, thread: str | None) -> _core_Attribution: ...
+    def with_job_from(self, parent: _core_Attribution) -> _core_Attribution: ...
+    def same_job(self, parent: _core_Attribution) -> bool:
+        """Compare dispatches by ownership, even when a job ID is reused."""
+    @property
+    def report_job(self) -> ReportJob | None: ...
+    @property
+    def thread(self) -> str | None: ...
+    @property
+    def log_fields(self) -> dict[str, str]: ...
+    def for_call(self) -> _core_Attribution: ...
+    def for_text_run(self) -> _core_Attribution: ...
+    def for_request(self, channel: str | None) -> _core_Attribution: ...
+    @property
+    def channel(self) -> str | None: ...
 
 class TelemetrySpan:
     """A span started through the host's OpenTelemetry API (an application span, or a framework span
@@ -37,7 +58,7 @@ class TelemetrySpan:
         kind: SpanKind | HostSpanKind | None = None,
         start_time: int | None = None,
         ids: SpanContext | None = None,
-        telemetry: TelemetryContext | None = None,
+        attribution: _core_Attribution | None = None,
     ) -> Self:
         """A missing parent starts a trace. The SDK bridge supplies IDs for an existing span."""
     @property
@@ -60,9 +81,15 @@ class TelemetrySpan:
     def end(self, end_time: int | None = None) -> None:
         """Ends the span; later calls do nothing."""
 
+def _core_conversation_keys() -> list[str]: ...
+
+def _core_process_fields(sdk_version: str) -> ProcessFields: ...
+
 def _core_telemetry_install(
-    fields: ProcessAttributes,
+    sdk_version: str,
     *,
+    cloud_agent_id: str | None = None,
+    deployment_id: str | None = None,
     python_version: str | None = None,
 ) -> None:
     """Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
@@ -81,7 +108,11 @@ def configure(
     the `OTEL_EXPORTER_OTLP_*` environment.
     """
 
-def _core_telemetry_export(span: EndedSpan, *, telemetry: TelemetryContext | None = None) -> None:
+def _core_telemetry_export(
+    span: EndedSpan,
+    *,
+    attribution: _core_Attribution | None = None,
+) -> None:
     """Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
     using the context captured when the span started.
     """
@@ -102,7 +133,7 @@ class _core_LoopWatch:
         os_thread: int,
         *,
         parent: SpanContext | None = None,
-        job: str | None = None,
+        job: _core_Attribution | None = None,
         whole_process: bool = False,
     ) -> Self:
         """Watches the loop running on OS thread `os_thread` (`threading.get_native_id()`); its

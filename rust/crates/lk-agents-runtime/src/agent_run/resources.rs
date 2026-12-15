@@ -22,7 +22,6 @@ pub struct RunResources(Arc<Inner>);
 
 struct Inner {
     env: ProcessEnv,
-    caller: crate::telemetry::Attribution,
     lifecycle: Mutex<OwnerLifecycle>,
     plan: StoragePlan,
     inputs: Mutex<Option<Inputs>>,
@@ -62,14 +61,14 @@ struct Hydration {
 
 impl Inner {
     fn attribution(&self) -> crate::telemetry::Attribution {
-        let mut identity = self.caller.clone();
+        let mut identity = self.tasks.attribution();
         if let Some(thread) = self
             .opened
             .get()
             .and_then(|opened| opened.activation.as_ref())
             .and_then(ContextStore::resolved_thread_id)
         {
-            Arc::make_mut(&mut identity).thread = Some(thread);
+            identity.thread = Some(thread.into());
         }
         identity
     }
@@ -142,6 +141,13 @@ impl Inner {
             hydration.closed = true;
             (std::mem::take(&mut hydration.views), std::mem::take(&mut hydration.bindings))
         };
+        Self::release(views, bindings);
+    }
+
+    fn release(
+        views: impl IntoIterator<Item = Arc<dyn ContextHydration>>,
+        bindings: impl IntoIterator<Item = Arc<dyn BindingCleanup>>,
+    ) {
         for binding in bindings {
             if let Err(error) = binding.release() {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session binding could not release");
@@ -155,12 +161,17 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, started: Settle, closed: Settle) {
-        let mut started = Some(started);
-        let mut result = if self.closing.is_cancelled() {
+        let result = if self.closing.is_cancelled() {
             Err(ResourceError::Cancelled)
         } else {
             self.acquire().await
         };
+        crate::telemetry::logs::scope(self.attribution(), self.serve(result, started, closed))
+            .await;
+    }
+
+    async fn serve(&self, mut result: Outcome, started: Settle, closed: Settle) {
+        let mut started = Some(started);
         if result.is_ok() {
             if self.closing.is_cancelled() {
                 result = Err(ResourceError::Cancelled);
@@ -181,7 +192,7 @@ impl Inner {
             let _ = self.lifecycle.lock().close();
             self.closing.cancel();
         }
-        let cleanup = crate::telemetry::logs::scope(self.attribution(), self.cleanup()).await;
+        let cleanup = self.cleanup().await;
         if let Some(started) = started {
             // Startup reports its original failure only after partial acquisition settles.
             started.resolve(result);
@@ -198,9 +209,7 @@ impl Inner {
             match (self.env.spawner)() {
                 Ok(spawner) => {
                     let inner = self.clone();
-                    let close = async move {
-                        crate::telemetry::logs::scope(inner.attribution(), inner.cleanup()).await
-                    };
+                    let close = async move { inner.cleanup().await };
                     self.tasks.spawn_settling(
                         &*spawner,
                         "unopened run resources close",
@@ -282,16 +291,17 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         let plan = StoragePlan::new(namespace.is_some(), thread_id.is_some(), activation.is_some())
             .ok_or(ResourceError::ThreadStorage)?;
         let ((started_tx, started), (closed_tx, closed)) = (signal::once(), signal::once());
+        let tasks = Arc::new(TaskSet::default());
+        tasks.bind_owner(cx.attribution());
         Ok(Self(Arc::new(Inner {
             env: env.clone(),
-            caller: cx.attribution(),
             lifecycle: Mutex::default(),
             plan,
             inputs: Mutex::new(Some(Inputs { namespace, thread_id, activation, partition_key })),
             opened: OnceLock::new(),
             toolsets: crate::toolsets::group::Group::new(env, toolsets),
             hydration: Mutex::default(),
-            tasks: Arc::default(),
+            tasks,
             closing: tokio_util::sync::CancellationToken::new(),
             settle: Mutex::new(Some((started_tx, closed_tx))),
             started,
@@ -335,41 +345,23 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         if !self.0.plan.own_activation {
             return;
         }
-        let retired = {
-            let mut hydration = self.0.hydration.lock();
-            if hydration.closed {
-                Some(view)
-            } else {
-                hydration.views.push(view);
-                None
-            }
-        };
-        crate::telemetry::logs::with(self.0.attribution(), || {
-            if let Some(view) = retired
-                && let Err(error) = view.release()
-            {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the run's context hydration could not release");
-            }
-        });
+        let mut hydration = self.0.hydration.lock();
+        if !hydration.closed {
+            hydration.views.push(view);
+            return;
+        }
+        drop(hydration);
+        crate::telemetry::logs::with(self.0.attribution(), || Inner::release([view], []));
     }
 
     fn retain_binding(&self, view: Arc<dyn BindingCleanup>) {
-        let retired = {
-            let mut hydration = self.0.hydration.lock();
-            if hydration.closed {
-                Some(view)
-            } else {
-                hydration.bindings.push(view);
-                None
-            }
-        };
-        crate::telemetry::logs::with(self.0.attribution(), || {
-            if let Some(view) = retired
-                && let Err(error) = view.release()
-            {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session binding could not release");
-            }
-        });
+        let mut hydration = self.0.hydration.lock();
+        if !hydration.closed {
+            hydration.bindings.push(view);
+            return;
+        }
+        drop(hydration);
+        crate::telemetry::logs::with(self.0.attribution(), || Inner::release([], [view]));
     }
 
     fn aclose(&self) -> BoxFuture<'static, Outcome> {

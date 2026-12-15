@@ -1408,11 +1408,12 @@ async def test_job_reports_only_the_thread_returned_by_storage(
 
     async def entrypoint(ctx: JobContext) -> None:
         context = telemetry._current_context()
-        assert context.job is not None
-        assert context.job.job_id == ctx.job.id
-        assert context.job.room_id == "RM_context"
-        assert context.job.room_name == "test-room"
-        assert context.job.agent_name == "desk"
+        report = context.report_job
+        assert report is not None
+        assert report.job_id == ctx.job.id
+        assert report.room_id == "RM_context"
+        assert report.room == "test-room"
+        assert report.agent_name == "desk"
         assert context.thread == (thread_id if resolved else None)
         assert context.channel == "voice"
         with collector.tracer.start_as_current_span("app.running"):
@@ -1428,7 +1429,10 @@ async def test_job_reports_only_the_thread_returned_by_storage(
             detached = contextvars.Context()
             detached.run(_BindingContextVar.set, _BindingContextVar.get())
             snapshot = detached.run(telemetry._current_context)
-            assert snapshot.job is None
+            assert "job_id" not in snapshot.log_fields
+            assert snapshot.report_job is None
+            assert detached.run(telemetry._current_context) is snapshot
+            assert telemetry._current_context().report_job is not None
             assert snapshot.thread == context.thread
             assert snapshot.channel == "voice"
             with collector.tracer.start_as_current_span("app.hello"):
