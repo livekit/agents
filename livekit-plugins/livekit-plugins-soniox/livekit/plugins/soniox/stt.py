@@ -313,6 +313,10 @@ class STT(stt.STT):
         anything to work from, ``use_tts_aligned_transcript=True`` on the session with a
         TTS that reports word timestamps (Soniox TTS does with ``word_timestamps=True``).
 
+        The agent's words are only sent while this output is attached, so turning
+        transcription off (``session.output.set_transcription_enabled(False)``) also
+        turns off echo cancellation until it is turned back on.
+
         One service per session: the agent's words go to every recognition stream the
         service has open, so a service shared between sessions would send each session
         the other's speech.
@@ -1019,6 +1023,7 @@ class _AgentTextOutput(TextOutput):
         self._pacing: asyncio.Task[None] | None = None
         self._warned_untimed = False
         self._warned_no_pause_output = False
+        self._warned_detached = False
         # Set when the audio output revises the playback position, so a word
         # waiting on the old estimate is reconsidered against the new one.
         self._revised = asyncio.Event()
@@ -1041,6 +1046,12 @@ class _AgentTextOutput(TextOutput):
         super().on_attached()
 
     def on_detached(self) -> None:
+        if self._stt._params.enable_echo_cancellation and not self._warned_detached:
+            self._warned_detached = True
+            logger.warning(
+                "Soniox agent text output detached, echo cancellation is off until it is "
+                "attached again"
+            )
         self._audio_output.off("playback_started", self._on_playback_started)
         self._audio_output.off("playback_progressed", self._on_playback_progressed)
         self._audio_output.off("playback_finished", self._on_playback_finished)

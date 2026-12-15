@@ -1640,6 +1640,18 @@ async def test_agent_text_leaves_no_state_behind_when_detached() -> None:
     assert _sent(stream) == [{"type": "agent_text", "text": "", "end_of_segment": True}]
 
 
+async def test_agent_text_warns_once_when_detached(caplog) -> None:
+    output, _stream, _audio_output = _agent_text_output(lead_ms=0)
+
+    # Turning transcription off detaches the output, which also stops echo cancellation.
+    with caplog.at_level("WARNING", logger="livekit.plugins.soniox"):
+        output.on_detached()
+        output.on_attached()
+        output.on_detached()
+
+    assert sum("echo cancellation is off" in r.getMessage() for r in caplog.records) == 1
+
+
 async def test_agent_text_keeps_the_order_the_words_arrived_in(caplog) -> None:
     output, stream, audio_output = _agent_text_output(lead_ms=0)
 
