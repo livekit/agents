@@ -103,7 +103,6 @@ pub mod semconv {
         pub const GEN_AI_USAGE_IMAGE_CACHE_READ_INPUT_TOKENS: &str =
             "gen_ai.usage.image.cache_read.input_tokens";
         pub const GEN_AI_WORKFLOW_NAME: &str = "gen_ai.workflow.name";
-        pub const GEN_AI_TOKEN_TYPE: &str = "gen_ai.token.type";
         pub const GEN_AI_TOKEN_MODALITY: &str = "gen_ai.token.modality";
 
         /// Metrics imported from the GenAI registry.

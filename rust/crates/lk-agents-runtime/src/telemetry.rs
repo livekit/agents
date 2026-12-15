@@ -176,6 +176,10 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
             .collect()
     }
 
+    fn _core_genai_content(key: String) -> bool {
+        lk_agents_abi::telemetry::spans::common::genai_content(&key)
+    }
+
     fn _core_process_fields(sdk_version: String) -> host::ProcessFields {
         use lk_agents_abi::telemetry::semconv::protocol;
         let env = |name| std::env::var(name).ok().filter(|v| !v.is_empty());

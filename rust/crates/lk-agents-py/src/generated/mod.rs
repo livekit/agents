@@ -419,6 +419,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<telemetry::CoreAttribution>()?;
     m.add_class::<telemetry::TelemetrySpan>()?;
     m.add_function(wrap_pyfunction!(telemetry::_core_conversation_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::_core_genai_content, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_process_fields, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_telemetry_install, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::configure, m)?)?;
