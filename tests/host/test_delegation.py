@@ -22,6 +22,7 @@ from livekit.agents import (
     DelegationOptions,
     InputRequired,
     RunContext,
+    TextSession,
     VoiceSession,
     VoiceTask,
 )
@@ -669,3 +670,42 @@ def test_a_job_process_delegates_to_endpoints_its_worker_named_after_the_import(
 
     monkeypatch.setenv("LIVEKIT_AGENT_ENDPOINTS_URL", "http://127.0.0.1:9/agents/frontdesk/_")
     assert backend.delegation_url() == "http://127.0.0.1:9/agents/frontdesk/_/backend"
+
+
+class Visit(BaseModel):
+    name: str
+
+
+# Catches: a local child's task, the parent model's tool arguments stored as a user message,
+# reaching the backend as the caller's own words and displacing the person's latest turn.
+@pytest.mark.parametrize("surface", ["text", "run"])
+async def test_a_local_childs_task_is_not_a_caller_turn(peer: Peer, surface: str) -> None:
+    remote = RemoteAgent(
+        peer.url,
+        name="coverage_expert",
+        description="Checks account coverage.",
+        conn_options=APIConnectOptions(max_retry=0),
+        caller_turns=1,
+    )
+    child = Agent(
+        name="verifier",
+        instructions="Ask coverage_expert.",
+        output_type=str,
+        tools=[remote.as_tool()],
+        llm=FakeLLM([tool_call("coverage_expert", request="Check John's visit."), "Covered."]),
+    )
+    parent = Agent(
+        name="desk",
+        instructions="Delegate to verifier.",
+        tools=[child.as_tool(tool_name="verifier", parameters=Visit, chat_history="fork")],
+        llm=FakeLLM([tool_call("verifier", name="John"), "It's covered."]),
+    )
+
+    if surface == "text":
+        await TextSession(agent=parent).run("Jon, J-O-N.")
+    else:
+        await parent.run("Jon, J-O-N.")
+
+    [sent] = peer.messages
+    assert sent["parts"][0] == {"text": "Check John's visit."}
+    assert [p["data"] for p in _turns_parts(sent)] == [{"caller_turns": ["Jon, J-O-N."]}]

@@ -13,13 +13,16 @@ pub const KIND: &str = "caller_turns";
 pub const FIELD: &str = "caller_turns";
 
 /// The last `count` user messages of `items`, as their text, oldest first. Messages without
-/// text are skipped, so a silent or non-text turn does not use up the count.
+/// text are skipped, so a silent or non-text turn does not use up the count, and so is a local
+/// child's task: the parent model's arguments, not the person's words.
 pub fn select(items: &[ChatItem], count: usize) -> Vec<String> {
     let mut turns: Vec<String> = items
         .iter()
         .rev()
         .filter_map(|item| match item {
-            ChatItem::Message(message) if message.role == Role::User => {
+            ChatItem::Message(message)
+                if message.role == Role::User && !crate::delegation::local::is_task(message) =>
+            {
                 message.raw_text_content().filter(|text| !text.trim().is_empty())
             }
             _ => None,

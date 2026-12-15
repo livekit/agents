@@ -350,7 +350,8 @@ card lists the LiveKit extension receive it.
 ```
 
 `caller_turns` is an array of strings, oldest first: the text of the caller's
-user messages, with turns that have no text skipped. A receiver keeps the part
+user messages, with turns that have no text skipped. A local child agent's task,
+which its parent model wrote, is not a caller turn. A receiver keeps the part
 in the message, so a model reading the turn sees it beside the request text. A
 part with this kind and any other payload reads as no turns.
 

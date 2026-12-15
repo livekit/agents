@@ -236,7 +236,8 @@ not end the session.
 The parent model writes the request in its own words, and a summary can drop or change a
 detail the person said: a spelling, a number, a choice. `caller_turns=N` attaches the
 person's last `N` turns, verbatim, to each request that starts new work, so the endpoint
-can check the summary against them. Answers to the endpoint's questions already carry the
+can check the summary against them. In a child agent, these are the person's turns the
+child can see (`chat_history="fork"`); the task its parent passed it is not one of them. Answers to the endpoint's questions already carry the
 person's words and never include them. An endpoint that lists the LiveKit extension reads
 them as `ctx.caller_turns`, and its model sees them beside the request text; other endpoints
 receive text only. See the [caller-turns data part](protocol/a2a.md#caller-turns-data-part).

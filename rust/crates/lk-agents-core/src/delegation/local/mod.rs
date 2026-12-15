@@ -43,9 +43,20 @@ pub fn opening(parent: &[ChatItem], mode: ChatHistory) -> Vec<ChatItem> {
     ChatContext::new(complete).copy(&options).items
 }
 
+/// Marks a child's task in `extra`: a user-role message written by the parent model, not by
+/// the person, which stays marked in every history that forks it.
+pub const TASK_KEY: &str = "lk.delegated_task";
+
 /// The child's task: the parent's validated arguments, as its user message.
 pub fn task(id: String, arguments: &Value, at: SystemTime) -> ChatMessage {
-    ChatMessage::text(id, Role::User, arguments.to_string(), at)
+    let mut message = ChatMessage::text(id, Role::User, arguments.to_string(), at);
+    message.extra.insert(TASK_KEY.into(), Value::Bool(true));
+    message
+}
+
+/// Whether `message` is a child's task rather than something the person said.
+pub fn is_task(message: &ChatMessage) -> bool {
+    message.extra.get(TASK_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 /// A delegate nested past [`MAX_DEPTH`] is refused before it runs.

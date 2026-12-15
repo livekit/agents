@@ -27,6 +27,13 @@ fn select_keeps_the_last_user_turns_in_order_and_skips_empty_ones() {
 }
 
 #[test]
+fn select_skips_a_local_childs_task() {
+    let task = crate::delegation::local::task("task".into(), &json!({"name": "John"}), UNIX_EPOCH);
+    let items = vec![user("1", "Jon, J-O-N."), ChatItem::Message(task)];
+    assert_eq!(select(&items, 1), ["Jon, J-O-N."]);
+}
+
+#[test]
 fn a_part_reads_back_only_under_its_kind() {
     let turns = vec!["one".to_owned(), "two".to_owned()];
     let part = to_part(&turns);
