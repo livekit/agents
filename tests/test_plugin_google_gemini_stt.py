@@ -665,6 +665,62 @@ async def test_local_vad_delays_only_the_next_activity_start(configured: bool) -
     assert audio == [silence, silence, speech, speech, silence, silence, silence, speech]
 
 
+@pytest.mark.parametrize("next_speech", [False, True])
+async def test_vocabulary_reconnect_waits_for_local_speech_during_ack(next_speech: bool) -> None:
+    messages = asyncio.Queue[_Message]()
+    sent: list[str] = []
+
+    async def send(**kwargs: Any) -> None:
+        sent.extend(kwargs)
+
+    async def receive() -> AsyncIterator[_Message]:
+        while True:
+            yield await messages.get()
+
+    with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
+        connect = client_cls.return_value.aio.live.connect
+        session = connect.return_value.__aenter__.return_value
+        session.receive = receive
+        session.send_realtime_input = send
+        engine = STT(api_key="k", vad=_TestVAD())
+        async with engine.stream() as stream:
+            stream.push_frame(_speech_frame())
+            messages.put_nowait(_activity("ACTIVITY_START"))
+            await asyncio.sleep(0.01)
+            engine._update_session_keyterms(["Paris"])
+            stream.push_frame(_frame())
+            await asyncio.sleep(0.01)
+            assert sent[-1] == "activity_end"
+
+            # The next frames arrive before Gemini acknowledges the first end.
+            stream.push_frame(_speech_frame() if next_speech else _frame())
+            await asyncio.sleep(0.01)
+            assert sent[-1] == "audio"
+            assert sent.count("activity_start") == 1
+            messages.put_nowait(_Message(_ServerContent(input_transcription=_Transcription("one"))))
+            messages.put_nowait(_activity("ACTIVITY_END"))
+            await asyncio.sleep(0.01)
+            if next_speech:
+                assert connect.call_count == 1
+                assert sent.count("activity_start") == 2
+                messages.put_nowait(_activity("ACTIVITY_START"))
+                stream.push_frame(_frame())
+                await asyncio.sleep(0.01)
+                assert sent[-1] == "activity_end"
+                messages.put_nowait(_activity("ACTIVITY_END"))
+                await asyncio.sleep(0.01)
+                assert connect.call_count == 1
+                messages.put_nowait(
+                    _Message(_ServerContent(input_transcription=_Transcription("two")))
+                )
+                await asyncio.sleep(0.01)
+
+            assert connect.call_count == 2
+            assert connect.call_args.kwargs[
+                "config"
+            ].input_audio_transcription.custom_vocabulary == ["Paris"]
+
+
 async def test_local_vad_streams_silence_without_activity_signals() -> None:
     with patch("livekit.plugins.google.beta.gemini_stt.Client") as client_cls:
         session = AsyncMock()

@@ -724,6 +724,7 @@ def _speech_event_from_interaction(interaction: Any, opts: _STTOptions) -> stt.S
 class RecognizeStream(stt.RecognizeStream):
     # a vocabulary update the current Live session doesn't have yet
     _pending_vocabulary: NotGivenOr[list[str] | None] = NOT_GIVEN
+    _pending_vad_turns: int = 0
     _speaking: bool = False
     _explicit_activity: bool = False
     _speech_has_final: bool = False
@@ -767,7 +768,7 @@ class RecognizeStream(stt.RecognizeStream):
     def _speech_open(self) -> bool:
         # the user is speaking (ACTIVITY_START, or a transcript without one), or speech
         # ended and its final transcript hasn't arrived yet
-        return self._speaking or self._awaiting_late_final
+        return self._speaking or self._awaiting_late_final or self._pending_vad_turns > 0
 
     def _apply_pending_vocabulary(self) -> None:
         if not is_given(self._pending_vocabulary) or self._speech_open:
@@ -866,6 +867,7 @@ class RecognizeStream(stt.RecognizeStream):
 
     async def _run_session(self, config: types.LiveConnectConfig) -> bool:
         """Run one Live session; return True when a reconnect was requested."""
+        self._pending_vad_turns = 0
         # a new Live session starts a new smart-mode document
         self._document = ""
         self._speaking = False
@@ -964,9 +966,11 @@ class RecognizeStream(stt.RecognizeStream):
         assert activity_ended is not None
         while not (self._input_ch.closed and self._input_ch.empty()):
             detector = self._vad.stream()
+            boundaries = utils.aio.Chan[bool]()
             tasks = [
                 asyncio.create_task(self._send_audio(session, detector)),
-                asyncio.create_task(self._send_activity(session, detector, activity_ended)),
+                asyncio.create_task(self._read_activity(detector, boundaries)),
+                asyncio.create_task(self._send_activity(session, boundaries, activity_ended)),
             ]
             try:
                 await asyncio.gather(*tasks)
@@ -1014,18 +1018,31 @@ class RecognizeStream(stt.RecognizeStream):
         if detector is not None:
             detector.end_input()
 
-    async def _send_activity(
-        self, session: Any, detector: vad.VADStream, activity_ended: asyncio.Event
+    async def _read_activity(
+        self, detector: vad.VADStream, boundaries: utils.aio.Chan[bool]
     ) -> None:
+        # Keep reading starts while the sender waits for Gemini to acknowledge the
+        # previous end. A vocabulary reconnect would discard audio already sent.
         speaking = False
         async for event in detector:
             if event.type == vad.VADEventType.START_OF_SPEECH and not speaking:
-                await session.send_realtime_input(activity_start=types.ActivityStart())
+                self._pending_vad_turns += 1
                 speaking = True
+                boundaries.send_nowait(True)
             elif event.type == vad.VADEventType.END_OF_SPEECH and speaking:
-                # The detector can still have queued starts after the input channel closes.
-                await self._end_activity(session, activity_ended, wait=True)
                 speaking = False
+                boundaries.send_nowait(False)
+        boundaries.close()
+
+    async def _send_activity(
+        self, session: Any, boundaries: utils.aio.Chan[bool], activity_ended: asyncio.Event
+    ) -> None:
+        speaking = False
+        async for speaking in boundaries:
+            if speaking:
+                await session.send_realtime_input(activity_start=types.ActivityStart())
+            else:
+                await self._end_activity(session, activity_ended, wait=True)
 
         if speaking:
             await self._end_activity(
@@ -1206,6 +1223,8 @@ class RecognizeStream(stt.RecognizeStream):
                 if va_type == types.VoiceActivityType.ACTIVITY_END:
                     if activity_ended is not None:
                         activity_ended.set()
+                    if self._pending_vad_turns:
+                        self._pending_vad_turns -= 1
                     self._mark_provider_progress()
                     was_speaking = self._speaking
                     had_final = self._speech_has_final
