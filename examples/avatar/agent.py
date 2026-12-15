@@ -35,15 +35,6 @@ server = AgentServer()
 
 AnyAvatar = lemonslice.AvatarSession | tavus.AvatarSession | atmee.AvatarSession
 
-# Atmee text mode: the LLM directs the avatar's face with tags that are never spoken
-ATMEE_FACE_TAGS = (
-    "You have a face. Show how you feel by writing <emotion:NAME> where your mood changes, "
-    f"NAME being one of: {', '.join(atmee.EMOTIONS)}; it holds until the next one. At most "
-    "once a reply, make a gesture by writing <gesture:WHAT:SECONDS> just before the words it "
-    "goes with, WHAT being a few words (waves hello, nods slowly) and SECONDS 1 to 5. These "
-    "tags are never spoken."
-)
-
 
 @dataclass
 class State:
@@ -126,10 +117,9 @@ class AtmeeTextAgent(Agent):
 
     def __init__(self, persona: Persona, avatar_id: str) -> None:
         super().__init__(
-            instructions=f"{compose_instructions(persona)}\n\n{ATMEE_FACE_TAGS}",
+            instructions=compose_instructions(persona),
             tts=atmee.TTS(avatar_id=avatar_id),
-            # captions and chat history from the words the avatar spoke, without the tags
-            use_tts_aligned_transcript=True,
+            expressive=True,
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 

@@ -130,6 +130,11 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         for resampled in self._to_sample_rate(frame):
             await super().capture_frame(resampled)
 
+    async def _start_task(self) -> None:
+        # The room-connected callback can run after avatar_lost() in the same loop turn.
+        if not self._lost:
+            await super()._start_task()
+
     async def _wait_started(self) -> None:
         # The base waits for the renderer's video before sending anything; a
         # renderer lost first never publishes it, so the wait also ends on the loss.
@@ -520,8 +525,7 @@ class AvatarSession(
         if self._voice is not None:
             self._voice._send_event(event)
             return
-        if self._mismatched is not None:
-            return  # prompts only fit the avatar they were written for
+        # App events target this renderer even when the voice belongs to another avatar.
         face = self._ensure_face()
         if face is not None:
             face.send(event)
@@ -573,7 +577,7 @@ class AvatarSession(
             if voice.provider == "atmee":
                 logger.warning(
                     "the agent's atmee TTS is wrapped (by a FallbackAdapter, for example); the "
-                    "avatar only lip-syncs it, and its emotion and gesture tags don't reach the face"
+                    "avatar only lip-syncs it and won't receive its expressions"
                 )
             voice = None
         if voice is self._voice or (voice is not None and voice is self._mismatched):
@@ -588,23 +592,12 @@ class AvatarSession(
             self._mismatched = voice
             logger.warning(
                 "the agent speaks with the atmee voice of another avatar; this avatar only "
-                "lip-syncs it, since emotions and gestures fit only the avatar they were "
-                "written for",
+                "lip-syncs it and won't receive its expressions",
                 extra={"voice_avatar_id": voice.avatar_id, "avatar_id": self._avatar_id},
             )
             return
         self._voice = voice
         voice._attach(self)
-        aligned = (
-            agent.use_tts_aligned_transcript
-            if agent is not None and utils.is_given(agent.use_tts_aligned_transcript)
-            else agent_session.options.use_tts_aligned_transcript
-        )
-        if not aligned:
-            logger.warning(
-                "set use_tts_aligned_transcript=True on the agent session: without it, captions "
-                "and the chat history show the avatar's tags"
-            )
 
     def _on_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
         if ev.item.type == "agent_handoff" and self._agent_session_for_events:

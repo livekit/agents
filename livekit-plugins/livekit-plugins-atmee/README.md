@@ -11,10 +11,8 @@ the room as its own participant and speaks with lips in sync, in one of two ways
 Any Atmee avatar renders by its id, v1 (a talking head generated from a single portrait) or v2
 (moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
 with the [Atmee API](https://www.atmee.ai/docs/api/create-avatar) or with
-`atmee.AtmeeAPI().create_avatar()`; this plugin renders them. The
-[avatar example](https://github.com/livekit/agents/tree/main/examples/avatar) has an Atmee persona,
-and [`examples/create_avatar.py`](https://github.com/livekit/agents/blob/main/livekit-plugins/livekit-plugins-atmee/examples/create_avatar.py)
-creates an avatar.
+`atmee.AtmeeAPI().create_avatar()`. The
+[avatar example](https://github.com/livekit/agents/tree/main/examples/avatar) includes both Atmee modes.
 
 See the [Atmee integration docs](https://docs.livekit.io/agents/models/avatar/plugins/atmee/) for more information.
 
@@ -100,16 +98,16 @@ ignores them. To have the LLM direct the face in time with its words, use text m
 
 `atmee.TTS` speaks the agent's replies in the avatar's voice. Text mode needs a v2 avatar: with a
 v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_voice"`. With an
-`AvatarSession` of the same avatar, the avatar's face moves with the words. `<emotion:NAME>` and
-`<gesture:WHAT:SECONDS>` tags the LLM writes in its replies are never spoken, and direct the face.
-Voice directions in square brackets, such as `[laughs]`, are performed rather than spoken:
+`AvatarSession` of the same avatar, enable [expressive mode](https://docs.livekit.io/agents/models/tts/expressive/)
+to let the LLM choose facial expressions in sync with the words. LiveKit supplies the
+instructions and keeps expression markers out of captions. Use `avatar.gesture()` for gestures.
 
 ```python
 session = AgentSession(
     stt=...,
     llm=...,
     tts=atmee.TTS(avatar_id=avatar_id),
-    use_tts_aligned_transcript=True,  # captions from the spoken words, without tags or directions
+    expressive=True,
 )
 avatar = atmee.AvatarSession(avatar_id=avatar_id)
 await avatar.start(session, room=ctx.room)

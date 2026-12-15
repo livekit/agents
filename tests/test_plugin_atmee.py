@@ -8,10 +8,9 @@ import asyncio
 import base64
 import io
 import json
-import re
 import traceback
 import zipfile
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -30,23 +29,25 @@ import livekit.plugins.atmee.avatar as atmee_avatar
 from livekit import api as lk_api, rtc
 from livekit.agents import (
     NOT_GIVEN,
+    Agent,
+    AgentSession,
     APIConnectionError,
     APIConnectOptions,
     APIError,
     APIStatusError,
     APITimeoutError,
+    ModelSettings,
     Plugin,
     utils,
 )
-from livekit.agents.llm import AgentHandoff
+from livekit.agents.tts._provider_format import strip_all_markup
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
-from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.io import (
     AgentOutput,
     AudioOutput,
-    AudioOutputCapabilities,
     PlaybackFinishedEvent,
 )
+from livekit.api.access_token import Claims
 from livekit.plugins import atmee
 from livekit.plugins.atmee import (
     AtmeeAPI,
@@ -63,9 +64,23 @@ from livekit.plugins.atmee._face import Deliveries, PromptRelay
 from livekit.plugins.atmee.avatar import _AvatarAudioOutput
 from livekit.plugins.atmee.tts import _text_after
 
-pytestmark = [pytest.mark.unit, pytest.mark.plugin("atmee")]
+from .fake_atmee import (
+    AVATAR_ID,
+    FAST,
+    SPEECH,
+    FakeAgentSession,
+    FakeAtmee,
+    FakeOutput,
+    FakeRoom,
+    FakeSpeechServer,
+    Sink,
+    delivery,
+    make_avatar,
+    renderer,
+)
 
-AVATAR_ID = "0f0e0d0c-0b0a-4908-8706-050403020100"
+pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
+
 OTHER_AVATAR_ID = "99999999-0000-4000-8000-000000000000"
 AVATAR_EVENT = "causeur.avatar.event"
 SESSION_ID = "11111111-2222-4333-8444-555555555555"
@@ -75,8 +90,6 @@ START = "/v1/avatar_sessions"
 SESSION = f"{START}/{SESSION_ID}"
 END = f"{SESSION}/end"
 END2 = f"{START}/{SESSION_ID2}/end"
-SPEECH = "/v1/speech_sessions"
-FAST = APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=5.0)
 STARTED = {
     "sessionId": SESSION_ID,
     "status": "initializing",
@@ -91,128 +104,6 @@ STARTED2 = {**STARTED, "sessionId": SESSION_ID2, "status": "avatar_joined"}
 
 def _speech_end(session_id: str) -> str:
     return f"{SPEECH}/{session_id}/end"
-
-
-class FakeAtmee:
-    """A scripted Atmee API: answers each (method, path) from a queue, an unscripted end
-    with 200, and records every request. ``/ws`` is a speech server that answers
-    ``session.start`` and then sends ``after_start``, unless ``on_ws`` answers each message;
-    it drops the next ``drop`` connections, at once or ``drop_after_start``. Objects made
-    with :meth:`keep` are closed at the end of the test."""
-
-    def __init__(self) -> None:
-        self.requests: list[SimpleNamespace] = []
-        self.answers: dict[tuple[str, str], deque[dict[str, Any]]] = defaultdict(deque)
-        self.session: aiohttp.ClientSession
-        self.url = ""
-        self.drop, self.drop_after_start = 0, False
-        self.after_start: list[dict[str, Any]] = []
-        self.on_ws: Callable[[web.WebSocketResponse, dict[str, Any]], Any] | None = None
-        self.sockets: list[web.WebSocketResponse] = []
-        self.ws_by_socket: list[list[dict[str, Any]]] = []
-        self.kept: list[Any] = []
-
-    @property
-    def ws_received(self) -> list[dict[str, Any]]:
-        return [event for received in self.ws_by_socket for event in received]
-
-    def script(
-        self, method: str, path: str, status: int, payload: Any = None, *, times: int = 1, **kw: Any
-    ) -> None:
-        """Queue an answer; ``kw`` takes ``body`` (text), ``headers``, ``delay``, ``gate``
-        (an event to wait for) and ``chunks`` (a body sent in parts)."""
-        self.answers[(method, path)].extend([{"status": status, "payload": payload, **kw}] * times)
-
-    def reserve(self, session_id: str, *, gate: asyncio.Event | None = None, **extra: Any) -> None:
-        """Queue the answer to the next speech session reservation."""
-        url = self.url.replace("http", "ws", 1) + "/ws"
-        reserved = {"sessionId": session_id, "url": url, "token": f"tok-{session_id}", **extra}
-        self.script("POST", SPEECH, 201, {"actualDurationSeconds": 600, **reserved}, gate=gate)
-
-    def calls(self, method: str, path: str) -> list[SimpleNamespace]:
-        return [r for r in self.requests if (r.method, r.path) == (method, path)]
-
-    def keep(self, obj: Any) -> Any:
-        self.kept.append(obj)
-        return obj
-
-    def api(self) -> AtmeeAPI:
-        return AtmeeAPI(session=self.session, conn_options=FAST)
-
-    def avatar(self, **kwargs: Any) -> atmee.AvatarSession:
-        return self.keep(_avatar(http_session=self.session, **kwargs))
-
-    def voice(self, avatar_id: str = AVATAR_ID, **kwargs: Any) -> atmee.TTS:
-        return self.keep(atmee.TTS(avatar_id=avatar_id, http_session=self.session, **kwargs))
-
-    async def answer_start(self, ws: web.WebSocketResponse, **session: Any) -> None:
-        session = {"id": "live_x", **session}
-        await ws.send_json({"type": "session.started", "session": session})
-        for message in self.after_start:
-            await ws.send_json(message)
-
-    async def answer_close(self, ws: web.WebSocketResponse) -> None:
-        await ws.send_json({"type": "session.closed", "reason": "client_closed"})
-        await ws.close()
-
-    async def handle(self, request: web.Request) -> web.StreamResponse:
-        call = SimpleNamespace(
-            method=request.method, path=request.path, query=dict(request.query), json=None
-        )
-        call.headers, call.form = dict(request.headers), None
-        self.requests.append(call)
-        if request.path == "/ws":
-            return await self.serve_ws(request)
-        if request.content_type == "application/json":
-            call.json = await request.json()
-        elif request.content_type == "multipart/form-data":
-            form = await request.post()
-            call.form = {
-                k: (v.file.read() if isinstance(v, web.FileField) else v) for k, v in form.items()
-            }
-        if not (queue := self.answers.get((request.method, request.path))):
-            if request.method == "POST" and request.path.endswith("/end"):
-                return web.json_response({})
-            return web.json_response({"error": "unscripted"}, status=404)
-        a = queue.popleft()
-        await asyncio.sleep(a.get("delay", 0))
-        if gate := a.get("gate"):
-            await gate.wait()
-        if chunks := a.get("chunks"):
-            response = web.StreamResponse(status=a["status"], headers=a.get("headers"))
-            await response.prepare(request)
-            for chunk in chunks:
-                await response.write(chunk)
-                await asyncio.sleep(0.005)
-            await response.write_eof()
-            return response
-        if a["payload"] is not None:
-            return web.json_response(a["payload"], status=a["status"], headers=a.get("headers"))
-        return web.Response(status=a["status"], text=a.get("body", ""), headers=a.get("headers"))
-
-    async def serve_ws(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if self.drop > 0:
-            self.drop -= 1
-            if self.drop_after_start:
-                await ws.receive()  # session.start
-                await ws.send_json({"type": "session.started", "session": {"id": "live_x"}})
-            await ws.close()
-            return ws
-        self.sockets.append(ws)
-        received: list[dict[str, Any]] = []
-        self.ws_by_socket.append(received)
-        async for msg in ws:
-            event = json.loads(msg.data)
-            received.append(event)
-            if self.on_ws is not None:
-                await self.on_ws(ws, event)
-            elif event["type"] == "session.start":
-                await self.answer_start(ws)
-            elif event["type"] == "session.close":
-                await self.answer_close(ws)
-        return ws
 
 
 @pytest.fixture(autouse=True)
@@ -233,86 +124,6 @@ async def fake(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeAtmee]:
         yield fa
         for obj in reversed(fa.kept):
             await obj.aclose()
-
-
-class FakeRoom(rtc.EventEmitter[str]):
-    """Enough of ``rtc.Room`` for an avatar to start in, disconnected so nothing talks to a
-    server. Its agent records the RPCs it performs: each is answered from ``rpc_answers``
-    (an exception is raised) or accepted."""
-
-    name = "dev-room-42"
-    remote_participants: dict[str, Any] = {}
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.rpcs: list[tuple[str, str, Any]] = []
-        self.rpc_answers: deque[Any] = deque()
-        self.local_participant = SimpleNamespace(identity="my-agent", perform_rpc=self._rpc)
-
-    def isconnected(self) -> bool:
-        return False
-
-    async def _rpc(self, *, destination_identity: str, method: str, payload: str, **_: Any) -> str:
-        self.rpcs.append((destination_identity, method, json.loads(payload or "null")))
-        answer = self.rpc_answers.popleft() if self.rpc_answers else {"accepted": True}
-        if isinstance(answer, Exception):
-            raise answer
-        return json.dumps(answer)
-
-    def prompts(self) -> list[tuple[str, int, int]]:
-        return [(b["mode"], b["session"], b["seq"]) for _, _, b in self.rpcs]
-
-
-class FakeOutput:
-    """An agent session's output with no wrappers: replacing the tail replaces it all."""
-
-    def __init__(self, audio: Any = None) -> None:
-        self.audio, self.audio_tails = audio, []
-
-    def replace_audio_tail(self, sink: Any) -> None:
-        self.audio_tails.append(sink)
-        self.audio = sink
-
-
-class FakeAgentSession(rtc.EventEmitter[str]):
-    """An agent session whose current agent, once :meth:`hand_off` names one, may bring
-    its own TTS."""
-
-    def __init__(self, output: Any = None) -> None:
-        super().__init__()
-        self.output = output if output is not None else FakeOutput()
-        self.audio_tails: list[Any] = getattr(self.output, "audio_tails", [])
-        self.tts: Any = None
-        self.agent: Any = None
-        self.options = SimpleNamespace(use_tts_aligned_transcript=True)
-
-    @property
-    def current_agent(self) -> Any:
-        if self.agent is None:
-            raise RuntimeError("VoiceAgent isn't running")
-        return self.agent
-
-    def hand_off(self, tts: Any) -> None:
-        self.agent = SimpleNamespace(tts=tts, use_tts_aligned_transcript=NOT_GIVEN)
-        item = AgentHandoff(old_agent_id=None, new_agent_id="next")
-        self.emit("conversation_item_added", ConversationItemAddedEvent(item=item))
-
-
-class Sink(AudioOutput):
-    """A sink that plays nothing and reports nothing, like the room's own audio."""
-
-    def __init__(self, label: str = "room", next_in_chain: AudioOutput | None = None) -> None:
-        capabilities = AudioOutputCapabilities(pause=True)
-        super().__init__(label=label, capabilities=capabilities, next_in_chain=next_in_chain)
-
-    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
-        await super().capture_frame(frame)
-
-    def flush(self) -> None:
-        super().flush()
-
-    def clear_buffer(self) -> None:
-        pass
 
 
 def _frame(rate: int = 16000, seconds: float = 0.1) -> rtc.AudioFrame:
@@ -340,21 +151,18 @@ def _output(monkeypatch: pytest.MonkeyPatch) -> _AvatarAudioOutput:
     return _AvatarAudioOutput(FakeRoom(), destination_identity="atmee-avatar-agent")  # type: ignore[arg-type]
 
 
-def _receipt(**event: Any) -> SimpleNamespace:
-    return SimpleNamespace(caller_identity="atmee-avatar-agent", payload=json.dumps(event))
+def _receipt(**event: Any) -> rtc.RpcInvocationData:
+    return rtc.RpcInvocationData("request", "atmee-avatar-agent", json.dumps(event), 1.0)
 
 
-def _played(output: Any, position: float, interrupted: bool = False, *, started: bool = True):
+def _played(
+    output: Any, position: float, interrupted: bool = False, *, started: bool = True
+) -> None:
     """The renderer's word on a segment: it started, and where it finished."""
     if started:
         output.emit("playback_started", None)
     event = PlaybackFinishedEvent(playback_position=position, interrupted=interrupted)
     output.emit("playback_finished", event)
-
-
-def _avatar(**kwargs: Any) -> atmee.AvatarSession:
-    kwargs.setdefault("conn_options", FAST)
-    return atmee.AvatarSession(avatar_id=AVATAR_ID, **kwargs)
 
 
 async def _start(api: AtmeeAPI, **kwargs: Any) -> atmee.AvatarSessionInfo:
@@ -363,7 +171,12 @@ async def _start(api: AtmeeAPI, **kwargs: Any) -> atmee.AvatarSessionInfo:
     )
 
 
-def _claims(token: str) -> lk_api.Claims:
+async def _create_participant_token(*, identity: str, grants: lk_api.VideoGrants, **_: Any) -> str:
+    token = lk_api.AccessToken("APIdevkey", LIVEKIT_SECRET).with_identity(identity)
+    return token.with_grants(grants).to_jwt()
+
+
+def _claims(token: str) -> Claims:
     return lk_api.TokenVerifier("APIdevkey", LIVEKIT_SECRET).verify(token)
 
 
@@ -373,10 +186,6 @@ async def _until(condition: Callable[[], Any]) -> None:
             return
         await asyncio.sleep(0.005)
     raise AssertionError("condition never became true")
-
-
-def _renderer(sid: str) -> SimpleNamespace:
-    return SimpleNamespace(identity="atmee-avatar-agent", sid=sid)
 
 
 def _blob(mode: str, session: int, seq: int) -> dict[str, Any]:
@@ -393,26 +202,6 @@ def _blob(mode: str, session: int, seq: int) -> dict[str, Any]:
 
 def _prompt(blob: dict[str, Any]) -> dict[str, Any]:
     return {"type": "causeur.avatar.prompt", "blob": blob}
-
-
-def _delivery(
-    d: int, samples: int = 2400, *, reply_id: str | None = None, words: Any = None, end: bool = True
-) -> list[dict[str, Any]]:
-    """What a speech server sends for one delivery of ``samples`` of silence: its start,
-    its audio, its words' timings and its end."""
-    start = {"type": "causeur.playback.start", "delivery_id": d, "playback_id": 100 + d}
-    start.update(start_sample=0, sample_rate=24000)
-    if reply_id is not None:
-        start["reply_id"] = reply_id
-    pcm = base64.b64encode(bytes(2 * samples)).decode()
-    audio = {"type": "causeur.playback.audio", "delivery_id": d, "offset_samples": 0, "delta": pcm}
-    messages = [start, audio]
-    if words is not None:
-        words = {"reply_id": reply_id, "playback_id": 100 + d, "words": words}
-        messages.append({"type": "causeur.text.words", **words})
-    if end:
-        messages.append({"type": "causeur.playback.end", "delivery_id": d})
-    return messages
 
 
 def test_plugin_registered() -> None:
@@ -447,7 +236,7 @@ async def test_start_failures_are_typed_and_never_retried(
     assert exc.value.code == code and "why" in str(exc.value)
     assert len(fake.calls("POST", START)) == 1
     assert getattr(exc.value, "retry_after", 5.0) == 5.0
-    if error_type is AtmeeAvatarBusyError:  # a busy avatar names its live session
+    if isinstance(exc.value, AtmeeAvatarBusyError):  # a busy avatar names its live session
         assert exc.value.live_session_id == SESSION_ID
     # what other LiveKit plugins raise, retryable only where waiting can help
     assert isinstance(exc.value, APIStatusError) and exc.value.body == error
@@ -511,20 +300,34 @@ async def test_the_start_budget_follows_the_avatars_engine(
     assert len(fake.calls("POST", START)) == asks
 
 
+@pytest.mark.parametrize("status", [200, 502])
 async def test_avatar_joined_is_waited_for_by_reading_the_session(
-    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     # Holding the start open until the avatar joins outlasts the proxies in
     # front of the API (they cut a response off at 120 s), so the start is
     # acknowledged at once and the session is read until its avatar is in.
     monkeypatch.setattr(atmee_api, "_JOIN_POLL_INTERVAL", 0.01)
     fake.script("POST", START, 202, STARTED)
-    fake.script("GET", SESSION, 200, {"sessionId": SESSION_ID, "status": "pending"}, times=2)
+    # Two failures exhaust the GET retries. The next poll can still see the join.
+    fake.script("GET", SESSION, status, {"status": "pending"}, times=2)
     joined = {"sessionId": SESSION_ID, "status": "active", "avatarJoinedAt": "2026-11-19T10:00Z"}
     fake.script("GET", SESSION, 200, joined)
     info = await _start(fake.api(), wait_for="avatar_joined")
     assert info.status == "avatar_joined" and fake.calls("POST", START)[0].query == {}
     assert len(fake.calls("GET", SESSION)) == 3 and fake.calls("POST", END) == []
+
+
+@pytest.mark.parametrize(("status", "code"), [(404, "not_found"), (503, "avatar_start_failed")])
+async def test_join_poll_ends_the_render_on_a_permanent_error(
+    fake: FakeAtmee, status: int, code: str
+) -> None:
+    fake.script("POST", START, 202, STARTED)
+    fake.script("GET", SESSION, status, {"error": code})
+    with pytest.raises(AtmeeStatusError) as exc:
+        await _start(fake.api(), wait_for="avatar_joined")
+    assert exc.value.code == code and len(fake.calls("GET", SESSION)) == 1
+    assert len(fake.calls("POST", END)) == 1
 
 
 @pytest.mark.parametrize(
@@ -736,7 +539,7 @@ async def test_wait_until_ready(fake: FakeAtmee) -> None:
 async def test_start_mints_token_posts_session_and_routes_audio(fake: FakeAtmee) -> None:
     fake.script("POST", START, 202, STARTED)
     agent_session = FakeAgentSession()
-    avatar = _avatar(metadata={"k": "v"})  # outside a job the client owns its HTTP session
+    avatar = make_avatar(metadata={"k": "v"})  # outside a job the client owns its HTTP session
     assert (avatar.provider, avatar.avatar_identity) == ("atmee", "atmee-avatar-agent")
     await avatar.start(agent_session, FakeRoom())  # type: ignore[arg-type]
 
@@ -778,14 +581,14 @@ async def test_start_mints_token_posts_session_and_routes_audio(fake: FakeAtmee)
 
 async def test_bad_arguments_are_refused_before_anything_happens(fake: FakeAtmee) -> None:
     with pytest.raises(ValueError, match="wait_for"):
-        _avatar(wait_for="joined")
+        make_avatar(wait_for="joined")
     with pytest.raises(ValueError, match="wait_for"):
         await _start(fake.api(), wait_for="joined")
     with pytest.raises(AtmeeException):
         atmee.AvatarSession(avatar_id="")
     for ceiling in (0, -60):
         with pytest.raises(ValueError, match="max_duration_seconds"):
-            _avatar(max_duration_seconds=ceiling)
+            make_avatar(max_duration_seconds=ceiling)
     closed = fake.avatar()
     await closed.aclose()  # closed before it started: no billed render is opened
     with pytest.raises(AtmeeException, match="closed"):
@@ -840,7 +643,7 @@ async def test_a_reply_in_progress_reaches_the_avatar_at_16k(
 @pytest.mark.parametrize("trigger", ["avatar_left", "agent_session_closed"])
 async def test_the_render_ends_once(fake: FakeAtmee, trigger: str) -> None:
     fake.script("POST", START, 202, STARTED)
-    room, agent_session, avatar = FakeRoom(), FakeAgentSession(), _avatar()
+    room, agent_session, avatar = FakeRoom(), FakeAgentSession(), make_avatar()
     left: list[str] = []
     avatar.on("avatar_disconnected", lambda p: left.append(p.identity))
     await avatar.start(agent_session, room)  # type: ignore[arg-type]
@@ -851,10 +654,7 @@ async def test_the_render_ends_once(fake: FakeAtmee, trigger: str) -> None:
     else:
         agent_session.emit("close", None)  # AgentSession.aclose() without a job shutdown
     await avatar.aclose()  # overlaps the end (or close) that was just triggered
-    for _ in range(10):
-        await asyncio.sleep(0)
     assert len(fake.calls("POST", END)) == 1 and avatar._ended and avatar._api._session is None
-    # our listeners are gone (the agent's audio output keeps its own)
     assert avatar._on_participant_disconnected not in room._events["participant_disconnected"]
     assert not agent_session._events["close"]
 
@@ -874,29 +674,6 @@ async def test_a_failed_end_never_breaks_close(fake: FakeAtmee, failure: str, en
     assert len(fake.calls("POST", END)) == ends
 
 
-async def test_close_removes_the_avatar_without_waiting_for_the_end(
-    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    answer_end = asyncio.Event()
-    fake.script("POST", START, 202, STARTED)
-    fake.script("POST", END, 200, {}, gate=answer_end)
-    avatar = fake.avatar()
-    await avatar.start(FakeAgentSession(), FakeRoom())  # type: ignore[arg-type]
-    removed, base_aclose = asyncio.Event(), BaseAvatarSession.aclose
-
-    async def removing_aclose(self: Any) -> None:  # the base aclose() removes the participant
-        removed.set()
-        await base_aclose(self)
-
-    monkeypatch.setattr(BaseAvatarSession, "aclose", removing_aclose)
-    closing = asyncio.create_task(avatar.aclose())
-    await asyncio.wait_for(removed.wait(), timeout=0.3)
-    assert not closing.done()  # removed while the end is still in flight
-    answer_end.set()
-    await closing
-    assert avatar._ended
-
-
 # in real time, like the other tests that reach the fake API over sockets: under virtual
 # time the clock can jump to a request's timeout before its answer is read
 @pytest.mark.parametrize("trigger", ["aclose", "agent_session_closed", "start_cancelled"])
@@ -906,21 +683,25 @@ async def test_close_during_a_pending_start_ends_the_late_render(
     # The start is still waiting (a v2 avatar's slow first start) when the job
     # shuts down, the agent session closes, or the caller gives up on start().
     # The request is never cut off: the render it opens could not be ended.
-    fake.script("POST", START, 202, STARTED, delay=0.1)
+    answer = asyncio.Event()
+    fake.script("POST", START, 202, STARTED, gate=answer)
     room, agent_session = FakeRoom(), FakeAgentSession()
-    avatar = _avatar()  # owns its HTTP session: closing it early would abort the request
+    avatar = make_avatar()  # owns its HTTP session: closing it early would abort the request
     starting = asyncio.create_task(avatar.start(agent_session, room))  # type: ignore[arg-type]
     await _until(lambda: fake.calls("POST", START))
     if trigger == "start_cancelled":
         starting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await starting
+        answer.set()
         await asyncio.wait_for(asyncio.gather(*avatar._settle_tasks), timeout=1)
     else:
         if trigger == "aclose":
             await asyncio.wait_for(avatar.aclose(), timeout=0.05)  # never waits for the start
         else:
             agent_session.emit("close", None)
+            await _until(lambda: avatar._closed)
+        answer.set()
         with pytest.raises(AtmeeException) as exc:
             await starting
         assert exc.value.code == "closed"
@@ -968,43 +749,39 @@ async def test_start_forwards_its_options_and_is_one_shot(fake: FakeAtmee) -> No
     assert exc.value.code == "invalid_response" and avatar.session_id is None
 
 
-async def test_a_failed_start_cleans_up(fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch) -> None:
-    rooms_seen: list[Any] = []  # the room the base aclose() would remove the avatar from
+@pytest.mark.parametrize("failure", ["credentials", "capacity", "teardown"])
+async def test_a_failed_start_cleans_up(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    room, agent_session = FakeRoom(), FakeAgentSession()
+    avatar = make_avatar(http_session=fake.session)
+    rooms_seen: list[Any] = []
     base_aclose = BaseAvatarSession.aclose
 
     async def recording_aclose(self: Any) -> None:
         rooms_seen.append(self._room)
         await base_aclose(self)
 
-    monkeypatch.setattr(BaseAvatarSession, "aclose", recording_aclose)
-
-    # 1) fails before Atmee is contacted: no avatar of ours can be in the room
-    monkeypatch.delenv("LIVEKIT_API_SECRET")
-    room = FakeRoom()
-    with pytest.raises(AtmeeException):
-        await fake.avatar().start(FakeAgentSession(), room)  # type: ignore[arg-type]
-    assert rooms_seen == [None] and not any(room._events.values()) and fake.requests == []
-
-    # 2) the render request failed: close fully, undo every hook, stay spent
-    monkeypatch.setenv("LIVEKIT_API_SECRET", LIVEKIT_SECRET)
-    fake.script("POST", START, 503, {"error": "no_capacity"}, times=2)
-    room, agent_session, avatar = FakeRoom(), FakeAgentSession(), fake.avatar()
-    with pytest.raises(AtmeeNoCapacityError):
-        await avatar.start(agent_session, room)  # type: ignore[arg-type]
-    assert rooms_seen[-1] is room and not fake.calls("POST", END)
-    assert not any(agent_session._events.values()) and not any(room._events.values())
-    with pytest.raises(AtmeeException, match="already called"):
-        await avatar.start(agent_session, room)  # type: ignore[arg-type]
-
-    # 3) a teardown error never hides the real start failure
-    avatar = _avatar(http_session=fake.session)
-
     async def broken_close() -> None:
         raise RuntimeError("teardown broke")
 
-    monkeypatch.setattr(avatar._api, "aclose", broken_close)
-    with pytest.raises(AtmeeNoCapacityError):
-        await avatar.start(FakeAgentSession(), FakeRoom())  # type: ignore[arg-type]
+    monkeypatch.setattr(BaseAvatarSession, "aclose", recording_aclose)
+    if failure == "credentials":
+        monkeypatch.delenv("LIVEKIT_API_SECRET")
+    else:
+        fake.script("POST", START, 503, {"error": "no_capacity"})
+        if failure == "teardown":
+            monkeypatch.setattr(avatar._api, "aclose", broken_close)
+
+    with pytest.raises(AtmeeException if failure == "credentials" else AtmeeNoCapacityError):
+        await avatar.start(agent_session, room)  # type: ignore[arg-type]
+    if failure == "credentials":  # no request, so never remove a participant
+        assert rooms_seen == [None] and not fake.requests
+    else:
+        assert rooms_seen == [room] and not fake.calls("POST", END)
+    assert not any(agent_session._events.values()) and not any(room._events.values())
+    with pytest.raises(AtmeeException, match="already called"):
+        await avatar.start(agent_session, room)  # type: ignore[arg-type]
 
 
 async def test_start_names_the_room_from_the_job_before_it_connects(
@@ -1019,16 +796,10 @@ async def test_start_names_the_room_from_the_job_before_it_connects(
         await fake.avatar().start(FakeAgentSession(), UnconnectedRoom())  # type: ignore[arg-type]
     assert fake.requests == []
 
-    async def create_participant_token(
-        *, identity: str, grants: lk_api.VideoGrants, **_: Any
-    ) -> str:  # as the job signs it, with the worker's key
-        token = lk_api.AccessToken("APIdevkey", LIVEKIT_SECRET).with_identity(identity)
-        return token.with_grants(grants).to_jwt()
-
     job = SimpleNamespace(
         local_participant_identity="my-agent",
         job=SimpleNamespace(room=SimpleNamespace(name="r9")),
-        create_participant_token=create_participant_token,
+        create_participant_token=_create_participant_token,
     )
     monkeypatch.setattr(atmee_avatar, "get_job_context", lambda required=False: job)
     await fake.avatar().start(FakeAgentSession(), UnconnectedRoom())  # type: ignore[arg-type]
@@ -1145,49 +916,31 @@ async def test_receipts_for_audio_the_renderer_was_never_sent_are_ignored(
     assert len(finished) == 1 and finished[0].playback_position == pytest.approx(0.1)
 
 
-@pytest.fixture
-def no_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A lost renderer gets no replacement: as when its replacements ran out."""
+@pytest.mark.parametrize("previous", ["wrapped", "direct", "none", "avatar"])
+async def test_audio_fallback_after_renderer_loss(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, previous: str
+) -> None:
     monkeypatch.setattr(atmee_avatar, "_MAX_REPLACEMENTS", 0)
+    sink = Sink()
+    output: Any = FakeOutput()
+    if previous == "wrapped":
+        output = AgentOutput(lambda: None, lambda: None, lambda: None)
+        output.audio = Sink("wrapper", next_in_chain=sink)
+    elif previous == "direct":
+        output.audio = sink
+    elif previous == "avatar":
+        output.audio = DataStreamAudioOutput(FakeRoom(), destination_identity="other-avatar")  # type: ignore[arg-type]
 
-
-@pytest.mark.usefixtures("no_replacement")
-async def test_the_agent_gets_its_voice_back_when_the_avatar_is_lost(fake: FakeAtmee) -> None:
-    async def lose_the_avatar(agent_session: FakeAgentSession) -> Any:
-        fake.script("POST", START, 202, STARTED)
-        room, avatar = FakeRoom(), fake.avatar()
-        await avatar.start(agent_session, room)  # type: ignore[arg-type]
-        output = avatar._audio_output
-        assert isinstance(output, _AvatarAudioOutput)
-        room.emit("participant_disconnected", _renderer("PA_1"))
-        await avatar.aclose()
-        assert output._lost
-        return output
-
-    # The avatar took over a running agent's voice, under the agent session's
-    # wrappers: the room's sink is back under them.
-    room_sink = Sink()
-    output = AgentOutput(lambda: None, lambda: None, lambda: None)
-    output.audio = wrapper = Sink("wrapper", next_in_chain=room_sink)
-    await lose_the_avatar(FakeAgentSession(output))
-    assert output.audio is wrapper and atmee_avatar._last_sink(output.audio) is room_sink
-
-    # no wrappers: the avatar replaced the whole output, which comes back whole
-    before = Sink()
-    agent_session = FakeAgentSession(FakeOutput(before))
-    await lose_the_avatar(agent_session)
-    assert agent_session.output.audio is before
-
-    # an avatar started first leaves the agent without audio: nothing to give back
-    agent_session = FakeAgentSession()
-    lost = await lose_the_avatar(agent_session)
-    assert agent_session.output.audio is lost
-
-    # another avatar's output, closed before this one started, is never given back
-    previous = DataStreamAudioOutput(FakeRoom(), destination_identity="other-avatar")  # type: ignore[arg-type]
-    agent_session = FakeAgentSession(FakeOutput(previous))
-    lost = await lose_the_avatar(agent_session)
-    assert agent_session.output.audio is lost
+    original = output.audio
+    s = await _started_avatar(fake, output=output)
+    lost = s.avatar._audio_output
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    await s.avatar.aclose()
+    assert lost._lost
+    if previous in ("wrapped", "direct"):
+        assert output.audio is original and atmee_avatar._last_sink(output.audio) is sink
+    else:
+        assert output.audio is lost  # no playable fallback
 
 
 async def test_a_capture_waiting_for_the_renderer_ends_when_it_is_lost() -> None:
@@ -1224,51 +977,72 @@ async def test_close_stops_the_agent_waiting_on_the_avatar(
 
 def _status(event: str, sid: str = "PA_1") -> SimpleNamespace:
     data = json.dumps({"event": event}).encode()
-    return SimpleNamespace(topic="atmanity-avatar_status", participant=_renderer(sid), data=data)
+    return SimpleNamespace(topic="atmanity-avatar_status", participant=renderer(sid), data=data)
 
 
 def _posts(fake: FakeAtmee) -> list[str]:
     return [r.path for r in fake.requests if r.method == "POST"]
 
 
-async def _started_avatar(fake: FakeAtmee, *, renderer_in: bool = True) -> SimpleNamespace:
-    """A started avatar, its events recorded, its renderer (``PA_1``) in the room."""
+async def _started_avatar(
+    fake: FakeAtmee, *, voice: atmee.TTS | None = None, output: Any = None
+) -> SimpleNamespace:
+    """Start one renderer (PA_1) and record its lifecycle events."""
     fake.script("POST", START, 202, STARTED)
-    s = SimpleNamespace(room=FakeRoom(), agent_session=FakeAgentSession(), avatar=fake.avatar())
+    s = SimpleNamespace(
+        room=FakeRoom(), agent_session=FakeAgentSession(output), avatar=fake.avatar()
+    )
+    s.agent_session.tts = voice
     s.events = defaultdict(list)
     for name in ("avatar_disconnected", "avatar_replaced", "avatar_lost"):
         s.avatar.on(name, lambda ev, name=name: s.events[name].append(ev))
     await s.avatar.start(s.agent_session, s.room)
-    if renderer_in:
-        s.room.emit("participant_connected", _renderer("PA_1"))
+    s.room.emit("participant_connected", renderer("PA_1"))
     return s
 
 
-async def test_a_renderer_that_left_is_replaced(fake: FakeAtmee) -> None:
-    s = await _started_avatar(fake)
+async def _pending_replacement(
+    fake: FakeAtmee, *, retiring: bool
+) -> tuple[SimpleNamespace, asyncio.Event]:
+    s, answer = await _started_avatar(fake), asyncio.Event()
+    fake.script("POST", START, 202, STARTED2, gate=answer)
+    if retiring:
+        s.room.emit("data_received", _status("avatar_worker_going_away"))
+    else:
+        s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: len(fake.calls("POST", START)) == 2)
+    return s, answer
+
+
+@pytest.mark.parametrize("retiring", [False, True], ids=["disconnected", "retiring"])
+async def test_renderer_replacement_preserves_audio_until_handoff(
+    fake: FakeAtmee, retiring: bool
+) -> None:
+    s, answer = await _pending_replacement(fake, retiring=retiring)
     first = s.avatar._audio_output
-    fake.script("POST", START, 202, STARTED2)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await _until(lambda: s.events["avatar_replaced"])
+    assert first._lost == (not retiring)
+    answer.set()
+    await _until(lambda: s.events["avatar_replaced"] and fake.calls("POST", END))
+    assert _posts(fake) == ([START, START, END] if retiring else [START, END, START])
 
-    # the dead render is ended first, then a new one is asked for, in the room
-    # before the agent's voice moves to it, within what is left of the ceiling
-    assert _posts(fake) == [START, END, START]
     again = fake.calls("POST", START)[1]
-    assert again.query == {}  # the join is waited for by reading the session
-    assert 3590 <= again.json["maxDurationSeconds"] <= 3600
+    assert again.query == {} and 3590 <= again.json["maxDurationSeconds"] <= 3600
     claims = _claims(again.json["livekitToken"])
-    assert claims.identity == "atmee-avatar-agent" and claims.video.can_subscribe is False
+    assert claims.identity == "atmee-avatar-agent"
+    assert claims.video is not None and claims.video.can_subscribe is False
     assert s.avatar.session_id == SESSION_ID2 == s.events["avatar_replaced"][0].session_id
-    assert first is not None and first._lost
+    assert (
+        first._lost
+        and first._handle_participant_disconnected not in s.room._events["participant_disconnected"]
+    )
     assert s.avatar._audio_output is s.agent_session.audio_tails[-1]
-    assert len(s.events["avatar_disconnected"]) == 1 and not s.events["avatar_lost"]
+    assert len(s.events["avatar_disconnected"]) == (0 if retiring else 1)
 
-    # the replacement joins; its predecessor being reported gone again changes nothing
-    s.room.emit("participant_connected", _renderer("PA_2"))
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await asyncio.sleep(0.02)
-    assert len(fake.calls("POST", START)) == 2
+    # A late departure from the previous renderer must not replace its successor.
+    s.room.emit("participant_connected", renderer("PA_2"))
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    assert len(s.events["avatar_disconnected"]) == (0 if retiring else 1)
+    assert not s.events["avatar_lost"]
     await s.avatar.aclose()
     assert len(fake.calls("POST", END2)) == 1
 
@@ -1294,26 +1068,6 @@ async def test_a_renderer_whose_heartbeat_stops_is_replaced(
     await s.avatar.aclose()
 
 
-async def test_a_retiring_renderer_plays_on_until_its_replacement_is_in(fake: FakeAtmee) -> None:
-    s = await _started_avatar(fake)
-    first, answer = s.avatar._audio_output, asyncio.Event()
-    fake.script("POST", START, 202, STARTED2, gate=answer)
-    s.room.emit("data_received", _status("avatar_worker_going_away"))
-    await _until(lambda: fake.calls("POST", START)[1:])
-    assert first is not None and not first._lost  # still the agent's voice
-    answer.set()
-    await _until(lambda: s.events["avatar_replaced"])
-    # its render ends only once the replacement took over
-    assert first._lost
-    listeners = s.room._events["participant_disconnected"]  # the replaced output is released
-    assert first._handle_participant_disconnected not in listeners
-    await _until(lambda: _posts(fake)[1:] == [START, END])
-    # the evicted renderer leaving is not a loss
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await asyncio.sleep(0.02)
-    assert len(fake.calls("POST", START)) == 2 and not s.events["avatar_lost"]
-
-
 async def test_a_retiring_renderer_that_leaves_before_a_failed_replacement_is_lost(
     fake: FakeAtmee,
 ) -> None:
@@ -1321,7 +1075,7 @@ async def test_a_retiring_renderer_that_leaves_before_a_failed_replacement_is_lo
     fake.script("POST", START, 503, {"error": "no_capacity"}, gate=answer)
     s.room.emit("data_received", _status("avatar_worker_going_away"))
     await _until(lambda: fake.calls("POST", START)[1:])
-    s.room.emit("participant_disconnected", _renderer("PA_1"))  # it leaves first
+    s.room.emit("participant_disconnected", renderer("PA_1"))  # it leaves first
     answer.set()  # then its replacement fails: no renderer is left
     await _until(lambda: s.events["avatar_lost"])
     assert isinstance(s.events["avatar_lost"][0], AtmeeNoCapacityError)
@@ -1345,66 +1099,29 @@ async def test_a_replacement_is_not_timed_against_its_predecessors_heartbeat(
     await s.avatar.aclose()
 
 
-async def test_without_a_replacement_the_agent_goes_on_without_the_avatar(
-    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [("capacity", AtmeeNoCapacityError), ("token", RuntimeError), ("limit", type(None))],
+)
+async def test_renderer_loss_without_a_replacement(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, failure: str, error: type
 ) -> None:
-    # the replacement fails
-    s = await _started_avatar(fake)
-    fake.script("POST", START, 503, {"error": "no_capacity"})
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await _until(lambda: s.events["avatar_lost"])
-    assert isinstance(s.events["avatar_lost"][0], AtmeeNoCapacityError)
-    assert s.avatar._audio_output is not None and s.avatar._audio_output._lost
-    await s.avatar.aclose()
-
-    # the replacement fails before it is requested
-    s = await _started_avatar(fake)
-
     async def no_token(ttl_seconds: float) -> str:
         raise RuntimeError("no token")
 
-    monkeypatch.setattr(s.avatar, "_token", no_token)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await _until(lambda: s.events["avatar_lost"])
-    assert isinstance(s.events["avatar_lost"][0], RuntimeError)
-    await s.avatar.aclose()
-
-    # replacements are capped
-    monkeypatch.setattr(atmee_avatar, "_MAX_REPLACEMENTS", 0)
     s = await _started_avatar(fake)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    assert s.events["avatar_lost"] == [None]
-    await s.avatar.aclose()
-    assert len(fake.calls("POST", START)) == 4  # 3 starts and the failed replacement
+    if failure == "capacity":
+        fake.script("POST", START, 503, {"error": "no_capacity"})
+    elif failure == "token":
+        monkeypatch.setattr(s.avatar, "_token", no_token)
+    else:
+        monkeypatch.setattr(atmee_avatar, "_MAX_REPLACEMENTS", 0)
 
-
-async def test_close_during_a_replacement_ends_the_late_render(fake: FakeAtmee) -> None:
-    s, answer = await _started_avatar(fake), asyncio.Event()
-    fake.script("POST", START, 202, STARTED2, gate=answer)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
-    await _until(lambda: fake.calls("POST", START)[1:])
-    await asyncio.wait_for(s.avatar.aclose(), timeout=0.1)  # never waits for the request
-    answer.set()
-    await _until(lambda: fake.calls("POST", END2))  # the render it opened is ended
-    await _until(lambda: s.avatar._api._session is None)
-    assert not s.events["avatar_replaced"]
-
-
-async def test_close_during_a_retiring_replacement_ends_the_live_render_at_once(
-    fake: FakeAtmee,
-) -> None:
-    s, answer = await _started_avatar(fake), asyncio.Event()
-    fake.script("POST", START, 202, STARTED2, gate=answer)
-    s.room.emit("data_received", _status("avatar_worker_going_away"))
-    await _until(lambda: fake.calls("POST", START)[1:])
-    await asyncio.wait_for(s.avatar.aclose(), timeout=0.1)
-    # the retiring render still plays: it is ended without waiting for its replacement
-    assert len(fake.calls("POST", END)) == 1 and not fake.calls("POST", END2)
-    assert s.avatar._audio_output is not None and s.avatar._audio_output._lost
-    answer.set()
-    await _until(lambda: fake.calls("POST", END2))  # then the render the request opened
-    await _until(lambda: s.avatar._api._session is None)
-    assert len(fake.calls("POST", END)) == 1 and not s.events["avatar_replaced"]
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: s.events["avatar_lost"])
+    assert isinstance(s.events["avatar_lost"][0], error)
+    assert s.avatar._audio_output._lost
+    assert len(fake.calls("POST", START)) == (2 if failure == "capacity" else 1)
 
 
 @pytest.fixture
@@ -1415,71 +1132,65 @@ def removals(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     async def remove_participant(request: lk_api.RoomParticipantIdentity) -> None:
         removed.append(request.identity)
 
-    async def create_participant_token(
-        *, identity: str, grants: lk_api.VideoGrants, **_: Any
-    ) -> str:
-        token = lk_api.AccessToken("APIdevkey", LIVEKIT_SECRET).with_identity(identity)
-        return token.with_grants(grants).to_jwt()
-
     job = SimpleNamespace(
         local_participant_identity="my-agent",
         api=SimpleNamespace(room=SimpleNamespace(remove_participant=remove_participant)),
-        create_participant_token=create_participant_token,
+        create_participant_token=_create_participant_token,
         add_shutdown_callback=lambda callback: None,
     )
     monkeypatch.setattr(atmee_avatar, "get_job_context", lambda required=False: job)
     monkeypatch.setattr(avatar_types, "get_job_context", lambda required=False: job)
     monkeypatch.setattr(FakeRoom, "isconnected", lambda self: True)
-    _frames_go_nowhere(monkeypatch)  # outputs made in a connected room wait for nothing
-    for name in ("_register_playback_finished_rpc", "_register_playback_started_rpc"):
-        monkeypatch.setattr(DataStreamAudioOutput, name, classmethod(lambda cls, *a, **kw: None))
     return removed
 
 
-async def test_close_after_a_replacement_removes_the_avatar_without_waiting_for_the_end(
-    fake: FakeAtmee, removals: list[str]
+@pytest.mark.parametrize("replaced", [False, True], ids=["initial", "replacement"])
+async def test_close_removes_the_avatar_before_a_slow_end(
+    fake: FakeAtmee, removals: list[str], replaced: bool
 ) -> None:
     s, ended = await _started_avatar(fake), asyncio.Event()
-    fake.script("POST", START, 202, STARTED2)
-    fake.script("POST", END, 200, {}, gate=ended)  # the retiring render's end is slow
-    s.room.emit("data_received", _status("avatar_worker_going_away"))
-    await _until(lambda: s.events["avatar_replaced"])
-    await _until(lambda: fake.calls("POST", END))
+    fake.script("POST", END, 200, {}, gate=ended)
+    if replaced:
+        fake.script("POST", START, 202, STARTED2)
+        s.room.emit("data_received", _status("avatar_worker_going_away"))
+        await _until(lambda: s.events["avatar_replaced"])
     close = asyncio.create_task(s.avatar.aclose())
-    await _until(lambda: removals)  # at once, while the end is still on its way
+    await _until(lambda: removals and fake.calls("POST", END))
     assert removals == ["atmee-avatar-agent"] and not close.done()
     ended.set()
     await asyncio.wait_for(close, timeout=0.1)
-    assert len(fake.calls("POST", END2)) == 1 and s.avatar._api._session is None
+    assert s.avatar._ended and s.avatar._api._session is None
+    assert len(fake.calls("POST", END2 if replaced else END)) == 1
 
 
-async def test_close_during_a_replacement_removes_the_renderer_that_joins_late(
-    fake: FakeAtmee, removals: list[str]
+@pytest.mark.parametrize("retiring", [False, True], ids=["disconnected", "retiring"])
+async def test_close_during_replacement_ends_both_renders(
+    fake: FakeAtmee, removals: list[str], retiring: bool
 ) -> None:
-    s, answer = await _started_avatar(fake), asyncio.Event()
-    fake.script("POST", START, 202, STARTED2, gate=answer)
-    s.room.emit("data_received", _status("avatar_worker_going_away"))
-    await _until(lambda: fake.calls("POST", START)[1:])
-    await s.avatar.aclose()
-    assert removals == ["atmee-avatar-agent"]  # the retiring renderer
-    answer.set()  # its replacement joined meanwhile
-    await _until(lambda: fake.calls("POST", END2))
-    await _until(lambda: len(removals) == 2)
+    s, answer = await _pending_replacement(fake, retiring=retiring)
+    await asyncio.wait_for(s.avatar.aclose(), timeout=0.1)
+    assert removals == ["atmee-avatar-agent"] and s.avatar._audio_output._lost
+    assert len(fake.calls("POST", END)) == 1 and not fake.calls("POST", END2)
+    answer.set()
+    await _until(lambda: s.avatar._api._session is None)
     assert removals == ["atmee-avatar-agent"] * 2
+    assert len(fake.calls("POST", END2)) == len(fake.calls("POST", END)) == 1
+    assert not s.events["avatar_replaced"]
 
 
 async def test_close_before_a_replacement_is_requested_requests_none(
     fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     s, minting = await _started_avatar(fake), asyncio.Event()
-    token = s.avatar._token
+    avatar: atmee.AvatarSession = s.avatar
+    token = avatar._token
 
     async def slow_token(ttl_seconds: float) -> str:
         await minting.wait()
         return await token(ttl_seconds)
 
     monkeypatch.setattr(s.avatar, "_token", slow_token)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
+    s.room.emit("participant_disconnected", renderer("PA_1"))
     await _until(lambda: fake.calls("POST", END))  # the dead render is ended first
     close = asyncio.create_task(s.avatar.aclose())
     await asyncio.sleep(0.02)
@@ -1495,7 +1206,7 @@ async def test_close_before_a_replacement_is_requested_requests_none(
 
 
 def test_events_are_checked_before_anything_is_sent() -> None:
-    avatar = _avatar()
+    avatar = make_avatar()
     for bad in ("furious", "", None, "Amused"):
         with pytest.raises(ValueError, match="emotion must be one of"):
             avatar.set_emotion(bad)  # type: ignore[arg-type]
@@ -1509,22 +1220,34 @@ def test_events_are_checked_before_anything_is_sent() -> None:
         ("nods", True),
     ):
         with pytest.raises(ValueError):
-            avatar.gesture(gesture, seconds=seconds)  # type: ignore[arg-type]
+            avatar.gesture(gesture, seconds=seconds)
     assert len(atmee.EMOTIONS) == 33 and "amused" in atmee.EMOTIONS
     assert avatar._face is None and avatar._emotion is None  # nothing was opened for them
 
 
-def _relay(room: FakeRoom) -> PromptRelay:
-    return PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+async def test_closing_before_connect_releases_the_prompt_waiter() -> None:
+    room = FakeRoom()
+    relay = PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
+    relay.push(_blob("talking", 1, 1))
+    await asyncio.sleep(0)
+    await relay.aclose()
+    assert not room._events["connection_state_changed"] and not room.rpcs
 
 
 async def test_avatar_prompts_are_relayed_in_order_and_kept_for_a_replacement() -> None:
     room = FakeRoom()
-    relay = _relay(room)
+    relay = PromptRelay(room, "atmee-avatar-agent")  # type: ignore[arg-type]
     for blob in (_blob("talking", 1, 1), _blob("listening", 1, 2), _blob("talking", 1, 3)):
         relay.push(blob)
     relay.push({"mode": "talking", "prompt": "smiles"})  # malformed: dropped
-    await _until(lambda: len(room.rpcs) == 3)
+    await asyncio.sleep(0)
+    assert not room.rpcs
+    room.connect()
+    await asyncio.sleep(0)
+    assert not room.rpcs
+    room.publish_video()
+    await asyncio.sleep(0)
+    assert not room._events["connection_state_changed"]
     sent_to = {(who, method) for who, method, _ in room.rpcs}
     assert sent_to == {("atmee-avatar-agent", "avatar.set_sealed_prompt")}
     assert room.prompts() == [("talking", 1, 1), ("listening", 1, 2), ("talking", 1, 3)]
@@ -1540,13 +1263,8 @@ async def test_avatar_prompts_are_relayed_in_order_and_kept_for_a_replacement() 
     await relay.aclose()
 
 
-async def _face_avatar(fake: FakeAtmee) -> SimpleNamespace:
-    """A started avatar, on a speech server that answers each start."""
-    return await _started_avatar(fake, renderer_in=False)
-
-
 async def test_the_first_event_opens_a_render_session_linked_to_the_avatar(fake: FakeAtmee) -> None:
-    s = await _face_avatar(fake)
+    s = await _started_avatar(fake)
     assert not fake.calls("POST", SPEECH)  # nothing is opened until the agent asks
     fake.after_start = [_prompt(_blob("talking", 1, 1)), _prompt(_blob("listening", 1, 2))]
     fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
@@ -1564,7 +1282,8 @@ async def test_the_first_event_opens_a_render_session_linked_to_the_avatar(fake:
         {"type": AVATAR_EVENT, "gesture": "waves hello", "seconds": 3},
         {"type": AVATAR_EVENT, "gesture": "nods"},
     ]
-    # the server's prompts reach the renderer, in order
+    s.room.connect()
+    s.room.publish_video()
     await _until(lambda: len(s.room.rpcs) == 2)
     assert s.room.prompts() == [("talking", 1, 1), ("listening", 1, 2)]
 
@@ -1587,7 +1306,7 @@ async def test_an_emotion_asked_for_before_the_start_applies_once_it_is_in(fake:
 
 
 async def test_the_agents_playback_is_told_to_the_render_session(fake: FakeAtmee) -> None:
-    s = await _face_avatar(fake)
+    s = await _started_avatar(fake)
     output = s.avatar._audio_output
     _played(output, 1.0)  # no speech session yet: nobody to tell
     fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
@@ -1614,7 +1333,7 @@ async def test_the_agents_playback_is_told_to_the_render_session(fake: FakeAtmee
 async def test_a_dropped_render_session_is_followed_by_one_told_the_emotion_first(
     fake: FakeAtmee,
 ) -> None:
-    s = await _face_avatar(fake)
+    s = await _started_avatar(fake)
     fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
     fake.reserve("spch_2", mode="render", avatarSessionId=SESSION_ID)
     s.avatar.set_emotion("sad")
@@ -1634,7 +1353,7 @@ async def test_a_dropped_render_session_is_followed_by_one_told_the_emotion_firs
 async def test_a_render_session_that_cannot_be_linked_stops_the_events_quietly(
     fake: FakeAtmee,
 ) -> None:
-    s = await _face_avatar(fake)
+    s = await _started_avatar(fake)
     fake.script("POST", SPEECH, 503, {"error": "speech_unavailable", "message": "no"})
     s.avatar.set_emotion("sad")
     await _until(lambda: s.avatar._face is not None and s.avatar._face.stopped)
@@ -1647,12 +1366,13 @@ async def test_a_render_session_that_cannot_be_linked_stops_the_events_quietly(
 async def test_a_replacement_renderer_and_the_render_session(
     fake: FakeAtmee, takes_over: bool
 ) -> None:
-    s = await _face_avatar(fake)
-    s.room.emit("participant_connected", _renderer("PA_1"))
+    s = await _started_avatar(fake)
     fake.after_start = [_prompt(_blob("talking", 1, 1))]
     fake.reserve("spch_1", mode="render", avatarSessionId=SESSION_ID)
     fake.reserve("spch_2", mode="render", avatarSessionId=SESSION_ID2)
     s.avatar.set_emotion("happy")
+    s.room.connect()
+    s.room.publish_video()
     await _until(lambda: len(s.room.rpcs) == 1)
 
     if not takes_over:
@@ -1660,7 +1380,7 @@ async def test_a_replacement_renderer_and_the_render_session(
         refusal = {"error": "avatar_session_replaced", "message": "already replaced"}
         fake.script("POST", START, 409, refusal)
     fake.script("POST", START, 202, STARTED2)
-    s.room.emit("participant_disconnected", _renderer("PA_1"))
+    s.room.emit("participant_disconnected", renderer("PA_1"))
     await _until(lambda: s.events["avatar_replaced"])
     starts = fake.calls("POST", START)
     assert starts[1].json["replacesSessionId"] == SESSION_ID  # it names the session it replaces
@@ -1710,106 +1430,18 @@ async def test_speech_sessions_are_reserved_once(fake: FakeAtmee) -> None:
     assert exc.value.code == "invalid_response"
 
 
-class FakeSpeechServer:
-    """A text-mode speech server as the plugin sees it: each reply, once done, plays as one
-    delivery of 2400 samples with its words timed (none while ``hold``). A delivery's
-    transcript ends once the client acknowledges it finished; a cancel clears it.
-    ``violations`` are acknowledgments it would fail the session for."""
-
-    def __init__(self, fake: FakeAtmee) -> None:
-        fake.on_ws = self.handle
-        self.fake, self.hold = fake, False
-        self.ws: Any = None
-        self.starts: list[dict[str, Any]] = []
-        self.events: list[dict[str, Any]] = []
-        self.acks: list[dict[str, Any]] = []
-        self.violations: list[str] = []
-        self.texts: dict[str, str] = defaultdict(str)
-        self.sent: dict[int, dict[str, Any]] = {}
-        self.playing: dict[int, str] = {}  # deliveries not yet finished, by reply id
-        self.cancelled: list[Any] = []
-        self.ended: list[int] = []
-
-    def check(self, ack: dict[str, Any]) -> None:
-        """The server's rules for a playback acknowledgment."""
-        d = self.sent.get(ack["delivery_id"])
-        if d is None:
-            return  # late or duplicate: ignored
-        if ack["playback_id"] != d["playback_id"] or ack["start_sample"] != 0:
-            self.violations.append("identity mismatch")
-        if ack["status"] != "finished":
-            return
-        played, source = ack.get("played_samples"), ack.get("position_source")
-        if source not in ("renderer_reported", "not_submitted"):
-            self.violations.append(f"position source {source}")
-        if type(played) is not int or played < 0 or played > 2400:
-            self.violations.append(f"played {played} of 2400")
-        if source == "not_submitted" and played != 0:
-            self.violations.append("unsubmitted audio played")
-        interrupted = ack.get("interrupted")
-        if not d["clearing"] and (not d["ended"] or interrupted):
-            self.violations.append("unexpected completion")
-        if not interrupted and played != 2400:
-            self.violations.append("incomplete natural completion")
-
-    async def handle(self, ws: web.WebSocketResponse, event: dict[str, Any]) -> None:
-        kind = event["type"]
-        if kind == "session.start":
-            self.ws = ws
-            self.starts.append(event["session"])
-            await self.fake.answer_start(ws)
-        elif kind == "session.close":
-            await self.fake.answer_close(ws)
-        elif kind == AVATAR_EVENT:
-            self.events.append(event)
-        elif kind == "causeur.text.delta":
-            self.texts[event["reply_id"]] += event["delta"]
-        elif kind == "causeur.text.done" and not self.hold:
-            said = re.sub(r"\s*<[^<>]*>\s*", " ", self.texts[event["reply_id"]]).strip()
-            await self.say(said, reply_id=event["reply_id"])
-        elif kind == "causeur.playback.ack":
-            self.acks.append(event)
-            self.check(event)
-            d = event["delivery_id"]
-            if event["status"] == "finished" and d in self.playing:
-                reply_id = self.playing.pop(d)
-                self.ended.append(d)
-                end = {"type": "causeur.playback.transcript_end", "reply_id": reply_id}
-                await ws.send_json(end)
-        elif kind == "playback.cancel":
-            cancelled = event["reply_id"]
-            self.cancelled.append(cancelled)
-            for d, reply_id in list(self.playing.items()):
-                if cancelled == reply_id:
-                    await self.clear(d)
-
-    async def say(self, text: str, *, reply_id: str) -> int:
-        d = len(self.sent) + 1
-        self.playing[d] = reply_id
-        self.sent[d] = {"playback_id": 100 + d, "ended": True, "clearing": False}
-        words = [{"text": text, "start_sample": 0, "end_sample": 2400}]
-        for message in _delivery(d, reply_id=reply_id, words=words):
-            await self.ws.send_json(message)
-        return d
-
-    async def clear(self, d: int) -> None:
-        self.sent[d]["clearing"] = True
-        await self.ws.send_json({"type": "causeur.playback.clear", "delivery_id": d})
-
-
 async def _speak(voice: atmee.TTS, *texts: str) -> tuple[bytes, list[Any]]:
     """Stream ``texts`` as one reply: its audio, and its timed words."""
-    stream = voice.stream()
-    for text in texts:
-        stream.push_text(text)
-    stream.end_input()
-    audio, words = await _heard(stream)
-    await stream.aclose()
-    return audio, words
+    async with voice.stream() as stream:
+        for text in texts:
+            stream.push_text(text)
+        stream.end_input()
+        return await _heard(stream)
 
 
 async def _heard(stream: Any) -> tuple[bytes, list[Any]]:
-    audio, words = b"", []
+    audio = b""
+    words: list[Any] = []
     async for ev in stream:
         audio += bytes(ev.frame.data)
         words += ev.frame.userdata.get("lk.timed_transcripts") or []
@@ -1822,9 +1454,14 @@ def _text_done(fake: FakeAtmee) -> bool:
 
 def _text_connected(voice: atmee.TTS, session_id: str | None = None) -> bool:
     connection = voice._text._connection if voice._text is not None else None
-    return bool(connection and connection.connected) and session_id in (
-        None,
-        connection._speech_sessions[-1] if connection._speech_sessions else None,
+    return (
+        connection is not None
+        and connection.connected
+        and session_id
+        in (
+            None,
+            connection._speech_sessions[-1] if connection._speech_sessions else None,
+        )
     )
 
 
@@ -1846,18 +1483,39 @@ async def test_a_speech_session_error_is_logged_and_the_session_goes_on(
     await voice.aclose()
 
 
+async def test_expressive_agent_converts_split_markers_only_for_speech(fake: FakeAtmee) -> None:
+    server = FakeSpeechServer(fake)
+    fake.reserve("spch_t", mode="text")
+    voice = fake.voice(language="english")
+    agent = Agent(instructions="test", tts=voice, expressive=True)
+    chunks = ("Hello <", 'expr type="expression" label="am', 'used"/> there.')
+
+    async def text() -> AsyncIterator[str]:
+        for chunk in chunks:
+            yield chunk
+
+    async with AgentSession(turn_handling={"turn_detection": None}) as session:
+        await session.start(agent)
+        assert '<expr type="expression"' in (voice.markup.llm_instructions() or "")
+        frames = [f async for f in Agent.default.tts_node(agent, text(), ModelSettings())]
+        assert frames and list(server.texts.values()) == ["Hello <emotion:amused> there."]
+        assert strip_all_markup("".join(chunks)) == "Hello there."
+        assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
+
+
 async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     fake.reserve("spch_t", mode="text")
-    voice = fake.voice(language="fr-FR")
+    voice = fake.voice(language="fr_fr")
+    voice._set_expressive(True)
     assert voice.capabilities.streaming and voice.capabilities.aligned_transcript
-    assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "atmee", 24000)
+    assert (voice.provider, voice.model, voice.sample_rate) == ("atmee", "causeur", 24000)
     voice.prewarm()  # as the agent session starts: the speech session opens before the reply
     voice.prewarm()  # asked again: the same session
     await _until(lambda: _text_connected(voice))
     assert len(fake.calls("POST", SPEECH)) == 1
 
-    audio, words = await _speak(voice, "Hello <emotion:am", "used> there.")
+    audio, words = await _speak(voice, "Hello ", '<expression value="amused"/> there.')
     assert len(audio) == 2 * 2400  # the server's audio, as it came
     assert [str(w) for w in words] == ["Hello there."]  # no tags
     assert (words[0].start_time, words[0].end_time) == (0.0, 0.1)
@@ -1877,8 +1535,12 @@ async def test_text_mode_voices_the_agents_text_and_times_its_words(fake: FakeAt
     ids = {(a["delivery_id"], a["playback_id"], a["start_sample"]) for a in server.acks}
     assert ids == {(1, 101, 0)}
 
-    # one speech session serves the whole conversation
-    await _speak(voice, "And again.")
+    # Non-streaming synthesis uses the same session and ignores unknown emotions.
+    async with voice.synthesize(
+        '<expression value="unknown"/>And <expression value="happy"/>again.'
+    ) as stream:
+        await _heard(stream)
+    assert list(server.texts.values())[-1] == "And <emotion:happy>again."
     assert server.violations == [] and len(fake.calls("POST", SPEECH)) == 1
     await voice.aclose()
     assert fake.calls("POST", _speech_end("spch_t"))
@@ -1911,14 +1573,17 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     server.hold = True
     fake.reserve("spch_1", mode="text")
     fake.reserve("spch_2", mode="text")
-    stream = fake.voice().stream()
-    stream.push_text("One <emotion:sad>two. Three four.")
+    voice = fake.voice()
+    voice._set_expressive(True)
+    stream = voice.stream()
+    voice._set_expressive(False)  # the stream keeps the setting it started with
+    stream.push_text('One <expression value="sad"/>two. Three four.')
     stream.end_input()
     await _until(lambda: _text_done(fake))
     first_id = fake.ws_received[1]["reply_id"]
     # the server voiced its first two words, then the connection dropped
     voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 2400}]
-    for message in _delivery(1, reply_id=first_id, words=voiced, end=False):
+    for message in delivery(1, reply_id=first_id, words=voiced, end=False):
         await fake.sockets[0].send_json(message)
     await asyncio.sleep(0.02)
     server.hold = False
@@ -1936,20 +1601,11 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     await stream.aclose()
 
 
-async def _voiced_avatar(fake: FakeAtmee, voice: atmee.TTS) -> SimpleNamespace:
-    """A started avatar whose agent speaks with ``voice``."""
-    fake.script("POST", START, 202, STARTED)
-    s = SimpleNamespace(room=FakeRoom(), agent_session=FakeAgentSession(), avatar=fake.avatar())
-    s.agent_session.tts = voice
-    await s.avatar.start(s.agent_session, s.room)
-    return s
-
-
 async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(fake: FakeAtmee) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
     fake.after_start = [_prompt(_blob("talking", 1, 1))]
-    s = await _voiced_avatar(fake, voice)
+    s = await _started_avatar(fake, voice=voice)
     assert s.avatar._voice is voice
     # the voice's speech session opens as soon as it has a face, linked to
     # it: the first reply does not wait for it to be reserved and started
@@ -1958,13 +1614,16 @@ async def test_an_avatar_is_the_face_of_an_atmee_voice_of_its_avatar(fake: FakeA
 
     s.avatar.set_emotion("warm")  # through the voice's session: no render-only one
     stream = voice.stream()
-    stream.push_text("Hi <gesture:waves hello:2> there.")
+    s.avatar.gesture("waves hello", seconds=2)
+    stream.push_text("Hi there.")
     stream.end_input()
     await _until(lambda: server.playing)
     reserved = fake.calls("POST", SPEECH)
     assert len(reserved) == 1 and reserved[0].json["mode"] == "text"
     assert reserved[0].json["avatarSessionId"] == SESSION_ID
     assert {"type": AVATAR_EVENT, "emotion": "warm"} in fake.ws_received
+    s.room.connect()
+    s.room.publish_video()
     await _until(lambda: len(s.room.rpcs) == 1)  # its prompts reach the renderer
 
     # the renderer says when the reply plays, and where it stops
@@ -1989,11 +1648,18 @@ async def test_the_face_follows_the_agents_voice_across_handoffs(
 ) -> None:
     mine, other = fake.voice(), fake.voice(OTHER_AVATAR_ID)
     with caplog.at_level("WARNING"):  # a voice of another avatar: the face only lip-syncs
-        s = await _voiced_avatar(fake, other)
+        s = await _started_avatar(fake, voice=other)
     assert s.avatar._voice is None and "another avatar" in caplog.text
-    s.avatar.set_emotion("warm")  # does nothing: prompts fit only their avatar
-    await asyncio.sleep(0.02)
-    assert not fake.calls("POST", SPEECH)
+    fake.reserve("spch_r", mode="render", avatarSessionId=SESSION_ID)
+    s.avatar.set_emotion("warm")
+    s.avatar.gesture("waves")
+    await _until(lambda: len(fake.ws_received) == 3)
+    [reservation] = fake.calls("POST", SPEECH)
+    assert reservation.json["mode"] == "render" and reservation.json["avatarId"] == AVATAR_ID
+    assert other._avatar is None and fake.ws_received[1:] == [
+        {"type": AVATAR_EVENT, "emotion": "warm"},
+        {"type": AVATAR_EVENT, "gesture": "waves"},
+    ]
 
     avatar, agent_session = s.avatar, s.agent_session
     agent_session.hand_off(mine)  # an agent with its own Atmee voice of this avatar
@@ -2014,7 +1680,7 @@ async def test_the_face_follows_the_agents_voice_across_handoffs(
 async def test_losing_the_face_reserves_no_new_text_session(fake: FakeAtmee) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
-    s = await _voiced_avatar(fake, voice)
+    s = await _started_avatar(fake, voice=voice)
     voice._session().ensure_started()
     await _until(lambda: _text_connected(voice))
     await s.avatar.aclose()  # the face goes; the voice speaks on, on its session
@@ -2069,7 +1735,7 @@ async def test_a_face_that_comes_while_the_prewarm_reserves_is_linked(fake: Fake
     fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
     voice.prewarm()
     await _until(lambda: len(fake.calls("POST", SPEECH)) == 1)
-    s = await _voiced_avatar(fake, voice)
+    s = await _started_avatar(fake, voice=voice)
     assert s.avatar._voice is voice and len(fake.calls("POST", SPEECH)) == 1  # still reserving
     answer.set()
     await _until(lambda: _text_connected(voice, "spch_t"))
@@ -2093,7 +1759,7 @@ async def test_a_session_refused_for_want_of_a_free_session_says_why(
         await _speak(fake.voice(conn_options=FAST), "Hello.")
     assert len(fake.calls("POST", SPEECH)) == 1  # a refusal is not asked again
 
-    s = await _face_avatar(fake)
+    s = await _started_avatar(fake)
     fake.script("POST", SPEECH, 402, full)
     with caplog.at_level("WARNING"):
         s.avatar.set_emotion("sad")
@@ -2107,7 +1773,6 @@ async def test_a_session_refused_for_want_of_a_free_session_says_why(
 
 async def test_a_reply_after_the_session_stopped_fails_instead_of_waiting(fake: FakeAtmee) -> None:
     # the reservation is refused while the stream waits for the LLM's first words
-    FakeSpeechServer(fake)
     fake.script("POST", SPEECH, 403, {"error": "avatar_has_no_voice", "message": "no voice"})
     voice = fake.voice(conn_options=FAST)
     stream = voice.stream()
@@ -2125,8 +1790,7 @@ async def test_failing_sessions_are_tried_again_only_a_few_times(fake: FakeAtmee
     FakeSpeechServer(fake)
     voice = fake.voice(conn_options=FAST)
     full = {"error": "concurrent_session_limit", "message": "Concurrent session limit exceeded"}
-    for _ in range(6):
-        fake.script("POST", SPEECH, 402, full)  # a refusal that passes
+    fake.script("POST", SPEECH, 402, full, times=6)
     for _ in range(6):
         with pytest.raises(APIError):
             await _speak(voice, "Hello.")
@@ -2156,8 +1820,6 @@ async def test_an_unexpected_failure_of_the_session_is_a_connection_error(
 async def test_a_refused_session_is_not_reserved_again_and_its_error_does_not_grow(
     fake: FakeAtmee,
 ) -> None:
-    # a new session would be refused the same way
-    FakeSpeechServer(fake)
     fake.script("POST", SPEECH, 403, {"error": "avatar_has_no_voice", "message": "no voice"})
     voice = fake.voice(conn_options=FAST)
     voice.prewarm()
@@ -2182,8 +1844,6 @@ async def test_a_refused_session_is_not_reserved_again_and_its_error_does_not_gr
 async def test_an_emotion_does_not_reserve_a_session_in_place_of_a_stopped_one(
     fake: FakeAtmee,
 ) -> None:
-    # a reply would: an emotion alone does not use up a retry
-    FakeSpeechServer(fake)
     fake.script("POST", SPEECH, 429, {"error": "rate_limited", "message": "slow down"})
     voice = fake.voice(conn_options=FAST)
     voice.prewarm()
@@ -2218,7 +1878,7 @@ def _deliveries(*, receipts: bool = True) -> SimpleNamespace:
     p = SimpleNamespace(acks=[], cancels=[])
     p.d = Deliveries(p.acks.append, cancel=p.cancels.append)
     p.d.set_receipts(receipts)
-    start, audio = _delivery(1, reply_id="r1", end=False)
+    start, audio = delivery(1, reply_id="r1", end=False)
     p.delivery = p.d.start(start)
     assert p.d.audio(audio) is not None
     p.hand_on = lambda samples=2400: p.d.record_handed_on(p.delivery, samples)

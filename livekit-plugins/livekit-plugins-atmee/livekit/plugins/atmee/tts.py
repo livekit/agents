@@ -29,18 +29,22 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    LanguageCode,
     NotGivenOr,
+    SpeechSteeringOptions,
     get_job_context,
     tts,
     utils,
 )
 from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
+from livekit.agents.tts._provider_format import split_all_markup
 from livekit.agents.voice.io import TimedString
 
 from ._face import (
     EMOTIONS,
     PLAYBACK_ACK,
     PLAYBACK_RATE,
+    SPEECH_MODEL,
     Deliveries,
     Delivery,
     FaceConnection,
@@ -64,25 +68,48 @@ _MAX_REPLY_CHARS = 32000
 # 10 ms of silence for replies with only tags, since the framework expects some audio.
 _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 
-# Tags removed from spoken text: cues (`<emotion:amused>`) and voice directions (`[laughs]`).
+# LiveKit markers are converted before sending text to Atmee. Reconnects and word
+# timings work from the native text the server received.
+_MARKER = re.compile(r"</?(?:expr|expression)\b[^<>]*>")
+# Bound buffering if the model forgets the closing '>'.
+_MAX_MARKER_CHARS = 256
 _TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
-_EMOTION_TAG = re.compile(r"<[ \t]*emotion[ \t]*:[ \t]*([a-z]+)[ \t]*>")
-# how far before a delta an emotion tag may start
-_EMOTION_TAG_TAIL = 64
+_EMOTION_TAG = re.compile(r"<emotion:([a-z]+)>")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 
 
 class TTS(tts.TTS):
     """Atmee text-to-speech in an avatar's voice. Text mode needs a v2 avatar.
 
-    Tags such as ``<emotion:NAME>`` and ``<gesture:WHAT:SECONDS>`` are not spoken; with an
-    :class:`AvatarSession` for the same avatar, they drive its emotions and gestures. Voice
-    directions in square brackets, such as ``[laughs]``, are performed, not spoken. Set
-    ``use_tts_aligned_transcript=True`` on the ``AgentSession`` to keep both out of captions.
+    With an :class:`AvatarSession` for the same avatar, enable ``expressive=True`` on the
+    agent or session to let the LLM direct facial expressions in sync with the words.
+    Use :meth:`AvatarSession.gesture` for gestures.
 
     One speech session voices the whole conversation; it is billed for the speech it
     voices, and ends with the job.
     """
+
+    class Markup(tts.TTS.Markup):
+        supports_streaming = True
+
+        def llm_instructions(self, *, speech_steering: SpeechSteeringOptions | None = None) -> str:
+            return (
+                'Show a change of mood with <expr type="expression" label="EMOTION"/> '
+                "just before the words it applies to. The expression holds until the next change. "
+                f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
+                'For example, <expr type="expression" label="warm"/> Welcome back!'
+            )
+
+        def convert(self, text: str) -> str:
+            def emotion(match: re.Match[str]) -> str:
+                _, tags = split_all_markup(match.group())
+                if tags and tags[0]["type"] == "expression":
+                    label = tags[0]["value"].strip().lower()
+                    if label in EMOTIONS:
+                        return f"<emotion:{label}>"
+                return ""
+
+            return _MARKER.sub(emotion, text)
 
     def __init__(
         self,
@@ -116,7 +143,7 @@ class TTS(tts.TTS):
             num_channels=1,
         )
         self._avatar_id = avatar_id
-        self._language = language if utils.is_given(language) else None
+        self._language = LanguageCode(language) if utils.is_given(language) else None
         self._conn_options = conn_options
         self._api = AtmeeAPI(
             api_key=api_key, api_url=api_url, conn_options=conn_options, session=http_session
@@ -135,7 +162,7 @@ class TTS(tts.TTS):
 
     @property
     def model(self) -> str:
-        return "atmee"
+        return SPEECH_MODEL
 
     @property
     def avatar_id(self) -> str:
@@ -149,6 +176,8 @@ class TTS(tts.TTS):
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> ChunkedStream:
+        if self._expressive:
+            text = self.markup.convert(text)
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
     def prewarm(self) -> None:
@@ -347,9 +376,8 @@ class _TextSession:
             text = text[: _MAX_REPLY_CHARS - before]
         reply.text += text
         self._send_text(reply.reply_id, text)
-        # include emotion tags that began just before this delta
-        tail = max(0, before - _EMOTION_TAG_TAIL)
-        if (emotions := _EMOTION_TAG.findall(reply.text, tail)) and emotions[-1] in EMOTIONS:
+        # Converted markers arrive whole. Restore the last emotion on reconnect.
+        if (emotions := _EMOTION_TAG.findall(text)) and emotions[-1] in EMOTIONS:
             self._connection.emotion = emotions[-1]
 
     def _send_text(self, reply_id: str, text: str) -> None:
@@ -496,6 +524,17 @@ def _text_after(text: str, voiced: str) -> str:
     return ""
 
 
+def _split_pending_marker(text: str) -> tuple[str, str]:
+    """Hold back only a possible partial marker, so ordinary words stream immediately."""
+    start = text.rfind("<", -_MAX_MARKER_CHARS)
+    if start != -1 and ">" not in text[start:]:
+        tail = text[start:]
+        name = tail[1:].removeprefix("/")
+        if "expr".startswith(name) or name.startswith("expr"):
+            return text[:start], tail
+    return text, ""
+
+
 # marks the end of a reply's text
 _END = object()
 
@@ -506,6 +545,7 @@ class SynthesizeStream(tts.SynthesizeStream):
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         super().__init__(tts=tts, conn_options=conn_options)
         self._voice: TTS = tts
+        self._expressive = tts._expressive
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         session = self._voice._session()
@@ -522,13 +562,20 @@ class SynthesizeStream(tts.SynthesizeStream):
         async def read_input() -> None:
             # the framework sends one segment per stream: it drops text after the flush
             got_text = False
+            pending = ""
             async for item in self._input_ch:
                 if isinstance(item, self._FlushSentinel):
                     if got_text:
                         break
                     continue  # an empty segment
                 got_text = True
-                texts.put_nowait(item)
+                if self._expressive:
+                    item, pending = _split_pending_marker(pending + item)
+                    item = self._voice.markup.convert(item)
+                if item:
+                    texts.put_nowait(item)
+            if pending:
+                texts.put_nowait(pending)
             texts.put_nowait(_END)
 
         reader = asyncio.create_task(read_input())

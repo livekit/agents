@@ -51,6 +51,8 @@ class StreamAdapter(TTS[Literal["fallback_activated"]]):
         self._wrapped_tts.on("fallback_activated", self._on_fallback_activated)
 
     class Markup(TTS.Markup):
+        supports_streaming = True
+
         # a pass-through speaks whatever dialect it wraps
         def _provider_key(self) -> str:
             assert isinstance(self._tts, StreamAdapter)

@@ -469,11 +469,15 @@ class AtmeeAPI:
         while True:
             try:
                 status = await self.get_avatar_session(info.session_id)
-            except AtmeeConnectionError:
-                status = {}  # an unreachable API is not a failed start
             except AtmeeException as e:
-                error = e
-                break
+                # A transient outage can outlast the retries of an individual GET.
+                if isinstance(e, AtmeeConnectionError) or (
+                    isinstance(e, AtmeeStatusError) and e.retryable and 500 <= e.status_code < 600
+                ):
+                    status = {}
+                else:
+                    error = e
+                    break
             if status.get("avatarJoinedAt"):
                 info.status = "avatar_joined"
                 return

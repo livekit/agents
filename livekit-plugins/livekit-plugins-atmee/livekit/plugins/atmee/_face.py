@@ -349,9 +349,25 @@ class PromptRelay:
             blob = self._pending.popleft()
             await self._relay(blob)
 
+    async def _wait_for_room(self) -> None:
+        connected = asyncio.Event()
+
+        def on_state_changed(state: int) -> None:
+            if state == rtc.ConnectionState.CONN_CONNECTED:
+                connected.set()
+
+        self._room.on("connection_state_changed", on_state_changed)
+        try:
+            await connected.wait()
+        finally:
+            self._room.off("connection_state_changed", on_state_changed)
+
     async def _renderer_ready(self) -> None:
-        """Wait until a renderer is in the room."""
-        while self._room.isconnected():
+        """Wait for the room connection and the renderer's video track."""
+        while True:
+            if not self._room.isconnected():
+                await self._wait_for_room()
+                continue
             with contextlib.suppress(RuntimeError):  # it left; wait for the next one
                 await utils.wait_for_track_publication(
                     self._room, identity=self._identity, kind=rtc.TrackKind.KIND_VIDEO
@@ -763,7 +779,7 @@ class Deliveries:
         if delivery is None or delivery.reported or delivery.clearing:
             return None
         if event.get("offset_samples") != delivery.received:
-            logger.warning("ignoring out-of-order atmee playback audio")
+            logger.debug("ignoring out-of-order atmee playback audio")
             return None
         try:
             data = base64.b64decode(event.get("delta") or "", validate=True)

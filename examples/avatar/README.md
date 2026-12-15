@@ -33,9 +33,8 @@ Try it in the [LiveKit Playground](https://agents.livekit.io/?example=avatar).
   tool call as the mood of the conversation changes. The **Atmee**
   persona sets a warm face and a wave from app code when it starts.
 - **The avatar's own voice** — the **Atmee (own voice)** persona speaks
-  in the Atmee avatar's voice (`atmee.TTS`, text mode), and the LLM
-  directs the face with `<emotion:…>` and `<gesture:…>` tags that are
-  never spoken. Text mode needs a v2 avatar.
+  in the Atmee avatar's voice (`atmee.TTS`, text mode). Expressive mode lets
+  the LLM change the avatar's facial expression. Text mode needs a v2 avatar.
 - **LiveKit Inference** for STT + LLM (Deepgram Nova-3 + Gemini 3.5
   Flash), Cartesia for TTS, [LemonSlice](https://lemonslice.com),
   [Tavus](https://tavus.io) or [Atmee](https://www.atmee.ai) for the
@@ -56,8 +55,7 @@ You'll need:
 - For the Atmee persona, an Atmee API key exported as `ATMEE_API_KEY`,
   and the avatar to render as `ATMEE_AVATAR_ID` (or `avatar_id` on the
   persona). Create one in the [Atmee studio](https://www.atmee.ai) or with
-  the plugin's
-  [`create_avatar.py`](../../livekit-plugins/livekit-plugins-atmee/examples/create_avatar.py).
+  the [Atmee API](https://www.atmee.ai/docs/api/create-avatar).
 
 Then:
 

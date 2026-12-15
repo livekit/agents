@@ -526,8 +526,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 the LLM prompt so it can emit inline delivery tags (emotion, pacing,
                 non-verbal sounds), which are rendered by the TTS and stripped from the
                 transcript. Pass an :class:`ExpressiveOptions` dict to steer or override
-                the injected instructions. Requires ``livekit.agents.inference.TTS`` with
-                a model that declares a markup dialect; it stays off otherwise.
+                the injected instructions. Requires a TTS that declares a markup
+                dialect and supports conversion on its synthesis path.
                 An ``expressive`` set on the active :class:`Agent` overrides this value.
                 Default ``False``.
             ivr_detection (bool): Whether to detect if the agent is interacting with an IVR system.
