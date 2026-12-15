@@ -63,9 +63,9 @@ _DIGIT_WORD = "|".join(_DIGIT_WORDS)
 
 # "c as in charlie", "c as in cat": the example word must start with the spelled letter, so
 # "I as in myself" is ordinary speech.
-_AS_IN = re.compile(r"\b([A-Za-z]) as in ([A-Za-z-]+)\b[,.]?", re.IGNORECASE)
+_AS_IN = re.compile(r"\b([A-Za-z]) as in ([A-Za-z-]+)\b([,.]?)", re.IGNORECASE)
 # "a as alpha": the "in" dropped by the caller or the transcript.
-_AS_NATO = re.compile(r"\b([A-Za-z]) as (" + _NATO_WORD + r")\b[,.]?", re.IGNORECASE)
+_AS_NATO = re.compile(r"\b([A-Za-z]) as (" + _NATO_WORD + r")\b([,.]?)", re.IGNORECASE)
 # A run of spelling-alphabet words with digits between them: "Zulu Foxtrot Alpha 0 4 Yankee".
 _NATO_RUN = re.compile(
     r"(?:\b(?:" + _NATO_WORD + r"|" + _DIGIT_WORD + r"|\d+)\b[,.]?(?:\s+|$)){3,}",
@@ -88,7 +88,10 @@ def join_spelled_identifiers(text: str, *, case: Literal["lower", "upper"] = "lo
     - Spelling-alphabet words, single letters, digits and joiners join into one run
       ("Alpha Bravo Charlie underscore one two three" becomes "abc_123").
     - A period ends a run unless the run's letters are each followed by one ("J. O. S. E."),
-      so the next sentence stays out of it.
+      so the next sentence stays out of it. In such a run, an "I", "a" or digit word
+      without a period starts the next sentence ("J. O. S. E. I need help").
+    - An "a" before spelling-alphabet or example words is the article ("a Zulu Foxtrot
+      Alpha code"), not a letter of the run.
 
     A run needs three letters or digits, or two with a joiner or two example words. A run
     of only "I" and "a" is English, not a spelling, so "am I a member" is left alone.
@@ -120,10 +123,11 @@ def join_spelled_identifiers(text: str, *, case: Literal["lower", "upper"] = "lo
 
 
 def _letter_for_example(match: re.Match[str]) -> str:
-    letter, example = match.group(1), match.group(2)
+    letter, example, punctuation = match.group(1), match.group(2), match.group(3)
     if example[0].lower() != letter.lower():
         return match.group(0)
-    return letter + _MARK
+    # the punctuation stays, so a period after the example word still ends the sentence
+    return letter + _MARK + punctuation
 
 
 def _nato_letters(match: re.Match[str]) -> str:
@@ -150,10 +154,19 @@ def _single(token: str) -> str | None:
 
 
 def _join_runs(text: str, case: str) -> str:
-    tokens = text.split(" ")
+    # tokens split on any whitespace; only the span of an accepted run is rewritten, so the
+    # spacing around it stays as it was
+    spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    tokens = [text[start:end] for start, end in spans]
     out: list[str] = []
+    pos = 0
     i = 0
     while i < len(tokens):
+        # "a Zulu Foxtrot Alpha code": an "a" before a marked letter is the article
+        if tokens[i] in ("a", "A") and i + 1 < len(tokens) and _MARK in tokens[i + 1]:
+            i += 1
+            continue
+
         parts: list[str] = []
         singles = marked = 0
         joiners = groups = 0
@@ -165,6 +178,12 @@ def _join_runs(text: str, case: str) -> str:
             token = tokens[j]
             core = token.rstrip(",.").replace(_MARK, "").lower()
             single = _single(token)
+            repeats = single is None and core in _REPEATS
+            # the token that carries the punctuation: the repeated letter for "double S."
+            last = j + 1 if repeats and j + 1 < len(tokens) else j
+            if dotted and j > i and not tokens[last].endswith(".") and _ends_sentence(tokens, last):
+                # after "J. O. S. E.", a word without a period starts the next sentence
+                break
             if single is not None:
                 parts.append(single)
                 singles += 1
@@ -174,6 +193,8 @@ def _join_runs(text: str, case: str) -> str:
                 parts.append(letter * _REPEATS[core])
                 singles += _REPEATS[core]
                 j += 1
+                # the repeated letter carries the punctuation ("double S.")
+                token = tokens[j]
             elif parts and core in _JOINERS:
                 parts.append(_JOINERS[core])
                 joiners += 1
@@ -208,9 +229,22 @@ def _join_runs(text: str, case: str) -> str:
             joined = joined.upper() if case == "upper" else joined.lower()
             if tokens[j - 1].endswith("."):
                 joined += "."
+            out.append(text[pos : spans[i][0]])
             out.append(joined)
+            pos = spans[j - 1][1]
             i = j
         else:
-            out.append(tokens[i])
             i += 1
-    return " ".join(out)
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _ends_sentence(tokens: list[str], j: int) -> bool:
+    """Whether the token at j, which has no period but follows "J. O. S. E.", starts the next
+    sentence: it does when it is also a word ("I", "a", "one") and more text follows without a
+    comma. Any other letter is the run's last, its period dropped ("J. O. S. E please")."""
+    token = tokens[j]
+    if _MARK in token or token.endswith(",") or j + 1 == len(tokens):
+        return False
+    core = token.lower()
+    return core in _WORD_LETTERS or core in _DIGIT_WORDS
