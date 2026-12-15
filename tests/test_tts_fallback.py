@@ -1238,7 +1238,10 @@ async def test_sticky_retries_from_primary_when_all_instances_are_unavailable(
         fallback_requests = fallback.requests
         assert adapter.model == "primary"
         assert await _speak(adapter, streamed, primary, fallback) == "primary"
-        assert fallback.requests == fallback_requests
+        await _wait_for_recovery(adapter)
+        # the fallback is not tried; it only gets a recovery probe, and recovers
+        assert fallback.requests == fallback_requests + 1
+        assert adapter._status[1].available
     finally:
         await adapter.aclose()
 
@@ -1318,7 +1321,10 @@ async def test_sticky_success_overrides_concurrent_failed_attempt(
         assert adapter.provider == "fallback-provider"
 
         assert await _speak(adapter, newer_streamed, primary, fallback) == "fallback"
-        assert primary.requests == 4
+        # when the older request ends, the primary is still down and untried, so it is probed;
+        # each path keeps its own probe slot, so only a probe on the other path is new
+        extra_probe = older_streamed != newer_streamed and not primary_recovers_first
+        assert primary.requests == 4 + extra_probe
         assert fallback.requests == 5
     finally:
         fallback_finish.set()
@@ -1534,4 +1540,54 @@ async def test_sticky_failure_while_recovery_probe_runs_marks_unavailable(stream
         ]
     finally:
         probe_finish.set()
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_probes_unavailable_primary_it_does_not_try(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    # the primary's first request and its first recovery probe fail; then it is back
+    primary = _ScriptedTTS("primary", [down, down])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert not adapter._status[0].available
+        assert primary.requests == 2
+
+        # the sticky fallback serves without reaching the primary; the primary is still probed
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+        assert adapter._status[0].available
+        assert [available for name, available in events if name == "primary"] == [False, True]
+
+        # and requests stay on the fallback
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        assert primary.requests == 3
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_failure_tries_primary_recovered_while_not_tried(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down, down])
+    middle = _ScriptedTTS("middle", ["ok", "ok", down])
+    last = _ScriptedTTS("last", [])
+    instances = (primary, middle, last)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    try:
+        assert await _speak(adapter, streamed, *instances) == "middle"
+        await _wait_for_recovery(adapter)
+        assert await _speak(adapter, streamed, *instances) == "middle"
+        await _wait_for_recovery(adapter)
+
+        # the sticky instance fails: the remaining instances are tried in the given order, and
+        # the primary, which recovered while the middle one served, comes before the last
+        assert await _speak(adapter, streamed, *instances) == "primary"
+        assert last.requests == 0
+    finally:
         await adapter.aclose()

@@ -164,6 +164,16 @@ class FallbackAdapter(
             order.insert(0, selected)
         return order
 
+    def _untried_unavailable(self, order: list[int], served: int) -> list[TTS]:
+        """The unavailable instances a request never reached because ``order[served]`` served
+        it. Without ``sticky`` these come after the serving instance and are left alone; with
+        it, a recovered higher-priority instance would otherwise never be probed."""
+        if not self._sticky:
+            return []
+        return [
+            self._tts_instances[i] for i in order[served + 1 :] if not self._status[i].available
+        ]
+
     def _next_instance(self) -> TTS:
         """The first available instance in request order, or the primary if all are down
         (they are then all retried, primary first). Without ``sticky``, a failed instance's
@@ -373,7 +383,8 @@ class FallbackChunkedStream(ChunkedStream):
             mime_type="audio/pcm",
         )
 
-        for i in self._tts._tts_order():
+        order = self._tts._tts_order()
+        for pos, i in enumerate(order):
             tts = self._tts._tts_instances[i]
             tts_status = self._tts._status[i]
             if tts_status.available or all_failed:
@@ -407,6 +418,8 @@ class FallbackChunkedStream(ChunkedStream):
 
                     self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                     _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
+                    for untried in self._tts._untried_unavailable(order, pos):
+                        self._try_recovery(untried)
                     return
                 except Exception:  # exceptions already logged inside _try_synthesize
                     tts_status.selection_id = 0
@@ -424,6 +437,8 @@ class FallbackChunkedStream(ChunkedStream):
                         )
                         # the caller heard this instance's audio: it served, partially
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
+                        for untried in self._tts._untried_unavailable(order, pos):
+                            self._try_recovery(untried)
                         return
                 finally:
                     tts_status.serving -= 1
@@ -570,7 +585,8 @@ class FallbackSynthesizeStream(SynthesizeStream):
         pending_recovery: list[TTS] = []
 
         try:
-            for i in self._fallback_adapter._tts_order():
+            order = self._fallback_adapter._tts_order()
+            for pos, i in enumerate(order):
                 tts = self._fallback_adapter._tts_instances[i]
                 tts_status = self._fallback_adapter._status[i]
                 if tts_status.available or all_failed:
@@ -624,6 +640,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
                         self._fallback_adapter._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
+                        pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
                         return
                     except Exception:
                         tts_status.selection_id = 0
@@ -642,6 +659,9 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             # the caller heard this instance's audio: it served, partially
                             _record_fallback_served(
                                 tts, i, self._tts_request_span, self._caller_span
+                            )
+                            pending_recovery += self._fallback_adapter._untried_unavailable(
+                                order, pos
                             )
                             return
                     finally:
