@@ -973,11 +973,13 @@ async def test_realtime_agent_history_is_not_typed_input_at_start_or_after_a_han
     ws1, ws2 = _FakeWS(_CREATED), _FakeWS(_CREATED)
     http_session = MagicMock(spec=aiohttp.ClientSession)
     http_session.ws_connect = AsyncMock(side_effect=[ws1, ws2])
+
+    def wrap(model: vlmrun.RealtimeModel) -> llm.RealtimeModel:
+        # the fallback adapter seeds its sessions through update_chat_ctx, not _update_session
+        return llm.RealtimeModelFallbackAdapter([model]) if fallback else model
+
     model = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session)
-    # the fallback adapter seeds its first session through update_chat_ctx, not _update_session
-    session: AgentSession = AgentSession(
-        llm=llm.RealtimeModelFallbackAdapter([model]) if fallback else model
-    )
+    session: AgentSession = AgentSession(llm=wrap(model))
 
     def vlmrun_session() -> Any:
         rt = session._activity.realtime_llm_session if session._activity else None
@@ -990,13 +992,23 @@ async def test_realtime_agent_history_is_not_typed_input_at_start_or_after_a_han
         assert first.chat_ctx.items[-1].text_content == "Blue.", "the history is recorded"
         assert first._user_text is None, "the history at start is not typed input"
 
+        # a handoff to the same llm reuses its session, so the new agent gets its own model
+        model2 = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session)
         session.update_agent(
-            Agent(instructions="Answer briefly.", chat_ctx=session.current_agent.chat_ctx)
+            Agent(
+                instructions="Answer briefly.",
+                llm=wrap(model2),
+                chat_ctx=session.current_agent.chat_ctx,
+            )
         )
         assert session._update_activity_atask is not None
         await asyncio.wait_for(session._update_activity_atask, 1)
         second = vlmrun_session()
         assert isinstance(second, vlmrun.RealtimeSession)
+        assert second is not first, "the handoff opened a new session"
+        await _until(lambda: second._ws is not None)
+        assert second._ws is ws2, "the new session has its own connection"
+        assert http_session.ws_connect.call_count == 2
         texts = [item.text_content for item in second.chat_ctx.items if item.type == "message"]
         assert "What color was the plate?" in texts, "the new session holds the history"
         assert second._user_text is None, "the history after a handoff is not typed input"
