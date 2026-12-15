@@ -69,7 +69,6 @@ def __getattr__(name: str) -> Any:
         except ImportError as error:
             raise ImportError(
                 f"murf.{name} requires Murf background voice cancellation. Install it with "
-                '`pip install "livekit-agents[murf-bvc]"` or '
                 '`pip install "livekit-plugins-murf[bvc]"` (Linux glibc 2.28+ or macOS).'
             ) from error
         value = getattr(module, _BVC_EXPORTS[name])
