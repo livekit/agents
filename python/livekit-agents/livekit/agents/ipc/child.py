@@ -26,7 +26,7 @@ from livekit import rtc
 
 from .. import _core, telemetry
 from .._generated.cli import LogLevel, LogStyle
-from .._generated.telemetry import TelemetryJob
+from .._generated.telemetry import JobAttributes
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
 from ..job import (
@@ -159,7 +159,7 @@ class _JobProc:
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
         attribution = dataclasses.replace(
             telemetry._job_context(),
-            job=TelemetryJob(
+            job=JobAttributes(
                 job_id=info.job.id,
                 room_id=info.job.room.sid or None,
                 room_name=info.job.room.name or None,

@@ -120,7 +120,7 @@ pub(crate) fn received(rx: &mut mpsc::UnboundedReceiver<Received>) -> Vec<Receiv
 pub(crate) fn process() -> ProcessIdentity {
     ProcessIdentity {
         sdk_name: SdkName::Python,
-        fields: lk_agents_abi::telemetry::host::TelemetryProcess {
+        fields: lk_agents_abi::telemetry::host::ProcessAttributes {
             sdk_version: "2.0.0".into(),
             cloud_agent_id: Some("CA_agent".into()),
             ..Default::default()
@@ -147,7 +147,7 @@ pub(crate) fn key(job: &str) -> JobKey {
 
 pub(crate) fn identity(job: &str) -> TelemetryContext {
     TelemetryContext::voice(
-        Some(lk_agents_abi::telemetry::host::TelemetryJob {
+        Some(lk_agents_abi::telemetry::host::JobAttributes {
             job_id: key(job),
             room_id: Some(format!("RM_{job}")),
             room_name: Some("private-room".into()),

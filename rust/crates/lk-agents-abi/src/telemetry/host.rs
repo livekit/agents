@@ -6,7 +6,7 @@ use super::record::{JobKey, SpanContext, SpanKind};
 
 #[crate::host(record(module = "telemetry", extract))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct TelemetryProcess {
+pub struct ProcessAttributes {
     pub sdk_version: String,
     #[host(default = None)]
     pub agent_version: Option<String>,
@@ -20,7 +20,7 @@ pub struct TelemetryProcess {
 
 #[crate::host(record(module = "telemetry", extract))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TelemetryJob {
+pub struct JobAttributes {
     pub job_id: JobKey,
     #[host(default = None)]
     pub room_id: Option<String>,
@@ -35,9 +35,9 @@ pub struct TelemetryJob {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TelemetryContext {
     #[host(default = None)]
-    pub process: Option<TelemetryProcess>,
+    pub process: Option<ProcessAttributes>,
     #[host(default = None)]
-    pub job: Option<TelemetryJob>,
+    pub job: Option<JobAttributes>,
     /// The thread returned by storage, never a requested ID.
     #[host(default = None)]
     pub thread: Option<String>,
@@ -134,7 +134,7 @@ pub trait Telemetry {
     /// are opted out of. Later calls do nothing.
     #[host(function)]
     fn _core_telemetry_install(
-        fields: TelemetryProcess,
+        fields: ProcessAttributes,
         #[host(kw, default = None)] python_version: Option<String>,
     );
 

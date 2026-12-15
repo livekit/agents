@@ -17,11 +17,11 @@ from .telemetry import (
     EndedSpan,
     EvaluationRecord,
     Outcome,
+    ProcessAttributes,
     ReportTag,
     SessionReport,
     SpanContext,
     TelemetryContext,
-    TelemetryProcess,
 )
 
 class TelemetrySpan:
@@ -60,7 +60,11 @@ class TelemetrySpan:
     def end(self, end_time: int | None = None) -> None:
         """Ends the span; later calls do nothing."""
 
-def _core_telemetry_install(fields: TelemetryProcess, *, python_version: str | None = None) -> None:
+def _core_telemetry_install(
+    fields: ProcessAttributes,
+    *,
+    python_version: str | None = None,
+) -> None:
     """Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
     the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
     are opted out of. Later calls do nothing.
