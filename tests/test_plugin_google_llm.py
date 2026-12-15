@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.genai import types
 
-from livekit.agents import llm
+from livekit.agents import APIStatusError, llm
 from livekit.agents.llm import ChatContext, function_tool
 from livekit.agents.types import APIConnectOptions
 from livekit.plugins.google.llm import LLM, LONG_DECODE_HTTP_TIMEOUT_MS, LLMStream
@@ -159,6 +159,51 @@ class TestParsePartFunctionCall:
         chunk = llm_stream._parse_part("test-id", part)
 
         assert chunk is None
+
+
+def _sse_llm(monkeypatch: pytest.MonkeyPatch, *parts: str) -> LLM:
+    httpx = pytest.importorskip("httpx")
+    body = "".join(
+        f'data: {{"candidates":[{{"content":{{"role":"model","parts":[{p}]}}}}]}}\n\n'
+        for p in parts
+    )
+
+    async def handle_async_request(self, request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=body.encode()
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request)
+    transport = {"transport": httpx.AsyncHTTPTransport()}
+    return LLM(api_key="test", http_options=types.HttpOptions(async_client_args=transport))
+
+
+def _user_ctx() -> ChatContext:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="hi")
+    return chat_ctx
+
+
+@pytest.mark.asyncio
+async def test_text_reply_keeps_thought_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _sse_llm(monkeypatch, '{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}')
+
+    async with model.chat(chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)) as s:
+        response = await s.collect()
+
+    assert response.text == "hello"
+    assert response.extra == {"google": {"thought_signature": "c2ln"}}
+
+
+@pytest.mark.asyncio
+async def test_thought_signature_alone_is_not_a_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _sse_llm(monkeypatch, '{"text":"","thoughtSignature":"c2ln"}')
+
+    with pytest.raises(APIStatusError, match="no response generated"):
+        async with model.chat(
+            chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)
+        ) as s:
+            await s.collect()
 
 
 class TestCachedContentOption:
