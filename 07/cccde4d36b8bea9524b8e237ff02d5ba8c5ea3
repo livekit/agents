@@ -1,0 +1,22 @@
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/beta/gemini_stt.py
+  s_f265da2436c5c7::t_c73fa81b7db3b9 983-984
+  s_f265da2436c5c7::t_7c6e020dec3486 387-388,953-954,957,960-963,965,967,970-975,977-978,980-982,985-990,993-995,1005-1015
+tests/test_plugin_google_gemini_stt.py
+  s_f265da2436c5c7::t_c73fa81b7db3b9 473,477-482,485-489,503,506-507,519-520,522,526,535,556-559,570,574,584,587,598-601,655
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "07cccde4d36b8bea9524b8e237ff02d5ba8c5ea3",
+  "prompts": {},
+  "sessions": {
+    "s_f265da2436c5c7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a264af-7436-74c3-8931-926e58de7604",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

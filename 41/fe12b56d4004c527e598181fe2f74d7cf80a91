@@ -1,0 +1,25 @@
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/beta/gemini_stt.py
+  s_f265da2436c5c7::t_46746339033ebd 41,343,384-388,412-424,447,739,867,953-962,964-1042,1097-1099
+  s_f265da2436c5c7::t_3cc18d5aef56c8 1100
+tests/test_plugin_google_gemini_stt.py
+  s_f265da2436c5c7::t_f26ac2ee787880 12,432,435-444,446,457-482,492-507,511,513-515,518-523,526-531,539,541-542,548,550-552,554,560-561,572-573,586,595-596,599-615,619-630,633,637,650,654,656
+  s_f265da2436c5c7::t_781e02bb753a2f 448-450,534-538,580-585
+  s_f265da2436c5c7::t_46746339033ebd 483-489,508-510,543-545,547,555-559,562-571,587-594,634-636
+  s_f265da2436c5c7::t_215b41d435f28f 445,447,451-456,517,524-525,532-533,574-579,616-618
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "41fe12b56d4004c527e598181fe2f74d7cf80a91",
+  "prompts": {},
+  "sessions": {
+    "s_f265da2436c5c7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a264af-7436-74c3-8931-926e58de7604",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
