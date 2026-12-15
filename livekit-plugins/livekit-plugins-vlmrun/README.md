@@ -46,10 +46,10 @@ await session.start(
 - Replies are text, so the session needs a TTS to speak them.
 - Turns are detected by the session (VAD or a turn detector).
 - Audio is off by default, so the model does not hear the user: a reply answers the agent's
-  instructions and the user's latest typed message, not their speech. The session's VAD ends
-  the user's turn, so replies need no STT. An STT is optional: a reply then waits until it
-  hears words, and it emits the user's transcript, but the framework does not pass that
-  transcript to a realtime model.
+  instructions and the user's latest typed message, not their speech. The session ends the
+  user's turn from its VAD and turn detector, so replies need no STT. An STT is optional: a
+  reply then waits until it hears words, and it emits the user's transcript, but the framework
+  does not pass that transcript to a realtime model.
 - `vlmrun.RealtimeModel(audio_input=True)` sends the room's audio to the model, which
   transcribes the user (no STT needed). `transcript_context` (default 15 s) sets how much of
   the transcript a frame is read with.

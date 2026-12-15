@@ -161,9 +161,10 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
     Audio is off by default: the model does not hear the room, so a reply answers the
-    instructions and the user's latest typed message, not their speech. The session's VAD ends
-    the user's turn, so replies need no STT. With an STT, a reply waits until it hears words,
-    but the framework does not pass its transcript to a realtime model. With
+    instructions and the user's latest typed message, not their speech. The session ends the
+    user's turn from its VAD and turn detector, so replies need no STT. With an STT, a reply
+    waits until it hears words, but the framework does not pass its transcript to a realtime
+    model. With
     ``audio_input=True``, ``google/gemma4-e2b-it:realtime`` (the default) also hears the room's
     audio: it transcribes the user, no STT is needed, and each frame is read with the last
     ``transcript_context`` seconds of the transcript. A model that reads frames only (such as
