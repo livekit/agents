@@ -1621,3 +1621,40 @@ async def test_sticky_probes_unavailable_primary_after_interrupted_reply(streame
     finally:
         finish.set()
         await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_keeps_instance_that_spoke_before_close_after_all_failed(
+    streamed: bool,
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 10)
+    fallback = _ScriptedTTS("fallback", [down, down])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    finish = asyncio.Event()
+    try:
+        # both instances and their recovery probes fail
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        await _wait_for_recovery(adapter)
+        assert all(not status.available for status in adapter._status)
+
+        # all are retried, primary first; the fallback speaks, then the caller closes the reply
+        fallback.finish = finish
+        async with _request(adapter, streamed) as stream:
+            assert await _first_audio(stream, primary, fallback) == "fallback"
+        fallback.finish = None
+        await _wait_for_recovery(adapter)
+
+        # the fallback that spoke stays the sticky choice; the primary is not tried first
+        assert adapter._status[1].available
+        assert [available for name, available in events if name == "fallback"] == [False, True]
+        assert adapter.model == "fallback"
+        primary_requests = primary.requests
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == primary_requests + 1  # its recovery probe only
+    finally:
+        finish.set()
+        await adapter.aclose()

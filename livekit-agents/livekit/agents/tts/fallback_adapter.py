@@ -426,6 +426,11 @@ class FallbackChunkedStream(ChunkedStream):
                         self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
                         return
+                    except asyncio.CancelledError:
+                        # closed by the caller (barge-in): an instance that already spoke worked
+                        if output_emitter.pushed_duration() > 0.0:
+                            self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
+                        raise
                     except Exception:  # exceptions already logged inside _try_synthesize
                         tts_status.selection_id = 0
                         if tts_status.available:
@@ -652,6 +657,13 @@ class FallbackSynthesizeStream(SynthesizeStream):
                         self._fallback_adapter._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
                         return
+                    except asyncio.CancelledError:
+                        # closed by the caller (barge-in): an instance that already spoke worked
+                        if output_emitter.pushed_duration() > 0.0:
+                            self._fallback_adapter._on_attempt_succeeded(
+                                tts, tts_status, attempt_id
+                            )
+                        raise
                     except Exception:
                         tts_status.selection_id = 0
                         if tts_status.available:
