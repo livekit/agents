@@ -717,6 +717,22 @@ async def test_gemini_4_live_ignores_blocking_update_above_minimal_thinking(
         assert len(warnings) == 2
 
 
+@pytest.mark.parametrize(
+    "update",
+    [{"voice": "Kore"}, {"temperature": 0.2}, {"tool_behavior": types.Behavior.BLOCKING}],
+)
+async def test_a_model_options_update_reconnects_its_sessions(
+    monkeypatch: pytest.MonkeyPatch, update: dict[str, object]
+) -> None:
+    """The connection holds these options, so a session takes them only by reconnecting."""
+    async with _make_session(monkeypatch, tool_behavior=types.Behavior.NON_BLOCKING) as session:
+        session._realtime_model.update_options(**update)  # type: ignore[arg-type]
+
+        ((name, value),) = update.items()
+        assert getattr(session._opts, name) == value
+        assert session._session_should_close.is_set()
+
+
 @pytest.mark.parametrize("vertexai", [False, True])
 def test_function_response_scheduling_only_for_gemini_api(vertexai: bool) -> None:
     """Vertex AI rejects `scheduling`, so it is set only for the Gemini API."""
