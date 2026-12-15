@@ -727,7 +727,8 @@ async def test_realtime_frame_errors_end_the_reply_and_session_errors_do_not() -
 async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
     audio_input: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    ws = _FakeWS(_CREATED if audio_input else {**_CREATED, "audio": None})
+    # the gateway reads audio in a session.create without `audio`; none is sent
+    ws = _FakeWS(_CREATED)
     http_session = MagicMock(spec=aiohttp.ClientSession)
     http_session.ws_connect = AsyncMock(return_value=ws)
     kwargs = {"audio_input": True} if audio_input else {}
@@ -751,7 +752,7 @@ async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
         if audio_input:
             assert create["audio"] == {"sample_rate": 16000, "context_s": 15.0}
         else:
-            assert create["audio"] is False, "left out, the gateway would read audio"
+            assert "audio" not in create, "`audio: false` would refuse session.update"
         assert model.capabilities.user_transcription is audio_input
         assert model.capabilities.mutable_instructions, "session.update works without audio"
         assert not model.capabilities.audio_output, "replies are text, for a TTS"
@@ -765,27 +766,33 @@ async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
 
 
 @pytest.mark.parametrize("audio_input", [False, True])
-async def test_realtime_frames_only_model_reopens_without_audio(
+async def test_realtime_frames_only_model_is_opened_without_audio(
     audio_input: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # the gateway refuses `audio: false` from such a model as it does audio settings
-    refused = _FakeWS()
-    refused.push_error(
-        1008,
-        error_type="invalid_request_error",
-        message="geopavlakos/hamer reads frames only: it takes no input or audio",
-    )
     opened = _FakeWS({**_CREATED, "audio": None})
-    sess, http = _realtime(refused, opened, model="geopavlakos/hamer", audio_input=audio_input)
+    sockets = [opened]
+    if audio_input:
+        refused = _FakeWS()
+        refused.push_error(
+            1008,
+            error_type="invalid_request_error",
+            message="geopavlakos/hamer reads frames only: it takes no input or audio",
+        )
+        sockets.insert(0, refused)
+    sess, http = _realtime(*sockets, model="geopavlakos/hamer", audio_input=audio_input)
     errors: list[llm.RealtimeModelError] = []
     sess.on("error", errors.append)
     try:
         await _until(lambda: sess._connected.is_set())
-        assert "audio" in refused.sent[0] and "audio" not in opened.sent[0]
+        if audio_input:
+            assert "audio" in sockets[0].sent[0], "asked for audio, refused, reopened without"
+        assert "audio" not in opened.sent[0]
         assert ("give the AgentSession an STT" in caplog.text) is audio_input
         assert not errors, "falling back to frames is not an error"
         assert not sess.realtime_model.capabilities.user_transcription
-        assert not sess.realtime_model.capabilities.mutable_instructions
+        assert not sess.realtime_model.capabilities.mutable_instructions, (
+            "session.created without `audio` marks a model that takes no session.update"
+        )
         sess.push_audio(rtc.AudioFrame(b"\x01\x00" * 1600, 16000, 1, 1600))
         await asyncio.sleep(0)
         assert len(opened.sent) == 1, "no audio goes to a model that reads frames only"

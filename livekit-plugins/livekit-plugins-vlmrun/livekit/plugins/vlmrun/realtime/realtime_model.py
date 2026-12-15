@@ -694,8 +694,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         url, bearer = (self._fallback or api_url), api_key
         self._fallback = None
         on_edge = False
-        # None leaves `audio` out of session.create, for a model that reads frames only
-        audio: bool | None = None if self._model._frames_only else self._model._audio_input
+        # with audio off, `audio` is left out rather than sent as false: the gateway refuses
+        # session.update in an `audio: false` session. No audio is sent, and without context_s
+        # frames are read without a transcript
+        audio = self._model._hears_audio
         # the prompt the session opens with, so instructions changed while it opens are sent
         # as session.update with the next reply
         prompt = self._instructions
@@ -741,12 +743,12 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             except (_Refused, _Retry) as e:
                 await ws.close()
                 if (
-                    audio is not None
+                    audio
                     and isinstance(e, _Refused)
                     and e.error_type == "invalid_request_error"
                     and _FRAMES_ONLY_REFUSAL in e.message
                 ):
-                    audio = None
+                    audio = False
                     url, bearer, on_edge = api_url, api_key, False
                     continue
                 if on_edge:
@@ -768,7 +770,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
 
         self._fallback = None
         self._report_connection_acquired(time.perf_counter() - t0)
-        if audio is None or (audio and created.get("audio") is None):
+        if created.get("audio") is None:
             self._model._mark_frames_only()
         self._audio = self._model._hears_audio
         self._max_frame_bytes = int(created.get("max_frame_bytes") or self._max_frame_bytes)
@@ -800,7 +802,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             await utils.aio.cancel_and_wait(writer)
             await ws.close()
 
-    def _session_create(self, *, audio: bool | None, prompt: str) -> dict[str, Any]:
+    def _session_create(self, *, audio: bool, prompt: str) -> dict[str, Any]:
         create: dict[str, Any] = {
             "type": "session.create",
             "version": API_VERSION,
@@ -815,9 +817,6 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             if self._opts.transcript_context is not None:
                 settings["context_s"] = self._opts.transcript_context
             create["audio"] = settings
-        elif audio is False:
-            # left out, the gateway reads the audio with its defaults
-            create["audio"] = False
         return create
 
     async def _await_created(self, ws: aiohttp.ClientWebSocketResponse) -> dict[str, Any]:
