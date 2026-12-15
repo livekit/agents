@@ -703,8 +703,8 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._fallback = None
         on_edge = False
         # with audio off, `audio` is left out rather than sent as false: the gateway refuses
-        # session.update in an `audio: false` session. No audio is sent, and without context_s
-        # frames are read without a transcript
+        # session.update in an `audio: false` session. The session is still an audio session;
+        # nothing is transcribed only because the plugin sends no audio
         audio = self._model._hears_audio
         # the prompt the session opens with, so instructions changed while it opens are sent
         # as session.update with the next reply
@@ -718,10 +718,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                         headers=client_headers(bearer),
                         max_msg_size=0,
                         heartbeat=_HEARTBEAT,
-                        # with permessage-deflate, aiohttp compresses a large frame in an
-                        # executor before writing it, so a cancel there loses a frame the reply
-                        # was already counted for. Uncompressed, send_bytes writes before its
-                        # first await; JPEG does not compress anyway
+                        # aiohttp's default, pinned: it keeps sends uncompressed, so send_bytes
+                        # writes the frame before its first await and a cancel cannot lose a
+                        # frame the reply was already counted for. JPEG does not compress anyway
                         compress=0,
                     ),
                     self._model._conn_options.timeout,
