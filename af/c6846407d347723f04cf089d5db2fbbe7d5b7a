@@ -1,0 +1,25 @@
+tests/host/test_recording.py
+  s_541a982c71f3f5::t_43d8b6466d0952 6,13,26-56,77,115-117,119-120,122,126,132-151,156-173,176-178,180
+  s_541a982c71f3f5::t_f2e0bc050fd2c6 131,152-155
+  s_541a982c71f3f5::t_ef3c71485a388b 174-175,179,181-182
+docs/telemetry.md
+  s_541a982c71f3f5::t_34e6cb9f3a9258 135-138
+rust/crates/lk-agents-runtime/src/a2a/recording.rs
+  s_541a982c71f3f5::t_abd2df4cea427e 2,29,52-54,124,138,177,181-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "afc6846407d347723f04cf089d5db2fbbe7d5b7a",
+  "prompts": {},
+  "sessions": {
+    "s_541a982c71f3f5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27744-9de0-7172-a5c1-2af0abf4ae1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
