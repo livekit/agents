@@ -1565,6 +1565,46 @@ async def test_realtime_reply_closed_during_its_send_is_not_logged_as_a_failure(
 
 
 @pytest.mark.virtual_time
+async def test_realtime_clear_audio_drops_queued_audio_and_pending_speech() -> None:
+    # AgentSession.clear_user_turn() discards the turn at the model too
+    ws = _StalledWS(_CREATED)
+    sess, _ = _realtime(ws)
+    transcripts: list[llm.InputTranscriptionCompleted] = []
+    sess.on("input_audio_transcription_completed", transcripts.append)
+
+    def speech(item_id: int, text: str, **extra: Any) -> dict[str, Any]:
+        piece = {"segment_id": 1, "start_ts": 0.0, "text": text, **extra}
+        return {
+            "type": "realtime.delta.v1alpha",
+            "item_id": item_id,
+            "content": {"object": "aud.transcribe.segments", "items": [piece]},
+        }
+
+    try:
+        await _until(lambda: sess._connected.is_set())
+        ws.stalled = True
+        for _ in range(5):
+            sess.push_audio(_speech_100ms())
+        ws.push(speech(1, "never mind"))
+        await _until(lambda: transcripts)
+        sess.commit_audio()
+        sess.clear_audio()
+        ws.stalled = False
+        ws.release.set()
+        ws.push(speech(1, " that", end_ts=1.0))
+        ws.push(speech(2, "new question", end_ts=2.0))
+        await _until(lambda: any(t.transcript == "new question" for t in transcripts))
+        await asyncio.sleep(3)
+        assert len(_appended(ws)) == 1, "only the chunk already being written goes out"
+        assert [(t.transcript, t.is_final) for t in transcripts] == [
+            ("never mind", False),
+            ("new question", True),
+        ], "the cleared speech is not finalized, by the timer or by its later pieces"
+    finally:
+        await sess.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_realtime_stalled_socket_fails_the_reply_at_10_s_and_bounds_audio() -> None:
     ws = _StalledWS(_CREATED)
     sess, http = _realtime(ws)

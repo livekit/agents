@@ -326,6 +326,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._opened_at: float | None = None
         self._replies: dict[int, _Reply] = {}
         self._speech: dict[int, _Speech] = {}
+        self._discarded_speech: set[int] = set()
         self._reply_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
         self._main_atask = asyncio.create_task(self._main_task(), name="vlmrun.RealtimeSession")
@@ -419,6 +420,16 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
     def clear_audio(self) -> None:
         self._bstream.clear()
         self._held_audio.clear()
+        if self._audio_q is not None:
+            while not self._audio_q.empty():
+                self._audio_q.get_nowait()
+        # speech still being transcribed is dropped, and so are its later pieces. Audio already
+        # sent stays in the gateway's transcript context: the protocol cannot remove it
+        for key, speech in self._speech.items():
+            if speech.finalize_handle is not None:
+                speech.finalize_handle.cancel()
+            self._discarded_speech.add(key)
+        self._speech.clear()
 
     def interrupt(self) -> None:
         # the gateway still finishes the read, so the reply keeps its slot until it answers
@@ -900,6 +911,10 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         key = int(event.get("item_id", 0))
         speech: _Speech | None = None
         for piece in content.get("items") or []:
+            if key in self._discarded_speech:
+                if piece.get("end_ts") is not None:
+                    self._discarded_speech.discard(key)
+                continue
             speech = self._speech.get(key)
             if speech is None:
                 speech = self._speech[key] = _Speech(item_id=utils.shortuuid("vlmrun-speech-"))
@@ -944,6 +959,7 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         # item ids start over in the next session
         for speech in list(self._speech.values()):
             self._finalize_speech(speech)
+        self._discarded_speech.clear()
 
     def _flush_audio(self) -> None:
         for chunk in self._bstream.flush():
