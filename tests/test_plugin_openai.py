@@ -625,10 +625,14 @@ def test_with_vlmrun_lists_the_gateway_chat_models() -> None:
     ]
 
 
-def test_with_vlmrun_requires_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_with_vlmrun_requires_a_key_only_without_a_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    import openai
+
     monkeypatch.delenv("VLMRUN_API_KEY", raising=False)
     with pytest.raises(ValueError, match="VLMRUN_API_KEY"):
         LLM.with_vlmrun()
+    client = openai.AsyncClient(api_key="vlm-own", base_url="https://gateway.vlm.run/openai")
+    assert LLM.with_vlmrun(client=client)._client is client
 
 
 async def test_with_vlmrun_greeting_gets_a_placeholder_user_turn(

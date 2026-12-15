@@ -1068,17 +1068,6 @@ class LLM(llm.LLM):
         For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.RealtimeModel``.
         """
 
-        for name, value in (("temperature", temperature), ("top_p", top_p)):
-            if is_given(value) and name in _VLMRUN_UNSUPPORTED_SAMPLING.get(model, ()):
-                raise ValueError(f"VLM Run model {model!r} does not accept {name!r}")
-
-        api_key = api_key or os.environ.get("VLMRUN_API_KEY")
-        if not api_key:
-            raise ValueError(
-                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY "
-                "environment variable"
-            )
-
         return _VLMRunLLM(
             model=model,
             api_key=api_key,
@@ -1090,8 +1079,6 @@ class LLM(llm.LLM):
             tool_choice=tool_choice,
             max_completion_tokens=max_completion_tokens,
             extra_body=extra_body,
-            extra_headers={"X-VLMRun-Client": f"livekit-agents/{__version__}"},
-            _strict_tool_schema=False,
         )
 
     def chat(
@@ -1280,6 +1267,48 @@ class _VLMRunLLM(LLM):
     the anthropic and aws formats do. The gateway also rejects the ``developer`` role, so it is
     sent as ``system``.
     """
+
+    def __init__(
+        self,
+        *,
+        model: str | VLMRunChatModels,
+        api_key: str | None = None,
+        base_url: str = "https://gateway.vlm.run/openai",
+        client: openai.AsyncClient | None = None,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        max_retries: NotGivenOr[int] = NOT_GIVEN,
+    ) -> None:
+        for name, value in (("temperature", temperature), ("top_p", top_p)):
+            if is_given(value) and name in _VLMRUN_UNSUPPORTED_SAMPLING.get(model, ()):
+                raise ValueError(f"VLM Run model {model!r} does not accept {name!r}")
+
+        api_key = api_key or os.environ.get("VLMRUN_API_KEY")
+        if client is None and not api_key:
+            raise ValueError(
+                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY "
+                "environment variable"
+            )
+
+        super().__init__(
+            model=model,
+            api_key=api_key or NOT_GIVEN,
+            base_url=base_url,
+            client=client,
+            temperature=temperature,
+            top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            max_completion_tokens=max_completion_tokens,
+            max_retries=max_retries,
+            extra_body=extra_body,
+            extra_headers={"X-VLMRun-Client": f"livekit-agents/{__version__}"},
+            _strict_tool_schema=False,
+        )
 
     def chat(
         self,
