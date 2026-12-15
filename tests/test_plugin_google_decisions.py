@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 from google import genai
+from google.auth.credentials import AnonymousCredentials
 from google.genai import types
 
 from livekit.agents import APIError, APIStatusError
@@ -249,3 +250,23 @@ def test_a_missing_api_key_fails_at_construction(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(ValueError, match="GOOGLE_API_KEY"):
         DecisionModel()
+
+
+def test_a_vertex_ai_client_fails_at_construction() -> None:
+    vertex = genai.Client(
+        vertexai=True,
+        project="example-project",
+        location="us-central1",
+        credentials=AnonymousCredentials(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(TypeError, match="Gemini Developer API client"):
+        DecisionModel(client=vertex)
+
+
+@pytest.mark.parametrize("variable", ["GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"])
+def test_an_owned_client_uses_the_gemini_developer_api(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv(variable, "true")
+    model = DecisionModel(api_key="test-key")
+    assert not model._client.vertexai
