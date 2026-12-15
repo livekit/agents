@@ -824,6 +824,9 @@ class LLMStream(llm.LLMStream):
                                 if chat_chunk.has_response():
                                     response_generated = True
                                     retryable = False
+                                elif not response_generated:
+                                    # a signature sent now would outlive a retry
+                                    continue
                                 self._event_ch.send_nowait(chat_chunk)
                 except (APIStatusError, APIConnectionError):
                     raise

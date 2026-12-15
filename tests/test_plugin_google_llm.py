@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.genai import types
 
-from livekit.agents import APIStatusError, llm
+from livekit.agents import llm
 from livekit.agents.llm import ChatContext, function_tool
 from livekit.agents.types import APIConnectOptions
 from livekit.plugins.google.llm import LLM, LONG_DECODE_HTTP_TIMEOUT_MS, LLMStream
@@ -161,16 +161,20 @@ class TestParsePartFunctionCall:
         assert chunk is None
 
 
-def _sse_llm(monkeypatch: pytest.MonkeyPatch, *parts: str) -> LLM:
+def _sse_llm(monkeypatch: pytest.MonkeyPatch, *responses: list[str]) -> LLM:
+    """An LLM whose requests get these streamed responses in turn, each a list of parts."""
     httpx = pytest.importorskip("httpx")
-    body = "".join(
-        f'data: {{"candidates":[{{"content":{{"role":"model","parts":[{p}]}}}}]}}\n\n'
-        for p in parts
-    )
+    bodies = [
+        "".join(
+            f'data: {{"candidates":[{{"content":{{"role":"model","parts":[{p}]}}}}]}}\n\n'
+            for p in parts
+        )
+        for parts in responses
+    ]
 
     async def handle_async_request(self, request):
         return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=body.encode()
+            200, headers={"content-type": "text/event-stream"}, content=bodies.pop(0).encode()
         )
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request)
@@ -186,7 +190,7 @@ def _user_ctx() -> ChatContext:
 
 @pytest.mark.asyncio
 async def test_text_reply_keeps_thought_signature(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = _sse_llm(monkeypatch, '{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}')
+    model = _sse_llm(monkeypatch, ['{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}'])
 
     async with model.chat(chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)) as s:
         response = await s.collect()
@@ -196,14 +200,17 @@ async def test_text_reply_keeps_thought_signature(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-async def test_thought_signature_alone_is_not_a_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = _sse_llm(monkeypatch, '{"text":"","thoughtSignature":"c2ln"}')
+async def test_signature_only_attempt_is_retried_and_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _sse_llm(monkeypatch, ['{"text":"","thoughtSignature":"c2ln"}'], ['{"text":"hello"}'])
+    conn_options = APIConnectOptions(max_retry=1, retry_interval=0)
 
-    with pytest.raises(APIStatusError, match="no response generated"):
-        async with model.chat(
-            chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)
-        ) as s:
-            await s.collect()
+    async with model.chat(chat_ctx=_user_ctx(), conn_options=conn_options) as s:
+        response = await s.collect()
+
+    assert response.text == "hello"
+    assert not response.extra
 
 
 class TestCachedContentOption:
