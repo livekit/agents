@@ -11,7 +11,7 @@ the room as its own participant and speaks with lips in sync, in one of two ways
 Any Atmee avatar renders by its id, v1 (a talking head generated from a single portrait) or v2
 (moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
 with the [Atmee API](https://www.atmee.ai/docs/api/create-avatar) or with
-`atmee.AtmeeAPI.create_avatar()`. The
+`create_avatar()` on an `atmee.AtmeeAPI` client. The
 [avatar example](https://github.com/livekit/agents/tree/main/examples/avatar) includes both Atmee modes.
 
 See the [Atmee integration docs](https://docs.livekit.io/agents/models/avatar/plugins/atmee/) for more information.
