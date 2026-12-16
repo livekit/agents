@@ -2130,21 +2130,27 @@ def test_recovery_backoff_windows_double_with_cap(
     delay: float, max_delay: float, windows: list[float]
 ) -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=delay, max_recovery_delay=max_delay)
-    adapter._random = lambda: 1.0  # the top of the jitter range: the full window
-    assert [adapter._recovery_window(n) for n in range(1, len(windows) + 1)] == windows
-    # a long outage does not overflow
-    assert adapter._recovery_window(100_000) == max_delay
+    seen = []
+    window = 0.0
+    for _ in windows:
+        window = adapter._next_recovery_window(window)
+        seen.append(window)
+    assert seen == windows
+    # a long outage stays at the cap
+    for _ in range(1000):
+        window = adapter._next_recovery_window(window)
+    assert window == max_delay
 
 
 def test_recovery_backoff_jitter_is_half_to_all_of_the_window() -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=1.0, max_recovery_delay=30.0)
     adapter._random = lambda: 0.0
-    assert adapter._recovery_window(5) == 8.0
+    assert adapter._jittered(16.0) == 8.0
     adapter._random = lambda: 0.5
-    assert adapter._recovery_window(5) == 12.0
+    assert adapter._jittered(16.0) == 12.0
 
     adapter._random = random.random
-    samples = [adapter._recovery_window(4) for _ in range(1000)]
+    samples = [adapter._jittered(8.0) for _ in range(1000)]
     assert all(4.0 <= window < 8.0 for window in samples)
 
 
@@ -2161,7 +2167,7 @@ async def test_recovery_check_backoff_between_requests(streamed: bool) -> None:
         await _wait_for_recovery(adapter)
         assert primary.requests == 2
         status = adapter._status[0]
-        assert status.failed_checks == 1
+        assert status.recovery_window == 1.0
         assert status.next_check_at == pytest.approx(_loop_time() + 1.0, abs=0.01)
 
         # a request inside the window skips the primary without checking it
@@ -2176,7 +2182,7 @@ async def test_recovery_check_backoff_between_requests(streamed: bool) -> None:
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert primary.requests == 3
-        assert status.failed_checks == 2
+        assert status.recovery_window == 2.0
         assert status.next_check_at == pytest.approx(_loop_time() + 2.0, abs=0.01)
 
         # still inside the doubled window
@@ -2189,7 +2195,7 @@ async def test_recovery_check_backoff_between_requests(streamed: bool) -> None:
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert primary.requests == 4
-        assert status.failed_checks == 3
+        assert status.recovery_window == 4.0
         assert status.next_check_at == pytest.approx(_loop_time() + 4.0, abs=0.01)
 
         # no request, no check: time passing alone starts nothing
@@ -2215,13 +2221,13 @@ async def test_recovery_backoff_resets_once_the_instance_recovers(streamed: bool
         await asyncio.sleep(1.1)
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
-        assert status.failed_checks == 2
+        assert status.recovery_window == 2.0
 
         await asyncio.sleep(2.1)
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert status.available
-        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
         assert primary.requests == 4
 
         # the primary fails a request again: with the backoff reset, its check starts at once
@@ -2245,13 +2251,13 @@ async def test_sticky_success_resets_recovery_backoff() -> None:
         with pytest.raises(APIConnectionError):
             await _speak(adapter, False, primary, fallback)
         await _wait_for_recovery(adapter)
-        assert status.failed_checks == 1
+        assert status.recovery_window == 1.0
 
         # the all-down retry: the fallback serves while marked unavailable, and sticky
         # routing restores it, which also ends its backoff
         assert await _speak(adapter, False, primary, fallback) == "fallback"
         assert status.available
-        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
     finally:
         await adapter.aclose()
 
@@ -2315,7 +2321,7 @@ async def test_recovery_check_fails_after_ten_seconds(streamed: bool) -> None:
         await asyncio.sleep(0.2)
         assert check.done()
         assert not status.available
-        assert status.failed_checks == 1
+        assert status.recovery_window == 1.0
     finally:
         hang.set()
         await adapter.aclose()
@@ -2383,7 +2389,7 @@ async def test_stale_recovery_check_failure_imposes_no_backoff(streamed: bool) -
         # the old check now fails; it imposes no backoff on the new episode
         hold.set()
         await asyncio.wait_for(stale_check, timeout=5)
-        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
 
         # so the next request that finds the fallback unavailable can check it at once
         adapter._try_recovery(fallback)
@@ -2445,7 +2451,7 @@ async def test_stale_recovery_check_result_is_ignored_and_a_request_starts_a_fre
         await asyncio.wait_for(stale_check, timeout=5)
         # ignored: no restoration from a stale success, no backoff from a stale failure
         assert not status.available
-        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
         assert _fallback_events() == [False] + [True, False] * restorations
 
         # a real request finds the fallback unavailable (the all-down retry fails on it) and
@@ -2493,7 +2499,7 @@ async def test_partial_audio_failure_check_respects_backoff(streamed: bool) -> N
             await _speak(adapter, streamed, primary)
         await _wait_for_recovery(adapter)
         assert primary.requests == 2  # the request and its failed check
-        assert status.failed_checks == 1
+        assert status.recovery_window == 1.0
 
         # inside the 1 s window: a partial-audio failure starts no check
         assert await _speak(adapter, streamed, primary) == "primary"
@@ -2643,8 +2649,8 @@ def test_recovery_delays_must_be_finite_and_not_negative(option: str, value: flo
 
 def test_zero_recovery_delay_means_no_backoff() -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=0, max_recovery_delay=0)
-    assert adapter._recovery_window(1) == 0.0
-    assert adapter._recovery_window(10**9) == 0.0
+    assert adapter._next_recovery_window(0.0) == 0.0
+    assert adapter._next_recovery_window(adapter._next_recovery_window(0.0)) == 0.0
 
 
 async def test_mixed_traffic_keeps_checking_the_operation_that_failed() -> None:

@@ -5,7 +5,7 @@ import dataclasses
 import math
 import random
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -50,8 +50,9 @@ class _TTSStatus:
     needs_resampling: bool
     # the recovery check in flight, at most one per instance whichever path started it
     recovering_task: asyncio.Task[None] | None = None
-    # consecutive failed recovery checks, and the loop time before which no new check starts
-    failed_checks: int = 0
+    # the backoff window after the latest failed check (before jitter; 0 until a check fails),
+    # and the loop time before which no new check starts
+    recovery_window: float = 0.0
     next_check_at: float = 0.0
     # counts restorations; a check started in an earlier unavailable episode has no say
     recovery_generation: int = 0
@@ -209,15 +210,13 @@ class FallbackAdapter(
             order.insert(0, selected)
         return order
 
-    def _untried_unavailable(self, order: list[int], served: int) -> list[TTS]:
-        """The unavailable instances a request never reached because ``order[served]`` served
-        it. Without ``sticky`` these come after the serving instance and are left alone; with
-        it, a recovered higher-priority instance would otherwise never be probed."""
-        if not self._sticky:
-            return []
-        return [
-            self._tts_instances[i] for i in order[served + 1 :] if not self._status[i].available
-        ]
+    def _check_unreached(self, unreached: Iterator[int]) -> None:
+        """Check the instances a request never reached (the rest of its order). Without
+        ``sticky`` these come after the instance that served and are left alone; with it, a
+        recovered higher-priority instance would otherwise never be checked."""
+        if self._sticky:
+            for i in unreached:
+                self._try_recovery(self._tts_instances[i])
 
     def _next_instance(self) -> TTS:
         """The first available instance in request order, or the primary if all are down
@@ -260,6 +259,22 @@ class FallbackAdapter(
         if self._tts_instances:
             self._tts_instances[0].prewarm()
 
+    def _begin_attempt(self, status: _TTSStatus) -> int:
+        status.serving += 1
+        self._attempt_id += 1
+        status.selection_id = self._attempt_id
+        return self._attempt_id
+
+    def _on_attempt_failed(self, tts: TTS, status: _TTSStatus, *, synthesize: bool) -> None:
+        status.selection_id = 0
+        if synthesize:
+            status.synthesize_failed = True
+        if status.available:
+            status.available = False
+            self.emit(
+                "tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=False)
+            )
+
     def _on_attempt_succeeded(self, tts: TTS, status: _TTSStatus, attempt_id: int) -> None:
         # Restore this selection after concurrent failures without outranking a newer
         # selection that has not failed.
@@ -270,23 +285,18 @@ class FallbackAdapter(
             self._reset_recovery_backoff(status)
             self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
 
-    def _recovery_window(self, failed_checks: int) -> float:
-        """How long to wait after the ``failed_checks``-th consecutive failed check: the base
-        delay doubled for each earlier one, capped, with equal jitter (half to all of it)."""
-        if self._recovery_delay == 0:
-            return 0.0
-        window = self._recovery_delay
-        for _ in range(failed_checks - 1):
-            # stop at the cap rather than exponentiate: the count only grows
-            if window >= self._max_recovery_delay:
-                break
-            window *= 2
-        window = min(window, self._max_recovery_delay)
+    def _next_recovery_window(self, window: float) -> float:
+        """The backoff window after one more failed check, given the current one:
+        ``recovery_delay`` after the first, then doubled, capped at ``max_recovery_delay``."""
+        return min(window * 2 if window else self._recovery_delay, self._max_recovery_delay)
+
+    def _jittered(self, window: float) -> float:
+        """Equal jitter: half to all of the window."""
         return window * (0.5 + self._random() / 2)
 
     @staticmethod
     def _reset_recovery_backoff(status: _TTSStatus) -> None:
-        status.failed_checks = 0
+        status.recovery_window = 0.0
         status.next_check_at = 0.0
         status.recovery_generation += 1
         status.synthesize_failed = False
@@ -327,9 +337,9 @@ class FallbackAdapter(
                 # a sticky request restored it while this check ran; if it has failed again
                 # since, that is a new episode this result says nothing about
                 return
-            status.failed_checks += 1
-            status.next_check_at = asyncio.get_running_loop().time() + self._recovery_window(
-                status.failed_checks
+            status.recovery_window = self._next_recovery_window(status.recovery_window)
+            status.next_check_at = asyncio.get_running_loop().time() + self._jittered(
+                status.recovery_window
             )
             logger.warning("TTS recovery failed", extra={"tts": tts.label}, exc_info=e)
             return
@@ -484,18 +494,14 @@ class FallbackChunkedStream(ChunkedStream):
             mime_type="audio/pcm",
         )
 
-        order = self._tts._tts_order()
-        pos = -1  # the last position this request reached
+        # the rest of the order: what a request served or closed early never reached
+        remaining = iter(self._tts._tts_order())
         try:
-            for pos in range(len(order)):
-                i = order[pos]
+            for i in remaining:
                 tts = self._tts._tts_instances[i]
                 tts_status = self._tts._status[i]
                 if tts_status.available or all_failed:
-                    tts_status.serving += 1
-                    self._tts._attempt_id += 1
-                    attempt_id = self._tts._attempt_id
-                    tts_status.selection_id = attempt_id
+                    attempt_id = self._tts._begin_attempt(tts_status)
                     try:
                         resampler = (
                             rtc.AudioResampler(
@@ -531,14 +537,7 @@ class FallbackChunkedStream(ChunkedStream):
                             self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                         raise
                     except Exception:  # exceptions already logged inside _try_synthesize
-                        tts_status.selection_id = 0
-                        tts_status.synthesize_failed = True
-                        if tts_status.available:
-                            tts_status.available = False
-                            self._tts.emit(
-                                "tts_availability_changed",
-                                AvailabilityChangedEvent(tts=tts, available=False),
-                            )
+                        self._tts._on_attempt_failed(tts, tts_status, synthesize=True)
 
                         if output_emitter.pushed_duration() > 0.0:
                             logger.warning(
@@ -561,9 +560,7 @@ class FallbackChunkedStream(ChunkedStream):
                 f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
             )
         finally:
-            # a request that is served, or closed early, never reaches the instances after it
-            for untried in self._tts._untried_unavailable(order, pos):
-                self._tts._try_recovery(untried)
+            self._tts._check_unreached(remaining)
 
 
 class FallbackSynthesizeStream(SynthesizeStream):
@@ -684,18 +681,14 @@ class FallbackSynthesizeStream(SynthesizeStream):
         # the instances to probe once this request ends
         pending_recovery: list[TTS] = []
 
-        order = self._fallback_adapter._tts_order()
-        pos = -1  # the last position this request reached
+        # the rest of the order: what a request served or closed early never reached
+        remaining = iter(self._fallback_adapter._tts_order())
         try:
-            for pos in range(len(order)):
-                i = order[pos]
+            for i in remaining:
                 tts = self._fallback_adapter._tts_instances[i]
                 tts_status = self._fallback_adapter._status[i]
                 if tts_status.available or all_failed:
-                    tts_status.serving += 1
-                    self._fallback_adapter._attempt_id += 1
-                    attempt_id = self._fallback_adapter._attempt_id
-                    tts_status.selection_id = attempt_id
+                    attempt_id = self._fallback_adapter._begin_attempt(tts_status)
                     try:
                         new_input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
 
@@ -750,13 +743,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             )
                         raise
                     except Exception:
-                        tts_status.selection_id = 0
-                        if tts_status.available:
-                            tts_status.available = False
-                            self._tts.emit(
-                                "tts_availability_changed",
-                                AvailabilityChangedEvent(tts=tts, available=False),
-                            )
+                        self._fallback_adapter._on_attempt_failed(tts, tts_status, synthesize=False)
 
                         if output_emitter.pushed_duration() > 0.0:
                             logger.warning(
@@ -781,7 +768,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
         finally:
             await utils.aio.cancel_and_wait(input_task)
 
-            # a request that is served, or closed early, never reaches the instances after it
-            pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
             for tts in pending_recovery:
                 self._fallback_adapter._try_recovery(tts)
+            self._fallback_adapter._check_unreached(remaining)
