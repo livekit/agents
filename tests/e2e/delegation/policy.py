@@ -6,11 +6,11 @@ and judges nothing; `agent.py` turns its intents into the framework's tools and 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from livekit.agents.llm import ChatContext, ChatItem, ChatMessage
 
-from .director import Task
+from .director import Part, QuestionsShown, Task, TasksShown, Verdict
 
 if TYPE_CHECKING:
     from .director import Director
@@ -23,7 +23,7 @@ REPORTED = ("update", "say", "result", "fail")
 
 def default(
     director: Director, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]
-) -> list[Any]:
+) -> list[Part]:
     """A reply as a list of parts: text, a call `{"call": name, "arguments": {...}}`, an intent
     (`start`, `send`, `cancel`) or a router's verdict; the first rule of the model's role that fits
     the request gives it, and none fitting gives an empty reply."""
@@ -35,7 +35,7 @@ def default(
     return _frontend(director, chat_ctx, tools)
 
 
-def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
+def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
     """The frontend acts on the person's words, says what the backends' tools produced, and
     acknowledges new work."""
     shown = "\n".join(_text(item) for item in chat_ctx.items)
@@ -56,7 +56,7 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         )
         for item in chat_ctx.items[at + 1 :]
     ):
-        calls: list[Any] = []
+        calls: list[Part] = []
         # 1a. words that answer or change a task go to it, or to the task above it this model
         # called, by its ID once the request showed that ID
         for meant in utterance.answers + utterance.changes:
@@ -134,7 +134,7 @@ def _text(item: ChatItem) -> str:
     return ""
 
 
-def _route(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
+def _route(director: Director, prompt: QuestionsShown | TasksShown) -> Verdict:
     """A router judges the latest time the person said these words: which presented questions
     they answer, or where a call carrying them goes."""
     said = director.utterances.get(prompt["words"])
@@ -160,13 +160,12 @@ def _route(director: Director, prompt: dict[str, Any]) -> dict[str, Any]:
     # with the answer that task holds when that is these words, else continues the task
     for task, held in prompt["tasks"].items():
         if task == prompt["selected"] or (prompt["selected"] is None and task in aimed):
-            route = "respond" if prompt["words"] in held else "continue"
-            return {"route": route, "task": task}
+            return {"route": "respond" if prompt["words"] in held else "continue", "task": task}
     # 4. else it is new work
     return {"route": "new"}
 
 
-def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
+def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
     """A backend hands each message to its tool, passes a nested backend's work on, and reports what
     its tool produced."""
     last = chat_ctx.items[-1]

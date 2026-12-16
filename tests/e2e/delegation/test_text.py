@@ -7,7 +7,7 @@ text door is on its default inbox (`queue`) unless a scenario names one."""
 import pytest
 
 from . import FRONTEND, Chat, Delegation
-from .director import Backend, Task
+from .director import Backend, Inbox, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 BOOK_HOTEL = "Book a hotel in Lisbon"
@@ -41,7 +41,7 @@ async def test_a_typed_request_reads_its_backends_result(delegation: Delegation)
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_slow_backends_result_is_read(delegation: Delegation, inbox: str) -> None:
+async def test_a_slow_backends_result_is_read(delegation: Delegation, inbox: Inbox) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
@@ -69,7 +69,7 @@ async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_tas
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_backends_second_update_is_read(delegation: Delegation, inbox: str) -> None:
+async def test_a_backends_second_update_is_read(delegation: Delegation, inbox: Inbox) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
@@ -134,7 +134,7 @@ async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -
 @pytest.mark.parametrize("frontend", ["queue", "batch", "live"])
 @CONTINUED
 async def test_t1_a_burst_of_details_reaches_the_running_task(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     restaurant = delegation.backend("restaurant", inbox="live")
@@ -153,7 +153,7 @@ async def test_t1_a_burst_of_details_reaches_the_running_task(
 
 @pytest.mark.parametrize("frontend", ["queue", "live"])
 async def test_a_second_request_starts_while_the_first_works(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
@@ -170,7 +170,7 @@ async def test_a_second_request_starts_while_the_first_works(
 
 @pytest.mark.parametrize("frontend", ["queue", "live"])
 async def test_a_side_question_is_answered_while_the_backend_works(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     flights = delegation.backend("flights")

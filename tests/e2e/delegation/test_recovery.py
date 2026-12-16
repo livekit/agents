@@ -8,7 +8,7 @@ a reply. Case IDs are those of the delegation contract."""
 import pytest
 
 from . import FRONTEND, Call, Chat, Delegation
-from .director import Backend, Task
+from .director import Backend, Start, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
@@ -266,7 +266,7 @@ async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
     delegation: Delegation,
 ) -> None:
     flights = delegation.backend("flights")
-    request = {"start": "flights", "request": BOOK_FLIGHT}
+    request: Start = {"start": "flights", "request": BOOK_FLIGHT}
     delegation.override(FRONTEND, request, request)
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -313,11 +313,11 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
         await flight.ask(DEPART)
         assert await call.hear() == DEPART
 
-        unknown = {
-            "call": "route_input_response",
-            "arguments": {"candidates": [7], "unclear": False},
-        }
-        delegation.override(FRONTEND, unknown, router=True)
+        delegation.override(
+            FRONTEND,
+            {"call": "route_input_response", "arguments": {"candidates": [7], "unclear": False}},
+            router=True,
+        )
         await call.say("Tuesday", reply="Is that for the flight?")
         assert await call.hear() == "Is that for the flight?"
         await call.say("Tuesday for the flight", answers=flight)

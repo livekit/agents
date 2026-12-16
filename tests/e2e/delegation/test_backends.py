@@ -6,7 +6,7 @@ scenario overrides a reply. Case IDs are those of the delegation contract."""
 import pytest
 
 from . import FRONTEND, Call, Delegation
-from .director import Backend, Task
+from .director import Backend, Inbox, Task
 
 DEPART = "Which day do you fly out?"
 CHECK_IN = "Which day do you check in?"
@@ -87,8 +87,9 @@ async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
         flight = await flights.task()
         await call.acknowledgement()
         # the frontend answers the flight's result by booking the hotel the trip also needs
-        hotel_request = {"call": "hotels", "arguments": {"request": "Book a hotel in Lisbon"}}
-        delegation.override(FRONTEND, hotel_request)
+        delegation.override(
+            FRONTEND, {"call": "hotels", "arguments": {"request": "Book a hotel in Lisbon"}}
+        )
         await flight.finish(FLIGHT_BOOKED)
 
         hotel = await hotels.task()
@@ -279,7 +280,7 @@ async def test_a_nested_backends_question_is_answered_through_the_middle_backend
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_two_backends_using_a_shared_nested_backend_at_once_each_get_their_result(
-    delegation: Delegation, inbox: str
+    delegation: Delegation, inbox: Inbox
 ) -> None:
     payments = delegation.backend("payments", inbox=inbox)
     flights = delegation.backend("flights", calls=[payments])

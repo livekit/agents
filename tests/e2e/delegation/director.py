@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Literal, NotRequired, TypedDict, final
 
 from aiohttp import web
 
@@ -19,8 +19,75 @@ from livekit.agents.storage import DEFAULT_PARTITION_KEY, Storage
 
 from ..framework.app import ActorFailure, Timeline
 from ..framework.script import Script, serving
+from ..framework.scripted import ToolCall
 
 PolicyFailure = ActorFailure
+Inbox = Literal["queue", "batch", "live"]  # how a backend's inbox admits messages
+
+
+@final
+class Start(TypedDict):
+    """A model's intent to start work on `start` with the person's words."""
+
+    start: str
+    request: str
+
+
+@final
+class Send(TypedDict):
+    """A model's intent to send words to a task on `send`, by its ID once it knows it."""
+
+    send: str
+    request: str
+    task: str | None
+
+
+@final
+class Cancel(TypedDict):
+    """A model's intent to cancel a task on `cancel`."""
+
+    cancel: str
+    task: str
+
+
+@final
+class Answers(TypedDict):
+    """A router's verdict on the questions it was shown: those the words answer."""
+
+    answers: list[str]
+    unclear: bool
+
+
+@final
+class Route(TypedDict):
+    """A router's verdict on a call: it responds to or continues `task`, or is new work."""
+
+    route: Literal["respond", "continue", "new"]
+    task: NotRequired[str]
+
+
+@final
+class QuestionsShown(TypedDict):
+    """What a router is shown to judge which presented questions the words answer."""
+
+    words: str
+    questions: list[str]
+
+
+@final
+class TasksShown(TypedDict):
+    """What a router is shown to judge where a call goes: the task it names, and the answers
+    each task holds."""
+
+    words: str
+    selected: str | None
+    tasks: dict[str, list[str]]
+
+
+Intent = Start | Send | Cancel
+Verdict = Answers | Route
+# a part of a reply the director gives a model
+Part = str | ToolCall | Intent | Verdict
 
 
 @dataclass(frozen=True)
@@ -36,7 +103,7 @@ class Latency:
 @dataclass
 class Step:
     kind: str
-    value: object
+    value: float | str | dict[str, str]  # seconds to work, text, or a delegated request
     done: asyncio.Future[None] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
@@ -217,7 +284,7 @@ class Backend:
         self,
         director: Director,
         name: str,
-        inbox: str,
+        inbox: Inbox,
         calls: tuple[Backend, ...],
         finishes_when_cancelled: bool,
         worker: str | None,
@@ -283,10 +350,10 @@ class Utterance:
         return f"{self.text!r}" + (f" ({'; '.join(meant)})" if meant else "")
 
 
-Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Any]]
+Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Part]]
 
 
-class Director(Script):
+class Director(Script[ToolCall | Intent | Verdict]):
     """The script service of a delegation: answers its models with the delegation policy and
     every backend tool step, and keeps what the person meant by their words."""
 
@@ -331,12 +398,12 @@ class Director(Script):
         said = self.utterances.get(text, [])
         return said[occurrence - 1] if 0 < occurrence <= len(said) else None
 
-    def key(self, agent: str, role: str) -> tuple[str, object]:
+    def key(self, agent: str, role: str) -> tuple[str, str]:
         """An agent has two models: its own and its router."""
-        return agent, role == "router"
+        return agent, "router" if role == "router" else "model"
 
     def actor(self, agent: str, role: str) -> str:
-        return f"{agent} {'router' if role == 'router' else 'model'}"
+        return " ".join(self.key(agent, role))
 
     def asked(self, agent: str, role: str, chat_ctx: ChatContext) -> None:
         """A frontend request that shows the person's words as its latest human message took
@@ -350,7 +417,7 @@ class Director(Script):
             if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
                 self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
 
-    def reply(self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
+    def reply(self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
         return self.policy(self, agent, role, chat_ctx, tools)
 
     def routes(self) -> list[web.RouteDef]:
@@ -408,5 +475,6 @@ class Director(Script):
 async def directing(
     policy: Policy, latency: Latency, timeline: Timeline
 ) -> AsyncIterator[Director]:
-    async with serving(Director(policy, latency, timeline)) as director:
+    director = Director(policy, latency, timeline)
+    async with serving(director):
         yield director

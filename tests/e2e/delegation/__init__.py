@@ -12,7 +12,7 @@ import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import TypedDict, Unpack
 
 import pytest
 
@@ -25,12 +25,29 @@ from ..framework.text import TextClient
 from ..framework.voice import Hearing, VoiceClient
 from ..resources import REQUEST_SECONDS
 from ..sfu import KEY, SECRET
-from .director import Backend, Director, Task, Utterance
+from .director import Backend, Director, Inbox, Part, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
 
 FRONTEND = "frontend"
 DELEGATION_APP = "tests.e2e.delegation.agent"
 SCOPE = "e2e"  # the scope of every conversation the person has with the frontend
+
+
+class BackendConfig(TypedDict):
+    """A backend's process or partition, as `agent.py` serves it."""
+
+    name: str
+    inbox: Inbox
+    finishes_when_cancelled: bool
+    calls: dict[str, str]  # the backends it calls, by their URL
+
+
+class AgentConfig(BackendConfig):
+    """An agent process of the delegation, as `agent.py` reads it from `E2E_DELEGATION`."""
+
+    role: str
+    hosts: list[BackendConfig]  # the backends it serves in its own process
+    cloud: bool
 
 
 class Meaning(TypedDict, total=False):
@@ -79,9 +96,7 @@ class Call(VoiceClient):
     model must take, and they pass over the frontend's acknowledgement of new work, whole or cut
     off, when it is said alone."""
 
-    def __init__(self, director: Director, *client: Any) -> None:
-        super().__init__(*client)
-        self.director = director
+    director: Director  # set as the call starts
 
     def passes_over(self, words: str) -> bool:
         return ACKNOWLEDGEMENT.startswith(words)
@@ -120,9 +135,7 @@ class Chat(TextClient):
     """The person writing to the frontend's text door on a thread; their words carry a meaning,
     which the frontend's model acts on."""
 
-    def __init__(self, director: Director, *client: Any) -> None:
-        super().__init__(*client)
-        self.director = director
+    director: Director  # set as the chat starts
 
     async def send(self, text: str, **meaning: Unpack[Meaning]) -> None:
         """Send `text` and return once the frontend admitted it, without waiting for its
@@ -135,7 +148,8 @@ class Delegation:
     def __init__(self, e2e: E2E, director: Director) -> None:
         self.e2e, self.director = e2e, director
         self.apps: dict[str, RunningApp] = {}
-        self.frontend_inbox = "queue"  # the inbox of the frontend's text door, set before it starts
+        # the inbox of the frontend's text door, set before it starts
+        self.frontend_inbox: Inbox = "queue"
         # every agent runs on LiveKit Cloud, in the configured project, set before it starts
         self.cloud = False
         self._cloud_threads: list[str] = []  # deleted at the end
@@ -144,7 +158,7 @@ class Delegation:
         self,
         name: str,
         *,
-        inbox: str = "queue",
+        inbox: Inbox = "queue",
         calls: Sequence[Backend] = (),
         finishes_when_cancelled: bool = False,
         worker: str | None = None,
@@ -169,7 +183,7 @@ class Delegation:
     def override(
         self,
         agent: str,
-        *parts: object,
+        *parts: Part,
         shown: str | None = None,
         router: bool = False,
         repeat: bool = False,
@@ -178,10 +192,11 @@ class Delegation:
         rules: to its next request, which the test fails if it never comes; with `shown`, to its
         next request that shows that text, no error if none does; with `repeat`, to every later
         request."""
+        key = (agent, "router" if router else "model")
         if repeat:
-            self.director.repeated[(agent, router)] = list(parts)
+            self.director.repeated[key] = list(parts)
         else:
-            self.director.overrides.setdefault((agent, router), []).append((shown, list(parts)))
+            self.director.overrides.setdefault(key, []).append((shown, list(parts)))
 
     def requests(self, agent: Backend | str) -> list[Request]:
         """Every model request `agent` made so far, oldest first, as its model was shown it; its
@@ -277,9 +292,10 @@ class Delegation:
             self.apps[FRONTEND],
             phrases=self.director.phrases,
             thread_id=thread,
-            client=functools.partial(Call, self.director),
+            client=Call,
         ) as call:
             assert isinstance(call, Call)
+            call.director = self.director
             self.director.timeline.add("person", "is on the call")
             yield call
         self.director.timeline.add("person", "hung up")
@@ -296,9 +312,10 @@ class Delegation:
             FRONTEND,
             token=token,
             thread_id=thread,
-            client=functools.partial(Chat, self.director),
+            client=Chat,
         ) as chat:
             assert isinstance(chat, Chat)
+            chat.director = self.director
             yield chat
 
     async def _start(self) -> RunningApp:
@@ -327,13 +344,13 @@ class Delegation:
         self,
         backend: Backend | None,
         role: str,
-        inbox: str,
+        inbox: Inbox,
         calls: Sequence[Backend],
         started: dict[str, RunningApp],
     ) -> RunningApp:
         name = backend.name if backend is not None else FRONTEND
         hosted = [called for called in calls if called.worker is not None]
-        delegation = {
+        delegation: AgentConfig = {
             "name": name,
             "role": role,
             "inbox": inbox,

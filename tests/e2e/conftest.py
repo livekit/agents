@@ -88,8 +88,8 @@ async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[
         if request.node.stash.get(CALL_FAILED, False) or e2e.timeline.failure is not None:
             return
         unused = [
-            f"{agent} {'router' if router else 'model'}"
-            for (agent, router), replies in director.overrides.items()
+            " ".join(key)
+            for key, replies in director.overrides.items()
             for shown, _ in replies
             if shown is None
         ]

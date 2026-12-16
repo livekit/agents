@@ -8,9 +8,8 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 from livekit.agents import (
     Agent,
@@ -19,6 +18,7 @@ from livekit.agents import (
     Failed,
     InputRequired,
     RunContext,
+    RunResult,
     SessionState,
     TextSession,
     VoiceSession,
@@ -30,14 +30,16 @@ from livekit.agents.job import JobContext
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, AgentDBStorage
 
 from ..framework.media import ToneSTT, ToneTTS
-from ..framework.scripted import ScriptedLLM, ScriptedPhrases, ask, follow_clock
+from ..framework.scripted import JSON, ScriptedLLM, ScriptedPhrases, ToolCall, ask, follow_clock
+from . import AgentConfig, BackendConfig
+from .director import Answers, Cancel, QuestionsShown, Route, Send, Start, TasksShown
 
 # what a backend's tool returns to have its model hand a request to a nested backend
 HAND_OVER = "Hand this request to the {} backend: "
 # what a backend's tool returns to have its model run an action behind the approval gate
 PROPOSE = "Run this action once the person approves it: "
 
-DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
+DELEGATION: AgentConfig = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
 
 # on LiveKit Cloud, threads are in its AgentDB; without, in local SQLite
@@ -47,7 +49,7 @@ server = AgentServer(storage=AgentDBStorage() if DELEGATION["cloud"] else None)
 threading.Thread(target=follow_clock, args=(NAME,), name="e2e-clock", daemon=True).start()
 
 
-def remote_tools(backends: dict[str, A2AEndpoint | str]) -> list[Any]:
+def remote_tools(backends: Mapping[str, A2AEndpoint | str]) -> list[llm.Tool | llm.Toolset]:
     """A tool for each backend, reached by its endpoint in this process or by its URL."""
     return [
         RemoteAgent(target, id=name, name=name, description=f"The {name} backend.").as_tool()
@@ -61,8 +63,9 @@ class Model(ScriptedLLM):
 
     def scripted(
         self, chat_ctx: llm.ChatContext, tools: list[str]
-    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
-        def called(intent: dict[str, Any]) -> dict[str, Any]:
+    ) -> tuple[llm.ChatContext, list[str], Callable[[Start | Send | Cancel | ToolCall], ToolCall]]:
+        # unions spelled out, as mypy narrows `in` only through a flat union
+        def called(intent: Start | Send | Cancel | ToolCall) -> ToolCall:
             if "start" in intent:
                 return {"call": intent["start"], "arguments": {"request": intent["request"]}}
             if "send" in intent:
@@ -85,20 +88,21 @@ class Router(ScriptedLLM):
 
     def scripted(
         self, chat_ctx: llm.ChatContext, tools: list[str]
-    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
+    ) -> tuple[llm.ChatContext, list[str], Callable[[Answers | Route | ToolCall], ToolCall]]:
         prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
         candidates = prompt["candidates"]
         if "route_input_response" in tools:
-            shown: dict[str, Any] = {
+            shown: QuestionsShown | TasksShown = {
                 "words": prompt["latest_message"],
                 "questions": [candidate["question"] for candidate in candidates],
             }
 
-            def called(verdict: dict[str, Any]) -> dict[str, Any]:
+            def called(verdict: Answers | Route | ToolCall) -> ToolCall:
                 if "call" in verdict:
                     return verdict
+                assert "answers" in verdict, verdict
                 picked = [c["index"] for c in candidates if c["question"] in verdict["answers"]]
-                arguments = {"candidates": picked, "unclear": verdict["unclear"]}
+                arguments: dict[str, JSON] = {"candidates": picked, "unclear": verdict["unclear"]}
                 return {"call": "route_input_response", "arguments": arguments}
 
         else:
@@ -111,9 +115,10 @@ class Router(ScriptedLLM):
                 },
             }
 
-            def called(verdict: dict[str, Any]) -> dict[str, Any]:
+            def called(verdict: Answers | Route | ToolCall) -> ToolCall:
                 if "call" in verdict:
                     return verdict
+                assert "route" in verdict, verdict
                 to = next((c for c in candidates if c["task_id"] == verdict.get("task")), None)
                 held = [] if to is None or verdict["route"] != "respond" else to["responses"]
                 response = next(
@@ -139,7 +144,7 @@ class Backend:
 
 
 def serve_backend(
-    backend: dict[str, Any], partition_key: str = DEFAULT_PARTITION_KEY
+    backend: BackendConfig, partition_key: str = DEFAULT_PARTITION_KEY
 ) -> A2AEndpoint:
     """Serve the backend `backend` describes on this process's server, in `partition_key`."""
     name = backend["name"]
@@ -150,7 +155,7 @@ def serve_backend(
         inbox=backend["inbox"],
         partition_key=partition_key,
     )
-    async def handle(ctx: A2ASessionContext) -> object:
+    async def handle(ctx: A2ASessionContext) -> RunResult[str] | Failed:
         task_id = ctx.task_id
         app = Backend()
         await ctx.store.load_context(app)
@@ -256,7 +261,7 @@ if DELEGATION["role"] == "frontend":
         await session.start(agent=frontend, room=ctx.room)
 
     @server.a2a_session(endpoint=NAME, description="The frontend.", inbox=DELEGATION["inbox"])
-    async def text(ctx: A2ASessionContext) -> object:
+    async def text(ctx: A2ASessionContext) -> RunResult[str]:
         return await TextSession(
             agent=frontend,
             delegation=DelegationOptions(routing_model=Router(NAME, "router")),

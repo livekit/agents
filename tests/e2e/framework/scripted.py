@@ -5,15 +5,30 @@ import asyncio
 import json
 import os
 import urllib.request
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, TypeAlias, TypedDict, final
 
 import aiohttp
 
 from livekit.agents import _core, llm
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 
 SCRIPT = os.environ.get("E2E_SCRIPT", "")
+
+JSON: TypeAlias = str | int | float | bool | None | Sequence["JSON"] | Mapping[str, "JSON"]
+
+
+@final
+class ToolCall(TypedDict):
+    """A reply's call of the tool `call`."""
+
+    call: str
+    arguments: Mapping[str, JSON]
 
 
 def follow_clock(agent: str) -> None:
@@ -30,7 +45,7 @@ def follow_clock(agent: str) -> None:
         applied = skipped
 
 
-async def ask(path: str, body: dict[str, Any]) -> Any:
+async def ask(path: str, body: Mapping[str, object]) -> Any:
     async with aiohttp.ClientSession() as http:
         async with http.post(SCRIPT + path, json=body, timeout=aiohttp.ClientTimeout()) as r:
             r.raise_for_status()
@@ -51,7 +66,7 @@ class ScriptedLLM(llm.LLM):
 
     def scripted(
         self, chat_ctx: llm.ChatContext, tools: list[str]
-    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
+    ) -> tuple[llm.ChatContext, list[str], Callable[[ToolCall], ToolCall]]:
         """What the script service is shown of a request, and how a call it replies becomes this
         model's tool call; an app adapts both to its own tools."""
         return chat_ctx, tools, lambda call: call
@@ -62,8 +77,9 @@ class ScriptedLLM(llm.LLM):
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool] | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
-        tool_choice: object = None,
-        **kwargs: object,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> llm.LLMStream:
         stream = _ScriptedStream(
             self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options
@@ -95,7 +111,7 @@ class _ScriptedStream(llm.LLMStream):
         if "error" in reply:
             raise RuntimeError(reply["error"])
         for part in reply["parts"]:
-            if isinstance(part, dict):
+            if not isinstance(part, str):
                 part = called(part)
                 call = llm.FunctionToolCall(
                     name=part["call"],

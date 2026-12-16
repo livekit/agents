@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Generic, TypeVar
 
 from aiohttp import web
 
@@ -21,7 +21,7 @@ from ..resources import CLOSE_SECONDS, finish_cleanup
 from .app import ActorFailure, Timeline
 from .media import AGENT_TONE
 
-S = TypeVar("S", bound="Script")
+P = TypeVar("P")  # what a reply holds besides text, such as a tool call
 SKIP_STEP = 2.0  # under a lease's 10 s renewal interval
 SKIP_PAUSE = 0.2  # real time between steps for lease renewals to land
 
@@ -37,7 +37,7 @@ class Request:
     tool_choice: str | None
 
 
-class Script:
+class Script(Generic[P]):
     """Answers every model request of a test's apps: with a one-turn override that fits it, else a
     repeated one, else the policy (`reply`); a scripted model that cannot act fails the test with
     the reason on the test's timeline. A feature subclasses it for its own routes, policy and
@@ -55,9 +55,9 @@ class Script:
         self.replies: dict[str, str] = {}
         # a model's next replies, by `key`
         # each with the text a request must show for it to fit (None: any request)
-        self.overrides: dict[tuple[str, object], list[tuple[str | None, list[Any]]]] = {}
+        self.overrides: dict[tuple[str, str], list[tuple[str | None, list[str | P]]]] = {}
         # a model's reply to every request after its one-turn overrides, by `key`
-        self.repeated: dict[tuple[str, object], list[Any]] = {}
+        self.repeated: dict[tuple[str, str], list[str | P]] = {}
         # each agent's model requests, oldest first
         self.requests: dict[str, list[Request]] = {}
         # host time skipped in every app process, and each process's last applied skip
@@ -74,7 +74,7 @@ class Script:
             pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
             self.phrases[pitch] = text
 
-    def key(self, agent: str, role: str) -> tuple[str, object]:
+    def key(self, agent: str, role: str) -> tuple[str, str]:
         """The model a request of `agent`'s for `role` asks, as overrides name it."""
         return agent, role
 
@@ -85,7 +85,9 @@ class Script:
     def asked(self, agent: str, role: str, chat_ctx: ChatContext) -> None:
         """Sees every model request before it is answered, overridden or not."""
 
-    def reply(self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
+    def reply(
+        self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]
+    ) -> list[str | P]:
         """The policy, for a request no override answers: the reply the test gave to the
         request's latest human message."""
         said = next(
@@ -229,7 +231,7 @@ def _summary(chat_ctx: ChatContext) -> str:
 
 
 @asynccontextmanager
-async def serving(script: S) -> AsyncIterator[S]:
+async def serving(script: Script[P]) -> AsyncIterator[None]:
     """`script`, served on loopback at its `url` until the block ends."""
     app = web.Application()
     app.add_routes(script.routes())
@@ -241,6 +243,6 @@ async def serving(script: S) -> AsyncIterator[S]:
         await site.start()
         host, port = runner.addresses[0]
         script.url = f"http://{host}:{port}"
-        yield script
+        yield
     finally:
         await finish_cleanup(runner.cleanup())

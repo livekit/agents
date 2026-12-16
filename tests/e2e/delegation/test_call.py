@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from . import FRONTEND, Call, Delegation
-from .director import Backend, Task
+from .director import Backend, Inbox, Task
 
 FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
@@ -104,7 +104,7 @@ async def test_two_tasks_on_one_live_backend_each_say_a_receipt_after_their_turn
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_backends_second_update_is_heard(delegation: Delegation, inbox: str) -> None:
+async def test_a_backends_second_update_is_heard(delegation: Delegation, inbox: Inbox) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -141,7 +141,7 @@ async def test_a_live_backends_model_cannot_call_its_tool_on_the_step_answering_
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_slow_backend_result_is_heard(delegation: Delegation, inbox: str) -> None:
+async def test_a_slow_backend_result_is_heard(delegation: Delegation, inbox: Inbox) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
