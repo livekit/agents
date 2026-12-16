@@ -1,0 +1,19 @@
+rust/crates/lk-agents-fuzz/src/search/setup.rs
+  s_cdcffe50829f79::t_0c5ec06ee7e1a1 64-65,254-272
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "848a111195470cc701d87cf56bc991999ea79935",
+  "prompts": {},
+  "sessions": {
+    "s_cdcffe50829f79": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280db-d234-75c0-a3ab-aa86d112f54b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
