@@ -217,7 +217,7 @@ class GoogleOptions(TypedDict, total=False):
     # empty list, to let the model detect the language itself.
     # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
     language_codes: list[str]  # BCP-47 codes, e.g. ["en-US", "es-ES"]
-    custom_vocabulary: list[str]  # up to 1000 terms that bias recognition
+    custom_vocabulary: list[str]  # up to 1000 terms, each 1 to 200 characters
 
 
 class OpenAIOptions(TypedDict, total=False):
@@ -285,14 +285,16 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
+    if model.startswith("google/"):
+        return "custom_vocabulary"
     if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
     return None
 
 
-# The gateway refuses a Muse session whose keywords break either limit (MetaOptions).
-_META_MAX_KEYWORDS = 1000
-_META_MAX_KEYWORD_CHARS = 200
+# The gateway enforces these limits for Google custom vocabulary and Meta keywords.
+_MAX_BOUNDED_KEYTERMS = 1000
+_MAX_BOUNDED_KEYTERM_CHARS = 200
 
 
 def _keyterms_extra_for_model(
@@ -326,13 +328,16 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
-    if isinstance(model, str) and model.startswith("meta/"):
-        # configured keywords pass through as given; session terms fill what room is left
+    if key == "custom_vocabulary" and existing is None:
+        existing = []
+    if key == "custom_vocabulary" or (isinstance(model, str) and model.startswith("meta/")):
+        # Configured terms take precedence. Google also requires each added term to be nonempty.
+        min_chars = 1 if key == "custom_vocabulary" else 0
         keywords = list(dict.fromkeys(existing))
         for term in session_keyterms:
-            if len(keywords) >= _META_MAX_KEYWORDS:
+            if len(keywords) >= _MAX_BOUNDED_KEYTERMS:
                 break
-            if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
+            if term not in keywords and min_chars <= len(term) <= _MAX_BOUNDED_KEYTERM_CHARS:
                 keywords.append(term)
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
@@ -341,8 +346,8 @@ def _keyterms_extra_for_model(
                 extra={
                     "dropped_count": len(dropped),
                     "session_keyterm_count": len(session_keyterms),
-                    "max_keywords": _META_MAX_KEYWORDS,
-                    "max_keyword_chars": _META_MAX_KEYWORD_CHARS,
+                    "max_keywords": _MAX_BOUNDED_KEYTERMS,
+                    "max_keyword_chars": _MAX_BOUNDED_KEYTERM_CHARS,
                 },
             )
         return {key: keywords}
