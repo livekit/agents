@@ -1,0 +1,23 @@
+tests/test_plugin_turn_detector.py
+  s_410786a5bc5247::t_2bdd4e8666476e 1-43
+  s_410786a5bc5247::t_c463d81f261bef 44-48
+livekit-plugins/livekit-plugins-turn-detector/livekit/plugins/turn_detector/base.py
+  s_410786a5bc5247::t_3a203bbfe0fd41 146-147
+  s_410786a5bc5247::t_1c995128be22c5 11,35-38,42-43,97,111,116,136-137,139,144-145,152-153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "550fbd82230ac5e7b6f8dea6eee176895b6f2b08",
+  "prompts": {},
+  "sessions": {
+    "s_410786a5bc5247": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27c31-7d50-72d0-ab16-8601f9247eef",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
