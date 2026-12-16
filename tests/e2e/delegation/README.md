@@ -1,6 +1,6 @@
 # Delegation scenarios
 
-The delegation suite checks that a frontend agent can hand work to backend agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and A2A, a call carries real audio through a local `livekit-server`, and only speech (tones) and model output are scripted. The scenarios are in `test_{call,backends,text,recovery}.py`: one backend on a call; several backends and chains; text, alone or with a call on one conversation; crashes, restarts, stalls and model mistakes. The harness is in this folder: `__init__.py` (what a test touches), `director.py` (answers every model request and backend tool step, and keeps the timeline) and `policy.py` (what a sensible model does). Every agent process runs `agent.py`; case IDs such as Q1 come from `docs/delegation.md`.
+The delegation suite checks that a frontend agent can hand work to backend agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and A2A, a call carries real audio through a local `livekit-server`, and only speech (tones) and model output are scripted. The scenarios are in `test_{call,backends,text,recovery}.py`: one backend on a call; several backends and chains; text, alone or with a call on one conversation; crashes, restarts, stalls and model mistakes. The harness is in this folder: `__init__.py` (what a test touches), `director.py` (the delegation's script service, built on `../framework/script.py`: answers every model request and backend tool step, and keeps the timeline) and `policy.py` (what a sensible model does). Every agent process runs `agent.py`, whose models and tones come from `../framework/scripted.py`; case IDs such as Q1 come from `docs/delegation.md`.
 
 ## Run
 
@@ -22,7 +22,7 @@ The run ends with a `delegation scenarios` table of file, case ID, name, result 
 
 ## Read a failure
 
-A failed scenario prints a `timeline` of every event in seconds since the delegation was made (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when a scripted model failed), and a `FAILED:` line from the director means a scripted model was not shown a task ID, a question or a tool it needed, which is a framework finding.
+A failed scenario prints a `timeline` of every event in seconds since the delegation was made (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when a scripted model failed), and a `FAILED:` line from the script service means a scripted model was not shown a task ID, a question or a tool it needed, which is a framework finding.
 
 Each agent's `started, logs in <dir>` line names its directory: `app-N.log` for each start and a backend's SQLite store under `threads/`; `E2E_LOG_LEVEL=debug` adds the SDK's debug lines.
 
@@ -70,6 +70,7 @@ Name the test `test_<case>_<behavior>` for a doc case (`test_q7_…`, `test_a12_
 - `delegation.backend(name, inbox="queue", calls=())` declares a backend (next section). The delegation starts on the first `call()`, `chat()` or `thread()`, so declare every backend before that.
 - `async with delegation.call() as call:` puts the person on a call with the frontend; `async with delegation.chat() as chat:` has them write to its text door.
 - `thread = await delegation.thread()` makes a conversation that `delegation.call(thread=thread)` and `delegation.chat(thread=thread)` share, and that a second call can join after the first hung up.
+- `delegation.requests(agent)` lists every model request of an agent (`FRONTEND` or a backend; not its router) so far, oldest first: each request's `shown` is every message as `"role: text"` and every tool output as `"output: text"`, and its `tool_choice` is `"none"` when it forbids a tool call. Assert what a model was shown through it, never its wording.
 
 The person's words carry their meaning as keyword arguments of `Call.say` and `Chat.send`. The scripted models act on that meaning; the framework still has to show them everything else.
 
@@ -101,6 +102,7 @@ The models tell intents apart by the exact words and how many times the person s
 - The test gives the task's tool its steps: `await task.work(seconds)` (keep working, report nothing), `await task.update(text)` (report progress), `await task.ask(question)` (return `InputRequired`), `await task.finish(result)`, `await task.fail(reason)` (return `Failed`, so the task fails), `await task.delegate(nested_backend, request)` (hand a request to a nested backend) and `await task.propose(action)` (hand the backend's model an action for its protected tool). Each returns once the tool took the step.
 - A proposed action runs behind the framework's approval gate: the backend's model calls its `needs_approval` tool `act`, the person hears the read-back `"<action>?"`, and the tool runs only on a repeat of that call after the person approved it, then takes the task's next steps. `task.acted` lists every action it ran.
 - `await task.received()` is every message that reached the task, once each utterance aimed at it arrived (or 20 s passed). `await task.received(now=True)` is what reached it by now, to assert that something did not arrive.
+- `task.runs` lists the call ID of each run of the backend's tools for the task, to assert how many times a tool ran.
 - `await task.state()` and `await task.reached("canceled")` read the task's A2A state from the backend's store, `await task.failure()` the text it failed with; `await task.cancelled()` waits until the backend tool saw its run cancelled.
 
 ## Add a topology
@@ -122,7 +124,7 @@ request = {"call": "flights", "arguments": {"request": "Book a flight to Lisbon"
 delegation.override(FRONTEND, request, request)  # the frontend calls the tool twice in one turn
 ```
 
-A part is either text or `{"call": tool, "arguments": {...}}`. `delegation.override(FRONTEND, ..., router=True)` overrides the frontend's router instead, and a backend's name overrides that backend's model. Each override is used once, by the next request of that agent and role; one no request used fails the test at teardown.
+A part is either text or `{"call": tool, "arguments": {...}}`. `delegation.override(FRONTEND, ..., router=True)` overrides the frontend's router instead, and a backend's name overrides that backend's model. Each override is used once, by the next request of that agent and role; one no request used fails the test at teardown. `delegation.override(FRONTEND, ..., repeat=True)` instead answers every later request of that agent and role until the test ends, after its one-turn overrides, and is never reported unused.
 
 ## Cross a long timer and inject a failure
 

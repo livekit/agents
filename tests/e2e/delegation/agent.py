@@ -1,17 +1,14 @@
 """One agent process of a delegation, built from `E2E_DELEGATION`: the frontend, with a voice
 and a text entry point and the backends it hosts, or a backend, whose one tool takes its steps from
-the director. Every model in it is a `DirectedLLM`: the director answers each request with real
+the director. Every model in it is a `ScriptedLLM`: the director answers each request with real
 latency."""
 
 import asyncio
 import json
 import os
 import threading
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
-
-import aiohttp
 
 from livekit.agents import (
     Agent,
@@ -23,126 +20,24 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
-    _core,
-    llm,
     persisted,
 )
 from livekit.agents.a2a import A2AEndpoint, A2ASessionContext, RemoteAgent
 from livekit.agents.job import JobContext
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, AgentDBStorage
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 
 from ..framework.media import ToneSTT, ToneTTS
+from ..framework.scripted import ScriptedLLM, ScriptedPhrases, ask, follow_clock
 from .policy import HAND_OVER, PROPOSE
 
 DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
-DIRECTOR: str = DELEGATION["director"]
 
 # on LiveKit Cloud, threads are in its AgentDB; without, in local SQLite
 server = AgentServer(storage=AgentDBStorage() if DELEGATION["cloud"] else None)
 
 
-def follow_clock() -> None:
-    """Apply each host-time skip the director makes to this process, the worker or a job; a
-    process that was paused catches up in one skip, as one long pause."""
-    applied = 0.0
-    while True:
-        query = f"pid={os.getpid()}&agent={NAME}&at={applied}"
-        with urllib.request.urlopen(f"{DIRECTOR}/clock?{query}"):
-            pass
-        with urllib.request.urlopen(f"{DIRECTOR}/clock/skipped") as response:
-            skipped = json.load(response)["skipped"]
-        _core.skip_host_time(skipped - applied)
-        applied = skipped
-
-
-threading.Thread(target=follow_clock, name="e2e-clock", daemon=True).start()
-
-
-async def ask(path: str, body: dict[str, Any]) -> Any:
-    async with aiohttp.ClientSession() as http:
-        async with http.post(DIRECTOR + path, json=body, timeout=aiohttp.ClientTimeout()) as r:
-            r.raise_for_status()
-            return await r.json()
-
-
-class DirectedLLM(llm.LLM):
-    """`agent`'s model, which the director answers; its reply starts after the first-token
-    latency and streams a word at a time."""
-
-    def __init__(self, agent: str, role: str) -> None:
-        super().__init__()
-        self.agent, self.role = agent, role
-
-    @property
-    def model(self) -> str:
-        return f"directed:{self.agent}:{self.role}"
-
-    def chat(
-        self,
-        *,
-        chat_ctx: llm.ChatContext,
-        tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
-        **kwargs: object,
-    ) -> llm.LLMStream:
-        return _DirectedStream(
-            self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options
-        )
-
-
-class _DirectedStream(llm.LLMStream):
-    async def _run(self) -> None:
-        assert isinstance(self._llm, DirectedLLM)
-        tools = [
-            str(getattr(tool, "name", None) or getattr(getattr(tool, "info", None), "name", None))
-            for tool in self._tools
-        ]
-        reply = await ask(
-            "/model",
-            {
-                "agent": self._llm.agent,
-                "role": self._llm.role,
-                "tools": tools,
-                "chat_ctx": self._chat_ctx.to_dict(),
-            },
-        )
-        if "error" in reply:
-            raise RuntimeError(reply["error"])
-        for part in reply["parts"]:
-            if isinstance(part, dict):
-                call = llm.FunctionToolCall(
-                    name=part["call"],
-                    arguments=json.dumps(part["arguments"]),
-                    call_id=f"call_{os.urandom(4).hex()}",
-                )
-                self.send(
-                    llm.ChatChunk(
-                        id="reply", delta=llm.ChoiceDelta(role="assistant", tool_calls=[call])
-                    )
-                )
-                continue
-            for index, word in enumerate(part.split(" ")):
-                if index:
-                    await asyncio.sleep(reply["seconds_per_token"])
-                text = word if index == 0 else " " + word
-                self.send(
-                    llm.ChatChunk(id="reply", delta=llm.ChoiceDelta(role="assistant", content=text))
-                )
-
-
-class DirectedPhrases(dict[int, str]):
-    """The person's tones, learned from the director the first time each is heard."""
-
-    def __contains__(self, pitch: object) -> bool:
-        if not super().__contains__(pitch):
-            with urllib.request.urlopen(f"{DIRECTOR}/phrase/{pitch}") as response:
-                text = json.load(response)["text"]
-            if text is None:
-                return False
-            self[pitch] = text  # type: ignore[index]
-        return True
+threading.Thread(target=follow_clock, args=(NAME,), name="e2e-clock", daemon=True).start()
 
 
 def remote_tools(backends: dict[str, A2AEndpoint | str]) -> list[Any]:
@@ -189,7 +84,7 @@ def serve_backend(
             name=name,
             context_type=Backend,
             instructions="Hand each request to work and report what it returns.",
-            llm=DirectedLLM(name, "backend"),
+            llm=ScriptedLLM(name, "backend"),
             tools=remote_tools(backend["calls"]),
         )
 
@@ -198,7 +93,8 @@ def serve_backend(
         async def steps(run: RunContext) -> str | InputRequired | Failed:
             while True:
                 try:
-                    step = await ask("/step", {"backend": name, "task_id": task_id})
+                    call = run.function_call.call_id
+                    step = await ask("/step", {"backend": name, "task_id": task_id, "call": call})
                     if "wait" in step:
                         await asyncio.sleep(step["wait"])
                     elif "update" in step:
@@ -240,7 +136,7 @@ def serve_backend(
             return await steps(run)
 
         result = await TextSession(
-            agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM(name, "router"))
+            agent=agent, delegation=DelegationOptions(routing_model=ScriptedLLM(name, "router"))
         ).run(ctx.message, context=ctx.store.bind(app))
         await ctx.store.save_context(app)
         # a failed business step fails the backend's task, whatever its model replied
@@ -257,21 +153,21 @@ if DELEGATION["role"] == "frontend":
     frontend = Agent(
         name=NAME,
         instructions="Help the person; delegate their requests to the backends.",
-        llm=DirectedLLM(NAME, "frontend"),
+        llm=ScriptedLLM(NAME, "frontend"),
         tools=remote_tools({**DELEGATION["calls"], **hosted}),
     )
 
     @server.rtc_session()
     async def call(ctx: JobContext) -> None:
         stt = ToneSTT()
-        stt.phrases = DirectedPhrases()
+        stt.phrases = ScriptedPhrases()
         session = VoiceSession(
             stt=stt,
             tts=ToneTTS(),
             vad=None,
             turn_handling={"turn_detection": "stt"},
             aec_warmup_duration=0,
-            delegation=DelegationOptions(routing_model=DirectedLLM(NAME, "router")),
+            delegation=DelegationOptions(routing_model=ScriptedLLM(NAME, "router")),
             context=ctx.store.bind(),
         )
         await session.start(agent=frontend, room=ctx.room)
@@ -280,7 +176,7 @@ if DELEGATION["role"] == "frontend":
     async def text(ctx: A2ASessionContext) -> object:
         return await TextSession(
             agent=frontend,
-            delegation=DelegationOptions(routing_model=DirectedLLM(NAME, "router")),
+            delegation=DelegationOptions(routing_model=ScriptedLLM(NAME, "router")),
         ).run(ctx.message, context=ctx.store.bind())
 
 else:

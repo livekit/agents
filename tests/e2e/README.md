@@ -42,6 +42,10 @@ an ordinary RemoteAgent tool and resumes its input-required task after frontend 
 [A2A server API](https://adk.dev/a2a/quickstart-exposing/) with scripted inference. Pass
 `python=` to `start_app()` when the peer needs its own dependency environment.
 The shared `framework/media.py` also supplies the v1 compatibility speech fixtures.
+`framework/script.py` is the script service an app's scripted models, tones and host clock ask
+in the test process, and `framework/scripted.py` is its app side (`ScriptedLLM`,
+`ScriptedPhrases`, `follow_clock`), which reads the service's URL from `E2E_SCRIPT`. A suite
+subclasses `Script` for its own policy and routes, as `delegation/director.py` does.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,

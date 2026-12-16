@@ -23,10 +23,11 @@ from livekit.agents.a2a import AgentThreadGrant, Credentials
 from livekit.agents.storage import AgentDBStorage, SQLiteStorage, Storage, ThreadNotFound
 
 from ..framework.app import E2E, RunningApp
+from ..framework.script import WAIT_SECONDS, Request
 from ..framework.voice import Hearing, VoiceClient
 from ..resources import REQUEST_SECONDS, finish_cleanup
 from ..sfu import KEY, SECRET
-from .director import WAIT_SECONDS, Backend, Director, PolicyFailure, Task, Utterance
+from .director import Backend, Director, PolicyFailure, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
 
 FRONTEND = "frontend"
@@ -256,10 +257,21 @@ class Delegation:
         self.director.backends[name] = backend
         return backend
 
-    def override(self, agent: str, *parts: object, router: bool = False) -> None:
+    def override(
+        self, agent: str, *parts: object, router: bool = False, repeat: bool = False
+    ) -> None:
         """`agent`'s next model reply, or with `router` its router's, is `parts` instead of the
-        policy's: a model that misbehaves for one turn."""
-        self.director.overrides.setdefault((agent, router), []).append(list(parts))
+        policy's: a model that misbehaves for one turn; with `repeat`, every later reply until
+        the test ends, which is never reported unused."""
+        if repeat:
+            self.director.repeated[(agent, router)] = list(parts)
+        else:
+            self.director.overrides.setdefault((agent, router), []).append(list(parts))
+
+    def requests(self, agent: Backend | str) -> list[Request]:
+        """Every model request `agent` made so far, oldest first, as its model was shown it; its
+        router's are left out."""
+        return [r for r in self.director.requests.get(_named(agent), []) if r.role != "router"]
 
     async def skip(self, seconds: float) -> None:
         """Move the host clock of every agent process forward, for a framework timer of several
@@ -409,9 +421,8 @@ class Delegation:
                 for called in hosted
             ],
             "cloud": self.cloud,
-            "director": self.director.url,
         }
-        env = {"E2E_DELEGATION": json.dumps(delegation)}
+        env = {"E2E_DELEGATION": json.dumps(delegation), "E2E_SCRIPT": self.director.url}
         if not self.cloud:
             # the frontend's text door registers over WebTransport, self-signed on the local SFU
             env["LIVEKIT_WORKER_INSECURE"] = "1"
