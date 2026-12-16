@@ -737,7 +737,8 @@ class TaskLedger:
         with a one-line summary; an exception fails it with the error's type and message, and is
         re-raised. A turn that reports nothing leaves the task working: the frontend records the
         outcome it receives. Tool calls a reported run made are recorded as effects, by name;
-        those in ``write_tools`` as writes. A turn without a task id is not tracked.
+        those in ``write_tools`` as writes. A call that approval held (it asked, or a check of
+        the answer held it) is not an effect. A turn without a task id is not tracked.
         """
         task_id = ctx.task_id
         turn = TrackedTurn(self, task_id, write_tools=frozenset(write_tools))
@@ -1009,7 +1010,8 @@ def _outcome_event(output: object) -> TaskEvent | None:
 
 
 def _run_tools(output: object) -> list[str]:
-    """The names of the tool calls a run result recorded, when ``output`` is one."""
+    """The names of the tool calls a run result recorded, when ``output`` is one; a call that
+    approval held is left out."""
     new_messages = getattr(output, "new_messages", None)
     if not callable(new_messages):
         return []
@@ -1023,9 +1025,20 @@ def _run_tools(output: object) -> list[str]:
     for item in items:
         if getattr(item, "type", None) == "function_call":
             name = getattr(item, "name", None)
-            if isinstance(name, str):
+            if isinstance(name, str) and not _held_for_approval(item):
                 names.append(name)
     return names
+
+
+def _held_for_approval(call: object) -> bool:
+    """A call whose body never ran: it asked for approval, or a check of the answer held it."""
+    extra = getattr(call, "extra", None)
+    if not isinstance(extra, dict):
+        return False
+    if extra.get("lk.approval") == "asked":
+        return True
+    check = extra.get("lk.approval_check")
+    return check is not None and check != "agreed"
 
 
 # --- the caller's tool ------------------------------------------------------------------
