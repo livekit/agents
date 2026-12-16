@@ -2,7 +2,6 @@ use super::legs::{OpeningLeg, PendingLeg};
 use crate::rtc::wait;
 use crate::telemetry;
 use crate::voice::session::{self, Call, PeerHandle};
-use futures_util::{FutureExt, future::Shared};
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::voice::amd::{
     SIP_CALL_STATUS_ACTIVE, SIP_CALL_STATUS_ATTR, TRACK_PUBLICATION_TIMEOUT,
@@ -12,6 +11,7 @@ use lk_agents_abi::{
     AudioFrame, BoxFuture, FunctionToolCall, HostRef, Llm, SpeechEvent, StreamInput, Stt, TimerSet,
     Ts,
 };
+use lk_agents_net::signal;
 use lk_agents_net::task::TaskSet;
 use lk_agents_voice::agent_session::{
     AmdSpan, Answer, Command, IvrCommand, RequestId, SpeechCommand, SystemTap, TurnCommand,
@@ -41,7 +41,7 @@ use lk_agents_voice::amd::machine::classifier::{classification_request, classifi
 #[derive(Clone)]
 pub struct AmdHandle {
     /// All execute callers wait for the same session interrupt.
-    interrupted: Shared<BoxFuture<'static, ()>>,
+    interrupted: signal::Cell<Option<()>>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 
     listening: Arc<AtomicBool>,
@@ -58,7 +58,7 @@ impl AmdHandle {
     fn detached() -> Self {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         AmdHandle {
-            interrupted: async {}.boxed().shared(),
+            interrupted: signal::Cell::ended_with(Some(())),
             tx,
             listening: Arc::default(),
             _tasks: Arc::default(),
@@ -69,7 +69,8 @@ impl AmdHandle {
 impl lk_agents_abi::voice::amd::AmdPort for AmdHandle {
     fn execute(&self) -> BoxFuture<'static, ()> {
         self.input(In::Execute);
-        Box::pin(self.interrupted.clone())
+        let interrupted = self.interrupted.clone();
+        Box::pin(async move { interrupted.until(Option::is_some).await })
     }
 
     fn close(&self) -> BoxFuture<'static, ()> {
@@ -221,7 +222,12 @@ impl AmdSystem {
         let _ = peer.send(VoiceCommandOrigin::Amd, IvrCommand::Close);
         let (room, participant) = (setup.room.clone(), setup.participant.clone());
         let (call, answer) = session::open(interrupt_id, Answer::interrupt);
-        let interrupted = async move {
+        let system = AmdSystem::new(peer, setup, tx.clone(), call);
+        let listening = system.listening.clone();
+        let tasks = system.tasks.clone();
+        let spawner = system.peer.spawner.clone();
+        let (complete, interrupted) = signal::once();
+        tasks.spawn(spawner.as_ref(), "amd interrupt", async move {
             match answer.await {
                 Ok(Ok(())) => {}
                 // The verdict required no interrupt or the session ended.
@@ -230,13 +236,8 @@ impl AmdSystem {
                     log::warn!(target: lk_agents_abi::LOG_TARGET, reason:?; "AMD forced interrupt refused");
                 }
             }
-        }
-        .boxed()
-        .shared();
-        let system = AmdSystem::new(peer, setup, tx.clone(), call);
-        let listening = system.listening.clone();
-        let tasks = system.tasks.clone();
-        let spawner = system.peer.spawner.clone();
+            complete.resolve(());
+        });
         let time = system.peer.time.clone();
         let callee_tx = tx.clone();
         tasks.spawn(spawner.as_ref(), "amd callee", async move {

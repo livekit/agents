@@ -860,8 +860,10 @@ async def test_amd_interrupt_only_applies_to_the_greeting(interrupt: bool) -> No
             audio.speak()
             await asyncio.wait_for(gate.started.wait(), 3)
             assert not output.captured.is_set()
+            callers = asyncio.gather(detector.execute(), detector.execute())
             gate.release()
-            verdict = await asyncio.wait_for(detector.execute(), 5)
+            verdict, other = await asyncio.wait_for(callers, 5)
+            assert verdict is other
             assert verdict.category == AMDCategory.MACHINE_VM
             assert greeting.interrupted is interrupt
             voicemail = session.say("Please call us back.")
