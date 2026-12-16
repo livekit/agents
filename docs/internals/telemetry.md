@@ -301,7 +301,9 @@ Rust captures the process fields at the first logging or exporter setup.
 The host retains that snapshot for both. At dispatch, Rust copies the job ID,
 room ID, room name and agent name for logs and session reports.
 
-Storage supplies the conversation thread only after it resolves. The request supplies
+Storage supplies the conversation thread only after it resolves. When the job's thread lookup
+finishes, the attribution also keeps the dispatch's requested thread. Logs, spans and the
+exporter's job stamp report it only when it differs from the record's own thread. The request supplies
 the channel independently, even during call startup. Standalone text runs use
 `text`. A message without channel metadata still resolves to `a2a`.
 
@@ -330,6 +332,7 @@ its own request's channel. Turn cleanup keeps the incoming request's channel.
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
 | Conversation thread (spans, logs and Cloud metrics) | `lk.thread_id` | |
+| Requested thread, when it differs (spans, logs and Cloud metrics) | `lk.requested_thread_id` | |
 | Channel (spans, logs and Cloud metrics) | `lk.channel` | |
 | Room name | `lk.pii.room_name` | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |

@@ -63,6 +63,20 @@ impl CoreAttribution {
         ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
     }
 
+    /// The call's thread lookup finished: `thread` is what storage resolved for `job`'s
+    /// requested thread, `None` when it resolved none.
+    #[pyo3(signature = (job, thread))]
+    fn with_call_thread(
+        &self,
+        py: Python<'_>,
+        job: Bound<'_, PyAny>,
+        thread: ::std::option::Option<::std::string::String>,
+    ) -> PyResult<CoreAttribution> {
+        let job = crate::py_values::proto_job_from_py(job.as_any())?;
+        let out = py.detach(|| <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::with_call_thread(&self.0, job, thread));
+        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
+    }
+
     #[pyo3(signature = (parent))]
     fn with_job_from(
         &self,

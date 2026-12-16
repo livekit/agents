@@ -49,8 +49,15 @@ the [resolved message channel](channels.md). Delegation takes precedence, and
 the default is `a2a`. Nested runs inherit the active channel. Standalone text
 runs use `text`.
 
-The SDK ignores `lk.channel`, `lk.thread_id`, and `thread_id` in process metadata
-and application span attributes. Application metrics and Prometheus omit these labels.
+When a dispatch requests a thread, the SDK adds `lk.requested_thread_id` to the
+same signals after the thread lookup finishes, if the request differs from
+`lk.thread_id`. The field is present when storage refuses the request or no
+thread resolves, and when a session or run uses another thread. A request that
+matches the thread adds only `lk.thread_id`.
+
+The SDK ignores `lk.channel`, `lk.thread_id`, `lk.requested_thread_id`, and `thread_id`
+in process metadata and application span attributes. Application metrics and
+Prometheus omit these labels.
 
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
@@ -327,7 +334,7 @@ then falls back to `LIVEKIT_AGENT_VERSION`. It reads `lk.deployment_id` from
 `LIVEKIT_AGENT_DEPLOYMENT`. It omits missing values. Fields in `ctx.log_context_fields`
 override these defaults. Fields in `extra` take precedence over both.
 
-Only the SDK sets `lk.thread_id` and `lk.channel` on structured logs. Cloud metrics use the job's
+Only the SDK sets `lk.thread_id`, `lk.requested_thread_id` and `lk.channel` on structured logs. Cloud metrics use the job's
 resolved thread because the exporter aggregates measurements per job.
 
 The SDK uses `lk.pii.room_name` for the room name unless the application supplies

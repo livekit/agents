@@ -39,6 +39,10 @@ pub struct ConversationAttributes {
     /// The conversation thread ID, when the call or text run has a thread.
     #[attr(log_keys::THREAD_ID)]
     pub lk_thread_id: Option<String>,
+    /// The thread the dispatch requested, when it differs from `lk.thread_id`. Set after the
+    /// dispatch's thread lookup, also when storage refused it or no thread resolved.
+    #[attr(log_keys::REQUESTED_THREAD_ID)]
+    pub lk_requested_thread_id: Option<String>,
     /// The resolved A2A message channel, `voice` for a call, or `text` for a standalone text run.
     #[attr(log_keys::CHANNEL)]
     pub channel: Option<String>,
@@ -46,7 +50,8 @@ pub struct ConversationAttributes {
 
 impl ConversationAttributes {
     /// SDK-owned fields shared by structured logs and OTLP.
-    pub const KEYS: &'static [&'static str] = &[log_keys::THREAD_ID, log_keys::CHANNEL];
+    pub const KEYS: &'static [&'static str] =
+        &[log_keys::THREAD_ID, log_keys::REQUESTED_THREAD_ID, log_keys::CHANNEL];
 
     pub fn is_key(key: &str) -> bool {
         // Only OTLP reserves the bare spelling. Stdout uses it for the OS thread.
@@ -54,7 +59,25 @@ impl ConversationAttributes {
     }
 
     pub fn new(thread: Option<&str>, channel: Option<&str>) -> Self {
-        Self { lk_thread_id: thread.map(str::to_owned), channel: channel.map(str::to_owned) }
+        Self {
+            lk_thread_id: thread.map(str::to_owned),
+            lk_requested_thread_id: None,
+            channel: channel.map(str::to_owned),
+        }
+    }
+
+    /// The dispatch's `requested` thread, reported only when it differs from `thread`.
+    pub fn requested_thread<'a>(
+        requested: Option<&'a str>,
+        thread: Option<&str>,
+    ) -> Option<&'a str> {
+        requested.filter(|id| !id.is_empty() && Some(*id) != thread)
+    }
+
+    pub fn with_requested(mut self, requested: Option<&str>) -> Self {
+        self.lk_requested_thread_id =
+            Self::requested_thread(requested, self.lk_thread_id.as_deref()).map(str::to_owned);
+        self
     }
 
     pub fn voice(thread: Option<&str>) -> Self {
@@ -211,6 +234,7 @@ pub mod log_keys {
     pub const JOB_ID: &str = "job_id";
     pub const CHANNEL: &str = "lk.channel";
     pub const THREAD_ID: &str = "lk.thread_id";
+    pub const REQUESTED_THREAD_ID: &str = "lk.requested_thread_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

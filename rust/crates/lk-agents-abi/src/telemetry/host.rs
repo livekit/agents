@@ -26,6 +26,11 @@ pub trait HostAttribution: Send + Sync + Sized + 'static {
     #[host(call)]
     fn with_thread(&self, thread: Option<String>) -> Self;
 
+    /// The call's thread lookup finished: `thread` is what storage resolved for `job`'s
+    /// requested thread, `None` when it resolved none.
+    #[host(call)]
+    fn with_call_thread(&self, job: crate::worker::job::Job, thread: Option<String>) -> Self;
+
     #[host(call)]
     fn with_job_from(&self, parent: &Self) -> Self;
 

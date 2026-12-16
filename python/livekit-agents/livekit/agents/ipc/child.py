@@ -134,15 +134,19 @@ class _JobProc:
                     self._args.storage, job.info.job, partition_key=self._args.partition_key
                 )
             thread = self._job_ctx.thread
-            if thread is not None:
-                self._job_ctx._telemetry = self._job_ctx._telemetry.with_thread(thread.id)
-                self.log_filter.context = self._job_ctx._telemetry
-                telemetry._starting.set(telemetry._job_context().with_thread(thread.id))
+            thread_id = thread.id if thread is not None else None
+            self._job_ctx._telemetry = self._job_ctx._telemetry.with_call_thread(
+                job.info.job, thread_id
+            )
+            self.log_filter.context = self._job_ctx._telemetry
+            telemetry._starting.set(
+                telemetry._job_context().with_call_thread(job.info.job, thread_id)
+            )
             await self._job_ctx._prepare_store(self._args.partition_key)
         finally:
             telemetry._starting.reset(token)
         # The root span must exist before the job task can run.
-        run.start_trace(job, thread.id if thread is not None else None)
+        run.start_trace(job, thread_id)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
         job_task.add_done_callback(lambda _: self._client.stop())
         return run

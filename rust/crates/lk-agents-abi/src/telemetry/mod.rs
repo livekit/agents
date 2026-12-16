@@ -161,11 +161,19 @@ struct Current {
 pub struct Attribution {
     pub job: Option<Arc<JobKey>>,
     pub thread: Option<Arc<str>>,
+    /// The dispatch's thread, known once its lookup finished; reported only when it differs from
+    /// `thread`.
+    pub requested_thread: Option<Arc<str>>,
     pub channel: Option<Arc<str>>,
 }
 
 impl Attribution {
-    const EMPTY: Self = Self { job: None, thread: None, channel: None };
+    const EMPTY: Self = Self { job: None, thread: None, requested_thread: None, channel: None };
+
+    pub fn conversation(&self) -> spans::common::ConversationAttributes {
+        spans::common::ConversationAttributes::new(self.thread.as_deref(), self.channel.as_deref())
+            .with_requested(self.requested_thread.as_deref())
+    }
 
     pub fn log_fields(&self, mut add: impl FnMut(&'static str, &str)) {
         if let Some(job) = &self.job {
@@ -173,6 +181,13 @@ impl Attribution {
         }
         if let Some(thread) = &self.thread {
             add(spans::common::log_keys::THREAD_ID, thread);
+        }
+        let requested = spans::common::ConversationAttributes::requested_thread(
+            self.requested_thread.as_deref(),
+            self.thread.as_deref(),
+        );
+        if let Some(requested) = requested {
+            add(spans::common::log_keys::REQUESTED_THREAD_ID, requested);
         }
         if let Some(channel) = &self.channel {
             add(spans::common::log_keys::CHANNEL, channel);
@@ -182,7 +197,7 @@ impl Attribution {
 
 impl Cx {
     pub fn conversation_attributes(&self) -> spans::common::ConversationAttributes {
-        spans::common::ConversationAttributes::new(self.thread(), self.channel())
+        self.attribution.conversation()
     }
 
     pub fn attribution(&self) -> Attribution {
@@ -270,6 +285,12 @@ impl Cx {
     /// The resolved thread takes precedence over a room or session fallback.
     pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
         self.attribution.thread = thread.filter(|id| !id.is_empty()).map(Arc::from);
+        self
+    }
+
+    /// The dispatch's thread, once its lookup finished. Empty requests none.
+    pub fn with_requested_thread(mut self, requested: Option<&str>) -> Cx {
+        self.attribution.requested_thread = requested.filter(|id| !id.is_empty()).map(Arc::from);
         self
     }
 

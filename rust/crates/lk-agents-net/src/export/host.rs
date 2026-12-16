@@ -49,6 +49,16 @@ impl telemetry::host::HostAttribution for HostAttribution {
         next
     }
 
+    fn with_call_thread(
+        &self,
+        job: lk_agents_abi::worker::job::Job,
+        thread: Option<String>,
+    ) -> Self {
+        let mut next = self.with_thread(thread);
+        next.context.requested_thread = lk_agents_abi::worker::job::job_thread(&job).map(Arc::from);
+        next
+    }
+
     fn with_job_from(&self, parent: &Self) -> Self {
         let mut next = self.clone();
         next.context.job.clone_from(&parent.context.job);
@@ -153,11 +163,12 @@ impl HostSpan {
         let mut attributes = KeyValues::new();
         let conversation = attribution.as_ref().map(|a| &a.context);
         let job = conversation.and_then(|a| a.job.as_deref()).cloned();
-        common::ConversationAttributes::new(
-            conversation.and_then(|a| a.thread.as_deref()),
-            conversation.and_then(|a| a.channel.as_deref()),
-        )
-        .write(&mut attributes);
+        conversation
+            .map_or_else(
+                || common::ConversationAttributes::new(None, None),
+                telemetry::Attribution::conversation,
+            )
+            .write(&mut attributes);
         let open = Open {
             name,
             scope,

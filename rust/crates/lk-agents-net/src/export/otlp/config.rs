@@ -40,6 +40,8 @@ pub struct SessionIdentity {
     pub job_id: Option<String>,
     pub room_name: Option<String>,
     pub thread: Option<String>,
+    /// The dispatch's thread, once its lookup finished.
+    pub requested_thread: Option<String>,
     pub channel: Option<String>,
     pub agent_name: Option<String>,
 }
