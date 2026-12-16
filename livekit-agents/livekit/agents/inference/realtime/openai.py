@@ -158,6 +158,7 @@ class RealtimeModel(_RealtimeModel):
         elif not is_given(voice) and is_fish:
             resolved_voice = _fish.FISH_DEFAULT_VOICE
         resolved_modalities = modalities
+        resolved_max_session_duration = max_session_duration
         resolved_transcription = input_audio_transcription
         resolved_turn_detection = turn_detection
         # Preserve whether xAI's server VAD is a default the framework may disable.
@@ -174,6 +175,9 @@ class RealtimeModel(_RealtimeModel):
                 resolved_transcription = _fish.fish_input_transcription(True)
             if not is_given(resolved_turn_detection):
                 resolved_turn_detection = _fish.fish_default_turn_detection()
+            # the recycle default is for OpenAI's session cap; Fish sessions have none
+            if not is_given(resolved_max_session_duration):
+                resolved_max_session_duration = None
 
         super().__init__(
             model=model,
@@ -190,7 +194,7 @@ class RealtimeModel(_RealtimeModel):
             api_key="livekit-inference",
             base_url=base_url or get_default_inference_url(),
             http_session=http_session,
-            max_session_duration=max_session_duration,
+            max_session_duration=resolved_max_session_duration,
             conn_options=conn_options,
         )
         # LiveKit Inference always uses the OpenAI-compatible protocol; ambient Azure
@@ -204,7 +208,10 @@ class RealtimeModel(_RealtimeModel):
             # keeps its own turn detection, as the google plugin does.
             self._capabilities.can_disable_turn_detection = False
         if is_fish:
-            _fish.apply_fish_capabilities(self, turn_detection_given=is_given(turn_detection))
+            # the framework asks for the reply to a tool result, so a drain handoff waits for it
+            _fish.apply_fish_capabilities(
+                self, turn_detection_given=is_given(turn_detection), auto_tool_reply=False
+            )
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
             api_key=resolved_api_key,

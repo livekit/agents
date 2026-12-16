@@ -63,13 +63,19 @@ def fish_input_transcription(enabled: bool) -> AudioTranscription | None:
     return AudioTranscription() if enabled else None
 
 
-def apply_fish_capabilities(model: RealtimeModel, *, turn_detection_given: bool) -> None:
-    """Set the capabilities a model running on the Fish Audio Realtime API has."""
+def apply_fish_capabilities(
+    model: RealtimeModel, *, turn_detection_given: bool, auto_tool_reply: bool = True
+) -> None:
+    """Set the capabilities a model running on the Fish Audio Realtime API has.
+
+    ``auto_tool_reply`` False asks for the reply to a tool result with ``response.create``,
+    as with OpenAI; the server attaches it to the continuation it starts by itself.
+    """
     # the base reads OPENAI_API_VERSION and switches to Azure's URL and key header
     model._opts.is_azure = False
     model._opts.api_version = None
     # the server continues the reply once it has the tool results
-    model._capabilities.auto_tool_reply_generation = True
+    model._capabilities.auto_tool_reply_generation = auto_tool_reply
     # tool_choice is ignored by the server
     model._capabilities.per_response_tool_choice = False
     # a session may turn the server's turn detection off, unless the caller set it
@@ -148,6 +154,8 @@ class FishRealtimeSession(RealtimeSession):
             wire["instructions"] = given["instructions"]
         if "tools" in given:
             wire["tools"] = given["tools"]
+        if "output_modalities" in given:
+            wire["output_modalities"] = given["output_modalities"]
 
         audio = given.get("audio")
         if audio:

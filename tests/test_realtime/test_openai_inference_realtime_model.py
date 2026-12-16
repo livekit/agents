@@ -271,9 +271,24 @@ async def test_initial_session_update_omits_gateway_model_field(
 def test_fishaudio_model_has_fish_capabilities() -> None:
     model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
 
-    assert model.capabilities.auto_tool_reply_generation is True
+    # the framework asks for the reply to a tool result, as with OpenAI, so a drain
+    # handoff waits on it; Fish attaches the request to the continuation it starts
+    assert model.capabilities.auto_tool_reply_generation is False
     assert model.capabilities.per_response_tool_choice is False
     assert model.capabilities.can_disable_turn_detection is True
+    # Fish sessions have no cap to recycle ahead of
+    assert model._opts.max_session_duration is None
+
+
+async def test_fishaudio_text_only_output_reaches_the_wire(paused_realtime_main: None) -> None:
+    model = RealtimeModel(
+        "fishaudio/realtime-1-mini", api_key="key", api_secret="secret", modalities=["text"]
+    )
+    session = model.session()
+
+    event = session._msg_ch.recv_nowait()
+    assert event["session"]["output_modalities"] == ["text"]
+    await session.aclose()
 
 
 async def test_fishaudio_session_speaks_the_fish_protocol(
@@ -300,6 +315,7 @@ async def test_fishaudio_session_speaks_the_fish_protocol(
         "event_id": event["event_id"],
         "session": {
             "type": "realtime",
+            "output_modalities": ["audio"],
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": 24000},
