@@ -79,3 +79,18 @@ Known limits, which follow from publishing Gemini's stream as it arrives:
 If the avatar closes while the session keeps running, the agent's speech goes back to the audio output the session had before the avatar started. A reply playing at that moment is cut off, and speech queued behind it plays on that output. A session started after the avatar published no room audio of its own, so it has none to go back to.
 
 - [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)
+
+## Gemini Live Duplex
+
+`gemini-live-duplex-1` is a full-duplex voice model: it listens and speaks at once, backchannels, and handles barge-in itself. It runs on the Live Interactions API rather than the Live API, so it has its own class:
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import google
+
+session = AgentSession(
+    llm=google.realtime.GeminiLiveDuplexModel(voice="Kore"),
+)
+```
+
+It is available on the Gemini Developer API only, in English (`en-US`). Instructions, voice, and tools are fixed once the session starts, and the model takes no text input or seeded history, so `generate_reply()` is not supported: ask for a greeting in the instructions instead. Function tools and `google.tools.GoogleSearch()` run in the background while the model keeps talking. The API has no session resumption, so after a dropped connection the plugin starts a new interaction: the model starts over without the conversation so far, and greets again if its instructions say to. A tool result for a call made before the drop is discarded with a warning. Once the interaction exists, only an authentication or permission error ends the session; other error events are reported as recoverable and the conversation continues.
