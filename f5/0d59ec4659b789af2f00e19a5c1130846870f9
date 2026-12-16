@@ -1,0 +1,40 @@
+rust/crates/lk-agents-py/src/py_bindings_tests.py
+  s_cdcffe50829f79::t_84cc9b0cbe8580 774-789,793-823,825-838,841,847-860,864-871
+  s_cdcffe50829f79::t_c8f17824365952 790-792
+  s_cdcffe50829f79::t_ca4b8b7247bb44 824,839-840,842-846,861-863
+python/livekit-agents/livekit/agents/voice/_session_bindings.py
+  s_cdcffe50829f79::t_18320a0df34abb 307
+python/livekit-agents/livekit/agents/voice/amd.py
+  s_cdcffe50829f79::t_c8f17824365952 153-155,211
+  s_cdcffe50829f79::t_73aff6fc80c56c 145,147,149,158,196,212-218
+rust/crates/lk-agents-runtime/src/voice/session/mod.rs
+  s_cdcffe50829f79::t_18320a0df34abb 629,633
+rust/crates/lk-agents-runtime/src/voice/session/class.rs
+  s_cdcffe50829f79::t_18320a0df34abb 885-888,892-895
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  s_cdcffe50829f79::t_ba03c84f6f878e 868,870
+rust/crates/lk-agents-abi/src/voice/amd.rs
+  s_cdcffe50829f79::t_c54654bfecd90b 239-241
+rust/crates/lk-agents-abi/src/voice/session.rs
+  s_cdcffe50829f79::t_635f390ebccb73 960-961,964-965
+rust/crates/lk-agents-py/src/generated/voice.rs
+  s_cdcffe50829f79::t_7a0a602ed1cbd1 4187,4189-4193,4197,4199-4203
+rust/crates/lk-agents-runtime/src/voice/amd.rs
+  s_cdcffe50829f79::t_166c53f0cfe4fb 4-5,12-13,17-18,43-44,60-65,70,72,75,77-82,91-96,185-186,213,223-236,252,255-260,267,334,336,444,452-460
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f50d59ec4659b789af2f00e19a5c1130846870f9",
+  "prompts": {},
+  "sessions": {
+    "s_cdcffe50829f79": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280db-d234-75c0-a3ab-aa86d112f54b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
