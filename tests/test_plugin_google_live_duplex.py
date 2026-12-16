@@ -512,17 +512,18 @@ async def test_a_refused_configuration_is_not_retried(monkeypatch: pytest.Monkey
 
 
 class _ClosedAfterCreationWS(_FakeWS):
-    """Creates the interaction, then the first connection closes with 1007."""
+    """Creates the interaction, then the first connection closes with ``code``."""
 
-    def __init__(self) -> None:
+    def __init__(self, code: int = 1007) -> None:
         super().__init__()
         self.connections = 0
+        self.code = code
 
     async def receive(self) -> aiohttp.WSMessage:
         if self.connections > 1:
             await asyncio.Event().wait()
         await asyncio.sleep(0.05)
-        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1007, "Internal invalid argument.")
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, self.code, "closed")
 
 
 async def test_an_invalid_argument_close_after_creation_is_retried(
@@ -543,6 +544,26 @@ async def test_an_invalid_argument_close_after_creation_is_retried(
     assert fake.connections == 2
     assert len(fake.of_type("interaction.create")) == 2
     assert all(e.recoverable for e in errors)
+    await session.aclose()
+
+
+async def test_a_fatal_close_after_creation_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _ClosedAfterCreationWS(code=1009)
+
+    async def _create_ws_conn(self: GeminiLiveDuplexSession) -> _ClosedAfterCreationWS:
+        fake.session = self
+        fake.connections += 1
+        return fake
+
+    monkeypatch.setattr(GeminiLiveDuplexSession, "_create_ws_conn", _create_ws_conn)
+    session = await _start(GeminiLiveDuplexModel(api_key="key"))
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    await asyncio.sleep(5)
+    assert fake.connections == 1
+    assert errors and not errors[-1].recoverable
     await session.aclose()
 
 
