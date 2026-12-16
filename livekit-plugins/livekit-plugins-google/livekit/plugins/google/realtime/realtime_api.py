@@ -8,7 +8,7 @@ import math
 import os
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,7 +19,7 @@ from google.auth._default_async import default_async
 from google.genai import Client as GenAIClient, types
 from google.genai.live import AsyncSession
 from livekit import rtc
-from livekit.agents import APIConnectionError, LanguageCode, llm, utils
+from livekit.agents import APIConnectionError, APITimeoutError, LanguageCode, llm, utils
 from livekit.agents.llm._provider_format.utils import _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
@@ -223,6 +223,45 @@ def _warn_scheduling_rejected_by_thinking(model: str) -> None:
         f"tool_response_scheduling will be ignored: '{model}' rejects scheduling on tool "
         "responses when thinking_level is above MINIMAL."
     )
+
+
+def _merge_inference_headers(
+    headers: dict[str, str], inference_headers: dict[str, str]
+) -> dict[str, str]:
+    """`headers` with `inference_headers` over them, matching names case-insensitively.
+
+    The websocket handshake refuses two user agents that differ only in case, so a caller's
+    is folded into the one lower-case `user-agent` that google-genai adds its label to.
+    """
+    merged = dict(headers)
+    for name, value in inference_headers.items():
+        for existing in [k for k in merged if k.lower() == name.lower()]:
+            given = merged.pop(existing)
+            if name.lower() == "user-agent":
+                value = f"{value} {given}"
+        merged[name] = value
+    return merged
+
+
+@contextlib.asynccontextmanager
+async def _bounded_connect(
+    connect: contextlib.AbstractAsyncContextManager[AsyncSession], timeout: float | None
+) -> AsyncIterator[AsyncSession]:
+    """Enter `connect` within `timeout` seconds; the open session itself has no deadline.
+
+    google-genai's own timeouts end at the websocket upgrade, and it then waits for
+    setupComplete with none.
+    """
+    if timeout is None:
+        async with connect as session:
+            yield session
+        return
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            session = await asyncio.wait_for(stack.enter_async_context(connect), timeout)
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError(f"Gemini Live did not complete setup within {timeout} s") from e
+        yield session
 
 
 def _inference_refused(error: BaseException) -> bool:
@@ -1266,6 +1305,8 @@ class RealtimeSession(llm.RealtimeSession):
             if f.cancelled() and is_current:
                 # external cancel: signal interrupt to Gemini via activity_start
                 self.interrupt()
+            # a request that never started a reply no longer holds off a goAway's reconnect
+            self._reconnect_if_quiet()
 
         fut.add_done_callback(_on_fut_done)
 
@@ -1370,7 +1411,9 @@ class RealtimeSession(llm.RealtimeSession):
             )
         http_options.headers = dict(http_options.headers or {})
         if self._opts.inference_headers is not None:
-            http_options.headers.update(self._opts.inference_headers())
+            http_options.headers = _merge_inference_headers(
+                http_options.headers, self._opts.inference_headers()
+            )
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
 
         return GenAIClient(
@@ -1414,8 +1457,11 @@ class RealtimeSession(llm.RealtimeSession):
                 config = self._build_connect_config()
                 logger.debug("connecting to Gemini Realtime API")
                 t0 = time.perf_counter()
-                async with self._client.aio.live.connect(
-                    model=self._opts.model, config=config
+                async with _bounded_connect(
+                    self._client.aio.live.connect(model=self._opts.model, config=config),
+                    self._opts.conn_options.timeout
+                    if self._opts.inference_headers is not None
+                    else None,
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
@@ -2355,7 +2401,19 @@ class RealtimeSession(llm.RealtimeSession):
         gen._done = True
         if lk_google_debug:
             logger.debug("generation done", extra={"lk.pii.generation": str(gen)})
-        if self._reconnect_when_quiet:
+        self._reconnect_if_quiet()
+
+    def _replying(self) -> bool:
+        """Whether a reply is in flight: one being generated, or one requested and not started.
+
+        A reconnect drops both: the request went out on the old socket.
+        """
+        gen = self._current_generation
+        fut = self._pending_generation_fut
+        return (gen is not None and not gen._done) or (fut is not None and not fut.done())
+
+    def _reconnect_if_quiet(self) -> None:
+        if self._reconnect_when_quiet and not self._replying():
             self._session_should_close.set()
 
     def _close_output_streams(self, gen: _ResponseGeneration) -> None:
@@ -2528,9 +2586,8 @@ class RealtimeSession(llm.RealtimeSession):
     def _handle_go_away(self, go_away: types.LiveServerGoAway) -> None:
         logger.warning("Gemini server will disconnect soon", extra={"time_left": go_away.time_left})
         # TODO(dz): this isn't a seamless reconnection just yet
-        gen = self._current_generation
         time_left = _parse_duration(go_away.time_left)
-        if gen is None or gen._done or time_left is None:
+        if not self._replying() or time_left is None:
             self._session_should_close.set()
             return
         # let the reply in flight finish, then reconnect, but before the server cuts the socket

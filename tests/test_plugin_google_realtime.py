@@ -3667,6 +3667,56 @@ async def test_go_away_reconnects_before_its_deadline(monkeypatch: pytest.Monkey
         assert session._session_should_close.is_set()
 
 
+async def test_go_away_lets_a_requested_reply_start_and_finish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server has the reply request; a reconnect now would drop it."""
+    async with _make_session(monkeypatch) as session:
+        fut = session.generate_reply()
+        session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+        assert not session._session_should_close.is_set()
+
+        session._start_new_generation()
+        assert fut.done()
+        assert not session._session_should_close.is_set()
+        session._mark_current_generation_done()
+        assert session._session_should_close.is_set()
+
+
+async def test_go_away_keeps_a_reply_requested_during_the_last_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply asked for while another plays, before or after the goAway, starts first."""
+    for request_after_go_away in (False, True):
+        async with _make_session(monkeypatch) as session:
+            session._start_new_generation()
+            if not request_after_go_away:
+                session.generate_reply()
+            session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+            if request_after_go_away:
+                session.generate_reply()
+            session._handle_server_content(types.LiveServerContent(turn_complete=True))
+            assert not session._session_should_close.is_set()
+
+            session._start_new_generation()
+            session._handle_server_content(types.LiveServerContent(turn_complete=True))
+            assert session._session_should_close.is_set()
+
+
+async def test_go_away_reconnects_once_a_requested_reply_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _make_session(monkeypatch) as session:
+        fut = session.generate_reply()
+        session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+        await asyncio.sleep(4.9)
+        assert not session._session_should_close.is_set()
+        await asyncio.sleep(0.2)
+        assert fut.done()
+        await asyncio.sleep(0)
+        assert session._session_should_close.is_set()
+
+
 async def test_go_away_without_a_deadline_reconnects_now(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _make_session(monkeypatch) as session:
         session._start_new_generation()

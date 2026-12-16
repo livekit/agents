@@ -14,7 +14,7 @@ from google.genai.live import AsyncLive
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
-from livekit.agents import APIConnectOptions, llm
+from livekit.agents import APIConnectOptions, APITimeoutError, llm
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -198,3 +198,64 @@ async def test_a_refusal_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [e.recoverable for e in errors] == [False]
     # the Vertex/Gemini API model-name hint does not apply to LiveKit Inference
     assert "Hint" not in str(errors[0].error)
+
+
+async def test_a_setup_that_never_completes_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """google-genai waits for setupComplete with no deadline; conn_options.timeout bounds it."""
+    attempts = 0
+    released = 0
+    connected = asyncio.Event()
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[object]:
+        nonlocal attempts, released
+        attempts += 1
+        if attempts == 1:
+            try:
+                await asyncio.sleep(3600)  # upgraded, but setupComplete never comes
+            finally:
+                released += 1
+        connected.set()
+        raise asyncio.CancelledError
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    model = RealtimeModel.with_livekit_inference(
+        "google/gemini-4-live",
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=5),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await asyncio.wait_for(connected.wait(), 30)
+    finally:
+        with contextlib.suppress(Exception):
+            await session.aclose()
+
+    assert attempts == 2
+    assert released == 1  # the stalled attempt was torn down before the next one
+    assert [e.recoverable for e in errors] == [True]
+    assert isinstance(errors[0].error, APITimeoutError)
+
+
+async def test_a_callers_user_agent_joins_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two user agents that differ only in case fail the websocket handshake."""
+    model = RealtimeModel.with_livekit_inference(
+        "google/gemini-4-live",
+        http_options=types.HttpOptions(
+            headers={"User-Agent": "my-agent/1.0", "AUTHORIZATION": "Bearer stale", "X-Trace": "1"}
+        ),
+    )
+    session = model.session()
+    try:
+        headers = session._client._api_client._http_options.headers
+        assert [k for k in headers if k.lower() == "user-agent"] == ["user-agent"]
+        assert headers["user-agent"].startswith("google-genai-sdk/")
+        assert "LiveKit Agents/" in headers["user-agent"]
+        assert headers["user-agent"].endswith("my-agent/1.0")
+        assert [k for k in headers if k.lower() == "authorization"] == ["Authorization"]
+        assert headers["Authorization"] != "Bearer stale"
+        assert headers["X-Trace"] == "1"
+    finally:
+        await session.aclose()
