@@ -590,6 +590,8 @@ class AvatarSession(
 
     def _find_voice(self, agent_session: AgentSession[Any]) -> None:
         """Attach to the agent's atmee TTS, if it speaks with one of this avatar."""
+        if self._avatar_lost:
+            return  # its render is ended: the voice goes on alone
         try:
             agent: Agent | None = agent_session.current_agent
         except RuntimeError:  # the agent session has not started yet
@@ -1039,9 +1041,7 @@ class AvatarSession(
                     "atmee avatar renderer lost; continuing without the avatar",
                     extra={"session_id": self.session_id, "reason": why},
                 )
-                self._schedule_end()
-                self._avatar_lost = True
-                self.emit("avatar_lost", None)
+                self._continue_without_avatar(None)
             return
         logger.warning(
             "atmee avatar renderer lost; starting a replacement",
@@ -1054,6 +1054,15 @@ class AvatarSession(
         self._replace_task = asyncio.create_task(
             self._replace(agent_session, room, retiring=retiring)
         )
+
+    def _continue_without_avatar(self, error: Exception | None) -> None:
+        self._schedule_end()
+        self._avatar_lost = True
+        if self._voice is not None:
+            # the ended render refuses speech sessions linked to it: the voice goes on alone
+            self._voice._detach(self)
+            self._voice = None
+        self.emit("avatar_lost", error)
 
     def _ceiling_left(self) -> float:
         elapsed = asyncio.get_running_loop().time() - self._render_started_at
@@ -1087,9 +1096,7 @@ class AvatarSession(
             logger.warning(
                 "could not replace the lost atmee avatar; continuing without it", extra=extra
             )
-            self._schedule_end()  # a retiring render that left is not ended yet
-            self._avatar_lost = True
-            self.emit("avatar_lost", e)
+            self._continue_without_avatar(e)  # a retiring render that left is not ended yet
 
     async def _start_replacement(
         self, agent_session: AgentSession[Any], room: rtc.Room, *, retiring: bool

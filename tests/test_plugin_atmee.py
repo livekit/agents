@@ -1000,6 +1000,46 @@ async def test_a_lost_renderer_leaves_the_voice_waiting_for_no_receipt(
     await s.avatar.aclose()
 
 
+@pytest.mark.parametrize("order", ["renderer-first", "session-first", "refused-after-loss"])
+async def test_a_voice_carries_on_unlinked_once_its_avatar_is_lost(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    # the lost render is ended: a speech session linked to it is refused
+    monkeypatch.setattr(atmee_avatar, "_MAX_REPLACEMENTS", 0)
+    FakeSpeechServer(fake)
+    fake.reserve("spch_1", mode="text", avatarSessionId=SESSION_ID)
+    ended = {"error": "avatar_session_ended", "message": "the avatar session has ended"}
+    refusal = asyncio.Event()
+    if order != "renderer-first":
+        fake.script("POST", SPEECH, 409, ended, gate=refusal)
+    fake.reserve("spch_2", mode="text")
+    voice = fake.voice()
+    s = await _started_avatar(fake, voice=voice, output=FakeOutput())
+    voice._session().ensure_started()
+    await _until(lambda: _text_connected(voice))
+    if order != "renderer-first":
+        # the render's end closes its speech session before the renderer is seen leaving
+        await fake.sockets[0].send_json({"type": "session.closed", "reason": "expired"})
+        await fake.sockets[0].close()
+        await _until(lambda: len(fake.calls("POST", SPEECH)) == 2)
+        if order == "session-first":
+            refusal.set()
+            await _until(lambda: voice._text is not None and voice._text.stopped)
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: s.events["avatar_lost"])
+    s.agent_session.emit("speech_created", None)  # the next reply: no voice to take back
+    if order == "refused-after-loss":
+        refusal.set()
+        await _until(lambda: voice._text is not None and voice._text.stopped)
+    elif order == "renderer-first":
+        voice._session()._connection.reconnect()  # the server closes the linked session
+    audio, words = await _speak(voice, "Still talking.")
+    assert audio and [str(w) for w in words] == ["Still talking."]
+    reserved = fake.calls("POST", SPEECH)
+    assert "avatarSessionId" not in reserved[-1].json
+    await s.avatar.aclose()
+
+
 async def test_a_capture_waiting_for_the_renderer_ends_when_it_is_lost() -> None:
     # the base waits for the renderer's video before sending: here it never comes
     out = _AvatarAudioOutput(FakeRoom(), destination_identity="atmee-avatar-agent")  # type: ignore[arg-type]

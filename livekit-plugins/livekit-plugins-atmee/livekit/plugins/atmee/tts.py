@@ -236,13 +236,17 @@ class TTS(tts.StreamAdapter):
 
     def _session(self) -> _TextSession:
         text = self._text
+        link = self._avatar.session_id if self._avatar is not None else None
         # one that ended for good, or failed too often lately, stays, so the next
-        # replies fail at once: a new session would be reserved only to fail the same way
+        # replies fail at once: a new session would be reserved only to fail the same way.
+        # Unless it was linked to a render the voice has left, which may have refused it.
         if (
             text is not None
             and text.stopped
-            and not text.ended
-            and record_transient(self._transient_closes)
+            and (
+                text.linked_to != link
+                or (not text.ended and record_transient(self._transient_closes))
+            )
         ):
             self._text = None
             task = asyncio.create_task(text.aclose())
@@ -356,6 +360,11 @@ class _TextSession:
         )
         self._error: APIError | None = None
         self._reconnect_when_idle = False
+
+    @property
+    def linked_to(self) -> str | None:
+        """The avatar session its latest speech session was linked to."""
+        return self._linked_to
 
     def _link(self) -> str | None:
         avatar = self._voice._avatar

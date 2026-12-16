@@ -73,7 +73,7 @@ When the machine rendering the avatar retires or is lost, the plugin starts a re
 same identity and moves the agent's audio to it, then emits `avatar_replaced` with the new
 `AvatarSessionInfo`. Each replacement is billed as its own render within what is left of
 `max_duration_seconds`. If none can be started, it emits `avatar_lost` (with the error, if any) and
-gives the agent back its previous audio output, if it had one:
+gives the agent back its previous audio output, if it had one, where `atmee.TTS` keeps speaking:
 
 ```python
 @avatar.on("avatar_lost")
