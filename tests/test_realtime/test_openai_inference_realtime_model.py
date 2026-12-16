@@ -271,9 +271,8 @@ async def test_initial_session_update_omits_gateway_model_field(
 def test_fishaudio_model_has_fish_capabilities() -> None:
     model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
 
-    # the framework asks for the reply to a tool result, as with OpenAI, so a drain
-    # handoff waits on it; Fish attaches the request to the continuation it starts
-    assert model.capabilities.auto_tool_reply_generation is False
+    # the server continues the reply after a tool result; asking would cancel it first
+    assert model.capabilities.auto_tool_reply_generation is True
     assert model.capabilities.per_response_tool_choice is False
     assert model.capabilities.can_disable_turn_detection is True
     # Fish sessions have no cap to recycle ahead of
@@ -344,6 +343,28 @@ async def test_fishaudio_session_is_not_quiet_while_a_tool_call_is_pending(
 
     session._pending_call_ids.add("call_1")  # type: ignore[attr-defined]
     assert session._handoff_quiet() is False
+
+    # the result is sent but the server has not started the reply it continues with
+    chat_ctx = llm.ChatContext()
+    chat_ctx.items.append(
+        llm.FunctionCall(id="item_call", call_id="call_1", name="get_weather", arguments="{}")
+    )
+    chat_ctx.items.append(
+        llm.FunctionCallOutput(
+            id="item_out", call_id="call_1", name="get_weather", output="sunny", is_error=False
+        )
+    )
+    session._create_update_chat_ctx_events(chat_ctx)
+    assert session._handoff_quiet() is False
+
+    session._handle_response_created(
+        ResponseCreatedEvent.construct(
+            type="response.created",
+            event_id="evt",
+            response={"id": "resp_continuation", "object": "realtime.response", "output": []},
+        )
+    )
+    assert session.awaiting_tool_continuation is False  # type: ignore[attr-defined]
     await session.aclose()
 
 

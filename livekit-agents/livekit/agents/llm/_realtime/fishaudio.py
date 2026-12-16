@@ -63,19 +63,13 @@ def fish_input_transcription(enabled: bool) -> AudioTranscription | None:
     return AudioTranscription() if enabled else None
 
 
-def apply_fish_capabilities(
-    model: RealtimeModel, *, turn_detection_given: bool, auto_tool_reply: bool = True
-) -> None:
-    """Set the capabilities a model running on the Fish Audio Realtime API has.
-
-    ``auto_tool_reply`` False asks for the reply to a tool result with ``response.create``,
-    as with OpenAI; the server attaches it to the continuation it starts by itself.
-    """
+def apply_fish_capabilities(model: RealtimeModel, *, turn_detection_given: bool) -> None:
+    """Set the capabilities a model running on the Fish Audio Realtime API has."""
     # the base reads OPENAI_API_VERSION and switches to Azure's URL and key header
     model._opts.is_azure = False
     model._opts.api_version = None
     # the server continues the reply once it has the tool results
-    model._capabilities.auto_tool_reply_generation = auto_tool_reply
+    model._capabilities.auto_tool_reply_generation = True
     # tool_choice is ignored by the server
     model._capabilities.per_response_tool_choice = False
     # a session may turn the server's turn detection off, unless the caller set it
@@ -102,6 +96,8 @@ class FishRealtimeSession(RealtimeSession):
         self._deferred_events: list[tuple[str, Callable[[Any], None], Any]] = []
         # the tool calls the server is still waiting on a result for
         self._pending_call_ids: set[str] = set()
+        # every tool result is sent and the server has yet to start the reply it continues with
+        self._awaiting_continuation = False
         # whether the user ended a turn since the last tool call that the server answers
         # itself: the next response answers them, not the tool
         self._user_turn_after_tool_call = False
@@ -131,6 +127,7 @@ class FishRealtimeSession(RealtimeSession):
         self._deferred_response_ids = set()
         self._deferred_events = []
         self._pending_call_ids = set()
+        self._awaiting_continuation = False
         self._user_turn_after_tool_call = False
         self._skips_tool_wait = {}
         self._client_item_ids = set()
@@ -233,9 +230,23 @@ class FishRealtimeSession(RealtimeSession):
                 # the base shortens call ids to OpenAI's 32 characters; the server's are
                 # longer, and a tool result must name its call exactly
                 event.item.call_id = chat_item.call_id  # type: ignore[union-attr]
-            if chat_item.type == "function_call_output":
+            if chat_item.type == "function_call_output" and (
+                chat_item.call_id in self._pending_call_ids
+            ):
                 self._pending_call_ids.discard(chat_item.call_id)
+                if not self._pending_call_ids:
+                    self._awaiting_continuation = True
         return events
+
+    @property
+    def awaiting_tool_continuation(self) -> bool:
+        """Whether a reply is still to come on this connection: one held for tool results,
+        or the one the server starts by itself once it has them. Reconnecting loses it."""
+        return (
+            self._awaiting_continuation
+            or len(self._pending_call_ids) > 0
+            or len(self._deferred_response_ids) > 0
+        )
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         try:
@@ -286,6 +297,7 @@ class FishRealtimeSession(RealtimeSession):
 
     def interrupt(self) -> None:
         super().interrupt()
+        self._awaiting_continuation = False
         if not self._deferred_response_ids:
             return
         # a held reply was never heard: drop it rather than play it after the cut
@@ -382,6 +394,7 @@ class FishRealtimeSession(RealtimeSession):
                     )
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
+        self._awaiting_continuation = False
         response_id = event.response.id
         skips_tool_wait = self._skips_tool_wait.get(response_id) if response_id else None
         if skips_tool_wait is None:

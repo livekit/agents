@@ -208,10 +208,7 @@ class RealtimeModel(_RealtimeModel):
             # keeps its own turn detection, as the google plugin does.
             self._capabilities.can_disable_turn_detection = False
         if is_fish:
-            # the framework asks for the reply to a tool result, so a drain handoff waits for it
-            _fish.apply_fish_capabilities(
-                self, turn_detection_given=is_given(turn_detection), auto_tool_reply=False
-            )
+            _fish.apply_fish_capabilities(self, turn_detection_given=is_given(turn_detection))
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
             api_key=resolved_api_key,
@@ -538,7 +535,6 @@ class _FishRealtimeSession(_fish.FishRealtimeSession, RealtimeSession):
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
 
     def _handoff_quiet(self) -> bool:
-        # a reply held for tool results lives only on this connection
-        if self._deferred_response_ids or self._pending_call_ids:
+        if self.awaiting_tool_continuation:
             return False
         return super()._handoff_quiet()
