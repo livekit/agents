@@ -52,6 +52,8 @@ class _TTSStatus:
     # consecutive failed recovery checks, and the loop time before which no new check starts
     failed_checks: int = 0
     next_check_at: float = 0.0
+    # counts restorations; a check started in an earlier unavailable episode has no say
+    recovery_generation: int = 0
     # user attempts in flight; only their notices are forwarded (a probe's audio is discarded)
     serving: int = 0
     # the latest user attempt that selected this instance and has not failed (sticky routing);
@@ -262,6 +264,7 @@ class FallbackAdapter(
     def _reset_recovery_backoff(status: _TTSStatus) -> None:
         status.failed_checks = 0
         status.next_check_at = 0.0
+        status.recovery_generation += 1
 
     def _try_recovery(self, tts: TTS) -> None:
         """Start a background recovery check of ``tts``, which a request found unavailable,
@@ -280,11 +283,13 @@ class FallbackAdapter(
 
     async def _recover(self, tts: TTS, status: _TTSStatus) -> None:
         _in_recovery_probe.set(True)
+        generation = status.recovery_generation
         try:
             await asyncio.wait_for(self._run_recovery_check(tts), _RECOVERY_CHECK_TIMEOUT)
         except Exception as e:
-            if status.available:
-                # a sticky request restored it while this check ran
+            if status.available or status.recovery_generation != generation:
+                # a sticky request restored it while this check ran; if it has failed again
+                # since, that is a new episode this result says nothing about
                 return
             status.failed_checks += 1
             status.next_check_at = asyncio.get_running_loop().time() + self._recovery_window(
@@ -293,6 +298,9 @@ class FallbackAdapter(
             logger.warning("TTS recovery failed", extra={"tts": tts.label}, exc_info=e)
             return
 
+        if status.recovery_generation != generation and not status.available:
+            # restored and then failed again while this check ran: the newer failure stands
+            return
         self._reset_recovery_backoff(status)
         # a sticky request may have restored it while this check ran
         if not status.available:
@@ -406,7 +414,8 @@ class FallbackChunkedStream(ChunkedStream):
                 tts._recovery_text() if self._in_probe else self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
-                    max_retry=self._fallback_adapter._max_retry_per_tts,
+                    # nothing inside a recovery check is retried
+                    max_retry=0 if self._in_probe else self._fallback_adapter._max_retry_per_tts,
                     timeout=self._conn_options.timeout,
                     retry_interval=self._conn_options.retry_interval,
                 ),
@@ -679,7 +688,12 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             input_ch=new_input_ch,
                             conn_options=dataclasses.replace(
                                 self._conn_options,
-                                max_retry=self._fallback_adapter._max_retry_per_tts,
+                                # nothing inside a recovery check is retried
+                                max_retry=(
+                                    0
+                                    if self._in_probe
+                                    else self._fallback_adapter._max_retry_per_tts
+                                ),
                                 timeout=self._conn_options.timeout,
                                 retry_interval=self._conn_options.retry_interval,
                             ),
