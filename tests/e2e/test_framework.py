@@ -39,9 +39,8 @@ async def test_the_voice_client_observes_both_the_reply_and_received_audio(e2e: 
     app = await e2e.start_app("tests.e2e.apps.voice_conversation", voice=True)
     async with e2e.voice_client(app) as caller:
         await caller.say("what time is it")
-        reply = await caller.hear()
-        assert reply.text == "it is noon"
-        assert reply.audio_seconds > 0
+        assert await caller.hear() == "it is noon"
+        assert caller.heard[-1].audio_seconds > 0
 
 
 async def test_a_spoken_interruption_reaches_the_caller_before_the_old_reply_would_finish(
@@ -62,10 +61,10 @@ async def test_a_spoken_interruption_reaches_the_caller_before_the_old_reply_wou
             if not hearing.done():
                 hearing.cancel()
                 await asyncio.gather(hearing, return_exceptions=True)
-        assert long.startswith(cut.text) and len(cut.text) < len(long)
-        answer = await caller.hear()
-        assert answer.text == "it is noon"
-        assert cut.audio_seconds > 0 and answer.audio_seconds > 0
+        assert long.startswith(cut) and len(cut) < len(long)
+        assert await caller.hear() == "it is noon"
+        heard_cut, answer = caller.heard
+        assert heard_cut.audio_seconds > 0 and answer.audio_seconds > 0
         # The fake TTS would otherwise emit six seconds. The replacement is heard before
         # those frames could finish, not merely represented as an interrupted transcript.
         assert answer.ended_at - started < 4.5

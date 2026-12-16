@@ -16,9 +16,10 @@ from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, Storage
 
-from ..framework.script import Script, ScriptFailure, serving
+from ..framework.app import ActorFailure, Timeline
+from ..framework.script import Script, serving
 
-PolicyFailure = ScriptFailure
+PolicyFailure = ActorFailure
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,9 @@ class Task:
 
     async def cancelled(self) -> None:
         """Returns once its backend tool saw its run cancelled."""
-        await self.director.bounded(self._cancelled.wait(), f"{self}'s tool was never cancelled")
+        await self.director.timeline.bounded(
+            self._cancelled.wait(), f"{self}'s tool was never cancelled"
+        )
 
     async def received(self, *, now: bool = False) -> list[str]:
         """Every message that reached this task, once each utterance aimed at it arrived or the
@@ -132,7 +135,7 @@ class Task:
                 await self._arrived.wait()
 
         try:
-            await self.director.bounded(every_one(), f"{self} received")
+            await self.director.timeline.bounded(every_one(), f"{self} received")
         except PolicyFailure:
             raise
         except AssertionError:
@@ -152,7 +155,7 @@ class Task:
             while await self._stored_state() != state:
                 await asyncio.sleep(0.2)
 
-        await self.director.bounded(polled(), f"{self} was never {state} on its backend")
+        await self.director.timeline.bounded(polled(), f"{self} was never {state} on its backend")
         self.director.timeline.add("test", f"{self} is {state} on {self.backend.name}")
 
     async def failure(self) -> str:
@@ -180,7 +183,7 @@ class Task:
 
     async def _give(self, step: Step, what: str) -> None:
         self._steps.put_nowait(step)
-        await self.director.bounded(asyncio.shield(step.done), what)
+        await self.director.timeline.bounded(asyncio.shield(step.done), what)
 
     async def next_step(self) -> Step:
         # the tool asking again means the step it was handed is done
@@ -225,7 +228,9 @@ class Backend:
 
     async def task(self) -> Task:
         """The next task this backend received, in arrival order."""
-        return await self.director.bounded(self._new.get(), f"{self.name} never received a task")
+        return await self.director.timeline.bounded(
+            self._new.get(), f"{self.name} never received a task"
+        )
 
     def arrived(self, task_id: str, thread_id: str, text: str) -> Task:
         task = self.tasks.get(task_id)
@@ -280,8 +285,9 @@ class Director(Script):
     """The script service of a delegation: answers its models with the delegation policy and
     every backend tool step, and keeps what the person meant by their words."""
 
-    def __init__(self, policy: Policy, latency: Latency) -> None:
+    def __init__(self, policy: Policy, latency: Latency, timeline: Timeline) -> None:
         super().__init__(
+            timeline,
             {
                 "frontend": latency.frontend_first_token,
                 "router": latency.router_first_token,
@@ -392,6 +398,8 @@ class Director(Script):
 
 
 @asynccontextmanager
-async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]:
-    async with serving(Director(policy, latency)) as director:
+async def directing(
+    policy: Policy, latency: Latency, timeline: Timeline
+) -> AsyncIterator[Director]:
+    async with serving(Director(policy, latency, timeline)) as director:
         yield director

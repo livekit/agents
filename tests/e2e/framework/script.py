@@ -8,7 +8,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -18,17 +18,12 @@ from aiohttp import web
 from livekit.agents.llm import ChatContext, ChatMessage
 
 from ..resources import CLOSE_SECONDS, finish_cleanup
+from .app import ActorFailure, Timeline
 from .media import AGENT_TONE
 
-T = TypeVar("T")
 S = TypeVar("S", bound="Script")
-WAIT_SECONDS = 20.0
 SKIP_STEP = 2.0  # under a lease's 10 s renewal interval
 SKIP_PAUSE = 0.2  # real time between steps for lease renewals to land
-
-
-class ScriptFailure(AssertionError):
-    """A scripted model could not act on what the framework showed it."""
 
 
 @dataclass
@@ -42,31 +37,18 @@ class Request:
     tool_choice: str | None
 
 
-class Timeline:
-    """Every actor's events on the test process's clock."""
-
-    def __init__(self) -> None:
-        self.start = time.monotonic()
-        self.entries: list[tuple[float, str, str]] = []
-
-    def add(self, actor: str, text: str) -> None:
-        self.entries.append((time.monotonic() - self.start, actor, text))
-
-    def render(self) -> str:
-        width = max((len(actor) for _, actor, _ in self.entries), default=0)
-        return "\n".join(f"{at:7.2f}  {actor:<{width}}  {text}" for at, actor, text in self.entries)
-
-
 class Script:
     """Answers every model request of a test's apps: with a one-turn override, else a repeated
     one, else the policy (`reply`); a scripted model that cannot act fails the test with the
-    reason. A feature subclasses it for its own routes, policy and labels."""
+    reason on the test's timeline. A feature subclasses it for its own routes, policy and labels."""
 
-    def __init__(self, first_token: Mapping[str, float], seconds_per_token: float) -> None:
+    def __init__(
+        self, timeline: Timeline, first_token: Mapping[str, float], seconds_per_token: float
+    ) -> None:
         # each role's first-token latency, and the time between a reply's words
         self.first_token, self.seconds_per_token = first_token, seconds_per_token
         self.url = ""
-        self.timeline = Timeline()
+        self.timeline = timeline
         self.phrases: dict[int, str] = {}
         # the reply the test gave to each of the person's words, which the default policy says
         self.replies: dict[str, str] = {}
@@ -76,40 +58,11 @@ class Script:
         self.repeated: dict[tuple[str, object], list[Any]] = {}
         # each agent's model requests, oldest first
         self.requests: dict[str, list[Request]] = {}
-        self.failure: str | None = None
-        self._failed = asyncio.Event()
         # host time skipped in every app process, and each process's last applied skip
         self.skipped = 0.0
         self.clocks: dict[int, tuple[str, float]] = {}
         self.paused: set[str] = set()  # agents whose processes are frozen
         self._clock_moved = asyncio.Condition()
-
-    def fail(self, reason: str) -> None:
-        self.timeline.add("script", "FAILED: " + reason)
-        if self.failure is None:
-            self.failure = reason
-            self._failed.set()
-
-    async def bounded(self, work: Awaitable[T], what: str, timeout: float = WAIT_SECONDS) -> T:
-        """`work`'s result, unless a scripted model failed first or `timeout` passed."""
-        waiting = asyncio.ensure_future(work)
-        failed = asyncio.ensure_future(self._failed.wait())
-        try:
-            done, _ = await asyncio.wait(
-                (waiting, failed), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            failed.cancel()
-        if waiting in done:
-            try:
-                return waiting.result()
-            except TimeoutError:
-                raise AssertionError(what) from None
-        waiting.cancel()
-        await asyncio.gather(waiting, return_exceptions=True)
-        if self.failure is not None:
-            raise ScriptFailure(f"{what}: {self.failure}")
-        raise AssertionError(f"{what} within {timeout} s")
 
     def phrase(self, text: str) -> None:
         """Give `text` a tone of its own, which the person's microphone and an app's recognizer
@@ -142,7 +95,7 @@ class Script:
             None,
         )
         if said is None or said not in self.replies:
-            raise ScriptFailure(f"the test gave no reply to {said!r}")
+            raise ActorFailure(f"the test gave no reply to {said!r}")
         return [self.replies[said]]
 
     def routes(self) -> list[web.RouteDef]:
@@ -178,7 +131,7 @@ class Script:
             ]
             shared = sorted({group for group in groups if groups.count(group) > 1})
             if shared:
-                raise ScriptFailure(
+                raise ActorFailure(
                     f"a real model would refuse this request: two assistant messages share "
                     f"the tool-call group {shared[0]!r}"
                 )
@@ -186,8 +139,8 @@ class Script:
             parts = overridden.pop(0) if overridden else self.repeated.get(self.key(agent, role))
             if parts is None:
                 parts = self.reply(agent, role, chat_ctx, body["tools"])
-        except ScriptFailure as failure:
-            self.fail(f"{actor}: {failure}")
+        except ActorFailure as failure:
+            self.timeline.fail("script", f"{actor}: {failure}")
             return web.json_response({"error": str(failure)})
         self.timeline.add(actor, "replies " + json.dumps(parts))
         await asyncio.sleep(max(0.0, received + self.first_token[role] - time.monotonic()))
@@ -214,7 +167,7 @@ class Script:
                         )
                     )
 
-            await self.bounded(applied(), "an app process never skipped its clock")
+            await self.timeline.bounded(applied(), "an app process never skipped its clock")
             spread = max(spread, time.monotonic() - started)
             await asyncio.sleep(SKIP_PAUSE)
         self.timeline.add(

@@ -9,32 +9,28 @@ import asyncio
 import functools
 import json
 import os
-import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TypedDict, Unpack
+from typing import Any, TypedDict, Unpack
 
 import pytest
-from a2a.types.a2a_pb2 import TaskState
 
-from livekit.agents._generated.public_a2a import AgentClient, Reply
 from livekit.agents.a2a import AgentThreadGrant, Credentials
 from livekit.agents.storage import AgentDBStorage, SQLiteStorage, Storage, ThreadNotFound
 
-from ..framework.app import E2E, RunningApp
-from ..framework.script import WAIT_SECONDS, Request
+from ..framework.app import E2E, WAIT_SECONDS, RunningApp
+from ..framework.script import Request
+from ..framework.text import TextClient
 from ..framework.voice import Hearing, VoiceClient
-from ..resources import REQUEST_SECONDS, finish_cleanup
+from ..resources import REQUEST_SECONDS
 from ..sfu import KEY, SECRET
-from .director import Backend, Director, PolicyFailure, Task, Utterance
+from .director import Backend, Director, Task, Utterance
 from .policy import ACKNOWLEDGEMENT
 
 FRONTEND = "frontend"
 DELEGATION_APP = "tests.e2e.delegation.agent"
 SCOPE = "e2e"  # the scope of every conversation the person has with the frontend
-SUBMITTED, WORKING = TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING
-SPEECH_SECONDS = 0.8  # how long the person's tone for any words plays
 
 
 class Meaning(TypedDict, total=False):
@@ -72,154 +68,61 @@ def _named(agent: Backend | str) -> str:
     return agent if isinstance(agent, str) else agent.name
 
 
-class Call:
-    """The person on a call with the frontend. Hearing passes over the frontend's
-    acknowledgement of new work, whole or cut off, when it is said alone; the timeline still
-    records it."""
+class Call(VoiceClient):
+    """The person on a call with the frontend: their words carry a meaning, which the frontend's
+    model must take, and they pass over the frontend's acknowledgement of new work, whole or cut
+    off, when it is said alone."""
 
-    def __init__(self, director: Director, client: VoiceClient) -> None:
-        self.director, self.client = director, client
-        self.spoke: list[tuple[float, float]] = []  # when each of the person's tones played
+    def __init__(self, director: Director, *client: Any) -> None:
+        super().__init__(*client)
+        self.director = director
+
+    def passes_over(self, words: str) -> bool:
+        return ACKNOWLEDGEMENT.startswith(words)
 
     async def say(self, text: str, **meaning: Unpack[Meaning]) -> None:
         """Speak `text` and return once the frontend took it as the person's latest words;
         `meaning` is what the person means by it, which the frontend's model acts on."""
         utterance = self.director.say(_utterance(text, meaning))
-        started = time.monotonic()
-        self.spoke.append((started, started + SPEECH_SECONDS))
-        await self.client.say(text)
-        await self.client.source.wait_for_playout()
-        await self.director.bounded(utterance.taken.wait(), f"the frontend never took {text!r}")
+        await super().say(text)
+        await self._taken(utterance)
 
     @asynccontextmanager
     async def speaking(self, text: str, **meaning: Unpack[Meaning]) -> AsyncIterator[None]:
-        """The block runs while the person says `text`, from a quarter into their words, when
-        the frontend is hearing them."""
-        saying = asyncio.ensure_future(self.say(text, **meaning))
-        try:
-            await asyncio.sleep(SPEECH_SECONDS / 4)
+        """The block runs while the person says `text`, when the frontend is hearing them."""
+        utterance = self.director.say(_utterance(text, meaning))
+        async with super().speaking(text):
             yield
-        finally:
-            await saying
+        await self._taken(utterance)
 
-    async def hear(self) -> str:
-        """The next utterance, once the person received all of its audio."""
-        while True:
-            speech = await self.director.bounded(self.client.hear(), "the person heard nothing")
-            assert speech.audio_seconds > 0, f"{speech.text!r} reached no audio"
-            if not speech.text.strip() or not ACKNOWLEDGEMENT.startswith(speech.text.strip()):
-                self.director.timeline.add("person", f"hears {speech.text!r}")
-                return speech.text
-            self.director.timeline.add("person", f"hears {speech.text!r} (passed over)")
-
-    async def hearing(self, *, within: float = WAIT_SECONDS) -> Speech:
-        """The next utterance while it plays; it must start within `within` seconds."""
-        deadline = time.monotonic() + within
-        while True:
-            hearing = await self.director.bounded(
-                self.client.hearing(),
-                f"the person heard nothing start within {within} s",
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
-            if not await hearing.is_part_of(ACKNOWLEDGEMENT):
-                self.director.timeline.add("person", f"starts hearing {hearing.text!r}")
-                return Speech(self.director, hearing)
-            self.director.timeline.add("person", f"hears {hearing.text!r} (passed over)")
-
-    async def acknowledgement(self) -> Speech:
+    async def acknowledgement(self) -> Hearing:
         """The frontend's acknowledgement, as it starts playing."""
-        hearing = await self.director.bounded(
-            self.client.hearing(), "the person heard no acknowledgement"
-        )
-        await self.director.bounded(hearing.heard(ACKNOWLEDGEMENT.split()[0]), "an utterance")
+        hearing = await self.timeline.bounded(self._opened(), "the person heard no acknowledgement")
+        await hearing.heard(ACKNOWLEDGEMENT.split()[0])
         assert ACKNOWLEDGEMENT.startswith(hearing.text.strip()), (
             f"the person heard {hearing.text!r}, not the acknowledgement"
         )
-        self.director.timeline.add("person", f"starts hearing {hearing.text!r}")
-        return Speech(self.director, hearing)
+        return hearing
 
-    async def hears_nothing(self, seconds: float) -> None:
-        """Nothing starts playing for `seconds`: the window a negative assertion needs."""
-        try:
-            hearing = await self.director.bounded(self.client.hearing(), "", timeout=seconds)
-        except PolicyFailure:
-            raise
-        except AssertionError:
-            self.director.timeline.add("person", f"heard nothing for {seconds} s")
-            return
-        await hearing.is_part_of(ACKNOWLEDGEMENT)
-        raise AssertionError(f"the person heard {hearing.text!r} within {seconds} s")
-
-    def talked_over(self) -> list[float]:
-        """When the person heard the frontend while one of their own tones played."""
-        return [
-            at for at in self.client.heard.tone_at for start, end in self.spoke if start < at < end
-        ]
+    async def _taken(self, utterance: Utterance) -> None:
+        await self.timeline.bounded(
+            utterance.taken.wait(), f"the frontend never took {utterance.text!r}"
+        )
 
 
-class Speech:
-    """An utterance the person is hearing."""
+class Chat(TextClient):
+    """The person writing to the frontend's text door on a thread; their words carry a meaning,
+    which the frontend's model acts on."""
 
-    def __init__(self, director: Director, hearing: Hearing) -> None:
-        self.director, self.hearing = director, hearing
-
-    async def heard(self, words: str) -> None:
-        """Returns once the person heard `words`: the moment to cut in."""
-        await self.director.bounded(self.hearing.heard(words), f"the person never heard {words!r}")
-        self.director.timeline.add("person", f"has heard {self.hearing.text!r}")
-
-
-class Chat:
-    """The person writing to the frontend's text door on a thread. Each message is its own
-    request; the person reads every text its streamed reply carries (a progress note, a
-    question, a result or a failure), across replies in the order the texts arrive."""
-
-    def __init__(self, director: Director, client: AgentClient, thread: str) -> None:
-        self.director, self.client, self.thread = director, client, thread
-        self._texts: asyncio.Queue[str | AssertionError] = asyncio.Queue()
-        self._replies: list[asyncio.Task[None]] = []
+    def __init__(self, director: Director, *client: Any) -> None:
+        super().__init__(*client)
+        self.director = director
 
     async def send(self, text: str, **meaning: Unpack[Meaning]) -> None:
         """Send `text` and return once the frontend admitted it, without waiting for its
-        turn; `meaning` is what the person means by it, which the frontend's model acts on."""
+        turn; `meaning` is what the person means by it."""
         self.director.say(_utterance(text, meaning), typed=True)
-        reply = await self.director.bounded(
-            self.client.send(text, thread_id=self.thread), f"the frontend never admitted {text!r}"
-        )
-        number = len(self._replies) + 1
-        self.director.timeline.add("person", f"sent {text!r} as reply {number} ({reply.task_id})")
-        self._replies.append(asyncio.ensure_future(self._follow(reply, number)))
-
-    async def _follow(self, reply: Reply, number: int) -> None:
-        try:
-            async for update in reply:
-                state = TaskState.Name(update.state).removeprefix("TASK_STATE_").lower()
-                readable = update.progress or update.state not in (SUBMITTED, WORKING)
-                if update.text and readable:
-                    self.director.timeline.add(
-                        "person", f"reads {update.text!r} ({state}, {number})"
-                    )
-                    self._texts.put_nowait(update.text)
-                else:
-                    self.director.timeline.add("person", f"reply {number} is {state}")
-        except Exception as error:
-            self.director.timeline.add("person", f"reply {number} broke: {error}")
-            self._texts.put_nowait(AssertionError(f"reply {number} broke: {error}"))
-        finally:
-            await reply.aclose()
-
-    async def read(self) -> str:
-        """The next text the person reads."""
-        text = await self.director.bounded(self._texts.get(), "the person read nothing")
-        if isinstance(text, AssertionError):
-            raise text
-        return text
-
-    async def aclose(self) -> None:
-        for following in self._replies:
-            following.cancel()
-        await asyncio.gather(*self._replies, return_exceptions=True)
-        await self.client.aclose()
+        await super().send(text)
 
 
 class Delegation:
@@ -348,10 +251,14 @@ class Delegation:
         """The person calls the frontend, on `thread` or a new conversation."""
         thread = thread or await self.thread()
         async with self.e2e.voice_client(
-            self.apps[FRONTEND], phrases=self.director.phrases, thread_id=thread
-        ) as client:
+            self.apps[FRONTEND],
+            phrases=self.director.phrases,
+            thread_id=thread,
+            client=functools.partial(Call, self.director),
+        ) as call:
+            assert isinstance(call, Call)
             self.director.timeline.add("person", "is on the call")
-            yield Call(self.director, client)
+            yield call
         self.director.timeline.add("person", "hung up")
 
     @asynccontextmanager
@@ -361,13 +268,15 @@ class Delegation:
         token = Credentials(KEY, SECRET).thread_grant_token(
             AgentThreadGrant(scope=SCOPE, create=True, write=True, read=True)
         )
-        chat = Chat(
-            self.director, AgentClient(self.apps[FRONTEND].endpoint(FRONTEND), token=token), thread
-        )
-        try:
+        async with self.e2e.chat_client(
+            self.apps[FRONTEND],
+            FRONTEND,
+            token=token,
+            thread_id=thread,
+            client=functools.partial(Chat, self.director),
+        ) as chat:
+            assert isinstance(chat, Chat)
             yield chat
-        finally:
-            await finish_cleanup(chat.aclose())
 
     async def _start(self) -> RunningApp:
         """Every backend in its own process, callees first, then the frontend with the backends

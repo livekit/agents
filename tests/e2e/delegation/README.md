@@ -1,6 +1,6 @@
 # Delegation scenarios
 
-The delegation suite checks that a frontend agent can hand work to backend agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and A2A, a call carries real audio through a local `livekit-server`, and only speech (tones) and model output are scripted. The scenarios are in `test_{call,backends,text,recovery}.py`: one backend on a call; several backends and chains; text, alone or with a call on one conversation; crashes, restarts, stalls and model mistakes. The harness is in this folder: `__init__.py` (what a test touches), `director.py` (the delegation's script service, built on `../framework/script.py`: answers every model request and backend tool step, and keeps the timeline) and `policy.py` (what a sensible model does). Every agent process runs `agent.py`, whose models and tones come from `../framework/scripted.py`; case IDs such as Q1 come from `docs/delegation.md`.
+The delegation suite checks that a frontend agent can hand work to backend agents over A2A while the person keeps talking or writing to it. Every agent is a real `AgentServer` process with SQLite storage and A2A, a call carries real audio through a local `livekit-server`, and only speech (tones) and model output are scripted. The scenarios are in `test_{call,backends,text,recovery}.py`: one backend on a call; several backends and chains; text, alone or with a call on one conversation; crashes, restarts, stalls and model mistakes. The harness is in this folder: `__init__.py` (what a test touches), `director.py` (the delegation's script service, built on `../framework/script.py`: answers every model request and backend tool step, and writes them to the test's timeline) and `policy.py` (what a sensible model does). Every agent process runs `agent.py`, whose models and tones come from `../framework/scripted.py`; case IDs such as Q1 come from `docs/delegation.md`.
 
 ## Run
 
@@ -22,7 +22,7 @@ The run ends with a `delegation scenarios` table of file, case ID, name, result 
 
 ## Read a failure
 
-A failed scenario prints a `timeline` of every event in seconds since the delegation was made (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when a scripted model failed), and a `FAILED:` line from the script service means a scripted model was not shown a task ID, a question or a tool it needed, which is a framework finding.
+A failed scenario prints the test's `timeline` of every event in seconds since the test began (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when a scripted model failed), and a `FAILED:` line from the script service means a scripted model was not shown a task ID, a question or a tool it needed, which is a framework finding.
 
 Each agent's `started, logs in <dir>` line names its directory: `app-N.log` for each start and a backend's SQLite store under `threads/`; `E2E_LOG_LEVEL=debug` adds the SDK's debug lines.
 
@@ -82,7 +82,7 @@ The person's words carry their meaning as keyword arguments of `Call.say` and `C
 
 The models tell intents apart by the exact words and how many times the person said them, so use distinct words for distinct intents. A delegation can use up to 19 distinct spoken phrases (one tone each); typed words need no tone.
 
-`Call`:
+`Call`, the framework's caller with what the person's words mean:
 
 - `await call.say(text, **meaning)` returns once the audio played and the frontend took the words as the person's latest message.
 - `async with call.speaking(text, **meaning):` runs the block while the person speaks, for events during their words.
@@ -90,11 +90,13 @@ The models tell intents apart by the exact words and how many times the person s
 - `speech = await call.hearing(within=...)` returns the next utterance as it starts; `await speech.heard("Which day")` returns once those words were heard, the moment to cut in.
 - `await call.acknowledgement()` returns the acknowledgement as it starts, for backend events that land during it.
 - `await call.hears_nothing(seconds)` asserts a quiet window; `call.talked_over()` lists when the frontend played audio over the person.
+- `call.heard` is every utterance the person received, in order, including an acknowledgement `hear()` passed over.
 
-`Chat`:
+`Chat`, the framework's chat with what the person's words mean:
 
 - `await chat.send(text, **meaning)` returns once the frontend admitted the message, without waiting for its reply.
 - `await chat.read()` returns the next text the person reads from any reply: a progress note, a question, a result or a failure.
+- `chat.updates` is every streamed update of every reply in arrival order, each with its text, task state, progress flag and reply number; `read()` takes the readable ones from it in order.
 
 `Backend` and `Task`:
 

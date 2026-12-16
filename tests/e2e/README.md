@@ -18,17 +18,29 @@ bounded.
 The `e2e` fixture runs ordinary application modules from `apps/` and owns their processes,
 text clients and RTC callers. Correctness apps use scripted models and deterministic speech;
 application logic, native execution, storage and transports remain real. Restart preserves
-the app's data directory and creates a fresh process.
+the app's data directory and creates a fresh process. The fixture also owns the test's
+`timeline`: an actor adds its events with `e2e.timeline.add(actor, text)` and reports that it
+cannot go on with `fail(actor, reason)`, and `await e2e.timeline.bounded(work, what)` waits at
+most 20 s and ends at once on such a failure. A failed test prints its timeline.
 
 ```python
 async def test_a_spoken_reply(e2e):
     app = await e2e.start_app("tests.e2e.apps.voice_conversation", voice=True)
     async with e2e.voice_client(app) as caller:
         await caller.say("what time is it")
-        reply = await caller.hear()
-        assert reply.text == "it is noon"
-        assert reply.audio_seconds > 0
+        assert await caller.hear() == "it is noon"
+        assert caller.heard[-1].audio_seconds > 0
 ```
+
+The caller (`framework/voice.py`) says words and returns once they played, and hears with
+`hear()` (the next utterance's text, once its audio arrived), `hearing(within=)` (the next
+utterance as it starts; `heard(words)` reads on), `hears_nothing(seconds)`, `speaking(text)`
+and `talked_over()`. Each step is bounded on the timeline. `caller.heard` records every
+utterance the caller received, in order, as `ReceivedSpeech` (text, audio seconds, segment ID,
+and when its first audio frame arrived and its step ended), including one cut short, as far as
+it was read; the transcript does not say whether it was cut. `e2e.chat_client(app, endpoint)`
+is the person writing to a text door (`framework/text.py`): `send`, `read` and the `updates`
+record. A feature passes `client=` to either entry to make its own subclass, as delegation does.
 
 Use `e2e.text_client(app)` for an owned public AgentClient, `app.restart()` for a graceful
 restart and `app.kill()` followed by `app.start()` for a crash. Apps export their ordinary

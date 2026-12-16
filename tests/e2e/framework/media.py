@@ -162,9 +162,9 @@ def read_transcriptions(room: rtc.Room) -> asyncio.Queue[Transcription]:
 
 
 async def next_transcription(
-    transcriptions: asyncio.Queue[Transcription], sender: str, timeout: float = 15
+    transcriptions: asyncio.Queue[Transcription], sender: str, timeout: float | None = 15
 ) -> tuple[dict[str, str], rtc.TextStreamReader]:
-    """The next stream ``sender`` opens."""
+    """The next stream ``sender`` opens; with no `timeout`, the caller bounds the wait."""
     async with asyncio.timeout(timeout):
         while (transcription := await transcriptions.get())[0] != sender:
             pass
