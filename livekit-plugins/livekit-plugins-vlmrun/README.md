@@ -70,8 +70,10 @@ await session.start(
   open. Audio pushed while the plugin waits to retry a failed session is dropped.
 - A reply still out when a session ends gets a recoverable `error` event and an empty text
   stream, and the transcript context starts over in the new session.
-- A model that reads frames only, such as `geopavlakos/hamer`, is opened without audio, even
-  with `audio_input=True`.
+- A model that reads frames only, such as `geopavlakos/hamer`, does not hear audio. With
+  `audio_input=True` the gateway refuses its session or opens it without audio, and the plugin
+  emits an unrecoverable `error` event that names the model: set `audio_input=False` or pick a
+  model that hears audio.
 
 ## Chat completions
 

@@ -787,30 +787,19 @@ async def test_realtime_opens_gemma_with_a_bearer_key_and_audio_off_by_default(
         await sess.aclose()
 
 
-@pytest.mark.parametrize("audio_input", [False, True])
-async def test_realtime_frames_only_model_is_opened_without_audio(
-    audio_input: bool, caplog: pytest.LogCaptureFixture
+async def test_realtime_frames_only_model_opens_without_audio_by_default(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     opened = _FakeWS({**_CREATED, "audio": None})
-    sockets = [opened]
-    if audio_input:
-        refused = _FakeWS()
-        refused.push_error(
-            1008,
-            error_type="invalid_request_error",
-            message="geopavlakos/hamer reads frames only: it takes no input or audio",
-        )
-        sockets.insert(0, refused)
-    sess, http = _realtime(*sockets, model="geopavlakos/hamer", audio_input=audio_input)
+    sess, http = _realtime(opened, model="geopavlakos/hamer", audio_input=False)
     errors: list[llm.RealtimeModelError] = []
     sess.on("error", errors.append)
     try:
         await _until(lambda: sess._connected.is_set())
-        if audio_input:
-            assert "audio" in sockets[0].sent[0], "asked for audio, refused, reopened without"
+        assert http.ws_connect.call_count == 1
         assert "audio" not in opened.sent[0]
-        assert ("a spoken question does not reach it" in caplog.text) is audio_input
-        assert not errors, "falling back to frames is not an error"
+        assert not errors
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
         assert not sess.realtime_model.capabilities.user_transcription
         assert not sess.realtime_model.capabilities.mutable_instructions, (
             "session.created without `audio` marks a model that takes no session.update"
@@ -818,6 +807,50 @@ async def test_realtime_frames_only_model_is_opened_without_audio(
         sess.push_audio(rtc.AudioFrame(b"\x01\x00" * 1600, 16000, 1, 1600))
         await asyncio.sleep(0)
         assert len(opened.sent) == 1, "no audio goes to a model that reads frames only"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_audio_input_on_a_model_created_without_audio_is_an_error() -> None:
+    opened = _FakeWS({**_CREATED, "audio": None})
+    sess, http = _realtime(opened, _FakeWS(_CREATED), model="geopavlakos/hamer", audio_input=True)
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await _until(lambda: errors)
+        await _until(lambda: sess._main_atask.done())
+        assert http.ws_connect.call_count == 1
+        assert "audio" in opened.sent[0]
+        assert opened.closed
+        assert len(errors) == 1 and not errors[0].recoverable
+        message = str(errors[0].error)
+        assert "geopavlakos/hamer does not hear audio" in message
+        assert "audio_input=False" in message
+        assert not sess._connected.is_set()
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_audio_input_on_a_frames_only_model_is_an_error() -> None:
+    refused = _FakeWS()
+    refused.push_error(
+        1008,
+        error_type="invalid_request_error",
+        message="geopavlakos/hamer reads frames only: it takes no input or audio",
+    )
+    sess, http = _realtime(refused, _FakeWS(_CREATED), model="geopavlakos/hamer")
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    try:
+        await _until(lambda: errors)
+        await _until(lambda: sess._main_atask.done())
+        assert http.ws_connect.call_count == 1, "not reopened without audio"
+        assert "audio" in refused.sent[0]
+        assert len(errors) == 1 and not errors[0].recoverable
+        message = str(errors[0].error)
+        assert "geopavlakos/hamer does not hear audio" in message
+        assert "audio_input=False" in message
+        assert not sess._connected.is_set()
     finally:
         await sess.aclose()
 
@@ -843,7 +876,7 @@ async def test_realtime_frames_only_model_logs_dropped_instructions_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     ws = _FakeWS({**_CREATED, "audio": None})
-    sess, _ = _realtime(ws, model="some/frames-model")
+    sess, _ = _realtime(ws, model="some/frames-model", audio_input=False)
     sess.push_video(_frame())
     try:
         with caplog.at_level("WARNING", logger="livekit.plugins.vlmrun"):

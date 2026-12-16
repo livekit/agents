@@ -66,7 +66,7 @@ _HEARTBEAT = 30.0
 # a session that ends sooner than this after it opened does not reset the retry count, so a
 # gateway that accepts and then ends the session at once cannot reopen it in a loop forever
 _STABLE_SESSION = 5.0
-# the most sockets one open may take: /v1/ws and an edge, twice when a model refuses audio
+# the most sockets one open may take: /v1/ws, an edge, and edges that redirect again
 _MAX_HOPS = 4
 # audio waiting to be sent, while a session opens (about 1 s) or while the socket is slow; the
 # gateway refuses a sender more than 256 chunks ahead, so keep the newest 5 s at most
@@ -168,7 +168,8 @@ class RealtimeModel(llm.RealtimeModel):
     ``audio_input=True``, ``google/gemma4-e2b-it:realtime`` (the default) also hears the room's
     audio: it transcribes the user, no STT is needed, and each frame is read with the last
     ``transcript_context`` seconds of the transcript. A model that reads frames only (such as
-    ``geopavlakos/hamer``) is opened without audio either way.
+    ``geopavlakos/hamer``) takes ``audio_input=False``; with ``True`` the session ends with an
+    ``error`` event at its first open.
 
     The model does not take tools or earlier conversation turns. Sessions, billing, and the idle
     close are described in the plugin's README.
@@ -194,7 +195,8 @@ class RealtimeModel(llm.RealtimeModel):
                 ``google/gemma4-e2b-it:realtime``.
             audio_input: Send the room's audio to the model, which transcribes the user and
                 reads each frame with the transcript. Defaults to ``False``: the model then does
-                not hear the user. A model that reads frames only is opened without audio.
+                not hear the user. A model that reads frames only refuses audio, and the session
+                then ends with an unrecoverable ``error`` event.
             api_key: VLM Run API key from a signed-in organization. Defaults to
                 ``VLMRUN_API_KEY``.
             base_url: Gateway root URL. Defaults to ``VLMRUN_GATEWAY_BASE_URL``, then
@@ -266,12 +268,6 @@ class RealtimeModel(llm.RealtimeModel):
         self._capabilities = dataclasses.replace(
             self._capabilities, user_transcription=False, mutable_instructions=False
         )
-        if self._audio_input:
-            logger.warning(
-                "the VLM Run model reads frames only: it does not hear audio, so a spoken "
-                "question does not reach it",
-                extra={"model": self._opts.model},
-            )
 
     @property
     def model(self) -> str:
@@ -710,13 +706,22 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
             await asyncio.sleep(delay)
             self._hold_audio = True
 
+    def _no_audio(self, detail: str, body: object | None = None) -> _Refused:
+        return _Refused(
+            APIError(
+                f"{self._opts.model} does not hear audio: set audio_input=False, "
+                f"or pick a VLM Run model that hears audio (gateway: {detail})",
+                body=body,
+                retryable=False,
+            )
+        )
+
     async def _run_session(self, reconnecting: bool) -> str:
         """Open one gateway session and read it until it ends. Returns the `1000` close reason."""
         http_session = self._model._http_session or utils.http_context.http_session()
-        api_url, api_key = self._opts.url, self._opts.api_key
         # after an edge failed, the counted retry opens the redirect's fallback once, as
         # https://docs.vlm.run/gateway/api-reference/ws-realtime#edge-redirect says to
-        url, bearer = (self._fallback or api_url), api_key
+        url, bearer = (self._fallback or self._opts.url), self._opts.api_key
         self._fallback = None
         on_edge = False
         # with audio off, `audio` is left out rather than sent as false: the gateway refuses
@@ -772,9 +777,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
                     and e.error_type == "invalid_request_error"
                     and _FRAMES_ONLY_REFUSAL in e.message
                 ):
-                    audio = False
-                    url, bearer, on_edge = api_url, api_key, False
-                    continue
+                    raise self._no_audio(
+                        e.message, e.error.body if isinstance(e.error, APIError) else None
+                    ) from None
                 if on_edge:
                     raise _Retry(e.error, e.retry_after if isinstance(e, _Retry) else None) from e
                 raise
@@ -795,6 +800,9 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
         self._fallback = None
         self._report_connection_acquired(time.perf_counter() - t0)
         if created.get("audio") is None:
+            if audio:
+                await ws.close()
+                raise self._no_audio("session.created has no audio")
             self._model._mark_frames_only()
         self._audio = self._model._hears_audio
         self._max_frame_bytes = int(created.get("max_frame_bytes") or self._max_frame_bytes)
