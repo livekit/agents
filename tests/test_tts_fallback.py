@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import time
 from collections import deque
 from pathlib import Path
@@ -40,10 +41,14 @@ class FallbackAdapterTester(FallbackAdapter):
         *,
         max_retry_per_tts: int = 1,  # only retry once by default
         sample_rate: int | None = None,
+        # no backoff: these tests expect a recovery check whenever a request finds an instance
+        # unavailable and none is running
+        recovery_delay: float = 0.0,
     ) -> None:
         super().__init__(
             tts,
             max_retry_per_tts=max_retry_per_tts,
+            recovery_delay=recovery_delay,
             sample_rate=sample_rate,
         )
 
@@ -231,7 +236,8 @@ async def test_probe_notice_not_forwarded_while_user_attempt_serves(streamed: bo
     with pytest.raises(APIConnectionError):
         await _request()
     assert await asyncio.wait_for(requests.recv(), 1.0)  # the failed attempt
-    assert await asyncio.wait_for(requests.recv(), 1.0)  # its recovery probe, parked
+    # its recovery check, parked; a check streams, as the instance does
+    assert await asyncio.wait_for(source.stream_ch.recv(), 1.0)
 
     await _request()
 
@@ -307,7 +313,7 @@ async def test_stream_closes_temporary_adapter_after_failure_and_recovery() -> N
             stream.end_input()
             assert [frame async for frame in stream]
 
-        recovery_task = fallback_adapter._status[0].recovering_stream_task
+        recovery_task = fallback_adapter._status[0].recovering_task
         assert recovery_task is not None
         await recovery_task
         assert _metrics_listener_count(non_streaming_tts) == baseline
@@ -685,7 +691,8 @@ async def test_audio_resampled() -> None:
         assert combined_frame.duration == 5.01
         assert combined_frame.sample_rate == 48000
 
-    assert await asyncio.wait_for(fake1.synthesize_ch.recv(), 1.0)
+    # the recovery check streams, as fake1 does
+    assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)
 
     async with fallback_adapter.stream() as stream:
         stream.push_text("hello test")
@@ -726,8 +733,10 @@ async def test_timeout():
     assert not fallback_adapter.availability_changed_ch(fake1).recv_nowait().available
     assert not fallback_adapter.availability_changed_ch(fake2).recv_nowait().available
 
-    assert await asyncio.wait_for(fake1.synthesize_ch.recv(), 1.0)
-    assert await asyncio.wait_for(fake2.synthesize_ch.recv(), 1.0)
+    # the recovery checks stream, as both instances do; let them finish
+    assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)
+    assert await asyncio.wait_for(fake2.stream_ch.recv(), 1.0)
+    await _wait_for_recovery(fallback_adapter)
 
     # stream
     with pytest.raises(APIConnectionError):
@@ -780,20 +789,15 @@ class _GateTTS(FakeTTS):
         return stream
 
 
-async def test_recovery_is_not_suppressed_across_paths() -> None:
-    """A recovery probe in flight on one path must not stop the other path from probing.
-
-    The two paths each keep their own recovery slot (as the STT adapter does). With a single
-    shared slot, the streamed probe below would sit in it and the chunked request would skip
-    recovery entirely, leaving the provider marked unavailable.
-    """
+async def test_one_recovery_check_per_instance_across_paths() -> None:
+    """A check in flight for an instance is the only one, whichever path's request finds the
+    instance unavailable next; aclose() cancels it."""
     fake1 = _GateTTS(fake_exception=APIConnectionError("fake1 failed"), fake_exception_count=99)
     fake2 = FakeTTS(fake_audio_duration=1.0)
 
     fallback_adapter = FallbackAdapterTester([fake1, fake2], max_retry_per_tts=0)
 
-    # streamed request: fake1 fails only after tokens were pushed, so the streamed recovery
-    # actually starts, and then parks on the gate.
+    # streamed request: fake1 fails, and its recovery check parks on the gate
     async with fallback_adapter.stream() as stream:
         stream.push_text("hello test")
         stream.end_input()
@@ -804,26 +808,23 @@ async def test_recovery_is_not_suppressed_across_paths() -> None:
     assert not fallback_adapter.availability_changed_ch(fake1).recv_nowait().available
 
     assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)  # the failing attempt
-    assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)  # the recovery probe, now gated
+    assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)  # the recovery check, gated
+    check = fallback_adapter._status[0].recovering_task
+    assert check is not None and not check.done()
 
-    # chunked request on the same adapter and provider: it must start its own probe rather than
-    # skip recovery because the streamed probe is still running.
+    # chunked request: fake1 is skipped, and the running check is not doubled
     async with fallback_adapter.synthesize("hello test") as chunked:
         async for _ in chunked:
             pass
 
-    assert await asyncio.wait_for(fake1.synthesize_ch.recv(), 1.0), (
-        "chunked path did not probe fake1 while the streamed probe was in flight"
-    )
+    with pytest.raises(ChanEmpty):
+        fake1.synthesize_ch.recv_nowait()
+    with pytest.raises(ChanEmpty):
+        fake1.stream_ch.recv_nowait()
+    assert fallback_adapter._status[0].recovering_task is check
 
-    status = fallback_adapter._status[0]
-    stream_task = status.recovering_stream_task
-    assert stream_task is not None and not stream_task.done()
-    assert status.recovering_synthesize_task is not None
-
-    # aclose() must cancel both slots, not just whichever one was written last
     await fallback_adapter.aclose()
-    assert stream_task.done()
+    assert check.done()
 
     fake1.gate.set()
 
@@ -845,6 +846,7 @@ async def test_tts_recover_on_streamed_path() -> None:
     # first request: fake1 fails and is marked unavailable
     await _drive()
     assert not fallback_adapter.availability_changed_ch(fake1).recv_nowait().available
+    await _wait_for_recovery(fallback_adapter)
 
     fake1.update_options(fake_exception=None, fake_audio_duration=1.0)
 
@@ -890,8 +892,8 @@ async def test_no_recovery_probe_after_close() -> None:
     await stream.aclose()
 
     for tts_status in fallback_adapter._status:
-        for task in (tts_status.recovering_synthesize_task, tts_status.recovering_stream_task):
-            assert task is None or task.done(), "a recovery probe outlived aclose()"
+        task = tts_status.recovering_task
+        assert task is None or task.done(), "a recovery probe outlived aclose()"
 
 
 async def _drain_stream(stream: SynthesizeStream) -> None:
@@ -1173,12 +1175,7 @@ async def _finish_speaking(stream: ChunkedStream | SynthesizeStream) -> None:
 
 
 async def _wait_for_recovery(adapter: FallbackAdapter) -> None:
-    tasks = [
-        task
-        for status in adapter._status
-        for task in (status.recovering_synthesize_task, status.recovering_stream_task)
-        if task is not None
-    ]
+    tasks = [status.recovering_task for status in adapter._status if status.recovering_task]
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
 
 
@@ -1262,7 +1259,9 @@ async def test_sticky_retries_from_primary_when_all_instances_are_unavailable(
     down = APIConnectionError("down")
     primary = _ScriptedTTS("primary", [down] * 5)
     fallback = _ScriptedTTS("fallback", ["ok"] + [down] * 5)
-    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=0, sticky=True
+    )
     try:
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
@@ -1291,7 +1290,9 @@ async def test_instance_that_succeeds_after_all_failed(sticky: bool, streamed: b
     down = APIConnectionError("down")
     primary = _ScriptedTTS("primary", [down] * 3 + ["ok"])
     fallback = _ScriptedTTS("fallback", [down] * 2)
-    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=sticky)
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=0, sticky=sticky
+    )
     events = _record_availability(adapter)
     try:
         with pytest.raises(APIConnectionError):
@@ -1360,10 +1361,9 @@ async def test_sticky_success_overrides_concurrent_failed_attempt(
         assert adapter.provider == "fallback-provider"
 
         assert await _speak(adapter, newer_streamed, primary, fallback) == "fallback"
-        # when the older request ends, the primary is still down and untried, so it is probed;
-        # each path keeps its own probe slot, so only a probe on the other path is new
-        extra_probe = older_streamed != newer_streamed and not primary_recovers_first
-        assert primary.requests == 4 + extra_probe
+        # when the older request ends, the primary's check is still running or has succeeded:
+        # one check per instance, whichever path the requests took
+        assert primary.requests == 4
         assert fallback.requests == 5
     finally:
         fallback_finish.set()
@@ -1427,7 +1427,7 @@ async def test_sticky_older_success_replaces_failed_newer_selection(
     middle = _ScriptedTTS("middle", ["ok", "ok"] + [down] * 3)
     last = _ScriptedTTS("last", ["ok", down, "ok" if newer_recovers else down])
     instances = (primary, middle, last)
-    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, recovery_delay=0, sticky=True)
     finish = asyncio.Event()
     try:
         assert await _speak(adapter, streamed, *instances) == "middle"
@@ -1568,9 +1568,7 @@ async def test_sticky_failure_while_recovery_probe_runs_marks_unavailable(stream
             await _speak(adapter, streamed, primary, fallback)
         assert not adapter._status[1].available
         assert adapter._status[1].selection_id == 0
-        probe = adapter._status[1].recovering_synthesize_task or (
-            adapter._status[1].recovering_stream_task
-        )
+        probe = adapter._status[1].recovering_task
         assert probe is not None and not probe.done()
         assert [available for name, available in events if name == "fallback"] == [
             False,
@@ -1588,7 +1586,9 @@ async def test_sticky_probes_unavailable_primary_it_does_not_try(streamed: bool)
     # the primary's first request and its first recovery probe fail; then it is back
     primary = _ScriptedTTS("primary", [down, down])
     fallback = _ScriptedTTS("fallback", [])
-    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=0, sticky=True
+    )
     events = _record_availability(adapter)
     try:
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
@@ -1617,7 +1617,7 @@ async def test_sticky_failure_tries_primary_recovered_while_not_tried(streamed: 
     middle = _ScriptedTTS("middle", ["ok", "ok", down])
     last = _ScriptedTTS("last", [])
     instances = (primary, middle, last)
-    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(list(instances), max_retry_per_tts=0, recovery_delay=0, sticky=True)
     try:
         assert await _speak(adapter, streamed, *instances) == "middle"
         await _wait_for_recovery(adapter)
@@ -1638,7 +1638,9 @@ async def test_sticky_probes_unavailable_primary_after_interrupted_reply(streame
     # the primary's first request and its first recovery probe fail; then it is back
     primary = _ScriptedTTS("primary", [down, down])
     fallback = _ScriptedTTS("fallback", [])
-    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=0, sticky=True
+    )
     events = _record_availability(adapter)
     finish = asyncio.Event()
     try:
@@ -1669,7 +1671,9 @@ async def test_sticky_keeps_instance_that_spoke_before_close_after_all_failed(
     down = APIConnectionError("down")
     primary = _ScriptedTTS("primary", [down] * 10)
     fallback = _ScriptedTTS("fallback", [down, down])
-    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=0, sticky=True
+    )
     events = _record_availability(adapter)
     finish = asyncio.Event()
     try:
@@ -1822,6 +1826,12 @@ class _NotifyingScriptedTTS(_ScriptedTTS):
     ) -> FakeChunkedStream:
         self.emit("fallback_activated", text)
         return super().synthesize(text, conn_options=conn_options)
+
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeSynthesizeStream:
+        self.emit("fallback_activated", "stream")
+        return super().stream(conn_options=conn_options)
 
 
 async def test_request_started_from_probe_provider_notice_still_emits_errors() -> None:
@@ -2133,9 +2143,13 @@ async def test_recovery_probe_through_nested_adapters_uses_instance_format(
 @_streamed
 @pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
 async def test_recovery_probe_through_mixed_nested_adapter(streamed: bool) -> None:
-    # the inner chain mixes an SSML-only instance with a plain one: each gets its own format
-    polly = _FakePolly(fail_first=2)
-    plain = _ScriptedTTS("primary", [APIConnectionError("down")])
+    # the inner chain mixes an SSML-only instance with a plain one: each gets its own format.
+    # Both fail the user's request and the inner adapter's own checks, so the outer adapter's
+    # check reaches the inner one with both unavailable: it tries Polly (still down), then the
+    # plain instance, which is back
+    polly = _FakePolly(fail_first=3)
+    down = APIConnectionError("down")
+    plain = _ScriptedTTS("primary", [down, down])
     inner = FallbackAdapter([_ssml_polly(polly), plain], max_retry_per_tts=0)
     fallback = _ScriptedTTS("fallback", [])
     outer = FallbackAdapter([inner, fallback], max_retry_per_tts=0)
@@ -2145,10 +2159,212 @@ async def test_recovery_probe_through_mixed_nested_adapter(streamed: bool) -> No
         assert _served_by(frames, fallback) == "fallback"
         await _wait_for_all_recovery(outer, inner)
 
-        assert plain.requests >= 2
-        assert all(text == _RECOVERY_PHRASE for text in plain.texts[1:])
-        assert all(text == _SSML_RECOVERY for _, text in polly.texts[1:])
+        # the user's request, the inner check, then the outer check, each in its own format
+        assert [text for _, text in polly.texts] == ["hello", _SSML_RECOVERY, _SSML_RECOVERY]
+        assert plain.texts == ["hello", _RECOVERY_PHRASE, _RECOVERY_PHRASE]
         assert outer._status[0].available
     finally:
         await outer.aclose()
         await inner.aclose()
+
+
+# recovery check cadence: started only by a request that finds an instance unavailable, at
+# once after a failure, then after a Fibonacci backoff window with equal jitter
+
+
+def _loop_time() -> float:
+    return asyncio.get_running_loop().time()
+
+
+@pytest.mark.parametrize(
+    ("delay", "max_delay", "windows"),
+    [
+        (1.0, 30.0, [1, 1, 2, 3, 5, 8, 13, 21, 30, 30]),
+        (0.5, 4.0, [0.5, 0.5, 1, 1.5, 2.5, 4, 4]),
+    ],
+)
+def test_recovery_backoff_windows_follow_fibonacci_with_cap(
+    delay: float, max_delay: float, windows: list[float]
+) -> None:
+    adapter = FallbackAdapter([FakeTTS()], recovery_delay=delay, max_recovery_delay=max_delay)
+    adapter._random = lambda: 1.0  # the top of the jitter range: the full window
+    assert [adapter._recovery_window(n) for n in range(1, len(windows) + 1)] == windows
+
+
+def test_recovery_backoff_jitter_is_half_to_all_of_the_window() -> None:
+    adapter = FallbackAdapter([FakeTTS()], recovery_delay=1.0, max_recovery_delay=30.0)
+    adapter._random = lambda: 0.0
+    assert adapter._recovery_window(5) == 2.5
+    adapter._random = lambda: 0.5
+    assert adapter._recovery_window(5) == 3.75
+
+    adapter._random = random.random
+    samples = [adapter._recovery_window(4) for _ in range(1000)]
+    assert all(1.5 <= window < 3.0 for window in samples)
+
+
+@_streamed
+async def test_recovery_check_backoff_between_requests(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down")] * 10)
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, recovery_delay=1.0)
+    adapter._random = lambda: 1.0
+    try:
+        # the first check after the failure starts at once
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        assert adapter._status[0].recovering_task is not None
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+        status = adapter._status[0]
+        assert status.failed_checks == 1
+        assert status.next_check_at == pytest.approx(_loop_time() + 1.0, abs=0.01)
+
+        # a request inside the window skips the primary without checking it
+        await asyncio.sleep(0.5)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+
+        # after the window, the next request starts a check; the window after a second
+        # failure is still 1 (Fibonacci 1, 1, 2, ...)
+        await asyncio.sleep(0.6)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+        assert status.failed_checks == 2
+        assert status.next_check_at == pytest.approx(_loop_time() + 1.0, abs=0.01)
+
+        await asyncio.sleep(1.1)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 4
+        assert status.failed_checks == 3
+        assert status.next_check_at == pytest.approx(_loop_time() + 2.0, abs=0.01)
+
+        # no request, no check: time passing alone starts nothing
+        await asyncio.sleep(10)
+        assert primary.requests == 4
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+async def test_recovery_backoff_resets_once_the_instance_recovers(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    # a failed request and two failed checks, a successful check, then a failed request and a
+    # successful check
+    primary = _ScriptedTTS("primary", [down, down, down, "ok", down, "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, recovery_delay=1.0)
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        await asyncio.sleep(1.1)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.failed_checks == 2
+
+        await asyncio.sleep(1.1)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.available
+        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert primary.requests == 4
+
+        # the primary fails a request again: with the backoff reset, its check starts at once
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 6
+        assert status.available
+    finally:
+        await adapter.aclose()
+
+
+async def test_sticky_success_resets_recovery_backoff() -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 10)
+    fallback = _ScriptedTTS("fallback", [down, down])
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=1.0, sticky=True
+    )
+    status = adapter._status[1]
+    try:
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, False, primary, fallback)
+        await _wait_for_recovery(adapter)
+        assert status.failed_checks == 1
+
+        # the all-down retry: the fallback serves while marked unavailable, and sticky
+        # routing restores it, which also ends its backoff
+        assert await _speak(adapter, False, primary, fallback) == "fallback"
+        assert status.available
+        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+    finally:
+        await adapter.aclose()
+
+
+class _ConnOptionsTTS(_ScriptedTTS):
+    """Records the connection options each request was given."""
+
+    def __init__(self, name: str, responses: list[_Response], *, streaming: bool) -> None:
+        super().__init__(name, responses)
+        self._capabilities.streaming = streaming
+        self.conn_options: list[APIConnectOptions] = []
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeChunkedStream:
+        self.conn_options.append(conn_options)
+        return super().synthesize(text, conn_options=conn_options)
+
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeSynthesizeStream:
+        self.conn_options.append(conn_options)
+        return super().stream(conn_options=conn_options)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["chunked-instance", "streaming-instance"])
+async def test_recovery_check_is_not_retried(streaming: bool) -> None:
+    primary = _ConnOptionsTTS("primary", [APIConnectionError("down")], streaming=streaming)
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=2)
+    try:
+        assert await _speak(adapter, False, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        user, check = primary.conn_options
+        assert user.max_retry == 2
+        # the check: the instance's own way of serving (stream() if it streams), no retries,
+        # and the check's deadline as its timeout
+        assert check.max_retry == 0
+        assert check.timeout == 10.0
+        assert primary.texts[1] == _RECOVERY_PHRASE
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+async def test_recovery_check_fails_after_ten_seconds(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down")])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    hang = asyncio.Event()
+    # the check gets audio out, then never finishes (the failing request raises before)
+    primary.finish = hang
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        status = adapter._status[0]
+        check = status.recovering_task
+        assert check is not None
+
+        await asyncio.sleep(9.9)
+        assert not check.done()
+        await asyncio.sleep(0.2)
+        assert check.done()
+        assert not status.available
+        assert status.failed_checks == 1
+    finally:
+        hang.set()
+        await adapter.aclose()

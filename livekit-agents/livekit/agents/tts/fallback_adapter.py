@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import random
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from opentelemetry import trace
 from livekit import rtc
 
 from .. import utils
-from .._exceptions import APIConnectionError
+from .._exceptions import APIConnectionError, APIError
 from ..log import logger
 from ..metrics import TTSMetrics
 from ..telemetry import trace_types
@@ -38,16 +39,19 @@ DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
     max_retry=0, timeout=DEFAULT_API_CONNECT_OPTIONS.timeout
 )
 
+# a recovery check that has not finished by then has failed
+_RECOVERY_CHECK_TIMEOUT = 10.0
+
 
 @dataclass
 class _TTSStatus:
     available: bool
-    # One slot per recovery path, mirroring `_STTStatus`. A single shared slot let a probe in
-    # flight on one path suppress probing on the other, and let the second path to run drop the
-    # first path's task so `aclose()` could no longer cancel it.
-    recovering_synthesize_task: asyncio.Task[None] | None
-    recovering_stream_task: asyncio.Task[None] | None
     needs_resampling: bool
+    # the recovery check in flight, at most one per instance whichever path started it
+    recovering_task: asyncio.Task[None] | None = None
+    # consecutive failed recovery checks, and the loop time before which no new check starts
+    failed_checks: int = 0
+    next_check_at: float = 0.0
     # user attempts in flight; only their notices are forwarded (a probe's audio is discarded)
     serving: int = 0
     # the latest user attempt that selected this instance and has not failed (sticky routing);
@@ -71,10 +75,15 @@ class FallbackAdapter(
     fails, or it is skipped because it failed before), the adapter checks in the background
     whether that instance has recovered by synthesizing a short fixed phrase on it
     ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
-    and discarding the audio. At most one check per instance runs at a time for
-    ``synthesize()`` and one for ``stream()``; a ``synthesize()`` check may be retried up to
-    ``max_retry_per_tts`` times. Providers may bill these requests. With ``sticky=True``, the
-    instances a request does not reach are checked too, if they are unavailable.
+    and discarding the audio. A check uses ``stream()`` if the instance streams, else
+    ``synthesize()``; it is not retried and fails after 10 seconds. At most one check per
+    instance runs at a time. The first check after a failure starts at once; after a failed
+    check, the next one waits for a backoff window of ``recovery_delay`` times the Fibonacci
+    sequence (1, 1, 2, 3, 5, ...), capped at ``max_recovery_delay`` and randomized to between
+    half and all of it, and is started by the first request that finds the instance unavailable
+    after that. The window resets once the instance recovers. Providers may bill these
+    requests. With ``sticky=True``, the unavailable instances a request does not reach are
+    checked too.
     """
 
     def __init__(
@@ -84,6 +93,8 @@ class FallbackAdapter(
         max_retry_per_tts: int = 2,
         sample_rate: int | None = None,
         sticky: bool = False,
+        recovery_delay: float = 1.0,
+        max_recovery_delay: float = 30.0,
     ) -> None:
         """
         Initialize a FallbackAdapter that manages multiple TTS instances.
@@ -95,6 +106,12 @@ class FallbackAdapter(
             sticky (bool, optional): Keep using the current TTS until it fails, even if a
                 higher-priority TTS recovers. On failure, try the remaining TTS instances in the
                 given order. Defaults to False.
+            recovery_delay (float, optional): Base backoff in seconds between recovery checks
+                of an unavailable instance: after the n-th consecutive failed check, the next
+                waits ``recovery_delay`` times the n-th Fibonacci number (randomized to between
+                half and all of it). Defaults to 1.0.
+            max_recovery_delay (float, optional): Upper bound in seconds on that wait.
+                Defaults to 30.0.
 
         Raises:
             ValueError: If less than one TTS instance is provided.
@@ -124,6 +141,10 @@ class FallbackAdapter(
         self._tts_instances = tts
         self._max_retry_per_tts = max_retry_per_tts
         self._sticky = sticky
+        self._recovery_delay = recovery_delay
+        self._max_recovery_delay = max_recovery_delay
+        # the jitter source; tests replace it
+        self._random: Callable[[], float] = random.random
         self._attempt_id = 0
         self._closed = False
 
@@ -144,14 +165,7 @@ class FallbackAdapter(
                     },
                 )
 
-            self._status.append(
-                _TTSStatus(
-                    available=True,
-                    recovering_synthesize_task=None,
-                    recovering_stream_task=None,
-                    needs_resampling=needs_resampling,
-                )
-            )
+            self._status.append(_TTSStatus(available=True, needs_resampling=needs_resampling))
 
             t.on("metrics_collected", self._on_metrics_collected)
             forwarder = self._fallback_forwarder(self._status[-1])
@@ -228,7 +242,84 @@ class FallbackAdapter(
         status.selection_id = max(status.selection_id, attempt_id)
         if self._sticky and not status.available:
             status.available = True
+            self._reset_recovery_backoff(status)
             self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
+
+    def _recovery_window(self, failed_checks: int) -> float:
+        """How long to wait after the ``failed_checks``-th consecutive failed check: the base
+        delay times that Fibonacci number, capped, with equal jitter (half to all of it)."""
+        fib, next_fib = 1, 1
+        for _ in range(failed_checks - 1):
+            if self._recovery_delay * fib >= self._max_recovery_delay:
+                break
+            fib, next_fib = next_fib, fib + next_fib
+        window = min(self._recovery_delay * fib, self._max_recovery_delay)
+        return window * (0.5 + self._random() / 2)
+
+    @staticmethod
+    def _reset_recovery_backoff(status: _TTSStatus) -> None:
+        status.failed_checks = 0
+        status.next_check_at = 0.0
+
+    def _try_recovery(self, tts: TTS) -> None:
+        """Start a background recovery check of ``tts``, which a request found unavailable,
+        unless one is running or its backoff window has not passed."""
+        if self._closed:
+            # nothing would cancel a check started now
+            return
+
+        status = self._status[self._tts_instances.index(tts)]
+        if status.recovering_task is not None and not status.recovering_task.done():
+            return
+        if asyncio.get_running_loop().time() < status.next_check_at:
+            return
+
+        status.recovering_task = asyncio.create_task(self._recover(tts, status))
+
+    async def _recover(self, tts: TTS, status: _TTSStatus) -> None:
+        _in_recovery_probe.set(True)
+        try:
+            await asyncio.wait_for(self._run_recovery_check(tts), _RECOVERY_CHECK_TIMEOUT)
+        except Exception as e:
+            if status.available:
+                # a sticky request restored it while this check ran
+                return
+            status.failed_checks += 1
+            status.next_check_at = asyncio.get_running_loop().time() + self._recovery_window(
+                status.failed_checks
+            )
+            logger.warning("TTS recovery failed", extra={"tts": tts.label}, exc_info=e)
+            return
+
+        self._reset_recovery_backoff(status)
+        # a sticky request may have restored it while this check ran
+        if not status.available:
+            status.available = True
+            logger.info("TTS recovered", extra={"tts": tts.label})
+            self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
+
+    @staticmethod
+    async def _run_recovery_check(tts: TTS) -> None:
+        conn_options = APIConnectOptions(max_retry=0, timeout=_RECOVERY_CHECK_TIMEOUT)
+        text = tts._recovery_text()
+        stream: ChunkedStream | SynthesizeStream
+        # check the way a streaming instance serves: some don't implement synthesize()
+        if tts.capabilities.streaming:
+            stream = tts.stream(conn_options=conn_options)
+            stream.push_text(text)
+            stream.end_input()
+        else:
+            stream = tts.synthesize(text, conn_options=conn_options)
+
+        received = False
+        async with stream:
+            try:
+                async for _ in stream:
+                    received = True
+            finally:
+                _mark_recovery(stream)
+        if not received:
+            raise APIError("recovery check returned no audio")
 
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
         # a recovery probe's metrics are forwarded as a marked copy: the probe runs in the
@@ -246,18 +337,15 @@ class FallbackAdapter(
         return forward
 
     async def aclose(self) -> None:
-        # set before the sweep: _try_recovery is synchronous, so a probe is
-        # either already in a slot (and cancelled below) or refused by this
+        # set before the sweep: _try_recovery is synchronous, so a check is
+        # either already in its slot (and cancelled below) or refused by this
         # flag. A stream still in flight runs its finally after this returns,
-        # and must not start a probe that nothing is left to cancel
+        # and must not start a check that nothing is left to cancel
         self._closed = True
 
         for tts_status in self._status:
-            if tts_status.recovering_synthesize_task is not None:
-                await aio.cancel_and_wait(tts_status.recovering_synthesize_task)
-
-            if tts_status.recovering_stream_task is not None:
-                await aio.cancel_and_wait(tts_status.recovering_stream_task)
+            if tts_status.recovering_task is not None:
+                await aio.cancel_and_wait(tts_status.recovering_task)
 
         for t, forwarder in zip(self._tts_instances, self._fallback_forwarders, strict=True):
             t.off("metrics_collected", self._on_metrics_collected)
@@ -310,12 +398,10 @@ class FallbackChunkedStream(ChunkedStream):
         async for _ in event_aiter:
             pass
 
-    async def _try_synthesize(
-        self, *, tts: TTS, recovering: bool = False
-    ) -> AsyncGenerator[SynthesizedAudio, None]:
+    async def _try_synthesize(self, *, tts: TTS) -> AsyncGenerator[SynthesizedAudio, None]:
         try:
             async with tts.synthesize(
-                tts._recovery_text() if recovering or self._in_probe else self._input_text,
+                tts._recovery_text() if self._in_probe else self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
                     max_retry=self._fallback_adapter._max_retry_per_tts,
@@ -323,61 +409,19 @@ class FallbackChunkedStream(ChunkedStream):
                     retry_interval=self._conn_options.retry_interval,
                 ),
             ) as stream:
-                should_set_active = not recovering
-                try:
-                    async for audio in stream:
-                        if should_set_active:
-                            should_set_active = False
-                            self._fallback_adapter._active_instance = tts
-                        yield audio
-                finally:
-                    if recovering:
-                        _mark_recovery(stream)
+                should_set_active = True
+                async for audio in stream:
+                    if should_set_active:
+                        should_set_active = False
+                        self._fallback_adapter._active_instance = tts
+                    yield audio
 
-        except Exception as e:
-            if recovering:
-                logger.warning(
-                    "TTS recovery failed",
-                    extra={"streamed": False, "tts": tts.label},
-                    exc_info=e,
-                )
-                raise
-
+        except Exception:
             logger.warning(
                 "TTS failed; switching to the next model",
                 extra={"streamed": False, "tts": tts.label},
             )
             raise
-
-    def _try_recovery(self, tts: TTS) -> None:
-        assert isinstance(self._tts, FallbackAdapter)
-
-        if self._tts._closed:
-            # nothing would cancel a probe started from here
-            return
-
-        tts_status = self._tts._status[self._tts._tts_instances.index(tts)]
-        recovering_task = tts_status.recovering_synthesize_task
-        if recovering_task is None or recovering_task.done():
-
-            async def _recover_tts_task(tts: TTS) -> None:
-                _in_recovery_probe.set(True)
-                try:
-                    async for _ in self._try_synthesize(tts=tts, recovering=True):
-                        pass
-
-                    # a sticky request may have restored it while this probe ran
-                    if not tts_status.available:
-                        tts_status.available = True
-                        logger.info("TTS recovered", extra={"tts": tts.label})
-                        self._tts.emit(
-                            "tts_availability_changed",
-                            AvailabilityChangedEvent(tts=tts, available=True),
-                        )
-                except Exception:  # exceptions already logged inside _try_synthesize
-                    return
-
-            tts_status.recovering_synthesize_task = asyncio.create_task(_recover_tts_task(tts))
 
     async def _run(self, output_emitter: AudioEmitter) -> None:
         assert isinstance(self._tts, FallbackAdapter)
@@ -417,9 +461,7 @@ class FallbackChunkedStream(ChunkedStream):
                             if tts_status.needs_resampling
                             else None
                         )
-                        async for synthesized_audio in self._try_synthesize(
-                            tts=tts, recovering=False
-                        ):
+                        async for synthesized_audio in self._try_synthesize(tts=tts):
                             if texts := synthesized_audio.frame.userdata.get(
                                 USERDATA_TIMED_TRANSCRIPT
                             ):
@@ -465,7 +507,7 @@ class FallbackChunkedStream(ChunkedStream):
                     finally:
                         tts_status.serving -= 1
 
-                self._try_recovery(tts)
+                self._tts._try_recovery(tts)
 
             raise APIConnectionError(
                 f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
@@ -473,7 +515,7 @@ class FallbackChunkedStream(ChunkedStream):
         finally:
             # a request that is served, or closed early, never reaches the instances after it
             for untried in self._tts._untried_unavailable(order, pos):
-                self._try_recovery(untried)
+                self._tts._try_recovery(untried)
 
 
 class FallbackSynthesizeStream(SynthesizeStream):
@@ -499,7 +541,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
         tts: TTS,
         input_ch: aio.ChanReceiver[str | SynthesizeStream._FlushSentinel],
         conn_options: APIConnectOptions,
-        recovering: bool = False,
     ) -> AsyncGenerator[SynthesizedAudio, None]:
         # If TTS doesn't support streaming, wrap it with StreamAdapter
         temporary_adapter: StreamAdapter | None = None
@@ -531,31 +572,19 @@ class FallbackSynthesizeStream(SynthesizeStream):
             # ttfb measures the fallback adapter as a whole: anchor on the first time a
             # sentence was handed to any underlying TTS — even one that failed before
             # emitting audio — and never overwrite it when falling back to another TTS
-            if not recovering and not self._started_time and stream._started_time:
+            if not self._started_time and stream._started_time:
                 self._started_time = stream._started_time
 
         try:
             async with stream:
-                should_set_active = not recovering
-                try:
-                    async for audio in stream:
-                        _capture_started_time()
-                        if should_set_active:
-                            should_set_active = False
-                            self._fallback_adapter._active_instance = tts
-                        yield audio
-                finally:
-                    if recovering:
-                        _mark_recovery(stream)
-        except Exception as e:
-            if recovering:
-                logger.warning(
-                    "TTS recovery failed",
-                    extra={"streamed": True, "tts": tts.label},
-                    exc_info=e,
-                )
-                raise
-
+                should_set_active = True
+                async for audio in stream:
+                    _capture_started_time()
+                    if should_set_active:
+                        should_set_active = False
+                        self._fallback_adapter._active_instance = tts
+                    yield audio
+        except Exception:
             logger.exception(
                 "TTS failed; switching to the next model",
                 extra={"streamed": True, "tts": tts.label},
@@ -652,7 +681,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
                                 timeout=self._conn_options.timeout,
                                 retry_interval=self._conn_options.retry_interval,
                             ),
-                            recovering=False,
                         ):
                             if texts := synthesized_audio.frame.userdata.get(
                                 USERDATA_TIMED_TRANSCRIPT
@@ -712,49 +740,4 @@ class FallbackSynthesizeStream(SynthesizeStream):
             # a request that is served, or closed early, never reaches the instances after it
             pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
             for tts in pending_recovery:
-                self._try_recovery(tts)
-
-    def _try_recovery(self, tts: TTS) -> None:
-        assert isinstance(self._tts, FallbackAdapter)
-
-        if self._tts._closed:
-            # a stream still in flight when the adapter closed runs its finally
-            # after the sweep, and nothing would cancel a probe started here
-            return
-
-        tts_status = self._tts._status[self._tts._tts_instances.index(tts)]
-        recovering_task = tts_status.recovering_stream_task
-        if recovering_task is None or recovering_task.done():
-
-            async def _recover_tts_task(tts: TTS) -> None:
-                _in_recovery_probe.set(True)
-                try:
-                    input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
-                    input_ch.send_nowait(tts._recovery_text())
-                    input_ch.close()
-
-                    async for _ in self._try_synthesize(
-                        tts=tts,
-                        input_ch=input_ch,
-                        recovering=True,
-                        conn_options=dataclasses.replace(
-                            self._conn_options,
-                            max_retry=0,
-                            timeout=self._conn_options.timeout,
-                            retry_interval=self._conn_options.retry_interval,
-                        ),
-                    ):
-                        pass
-
-                    # a sticky request may have restored it while this probe ran
-                    if not tts_status.available:
-                        tts_status.available = True
-                        logger.info("TTS recovered", extra={"tts": tts.label})
-                        self._tts.emit(
-                            "tts_availability_changed",
-                            AvailabilityChangedEvent(tts=tts, available=True),
-                        )
-                except Exception:
-                    return
-
-            tts_status.recovering_stream_task = asyncio.create_task(_recover_tts_task(tts))
+                self._fallback_adapter._try_recovery(tts)
