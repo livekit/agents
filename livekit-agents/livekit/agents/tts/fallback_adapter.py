@@ -302,6 +302,9 @@ class FallbackChunkedStream(ChunkedStream):
         self._fallback_adapter = tts
         # the span this request was made under (tts_node); see _record_fallback_served
         self._caller_span = trace.get_current_span()
+        # an outer adapter's recovery check: each instance tried gets the check in its own
+        # format (see TTS._recovery_text), not the text the outer adapter sent
+        self._in_probe = _in_recovery_probe.get()
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
         async for _ in event_aiter:
@@ -312,7 +315,7 @@ class FallbackChunkedStream(ChunkedStream):
     ) -> AsyncGenerator[SynthesizedAudio, None]:
         try:
             async with tts.synthesize(
-                tts._recovery_text() if recovering else self._input_text,
+                tts._recovery_text() if recovering or self._in_probe else self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
                     max_retry=self._fallback_adapter._max_retry_per_tts,
@@ -483,6 +486,8 @@ class FallbackSynthesizeStream(SynthesizeStream):
         self._fallback_adapter = tts
         self._caller_span = trace.get_current_span()
         self._pushed_tokens: list[str] = []
+        # as in FallbackChunkedStream
+        self._in_probe = _in_recovery_probe.get()
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
         async for _ in event_aiter:
@@ -590,13 +595,13 @@ class FallbackSynthesizeStream(SynthesizeStream):
             nonlocal new_input_ch
 
             async for data in self._input_ch:
-                if new_input_ch:
+                if new_input_ch and not self._in_probe:
                     new_input_ch.send_nowait(data)
 
                 if isinstance(data, str) and data:
                     self._pushed_tokens.append(data)
 
-            if new_input_ch:
+            if new_input_ch and not self._in_probe:
                 new_input_ch.close()
 
         input_task = asyncio.create_task(_forward_input_task())
@@ -619,11 +624,15 @@ class FallbackSynthesizeStream(SynthesizeStream):
                     try:
                         new_input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
 
-                        for text in self._pushed_tokens:
-                            new_input_ch.send_nowait(text)
-
-                        if input_task.done():
+                        if self._in_probe:
+                            new_input_ch.send_nowait(tts._recovery_text())
                             new_input_ch.close()
+                        else:
+                            for text in self._pushed_tokens:
+                                new_input_ch.send_nowait(text)
+
+                            if input_task.done():
+                                new_input_ch.close()
 
                         resampler = (
                             rtc.AudioResampler(

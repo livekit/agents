@@ -1923,8 +1923,9 @@ class _FakePolly:
     """A Polly client double: the first request fails (the outage); after that SSML requests
     must be valid SSML with a <speak> root, as the real service requires."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fail_first: int = 1) -> None:
         self.texts: list[tuple[str, str]] = []
+        self._fail_first = fail_first
         self._audio = (Path(__file__).parent / "long.mp3").read_bytes()[:32_000]
 
     def create_client(self, service: str, **_: Any) -> Any:
@@ -1942,7 +1943,7 @@ class _FakePolly:
 
         text, text_type = kwargs["Text"], kwargs["TextType"]
         self.texts.append((text_type, text))
-        if len(self.texts) == 1:
+        if len(self.texts) <= self._fail_first:
             raise RuntimeError("service unavailable")
         if text_type == "ssml" and ET.fromstring(text).tag != "speak":
             raise RuntimeError("InvalidSsmlException")
@@ -2087,3 +2088,67 @@ async def test_recovery_metrics_copy_has_no_speech_id_with_direct_listener(
         assert probe[0].speech_id is None
     finally:
         await adapter.aclose()
+
+
+def _ssml_polly(polly: _FakePolly) -> TTS:
+    from livekit.plugins import aws
+
+    tts_impl = aws.TTS(text_type="ssml", sample_rate=24000)
+    tts_impl._session = polly  # type: ignore[assignment]
+    return tts_impl
+
+
+_SSML_RECOVERY = "<speak>Hello world, this is a recovery test.</speak>"
+
+
+@_streamed
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
+async def test_recovery_probe_through_nested_adapters_uses_instance_format(
+    depth: int, streamed: bool
+) -> None:
+    polly = _FakePolly()
+    inner: TTS = _ssml_polly(polly)
+    adapters: list[FallbackAdapter] = []
+    for _ in range(depth - 1):
+        inner = FallbackAdapter([inner], max_retry_per_tts=0)
+        adapters.append(inner)
+    fallback = _ScriptedTTS("fallback", [])
+    outer = FallbackAdapter([inner, fallback], max_retry_per_tts=0)
+    try:
+        async with _request(outer, streamed) as stream:
+            frames = [ev.frame async for ev in stream]
+        assert _served_by(frames, fallback) == "fallback"
+        await _wait_for_all_recovery(outer, *adapters)
+
+        # every check that reached Polly was valid SSML, and the outer adapter recovered
+        assert all(text == _SSML_RECOVERY for _, text in polly.texts[1:])
+        assert outer._status[0].available
+    finally:
+        await outer.aclose()
+        for adapter in reversed(adapters):
+            await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
+async def test_recovery_probe_through_mixed_nested_adapter(streamed: bool) -> None:
+    # the inner chain mixes an SSML-only instance with a plain one: each gets its own format
+    polly = _FakePolly(fail_first=2)
+    plain = _ScriptedTTS("primary", [APIConnectionError("down")])
+    inner = FallbackAdapter([_ssml_polly(polly), plain], max_retry_per_tts=0)
+    fallback = _ScriptedTTS("fallback", [])
+    outer = FallbackAdapter([inner, fallback], max_retry_per_tts=0)
+    try:
+        async with _request(outer, streamed) as stream:
+            frames = [ev.frame async for ev in stream]
+        assert _served_by(frames, fallback) == "fallback"
+        await _wait_for_all_recovery(outer, inner)
+
+        assert plain.requests >= 2
+        assert all(text == _RECOVERY_PHRASE for text in plain.texts[1:])
+        assert all(text == _SSML_RECOVERY for _, text in polly.texts[1:])
+        assert outer._status[0].available
+    finally:
+        await outer.aclose()
+        await inner.aclose()
