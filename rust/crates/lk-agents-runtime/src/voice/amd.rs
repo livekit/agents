@@ -1,18 +1,21 @@
 use super::legs::{OpeningLeg, PendingLeg};
 use crate::rtc::wait;
 use crate::telemetry;
-use crate::voice::session::PeerHandle;
+use crate::voice::session::{self, Call, PeerHandle};
+use futures_util::{FutureExt, future::Shared};
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::voice::amd::{
     SIP_CALL_STATUS_ACTIVE, SIP_CALL_STATUS_ATTR, TRACK_PUBLICATION_TIMEOUT,
 };
 use lk_agents_abi::voice::rtc::RtcRoom;
 use lk_agents_abi::{
-    AudioFrame, FunctionToolCall, HostRef, Llm, SpeechEvent, StreamInput, Stt, TimerSet, Ts,
+    AudioFrame, BoxFuture, FunctionToolCall, HostRef, Llm, SpeechEvent, StreamInput, Stt, TimerSet,
+    Ts,
 };
 use lk_agents_net::task::TaskSet;
 use lk_agents_voice::agent_session::{
-    AmdSpan, Command, IvrCommand, SpeechCommand, SystemTap, TurnCommand, VoiceCommandOrigin,
+    AmdSpan, Answer, Command, IvrCommand, RequestId, SpeechCommand, SystemTap, TurnCommand,
+    VoiceCommandOrigin,
 };
 pub use lk_agents_voice::amd::AmdSetup;
 use lk_agents_voice::amd::effects::AmdEffect;
@@ -37,6 +40,8 @@ use lk_agents_voice::amd::machine::classifier::{classification_request, classifi
 /// The host's end of the system: `Start`, `Verdict::Settle`, `Close`.
 #[derive(Clone)]
 pub struct AmdHandle {
+    /// All execute callers wait for the same session interrupt.
+    interrupted: Shared<BoxFuture<'static, ()>>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
 
     listening: Arc<AtomicBool>,
@@ -52,17 +57,29 @@ impl AmdHandle {
 
     fn detached() -> Self {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        AmdHandle { tx, listening: Arc::default(), _tasks: Arc::default() }
+        AmdHandle {
+            interrupted: async {}.boxed().shared(),
+            tx,
+            listening: Arc::default(),
+            _tasks: Arc::default(),
+        }
     }
 }
 
 impl lk_agents_abi::voice::amd::AmdPort for AmdHandle {
-    fn execute(&self) {
+    fn execute(&self) -> BoxFuture<'static, ()> {
         self.input(In::Execute);
+        Box::pin(self.interrupted.clone())
     }
 
-    fn close(&self) {
+    fn close(&self) -> BoxFuture<'static, ()> {
         self.input(In::Close);
+        let tx = self.tx.clone();
+        Box::pin(async move { tx.closed().await })
+    }
+
+    fn closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
     fn listening(&self) -> bool {
@@ -71,8 +88,12 @@ impl lk_agents_abi::voice::amd::AmdPort for AmdHandle {
 }
 
 /// Start one detector beside its session executor.
-pub fn spawn(peer: PeerHandle, setup: AmdSetup) -> Arc<dyn lk_agents_abi::voice::amd::AmdPort> {
-    Arc::new(AmdSystem::spawn(peer, setup))
+pub fn spawn(
+    peer: PeerHandle,
+    setup: AmdSetup,
+    interrupt_id: RequestId,
+) -> Arc<dyn lk_agents_abi::voice::amd::AmdPort> {
+    Arc::new(AmdSystem::spawn(peer, setup, interrupt_id))
 }
 
 impl fmt::Debug for AmdHandle {
@@ -161,6 +182,8 @@ impl StreamInput<AudioFrame> for GatedSink {
 }
 
 pub struct AmdSystem {
+    /// Sent once for a machine verdict, dropped on resume if no interrupt was needed.
+    interrupt: Option<Call>,
     peer: PeerHandle,
 
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
@@ -187,7 +210,7 @@ impl AmdSystem {
     /// `AMD._run`: holding authorization from now, subscribed to the feed, the tap opening and the
     /// callee awaited off the loop. Past the close request nothing is attached and the handle
     /// drops what it is sent.
-    pub fn spawn(peer: PeerHandle, setup: AmdSetup) -> AmdHandle {
+    pub fn spawn(peer: PeerHandle, setup: AmdSetup, interrupt_id: RequestId) -> AmdHandle {
         if peer.closing.is_cancelled() {
             peer.journal(Step::Core(CoreStep::PortFailure("amd: attached after the close")));
             return AmdHandle::detached();
@@ -197,7 +220,20 @@ impl AmdSystem {
         // AMD manages the IVR lifecycle: a machine-ivr verdict starts its own navigator.
         let _ = peer.send(VoiceCommandOrigin::Amd, IvrCommand::Close);
         let (room, participant) = (setup.room.clone(), setup.participant.clone());
-        let system = AmdSystem::new(peer, setup, tx.clone());
+        let (call, answer) = session::open(interrupt_id, Answer::interrupt);
+        let interrupted = async move {
+            match answer.await {
+                Ok(Ok(())) => {}
+                // The verdict required no interrupt or the session ended.
+                Err(_) => {}
+                Ok(Err(reason)) => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, reason:?; "AMD forced interrupt refused");
+                }
+            }
+        }
+        .boxed()
+        .shared();
+        let system = AmdSystem::new(peer, setup, tx.clone(), call);
         let listening = system.listening.clone();
         let tasks = system.tasks.clone();
         let spawner = system.peer.spawner.clone();
@@ -213,16 +249,22 @@ impl AmdSystem {
             }
         });
         tasks.spawn(spawner.as_ref(), "amd", system.run(rx, msg_rx));
-        AmdHandle { tx, listening, _tasks: tasks }
+        AmdHandle { tx, listening, interrupted, _tasks: tasks }
     }
 
-    fn new(peer: PeerHandle, setup: AmdSetup, tx: tokio::sync::mpsc::UnboundedSender<Msg>) -> Self {
+    fn new(
+        peer: PeerHandle,
+        setup: AmdSetup,
+        tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+        interrupt: Call,
+    ) -> Self {
         let stt = setup.stt.clone();
         // The machine holds the authorization from the attach.
         let (machine, out) = Amd::attached(setup.config);
         let span = telemetry::reserve::<telemetry::Amd>(&peer.session);
         let cx = peer.session.clone().under::<telemetry::Amd>(span.context);
         let mut system = AmdSystem {
+            interrupt: Some(interrupt),
             peer,
             tx,
             machine: Some(machine),
@@ -289,8 +331,9 @@ impl AmdSystem {
         if !self.closed {
             self.input(time.now(), In::Close);
         }
-        // Results own their close even when a sender races this shutdown or the run is dropped.
+        // A replacement may attach once Close has queued the resume and tap removal.
         msgs.close();
+        // Results own their close even when a sender races this shutdown or the run is dropped.
         while let Some(msg) = msgs.recv().await {
             if let Msg::SttOpened(Ok((opened, _))) = msg {
                 self.peer.journal(Step::Input(InputStep::LegOpenDiscarded { leg: Leg::Amd }));
@@ -398,6 +441,7 @@ impl AmdSystem {
                 AmdEffect::Authorization(Authorization::Resume) => {
                     let _ =
                         self.peer.send(VoiceCommandOrigin::Amd, SpeechCommand::ResumeAuthorization);
+                    self.interrupt = None;
                 }
                 AmdEffect::SkipReplies(skips) => {
                     let _ =
@@ -405,10 +449,15 @@ impl AmdSystem {
                 }
                 // The greeting is being spoken over.
                 AmdEffect::Interrupt { force } => {
-                    let _ = self.peer.send(
-                        VoiceCommandOrigin::Amd,
-                        SpeechCommand::Interrupt { force, call: None },
-                    );
+                    if let Some(call) = self.interrupt.take() {
+                        let command = SpeechCommand::Interrupt { force, call: Some(call.id) };
+                        let _ = session::send_command(
+                            &self.peer.queue,
+                            VoiceCommandOrigin::Amd,
+                            command.into(),
+                            Some(call),
+                        );
+                    }
                 }
             }
         }

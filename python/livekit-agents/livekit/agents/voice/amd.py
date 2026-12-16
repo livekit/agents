@@ -142,16 +142,20 @@ class AMD(EventEmitter[Literal["amd_prediction"]]):
         (``interrupt_on_machine``). A ``machine-ivr`` verdict starts IVR navigation first
         (``ivr_detection``).
         """
+        ready = self._verdict_ready
         if self._attached:
-            await self._verdict_ready.wait()
+            await ready.wait()
 
-        if not self._result:
+        if ready is not self._verdict_ready or not self._result:
             raise RuntimeError("amd closed before a result was available")
 
         result = self._result
+        if not self._attached:
+            # The session may already have a different detector.
+            return result
         if result.category == AMDCategory.MACHINE_IVR and self._ivr_detection:
             await self._session._start_ivr_detection(transcript=result.transcript)
-        self._session._running.amd_execute()
+        await self._session._running.amd_execute()
         return result
 
     async def __aenter__(self) -> AMD:
@@ -189,6 +193,7 @@ class AMD(EventEmitter[Literal["amd_prediction"]]):
         if not accepted:
             logger.warning("AMD already running, skipping")
             return self
+        self._verdict_ready = asyncio.Event()
         self._attached = True
         self._result = None
         session._amd = self
@@ -203,9 +208,14 @@ class AMD(EventEmitter[Literal["amd_prediction"]]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        if self._attached:
-            self._session._running.amd_close()
-        self._release()
+        if not self._attached:
+            return
+        ready = self._verdict_ready
+        try:
+            await self._session._running.amd_close()
+        finally:
+            if ready is self._verdict_ready:
+                self._release()
 
     def _release(self) -> None:
         """Detached, with no verdict if none came: ``execute()`` stops waiting."""

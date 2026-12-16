@@ -626,11 +626,11 @@ impl VoiceSession {
         setup: lk_agents_voice::amd::AmdSetup,
     ) -> Result<bool, SessionRefused> {
         self.running(|r| {
-            if r.amd.is_some() {
+            if r.amd.as_ref().is_some_and(|handle| !handle.closed()) {
                 r.peer.journal(Step::Core(CoreStep::PortFailure("amd: already attached")));
                 Ok(false)
             } else {
-                r.amd = Some(crate::voice::amd::spawn(r.peer.clone(), setup));
+                r.amd = Some(crate::voice::amd::spawn(r.peer.clone(), setup, r.next_call()));
                 Ok(true)
             }
         })

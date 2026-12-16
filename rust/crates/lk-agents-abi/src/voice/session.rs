@@ -957,12 +957,12 @@ pub trait VoiceSession: Send + Sync + Sized + 'static {
     fn amd_listening(&self) -> bool;
 
     /// `AMD.execute()`'s interrupt and `_resume_authorization()`, after its IVR hand-off.
-    #[host(call)]
-    fn amd_execute(&self) -> Result<(), SessionRefused>;
+    #[host(await)]
+    fn amd_execute(&self) -> Result<BoxFuture<'static, ()>, SessionRefused>;
 
     /// `AMD.aclose()`. Idempotent.
-    #[host(call)]
-    fn amd_close(&self) -> Result<(), SessionRefused>;
+    #[host(await)]
+    fn amd_close(&self) -> Result<BoxFuture<'static, ()>, SessionRefused>;
 
     /// `session.keyterms`: the list the recogniser was last handed; `None` before any push.
     #[host(call)]

@@ -236,7 +236,8 @@ pub struct AmdConfigKwargs {
 
 /// Runtime-owned answering-machine detector attached to a live session.
 pub trait AmdPort: Send + Sync {
-    fn execute(&self);
-    fn close(&self);
+    fn execute(&self) -> crate::BoxFuture<'static, ()>;
+    fn close(&self) -> crate::BoxFuture<'static, ()>;
+    fn closed(&self) -> bool;
     fn listening(&self) -> bool;
 }

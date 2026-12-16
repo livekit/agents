@@ -304,7 +304,7 @@ class SessionAdapter:
         from ..beta import send_dtmf_events
 
         if send_dtmf_events not in session._tools:
-            session._tools.append(send_dtmf_events)
+            session._tools = [*session._tools, send_dtmf_events]
         session._running.ivr_start(
             tools=tool_specs([send_dtmf_events]), tools_host=[send_dtmf_events]
         )

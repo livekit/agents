@@ -865,9 +865,9 @@ class VoiceSession:
         """`_start_ivr_detection(transcript)`: a final the navigator counts as if heard."""
     def amd_listening(self) -> bool:
         """`AMD.started`: the detector listens (the callee answered, no verdict out yet)."""
-    def amd_execute(self) -> None:
+    async def amd_execute(self) -> None:
         """`AMD.execute()`'s interrupt and `_resume_authorization()`, after its IVR hand-off."""
-    def amd_close(self) -> None:
+    async def amd_close(self) -> None:
         """`AMD.aclose()`. Idempotent."""
     def keyterms(self) -> list[str] | None:
         """`session.keyterms`: the list the recogniser was last handed; `None` before any push."""

@@ -882,21 +882,17 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
         self.running(|r| Ok(r.amd.as_ref().is_some_and(|amd| amd.listening()))).unwrap_or(false)
     }
 
-    fn amd_execute(&self) -> Result<(), SessionRefused> {
-        self.running(|r| {
-            if let Some(handle) = &r.amd {
-                handle.execute();
-            }
-            Ok(())
+    fn amd_execute(&self) -> Result<BoxFuture<'static, ()>, SessionRefused> {
+        self.running(|r| match &r.amd {
+            Some(handle) => Ok(handle.execute()),
+            None => Ok(Box::pin(async {})),
         })
     }
 
-    fn amd_close(&self) -> Result<(), SessionRefused> {
-        self.running(|r| {
-            if let Some(handle) = r.amd.take() {
-                handle.close();
-            }
-            Ok(())
+    fn amd_close(&self) -> Result<BoxFuture<'static, ()>, SessionRefused> {
+        self.running(|r| match &r.amd {
+            Some(handle) => Ok(handle.close()),
+            None => Ok(Box::pin(async {})),
         })
     }
 
