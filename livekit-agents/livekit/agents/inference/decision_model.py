@@ -36,8 +36,7 @@ from ._utils import (
 
 DecisionModels = Literal[
     "openai/gpt-6-luna-decisions",
-    "google/gemini-decision-1",
-    "google/gemini-decisions-2",
+    "google/gemini-decision-2",
     "microsoft/decision-1",
     "microsoft-eu/decision-1",
 ]
