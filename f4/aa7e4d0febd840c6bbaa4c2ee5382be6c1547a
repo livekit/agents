@@ -1,0 +1,19 @@
+.github/release_notes.py
+  s_4d1f51da6267b5::t_fb58f581daae1a 10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4aa7e4d0febd840c6bbaa4c2ee5382be6c1547a",
+  "prompts": {},
+  "sessions": {
+    "s_4d1f51da6267b5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280d3-0f12-70a2-815c-79bbdedd9fae",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
