@@ -2101,6 +2101,23 @@ async def test_a_failed_reservation_is_tried_again_for_the_reply(
     assert server.violations == []
 
 
+async def test_a_closed_voice_reserves_no_new_session(fake: FakeAtmee) -> None:
+    # an agent session prewarms its agent's TTS again when its activity restarts, as
+    # when a new avatar starts after the app closed the voice: a session reserved
+    # then would bill until the job ends, with no voice left to end it
+    server = FakeSpeechServer(fake)
+    fake.reserve("spch_t", mode="text")
+    voice = fake.voice()
+    voice.prewarm()
+    await _until(lambda: _text_connected(voice))
+    await voice.aclose()
+    voice.prewarm()
+    with pytest.raises(APIConnectionError, match="closed"):
+        await _speak(voice, "Hello.")
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", SPEECH)) == 1 and server.ws is not None
+
+
 async def test_a_text_session_closed_for_good_is_not_reserved_again(fake: FakeAtmee) -> None:
     # a new session would end the same way, billed only to do so
     server = FakeSpeechServer(fake)

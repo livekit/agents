@@ -210,6 +210,7 @@ class TTS(tts.StreamAdapter):
         self._closing: set[asyncio.Task[None]] = set()
         # the job whose shutdown ends the speech session
         self._shutdown_job: str | None = None
+        self._closed = False
 
     @property
     def avatar_id(self) -> str:
@@ -226,6 +227,8 @@ class TTS(tts.StreamAdapter):
         Never raises: if the session cannot open, the first reply reports the error, after
         trying again unless the session was refused for good.
         """
+        if self._closed:
+            return
         try:
             self._session().ensure_started()
         except APIError as e:
@@ -235,6 +238,9 @@ class TTS(tts.StreamAdapter):
             )
 
     def _session(self) -> _TextSession:
+        if self._closed:
+            # a session reserved now would bill until the job ends, with nothing to end it
+            raise APIConnectionError("the atmee TTS is closed", retryable=False)
         text = self._text
         link = self._avatar.session_id if self._avatar is not None else None
         # one that ended for good, or failed too often lately, stays, so the next
@@ -298,6 +304,8 @@ class TTS(tts.StreamAdapter):
             self._text.relink()
 
     def _send_event(self, event: dict[str, Any]) -> None:
+        if self._closed:
+            return
         text = self._text if self._text is not None else self._session()
         if text.stopped:
             # only a reply reserves a new session in place of a stopped one
@@ -314,6 +322,7 @@ class TTS(tts.StreamAdapter):
             self._text.deliveries.segment_finished(position, interrupted, reported=reported)
 
     async def aclose(self) -> None:
+        self._closed = True
         await super().aclose()
         await self._end_session()
         if self._closing:
