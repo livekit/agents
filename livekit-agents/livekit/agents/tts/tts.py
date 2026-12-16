@@ -6,9 +6,10 @@ import datetime
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,6 +57,21 @@ class TTSCapabilities:
     """Whether this TTS supports streaming (generally using websockets)"""
     aligned_transcript: bool = False
     """Whether this TTS supports aligned transcripts with word timestamps"""
+
+
+# set inside a FallbackAdapter's recovery probes. The streams a probe opens, and the tasks
+# they start, inherit it: a probe's failure stays on the probe stream instead of becoming an
+# `error` event on the instance, which a session using that instance directly would count
+_in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
+
+
+def _emit_outside_probe(emitter: rtc.EventEmitter[Any], event: str, *args: Any) -> None:
+    """Emit with the probe flag cleared, so a task a listener starts is not taken for a probe."""
+    token = _in_recovery_probe.set(False)
+    try:
+        emitter.emit(event, *args)
+    finally:
+        _in_recovery_probe.reset(token)
 
 
 @dataclass
@@ -381,7 +397,7 @@ class ChunkedStream(ABC):
             self._tts_request_span.set_attribute(
                 trace_types.ATTR_TTS_METRICS, metrics.model_dump_json()
             )
-        self._tts.emit("metrics_collected", metrics)
+        _emit_outside_probe(self._tts, "metrics_collected", metrics)
 
     async def collect(self) -> rtc.AudioFrame:
         """Utility method to collect every frame in a single call"""
@@ -465,6 +481,8 @@ class ChunkedStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(
@@ -694,6 +712,8 @@ class SynthesizeStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(
@@ -752,7 +772,7 @@ class SynthesizeStream(ABC):
                 self._tts_request_span.set_attribute(
                     trace_types.ATTR_TTS_METRICS, metrics.model_dump_json()
                 )
-            self._tts.emit("metrics_collected", metrics)
+            _emit_outside_probe(self._tts, "metrics_collected", metrics)
 
             audio_duration = 0.0
             ttfb = -1.0
