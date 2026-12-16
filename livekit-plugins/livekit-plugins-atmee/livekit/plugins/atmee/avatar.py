@@ -932,6 +932,9 @@ class AvatarSession(
         output.avatar_lost()
         if self._playbacks is not None:
             self._playbacks.reset()
+        if self._voice is not None:
+            # no renderer reports where the voice's replies stop, until a replacement
+            self._voice._set_receipts(False)
         audio = agent_session.output.audio
         if audio is output and self._previous_audio is not None:
             # the avatar's output replaced the whole chain
@@ -941,9 +944,6 @@ class AvatarSession(
         else:
             return
         self._audio_output = self._audio_agent_session = None
-        if self._voice is not None:
-            # the agent's own output reports no playback position to Atmee
-            self._voice._set_receipts(False)
         logger.info("atmee avatar renderer gone; restored the agent's audio output")
 
     def _sid_in(self, room: rtc.Room) -> str | None:

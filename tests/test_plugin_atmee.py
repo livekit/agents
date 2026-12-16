@@ -977,6 +977,29 @@ async def test_audio_fallback_after_renderer_loss(
         assert output.audio is lost  # no playable fallback
 
 
+@pytest.mark.parametrize("previous", ["direct", "none"])
+async def test_a_lost_renderer_leaves_the_voice_waiting_for_no_receipt(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, previous: str
+) -> None:
+    # whether or not the agent's own audio output comes back, nothing reports where
+    # the voice's replies stop any more
+    monkeypatch.setattr(atmee_avatar, "_MAX_REPLACEMENTS", 0)
+    output: Any = FakeOutput()
+    if previous == "direct":
+        output.audio = Sink()
+    FakeSpeechServer(fake)
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    voice = fake.voice()
+    s = await _started_avatar(fake, voice=voice, output=output)
+    voice._session().ensure_started()
+    await _until(lambda: _text_connected(voice))
+    assert voice._text is not None and voice._text.deliveries.receipts
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: s.events["avatar_lost"])
+    assert not voice._text.deliveries.receipts
+    await s.avatar.aclose()
+
+
 async def test_a_capture_waiting_for_the_renderer_ends_when_it_is_lost() -> None:
     # the base waits for the renderer's video before sending: here it never comes
     out = _AvatarAudioOutput(FakeRoom(), destination_identity="atmee-avatar-agent")  # type: ignore[arg-type]
