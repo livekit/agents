@@ -20,8 +20,8 @@ TRIP = "Book a flight and a hotel in Lisbon"
 PAY = "Pay for the flight"
 CHARGE = "Charge 240 euros to the card ending 4242"
 CHARGED = "Charged 240 euros."
-# a lease lives 10 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
-LEASE_TTL = 10.0
+# a lease lives 30 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
+LEASE_TTL = 30.0
 # a request waits 10 s for its answer, tried 4 times 0.1 s, 2 s and 2 s apart
 # (`lk-agents-abi/src/types/connect.rs`, `DEFAULT_API_CONNECT_OPTIONS`)
 SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0

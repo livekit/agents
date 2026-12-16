@@ -78,6 +78,23 @@ async def test_requests_for_two_backends_in_two_turns_each_return_their_result(
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
+async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
+    delegation: Delegation,
+) -> None:
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await call.acknowledgement()
+        # the frontend answers the flight's result by booking the hotel the trip also needs
+        hotel_request = {"call": "hotels", "arguments": {"request": "Book a hotel in Lisbon"}}
+        delegation.override(FRONTEND, hotel_request)
+        await flight.finish(FLIGHT_BOOKED)
+
+        hotel = await hotels.task()
+        assert await hotel.received() == ["Book a hotel in Lisbon"]
+
+
 @GROUPED
 async def test_q1_related_questions_from_two_backends_are_asked_together(
     delegation: Delegation,

@@ -14,6 +14,7 @@ BOOK_HOTEL = "Book a hotel in Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
 HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 SEARCHING = "Searching flights to Lisbon."
+HOLDING = "Holding a seat on the morning flight."
 DEPART = "Which day do you fly out?"
 BREAKFAST = "Breakfast is included."
 CANCELLED = "The task is cancelled; it has stopped."
@@ -65,6 +66,55 @@ async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_tas
         assert await chat.read() == FLIGHT_BOOKED
         assert await flight.received() == [BOOK_FLIGHT]
         assert list(flights.tasks.values()) == [flight]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_backends_second_update_is_read(delegation: Delegation, inbox: str) -> None:
+    flights = delegation.backend("flights", inbox=inbox)
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+
+        await flight.update(HOLDING)
+        assert await chat.read() == HOLDING
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+
+
+async def test_a_live_backends_result_is_read_alone_after_its_model_said_an_update(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", inbox="live")
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+
+        await flight.finish(FLIGHT_BOOKED)
+        # the answer finalizes the streamed text, not added to it (`docs/agents.md`, `run_stream`)
+        assert await chat.read() == FLIGHT_BOOKED
+
+
+async def test_a_live_backends_update_stays_before_its_result_in_what_its_model_is_shown(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", inbox="live")
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+        await flight.finish(FLIGHT_BOOKED)
+        await flight.reached("completed")
+
+        # the model's own replies are left out: they repeat what it was told
+        told = "\n".join(
+            line
+            for line in delegation.requests(flights)[-1].shown
+            if not line.startswith("assistant: ")
+        )
+        assert SEARCHING in told and FLIGHT_BOOKED in told, told
+        assert told.index(SEARCHING) < told.index(FLIGHT_BOOKED), told
 
 
 async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -> None:

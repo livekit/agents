@@ -104,6 +104,43 @@ async def test_two_tasks_on_one_live_backend_each_say_a_receipt_after_their_turn
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_backends_second_update_is_heard(delegation: Delegation, inbox: str) -> None:
+    flights = delegation.backend("flights", inbox=inbox)
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.update("Searching flights to Lisbon.")
+        assert await call.hear() == "Searching flights to Lisbon."
+
+        await flight.update("Holding a seat on the morning flight.")
+        assert await call.hear() == "Holding a seat on the morning flight."
+        await flight.finish("Your flight to Lisbon is booked.")
+        assert await call.hear() == "Your flight to Lisbon is booked."
+
+
+async def test_a_live_backends_model_cannot_call_its_tool_on_the_step_answering_an_update(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", inbox="live")
+    # the backend's model calls its tool again to answer the tool's update
+    delegation.override(
+        "flights",
+        {"call": "work", "arguments": {"request": "Book a flight to Lisbon"}},
+        shown="Searching flights to Lisbon.",
+    )
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.update("Searching flights to Lisbon.")
+        assert await call.hear() == "Searching flights to Lisbon."
+        assert [request.tool_choice for request in delegation.requests(flights)][1:2] == ["none"]
+
+        await flight.finish("Your flight to Lisbon is booked.")
+        assert await call.hear() == "Your flight to Lisbon is booked."
+        assert len(flight.runs) == 1
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_a_slow_backend_result_is_heard(delegation: Delegation, inbox: str) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
@@ -154,6 +191,24 @@ async def test_a_task_asking_the_same_words_again_asks_a_new_question(
         assert await call.hear() == "How many people?"
         await call.say("Seven", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six", "Seven"]
+
+
+async def test_a_question_presented_with_no_words_is_not_offered_again_without_limit(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await call.acknowledgement()
+        # from here on every reply of the frontend's model has no words
+        delegation.override(FRONTEND, repeat=True)
+        asked = len(delegation.requests(FRONTEND))
+        await flight.ask("Which day would you like to fly out?")
+
+        await asyncio.sleep(5.0)
+        asked_again = len(delegation.requests(FRONTEND)) - asked
+        assert asked_again <= 3
 
 
 @GROUPED
