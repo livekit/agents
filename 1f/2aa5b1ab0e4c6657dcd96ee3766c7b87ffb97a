@@ -1,0 +1,23 @@
+rust/crates/lk-agents-fuzz/tests/regressions/turns/user_turn.rs
+  s_cdcffe50829f79::t_655174ba9f8bf2 134-170,235,258
+rust/crates/lk-agents-fuzz/src/drive/finish.rs
+  s_cdcffe50829f79::t_bf1dfd3611c37e 164-168,192-197,206,210-213
+  s_cdcffe50829f79::t_a0c7bcf28f58c7 198-205,207-209,214-227
+  s_cdcffe50829f79::t_35105693bf3731 228-229
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1f2aa5b1ab0e4c6657dcd96ee3766c7b87ffb97a",
+  "prompts": {},
+  "sessions": {
+    "s_cdcffe50829f79": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280db-d234-75c0-a3ab-aa86d112f54b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
