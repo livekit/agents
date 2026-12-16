@@ -71,16 +71,25 @@ _MAX_REPLY_CHARS = 32000
 # 10 ms of silence for replies with only tags, since the framework expects some audio.
 _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 
-# Tags that are not spoken: cues, voice directions, and tags the markup conversion
-# keeps in XML form, such as <break time="1s"/>.
-_TAG = re.compile(
-    r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>"
-    r'|<[a-z_]+(?:\s+[a-z_-]+\s*=\s*"[^"<>]*")*\s*/>'
-    r"|\[[^\[\]]{0,40}\]"
-)
+# Tags that are not spoken: cues and voice directions.
+_TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
 _MAX_DIRECTION_CHARS = 40
 _DIRECTION = re.compile(rf"\[([^\[\]]{{1,{_MAX_DIRECTION_CHARS}}})\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+# LiveKit's expressive markers, with the space after them: self-closing, unclosed,
+# or the two ends of a wrapping marker.
+_EXPR = re.compile(r"<expr\b(?P<attrs>[^<>]*?)/?\s*>[ \t]*|</expr\s*>")
+_EXPR_ATTR = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
+
+
+def _lower_expr(match: re.Match[str]) -> str:
+    # Causeur voices a [label] direction, and shows an emotion it names on the face.
+    # It has no pauses, sounds or spans: those markers go, the words they wrap stay.
+    attrs = dict(_EXPR_ATTR.findall(match.group("attrs") or ""))
+    label = attrs.get("label", "").strip()
+    if attrs.get("type") != "expression" or not label or len(label) > _MAX_DIRECTION_CHARS:
+        return ""
+    return f"[{label.replace('[', '').replace(']', '')}] "
 
 
 class _Synthesis(tts.TTS):
@@ -121,14 +130,11 @@ class TTS(tts.StreamAdapter):
 
     class Markup(tts.StreamAdapter.Markup):
         def _provider_key(self) -> str:
-            # Atmee voices share Inworld's [label] format. A direction that
-            # names an Atmee emotion also drives the face.
-            return "inworld"
+            return "atmee"
 
         @property
         def info(self) -> tts.MarkupInfo:
-            # Only emotion cues are shared across voices. Inworld's catalog of
-            # nonverbal sounds would overstate what an arbitrary avatar supports.
+            # emotions only: nonverbal sounds depend on the avatar's voice
             return tts.MarkupInfo()
 
         def llm_instructions(self, *, speech_steering: SpeechSteeringOptions | None = None) -> str:
@@ -138,6 +144,9 @@ class TTS(tts.StreamAdapter):
                 f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
                 'For example, <expr type="expression" label="warm"/> Welcome back!'
             )
+
+        def convert(self, text: str) -> str:
+            return _EXPR.sub(_lower_expr, text)
 
     def __init__(
         self,

@@ -64,7 +64,7 @@ from livekit.plugins.atmee import (
 )
 from livekit.plugins.atmee._face import Deliveries, PromptRelay
 from livekit.plugins.atmee.avatar import _AvatarAudioOutput
-from livekit.plugins.atmee.tts import _spoken_text, _text_after
+from livekit.plugins.atmee.tts import _text_after
 
 from .fake_atmee import (
     AVATAR_ID,
@@ -1528,7 +1528,12 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
     fake.reserve("spch_t", mode="text")
     voice = fake.voice(language="english")
     agent = Agent(instructions="test", tts=voice, expressive=True)
-    chunks = ("Hello <", 'expr type="expression" label="am', 'used"/> there.')
+    chunks = (
+        "Hello <",
+        'expr type="expression" label="am',
+        'used"/> there. Wait <expr type="break" label="1s"/> for ',
+        '<expr type="sound" label="laugh"/><expr type="prosody" label="whisper">it</expr>.',
+    )
 
     async def text() -> AsyncIterator[str]:
         for chunk in chunks:
@@ -1537,9 +1542,11 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
     async with AgentSession(turn_handling={"turn_detection": None}) as session:
         await session.start(agent)
         frames = [f async for f in Agent.default.tts_node(agent, text(), ModelSettings())]
-        assert frames and list(server.texts.values()) == ["Hello [amused] there."]
+        # Causeur takes [label] directions only: pauses, sounds and spans are dropped
+        assert frames and list(server.texts.values()) == ["Hello [amused] there. Wait for it."]
         captions = TranscriptMarkupStripper()
-        assert "".join(captions.push(c) for c in chunks) + captions.flush() == "Hello there."
+        captioned = "".join(captions.push(c) for c in chunks) + captions.flush()
+        assert " ".join(captioned.split()) == "Hello there. Wait for it."
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
@@ -1569,7 +1576,7 @@ async def test_two_sentences_wait_for_one_renderer_receipt(
 
     async def text() -> AsyncIterator[str]:
         yield f'<expr type="expression" label="warm"/> {first} ' if expressive else first + " "
-        yield f'<expression value="happy"/> {second}' if expressive else second
+        yield f'<expr type="expression" label="happy"/> {second}' if expressive else second
 
     async with AgentSession(
         expressive=expressive, turn_handling={"turn_detection": None}
@@ -1678,10 +1685,6 @@ def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
     assert _text_after(text, "Hello there, my friend. ") == "How are you?"
     assert _text_after(text, "Hello there, my friend. How are you?") == ""
     assert _text_after("It's <gesture:waves:2>fine", "It's ") == "<gesture:waves:2>fine"
-    # markup the conversion keeps as XML, such as a break, is not spoken either
-    text = 'Hello <break time="1s"/> world. Bye.'
-    assert _text_after(text, "Hello world. ") == "Bye."
-    assert _spoken_text(text) == "Hello world. Bye."
 
 
 async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: FakeAtmee) -> None:
