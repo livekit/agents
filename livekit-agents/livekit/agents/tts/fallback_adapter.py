@@ -240,7 +240,8 @@ class FallbackAdapter(
         # Restore this selection after concurrent failures without outranking a newer
         # selection that has not failed.
         status.selection_id = max(status.selection_id, attempt_id)
-        if self._sticky and not status.available:
+        # once the adapter is closed, a request still finishing restores nothing
+        if self._sticky and not status.available and not self._closed:
             status.available = True
             self._reset_recovery_backoff(status)
             self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))

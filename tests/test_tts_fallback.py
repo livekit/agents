@@ -2376,3 +2376,33 @@ async def test_recovery_check_fails_after_ten_seconds(streamed: bool) -> None:
     finally:
         hang.set()
         await adapter.aclose()
+
+
+@_streamed
+async def test_sticky_close_after_audio_does_not_restore_once_adapter_closed(
+    streamed: bool,
+) -> None:
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 10)
+    fallback = _ScriptedTTS("fallback", [down, down])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, sticky=True)
+    events = _record_availability(adapter)
+    finish = asyncio.Event()
+    try:
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        await _wait_for_recovery(adapter)
+        assert all(not status.available for status in adapter._status)
+
+        # the all-down retry reaches the fallback, which speaks; the adapter is closed, then
+        # the reply
+        fallback.finish = finish
+        async with _request(adapter, streamed) as stream:
+            assert await _first_audio(stream, primary, fallback) == "fallback"
+            await adapter.aclose()
+
+        assert not adapter._status[1].available
+        assert ("fallback", True) not in events
+    finally:
+        finish.set()
+        await adapter.aclose()
