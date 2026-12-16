@@ -285,8 +285,62 @@ def _declaration(tool: llm.Tool, *, use_parameters_json_schema: bool) -> _Declar
     return _Declaration(
         tool=tool,
         full=json.dumps(dumped, sort_keys=True),
-        signature=json.dumps(_without_descriptions(dumped), sort_keys=True),
+        signature=json.dumps(_canonical_refs(_without_descriptions(dumped)), sort_keys=True),
     )
+
+
+_DEFINITION_KEYS = ("$defs", "definitions")
+
+
+def _canonical_refs(value: Any) -> Any:
+    """Name local schema definitions by the order they are used in, so tools whose nested
+    models differ only in name compare equal."""
+    if isinstance(value, list):
+        return [_canonical_refs(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    key = next((k for k in _DEFINITION_KEYS if isinstance(value.get(k), dict)), None)
+    if key is None:
+        return {k: _canonical_refs(item) for k, item in value.items()}
+    definitions: dict[str, Any] = value[key]
+    prefix = f"#/{key}/"
+    order: list[str] = []
+
+    def _collect(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _collect(item)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith(prefix):
+                name = ref[len(prefix) :]
+                if name in definitions and name not in order:
+                    order.append(name)
+                    _collect(definitions[name])
+            for k, item in node.items():
+                if k != key:
+                    _collect(item)
+
+    _collect(value)
+    order += sorted(name for name in definitions if name not in order)
+    names = {name: f"def{i}" for i, name in enumerate(order)}
+
+    def _rename(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_rename(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        renamed: dict[str, Any] = {}
+        for k, item in node.items():
+            if k == "$ref" and isinstance(item, str) and item[len(prefix) :] in names:
+                renamed[k] = prefix + names[item[len(prefix) :]]
+            else:
+                renamed[k] = _rename(item)
+        return renamed
+
+    result = {k: _rename(item) for k, item in value.items() if k != key}
+    result[key] = {names[name]: _rename(schema) for name, schema in definitions.items()}
+    return result
 
 
 # schema keys whose value maps names to schemas, so its keys are names, not keywords
@@ -715,6 +769,7 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
         self._sessions = weakref.WeakSet[RealtimeSession]()
+        self._resumption_handle_taken = False
         self._avatar_session: AvatarSession | None = None
 
     @property
@@ -903,6 +958,11 @@ class RealtimeSession(llm.RealtimeSession):
             if is_given(self._opts.session_resumption)
             else None
         )
+        if self._live1 and self._session_resumption_handle is not None:
+            # the model's handle resumes its first session only; a handoff starts a new one
+            if realtime_model._resumption_handle_taken:
+                self._session_resumption_handle = None
+            realtime_model._resumption_handle_taken = True
         # chat ctx the handle stands for; None until the first handle arrives
         self._resumption_chat_ctx: llm.ChatContext | None = None
         # chat ctx received while no session is active, synced on the next connect

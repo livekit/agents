@@ -18,14 +18,19 @@ import numpy as np
 import pytest
 from google.auth.credentials import AnonymousCredentials
 from google.genai import types
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.voice.io import PlaybackFinishedEvent
-from livekit.plugins.google.realtime import AvatarSession, _avatar_stream, avatar as avatar_module
+from livekit.plugins.google.realtime import (
+    AvatarSession,
+    _avatar_stream,
+    avatar as avatar_module,
+    realtime_api,
+)
 from livekit.plugins.google.realtime._avatar_stream import (
     AVATAR_AUDIO_SAMPLE_RATE,
     AvatarStreamDecoder,
@@ -3823,6 +3828,55 @@ async def test_gemini_live_1_startup_setup_keeps_the_resumption_handle(
 
         assert session._fresh_session_needed is False
         assert session._session_resumption_handle == "saved"
+
+
+async def test_gemini_live_1_handoff_session_does_not_take_the_startup_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    model = RealtimeModel(
+        **_live_1_high(session_resumption=types.SessionResumptionConfig(handle="saved"))
+    )
+    first, handoff = model.session(), model.session()
+    try:
+        assert first._session_resumption_handle == "saved"
+        assert handoff._session_resumption_handle is None
+    finally:
+        for session in (first, handoff):
+            session._msg_ch.close()
+            await utils.aio.cancel_and_wait(session._main_atask)
+            await session.aclose()
+
+
+class _OrderQuery(BaseModel):
+    order_id: str
+
+
+class _LookupQuery(BaseModel):
+    order_id: str
+
+
+class _RefundQuery(BaseModel):
+    refund_id: str
+
+
+def _lookup_with(query_type: type[BaseModel]) -> llm.FunctionTool:
+    async def lookup(query: Any) -> str:
+        """Look up an order."""
+        return "shipped"
+
+    lookup.__annotations__["query"] = query_type
+    return llm.function_tool(lookup)
+
+
+def test_gemini_live_1_tool_signature_ignores_nested_model_names() -> None:
+    def signature(query_type: type[BaseModel]) -> str:
+        return realtime_api._declaration(
+            _lookup_with(query_type), use_parameters_json_schema=True
+        ).signature
+
+    assert signature(_OrderQuery) == signature(_LookupQuery)
+    assert signature(_OrderQuery) != signature(_RefundQuery)
 
 
 @llm.function_tool
