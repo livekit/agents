@@ -78,6 +78,8 @@ _DIRECTION = re.compile(rf"\[([^\[\]]{{1,{_MAX_DIRECTION_CHARS}}})\]")
 # A word as Causeur counts them: one character of a script written without spaces
 _UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORD = re.compile(rf"[{_UNSPACED}]|[^\W_{_UNSPACED}]+(?:['’][^\W_{_UNSPACED}]+)*")
+# Where Causeur ends a word's piece: past the punctuation on it (not a tag) and the spaces after
+_AFTER_WORD = re.compile(r"[^\w\s<\[]*\s*")
 # LiveKit's expressive markers, with the space after them: self-closing, unclosed,
 # or the two ends of a wrapping marker.
 _EXPR = re.compile(r"<expr\b(?P<attrs>[^<>]*?)/?\s*>[ \t]*|</expr\s*>")
@@ -558,10 +560,9 @@ def _text_after(text: str, voiced: str) -> str:
             seen += 1
             at = word.end()
             if seen == count:
-                # and the punctuation and spaces after it
-                while at < len(text) and not _TAG.match(text, at) and not _WORD.match(text, at):
-                    at += 1
-                return text[at:]
+                # and, as the server's piece ends, the punctuation on it and the spaces after
+                after = _AFTER_WORD.match(text, at)  # always matches
+                return text[after.end() if after else at :]
         else:
             at += 1
     return ""

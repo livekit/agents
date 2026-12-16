@@ -1824,20 +1824,32 @@ async def test_a_reply_opened_while_its_session_reconnects_is_voiced_by_the_new_
     await voice.aclose()
 
 
-async def test_words_timed_after_the_audio_ended_end_with_it(fake: FakeAtmee) -> None:
+@pytest.mark.parametrize(
+    ("text", "timed", "rest"),
+    [
+        ("One [warm] two. Three 四五.", "One two. ", "Three 四五."),
+        # a mark set apart by a space starts the server's next piece
+        ("Et l'été ?", "Et l'été ", "?"),
+        ("Et l'été ? Oui !", "Et l'été ", "? Oui !"),
+    ],
+    ids=["words", "spaced-mark", "spaced-mark-and-words"],
+)
+async def test_words_timed_after_the_audio_ended_end_with_it(
+    fake: FakeAtmee, text: str, timed: str, rest: str
+) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True
     fake.reserve("spch_t", mode="text")
     voice = fake.voice()
-    stream = voice.synthesize("One [warm] two. Three 四五.")
+    stream = voice.synthesize(text)
     await _until(lambda: _text_done(fake))
     reply_id = fake.ws_received[1]["reply_id"]
     # the server times the last words only once the reply is over
-    voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 1200}]
+    voiced = [{"text": timed, "start_sample": 0, "end_sample": 1200}]
     for message in delivery(1, reply_id=reply_id, words=voiced):
         await fake.sockets[0].send_json(message)
     _, words = await _heard(stream)
-    assert [str(w) for w in words] == ["One two. ", "Three 四五."]
+    assert [str(w) for w in words] == [timed, rest]
     assert (words[1].start_time, words[1].end_time) == (0.05, 0.1)
     await stream.aclose()
     await voice.aclose()
