@@ -2011,6 +2011,8 @@ async def test_recovery_probe_metrics_carry_no_speech_id(streamed: bool) -> None
         lambda ev: AgentActivity._on_metrics_collected(activity, ev),  # type: ignore[arg-type]
     )
 
+    primary_own: list[TTSMetrics] = []
+    primary.on("metrics_collected", primary_own.append)
     speech = SpeechHandle.create()
 
     async def _speech_turn() -> None:
@@ -2025,6 +2027,10 @@ async def test_recovery_probe_metrics_carry_no_speech_id(streamed: bool) -> None
         by_model = {m.metadata.model_name: m for m in collected if m.metadata is not None}
         assert set(by_model) == {"primary", "fallback"}
         assert by_model["fallback"].speech_id == speech.id  # the speech's own audio
+        assert not by_model["fallback"].recovery
         assert by_model["primary"].speech_id is None  # the probe's
+        assert by_model["primary"].recovery
+        # the adapter forwards a marked copy; the instance's own event is left as it was
+        assert primary_own and not primary_own[0].recovery
     finally:
         await adapter.aclose()

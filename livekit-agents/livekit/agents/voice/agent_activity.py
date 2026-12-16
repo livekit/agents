@@ -2525,9 +2525,9 @@ class AgentActivity(RecognitionHooks):
         if (speech_handle := _SpeechHandleContextVar.get(None)) and (
             isinstance(ev, LLMMetrics) or isinstance(ev, TTSMetrics)
         ):
-            # a TTS fallback recovery probe runs in the context of the speech whose request
+            # a TTS fallback recovery check runs in the context of the speech whose request
             # started it, but did not produce that speech's audio
-            if not (isinstance(ev, TTSMetrics) and tts.tts._event_from_probe()):
+            if not (isinstance(ev, TTSMetrics) and ev.recovery):
                 ev.speech_id = speech_handle.id
         if (
             isinstance(ev, RealtimeModelMetrics)

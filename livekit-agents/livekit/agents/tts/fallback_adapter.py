@@ -14,6 +14,7 @@ from livekit import rtc
 from .. import utils
 from .._exceptions import APIConnectionError
 from ..log import logger
+from ..metrics import TTSMetrics
 from ..telemetry import trace_types
 from ..types import DEFAULT_API_CONNECT_OPTIONS, USERDATA_TIMED_TRANSCRIPT, APIConnectOptions
 from ..utils import aio
@@ -230,6 +231,10 @@ class FallbackAdapter(
             self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
 
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
+        # a recovery probe's metrics are forwarded as a marked copy: the probe runs in the
+        # context of the speech whose request started it, but produced none of its audio
+        if args and isinstance(args[0], TTSMetrics) and _event_from_probe():
+            args = (args[0].model_copy(update={"recovery": True}), *args[1:])
         self.emit("metrics_collected", *args, **kwargs)
 
     def _fallback_forwarder(self, status: _TTSStatus) -> Callable[..., None]:
