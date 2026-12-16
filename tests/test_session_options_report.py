@@ -5,16 +5,28 @@ descriptive form the serializer produces instead."""
 
 from __future__ import annotations
 
+import copy
+import gc
 import json
+import pickle
+import weakref
 from collections.abc import Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
+from pydantic import BaseModel, Field, RootModel
 
 from livekit.agents import AgentSession, inference
-from livekit.agents.llm import ChatContext, ChatMessage, LLMError
-from livekit.agents.metrics import LLMModelUsage, TTSModelUsage
+from livekit.agents.llm import ChatContext, ChatMessage, LLMError, ToolsetError
+from livekit.agents.metrics import (
+    AgentSessionUsage,
+    LLMModelUsage,
+    TTSModelUsage,
+    VADMetrics,
+)
+from livekit.agents.stt import STTError
 from livekit.agents.telemetry.traces import (
     _describe_option_object,
     _serialize_option_value,
@@ -22,8 +34,18 @@ from livekit.agents.telemetry.traces import (
 )
 from livekit.agents.tts import TTSError
 from livekit.agents.types import NOT_GIVEN
-from livekit.agents.voice.events import CloseEvent, CloseReason, ErrorEvent
+from livekit.agents.voice.events import (
+    CloseEvent,
+    CloseReason,
+    ErrorEvent,
+    MetricsCollectedEvent,
+    SessionUsageUpdatedEvent,
+    SpeechCreatedEvent,
+)
 from livekit.agents.voice.report import SessionReport, _close_reason_name
+from livekit.agents.voice.speech_handle import SpeechHandle
+
+from .fake_llm import FakeLLM
 
 pytestmark = pytest.mark.unit
 
@@ -321,3 +343,254 @@ def test_report_close_reasons_match_proto_enum() -> None:
     for reason in CloseReason:
         assert _close_reason_name(reason) != "CR_UNKNOWN", reason
     assert _close_reason_name(CloseReason.TASK_COMPLETED) == "CR_COMPLETED"
+
+
+class _FrameLocal:
+    pass
+
+
+def _raise_with_frame_local(
+    exc_type: type[Exception] = RuntimeError, msg: str = "boom"
+) -> tuple[Exception, weakref.ref[_FrameLocal]]:
+    sentinel = _FrameLocal()
+    ref = weakref.ref(sentinel)
+    try:
+        raise exc_type(msg)
+    except exc_type as exc:
+        return exc, ref
+
+
+def test_recorded_events_skips_metrics_and_usage_while_notifying_listeners() -> None:
+    session = AgentSession()
+    seen_metrics: list[MetricsCollectedEvent] = []
+    seen_usage: list[SessionUsageUpdatedEvent] = []
+    session.on("metrics_collected", seen_metrics.append)
+    session.on("session_usage_updated", seen_usage.append)
+
+    metrics_ev = MetricsCollectedEvent(
+        metrics=VADMetrics(
+            label="vad",
+            timestamp=1.0,
+            idle_time=1.0,
+            inference_duration_total=0.01,
+            inference_count=10,
+        )
+    )
+    usage_ev = SessionUsageUpdatedEvent(usage=AgentSessionUsage(model_usage=[]))
+
+    session.emit("metrics_collected", metrics_ev)
+    session.emit("session_usage_updated", usage_ev)
+
+    assert seen_metrics == [metrics_ev]
+    assert seen_usage == [usage_ev]
+    assert session._recorded_events == []
+    assert _report(events=session._recorded_events).to_dict()["events"] == []
+
+
+def test_recorded_events_strips_overlapping_speech_arrays_without_mutating_live_event() -> None:
+    session = AgentSession()
+    live_events: list[inference.OverlappingSpeechEvent] = []
+    session.on("overlapping_speech", live_events.append)
+
+    speech_input = np.ones(48_000, dtype=np.int16)
+    probabilities = np.array([0.1, 0.9], dtype=np.float32)
+    ev = inference.OverlappingSpeechEvent(
+        is_interruption=True,
+        detected_at=12.5,
+        overlap_started_at=12.1,
+        speech_input=speech_input,
+        probabilities=probabilities,
+        probability=0.9,
+        num_requests=2,
+    )
+    expected_dump = ev.model_dump()
+    expected_json_dump = ev.model_dump(mode="json")
+
+    session.emit("overlapping_speech", ev)
+
+    assert live_events == [ev]
+    assert live_events[0].speech_input is speech_input
+    assert live_events[0].probabilities is probabilities
+
+    assert len(session._recorded_events) == 1
+    recorded = session._recorded_events[0]
+    assert isinstance(recorded, inference.OverlappingSpeechEvent)
+    assert recorded.speech_input is None
+    assert recorded.probabilities is None
+    assert recorded.model_dump() == expected_dump
+    assert recorded.model_dump(mode="json") == expected_json_dump
+
+
+async def test_recorded_events_preserves_speech_handle_type_contract() -> None:
+    session = AgentSession()
+    handle = SpeechHandle.create()
+    session.emit(
+        "speech_created",
+        SpeechCreatedEvent(user_initiated=True, source="say", speech_handle=handle),
+    )
+
+    report = _report(events=session._recorded_events)
+    assert len(report.events) == 1
+    recorded = report.events[0]
+    assert recorded.type == "speech_created"
+    assert recorded.speech_handle.id == handle.id
+
+
+def test_recorded_events_detaches_provider_error_and_supports_deepcopy_and_pickle() -> None:
+    session = AgentSession()
+    live_errors: list[ErrorEvent] = []
+    session.on("error", live_errors.append)
+
+    provider = FakeLLM()
+    provider_ref = weakref.ref(provider)
+    exc, local_ref = _raise_with_frame_local(RuntimeError, "boom")
+    err_ev = ErrorEvent(
+        error=LLMError(timestamp=1.0, label="llm", error=exc, recoverable=True),
+        source=provider,
+    )
+    expected_dump = err_ev.model_dump()
+    expected_json = err_ev.model_dump(mode="json")
+
+    session.emit("error", err_ev)
+
+    assert live_errors[0].source is provider
+    assert live_errors[0].error.error is exc
+
+    recorded = session._recorded_events[0]
+    assert isinstance(recorded, ErrorEvent)
+    assert recorded.model_dump() == expected_dump
+    assert recorded.model_dump(mode="json") == expected_json
+    assert recorded.source.model == provider.model
+    assert recorded.source.provider == provider.provider
+    assert str(recorded.error.error) == "RuntimeError('boom')"
+    assert recorded.error.error.__traceback__ is None
+
+    # Deep copy, model_copy(deep=True), and pickle must all work on recorded events
+    assert copy.copy(recorded.source) == recorded.source
+    assert copy.deepcopy(recorded).model_dump() == expected_dump
+    assert recorded.model_copy(deep=True).model_dump() == expected_dump
+    unpickled = pickle.loads(pickle.dumps(recorded))
+    assert unpickled.model_dump() == expected_dump
+    assert unpickled.source.model == provider.model
+    assert unpickled.source.provider == provider.provider
+
+    live_errors.clear()
+    del provider, exc, err_ev, recorded, unpickled
+    gc.collect()
+    assert provider_ref() is None
+    assert local_ref() is None
+
+
+def test_recorded_events_detaches_toolsets_and_close_errors_while_preserving_custom_models() -> (
+    None
+):
+    class _CustomSource:
+        def __repr__(self) -> str:
+            return "<CustomSource id=42>"
+
+    class _CustomErrorModel(BaseModel):
+        type: str = Field("llm_error", exclude=True)
+        label: str = "demo"
+
+    class _ListRootModel(RootModel[list[str]]):
+        pass
+
+    session = AgentSession()
+
+    toolset = _CustomSource()
+    toolset_ref = weakref.ref(toolset)
+    exc1, local1_ref = _raise_with_frame_local(ConnectionError, "mcp down")
+    ev1 = ErrorEvent(
+        error=ToolsetError(timestamp=1.0, label="mcp", error=exc1, recoverable=True),
+        source=toolset,
+    )
+    dump1 = ev1.model_dump()
+    session.emit("error", ev1)
+
+    exc2, local2_ref = _raise_with_frame_local(RuntimeError, "stt closed")
+    ev2 = CloseEvent(
+        reason=CloseReason.ERROR,
+        error=STTError(timestamp=2.0, label="stt", error=exc2, recoverable=False),
+    )
+    dump2 = ev2.model_dump()
+    session.emit("close", ev2)
+
+    # Custom user BaseModel errors and RootModels stay intact without type mutation
+    custom_err = _CustomErrorModel()
+    ev3 = ErrorEvent(error=custom_err, source="llm")
+    dump3 = ev3.model_dump()
+    session.emit("error", ev3)
+
+    list_err = _ListRootModel(["a", "b"])
+    list_src = _ListRootModel(["src"])
+    ev4 = ErrorEvent(error=list_err, source=list_src)
+    dump4 = ev4.model_dump()
+    session.emit("error", ev4)
+
+    recorded = session._recorded_events
+    assert [ev.model_dump() for ev in recorded] == [dump1, dump2, dump3, dump4]
+    assert isinstance(recorded[2], ErrorEvent) and isinstance(recorded[2].error, _CustomErrorModel)
+    assert isinstance(recorded[3], ErrorEvent) and recorded[3].model_dump()["error"] == ["a", "b"]
+    assert copy.deepcopy(recorded)[0].model_dump() == dump1
+    assert pickle.loads(pickle.dumps(recorded[:2]))[0].model_dump() == dump1
+
+    report = _report(events=recorded)
+    assert report.to_dict()["errors"] == {
+        "llm": 1,
+        "stt": 0,
+        "tts": 0,
+        "realtime": 0,
+        "interruption": 0,
+    }
+    assert report.to_dict()["close_reason"] == "CR_ERROR"
+
+    del toolset, exc1, exc2, ev1, ev2, ev3, ev4, custom_err, list_err, list_src, recorded, report
+    gc.collect()
+    assert toolset_ref() is None
+    assert local1_ref() is None
+    assert local2_ref() is None
+
+
+def test_recorded_events_malformed_and_faulty_payloads_never_block_emit_or_report() -> None:
+    class _BrokenRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("repr exploded")
+
+    class _BrokenProvider(FakeLLM):
+        @property
+        def model(self) -> str:
+            raise RuntimeError("model property failed")
+
+    class _TypedCustomException(RuntimeError):
+        type = "tts_error"
+
+    session = AgentSession()
+    seen_errors: list[ErrorEvent] = []
+    seen_custom: list[Any] = []
+    session.on("error", seen_errors.append)
+    session.on("user_state_changed", seen_custom.append)
+
+    ev_broken_repr = ErrorEvent(error=_llm_error(), source=_BrokenRepr())
+    ev_broken_provider = ErrorEvent(error=_llm_error(), source=_BrokenProvider())
+    ev_typed_exc = ErrorEvent(error=_TypedCustomException("synth fail"), source="tts")
+
+    session.emit("error", ev_broken_repr)
+    session.emit("error", ev_broken_provider)
+    session.emit("error", ev_typed_exc)
+    # Non-AgentEvent payloads without a string .type must never block live listeners
+    session.emit("user_state_changed", {"a": 1})  # type: ignore[arg-type]
+    session.emit("user_state_changed", None)  # type: ignore[arg-type]
+
+    assert seen_errors == [ev_broken_repr, ev_broken_provider, ev_typed_exc]
+    assert seen_custom == [{"a": 1}, None]
+
+    error_events = session._recorded_events[:3]
+    assert (
+        isinstance(error_events[0], ErrorEvent) and repr(error_events[0].source) == "<_BrokenRepr>"
+    )
+
+    # Default report.to_dict() (with events included) succeeds even with faulty provider
+    out = _report(events=error_events).to_dict()
+    assert len(out["events"]) == 3
+    assert out["errors"] == {"llm": 2, "stt": 0, "tts": 1, "realtime": 0, "interruption": 0}
+    json.dumps(out)

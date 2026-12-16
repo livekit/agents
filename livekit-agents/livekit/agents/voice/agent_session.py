@@ -26,6 +26,7 @@ from google.protobuf.json_format import ParseDict
 from google.protobuf.struct_pb2 import Struct
 from opentelemetry import context as otel_context, trace
 from opentelemetry.sdk.trace import ReadableSpan
+from pydantic import BaseModel
 from typing_extensions import TypedDict
 
 from livekit import rtc
@@ -118,6 +119,78 @@ if TYPE_CHECKING:
 
 _SIP_RULE_ID_ATTR = "sip.ruleID"
 _DEFAULT_AEC_WARMUP_DURATION = 3.0
+_UNRECORDED_EVENT_TYPES = frozenset({"metrics_collected", "session_usage_updated"})
+
+
+class _RecordedSource(BaseModel):
+    """Lightweight metadata snapshot for recorded provider error sources."""
+
+    model: str
+    provider: str
+
+
+class _DetachedRepr:
+    """Holds only the repr() of an arbitrary object so it is not pinned in memory."""
+
+    __slots__ = ("_repr",)
+
+    def __init__(self, text: str) -> None:
+        self._repr = text
+
+    def __repr__(self) -> str:
+        return self._repr
+
+
+def _safe_repr(obj: Any) -> str:
+    try:
+        return repr(obj)
+    except Exception:
+        return f"<{type(obj).__name__}>"
+
+
+def _detach_error(error: Any) -> Any:
+    if isinstance(
+        error,
+        llm.LLMError
+        | stt.STTError
+        | tts.TTSError
+        | llm.RealtimeModelError
+        | inference.InterruptionDetectionError
+        | llm.ToolsetError,
+    ):
+        return error.model_copy(update={"error": Exception(_safe_repr(error.error))})
+    return error
+
+
+def _detach_source(source: Any) -> Any:
+    if isinstance(
+        source,
+        LLM | stt.STT | tts.TTS | RealtimeModel | inference.AdaptiveInterruptionDetector,
+    ):
+        try:
+            return _RecordedSource(model=source.model, provider=source.provider)
+        except Exception:
+            return _DetachedRepr(_safe_repr(source))
+    if isinstance(source, BaseModel | str | int | float | bool | None):
+        return source
+    return _DetachedRepr(_safe_repr(source))
+
+
+def _sanitize_recorded_event(event: AgentEvent) -> AgentEvent:
+    if event.type == "overlapping_speech":
+        if event.speech_input is not None or event.probabilities is not None:
+            return event.model_copy(update={"speech_input": None, "probabilities": None})
+        return event
+
+    if event.type == "error":
+        return event.model_copy(
+            update={"source": _detach_source(event.source), "error": _detach_error(event.error)}
+        )
+
+    if event.type == "close" and event.error is not None:
+        return event.model_copy(update={"error": _detach_error(event.error)})
+
+    return event
 
 
 class RecordingOptions(TypedDict, total=False):
@@ -827,8 +900,22 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         return super().on(event, callback)
 
     def emit(self, event: EventTypes, arg: AgentEvent) -> None:
-        self._recorded_events.append(arg)
+        self._record_event(arg)
         super().emit(event, arg)
+
+    def _record_event(self, arg: AgentEvent) -> None:
+        event_type = getattr(arg, "type", None)
+        if isinstance(event_type, str) and event_type in _UNRECORDED_EVENT_TYPES:
+            return
+        try:
+            recorded = _sanitize_recorded_event(arg) if isinstance(event_type, str) else arg
+        except Exception:
+            logger.debug(
+                "failed to sanitize recorded event; recording the event unmodified",
+                exc_info=True,
+            )
+            recorded = arg
+        self._recorded_events.append(recorded)
 
     @property
     def userdata(self) -> Userdata_T:
