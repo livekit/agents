@@ -292,54 +292,69 @@ def _declaration(tool: llm.Tool, *, use_parameters_json_schema: bool) -> _Declar
 _DEFINITION_KEYS = ("$defs", "definitions")
 
 
-def _canonical_refs(value: Any) -> Any:
+def _canonical_refs(value: Any, *, names: bool = False) -> Any:
     """Name local schema definitions by the order they are used in, so tools whose nested
-    models differ only in name compare equal."""
+    models differ only in name compare equal. ``names`` marks a map whose keys are names
+    (``properties``), not keywords."""
     if isinstance(value, list):
         return [_canonical_refs(item) for item in value]
     if not isinstance(value, dict):
         return value
-    key = next((k for k in _DEFINITION_KEYS if isinstance(value.get(k), dict)), None)
+    key = (
+        None
+        if names
+        else next((k for k in _DEFINITION_KEYS if isinstance(value.get(k), dict)), None)
+    )
     if key is None:
-        return {k: _canonical_refs(item) for k, item in value.items()}
+        return {
+            k: _canonical_refs(item, names=not names and k in _SCHEMA_NAME_MAPS)
+            for k, item in value.items()
+        }
     definitions: dict[str, Any] = value[key]
     prefix = f"#/{key}/"
     order: list[str] = []
 
-    def _collect(node: Any) -> None:
+    def _collect(node: Any, *, names: bool = False) -> None:
         if isinstance(node, list):
             for item in node:
                 _collect(item)
         elif isinstance(node, dict):
-            ref = node.get("$ref")
+            ref = None if names else node.get("$ref")
             if isinstance(ref, str) and ref.startswith(prefix):
                 name = ref[len(prefix) :]
                 if name in definitions and name not in order:
                     order.append(name)
                     _collect(definitions[name])
-            for k, item in node.items():
-                if k != key:
-                    _collect(item)
+            for k, item in sorted(node.items()):
+                if names or k not in _DEFINITION_KEYS:
+                    _collect(item, names=not names and k in _SCHEMA_NAME_MAPS)
 
     _collect(value)
     order += sorted(name for name in definitions if name not in order)
-    names = {name: f"def{i}" for i, name in enumerate(order)}
+    labels = {name: f"def{i}" for i, name in enumerate(order)}
 
-    def _rename(node: Any) -> Any:
+    def _rename(node: Any, *, names: bool = False) -> Any:
         if isinstance(node, list):
             return [_rename(item) for item in node]
         if not isinstance(node, dict):
             return node
         renamed: dict[str, Any] = {}
         for k, item in node.items():
-            if k == "$ref" and isinstance(item, str) and item[len(prefix) :] in names:
-                renamed[k] = prefix + names[item[len(prefix) :]]
+            if (
+                not names
+                and k == "$ref"
+                and isinstance(item, str)
+                and item[len(prefix) :] in labels
+            ):
+                renamed[k] = prefix + labels[item[len(prefix) :]]
             else:
-                renamed[k] = _rename(item)
+                renamed[k] = _rename(item, names=not names and k in _SCHEMA_NAME_MAPS)
         return renamed
 
-    result = {k: _rename(item) for k, item in value.items() if k != key}
-    result[key] = {names[name]: _rename(schema) for name, schema in definitions.items()}
+    result = {
+        k: _rename(item, names=k in _SCHEMA_NAME_MAPS) for k, item in value.items() if k != key
+    }
+    result[key] = {labels[name]: _rename(schema) for name, schema in definitions.items()}
     return result
 
 

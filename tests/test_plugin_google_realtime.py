@@ -3879,6 +3879,68 @@ def test_gemini_live_1_tool_signature_ignores_nested_model_names() -> None:
     assert signature(_OrderQuery) != signature(_RefundQuery)
 
 
+class _Billing(BaseModel):
+    card: str
+
+
+class _Shipping(BaseModel):
+    street: str
+
+
+def test_gemini_live_1_tool_signature_ignores_field_order() -> None:
+    async def billing_first(
+        billing: _Billing | None = None, shipping: _Shipping | None = None
+    ) -> str:
+        """Look up an order."""
+        return "shipped"
+
+    async def shipping_first(
+        shipping: _Shipping | None = None, billing: _Billing | None = None
+    ) -> str:
+        """Look up an order."""
+        return "shipped"
+
+    for fn in (billing_first, shipping_first):
+        fn.__annotations__.update(billing=_Billing | None, shipping=_Shipping | None)
+        fn.__name__ = "lookup"
+
+    def signature(fn: Any) -> str:
+        return realtime_api._declaration(
+            llm.function_tool(fn), use_parameters_json_schema=True
+        ).signature
+
+    assert signature(billing_first) == signature(shipping_first)
+
+
+@pytest.mark.parametrize("json_schema", [True, False])
+def test_gemini_live_1_argument_named_definitions_keeps_its_constraints(
+    json_schema: bool,
+) -> None:
+    def tool(constraint: str) -> llm.RawFunctionTool:
+        async def glossary(raw_arguments: dict[str, object]) -> str:
+            return ""
+
+        return llm.function_tool(
+            glossary,
+            raw_schema={
+                "name": "glossary",
+                "description": "Look up terms.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"definitions": {"type": "string", constraint: 8}},
+                    "required": ["definitions"],
+                },
+            },
+        )
+
+    def signature(constraint: str) -> str:
+        return realtime_api._declaration(
+            tool(constraint), use_parameters_json_schema=json_schema
+        ).signature
+
+    assert signature("minLength") != signature("maxLength")
+
+
 @llm.function_tool
 async def lookup_order(filters: dict[str, Any]) -> str:
     """Look up an order."""
