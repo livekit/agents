@@ -2344,3 +2344,197 @@ def test_sticky_older_success_does_not_replace_newer_selection() -> None:
 
     # the fallback keeps its newest selection, which outranks the primary's
     assert adapter._tts_order()[0] == 1
+
+
+@pytest.mark.parametrize("after_audio", [False, True], ids=["before_audio", "after_audio"])
+async def test_stream_adapter_does_not_replay_chunked_audio_on_retry(after_audio: bool) -> None:
+    prefix = b"\x37\x12" * 16
+    error = APIConnectionError("connection dropped")
+    source = _set_non_streaming(
+        FakeTTS(
+            fake_audio_duration=0.5 if after_audio else 0.0,
+            fake_audio_data=prefix + bytes(24_000 - len(prefix)),
+            fake_exception=error,
+            fake_exception_count=1,
+        )
+    )
+    errors: list[TTSError] = []
+
+    @source.on("error")
+    def _on_error(ev: TTSError) -> None:
+        errors.append(ev)
+        source.update_options(fake_audio_duration=0.5)
+
+    pcm = bytearray()
+    request_ids: set[str] = set()
+    failure: Exception | None = None
+    async with StreamAdapter(tts=source) as adapter:
+        async with adapter.stream(conn_options=APIConnectOptions(max_retry=2)) as stream:
+            stream.push_text("Hello world.")
+            stream.end_input()
+            try:
+                async for event in stream:
+                    request_ids.add(event.request_id)
+                    pcm.extend(bytes(event.frame.data))
+            except APIConnectionError as exc:
+                failure = exc
+
+    assert len(request_ids) == 1
+    assert pcm.count(prefix) == 1
+    assert failure is (error if after_audio else None)
+    assert source.synthesize_ch.recv_nowait().attempt == (1 if after_audio else 2)
+    assert [ev.recoverable for ev in errors] == [not after_audio]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["chunked_fallback", "mixed_fallback"])
+@pytest.mark.parametrize(
+    "mode",
+    ["partial_audio", "pre_audio_transient", "pre_audio_exhausted"],
+)
+async def test_fallback_adapter_does_not_replay_chunked_audio_on_retry(
+    streamed: bool, mode: str
+) -> None:
+    primary_prefix = b"\x37\x12" * 16
+    backup_prefix = b"\x99\xaa" * 16
+    primary = _set_non_streaming(
+        FakeTTS(
+            fake_audio_duration=0.5 if mode == "partial_audio" else 0.0,
+            fake_audio_data=primary_prefix + bytes(24_000 - len(primary_prefix)),
+            fake_exception=APIConnectionError("connection dropped"),
+            fake_exception_count=1 if mode != "pre_audio_exhausted" else 3,
+        )
+    )
+    if mode == "pre_audio_transient":
+
+        @primary.on("error")
+        def _restore_primary(_: object) -> None:
+            primary.update_options(fake_audio_duration=0.5)
+
+    backup = FakeTTS(
+        fake_audio_duration=0.5,
+        fake_audio_data=backup_prefix + bytes(24_000 - len(backup_prefix)),
+    )
+
+    pcm = bytearray()
+    request_ids: set[str] = set()
+    fallback = FallbackAdapterTester([primary, backup], max_retry_per_tts=2)
+    try:
+        outer = APIConnectOptions(max_retry=0)
+        if streamed:
+            synth_stream = fallback.stream(conn_options=outer)
+            synth_stream.push_text("Hello world.")
+            synth_stream.end_input()
+            async with synth_stream as stream:
+                async for event in stream:
+                    request_ids.add(event.request_id)
+                    pcm.extend(bytes(event.frame.data))
+        else:
+            async with fallback.synthesize("Hello world.", conn_options=outer) as chunked:
+                async for event in chunked:
+                    request_ids.add(event.request_id)
+                    pcm.extend(bytes(event.frame.data))
+
+        assert len(request_ids) == 1
+        primary_stream = primary.synthesize_ch.recv_nowait()
+        backup_ch = backup.stream_ch if streamed else backup.synthesize_ch
+
+        if mode == "partial_audio":
+            assert pcm.count(primary_prefix) == 1
+            assert backup_prefix not in pcm
+            assert primary_stream.attempt == 1
+            assert not fallback.availability_changed_ch(primary).recv_nowait().available
+            with pytest.raises(ChanEmpty):
+                backup_ch.recv_nowait()
+        elif mode == "pre_audio_transient":
+            assert pcm.count(primary_prefix) == 1
+            assert backup_prefix not in pcm
+            assert primary_stream.attempt == 2
+            with pytest.raises(ChanEmpty):
+                fallback.availability_changed_ch(primary).recv_nowait()
+            with pytest.raises(ChanEmpty):
+                backup_ch.recv_nowait()
+        else:
+            assert primary_prefix not in pcm
+            assert pcm.count(backup_prefix) == 1
+            assert primary_stream.attempt == 3
+            assert not fallback.availability_changed_ch(primary).recv_nowait().available
+            assert backup_ch.recv_nowait()
+    finally:
+        await fallback.aclose()
+
+
+@pytest.mark.parametrize(
+    "second_after_audio", [False, True], ids=["second_before_audio", "second_after_audio"]
+)
+async def test_stream_adapter_multi_sentence_chunked_retry(second_after_audio: bool) -> None:
+    prefix_1 = b"\x11\x22" * 16
+    prefix_2 = b"\x33\x44" * 16
+    error = APIConnectionError("sentence 2 dropped")
+
+    class _TwoSentenceTTS(FakeTTS):
+        def __init__(self) -> None:
+            super().__init__(sample_rate=24000, num_channels=1)
+            self._capabilities.streaming = False
+            self._call_index = 0
+
+        def synthesize(
+            self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+        ) -> FakeChunkedStream:
+            self._call_index += 1
+            call_num = self._call_index
+            marker = prefix_1 if call_num == 1 else prefix_2
+            audio_data = marker + bytes(24_000 - len(marker))
+
+            class _SentenceStream(FakeChunkedStream):
+                async def _run(self, output_emitter: AudioEmitter) -> None:
+                    self._attempt += 1
+                    output_emitter.initialize(
+                        request_id=utils.shortuuid("sent_"),
+                        sample_rate=24000,
+                        num_channels=1,
+                        mime_type="audio/pcm",
+                    )
+                    should_fail = call_num == 2 and self._attempt == 1
+                    emit_audio = not should_fail or second_after_audio
+                    if emit_audio:
+                        chunk_size = 480  # 10ms
+                        for offset in range(0, len(audio_data), chunk_size):
+                            output_emitter.push(audio_data[offset : offset + chunk_size])
+                            await asyncio.sleep(0)
+                    if should_fail:
+                        raise error
+                    output_emitter.flush()
+
+            stream = _SentenceStream(tts=self, input_text=text, conn_options=conn_options)
+            self._synthesize_ch.send_nowait(stream)
+            return stream
+
+    source = _TwoSentenceTTS()
+    pcm = bytearray()
+    failure: Exception | None = None
+    async with StreamAdapter(tts=source) as adapter:
+        async with adapter.stream(conn_options=APIConnectOptions(max_retry=2)) as stream:
+            stream.push_text(
+                "Your account is now active and ready to use. "
+                "You will receive a confirmation email tomorrow."
+            )
+            stream.end_input()
+            try:
+                async for event in stream:
+                    pcm.extend(bytes(event.frame.data))
+            except APIConnectionError as exc:
+                failure = exc
+
+    first_stream = source.synthesize_ch.recv_nowait()
+    second_stream = source.synthesize_ch.recv_nowait()
+    assert "active" in first_stream.input_text
+    assert "confirmation" in second_stream.input_text
+    assert first_stream.attempt == 1
+    assert pcm.count(prefix_1) == 1
+    assert pcm.count(prefix_2) == 1
+    if second_after_audio:
+        assert second_stream.attempt == 1
+        assert failure is error
+    else:
+        assert second_stream.attempt == 2
+        assert failure is None

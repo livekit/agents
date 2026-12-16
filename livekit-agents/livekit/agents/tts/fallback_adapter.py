@@ -438,7 +438,7 @@ class FallbackChunkedStream(ChunkedStream):
 
     async def _try_synthesize(self, *, tts: TTS) -> AsyncGenerator[SynthesizedAudio, None]:
         try:
-            async with tts.synthesize(
+            chunked_stream = tts.synthesize(
                 self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
@@ -446,7 +446,9 @@ class FallbackChunkedStream(ChunkedStream):
                     timeout=self._conn_options.timeout,
                     retry_interval=self._conn_options.retry_interval,
                 ),
-            ) as stream:
+            )
+            chunked_stream._retry_after_audio = False
+            async with chunked_stream as stream:
                 should_set_active = True
                 async for audio in stream:
                     if should_set_active:
