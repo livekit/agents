@@ -881,3 +881,13 @@ def test_recovery_backoff_validation() -> None:
         RecoveryBackoff(multiplier=0.5)
     with pytest.raises(ValueError, match="jitter"):
         RecoveryBackoff(jitter=1.5)
+
+
+def test_recovery_backoff_saturates_after_prolonged_failures() -> None:
+    backoff = RecoveryBackoff(initial=1.0, max=30.0, multiplier=2.0, jitter=0.0)
+    assert backoff.delay(1025) == 30.0
+    assert backoff.delay(10_000) == 30.0
+
+    assert RecoveryBackoff(initial=0.0, max=30.0, multiplier=2.0, jitter=0.0).delay(1025) == 0.0
+    assert RecoveryBackoff(initial=2.0, max=0.0, multiplier=2.0, jitter=0.0).delay(1025) == 0.0
+    assert RecoveryBackoff(initial=2.0, max=30.0, multiplier=1.0, jitter=0.0).delay(1025) == 2.0

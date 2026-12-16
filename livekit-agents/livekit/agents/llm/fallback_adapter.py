@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import random
 import sys
 import time
@@ -50,9 +51,19 @@ class RecoveryBackoff:
 
     def delay(self, failures: int) -> float:
         """Compute backoff delay in seconds for the given consecutive failure count."""
-        if failures <= 0:
+        if failures <= 0 or self.initial == 0 or self.max == 0:
             return 0.0
-        base = min(self.max, self.initial * (self.multiplier ** (failures - 1)))
+        if self.initial >= self.max:
+            base = float(self.max)
+        elif self.multiplier == 1:
+            base = float(self.initial)
+        elif (failures - 1) * math.log(self.multiplier) >= math.log(self.max / self.initial):
+            base = float(self.max)
+        else:
+            try:
+                base = min(self.max, self.initial * (self.multiplier ** (failures - 1)))
+            except OverflowError:
+                base = float(self.max)
         if self.jitter == 0 or base == 0:
             return float(base)
         delta = base * self.jitter
