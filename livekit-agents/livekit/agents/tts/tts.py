@@ -60,18 +60,14 @@ class TTSCapabilities:
     """Whether this TTS supports aligned transcripts with word timestamps"""
 
 
-# set inside a FallbackAdapter's recovery probes. The streams a probe opens, and the tasks
-# they start, inherit it: a probe's failure stays on the probe stream instead of becoming an
-# `error` event on the instance, which a session using that instance directly would count.
-# TTS.emit clears it while listeners run, so a request a listener starts is a real one.
+# set inside a FallbackAdapter's recovery probes and inherited by what they start, so a probe's
+# failure is not emitted on the instance; TTS.emit clears it while listeners run
 _in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
 
 
 class _ProbeDispatch(threading.local):
-    # while TTS.emit runs listeners: whether the event came from a recovery probe. Plain
-    # state, not a context variable: listeners run synchronously, so an emit nested in them
-    # (a wrapper such as StreamAdapter re-emitting) keeps the mark, while a task a listener
-    # starts runs later and does not
+    # while TTS.emit runs listeners: whether the event came from a recovery probe (plain state,
+    # so a wrapper re-emitting synchronously keeps it and a task a listener starts does not)
     from_probe: bool = False
 
 
