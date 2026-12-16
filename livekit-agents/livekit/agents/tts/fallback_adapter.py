@@ -78,28 +78,10 @@ class FallbackAdapter(
     """Agent Fallback Adapter for TTS. Manages multiple TTS instances with automatic fallback
     when the primary provider fails.
 
-    Recovery checks send extra requests. When a request finds an instance unavailable (it
-    fails, or it is skipped because it failed before), the adapter checks in the background
-    whether that instance has recovered by synthesizing a short fixed phrase on it
-    ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
-    and discarding the audio. Such a request is usually a real one, but can also be one that
-    an outer FallbackAdapter's recovery check makes through this adapter. Since
-    ``synthesize()`` and ``stream()`` can fail independently, a check uses ``synthesize()`` if
-    a ``synthesize()`` request has failed on the instance since it became unavailable (unless
-    it cannot ``synthesize()`` at all), and otherwise ``stream()`` if the instance streams. A
-    check is not retried and fails after 10 seconds. At most one check per instance runs at a
-    time, and none starts for an instance that is available again. The first check after a
-    failure starts at once; after a failed check, the next one waits for a backoff window that
-    starts at ``recovery_delay`` and doubles after each further failed check (1, 2, 4, 8, ...
-    times it), capped at ``max_recovery_delay`` and randomized to between half and all of it,
-    and is started by the first request that finds the instance unavailable after that. The
-    window resets once the instance recovers. Providers may bill these requests. With
-    ``sticky=True``, the unavailable instances a request does not reach are checked too.
-
-    A FallbackAdapter used as an instance of another is checked like any other TTS: the plain
-    phrase goes through it, and it applies its own fallback and recovery to its instances. A
-    nested chain that mixes SSML-only and plain instances is therefore not recovered by the
-    outer adapter's checks.
+    When an instance fails, requests skip it, and the adapter checks in the background whether
+    it has recovered by synthesizing a short phrase on it and discarding the audio. Checks are
+    started by requests (an idle adapter sends none), run one at a time per instance and back
+    off after each failure (see ``recovery_delay``). Providers may bill them.
     """
 
     def __init__(
