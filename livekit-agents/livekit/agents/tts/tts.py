@@ -299,6 +299,9 @@ class ChunkedStream(ABC):
         self._input_text = input_text
         self._tts = tts
         self._conn_options = conn_options
+        # Direct consumers can discard stale frames by request_id; adapters that forward
+        # frames under a single outer request_id opt out of retrying once audio is emitted.
+        self._retry_after_audio = True
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -433,13 +436,29 @@ class ChunkedStream(ABC):
                 # request_id, signaling downstream that any partial audio is stale
                 await output_emitter.aclose()
 
+                pushed_duration = output_emitter._total_pushed_duration()
                 should_retry = (
                     e.retryable
+                    and (self._retry_after_audio or pushed_duration == 0.0)
                     and self._conn_options.max_retry > 0
                     and i < self._conn_options.max_retry
                 )
 
                 if not should_retry:
+                    if (
+                        not self._retry_after_audio
+                        and pushed_duration > 0.0
+                        and e.retryable
+                        and i < self._conn_options.max_retry
+                    ):
+                        logger.error(
+                            "TTS failed after partial audio was already sent to the user, skip retrying",
+                            extra={
+                                "tts": self._tts._label,
+                                "streamed": False,
+                                "pushed_duration": pushed_duration,
+                            },
+                        )
                     self._emit_error(e, recoverable=False)
                     raise
 
@@ -897,6 +916,9 @@ class AudioEmitter:
             if -len(self._audio_durations) <= idx < len(self._audio_durations)
             else 0.0
         )
+
+    def _total_pushed_duration(self) -> float:
+        return sum(self._audio_durations)
 
     @property
     def num_segments(self) -> int:
