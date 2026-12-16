@@ -57,7 +57,7 @@ class DecisionModel(llm.DecisionModel):
     def __init__(
         self,
         *,
-        model: DecisionModels | str = "gemini-decision-1",
+        model: DecisionModels | str = "gemini-decisions-2",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         client: genai.Client | None = None,
     ) -> None:
