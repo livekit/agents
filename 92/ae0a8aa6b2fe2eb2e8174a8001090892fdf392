@@ -1,0 +1,25 @@
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/decision_model.py
+  s_7e0c0d2e97705b::t_0687aa3a780296 60
+livekit-plugins/livekit-plugins-google/livekit/plugins/google/models.py
+  s_7e0c0d2e97705b::t_b20c8af5422f9b 233
+livekit-agents/livekit/agents/inference/decision_model.py
+  s_7e0c0d2e97705b::t_b20c8af5422f9b 40
+tests/test_plugin_google_decisions.py
+  s_7e0c0d2e97705b::t_0687aa3a780296 94,146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "92ae0a8aa6b2fe2eb2e8174a8001090892fdf392",
+  "prompts": {},
+  "sessions": {
+    "s_7e0c0d2e97705b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280e4-cf88-7db3-b685-f37d30e66ea8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
