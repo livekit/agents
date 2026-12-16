@@ -473,6 +473,11 @@ class FaceConnection:
         return self._ws is not None and self._started and not self._ws.closed
 
     @property
+    def next_generation(self) -> int:
+        """The generation of the session that a message sent now reaches."""
+        return self.generation if self.connected and not self._restart else self.generation + 1
+
+    @property
     def opened(self) -> bool:
         """Whether a speech session is open or being opened."""
         return self._task is not None and not self.stopped
@@ -665,7 +670,8 @@ class FaceConnection:
 
     async def _write(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         while True:
-            if not self._started or not self._outbox:
+            # once relinked, what is queued goes to the next session
+            if not self._started or self._restart or not self._outbox:
                 self._wake.clear()
                 await self._wake.wait()
                 continue

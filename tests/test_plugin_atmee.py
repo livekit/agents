@@ -64,7 +64,6 @@ from livekit.plugins.atmee import (
 )
 from livekit.plugins.atmee._face import Deliveries, PromptRelay
 from livekit.plugins.atmee.avatar import _AvatarAudioOutput
-from livekit.plugins.atmee.tts import _text_after
 
 from .fake_atmee import (
     AVATAR_ID,
@@ -1678,16 +1677,7 @@ async def test_closing_the_voice_ends_a_reply_in_progress(fake: FakeAtmee, strea
     await stream.aclose()
 
 
-def test_the_words_not_yet_voiced_are_found_past_the_tags() -> None:
-    text = "Hello [amused] there, [laughs] my friend. How are you?"
-    assert _text_after(text, "") == text
-    assert _text_after(text, "Hello there, ") == "[laughs] my friend. How are you?"
-    assert _text_after(text, "Hello there, my friend. ") == "How are you?"
-    assert _text_after(text, "Hello there, my friend. How are you?") == ""
-    assert _text_after("It's <gesture:waves:2>fine", "It's ") == "<gesture:waves:2>fine"
-
-
-async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: FakeAtmee) -> None:
+async def test_a_reply_in_progress_fails_when_its_session_drops(fake: FakeAtmee) -> None:
     server = FakeSpeechServer(fake)
     server.hold = True
     fake.reserve("spch_1", mode="text")
@@ -1696,25 +1686,57 @@ async def test_a_dropped_text_session_goes_on_with_what_was_not_voiced(fake: Fak
     stream = voice.synthesize("One [ Sad ][sigh]two. Three four.")
     await _until(lambda: _text_done(fake))
     first_id = fake.ws_received[1]["reply_id"]
-    assert server.texts[first_id] == "One [ Sad ][sigh]two. Three four."
-    # the server voiced its first two words, then the connection dropped
     voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 2400}]
     for message in delivery(1, reply_id=first_id, words=voiced, end=False):
         await fake.sockets[0].send_json(message)
     await asyncio.sleep(0.02)
     server.hold = False
     await fake.sockets[0].close()
-    audio, words = await _heard(stream)
-    # the new session is told the emotion first, then what was not voiced
-    second = fake.ws_by_socket[1]
-    assert second[1] == {"type": AVATAR_EVENT, "emotion": "sad"}
-    assert second[2]["type"] == "causeur.text.delta" and second[2]["delta"] == "Three four."
-    assert second[2]["reply_id"] != first_id and second[3]["type"] == "causeur.text.done"
-    # the audio received plays on, and the rest follows it
-    assert len(audio) == 2 * 2400 + 2 * 2400
-    assert [str(w) for w in words] == ["One two. ", "Three four."]
-    assert words[1].start_time == pytest.approx(0.1)
+    # a new session cannot go on with the reply, as in Causeur's own LiveKit agent
+    with pytest.raises(APIConnectionError):
+        await _heard(stream)
     await stream.aclose()
+    # the new session is told the emotion, and voices the next reply
+    await _until(lambda: len(fake.ws_by_socket) > 1)
+    assert fake.ws_by_socket[1][1] == {"type": AVATAR_EVENT, "emotion": "sad"}
+    audio, _ = await _speak(voice, "Next.")
+    assert audio
+    await voice.aclose()
+
+
+async def test_a_reply_opened_while_its_session_reconnects_is_voiced_by_the_new_one(
+    fake: FakeAtmee,
+) -> None:
+    FakeSpeechServer(fake)
+    fake.reserve("spch_1", mode="text")
+    fake.reserve("spch_2", mode="text")
+    voice = fake.voice()
+    voice.prewarm()
+    await _until(lambda: _text_connected(voice))
+    voice._session()._connection.reconnect()  # relinked, as for a new renderer
+    audio, words = await _speak(voice, "Hello there.")
+    assert audio and [str(w) for w in words] == ["Hello there."]
+    assert len(fake.ws_by_socket) == 2
+    await voice.aclose()
+
+
+async def test_words_timed_after_the_audio_ended_end_with_it(fake: FakeAtmee) -> None:
+    server = FakeSpeechServer(fake)
+    server.hold = True
+    fake.reserve("spch_t", mode="text")
+    voice = fake.voice()
+    stream = voice.synthesize("One [warm] two. Three 四五.")
+    await _until(lambda: _text_done(fake))
+    reply_id = fake.ws_received[1]["reply_id"]
+    # the server times the last words only once the reply is over
+    voiced = [{"text": "One two. ", "start_sample": 0, "end_sample": 1200}]
+    for message in delivery(1, reply_id=reply_id, words=voiced):
+        await fake.sockets[0].send_json(message)
+    _, words = await _heard(stream)
+    assert [str(w) for w in words] == ["One two. ", "Three 四五."]
+    assert (words[1].start_time, words[1].end_time) == (0.05, 0.1)
+    await stream.aclose()
+    await voice.aclose()
 
 
 async def test_stream_sends_text_before_the_reply_is_complete(fake: FakeAtmee) -> None:

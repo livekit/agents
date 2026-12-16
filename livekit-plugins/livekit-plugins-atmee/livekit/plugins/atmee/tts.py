@@ -75,7 +75,9 @@ _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 _TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
 _MAX_DIRECTION_CHARS = 40
 _DIRECTION = re.compile(rf"\[([^\[\]]{{1,{_MAX_DIRECTION_CHARS}}})\]")
-_WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+# A word as Causeur counts them: one character of a script written without spaces
+_UNSPACED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_WORD = re.compile(rf"[{_UNSPACED}]|[^\W_{_UNSPACED}]+(?:['’][^\W_{_UNSPACED}]+)*")
 # LiveKit's expressive markers, with the space after them: self-closing, unclosed,
 # or the two ends of a wrapping marker.
 _EXPR = re.compile(r"<expr\b(?P<attrs>[^<>]*?)/?\s*>[ \t]*|</expr\s*>")
@@ -301,14 +303,16 @@ class _Reply:
 
     reply_id: str
     queue: asyncio.Queue[tuple[str, Any]] = field(default_factory=asyncio.Queue)
+    # the speech session its text goes to (FaceConnection.generation)
+    session: int = 0
     text: str = ""
     text_done: bool = False
-    # words voiced so far, without tags
+    # words timed so far, without tags
     voiced: str = ""
 
 
 class _TextSession:
-    """The conversation's text-mode speech session, resuming replies across reconnects."""
+    """The conversation's text-mode speech session, one reply after the other."""
 
     def __init__(self, voice: TTS) -> None:
         self._voice = voice
@@ -386,16 +390,18 @@ class _TextSession:
 
     def open(self, reply_id: str) -> _Reply:
         self.ensure_started()
-        reply = self._replies[reply_id] = _Reply(reply_id)
+        reply = self._replies[reply_id] = _Reply(reply_id, session=self._connection.next_generation)
         return reply
 
     def delta(self, reply: _Reply, text: str) -> None:
+        if reply.reply_id not in self._replies:
+            return  # ended by a reconnect: none of it goes to the new session
         before = len(reply.text)
         if before >= _MAX_REPLY_CHARS:
             return  # already truncated
         if before + len(text) > _MAX_REPLY_CHARS:
             logger.warning("an atmee text reply is longer than a text session takes; cut")
-            # store only what is sent, so a resumed reply never adds text
+            # keep only what is sent
             text = text[: _MAX_REPLY_CHARS - before]
         reply.text += text
         self._send_text(reply.reply_id, text)
@@ -410,12 +416,13 @@ class _TextSession:
             self._connection.send(delta)
 
     def finish(self, reply: _Reply) -> None:
-        if not reply.text_done:
+        if not reply.text_done and reply.reply_id in self._replies:
             reply.text_done = True
             self._connection.send({"type": DONE_EVENT, "reply_id": reply.reply_id})
 
     def cancel(self, reply: _Reply) -> None:
-        self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
+        if reply.reply_id in self._replies:
+            self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
         self.close(reply)
 
     def close(self, reply: _Reply) -> None:
@@ -436,24 +443,21 @@ class _TextSession:
 
     def _on_connected(self, reconnect: bool) -> list[dict[str, Any]]:
         self.deliveries.reset()
-        if not reconnect:
-            return []
-        # drop messages for the previous session; unvoiced text is resent below
-        stale = (DELTA_EVENT, DONE_EVENT, CANCEL_EVENT, PLAYBACK_ACK)
-        self._connection.drop_queued(lambda m: m.get("type") in stale)
-        first: list[dict[str, Any]] = []
-        # replies in progress continue under new ids; audio already received keeps playing
-        for reply in list(self._replies.values()):
-            rest = _text_after(reply.text, reply.voiced)
-            new_id = utils.shortuuid("reply_")
-            self._replies.pop(reply.reply_id, None)
-            reply.reply_id = new_id
-            self._replies[new_id] = reply
-            reply.queue.put_nowait(("resumed", None))
-            first.extend(_deltas(new_id, rest))
-            if reply.text_done:
-                first.append({"type": DONE_EVENT, "reply_id": new_id})
-        return first
+        if reconnect:
+            # A new speech session cannot go on with a reply of the previous one, so those
+            # replies fail, as in Causeur's own LiveKit agent. Replies opened while it
+            # connected are voiced by it.
+            generation = self._connection.generation
+            stale = {r.reply_id for r in self._replies.values() if r.session < generation}
+            self._connection.drop_queued(
+                lambda m: m.get("type") == PLAYBACK_ACK or m.get("reply_id") in stale
+            )
+            error = APIConnectionError(
+                "the Atmee speech session reconnected during the reply", retryable=False
+            )
+            for reply_id in stale:
+                self._replies.pop(reply_id).queue.put_nowait(("error", error))
+        return []
 
     def _on_stopped(self, error: Exception) -> None:
         if not isinstance(error, APIError):
@@ -494,9 +498,6 @@ class _TextSession:
             if (reply := self._find_reply(event)) is not None:
                 reply.queue.put_nowait(("words", event.get("words")))
         elif kind == "causeur.playback.transcript_end":
-            delivery = self.deliveries.get(event.get("delivery_id"))
-            if delivery is not None:
-                self.deliveries.forget(delivery)
             if (reply := self._find_reply(event)) is not None:
                 reply.queue.put_nowait(("end", None))
 
@@ -526,34 +527,25 @@ def _spoken_text(text: str) -> str:
 
 
 def _text_after(text: str, voiced: str) -> str:
-    """Return the part of ``text`` after the words in ``voiced``, which has no tags.
-
-    Counts words rather than characters, since removing tags changes the spacing. A
-    word Atmee splits otherwise than ``_WORD`` makes a resumed reply repeat or skip it.
-    """
+    """Return the part of ``text`` after the words in ``voiced``, which has no tags."""
     count = len(_WORD.findall(voiced))
     if count == 0:
         return text
     seen = 0
     at = 0
     while at < len(text):
-        tag = _TAG.match(text, at)
-        if tag is not None:
+        if (tag := _TAG.match(text, at)) is not None:
             at = tag.end()
-            continue
-        word = _WORD.match(text, at)
-        if word is not None:
+        elif (word := _WORD.match(text, at)) is not None:
             seen += 1
             at = word.end()
             if seen == count:
-                # skip the word's trailing punctuation and whitespace
-                while at < len(text) and _TAG.match(text, at) is None:
-                    if _WORD.match(text, at) is not None:
-                        break
+                # and the punctuation and spaces after it
+                while at < len(text) and not _TAG.match(text, at) and not _WORD.match(text, at):
                     at += 1
                 return text[at:]
-            continue
-        at += 1
+        else:
+            at += 1
     return ""
 
 
@@ -658,7 +650,6 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
     # sample offset of the current delivery within the segment
     base = 0
     pushed = 0
-    heard_audio = False
     last_end = 0.0
     while True:
         kind, payload = await reply.queue.get()
@@ -670,7 +661,6 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
             emitter.push(data)
             session.deliveries.record_handed_on(delivery, len(data) // 2, at=pushed)
             pushed += len(data) // 2
-            heard_audio = True
         elif kind == "words":
             timed = []
             for word in payload if isinstance(payload, list) else []:
@@ -694,16 +684,14 @@ async def _play(session: _TextSession, emitter: tts.AudioEmitter, reply: _Reply)
                 )
             if timed:
                 emitter.push_timed_transcript(timed)
-        elif kind == "resumed":
-            base = pushed
         elif kind == "end":
-            if not heard_audio:
+            if not pushed:
                 emitter.push(_SILENCE)
             elif rest := _spoken_text(_text_after(reply.text, reply.voiced)):
-                # words not timed yet end with the audio
-                at = max(last_end, 0.0)
+                # The server times the last words only once the reply is over, after
+                # its audio has ended: they end with the audio.
                 emitter.push_timed_transcript(
-                    TimedString(rest, start_time=at, end_time=pushed / PLAYBACK_RATE)
+                    TimedString(rest, start_time=last_end, end_time=pushed / PLAYBACK_RATE)
                 )
             return
         elif kind == "error":
