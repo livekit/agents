@@ -42,5 +42,18 @@ Use a turn detector or VAD for turn detection, not `turn_detection="stt"`: the a
 end of speech before the turn's transcript is ready. The adapter emits final transcripts only, one
 per speaker turn.
 
+## Latency
+
+The adapter transcribes a turn only after Live-1 has confirmed it, so transcripts arrive later
+than they would from the wrapped STT alone. When a speaker stops, the adapter waits for Live-1 to
+confirm the end of the turn, then a further `merge_gap` (0.6 s by default) in case the same speaker
+continues, and then sends the turn to the STT. Turns longer than `max_turn` (15 s by default) are
+transcribed in pieces of that length.
+
+This suits speaker-attributed transcripts, such as notes, logging or captions, where getting the
+speaker right matters more than speed, and it works with batch-only STTs. In a voice agent, the
+extra delay adds to the time before the agent replies. Lower `merge_gap` to shorten the wait, at
+the cost of splitting a speaker's turn more often when they pause.
+
 See [`pyannoteai_multi_speaker.py`](https://github.com/livekit/agents/blob/main/examples/voice_agents/pyannoteai_multi_speaker.py) for a
 complete agent.
