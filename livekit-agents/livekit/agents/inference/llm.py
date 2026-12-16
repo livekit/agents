@@ -36,7 +36,12 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model, is_translation_model
+from ._realtime_models import (
+    is_duplex_model,
+    is_google_duplex_model,
+    is_realtime_model,
+    is_translation_model,
+)
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
@@ -890,8 +895,9 @@ class LLMStream(llm.LLMStream):
 def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.DuplexModel:
     """Create the inference model a ``llm=`` string names.
 
-    Duplex model strings resolve to :class:`livekit.agents.inference.DuplexModel`,
-    realtime (speech-to-speech) model strings to
+    Gemini Live Duplex model strings resolve to
+    :class:`livekit.agents.inference.GeminiLiveDuplexModel`, other duplex model strings to
+    :class:`livekit.agents.inference.DuplexModel`, realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
 
@@ -901,6 +907,12 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     """
     if is_translation_model(model):
         raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
+    if is_google_duplex_model(model):
+        # imported lazily: the realtime package imports this module
+        from .realtime import GeminiLiveDuplexModel
+
+        return GeminiLiveDuplexModel.from_model_string(model)
 
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module
