@@ -8,7 +8,7 @@ import math
 import os
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -243,6 +243,19 @@ def _inference_refused(error: BaseException) -> bool:
 
 # reconnect this long before a goAway's deadline, so the new session opens before the cut
 _GO_AWAY_MARGIN = 1.0
+
+
+@contextlib.asynccontextmanager
+async def _entered_within(
+    cm: contextlib.AbstractAsyncContextManager[AsyncSession], timeout: float
+) -> AsyncIterator[AsyncSession]:
+    """Enters ``cm`` within ``timeout`` seconds; the entered session itself has no deadline.
+
+    google-genai's Live connect bounds the WebSocket upgrade but not the setup exchange.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        session = await asyncio.wait_for(stack.enter_async_context(cm), timeout)
+        yield session
 
 
 def _parse_duration(value: str | None) -> float | None:
@@ -1371,6 +1384,14 @@ class RealtimeSession(llm.RealtimeSession):
         http_options.headers = dict(http_options.headers or {})
         if self._opts.inference_headers is not None:
             http_options.headers.update(self._opts.inference_headers())
+        # websockets refuses a handshake with two User-Agent headers, and google-genai adds
+        # its label only under the lower-case key, so fold any other casing into it
+        user_agents = [
+            http_options.headers.pop(key)
+            for key in [k for k in http_options.headers if k.lower() == "user-agent"]
+        ]
+        if user_agents:
+            http_options.headers["user-agent"] = " ".join(user_agents)
         http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
 
         return GenAIClient(
@@ -1414,9 +1435,10 @@ class RealtimeSession(llm.RealtimeSession):
                 config = self._build_connect_config()
                 logger.debug("connecting to Gemini Realtime API")
                 t0 = time.perf_counter()
-                async with self._client.aio.live.connect(
-                    model=self._opts.model, config=config
-                ) as session:
+                connect = self._client.aio.live.connect(model=self._opts.model, config=config)
+                if self._opts.inference_headers is not None:
+                    connect = _entered_within(connect, self._opts.conn_options.timeout)
+                async with connect as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
                     logger.info(
@@ -2530,7 +2552,11 @@ class RealtimeSession(llm.RealtimeSession):
         # TODO(dz): this isn't a seamless reconnection just yet
         gen = self._current_generation
         time_left = _parse_duration(go_away.time_left)
-        if gen is None or gen._done or time_left is None:
+        # a requested reply is in flight before its first output creates a generation
+        reply_pending = (
+            self._pending_generation_fut is not None and not self._pending_generation_fut.done()
+        )
+        if ((gen is None or gen._done) and not reply_pending) or time_left is None:
             self._session_should_close.set()
             return
         # let the reply in flight finish, then reconnect, but before the server cuts the socket

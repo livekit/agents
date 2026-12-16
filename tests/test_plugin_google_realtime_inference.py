@@ -54,6 +54,20 @@ async def test_the_session_dials_the_inference_gemini_endpoint() -> None:
         await session.aclose()
 
 
+async def test_a_caller_user_agent_is_folded_into_one_header() -> None:
+    model = RealtimeModel.with_livekit_inference(
+        "google/gemini-4-live", http_options=types.HttpOptions(headers={"User-Agent": "my/1.0"})
+    )
+    session = model.session()
+    try:
+        headers = session._client._api_client._http_options.headers
+        assert [k for k in headers if k.lower() == "user-agent"] == ["user-agent"]
+        assert "my/1.0" in headers["user-agent"]
+        assert "LiveKit Agents/" in headers["user-agent"]
+    finally:
+        await session.aclose()
+
+
 def test_base_url_argument_wins() -> None:
     model = RealtimeModel.with_livekit_inference(
         "google/gemini-4-live", base_url="https://localhost:8443/v1/"
@@ -198,3 +212,35 @@ async def test_a_refusal_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [e.recoverable for e in errors] == [False]
     # the Vertex/Gemini API model-name hint does not apply to LiveKit Inference
     assert "Hint" not in str(errors[0].error)
+
+
+async def test_a_stalled_setup_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """google-genai bounds the upgrade but not the wait for setupComplete."""
+    attempts = 0
+    connected = asyncio.Event()
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[object]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await asyncio.Event().wait()
+        connected.set()
+        raise asyncio.CancelledError
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    model = RealtimeModel.with_livekit_inference(
+        "google/gemini-4-live",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0.1, timeout=5),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await asyncio.wait_for(connected.wait(), timeout=30)
+    finally:
+        with contextlib.suppress(Exception):
+            await session.aclose()
+    assert attempts == 2
+    assert [e.recoverable for e in errors] == [True]

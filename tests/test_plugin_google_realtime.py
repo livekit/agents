@@ -3656,6 +3656,18 @@ async def test_go_away_lets_the_reply_in_flight_finish(monkeypatch: pytest.Monke
         assert session._session_should_close.is_set()
 
 
+async def test_go_away_waits_for_a_requested_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reply that was requested but has no output yet would be lost to a reconnect."""
+    async with _make_session(monkeypatch) as session:
+        session._pending_generation_fut = asyncio.get_running_loop().create_future()
+        session._handle_go_away(types.LiveServerGoAway(time_left="30s"))
+        assert not session._session_should_close.is_set()
+
+        session._start_new_generation()
+        session._mark_current_generation_done()
+        assert session._session_should_close.is_set()
+
+
 async def test_go_away_reconnects_before_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     """A reply that outlasts the goAway is cut by the client, before the server cuts the socket."""
     async with _make_session(monkeypatch) as session:
