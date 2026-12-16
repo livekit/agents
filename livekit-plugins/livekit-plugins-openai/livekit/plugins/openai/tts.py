@@ -33,6 +33,7 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import aio, is_given
 
+from .log import logger
 from .models import TTSModels, TTSVoices
 from .utils import AsyncAzureADTokenProvider
 
@@ -87,6 +88,7 @@ class TTS(tts.TTS):
         model: TTSModels | str = DEFAULT_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
+        sample_rate: int = SAMPLE_RATE,
         instructions: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
@@ -98,10 +100,19 @@ class TTS(tts.TTS):
 
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
+
+        ``sample_rate`` is the output sample rate, in Hz. Encoded audio, including the default MP3
+        format, is decoded and resampled to this rate. For raw PCM, it must match the provider's
+        sample rate; raw PCM is not resampled.
         """
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 10:
+            raise ValueError(
+                f"OpenAI TTS sample_rate must be an integer of at least 10 Hz, got {sample_rate}"
+            )
+
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
-            sample_rate=SAMPLE_RATE,
+            sample_rate=sample_rate,
             num_channels=NUM_CHANNELS,
         )
 
@@ -165,6 +176,7 @@ class TTS(tts.TTS):
         model: TTSModels | str = DEFAULT_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
+        sample_rate: int = SAMPLE_RATE,
         instructions: NotGivenOr[str] = NOT_GIVEN,
         azure_endpoint: str | None = None,
         azure_deployment: str | None = None,
@@ -191,6 +203,7 @@ class TTS(tts.TTS):
         - `azure_endpoint` from `AZURE_OPENAI_ENDPOINT`
         """
 
+        timeout = timeout or httpx.Timeout(connect=15.0, read=5.0, write=5.0, pool=5.0)
         azure_client = openai.AsyncAzureOpenAI(
             max_retries=0,
             azure_endpoint=azure_endpoint,
@@ -202,15 +215,23 @@ class TTS(tts.TTS):
             organization=organization,
             project=project,
             base_url=base_url,
-            timeout=timeout
-            if timeout
-            else httpx.Timeout(connect=15.0, read=5.0, write=5.0, pool=5.0),
+            timeout=timeout,
+            http_client=httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                limits=httpx.Limits(
+                    max_connections=50,
+                    max_keepalive_connections=50,
+                    keepalive_expiry=120,
+                ),
+            ),
         )  # type: ignore
 
         tts = TTS(
             model=model,
             voice=voice,
             speed=speed,
+            sample_rate=sample_rate,
             instructions=instructions,
             client=azure_client,
             response_format=response_format,
@@ -228,7 +249,7 @@ class TTS(tts.TTS):
             try:
                 await self._client.get("/", cast_to=str)
             except Exception:
-                pass
+                logger.debug("OpenAI TTS connection prewarm failed", exc_info=True)
 
         # Don't replace a prewarm still in flight: the old task would lose its only reference,
         # and aclose() cancels just the latest one, so it could still be using the client after
@@ -281,7 +302,7 @@ class ChunkedStream(tts.ChunkedStream):
                 )
                 output_emitter.initialize(
                     request_id=stream.request_id or "",
-                    sample_rate=SAMPLE_RATE,
+                    sample_rate=self._tts.sample_rate,
                     num_channels=NUM_CHANNELS,
                     mime_type=mime_type,
                 )

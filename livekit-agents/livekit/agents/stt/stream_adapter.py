@@ -99,7 +99,9 @@ class StreamAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ) -> None:
-        super().__init__(stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS)
+        super().__init__(
+            stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS, num_channels=None
+        )
         self._vad = vad
         self._wrapped_stt = wrapped_stt
         self._wrapped_stt_conn_options = conn_options
@@ -144,6 +146,7 @@ class StreamAdapterWrapper(RecognizeStream):
                         language=self._language,
                         conn_options=self._wrapped_stt_conn_options,
                     )
+                    self._mark_provider_progress()
 
                     if len(t_event.alternatives) == 0:
                         continue

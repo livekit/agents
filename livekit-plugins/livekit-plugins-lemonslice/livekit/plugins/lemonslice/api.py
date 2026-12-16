@@ -18,6 +18,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .meeting.room import JoinMeetingResult
@@ -82,6 +83,8 @@ class LemonSliceAPI:
         agent_prompt: NotGivenOr[str] = NOT_GIVEN,
         agent_idle_prompt: NotGivenOr[str] = NOT_GIVEN,
         idle_timeout: NotGivenOr[int] = NOT_GIVEN,
+        audio_sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        model: NotGivenOr[str] = NOT_GIVEN,
         extra_payload: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> str:
         """
@@ -98,6 +101,8 @@ class LemonSliceAPI:
             agent_prompt: A prompt that subtly influences the avatar's movements and expressions while responding.
             agent_idle_prompt: A prompt that subtly influences the avatar's movements and expressions while idle.
             idle_timeout: The idle timeout, in seconds.
+            audio_sample_rate: Sample rate of the audio sent to the avatar. One of 16000, 22050, 24000, 44100 or 48000.
+            model: The LemonSlice model to run the avatar on. Uses the default model when not given.
             extra_payload: Additional payload to include in the request.
 
         Returns:
@@ -134,6 +139,10 @@ class LemonSliceAPI:
             payload["agent_idle_prompt"] = agent_idle_prompt
         if utils.is_given(idle_timeout):
             payload["idle_timeout"] = idle_timeout
+        if utils.is_given(audio_sample_rate):
+            payload["audio_sample_rate"] = audio_sample_rate
+        if utils.is_given(model):
+            payload["model"] = model
         if utils.is_given(extra_payload):
             payload.update(extra_payload)
         if utils.is_given(agent_image):
@@ -141,7 +150,7 @@ class LemonSliceAPI:
 
         response_data = await self._post(payload, image_bytes=image_bytes)
         session_id = response_data["session_id"]
-        logger.debug(f"LemonSlice Session ID = {session_id}")
+        logger.debug("created a LemonSlice session", extra={"session_id": session_id})
         return session_id  # type: ignore
 
     async def join_meeting(
@@ -267,14 +276,19 @@ class LemonSliceAPI:
                         logger.error(
                             "LemonSlice API returned an error",
                             extra={
+                                "error_message": e.message,
+                                "retryable": e.retryable,
                                 "status_code": e.status_code,
-                                "body": e.body,
+                                "lk.pii.body": e.body,
                             },
                         )
                         if not e.retryable:
                             raise e
                     elif isinstance(e, APIConnectionError):
-                        logger.warning("failed to call LemonSlice api", extra={"error": str(e)})
+                        logger.warning(
+                            "failed to call LemonSlice api",
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+                        )
                     else:
                         logger.exception("failed to call lemonslice api")
 
