@@ -1864,6 +1864,30 @@ async def test_a_reply_opened_while_its_session_reconnects_is_voiced_by_the_new_
     await voice.aclose()
 
 
+async def test_a_reply_cancelled_while_its_session_reconnects_is_never_sent(
+    fake: FakeAtmee,
+) -> None:
+    # its text, still queued, would have the new session voice it before the cancel
+    FakeSpeechServer(fake)
+    reconnected = asyncio.Event()
+    fake.reserve("spch_1", mode="text")
+    fake.reserve("spch_2", mode="text", gate=reconnected)
+    voice = fake.voice()
+    voice.prewarm()
+    await _until(lambda: _text_connected(voice))
+    connection = voice._session()._connection
+    connection.reconnect()
+    stream = voice.synthesize("Hello there.")
+    await _until(lambda: any(m["type"] == "causeur.text.done" for m in connection._outbox))
+    await stream.aclose()  # the user spoke before the new session was up
+    reconnected.set()
+    await _until(lambda: len(fake.ws_by_socket) == 2)
+    await asyncio.sleep(0.02)
+    sent = [m["type"] for m in fake.ws_by_socket[1] if "reply_id" in m]
+    assert "causeur.text.delta" not in sent and "causeur.text.done" not in sent
+    await voice.aclose()
+
+
 @pytest.mark.parametrize(
     ("text", "timed", "rest"),
     [

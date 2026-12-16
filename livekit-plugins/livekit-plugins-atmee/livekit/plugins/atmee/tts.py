@@ -460,6 +460,14 @@ class _TextSession:
 
     def cancel(self, reply: _Reply) -> None:
         if reply.reply_id in self._replies:
+            # its text still queued, as while reconnecting, is never sent: the session
+            # would voice it before reading the cancel, which it ignores for a reply unseen
+            self._connection.drop_queued(
+                lambda m: (
+                    m.get("reply_id") == reply.reply_id
+                    and m.get("type") in (DELTA_EVENT, DONE_EVENT)
+                )
+            )
             self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
         self.close(reply)
 
