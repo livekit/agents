@@ -290,9 +290,9 @@ class TTS(tts.StreamAdapter):
         if self._text is not None:
             self._text.deliveries.segment_started()
 
-    def _segment_finished(self, position: float, interrupted: bool) -> None:
+    def _segment_finished(self, position: float, interrupted: bool, *, reported: bool) -> None:
         if self._text is not None:
-            self._text.deliveries.segment_finished(position, interrupted)
+            self._text.deliveries.segment_finished(position, interrupted, reported=reported)
 
     async def aclose(self) -> None:
         await super().aclose()

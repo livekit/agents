@@ -119,6 +119,9 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
         # a renderer reported playing audio it was never sent; its receipts carry no
         # id to match, so the finished receipt that closes that playback is ignored too
         self._stray_playback = False
+        # set while the renderer's own finished receipt is reported, rather than an
+        # estimate (a clear it did not answer, or a lost renderer)
+        self.renderer_reported = False
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if not self._lost:
@@ -302,7 +305,11 @@ class _AvatarAudioOutput(DataStreamAudioOutput):
                 self._stale_receipts -= 1
                 return "ok"  # for a segment the clear already finished
             self._receipts += 1
-        return super()._handle_playback_finished(data)
+            self.renderer_reported = True
+        try:
+            return super()._handle_playback_finished(data)
+        finally:
+            self.renderer_reported = False
 
     async def _clear_buffer_task(self, pushed_duration: float, captured_segments: int) -> None:
         # Audio is sent far ahead of playback, so a clear the avatar does not
@@ -654,10 +661,12 @@ class AvatarSession(
 
     def _on_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
         position, interrupted = max(0.0, ev.playback_position), ev.interrupted
+        output = self._observed_output
+        reported = output is not None and output.renderer_reported
         if self._voice is not None:
-            self._voice._segment_finished(position, interrupted)
+            self._voice._segment_finished(position, interrupted, reported=reported)
         elif self._playbacks is not None:
-            self._playbacks.finished(position, interrupted)
+            self._playbacks.finished(position, interrupted, reported=reported)
 
     async def start(
         self,

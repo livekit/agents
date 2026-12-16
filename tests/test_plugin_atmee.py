@@ -158,13 +158,21 @@ def _receipt(**event: Any) -> rtc.RpcInvocationData:
 
 
 def _played(
-    output: Any, position: float, interrupted: bool = False, *, started: bool = True
+    output: Any,
+    position: float,
+    interrupted: bool = False,
+    *,
+    started: bool = True,
+    reported: bool = True,
 ) -> None:
-    """The renderer's word on a segment: it started, and where it finished."""
+    """The renderer's word on a segment: it started, and where it finished
+    (``reported``: by its own receipt, not an estimate)."""
     if started:
         output.emit("playback_started", None)
     event = PlaybackFinishedEvent(playback_position=position, interrupted=interrupted)
+    output.renderer_reported = reported
     output.emit("playback_finished", event)
+    output.renderer_reported = False
 
 
 async def _start(api: AtmeeAPI, **kwargs: Any) -> atmee.AvatarSessionInfo:
@@ -900,7 +908,9 @@ async def test_a_clear_the_renderer_does_not_answer_ends_where_it_must_have_been
     out._started = True
     out._clear_buffer_timeout = 0.02
     finished: list[Any] = []
+    reported: list[bool] = []  # whether each finish is the renderer's own receipt
     out.on("playback_finished", finished.append)
+    out.on("playback_finished", lambda _: reported.append(out.renderer_reported))
     await out.capture_frame(_frame(seconds=2.0))
     out._handle_playback_started(_receipt())
     out.flush()
@@ -908,6 +918,7 @@ async def test_a_clear_the_renderer_does_not_answer_ends_where_it_must_have_been
     await _until(lambda: finished)
     # just started: far short of the 2 s it was sent, which runs ahead of playback
     assert finished[0].interrupted and finished[0].playback_position < 1.0
+    assert reported == [False]  # an estimate
 
     # the renderer's late receipt is the cleared reply's, not the next one's
     await out.capture_frame(_frame())
@@ -917,6 +928,7 @@ async def test_a_clear_the_renderer_does_not_answer_ends_where_it_must_have_been
     out._handle_playback_started(_receipt())
     out._handle_playback_finished(_receipt(playback_position=0.1, interrupted=False))
     assert len(finished) == 2 and not finished[1].interrupted
+    assert reported == [False, True] and not out.renderer_reported
 
 
 async def test_receipts_for_audio_the_renderer_was_never_sent_are_ignored(
@@ -1338,17 +1350,24 @@ async def test_the_agents_playback_is_told_to_the_render_session(fake: FakeAtmee
     _played(output, 1.5)
     _played(output, 0.25, interrupted=True)
     _played(output, 9.0, interrupted=True, started=False)
-    await _until(lambda: len(fake.ws_received) == 6)
+    _played(output, 0.5, interrupted=True, reported=False)  # an estimate
+    await _until(lambda: len(fake.ws_received) == 8)
     acks = [e for e in fake.ws_received if e["type"] == "causeur.playback.ack"]
     assert [(a["delivery_id"], a["playback_id"], a["status"]) for a in acks] == [
         (1, "agent-1", "started"),
         (1, "agent-1", "finished"),
         (2, "agent-2", "started"),
         (2, "agent-2", "finished"),
+        (3, "agent-3", "started"),
+        (3, "agent-3", "finished"),
     ]
     # positions in playback samples (24 kHz), as the renderer reported them
-    finished = [(a["played_samples"], a["interrupted"]) for a in acks[1::2]]
-    assert finished == [(36000, False), (6000, True)]
+    finished = [(a["played_samples"], a["interrupted"], a["position_source"]) for a in acks[1::2]]
+    assert finished == [
+        (36000, False, "renderer_reported"),
+        (6000, True, "renderer_reported"),
+        (12000, True, "unknown"),
+    ]
     assert all(a["start_sample"] == 0 for a in acks)
 
 
@@ -2151,6 +2170,8 @@ def test_an_interrupted_delivery_ends_once_the_server_and_the_renderer_have_said
         name, *args = (step,) if isinstance(step, str) else step
         if name == "hand_on":
             p.hand_on()
+        elif name == "segment_finished":
+            p.d.segment_finished(*args, reported=True)
         else:
             getattr(p.d, name)(*(args or ([ONE] if name in ("end", "clear") else [])))
     assert p.finished() == [(finished, True, "renderer_reported")]
@@ -2174,7 +2195,7 @@ def test_a_natural_finish_waits_for_the_servers_end() -> None:
     p = _deliveries()
     p.hand_on()
     p.d.segment_started()
-    p.d.segment_finished(0.1, False)
+    p.d.segment_finished(0.1, False, reported=True)
     assert p.finished() == []
     p.d.end(ONE)
     assert p.finished() == [(2400, False, "renderer_reported")]
@@ -2188,7 +2209,7 @@ def test_a_clear_crossing_a_natural_finish_is_answered_as_interrupted() -> None:
     p.hand_on()
     p.d.segment_started()
     p.d.end(ONE)
-    p.d.segment_finished(0.1, False)
+    p.d.segment_finished(0.1, False, reported=True)
     p.d.clear(ONE)
     assert p.finished() == [(2400, False, "renderer_reported"), (2400, True, "renderer_reported")]
     p.d.clear(ONE)  # answered once
@@ -2210,14 +2231,28 @@ def test_without_a_renderer_what_was_handed_on_counts_as_played() -> None:
     p.d.clear(ONE)
     assert p.finished() == [(1000, True, "renderer_reported")]
 
-    # a renderer gone mid-delivery: what waited for its word is settled
-    p = _deliveries()
+
+def _unknown(p: SimpleNamespace) -> list[Any]:
+    return [(a["status"], a.get("position_source")) for a in p.acks if a["status"] != "started"]
+
+
+@pytest.mark.parametrize("why", ["renderer-gone", "estimate", "audio-dropped"])
+def test_a_position_the_plugin_does_not_know_is_reported_as_unknown(why: str) -> None:
+    # the server settles the delivery itself, rather than take a guess as the renderer's
+    p = _deliveries(receipts=why != "audio-dropped")
+    if why == "audio-dropped":  # a natural finish must report every sample the server sent
+        pcm = base64.b64encode(bytes(20)).decode()
+        assert p.d.audio({"delivery_id": 1, "offset_samples": 9, "delta": pcm}) is None
     p.hand_on()
     p.d.end(ONE)
-    assert p.acks == []
-    p.d.set_receipts(False)
-    assert [a["status"] for a in p.acks] == ["started", "finished"]
-    assert p.finished() == [(2400, False, "renderer_reported")]
+    if why == "renderer-gone":
+        p.d.set_receipts(False)
+    elif why == "estimate":  # a clear the renderer did not answer, or a lost renderer
+        p.d.segment_finished(0.05, True, reported=False)
+    assert _unknown(p) == [("error", "unknown")]
+    p.d.clear(ONE)
+    p.d.segment_finished(0.1, False, reported=True)
+    assert _unknown(p) == [("error", "unknown")]  # settled once
 
 
 def test_playback_audio_out_of_order_or_at_another_rate_is_ignored() -> None:
@@ -2247,6 +2282,7 @@ def test_a_renderer_position_counts_from_the_start_of_the_agents_segment() -> No
     # audio the segment played before it
     p = _deliveries()
     p.d.record_handed_on(p.delivery, 2400, at=2400)
-    p.d.segment_finished(0.15, True)  # 3600 samples into the segment: 1200 of this delivery
+    # 3600 samples into the segment: 1200 of this delivery
+    p.d.segment_finished(0.15, True, reported=True)
     p.d.clear(ONE)
     assert p.finished() == [(1200, True, "renderer_reported")]

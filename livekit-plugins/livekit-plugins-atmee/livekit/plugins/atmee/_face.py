@@ -718,6 +718,8 @@ class Delivery:
     # a renderer finish (played, interrupted) awaiting the server's end or clear
     pending_finish: tuple[int, bool] | None = None
     played: int | None = None
+    # some of its audio was dropped: its natural end cannot report every sample sent
+    incomplete: bool = False
 
 
 class Deliveries:
@@ -733,7 +735,8 @@ class Deliveries:
 
     With ``receipts``, the renderer's positions are forwarded; without, a delivery
     counts as played once its audio is handed on. A delivery keeps the receipts it was
-    first handed on with, unless the renderer goes away.
+    first handed on with. A position the plugin does not know (an estimate, a renderer
+    gone before it said) is reported as unknown, and the server settles the delivery.
     """
 
     def __init__(
@@ -748,25 +751,13 @@ class Deliveries:
         self._current: Delivery | None = None
 
     def set_receipts(self, receipts: bool) -> None:
-        """Set whether the renderer reports playback positions."""
-        if receipts == self.receipts:
-            return
+        """Set whether the renderer reports on the deliveries handed on from now on."""
         self.receipts = receipts
         delivery = self._current
-        if receipts or delivery is None or not delivery.receipts:
-            return
-        # the renderer went away: what waited for its word is settled
-        delivery.receipts = delivery.on_renderer = False
-        if delivery.reported:
-            return
-        if not delivery.started and not delivery.clearing:
-            delivery.started = True
-            self._ack(delivery, "started")
-        if delivery.clearing:
-            played = min(delivery.handed_on, delivery.received)
-            self._finish(delivery, played, interrupted=True)
-        else:
-            self._played_out(delivery)
+        if not receipts and delivery is not None and delivery.on_renderer:
+            # the renderer went away before it said where it stopped
+            delivery.on_renderer = False
+            self._unknown(delivery)
 
     def reset(self) -> None:
         """Forget the current delivery when a new connection starts."""
@@ -805,13 +796,16 @@ class Deliveries:
             return None
         if event.get("offset_samples") != delivery.received:
             logger.debug("ignoring out-of-order atmee playback audio")
+            delivery.incomplete = True
             return None
         try:
             data = base64.b64decode(event.get("delta") or "", validate=True)
         except (ValueError, TypeError) as e:
             logger.debug("ignoring undecodable atmee playback audio", exc_info=e)
+            delivery.incomplete = True
             return None
         if not data or len(data) % 2:
+            delivery.incomplete = True
             return None
         delivery.received += len(data) // 2
         return delivery, data
@@ -901,12 +895,16 @@ class Deliveries:
         if not delivery.clearing:
             self._ack(delivery, "started")
 
-    def segment_finished(self, position: float, interrupted: bool) -> None:
-        """Handle the renderer stopping its current segment ``position`` seconds in."""
+    def segment_finished(self, position: float, interrupted: bool, *, reported: bool) -> None:
+        """Handle the current segment stopping ``position`` seconds in: by the renderer's
+        own ``reported`` receipt, or by an estimate."""
         delivery = self._current
         if delivery is None or not delivery.on_renderer or delivery.reported:
             return
         delivery.on_renderer = False
+        if not reported:
+            self._unknown(delivery)
+            return
         if not delivery.started:  # no start was reported (cleared before it played)
             delivery.started = True
             if not interrupted and not delivery.clearing:
@@ -936,6 +934,10 @@ class Deliveries:
     ) -> None:
         if delivery.reported:
             return
+        if delivery.incomplete and not interrupted:
+            # a natural finish must report every sample the server sent
+            self._unknown(delivery)
+            return
         delivery.reported = True
         if not interrupted and played >= delivery.received:
             delivery.played = played
@@ -946,6 +948,12 @@ class Deliveries:
             interrupted=interrupted or played < delivery.received,
             position_source=source,
         )
+
+    def _unknown(self, delivery: Delivery) -> None:
+        """Report that where ``delivery`` stopped is unknown; the server settles it."""
+        if not delivery.reported:
+            delivery.reported = True
+            self._ack(delivery, "error", position_source="unknown")
 
     def _ack(self, delivery: Delivery, status: str, **fields: Any) -> None:
         ack = playback_ack(delivery.id, delivery.playback_id, status, **fields)
@@ -979,7 +987,9 @@ class AgentPlaybacks:
         self._current = (face.generation, self._last_id, f"agent-{self._count}")
         face.send_now(playback_ack(self._last_id, self._current[2], "started"))
 
-    def finished(self, position: float, interrupted: bool) -> None:
+    def finished(self, position: float, interrupted: bool, *, reported: bool) -> None:
+        """Report the playback finished ``position`` seconds in: by the renderer's
+        ``reported`` receipt, or by an estimate."""
         current, self._current = self._current, None
         if current is None or current[0] != self._face.generation:
             return  # its start was not reported on this connection
@@ -989,7 +999,7 @@ class AgentPlaybacks:
             "finished",
             played_samples=round(position * PLAYBACK_RATE),
             interrupted=interrupted,
-            position_source="renderer_reported",
+            position_source="renderer_reported" if reported else "unknown",
         )
         self._face.send_now(ack)
 
