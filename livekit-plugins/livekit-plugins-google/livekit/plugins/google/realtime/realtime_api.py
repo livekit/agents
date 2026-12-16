@@ -2176,8 +2176,12 @@ class RealtimeSession(llm.RealtimeSession):
                 id=gen.response_id,
             )
         # mirror the server history, after the turn's messages, so the tool results the
-        # framework appends to `chat_ctx` keep their calls
+        # framework appends to `chat_ctx` keep their calls; a sync while the generation was
+        # open may already carry the framework's copy of a call
+        known = {item.call_id for item in self._chat_ctx.items if item.type == "function_call"}
         for call in gen.function_calls:
+            if call.call_id in known:
+                continue
             call.created_at = time.time()
             self._chat_ctx.insert(call)
 

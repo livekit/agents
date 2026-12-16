@@ -901,6 +901,26 @@ async def test_speech_after_a_tool_call_stays_in_its_generation(
         assert call.type == "function_call" and call.call_id == "call-1"
 
 
+async def test_a_call_synced_while_its_generation_is_open_is_kept_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool runs while its sentence plays, so a sync can bring the framework's copy of the
+    call before the generation ends."""
+    async with _receiving(monkeypatch, types.Behavior.NON_BLOCKING) as (session, send):
+        await send(_speech(), types.LiveServerMessage(tool_call=_lookup_call()))
+        await session.update_chat_ctx(
+            llm.ChatContext([llm.FunctionCall(call_id="call-1", name="lookup", arguments="{}")])
+        )
+        await send(
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(generation_complete=True, turn_complete=True)
+            )
+        )
+
+        calls = [item for item in session.chat_ctx.items if item.type == "function_call"]
+        assert [call.call_id for call in calls] == ["call-1"]
+
+
 @pytest.mark.parametrize("behavior", [types.Behavior.BLOCKING, types.Behavior.NON_BLOCKING])
 async def test_a_tool_call_without_a_marker_ends_its_generation_once_its_speech_has_played(
     monkeypatch: pytest.MonkeyPatch, behavior: types.Behavior
