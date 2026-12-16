@@ -1,0 +1,22 @@
+.github/workflows/publish.yml
+  s_4d1f51da6267b5::t_65be21e7415e54 27-31,54,75,117-131,148,159-180,185,308-347
+  s_4d1f51da6267b5::t_26d9f7d98848d6 348
+.github/release_notes.py
+  s_4d1f51da6267b5::t_65be21e7415e54 1-87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66ce93d0b58eef5935a7eed8e3712e9c2307e89c",
+  "prompts": {},
+  "sessions": {
+    "s_4d1f51da6267b5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280d3-0f12-70a2-815c-79bbdedd9fae",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
