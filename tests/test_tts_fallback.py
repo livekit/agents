@@ -1013,6 +1013,8 @@ class _ScriptedTTS(_NamedTTS):
         self.tag = _TAGS[name]
         self.responses = deque(responses)
         self.requests = 0
+        # the text each request was given, user attempts and recovery probes alike
+        self.texts: list[str] = []
         # set: the next request holds after its first audio until the event is set
         self.finish: asyncio.Event | None = None
 
@@ -1024,6 +1026,7 @@ class _ScriptedTTS(_NamedTTS):
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> FakeChunkedStream:
         response, finish = self._next_response()
+        self.texts.append(text)
         return _ScriptedChunkedStream(
             tts=self, input_text=text, conn_options=conn_options, response=response, finish=finish
         )
@@ -1088,8 +1091,11 @@ class _ScriptedSynthesizeStream(FakeSynthesizeStream):
             mime_type="audio/pcm",
             stream=True,
         )
-        async for _ in self._input_ch:
-            pass
+        text = ""
+        async for data in self._input_ch:
+            if isinstance(data, str):
+                text += data
+        self._tts.texts.append(text)
         self._mark_started()
         output_emitter.start_segment(segment_id=utils.shortuuid())
         await _play_script(self._tts, output_emitter, self._response, self._finish)
@@ -1807,5 +1813,39 @@ async def test_request_started_from_probe_provider_notice_still_emits_errors() -
         assert len(started) == 2
         await asyncio.wait_for(asyncio.gather(*started), timeout=5)
         assert [e.recoverable for e in other_errors] == [False, False]
+    finally:
+        await adapter.aclose()
+
+
+_RECOVERY_PHRASE = "Hello world, this is a recovery test."
+
+
+@_streamed
+async def test_recovery_probe_synthesizes_fixed_phrase(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    try:
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        # the user attempt got the request's text; the probe a short fixed phrase
+        assert primary.texts == ["hello", _RECOVERY_PHRASE]
+    finally:
+        await adapter.aclose()
+
+
+async def test_stream_recovery_probe_runs_for_request_without_text() -> None:
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    try:
+        async with adapter.stream() as stream:
+            stream.end_input()
+            async for _ in stream:
+                pass
+        await _wait_for_recovery(adapter)
+        assert primary.texts == ["", _RECOVERY_PHRASE]
+        assert adapter._status[0].available
     finally:
         await adapter.aclose()

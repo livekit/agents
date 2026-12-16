@@ -38,6 +38,10 @@ DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
 )
 
 
+# what a recovery probe synthesizes: short, so checking an instance costs little
+_RECOVERY_TEXT = "Hello world, this is a recovery test."
+
+
 @dataclass
 class _TTSStatus:
     available: bool
@@ -68,11 +72,12 @@ class FallbackAdapter(
 
     Recovery checks send extra requests. When a request finds an instance unavailable (it
     fails, or it is skipped because it failed before), the adapter checks in the background
-    whether that instance has recovered by synthesizing the same request's text on it again and
-    discarding the audio. At most one check per instance runs at a time for ``synthesize()``
-    and one for ``stream()``; a ``synthesize()`` check may be retried up to
-    ``max_retry_per_tts`` times. Providers may bill these requests. With ``sticky=True``, the
-    instances a request does not reach are checked too, if they are unavailable.
+    whether that instance has recovered by synthesizing a short fixed phrase on it
+    ("Hello world, this is a recovery test.") and discarding the audio. At most one check per
+    instance runs at a time for ``synthesize()`` and one for ``stream()``; a ``synthesize()``
+    check may be retried up to ``max_retry_per_tts`` times. Providers may bill these requests.
+    With ``sticky=True``, the instances a request does not reach are checked too, if they are
+    unavailable.
     """
 
     def __init__(
@@ -305,7 +310,7 @@ class FallbackChunkedStream(ChunkedStream):
     ) -> AsyncGenerator[SynthesizedAudio, None]:
         try:
             async with tts.synthesize(
-                self._input_text,
+                _RECOVERY_TEXT if recovering else self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
                     max_retry=self._fallback_adapter._max_retry_per_tts,
@@ -594,10 +599,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
         input_task = asyncio.create_task(_forward_input_task())
 
-        # a probe needs text to synthesize, and _pushed_tokens is only filled
-        # once _forward_input_task has run: an instance that is skipped because
-        # it is already unavailable is reached before that happens, so the
-        # probes are started below, after the input has been consumed
+        # the instances to probe once this request ends
         pending_recovery: list[TTS] = []
 
         order = self._fallback_adapter._tts_order()
@@ -709,10 +711,6 @@ class FallbackSynthesizeStream(SynthesizeStream):
             # after the sweep, and nothing would cancel a probe started here
             return
 
-        retry_text = self._pushed_tokens.copy()
-        if not retry_text:
-            return
-
         tts_status = self._tts._status[self._tts._tts_instances.index(tts)]
         recovering_task = tts_status.recovering_stream_task
         if recovering_task is None or recovering_task.done():
@@ -721,9 +719,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                 _in_recovery_probe.set(True)
                 try:
                     input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
-                    for t in retry_text:
-                        input_ch.send_nowait(t)
-
+                    input_ch.send_nowait(_RECOVERY_TEXT)
                     input_ch.close()
 
                     async for _ in self._try_synthesize(
