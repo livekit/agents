@@ -894,8 +894,8 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`. A ``google/`` realtime model resolves to
-    ``livekit.plugins.google.realtime.RealtimeModel`` on LiveKit Inference's native Gemini
-    Live endpoint when that plugin is installed.
+    :class:`livekit.agents.inference.GeminiRealtime`, on LiveKit Inference's native Gemini
+    Live endpoint, when the google plugin is installed.
 
     Raises:
         ValueError: If the string names a translation model, which holds no conversation;
@@ -923,7 +923,7 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
 
 
 def _gemini_live_model(model: str) -> llm.RealtimeModel | None:
-    """The google plugin's Gemini Live client on LiveKit Inference's native Gemini endpoint.
+    """GeminiRealtime: the google plugin's Gemini Live client on LiveKit Inference.
 
     None when the plugin is not installed or predates LiveKit Inference support, or when the
     inference URL is not https (google-genai only dials wss://); the model then runs on the
@@ -932,14 +932,10 @@ def _gemini_live_model(model: str) -> llm.RealtimeModel | None:
     if not get_default_inference_url().startswith("https://"):
         return None
     try:
-        from livekit.plugins.google.realtime import RealtimeModel as GeminiRealtimeModel
+        from livekit.plugins.google.realtime import GeminiRealtime
     except Exception:
-        # ImportError when not installed; a first import off the main thread raises
-        # RuntimeError from Plugin.register_plugin
+        # ImportError when not installed or too old to have it; a first import off the main
+        # thread raises RuntimeError from Plugin.register_plugin
         return None
 
-    with_livekit_inference = getattr(GeminiRealtimeModel, "with_livekit_inference", None)
-    if with_livekit_inference is None:
-        return None
-    realtime_model: llm.RealtimeModel = with_livekit_inference(model)
-    return realtime_model
+    return GeminiRealtime(model)

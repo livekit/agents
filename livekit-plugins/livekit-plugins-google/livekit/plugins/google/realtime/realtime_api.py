@@ -43,6 +43,8 @@ from ._avatar_stream import (
 )
 
 if TYPE_CHECKING:
+    from livekit.agents.inference._realtime_models import GoogleRealtimeModels
+
     from .avatar import AvatarSession
 
 INPUT_AUDIO_SAMPLE_RATE = 16000
@@ -646,97 +648,6 @@ class RealtimeModel(llm.RealtimeModel):
         self._sessions = weakref.WeakSet[RealtimeSession]()
         self._avatar_session: AvatarSession | None = None
 
-    @classmethod
-    def with_livekit_inference(
-        cls,
-        model: str,
-        *,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        api_secret: str | None = None,
-        **kwargs: Any,
-    ) -> RealtimeModel:
-        """Create a RealtimeModel that runs Gemini Live through LiveKit Inference.
-
-        The session speaks Gemini's own Live protocol to LiveKit Inference, which relays it to
-        Google, so it needs no Google API key. ``llm="google/<model>"`` resolves to this.
-
-        Args:
-            model (str): The LiveKit Inference model id, for example ``google/gemini-4-live``.
-            base_url (str, optional): The LiveKit Inference URL, which must be https. Defaults
-                to ``LIVEKIT_INFERENCE_URL``, or LiveKit Cloud.
-            api_key (str, optional): The LiveKit API key. Defaults to ``LIVEKIT_API_KEY``.
-            api_secret (str, optional): The LiveKit API secret. Defaults to
-                ``LIVEKIT_API_SECRET``.
-            **kwargs: Any other RealtimeModel argument except ``vertexai``, ``project``,
-                ``location`` and ``credentials``.
-        """
-        # lazily, so the rest of the plugin still imports against an older livekit-agents
-        from livekit.agents.inference._utils import (
-            create_access_token,
-            get_default_inference_url,
-            get_inference_headers,
-            resolve_credentials,
-        )
-
-        for name in ("vertexai", "project", "location", "credentials"):
-            if kwargs.get(name) not in (None, NOT_GIVEN, False):
-                raise ValueError(f"'{name}' does not apply to LiveKit Inference")
-            kwargs.pop(name, None)
-
-        model_id = model.removeprefix("google/")
-        model_id = INFERENCE_MODEL_ALIASES.get(model_id, model_id)
-        thinking_config = kwargs.get("thinking_config", NOT_GIVEN)
-        if model_id in MODELS_REQUIRING_THINKING_LEVEL and (
-            not is_given(thinking_config) or thinking_config.thinking_level is None
-        ):
-            kwargs["thinking_config"] = (
-                thinking_config.model_copy(update={"thinking_level": types.ThinkingLevel.LOW})
-                if is_given(thinking_config)
-                else types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
-            )
-
-        inference_url = (base_url or get_default_inference_url()).rstrip("/")
-        if not inference_url.startswith("https://"):
-            # google-genai dials wss:// whatever the scheme, which a plain-HTTP server refuses
-            raise ValueError(
-                f"Gemini Live through LiveKit Inference needs an https:// URL, got {inference_url}"
-            )
-
-        lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
-        http_options = kwargs.pop("http_options", NOT_GIVEN)
-        http_options = http_options.model_copy() if is_given(http_options) else types.HttpOptions()
-        http_options.base_url = inference_url + INFERENCE_GEMINI_PATH
-        if not http_options.api_version and not kwargs.get("api_version"):
-            # LiveKit Inference serves v1beta and v1alpha only: GOOGLE_GENAI_API_VERSION, read
-            # when no version is set, must not move it. Affective dialog still takes v1alpha
-            http_options.api_version = DEFAULT_GEMINI_API_VERSION
-        if http_options.timeout is None:
-            conn_options = kwargs.get("conn_options", DEFAULT_API_CONNECT_OPTIONS)
-            http_options.timeout = int(conn_options.timeout * 1000)
-
-        def inference_headers() -> dict[str, str]:
-            headers = get_inference_headers()
-            headers["Authorization"] = f"Bearer {create_access_token(lk_api_key, lk_api_secret)}"
-            # google-genai adds its own lower-case user-agent, and a second User-Agent fails
-            # the handshake; given under its key, ours is kept and genai's label prepended
-            if user_agent := headers.pop("User-Agent", None):
-                headers["user-agent"] = user_agent
-            return headers
-
-        realtime_model = cls(
-            model=model_id,
-            # google-genai opens no Gemini API socket without a key; LiveKit Inference
-            # authenticates the bearer token and ignores this one
-            api_key="livekit-inference",
-            vertexai=False,
-            http_options=http_options,
-            **kwargs,
-        )
-        realtime_model._opts.inference_model = model
-        realtime_model._opts.inference_headers = inference_headers
-        return realtime_model
-
     @property
     def model(self) -> str:
         return self._opts.inference_model or self._opts.model
@@ -802,6 +713,102 @@ class RealtimeModel(llm.RealtimeModel):
 
     async def aclose(self) -> None:
         pass
+
+
+class GeminiRealtime(RealtimeModel):
+    """Gemini Live through LiveKit Inference, on Gemini's own Live protocol.
+
+    LiveKit Inference relays the session to Google, so it needs LiveKit credentials and no
+    Google API key. This is ``livekit.agents.inference.GeminiRealtime``, and
+    ``llm="google/<model>"`` resolves to it when this plugin is installed.
+    """
+
+    def __init__(
+        self,
+        model: GoogleRealtimeModels | str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """
+        Args:
+            model (str): The LiveKit Inference model id, for example ``google/gemini-4-live``.
+            base_url (str, optional): The LiveKit Inference URL, which must be https. Defaults
+                to ``LIVEKIT_INFERENCE_URL``, or LiveKit Cloud.
+            api_key (str, optional): The LiveKit API key. Defaults to ``LIVEKIT_API_KEY``.
+            api_secret (str, optional): The LiveKit API secret. Defaults to
+                ``LIVEKIT_API_SECRET``.
+            **kwargs: Any other :class:`RealtimeModel` argument except ``vertexai``,
+                ``project``, ``location`` and ``credentials``.
+        """
+        # lazily, so the rest of the plugin still imports against an older livekit-agents
+        from livekit.agents.inference._utils import (
+            create_access_token,
+            get_default_inference_url,
+            get_inference_headers,
+            resolve_credentials,
+        )
+
+        if not model.startswith("google/"):
+            raise ValueError(f"GeminiRealtime runs google/ models, got {model!r}")
+        for name in ("vertexai", "project", "location", "credentials"):
+            if kwargs.get(name) not in (None, NOT_GIVEN, False):
+                raise ValueError(f"'{name}' does not apply to LiveKit Inference")
+            kwargs.pop(name, None)
+
+        model_id = model.removeprefix("google/")
+        model_id = INFERENCE_MODEL_ALIASES.get(model_id, model_id)
+        thinking_config = kwargs.get("thinking_config", NOT_GIVEN)
+        if model_id in MODELS_REQUIRING_THINKING_LEVEL and (
+            not is_given(thinking_config) or thinking_config.thinking_level is None
+        ):
+            kwargs["thinking_config"] = (
+                thinking_config.model_copy(update={"thinking_level": types.ThinkingLevel.LOW})
+                if is_given(thinking_config)
+                else types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+            )
+
+        inference_url = (base_url or get_default_inference_url()).rstrip("/")
+        if not inference_url.startswith("https://"):
+            # google-genai dials wss:// whatever the scheme, which a plain-HTTP server refuses
+            raise ValueError(
+                f"Gemini Live through LiveKit Inference needs an https:// URL, got {inference_url}"
+            )
+
+        lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
+        http_options = kwargs.pop("http_options", NOT_GIVEN)
+        http_options = http_options.model_copy() if is_given(http_options) else types.HttpOptions()
+        http_options.base_url = inference_url + INFERENCE_GEMINI_PATH
+        if not http_options.api_version and not kwargs.get("api_version"):
+            # LiveKit Inference serves v1beta and v1alpha only: GOOGLE_GENAI_API_VERSION, read
+            # when no version is set, must not move it. Affective dialog still takes v1alpha
+            http_options.api_version = DEFAULT_GEMINI_API_VERSION
+        if http_options.timeout is None:
+            conn_options = kwargs.get("conn_options", DEFAULT_API_CONNECT_OPTIONS)
+            http_options.timeout = int(conn_options.timeout * 1000)
+
+        def inference_headers() -> dict[str, str]:
+            headers = get_inference_headers()
+            headers["Authorization"] = f"Bearer {create_access_token(lk_api_key, lk_api_secret)}"
+            # google-genai adds its own lower-case user-agent, and a second User-Agent fails
+            # the handshake; given under its key, ours is kept and genai's label prepended
+            if user_agent := headers.pop("User-Agent", None):
+                headers["user-agent"] = user_agent
+            return headers
+
+        super().__init__(
+            model=model_id,
+            # google-genai opens no Gemini API socket without a key; LiveKit Inference
+            # authenticates the bearer token and ignores this one
+            api_key="livekit-inference",
+            vertexai=False,
+            http_options=http_options,
+            **kwargs,
+        )
+        self._opts.inference_model = model
+        self._opts.inference_headers = inference_headers
 
 
 class RealtimeSession(llm.RealtimeSession):

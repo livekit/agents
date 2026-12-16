@@ -1,10 +1,11 @@
-"""The google plugin's Gemini Live client on LiveKit Inference's native Gemini endpoint."""
+"""inference.GeminiRealtime: the google plugin's Gemini Live client on LiveKit Inference."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import itertools
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,8 +15,8 @@ from google.genai.live import AsyncLive
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
-from livekit.agents import APIConnectOptions, APITimeoutError, llm
-from livekit.plugins.google.realtime.realtime_api import RealtimeModel
+from livekit.agents import APIConnectOptions, APITimeoutError, inference, llm
+from livekit.plugins.google.realtime import GeminiRealtime, RealtimeModel
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
@@ -30,8 +31,25 @@ def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
 
 
+def test_inference_exports_the_plugin_class() -> None:
+    assert inference.GeminiRealtime is GeminiRealtime
+    assert issubclass(GeminiRealtime, RealtimeModel)
+
+
+def test_inference_names_the_missing_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "livekit.plugins.google.realtime", None)
+    with pytest.raises(ImportError, match="livekit-plugins-google"):
+        inference.GeminiRealtime  # noqa: B018
+
+
+@pytest.mark.parametrize("model", ["gemini-4-live", "openai/gpt-realtime"])
+def test_only_google_models_are_taken(model: str) -> None:
+    with pytest.raises(ValueError, match="google/"):
+        inference.GeminiRealtime(model)
+
+
 async def test_the_session_dials_the_inference_gemini_endpoint() -> None:
-    model = RealtimeModel.with_livekit_inference("google/gemini-4-live")
+    model = inference.GeminiRealtime("google/gemini-4-live")
     assert model.model == "google/gemini-4-live"
     assert model.provider == "livekit"
     # the plugin picks per-model defaults by Gemini's own name
@@ -55,9 +73,7 @@ async def test_the_session_dials_the_inference_gemini_endpoint() -> None:
 
 
 def test_base_url_argument_wins() -> None:
-    model = RealtimeModel.with_livekit_inference(
-        "google/gemini-4-live", base_url="https://localhost:8443/v1/"
-    )
+    model = inference.GeminiRealtime("google/gemini-4-live", base_url="https://localhost:8443/v1/")
     http_options = model._opts.http_options
     assert http_options and http_options.base_url == "https://localhost:8443/v1/gemini"
 
@@ -65,25 +81,23 @@ def test_base_url_argument_wins() -> None:
 def test_a_plain_http_url_is_refused() -> None:
     """google-genai dials wss:// for any scheme, so an http:// gateway cannot answer."""
     with pytest.raises(ValueError, match="https://"):
-        RealtimeModel.with_livekit_inference(
-            "google/gemini-4-live", base_url="http://localhost:8080/v1"
-        )
+        inference.GeminiRealtime("google/gemini-4-live", base_url="http://localhost:8080/v1")
 
 
 def test_an_alias_runs_as_the_model_it_names() -> None:
-    model = RealtimeModel.with_livekit_inference("google/gemini-live")
+    model = inference.GeminiRealtime("google/gemini-live")
     assert model.model == "google/gemini-live"
     assert model._opts.model == "gemini-3.8-live"
 
 
 def test_extended_thinking_gets_the_thinking_level_it_requires() -> None:
-    model = RealtimeModel.with_livekit_inference("google/gemini-3.8-live-extended-thinking")
+    model = inference.GeminiRealtime("google/gemini-3.8-live-extended-thinking")
     assert model._opts.thinking_config == types.ThinkingConfig(
         thinking_level=types.ThinkingLevel.LOW
     )
 
     chosen = types.ThinkingConfig(thinking_level=types.ThinkingLevel.HIGH)
-    model = RealtimeModel.with_livekit_inference(
+    model = inference.GeminiRealtime(
         "google/gemini-3.8-live-extended-thinking", thinking_config=chosen
     )
     assert model._opts.thinking_config == chosen
@@ -93,7 +107,7 @@ def test_extended_thinking_gets_the_thinking_level_it_requires() -> None:
 def test_vertex_options_are_refused(option: str) -> None:
     value: object = True if option == "vertexai" else "x"
     with pytest.raises(ValueError, match=option):
-        RealtimeModel.with_livekit_inference("google/gemini-4-live", **{option: value})
+        inference.GeminiRealtime("google/gemini-4-live", **{option: value})
 
 
 async def test_each_connect_carries_a_fresh_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,7 +134,7 @@ async def test_each_connect_carries_a_fresh_token(monkeypatch: pytest.MonkeyPatc
         yield _ClosedSession()
 
     monkeypatch.setattr(AsyncLive, "connect", _connect)
-    model = RealtimeModel.with_livekit_inference("google/gemini-4-live")
+    model = inference.GeminiRealtime("google/gemini-4-live")
     monkeypatch.setattr(
         model._opts, "inference_headers", lambda: {"Authorization": f"Bearer {next(tokens)}"}
     )
@@ -137,7 +151,7 @@ async def test_the_version_stays_one_inference_serves(monkeypatch: pytest.Monkey
     """LiveKit Inference serves v1beta and v1alpha only, whatever GOOGLE_GENAI_API_VERSION says."""
     monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
     for options, expected in (({}, "v1beta"), ({"enable_affective_dialog": True}, "v1alpha")):
-        session = RealtimeModel.with_livekit_inference("google/gemini-4-live", **options).session()
+        session = inference.GeminiRealtime("google/gemini-4-live", **options).session()
         try:
             assert session._client._api_client._http_options.api_version == expected
         finally:
@@ -166,7 +180,7 @@ async def _run_connects(
         yield  # pragma: no cover - makes this a generator
 
     monkeypatch.setattr(AsyncLive, "connect", _connect)
-    model = RealtimeModel.with_livekit_inference(
+    model = inference.GeminiRealtime(
         "google/gemini-4-live",
         conn_options=APIConnectOptions(max_retry=3, retry_interval=0.1, timeout=5),
     )
@@ -220,7 +234,7 @@ async def test_a_setup_that_never_completes_is_retried(monkeypatch: pytest.Monke
         yield  # pragma: no cover - makes this a generator
 
     monkeypatch.setattr(AsyncLive, "connect", _connect)
-    model = RealtimeModel.with_livekit_inference(
+    model = inference.GeminiRealtime(
         "google/gemini-4-live",
         conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=5),
     )
@@ -241,7 +255,7 @@ async def test_a_setup_that_never_completes_is_retried(monkeypatch: pytest.Monke
 
 async def test_a_callers_user_agent_joins_ours(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two user agents that differ only in case fail the websocket handshake."""
-    model = RealtimeModel.with_livekit_inference(
+    model = inference.GeminiRealtime(
         "google/gemini-4-live",
         http_options=types.HttpOptions(
             headers={"User-Agent": "my-agent/1.0", "AUTHORIZATION": "Bearer stale", "X-Trace": "1"}

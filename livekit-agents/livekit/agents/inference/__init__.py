@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._realtime_models import (
     DuplexModels,
+    GoogleRealtimeModels,
     OpenAIRealtimeModels,
     RealtimeModels,
     RimeRealtimeModels,
@@ -34,6 +35,9 @@ from .tts import TTS, FallbackActivatedEvent, TTSModels
 from .vad import VAD, VADModels
 
 if TYPE_CHECKING:
+    # not in __all__: a star import would fail without the google plugin
+    from livekit.plugins.google.realtime import GeminiRealtime as GeminiRealtime
+
     from .avatar import AvatarSession, LemonSliceOptions
     from .realtime import (
         DuplexModel,
@@ -66,6 +70,16 @@ def __getattr__(name: str) -> Any:
         from . import realtime
 
         return getattr(realtime, name)
+    if name == "GeminiRealtime":
+        # the google plugin owns the Gemini Live client, and this package does not depend on it
+        try:
+            from livekit.plugins.google.realtime import GeminiRealtime
+        except ImportError as e:
+            raise ImportError(
+                "inference.GeminiRealtime needs livekit-plugins-google: "
+                'pip install "livekit-agents[google]"'
+            ) from e
+        return GeminiRealtime
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -106,6 +120,7 @@ __all__ = [
     "TranslationModelSession",
     "RealtimeModels",
     "OpenAIRealtimeModels",
+    "GoogleRealtimeModels",
     "XAIRealtimeModels",
     "RimeRealtimeModels",
     "DuplexModels",

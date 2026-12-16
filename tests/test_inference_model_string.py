@@ -64,12 +64,10 @@ GEMINI_LIVE_MODELS = [
 
 @pytest.mark.parametrize("model", GEMINI_LIVE_MODELS)
 def test_gemini_live_model_strings_use_the_native_endpoint(model: str) -> None:
-    from livekit.plugins.google.realtime import RealtimeModel as GeminiRealtimeModel
-
     assert inference.is_realtime_model(model)
 
     resolved = inference.llm_from_model_string(model)
-    assert isinstance(resolved, GeminiRealtimeModel)
+    assert isinstance(resolved, inference.GeminiRealtime)
     assert resolved.model == model
     assert resolved.provider == "livekit"
 
