@@ -531,12 +531,17 @@ class GeminiLiveDuplexSession(
             ws_conn, liveness_timeout=self._opts.conn_options.liveness_timeout
         )
 
-        def _closed_error(code: int | None, extra: object) -> APIConnectionError:
+        def _closed_error(
+            code: int | None, extra: object, *, retryable: bool = True
+        ) -> APIConnectionError:
             reason = f": {extra}" if isinstance(extra, str) and extra else ""
+            if code == _WS_CLOSE_INVALID_ARGUMENT:
+                retryable = self._created_fut.done()
+            elif code == _WS_CLOSE_POLICY_VIOLATION:
+                retryable = False
             return APIConnectionError(
                 f"Gemini Live Duplex connection closed unexpectedly (code {code}){reason}",
-                retryable=code != _WS_CLOSE_POLICY_VIOLATION
-                and not (code == _WS_CLOSE_INVALID_ARGUMENT and not self._created_fut.done()),
+                retryable=retryable,
             )
 
         async def _recv_task() -> None:
@@ -547,7 +552,7 @@ class GeminiLiveDuplexSession(
                 except WebSocketCloseError as e:
                     if closing:
                         return
-                    raise _closed_error(e.close_code, e.body) from None
+                    raise _closed_error(e.close_code, e.body, retryable=e.retryable) from None
                 except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError):
                     raise APIConnectionError("Gemini Live Duplex receive failed") from None
                 if msg.type in (
