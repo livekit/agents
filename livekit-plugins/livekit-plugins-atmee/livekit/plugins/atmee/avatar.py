@@ -57,10 +57,12 @@ from .api import (
     DEFAULT_MAX_DURATION_SECONDS,
     AtmeeAPI,
     AtmeeException,
+    AtmeeNoCapacityError,
     AtmeeStatusError,
     AvatarSessionInfo,
     WaitFor,
     _check_wait_for,
+    _pause,
     _warn_avatar_version,
 )
 from .log import logger
@@ -74,6 +76,13 @@ _AVATAR_AGENT_NAME = "atmee-avatar-agent"
 _TOKEN_TTL_SLACK = timedelta(minutes=10)
 # The renderer sends a heartbeat every second on this topic, and a notice before it retires.
 _STATUS_TOPIC = "atmanity-avatar_status"
+# set by a renderer on itself before it leaves (preempted, or shutting down)
+_GOING_AWAY_ATTRIBUTE = "atmanity.going_away"
+# how long a replacement waits for a free renderer, asking again after the server's
+# hint (bounded) or the default
+_NO_CAPACITY_WAIT = 120.0
+_NO_CAPACITY_RETRY = 5.0
+_NO_CAPACITY_RETRY_BOUNDS = (1.0, 30.0)
 # a hard-killed renderer can stay in the room for tens of seconds
 _HEARTBEAT_TIMEOUT = 5.0
 # each replacement is billed as its own render
@@ -847,6 +856,7 @@ class AvatarSession(
         room.on("participant_connected", self._on_participant_connected)
         room.on("participant_disconnected", self._on_participant_disconnected)
         room.on("data_received", self._on_data_received)
+        room.on("participant_attributes_changed", self._on_attributes_changed)
         self._renderer_sid = self._sid_in(room)  # with wait_for="avatar_joined", it is in
         self._watch_task = asyncio.create_task(self._watch_heartbeat())
         self._relay = PromptRelay(room, self._avatar_participant_identity)
@@ -873,6 +883,8 @@ class AvatarSession(
             can_publish=True,
             can_publish_data=True,
             can_subscribe=False,
+            # to announce that it is going away, ahead of leaving
+            can_update_own_metadata=True,
         )
         # allow the avatar to publish audio and video on behalf of your local agent
         attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: self._agent_identity}
@@ -974,6 +986,13 @@ class AvatarSession(
             self._beat_heard.set()
         elif event == "avatar_worker_going_away":
             self._renderer_lost("going away", retiring=True, sid=sender.sid)
+
+    def _on_attributes_changed(self, changed: dict[str, str], participant: rtc.Participant) -> None:
+        # comes ahead of the renderer's departure, where its going-away event may be lost
+        if participant.identity == self._avatar_participant_identity and changed.get(
+            _GOING_AWAY_ATTRIBUTE
+        ):
+            self._renderer_lost("going away", retiring=True, sid=participant.sid)
 
     async def _watch_heartbeat(self) -> None:
         """Treat a renderer whose heartbeat stops as lost.
@@ -1086,12 +1105,14 @@ class AvatarSession(
         previous_ended = self._ended
         if self._closed:
             return
-        ceiling = int(self._ceiling_left())
         self._replacements.append(asyncio.get_running_loop().time())
         # a linked replacement continues the lost renderer's emotions and gestures; if the
         # lost session was already replaced (a start whose answer never arrived), it can't be
         linked = bool(previous_session_id)
+        loop = asyncio.get_running_loop()
+        wait_until = loop.time() + _NO_CAPACITY_WAIT
         while True:
+            ceiling = int(self._ceiling_left())
             livekit_token = await self._token(ceiling)
             if self._closed:
                 return
@@ -1132,6 +1153,26 @@ class AvatarSession(
                 )
                 linked = False
                 continue
+            if isinstance(error, AtmeeNoCapacityError):
+                # renderers run on preemptible machines: one frees up within minutes
+                pause = error.retry_after if error.retry_after is not None else _NO_CAPACITY_RETRY
+                pause = min(max(pause, _NO_CAPACITY_RETRY_BOUNDS[0]), _NO_CAPACITY_RETRY_BOUNDS[1])
+                if (
+                    loop.time() + pause <= wait_until
+                    and self._ceiling_left() - pause >= _MIN_REPLACEMENT_SECONDS
+                ):
+                    logger.info(
+                        "no atmee renderer free for the replacement; asking again",
+                        extra={"retry_in": pause},
+                    )
+                    if retiring and not self._replacing_retiring and not previous_ended:
+                        # the retiring renderer left meanwhile: its render ends now
+                        await self._end_session()
+                        previous_ended = self._ended
+                    await _pause(self._stop_start, pause)
+                    if self._closed:
+                        return
+                    continue
             break
         info = request.result()
         self.session_info, self.session_id, self._ended = info, info.session_id, False
@@ -1276,6 +1317,7 @@ class AvatarSession(
             self._room_for_events.off("participant_connected", self._on_participant_connected)
             self._room_for_events.off("participant_disconnected", self._on_participant_disconnected)
             self._room_for_events.off("data_received", self._on_data_received)
+            self._room_for_events.off("participant_attributes_changed", self._on_attributes_changed)
             self._room_for_events = None
         if self._watch_task is not None:
             await utils.aio.cancel_and_wait(self._watch_task)

@@ -1036,11 +1036,14 @@ async def _started_avatar(
 
 
 async def _pending_replacement(
-    fake: FakeAtmee, *, retiring: bool
+    fake: FakeAtmee, *, retiring: bool, announced_by: str = "event"
 ) -> tuple[SimpleNamespace, asyncio.Event]:
     s, answer = await _started_avatar(fake), asyncio.Event()
     fake.script("POST", START, 202, STARTED2, gate=answer)
-    if retiring:
+    if retiring and announced_by == "attribute":  # set before it leaves
+        changed = {"atmanity.going_away": "preempted"}
+        s.room.emit("participant_attributes_changed", changed, renderer("PA_1"))
+    elif retiring:
         s.room.emit("data_received", _status("avatar_worker_going_away"))
     else:
         s.room.emit("participant_disconnected", renderer("PA_1"))
@@ -1048,11 +1051,15 @@ async def _pending_replacement(
     return s, answer
 
 
-@pytest.mark.parametrize("retiring", [False, True], ids=["disconnected", "retiring"])
+@pytest.mark.parametrize(
+    ("retiring", "announced_by"),
+    [(False, ""), (True, "event"), (True, "attribute")],
+    ids=["disconnected", "retiring", "retiring-attribute"],
+)
 async def test_renderer_replacement_preserves_audio_until_handoff(
-    fake: FakeAtmee, retiring: bool
+    fake: FakeAtmee, retiring: bool, announced_by: str
 ) -> None:
-    s, answer = await _pending_replacement(fake, retiring=retiring)
+    s, answer = await _pending_replacement(fake, retiring=retiring, announced_by=announced_by)
     first = s.avatar._audio_output
     assert first._lost == (not retiring)
     answer.set()
@@ -1064,6 +1071,7 @@ async def test_renderer_replacement_preserves_audio_until_handoff(
     claims = _claims(again.json["livekitToken"])
     assert claims.identity == "atmee-avatar-agent"
     assert claims.video is not None and claims.video.can_subscribe is False
+    assert claims.video.can_update_own_metadata  # to announce that it is going away
     assert s.avatar.session_id == SESSION_ID2 == s.events["avatar_replaced"][0].session_id
     assert (
         first._lost
@@ -1106,13 +1114,13 @@ async def test_a_retiring_renderer_that_leaves_before_a_failed_replacement_is_lo
     fake: FakeAtmee,
 ) -> None:
     s, answer = await _started_avatar(fake), asyncio.Event()
-    fake.script("POST", START, 503, {"error": "no_capacity"}, gate=answer)
+    fake.script("POST", START, 422, {"error": "invalid_request"}, gate=answer)
     s.room.emit("data_received", _status("avatar_worker_going_away"))
     await _until(lambda: fake.calls("POST", START)[1:])
     s.room.emit("participant_disconnected", renderer("PA_1"))  # it leaves first
     answer.set()  # then its replacement fails: no renderer is left
     await _until(lambda: s.events["avatar_lost"])
-    assert isinstance(s.events["avatar_lost"][0], AtmeeNoCapacityError)
+    assert isinstance(s.events["avatar_lost"][0], AtmeeStatusError)
     await _until(lambda: fake.calls("POST", END))  # its render is ended
     await s.avatar.aclose()
 
@@ -1135,7 +1143,7 @@ async def test_a_replacement_is_not_timed_against_its_predecessors_heartbeat(
 
 @pytest.mark.parametrize(
     ("failure", "error"),
-    [("capacity", AtmeeNoCapacityError), ("token", RuntimeError), ("limit", type(None))],
+    [("refused", AtmeeStatusError), ("token", RuntimeError), ("limit", type(None))],
 )
 async def test_renderer_loss_without_a_replacement(
     fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, failure: str, error: type
@@ -1144,8 +1152,8 @@ async def test_renderer_loss_without_a_replacement(
         raise RuntimeError("no token")
 
     s = await _started_avatar(fake)
-    if failure == "capacity":
-        fake.script("POST", START, 503, {"error": "no_capacity"})
+    if failure == "refused":
+        fake.script("POST", START, 422, {"error": "invalid_request"})
     elif failure == "token":
         monkeypatch.setattr(s.avatar, "_token", no_token)
     else:
@@ -1155,7 +1163,46 @@ async def test_renderer_loss_without_a_replacement(
     await _until(lambda: s.events["avatar_lost"])
     assert isinstance(s.events["avatar_lost"][0], error)
     assert s.avatar._audio_output._lost
-    assert len(fake.calls("POST", START)) == (2 if failure == "capacity" else 1)
+    assert len(fake.calls("POST", START)) == (2 if failure == "refused" else 1)
+
+
+@pytest.mark.parametrize("case", ["freed", "retiring-left", "none-freed"])
+async def test_a_replacement_waits_a_while_for_a_free_renderer(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # renderers run on preemptible machines: one frees up within minutes
+    monkeypatch.setattr(atmee_avatar, "_NO_CAPACITY_RETRY_BOUNDS", (0.01, 0.01))
+    monkeypatch.setattr(atmee_avatar, "_NO_CAPACITY_WAIT", 0.1)
+    s = await _started_avatar(fake)
+    busy = {"error": "no_capacity"}
+    if case == "none-freed":
+        fake.script("POST", START, 503, busy, times=100)
+        s.room.emit("participant_disconnected", renderer("PA_1"))
+        await _until(lambda: s.events["avatar_lost"])
+        assert isinstance(s.events["avatar_lost"][0], AtmeeNoCapacityError)
+        assert 5 <= len(fake.calls("POST", START)) <= 13  # asked again, for a while
+        return await s.avatar.aclose()
+
+    answer = asyncio.Event()
+    fake.script("POST", START, 503, busy)
+    fake.script("POST", START, 503, busy, gate=answer)
+    fake.script("POST", START, 202, STARTED2)
+    if case == "retiring-left":
+        s.room.emit("data_received", _status("avatar_worker_going_away"))
+    else:
+        s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: len(fake.calls("POST", START)) == 3)
+    if case == "retiring-left":  # no renderer is left: its render ends while one is awaited
+        s.room.emit("participant_disconnected", renderer("PA_1"))
+    answer.set()
+    await _until(lambda: s.events["avatar_replaced"])
+    assert not s.events["avatar_lost"]
+    assert _posts(fake) == (
+        [START, START, START, END, START]
+        if case == "retiring-left"
+        else [START, END, START, START, START]
+    )
+    await s.avatar.aclose()
 
 
 @pytest.fixture
