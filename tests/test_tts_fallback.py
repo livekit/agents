@@ -175,6 +175,38 @@ class _ProbeRaceTTS(FakeTTS):
 
 
 @pytest.mark.parametrize("streamed", [False, True])
+async def test_probe_notice_through_stream_adapter_not_forwarded(streamed: bool) -> None:
+    # as below, with the instance wrapped in a StreamAdapter, which re-emits its notices
+    source = _ProbeRaceTTS(fake_audio_duration=0.5)
+    fallback_adapter = FallbackAdapter([StreamAdapter(tts=source)], max_retry_per_tts=0)
+    events: list[object] = []
+    fallback_adapter.on("fallback_activated", events.append)
+
+    async def _request() -> None:
+        if streamed:
+            async with fallback_adapter.stream() as stream:
+                stream.push_text("hello test.")
+                stream.end_input()
+                async for _ in stream:
+                    pass
+        else:
+            async with fallback_adapter.synthesize("hello test.") as chunked:
+                async for _ in chunked:
+                    pass
+
+    with pytest.raises(APIConnectionError):
+        await _request()
+    assert await asyncio.wait_for(source.synthesize_ch.recv(), 1.0)  # the failed attempt
+    assert await asyncio.wait_for(source.synthesize_ch.recv(), 1.0)  # its probe, parked
+
+    await _request()
+
+    assert source.probe_emitted.is_set()
+    assert events == ["user"]
+    await fallback_adapter.aclose()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
 async def test_probe_notice_not_forwarded_while_user_attempt_serves(streamed: bool) -> None:
     # every instance down: the user's retry serves the instance whose probe is still running
     source = _ProbeRaceTTS(fake_audio_duration=0.5)
@@ -1759,9 +1791,13 @@ async def test_request_started_from_probe_event_still_emits_errors(event: str) -
                 async for _ in stream:
                     pass
 
-    def _on_event(*_: Any) -> None:
-        # a listener on an event the probe causes starts a real request in a new task
+    def _on_event(ev: Any) -> None:
+        # a listener on an event the probe causes starts a real request in a new task; the
+        # adapter's availability events include the user attempt's failure, which is skipped
+        if isinstance(ev, AvailabilityChangedEvent) and not ev.available:
+            return
         if not started:
+            assert primary.requests == 2  # during the recovery probe, the primary's second
             started.append(asyncio.create_task(_real_request()))
 
     # the probe's success: the adapter's availability event, or the instance's metrics
@@ -1849,3 +1885,34 @@ async def test_stream_recovery_probe_runs_for_request_without_text() -> None:
         assert adapter._status[0].available
     finally:
         await adapter.aclose()
+
+
+async def test_probe_mark_follows_sync_re_emits_not_listener_tasks() -> None:
+    from livekit.agents.tts.tts import _event_from_probe, _in_recovery_probe
+
+    source = FakeTTS()
+    wrapper = FakeTTS()
+    other = FakeTTS()
+    seen: dict[str, list[bool]] = {"source": [], "wrapper": [], "task": []}
+    tasks: list[asyncio.Task[None]] = []
+
+    async def _later() -> None:
+        other.emit("fallback_activated", "real")
+
+    def _on_source(*_: Any) -> None:
+        seen["source"].append(_event_from_probe())
+        wrapper.emit("fallback_activated", "re-emitted")  # a wrapper forwarding it, inline
+        tasks.append(asyncio.create_task(_later()))  # async work a listener starts
+
+    source.on("fallback_activated", _on_source)
+    wrapper.on("fallback_activated", lambda *_: seen["wrapper"].append(_event_from_probe()))
+    other.on("fallback_activated", lambda *_: seen["task"].append(_event_from_probe()))
+
+    async def _probe() -> None:
+        _in_recovery_probe.set(True)
+        source.emit("fallback_activated", "probe")
+
+    await asyncio.create_task(_probe())
+    await asyncio.gather(*tasks)
+    assert seen == {"source": [True], "wrapper": [True], "task": [False]}
+    assert not _event_from_probe()

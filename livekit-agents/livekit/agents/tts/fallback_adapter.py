@@ -238,7 +238,7 @@ class FallbackAdapter(
 
     def _fallback_forwarder(self, status: _TTSStatus) -> Callable[..., None]:
         def forward(*args: Any, **kwargs: Any) -> None:
-            if status.serving and not _event_from_probe.get():
+            if status.serving and not _event_from_probe():
                 self.emit("fallback_activated", *args, **kwargs)
 
         return forward

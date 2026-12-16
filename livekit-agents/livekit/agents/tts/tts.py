@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
@@ -64,8 +65,22 @@ class TTSCapabilities:
 # `error` event on the instance, which a session using that instance directly would count.
 # TTS.emit clears it while listeners run, so a request a listener starts is a real one.
 _in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
-# while TTS.emit runs listeners: whether the event was emitted from a recovery probe
-_event_from_probe: ContextVar[bool] = ContextVar("tts_event_from_recovery_probe", default=False)
+
+
+class _ProbeDispatch(threading.local):
+    # while TTS.emit runs listeners: whether the event came from a recovery probe. Plain
+    # state, not a context variable: listeners run synchronously, so an emit nested in them
+    # (a wrapper such as StreamAdapter re-emitting) keeps the mark, while a task a listener
+    # starts runs later and does not
+    from_probe: bool = False
+
+
+_probe_dispatch = _ProbeDispatch()
+
+
+def _event_from_probe() -> bool:
+    """Whether the event whose listeners are running came from a recovery probe."""
+    return _probe_dispatch.from_probe
 
 
 @dataclass
@@ -176,12 +191,13 @@ class TTS(
     def emit(self, event: Literal["metrics_collected", "error"] | TEvent, *args: Any) -> None:
         # listeners never run as part of a recovery probe (see `_in_recovery_probe`); they can
         # still tell a probe's events apart through `_event_from_probe`
+        outer_from_probe = _probe_dispatch.from_probe
         probe_token = _in_recovery_probe.set(False)
-        origin_token = _event_from_probe.set(probe_token.old_value is True)
+        _probe_dispatch.from_probe = probe_token.old_value is True or outer_from_probe
         try:
             super().emit(event, *args)
         finally:
-            _event_from_probe.reset(origin_token)
+            _probe_dispatch.from_probe = outer_from_probe
             _in_recovery_probe.reset(probe_token)
 
     @property
