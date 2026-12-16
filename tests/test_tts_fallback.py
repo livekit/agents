@@ -1983,3 +1983,48 @@ async def test_recovery_probe_uses_ssml_for_aws_polly_in_ssml_mode(streamed: boo
         assert adapter._status[0].available
     finally:
         await adapter.aclose()
+
+
+@_streamed
+async def test_recovery_probe_metrics_carry_no_speech_id(streamed: bool) -> None:
+    # the probe starts inside the speech whose request failed, but its metrics are not that
+    # speech's: the session reports them (usage includes them) without the speech's id
+    from types import SimpleNamespace
+
+    from livekit.agents.metrics import AgentSessionUsage, TTSMetrics
+    from livekit.agents.voice.agent_activity import AgentActivity, _SpeechHandleContextVar
+    from livekit.agents.voice.speech_handle import SpeechHandle
+
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+
+    collected: list[TTSMetrics] = []
+    session = SimpleNamespace(
+        _usage_collector=SimpleNamespace(collect=collected.append),
+        emit=lambda *_: None,
+        usage=AgentSessionUsage(model_usage=[]),
+    )
+    activity = SimpleNamespace(_session=session, _realtime_spans=None)
+    adapter.on(
+        "metrics_collected",
+        lambda ev: AgentActivity._on_metrics_collected(activity, ev),  # type: ignore[arg-type]
+    )
+
+    speech = SpeechHandle.create()
+
+    async def _speech_turn() -> None:
+        _SpeechHandleContextVar.set(speech)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+
+    try:
+        await asyncio.create_task(_speech_turn())
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+
+        by_model = {m.metadata.model_name: m for m in collected if m.metadata is not None}
+        assert set(by_model) == {"primary", "fallback"}
+        assert by_model["fallback"].speech_id == speech.id  # the speech's own audio
+        assert by_model["primary"].speech_id is None  # the probe's
+    finally:
+        await adapter.aclose()
