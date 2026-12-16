@@ -61,11 +61,13 @@ class _TTSOptions:
     sample_rate: int
     speed: float
     language: LanguageCode
+    number_pronunciation_language: LanguageCode | None
     output_format: TTSEncoding | str
     word_timestamps: bool
     max_buffer_flush_ms: int
     use_continuations: bool
     max_buffer_delay_ms: int
+    pronunciation_dicts: list[str] | None
     base_url: str
     ws_url: str
 
@@ -80,11 +82,13 @@ class TTS(tts.TTS):
         sample_rate: int = 24000,
         speed: float = 1.0,
         language: str = "en",
+        number_pronunciation_language: str | None = None,
         output_format: TTSEncoding | str = "pcm",
         word_timestamps: bool = False,
         max_buffer_flush_ms: int = 0,
         use_continuations: bool = True,
         max_buffer_delay_ms: int = 3000,
+        pronunciation_dicts: list[str] | None = None,
         base_url: str = SMALLEST_BASE_URL,
         ws_url: str = SMALLEST_WS_URL,
         http_session: aiohttp.ClientSession | None = None,
@@ -105,6 +109,10 @@ class TTS(tts.TTS):
             speed: Speed of the speech synthesis (0.5–2.0).
             language: Language of the text to be synthesized. Use "auto" for automatic
                 detection and code-switching. Pro supports "en", "hi", and "auto" only.
+            number_pronunciation_language: Language used to pronounce numeric content
+                (numbers, currency, times, date numerals), independent of the voice
+                language — e.g. pronounce numbers in Hindi under an English voice.
+                Defaults to following ``language`` when omitted.
             output_format: Output format for HTTP synthesize() calls ("pcm", "mp3", "wav",
                 "ulaw", "alaw"). WebSocket streaming always returns PCM.
             word_timestamps: Request per-word timing events from the server and emit them
@@ -131,6 +139,10 @@ class TTS(tts.TTS):
                 buffered fragment waiting for a clean sentence boundary before speaking it
                 anyway. Only applies when ``use_continuations`` is True. Defaults to 3000ms
                 (the server default).
+            pronunciation_dicts: IDs of pronunciation dictionaries (created via the
+                Smallest AI ``/pronunciation-dicts`` endpoint) to apply during synthesis,
+                overriding how specific words are pronounced. Applies to both HTTP
+                synthesize() and WebSocket streaming.
             base_url: Base URL for the Smallest AI HTTP API.
             ws_url: WebSocket URL for low-latency streaming synthesis.
             http_session: An existing aiohttp ClientSession to use.
@@ -161,11 +173,15 @@ class TTS(tts.TTS):
             sample_rate=sample_rate,
             speed=speed,
             language=LanguageCode(language),
+            number_pronunciation_language=LanguageCode(number_pronunciation_language)
+            if number_pronunciation_language
+            else None,
             output_format=output_format,
             word_timestamps=word_timestamps,
             max_buffer_flush_ms=max_buffer_flush_ms,
             use_continuations=use_continuations,
             max_buffer_delay_ms=max_buffer_delay_ms,
+            pronunciation_dicts=list(pronunciation_dicts) if pronunciation_dicts else None,
             base_url=base_url,
             ws_url=ws_url,
         )
@@ -214,11 +230,13 @@ class TTS(tts.TTS):
         speed: NotGivenOr[float] = NOT_GIVEN,
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
+        number_pronunciation_language: NotGivenOr[str | None] = NOT_GIVEN,
         output_format: NotGivenOr[TTSEncoding | str] = NOT_GIVEN,
         word_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         max_buffer_flush_ms: NotGivenOr[int] = NOT_GIVEN,
         use_continuations: NotGivenOr[bool] = NOT_GIVEN,
         max_buffer_delay_ms: NotGivenOr[int] = NOT_GIVEN,
+        pronunciation_dicts: NotGivenOr[list[str] | None] = NOT_GIVEN,
     ) -> None:
         """Update TTS options."""
         if is_given(model):
@@ -233,6 +251,12 @@ class TTS(tts.TTS):
             self._sample_rate = sample_rate
         if is_given(language):
             self._opts.language = LanguageCode(language)
+        if is_given(number_pronunciation_language):
+            self._opts.number_pronunciation_language = (
+                LanguageCode(number_pronunciation_language)
+                if number_pronunciation_language
+                else None
+            )
         if is_given(output_format):
             self._opts.output_format = output_format
         if is_given(word_timestamps):
@@ -244,6 +268,10 @@ class TTS(tts.TTS):
             self._opts.use_continuations = use_continuations
         if is_given(max_buffer_delay_ms):
             self._opts.max_buffer_delay_ms = max_buffer_delay_ms
+        if is_given(pronunciation_dicts):
+            self._opts.pronunciation_dicts = (
+                list(pronunciation_dicts) if pronunciation_dicts else None
+            )
 
     def synthesize(
         self,
@@ -431,8 +459,16 @@ class SynthesizeStream(tts.SynthesizeStream):
             if isinstance(self._opts.language, LanguageCode)
             else self._opts.language,
         }
+        if self._opts.number_pronunciation_language:
+            payload["number_pronunciation_language"] = (
+                self._opts.number_pronunciation_language.language
+                if isinstance(self._opts.number_pronunciation_language, LanguageCode)
+                else self._opts.number_pronunciation_language
+            )
         if self._opts.word_timestamps:
             payload["word_timestamps"] = True
+        if self._opts.pronunciation_dicts:
+            payload["pronunciation_dicts"] = self._opts.pronunciation_dicts
         if self._opts.use_continuations:
             payload["context_id"] = context_id
             payload["max_buffer_delay_ms"] = self._opts.max_buffer_delay_ms
@@ -582,7 +618,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
 
 def _to_smallest_options(opts: _TTSOptions) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "model": opts.model,
         "voice_id": opts.voice_id,
         "sample_rate": opts.sample_rate,
@@ -592,3 +628,12 @@ def _to_smallest_options(opts: _TTSOptions) -> dict[str, Any]:
         else opts.language,
         "output_format": opts.output_format,
     }
+    if opts.number_pronunciation_language:
+        data["number_pronunciation_language"] = (
+            opts.number_pronunciation_language.language
+            if isinstance(opts.number_pronunciation_language, LanguageCode)
+            else opts.number_pronunciation_language
+        )
+    if opts.pronunciation_dicts:
+        data["pronunciation_dicts"] = opts.pronunciation_dicts
+    return data

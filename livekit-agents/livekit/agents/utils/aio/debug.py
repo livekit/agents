@@ -16,7 +16,10 @@ def hook_slow_callbacks(slow_duration: float) -> None:
         val = _run(self)
         dt = time.monotonic() - start
         if dt >= slow_duration:
-            logger.warning("Running %s took too long: %.2f seconds", _format_handle(self), dt)
+            logger.warning(
+                "event loop callback took too long",
+                extra={"callback": _format_handle(self), "duration_s": dt},
+            )
         return val
 
     asyncio.events.Handle._run = instrumented  # type: ignore

@@ -364,7 +364,7 @@ class SpeechStream(stt.SpeechStream):
 
                 for frame in frames:
                     if len(frame.data) % 2 != 0:
-                        logger.warning("Frame data size not aligned to int16 (multiple of 2)")
+                        logger.warning("frame data size not aligned to int16 (multiple of 2)")
 
                     audio_data = base64.b64encode(frame.data.tobytes()).decode("utf-8")
                     audio_msg = {
@@ -505,8 +505,8 @@ class SpeechStream(stt.SpeechStream):
                         # the server never answered the flush: keep what the model already
                         # produced rather than hold the turn open until the stream closes
                         logger.warning(
-                            "Gradium did not answer a flush within %.1fs, ending the turn",
-                            self._conn_options.timeout,
+                            "Gradium flush timed out, ending the turn",
+                            extra={"timeout_s": self._conn_options.timeout},
                         )
                         flush_deadline = None
                         _finalize()
@@ -538,16 +538,21 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.error("Unexpected Gradium message type: %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Gradium WebSocket message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
                     data = json.loads(msg.data)
                 except json.JSONDecodeError:
-                    logger.exception("Failed to decode message from Gradium")
+                    logger.exception("failed to decode message from Gradium")
                     continue
                 if not isinstance(data, dict):
-                    logger.error("Unexpected Gradium message: %s", msg.data)
+                    logger.debug(
+                        "ignored an unexpected Gradium message", extra={"lk.pii.message": msg.data}
+                    )
                     continue
 
                 type_ = data.get("type", "")
@@ -678,13 +683,16 @@ class SpeechStream(stt.SpeechStream):
                     elif type_ == "log":
                         log_server_message(data)
                     else:
-                        logger.warning(f"Unknown message type from Gradium {type_}")
+                        logger.debug(
+                            "ignored an unknown Gradium message",
+                            extra={"lk.pii.message_type": type_},
+                        )
 
                     if type_ in ("text", "step", "end_text"):
                         self._mark_provider_progress()
 
                 except Exception:
-                    logger.exception("Failed to process message from Gradium")
+                    logger.exception("failed to process message from Gradium")
 
         ws: aiohttp.ClientWebSocketResponse | None = None
 

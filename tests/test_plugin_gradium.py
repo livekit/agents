@@ -508,10 +508,14 @@ async def test_server_log_frames_are_logged_at_their_level(drain, caplog):
     with caplog.at_level(logging.DEBUG, logger="livekit.plugins.gradium"):
         await drain(tts, CONN_OPTS)
 
-    logged = [(r.levelno, r.getMessage()) for r in caplog.records]
-    assert (logging.WARNING, "Gradium warning: unused json_config keys: tmep") in logged
-    assert (logging.ERROR, "Gradium error: boom") in logged
-    assert not any("unknown message type" in message for _, message in logged)
+    diagnostics = [
+        (r.levelno, getattr(r, "lk.pii.message"))
+        for r in caplog.records
+        if r.getMessage() == "received a Gradium diagnostic"
+    ]
+    assert (logging.WARNING, "unused json_config keys: tmep") in diagnostics
+    assert (logging.ERROR, "boom") in diagnostics
+    assert not any("unknown Gradium message" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize("drain", [_drain, _drain_stream])

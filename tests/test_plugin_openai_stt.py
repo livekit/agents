@@ -247,7 +247,7 @@ async def test_detect_language_falls_back_to_the_last_language(
     # turning it off names none, so it falls back to the last one asked for and says so
     instance.update_options(detect_language=False)
     assert instance._opts.languages == ["de"]
-    assert "falling back to ['de']" in caplog.text
+    assert any(getattr(r, "languages", None) == ["de"] for r in caplog.records)
 
     # naming one alongside it leaves nothing to guess
     caplog.clear()

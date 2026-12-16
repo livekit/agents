@@ -60,8 +60,9 @@ def deprecate_params(
             for suggestion, names in by_suggestion.items():
                 params = ", ".join(names)
                 logger.warning(
-                    f"{params} {'are' if len(names) > 1 else 'is'} deprecated{removal}. {suggestion}",  # noqa: E501
+                    "configuration options are deprecated",
                     stacklevel=2,
+                    extra={"options": params, "removal": removal, "hint": suggestion},
                 )
             return fn(*args, **kwargs)
 

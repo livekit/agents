@@ -280,7 +280,7 @@ class STT(stt.STT):
                 logger.debug(
                     "Speechmatics STT could not load the optional Silero VAD in EXTERNAL mode. "
                     "Use AgentSession turn handling, stream.flush(), or STT.finalize() "
-                    "to close turns."
+                    "to close turns"
                 )
 
         self._vad = vad if is_given(vad) else None
@@ -490,13 +490,19 @@ class STT(stt.STT):
         for idx, stream in enumerate(self._streams):
             # Skip streams that aren't actively connected
             if stream._client is None or not stream._client.is_connected:
-                logger.warning(f"Not connected in stream {idx}")
+                logger.warning(
+                    "cannot get Speechmatics speakers because the stream is disconnected",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
             # Return if diarization is not enabled
             if not stream._config.diarization:
-                logger.warning(f"Diarization is not enabled in stream {idx}")
+                logger.warning(
+                    "cannot get Speechmatics speakers because diarization is disabled",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
@@ -513,7 +519,10 @@ class STT(stt.STT):
                     timeout=5.0,
                 )
             except asyncio.TimeoutError:
-                logger.warning(f"GetSpeakers timed-out for stream {idx}")
+                logger.warning(
+                    "timed out requesting the Speechmatics speaker list",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
@@ -536,7 +545,10 @@ class STT(stt.STT):
         Agent STT does not support speaker focus, so there is nothing to update mid-session
         and the arguments are ignored. Diarization is unaffected — see `get_speaker_ids`.
         """
-        logger.warning(f"`STT.update_speakers()` is deprecated: {_SPEAKER_FOCUS_REMOVED}")
+        logger.warning(
+            "STT.update_speakers() is deprecated",
+            extra={"migration_guidance": _SPEAKER_FOCUS_REMOVED},
+        )
 
 
 class SpeechStream(stt.RecognizeStream):
@@ -603,7 +615,7 @@ class SpeechStream(stt.RecognizeStream):
     async def _run_connection(self) -> None:
         """Run the STT stream."""
         self._final_alternatives = []
-        logger.debug("Connecting to Speechmatics STT service")
+        logger.debug("connecting to Speechmatics STT service")
 
         # Config is required
         if not self._config:
@@ -666,7 +678,7 @@ class SpeechStream(stt.RecognizeStream):
             raise APIError(f"Speechmatics rejected the session: {e}", retryable=False) from e
         except (SMConnectionError, SMTimeoutError, TransportError) as e:
             raise APIConnectionError(f"failed to connect to Speechmatics: {e}") from e
-        logger.debug("Connected to Speechmatics STT service")
+        logger.debug("connected to Speechmatics STT service")
         client = self._client
 
         # Open external VAD stream (if provided) before tasks start pushing frames.
@@ -809,9 +821,15 @@ class SpeechStream(stt.RecognizeStream):
             ServerMessageType.RECOGNITION_STARTED,
             ServerMessageType.INFO,
         ]:
-            logger.info(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
         elif event == ServerMessageType.WARNING:
-            logger.warning(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
         elif event == ServerMessageType.ERROR:
             # An agent-STT `Error` means the session is over. Raise it as an APIError so the
             # stream fails with the reason instead of silently hanging until timeout. It
@@ -845,7 +863,10 @@ class SpeechStream(stt.RecognizeStream):
 
         # Log all other messages
         else:
-            logger.debug(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
 
     def _handle_segment(self, message: dict[str, Any], is_final: bool) -> None:
         """Handle AddSegment / AddPartialSegment events.
@@ -1042,8 +1063,8 @@ def _resolve_turn_detection_mode(mode: TurnDetectionMode) -> TurnDetectionMode:
         return mode
 
     logger.warning(
-        f"`TurnDetectionMode.{mode.name}` is deprecated and will be removed after 2026-10-05; "
-        f"it resolves to `TurnDetectionMode.{DEFAULT_TURN_DETECTION_MODE.name}`, the default mode"
+        "Speechmatics turn detection mode is deprecated; using the default mode",
+        extra={"requested_mode": mode.name, "default_mode": DEFAULT_TURN_DETECTION_MODE.name},
     )
     if mode is TurnDetectionMode.FIXED:
         logger.warning(
@@ -1082,9 +1103,8 @@ def _resolve_base_url(base_url: NotGivenOr[str]) -> str:
 
     if not urlparse(resolved).path.rstrip("/").endswith(AGENT_URL_PATH):
         logger.warning(
-            f"{resolved!r} is not an Agent STT endpoint: those end in {AGENT_URL_PATH!r}. This "
-            "plugin only reads the Agent STT protocol, so the session will connect and then "
-            "produce no transcripts — if your transcripts are missing, this is why."
+            "Speechmatics STT requires the Agent STT endpoint; configure a URL with the expected path",
+            extra={"expected_path": AGENT_URL_PATH},
         )
 
     return resolved
@@ -1129,8 +1149,8 @@ def _resolve_model(
 
     if resolved_model and resolved_op and resolved_model != resolved_op:
         logger.warning(
-            f"`model` ({resolved_model!r}) and `operating_point` ({resolved_op!r}) name "
-            f"different options; using {resolved_model!r}."
+            "model and operating_point disagree; using model",
+            extra={"model": resolved_model, "operating_point": resolved_op},
         )
 
     resolved = resolved_model or resolved_op
@@ -1142,9 +1162,12 @@ def _resolve_model(
         return resolved
 
     logger.warning(
-        f"{resolved!r} is not a model agent-STT accepts ({', '.join(supported)}); using "
-        f"{DEFAULT_MODEL.value!r} instead. The old `enhanced` and `standard` operating points "
-        f"belong to the previous service and have no Agent STT equivalent."
+        "unsupported Speechmatics Agent STT model; using the default",
+        extra={
+            "requested_model": resolved,
+            "supported_models": ", ".join(supported),
+            "default_model": DEFAULT_MODEL.value,
+        },
     )
     return DEFAULT_MODEL.value
 
@@ -1187,7 +1210,7 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
 
     for name, reason in _DROPPED_ARGS.items():
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and ignored: {reason}")
+            logger.warning("ignoring a deprecated option", extra={"option": name, "reason": reason})
 
     for name, (replacement, coerce) in _MIGRATED_ARGS.items():
         if name not in kwargs:
@@ -1195,7 +1218,10 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
 
         # An explicit new-style argument always wins over the deprecated alias.
         if getattr(opts, replacement) is not None:
-            logger.warning(f"Both `{name}` and `{replacement}` provided; using `{replacement}`")
+            logger.warning(
+                "both deprecated and replacement options were set; using the replacement",
+                extra={"deprecated_option": name, "replacement_option": replacement},
+            )
             continue
 
         try:
@@ -1203,7 +1229,10 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
         except (TypeError, ValueError) as e:
             raise ValueError(f"`{name}` has an invalid value: {e}") from e
 
-        logger.warning(f"`{name}` is deprecated, migrated to `{replacement}`")
+        logger.warning(
+            "mapped a deprecated option to its replacement",
+            extra={"deprecated_option": name, "replacement_option": replacement},
+        )
         setattr(opts, replacement, value)
 
     # Anything left is a typo or an argument from some other plugin. `**kwargs` swallows it,
@@ -1211,6 +1240,6 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
     unrecognized = sorted(set(kwargs) - _DROPPED_ARGS.keys() - _MIGRATED_ARGS.keys())
     if unrecognized:
         logger.warning(
-            f"unrecognized argument(s) ignored: {', '.join(unrecognized)}. Check for a typo — "
-            "nothing reads them."
+            "ignored unrecognized options; check for misspelled names",
+            extra={"unrecognized_options": ", ".join(unrecognized)},
         )
