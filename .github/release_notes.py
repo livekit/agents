@@ -7,7 +7,7 @@ import subprocess
 import click
 import openai
 
-MODEL = "gpt-6.1-sol"
+MODEL = "gpt-6.2-sol"
 
 SYSTEM_PROMPT = """\
 You write the notes at the top of a GitHub release for LiveKit Agents, the Python framework for realtime voice AI agents (the `livekit-agents` package and the `livekit-plugins-*` provider plugins). GitHub appends the full list of merged PRs under your notes, so be selective the way a maintainer is: a reader skims your notes for what to adopt and what to update.
